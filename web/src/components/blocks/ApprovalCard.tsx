@@ -76,6 +76,7 @@ import { splitSentSessionMentions } from "@/lib/composerMentions";
 import { isNativePolicyName, nativePolicyDisplayName } from "@/lib/nativeCodingAgents";
 import { type BashCommandSubject, bashCommandOf } from "@/lib/approvalSubject";
 import { formatPreview } from "@/lib/previewFormat";
+import { scheduledTaskReviewOf } from "@/lib/scheduledTaskReview";
 import type { RenderItem } from "@/lib/renderItems";
 import { Link, useLocation } from "@/lib/routing";
 import { WORKFLOW_QUESTION_PHASE } from "@/lib/sessionJournal";
@@ -98,6 +99,7 @@ import {
   schemaFields,
 } from "./ElicitationSchemaForm";
 import { ExitPlanModeReview } from "./ExitPlanModeReview";
+import { ScheduledTaskChangeReview } from "./ScheduledTaskChangeReview";
 import { FileEditDiffView } from "./FileEditBody";
 import { ToolValueView } from "./ToolValueView";
 import { FilePathAwareMessageResponse, SessionMentionPill } from "./ChatMarkdown";
@@ -221,18 +223,28 @@ function FileEditApproval({
         </p>
       )}
       <FileEditDiffView diff={diff} />
-      <Collapsible className="group text-sm">
-        <CollapsibleTrigger className="flex cursor-pointer items-center gap-1 text-muted-foreground hover:text-foreground">
-          <ChevronRightIcon className="size-3 transition-transform group-data-[state=open]:rotate-90" />
-          Show request
-        </CollapsibleTrigger>
-        <CollapsibleContent className="pt-2">
-          <ToolValueView value={toolInput} />
-        </CollapsibleContent>
-      </Collapsible>
+      <ShowRequest>
+        <ToolValueView value={toolInput} />
+      </ShowRequest>
     </div>
   );
 }
+
+/** A request's arguments, folded behind "Show request". */
+function ShowRequest({ children }: { children: ReactNode }) {
+  return (
+    <Collapsible className="group text-sm">
+      <CollapsibleTrigger className="flex cursor-pointer items-center gap-1 text-muted-foreground hover:text-foreground">
+        <ChevronRightIcon className="size-3 transition-transform group-data-[state=open]:rotate-90" />
+        Show request
+      </CollapsibleTrigger>
+      <CollapsibleContent className="pt-2">{children}</CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+const PREVIEW_CLASS =
+  "max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words";
 
 // The narrow (touch) layout has no hover tooltip, so the label wraps there to show
 // the whole rule; the wide layout keeps one line and relies on the tooltip.
@@ -680,6 +692,10 @@ export function ApprovalCard({
     () => (fileEdit ? getFileEditDiff(fileEdit.toolName, fileEdit.toolInput) : null),
     [fileEdit],
   );
+  const scheduledTaskReview = useMemo(
+    () => scheduledTaskReviewOf(policyName, message),
+    [policyName, message],
+  );
   // Hide the raw JSON preview for AskUserQuestion (the form already
   // renders the questions + options structurally) and for option-
   // button mode (the buttons render the choices). Codex command
@@ -914,7 +930,11 @@ export function ApprovalCard({
     </span>
   );
   const sendFailureText =
-    sendFailure?.reason === "offline" ? "Not sent. You're offline." : "Not sent. Couldn't send.";
+    sendFailure?.reason === "in_flight"
+      ? "Another answer to this prompt is being delivered. Reload if it's still pending."
+      : sendFailure?.reason === "offline"
+        ? "Not sent. You're offline."
+        : "Not sent. Couldn't send.";
   const sendFailureNotice =
     sendFailure && !readOnly ? (
       <div
@@ -948,11 +968,7 @@ export function ApprovalCard({
               : "This request stays pending until Kiro confirms your decision."}
           </span>
           {readOnly && <ElicitationMessage message={message} className="whitespace-pre-line" />}
-          {formattedPreview && (
-            <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words">
-              {formattedPreview}
-            </pre>
-          )}
+          {formattedPreview && <pre className={PREVIEW_CLASS}>{formattedPreview}</pre>}
           {fileEditDiff && fileEdit && (
             <FileEditApproval diff={fileEditDiff} toolInput={fileEdit.toolInput} />
           )}
@@ -1136,7 +1152,11 @@ export function ApprovalCard({
               </>
             ) : showGatingMessage ? (
               <>
-                <ElicitationMessage message={message} className="whitespace-pre-line" />
+                {scheduledTaskReview ? (
+                  <ScheduledTaskChangeReview review={scheduledTaskReview} pending={false} />
+                ) : (
+                  <ElicitationMessage message={message} className="whitespace-pre-line" />
+                )}
                 {agyPermission?.actionDescription && (
                   <span
                     className="text-sm text-muted-foreground"
@@ -1261,7 +1281,11 @@ export function ApprovalCard({
           </>
         ) : (
           <>
-            <ElicitationMessage message={message} className="whitespace-pre-line" />
+            {scheduledTaskReview ? (
+              <ScheduledTaskChangeReview review={scheduledTaskReview} pending />
+            ) : (
+              <ElicitationMessage message={message} className="whitespace-pre-line" />
+            )}
             {agyPermission?.actionDescription && (
               <span className="text-sm text-muted-foreground" data-testid="agy-action-description">
                 {agyPermission.actionDescription}
@@ -1275,12 +1299,13 @@ export function ApprovalCard({
             )}
             {shellCommand !== null ? (
               <ShellCommandView subject={shellCommand} preview={formattedPreview} />
+            ) : scheduledTaskReview && formattedPreview ? (
+              // The review cuts long settings; the request holds them whole.
+              <ShowRequest>
+                <pre className={PREVIEW_CLASS}>{formattedPreview}</pre>
+              </ShowRequest>
             ) : (
-              formattedPreview && (
-                <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words">
-                  {formattedPreview}
-                </pre>
-              )
+              formattedPreview && <pre className={PREVIEW_CLASS}>{formattedPreview}</pre>
             )}
             {cwd && <WorkingDirectory cwd={cwd} />}
             {fileEditDiff && fileEdit && (

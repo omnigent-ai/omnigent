@@ -58,37 +58,50 @@ describe("isWithinPath", () => {
 });
 
 describe("replaceAppEntryScript", () => {
+  const replacement = (entryUrl: string) => `<link href="${entryUrl}">`;
+
   it.each([
-    { command: "serve" as const, url: "/src/main.tsx", crossorigin: "" },
-    { command: "build" as const, url: "./assets/index-test.js", crossorigin: " crossorigin" },
+    { command: "serve" as const, url: "/src/main.tsx", suffix: "", crossorigin: "" },
+    {
+      command: "serve" as const,
+      url: "/src/main.tsx",
+      suffix: "?t=1760000000000",
+      crossorigin: "",
+    },
+    {
+      command: "build" as const,
+      url: "./assets/index-test.js",
+      suffix: "",
+      crossorigin: " crossorigin",
+    },
   ])(
-    "replaces the canonical $command entry and preserves other scripts",
-    ({ command, url, crossorigin }) => {
-      const entry = `<script type="module"${crossorigin} src="${url}"></script>`;
+    "replaces the canonical $command entry ($url$suffix) and preserves other scripts",
+    ({ command, url, suffix, crossorigin }) => {
+      const entry = `<script type="module"${crossorigin} src="${url}${suffix}"></script>`;
       const other = '<script type="module" src="/other.js"></script >';
-      expect(replaceAppEntryScript(`${other}${entry}`, url, command, "replacement")).toBe(
-        `${other}replacement`,
+      expect(replaceAppEntryScript(`${other}${entry}`, url, command, replacement)).toBe(
+        `${other}<link href="${url}${suffix}">`,
       );
     },
   );
   it("fails closed on missing, duplicate, and noncanonical entries", () => {
     const url = "/src/main.tsx";
     const entry = `<script type="module" src="${url}"></script>`;
-    expect(() => replaceAppEntryScript("", url, "serve", "replacement")).toThrow();
-    expect(() => replaceAppEntryScript(entry + entry, url, "serve", "replacement")).toThrow();
+    expect(() => replaceAppEntryScript("", url, "serve", replacement)).toThrow();
+    expect(() => replaceAppEntryScript(entry + entry, url, "serve", replacement)).toThrow();
     expect(() =>
-      replaceAppEntryScript(entry.replace("</script>", "</script >"), url, "serve", "replacement"),
+      replaceAppEntryScript(entry.replace("</script>", "</script >"), url, "serve", replacement),
     ).toThrow();
     expect(() =>
       replaceAppEntryScript(
         entry + entry.replace("</script>", "</script >"),
         url,
         "serve",
-        "replacement",
+        replacement,
       ),
     ).toThrow();
     expect(() =>
-      replaceAppEntryScript(`${entry}<script src='${url}'></script>`, url, "serve", "replacement"),
+      replaceAppEntryScript(`${entry}<script src='${url}'></script>`, url, "serve", replacement),
     ).toThrow();
   });
 });

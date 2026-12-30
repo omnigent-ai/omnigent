@@ -116,9 +116,11 @@ object NativeBridgeScript {
                 Array.isArray(value) ? value.filter((entry) => typeof entry === "string") : [];
               const info = {
                 currentOrigin: payload.currentOrigin,
+                currentServer: typeof payload.currentServer === "string" ? payload.currentServer : null,
                 managedServers: cleanList(payload.managedServers),
                 recentServers: cleanList(payload.recentServers),
                 canSignOut: payload.canSignOut === true,
+                offersReload: payload.offersReload === true,
               };
               for (const resolve of serverPickerWaiters) { try { resolve(info); } catch (_) {} }
               serverPickerWaiters.clear();
@@ -282,12 +284,13 @@ object NativeBridgeScript {
               if (lastInsets) { try { callback(lastInsets); } catch (_) {} }
               return () => insetCallbacks.delete(callback);
             },
-            getServerPicker() {
+            getServerPicker(request) {
               // Fetch fresh per call (the sidebar picker re-reads on every menu
               // open so a runtime MDM change appears without a reload); native
               // answers each request with an emit, resolving every waiter.
               const pending = new Promise((resolve) => { serverPickerWaiters.add(resolve); });
-              post({ method: "requestServerPicker" });
+              const rendersReload = !!request && request.rendersReload === true;
+              post({ method: "requestServerPicker", rendersReload });
               return pending;
             },
             switchServer(url) {
