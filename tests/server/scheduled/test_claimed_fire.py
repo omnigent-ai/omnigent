@@ -2685,24 +2685,32 @@ async def test_a_reminder_wakes_the_sandbox_its_session_runs_in(store, monkeypat
 
 
 @pytest.mark.parametrize(
-    ("trigger", "unattended"),
+    ("trigger", "resumed"),
     [
-        ("scheduled", True),
-        ("persons_run_now", False),
-        ("agents_run_now", True),
-        ("retried_run_now", True),
+        ("scheduled", False),
+        ("persons_run_now", True),
+        ("agents_run_now", False),
+        ("retried_run_now", False),
     ],
 )
-async def test_only_a_persons_own_run_now_wakes_its_session_as_attended(
-    store, monkeypatch, trigger, unattended
+async def test_only_a_persons_own_run_now_resumes_a_sandbox_that_backs_off(
+    store, db_uri, monkeypatch, trigger, resumed
 ) -> None:
-    """A person waiting on their Run now gets the wake a message of theirs would.
+    """A person waiting on their Run now gets the one resume a message of theirs would.
 
     Nobody waits on a scheduled run, a Run now made with an agent session's scoped
-    credentials, or a retry, so their wakes stay unattended and keep to the backoff.
+    credentials, or a retry, so the relaunch backoff refuses them without a resume.
     """
-    from omnigent.server.routes import sessions
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import (
+        ManagedSandboxConfig,
+        ManagedSandboxDeployment,
+        launch_managed_host,
+    )
+    from omnigent.stores.host_store import HostStore
+    from tests.server.helpers import FakeSandboxLauncher
 
+    _allow_input_policy(monkeypatch)
     claimed = _claim(
         store,
         max_retries=1,
@@ -2714,54 +2722,91 @@ async def test_only_a_persons_own_run_now_wakes_its_session_as_attended(
     )
     sandbox = claimed.lease.run.host_id
     assert sandbox is not None
-    conversations = _ConversationStore()
-    conversations.existing[_CONV_ID] = _FakeConversation(
-        id=_CONV_ID, agent_id=_AGENT_ID, host_id=sandbox, workspace="/sandbox/ws"
+    resumes: list[str] = []
+
+    class _Provider(FakeSandboxLauncher):
+        def resume(self, sandbox_id: str) -> None:
+            resumes.append(sandbox_id)
+            super().resume(sandbox_id)
+
+    hosts = HostStore(db_uri)
+    provider = _Provider(
+        can_resume=True,
+        fail_on_resume=True,
+        # The sandbox's host connects once, when it is first provisioned.
+        on_host_start=lambda start: hosts.upsert_on_connect(
+            start.host_id, start.host_name, RESERVED_USER_LOCAL, managed_token=start.token
+        ),
     )
-    woken: list[bool] = []
-
-    async def connect(*, conv: Any, unattended: bool = False, **_: Any) -> tuple[object, Any]:
-        # Stands in for the runner wake ladder; this test checks only what reaches it.
-        woken.append(unattended)
-        return object(), conv
-
-    monkeypatch.setattr(sessions, "ensure_runner_connected", connect)
-    monkeypatch.setattr(fire_mod, "_send_prompt", AsyncMock())
+    deployment = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            server_url="https://test.example.com",
+            launcher_factory=lambda: provider,
+            token_ttl_s=3600,
+            provider=provider.provider,
+        )
+    )
+    launch = await launch_managed_host(
+        config=deployment, owner=RESERVED_USER_LOCAL, host_store=hosts, host_id=sandbox
+    )
+    hosts.set_offline(sandbox)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.create_conversation(
+        agent_id=claimed.task.agent_id,
+        host_id=sandbox,
+        workspace=launch.workspace,
+        conversation_id=_CONV_ID,
+    )
+    # The session's sandbox has just failed to start.
+    tracker = ManagedLaunchTracker()
+    tracker.begin(_CONV_ID)
+    tracker.fail(_CONV_ID, "the sandbox never connected")
+    registry = HostRegistry()
+    app_state = _wake_app_state(hosts, registry)
+    app_state.sandbox_config, app_state.managed_launches = deployment, tracker
     executor = ClaimedRunExecutor(
         _deps(
             store,
             conversation_store=conversations,
-            host_store=FakeHostStore(
-                {sandbox: _FakeHost(sandbox, "local", sandbox_provider="agent_sandbox")}
-            ),
-            sandbox_config=_managed_sandbox_config(),
-            managed_launches=ManagedLaunchTracker(),
+            host_store=hosts,
+            host_registry=registry,
+            sandbox_config=deployment,
+            managed_launches=tracker,
+            app_state=app_state,
             startup_inputs=FakeStartupInputs(),
         )
     )
-    await executor.fire(claimed.task, claimed.lease)
-    lease = claimed.lease
-    if trigger != "scheduled":
-        key = manual_trigger_key(_CONV_ID if trigger == "agents_run_now" else None)
-        if trigger == "retried_run_now":
-            key = retry_trigger_key(key)
-        now = int(claimed.clock.now())
-        requested = store.request_manual_run(
-            claimed.task, now=now, trigger_key=key, host_id=sandbox
-        )
-        assert requested is not None
-        pending = store.claim_pending_run(requested, now=now, lease_seconds=_LEASE_SECONDS)
-        assert pending is not None
-        lease = StartupLease(
-            store, pending[1], now=claimed.clock.now, lease_seconds=_LEASE_SECONDS
-        )
-        await executor.fire(pending[0], lease)
+    leases = [claimed.lease]
+    try:
+        await asyncio.wait_for(executor.fire(claimed.task, claimed.lease), 10)
+        if trigger != "scheduled":
+            key = manual_trigger_key(_CONV_ID if trigger == "agents_run_now" else None)
+            if trigger == "retried_run_now":
+                key = retry_trigger_key(key)
+            now = int(claimed.clock.now())
+            requested = store.request_manual_run(
+                claimed.task, now=now, trigger_key=key, host_id=sandbox
+            )
+            assert requested is not None
+            pending = store.claim_pending_run(requested, now=now, lease_seconds=_LEASE_SECONDS)
+            assert pending is not None
+            leases.append(
+                StartupLease(
+                    store, pending[1], now=claimed.clock.now, lease_seconds=_LEASE_SECONDS
+                )
+            )
+            await asyncio.wait_for(executor.fire(pending[0], leases[-1]), 10)
+    finally:
+        await _drain_managed_launches()
 
-    run = store.get_run(lease.run.id)
-    assert (run.status, run.conversation_id) == ("succeeded", _CONV_ID)
-    # The scheduled run first, then the Run now when there is one.
-    assert woken == ([True] if trigger == "scheduled" else [True, unattended])
-    # Only that fire skipped the backoff.
+    runs = [store.get_run(lease.run.id) for lease in leases]
+    assert [(run.status, run.error_code) for run in runs] == [("failed", "launch_failed")] * len(
+        leases
+    )
+    # Only the person's Run now reached the provider, and its failure extends the backoff.
+    assert len(resumes) == (1 if resumed else 0)
+    backoff = tracker.unattended_backoff(_CONV_ID)
+    assert backoff is not None and backoff[0].failures == (2 if resumed else 1)
     assert fire_mod._PERSON_WAITING.get() is False
 
 
