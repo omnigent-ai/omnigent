@@ -134,7 +134,7 @@ async def test_a_team_projects_manager_is_placed_only_for_its_owner(db_uri: str)
         (PRINCIPAL, TEAM, None, True),
         (OWNER, None, "owner-generation", True),
         (OWNER, None, "earlier-generation", False),
-        # The owner's request can't see the principal's own registration, so it's refused.
+        # A team host that carries any account registration is refused.
         (PRINCIPAL, TEAM, "principal-generation", False),
     ],
     ids=[
@@ -151,8 +151,8 @@ async def test_placement_checks_the_hosts_own_registration_in_a_bound_request(
     host_generation: str | None,
     placed: bool,
 ) -> None:
-    """The owner's request carries the owner's registration, which a team host is never under:
-    it is checked against the principal's instead."""
+    """In a request bound to the owner's registration, the owner's own host must carry that
+    registration, and a team host must carry no account registration at all."""
     deps = _deps(db_uri, TEAM_HOST, host_user, from_lead=True, generation=host_generation)
     with account_authority_scope(OWNER, "owner-generation"):
         if placed:

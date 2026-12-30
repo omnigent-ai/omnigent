@@ -82,11 +82,7 @@ from sqlalchemy.exc import IntegrityError
 from starlette.datastructures import Headers
 
 from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, UI_MODE_TERMINAL_VALUE
-from omnigent.db.account_authority import (
-    account_authority_scope,
-    account_checks_enabled,
-    account_generation,
-)
+from omnigent.db.account_authority import account_authority_scope, account_checks_enabled
 from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import set_current_session_id
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
@@ -3693,7 +3689,8 @@ def _require_pinned_host(
     """Apply the same authorization to a host already read by its primary key.
 
     Only a caller that resolved a project's verified *team* passes it. *generation* is the
-    owner's registration; a team host is checked against its principal's instead.
+    owner's registration, which the owner's own host must carry. A team host must carry no
+    account registration at all.
     """
     if host is None:
         raise _CannotLaunchScheduledFire(
@@ -3705,7 +3702,7 @@ def _require_pinned_host(
             f"connected host {host_id!r} is not owned by the scheduled task owner",
             error_code="host_not_owned",
         )
-    expected = account_generation(team.principal_id) if team is not None else generation
+    expected = None if team is not None else generation
     if owner is not None and host.account_generation != expected:
         raise _CannotLaunchScheduledFire(
             f"connected host {host_id!r} belongs to a different account registration",

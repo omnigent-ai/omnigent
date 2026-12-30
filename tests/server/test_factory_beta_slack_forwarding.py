@@ -1147,6 +1147,7 @@ async def test_only_the_current_private_watcher_polls(
     [
         ("stalled", "The watcher didn't finish starting."),
         ("other-account", "The Slack link or project is unavailable."),
+        ("legacy-other-linker", "The Slack link or project is unavailable."),
         ("not-ready", "The Slack link or project is unavailable."),
         ("project-owner-off", "The Slack link or project is unavailable."),
     ],
@@ -1165,6 +1166,9 @@ async def test_firing_refuses_what_the_link_reports(manager: Any, fault: str, er
         env.permissions.ensure_user(BOB)
         generation = env.permissions.get_user(BOB).account_generation
         changes, values = {}, {"user_id": BOB, "account_generation": generation}
+    elif fault == "legacy-other-linker":
+        # A link saved before links named their account runs as whoever linked it.
+        changes = {"account_ref": None, "linked_by": BOB}
     elif fault == "stalled":
         changes = {INITIALIZING_FIELD: env.task_id}
         # Past its first hourly fire and the 20-minute timeout.
