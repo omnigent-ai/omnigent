@@ -95,6 +95,23 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("keeps the page mounted when the flag changes, as when the server info arrives", () => {
+  const path = "/c/first";
+  const view = render(tree(path, false));
+  const page = screen.getByTestId("path");
+  fireEvent.click(screen.getByText("Split"));
+  expect(page).toHaveTextContent(path);
+
+  view.rerender(tree(path, true));
+  expect(screen.getByTestId("path")).toBe(page);
+  view.rerender(tree(path, false));
+  expect(screen.getByTestId("path")).toBe(page);
+
+  view.rerender(tree(path, true));
+  fireEvent.click(screen.getByText("Split"));
+  expect(page).toHaveTextContent("/grid/");
+});
+
 it("blocks creation and saved grids in the mobile layout without touching storage", () => {
   const key = "omnigent:session-grids:one:alice";
   const saved = JSON.stringify([
