@@ -91,6 +91,14 @@ emit these input-delivery events.
   runner reported with it. This happens when the runner's human-wait hold runs
   out on messages queued behind an unanswered prompt.
 
+An older input is reported as `skipped_without_native_record` only if the
+runner handed it to the agent before the matched input. If the runner handed
+it over later, or has not handed it over yet, `native_input_settle_deferred`
+(`outcome=handed_over_after_matched_input`) records that it stays queued for
+its own transcript record. An input that has not been handed over is deferred
+once. The next match that jumps over it reports it as skipped. A runner that
+reports no handover order keeps the earlier behaviour.
+
 Skipped inputs also carry a bounded `cause_class`:
 
 - `rejected_before_handoff`: the runner proved the harness never received the input.
