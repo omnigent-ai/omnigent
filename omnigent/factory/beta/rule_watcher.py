@@ -60,11 +60,13 @@ def save_rule(
 ) -> None:
     """Insert *rule* once per source and start its watcher, as Slack's link save does.
 
-    With no *placement*, :func:`saved_watcher` found the stored rule's task, so a retry returns
-    the stored rule. A retry whose earlier start left no task starts the watcher again.
+    With no *placement*, :func:`saved_watcher` found the stored rule's task, so a retry reads
+    it and writes nothing. A retry whose earlier start left no task starts the watcher again.
     """
     rules = ConnectionRuleStore(factory.beta)
     try:
+        if agent is None or placement is None:
+            raise BetaRevisionConflictError(RULE_CHANGED)
         if not rules.put(rule):
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
     except BetaRevisionConflictError:
@@ -76,11 +78,8 @@ def save_rule(
             raise OmnigentError(
                 "This project already has a rule for that source", code=ErrorCode.CONFLICT
             ) from None
-        if placement is None:
+        if agent is None or placement is None:
             return
-    if agent is None or placement is None:
-        # The stored rule was deleted after its watcher's task was found.
-        raise _changed()
     agent_id, mcp_services = agent
     ensure_manager(
         factory,

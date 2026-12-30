@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import uuid
 from dataclasses import replace
 from typing import Any
@@ -19,6 +20,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta import connection_rule_reads
 from omnigent.factory.beta.connection_rules import (
+    RULE_CHANGED,
     ConnectionAccountRef,
     ConnectionRule,
     ConnectionRuleStore,
@@ -148,7 +150,7 @@ def _jira_rule(project: str, **changes: Any) -> ConnectionRule:
 
 @pytest.mark.asyncio
 async def test_the_owner_saves_one_rule_per_source_whose_watcher_runs_beside_the_lead(
-    make: Any,
+    make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, client, project = await rule_project(make)
     factory = app.state.factory
@@ -201,6 +203,36 @@ async def test_the_owner_saves_one_rule_per_source_whose_watcher_runs_beside_the
     [other] = [watcher for watcher in watchers(app) if watcher.id != task.id]
     assert f"repositories/{REPOSITORY_ID}/issues" in task.prompt
     assert f"repositories/{REPOSITORY_ID + 1}/issues" in other.prompt
+
+    # A Delete that lands after a retry found the watcher's task stays done.
+    found = connection_rule_reads.saved_watcher
+    checked, deleted = threading.Event(), threading.Event()
+
+    def found_before_the_delete(runtime: Any, saving: ConnectionRule) -> bool:
+        assert found(runtime, saving)
+        checked.set()
+        assert deleted.wait(10)
+        return True
+
+    monkeypatch.setattr(connection_rule_reads, "saved_watcher", found_before_the_delete)
+    pending = asyncio.create_task(save(client, project, _body()))
+    assert await asyncio.to_thread(checked.wait, 10)
+    removed = await client.delete(_rules(project, rule.id), headers={"X-Forwarded-Email": ALICE})
+    deleted.set()
+    assert removed.status_code == 200, removed.text
+    late = await pending
+    assert (late.status_code, late.json()["error"]["message"]) == (409, RULE_CHANGED)
+    assert [item.id for item in rules.list_by_project(project).items] == [third.json()["id"]]
+    assert [watcher.id for watcher in watchers(app)] == [other.id]
+    # A save after the Delete places and starts the watcher again.
+    monkeypatch.setattr(connection_rule_reads, "saved_watcher", found)
+    fresh = await save(client, project, _body())
+    assert (fresh.status_code, fresh.json().get("id")) == (200, rule.id), fresh.text
+    restored = rules.get(project, rule.id)
+    assert restored is not None and restored.manager_task_id not in (None, task.id)
+    assert sorted(watcher.id for watcher in watchers(app)) == sorted(
+        [restored.manager_task_id, other.id]
+    )
 
 
 @pytest.mark.asyncio
