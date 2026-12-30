@@ -1,7 +1,7 @@
 // A `?prompt=` link must survive the landing composer being remounted or the
 // page reloading right after the link is consumed, as an embedding host can do.
 // Unsent text, typed or linked, must survive a reload too.
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as SandboxModelOptionsModule from "@/hooks/useSandboxModelOptions";
 import type * as HostModule from "@/lib/host";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
@@ -292,6 +292,11 @@ function showFactoryIdeas(): void {
 }
 
 describe("embedded prompt link", () => {
+  // The cards load lazily; loading them once up front keeps each test's wait short.
+  beforeAll(async () => {
+    await import("./newSessionHome/FactoryHomeIdeas");
+  });
+
   // Choosing an idea must not let a host remount restore an older linked prompt.
   it.each([true, false])(
     "replaces the draft and survives a host remount (linked prompt: %s)",
