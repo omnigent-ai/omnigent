@@ -630,7 +630,7 @@ def create_inbox_items_router(
             raise OmnigentError("Inbox item not found", code=ErrorCode.NOT_FOUND)
         await require_access(user_id, session_id, LEVEL_EDIT, permission_store, conversation_store)
         text, kept = _answer_text(item, body)
-        if item.status not in ("unread", "read"):
+        if item.status in ("done", "dismissed"):
             raise OmnigentError("This item is already closed", code=ErrorCode.CONFLICT)
         delivery: Literal["sent", "saved", "unsent"] = "unsent"
         got = text
