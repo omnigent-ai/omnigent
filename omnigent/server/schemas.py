@@ -279,6 +279,8 @@ class SessionLiveMCPServers(BaseModel):
         not answer). ``None`` when ``live`` is true.
     :param detail: Readable explanation for ``"unavailable"``, or ``None``.
     :param servers: The harness's servers; empty unless ``live``.
+    :param agent_servers: The agent's own MCP servers as the session's runner
+        connected them, whatever ``live`` says; a server not yet tried is absent.
     :param partial: ``True`` when ``servers`` lists only some servers, e.g.
         claude-native's disabled ones and those it has already seen enabled; an
         omitted server is then enabled with no known connection state, not unloaded.
@@ -292,6 +294,7 @@ class SessionLiveMCPServers(BaseModel):
     reason: Literal["not_running", "unsupported", "unavailable"] | None = None
     detail: str | None = None
     servers: list[LiveMCPServerStatus] = Field(default_factory=list)
+    agent_servers: list[LiveMCPServerStatus] = Field(default_factory=list)
     partial: bool = False
     can_toggle: bool = False
     reconnect_error: str | None = None
