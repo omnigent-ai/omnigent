@@ -183,6 +183,17 @@ async def test_run_seeds_on_initial_connect() -> None:
     assert opencode.after_ids == [None]
 
 
+async def test_turn_that_ends_before_the_first_connection_is_posted() -> None:
+    """Only history marked before the session opened for prompts counts as already shown."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    old, new = _assistant("msg_old", _text("old answer")), _assistant("msg_new", _text("new"))
+    opencode.message_snapshots = [[old], [old, new]]
+    fwd = _forwarder(server, opencode)
+    assert await fwd.mark_existing_history()
+    await _run(fwd, max_reconnects=0)
+    assert _assistant_texts(server) == ["new"]
+
+
 async def test_run_catches_up_on_reconnect_posts_gap_content() -> None:
     """msg_1 arrives live; msg_2 lands during the drop and is replayed exactly once."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()

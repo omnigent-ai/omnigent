@@ -2441,6 +2441,28 @@ async def _auto_create_opencode_terminal(
         finally:
             await client.aclose()
 
+        forwarder: OpenCodeNativeForwarder | None = None
+        if server_client is not None:
+            forwarder = OpenCodeNativeForwarder(
+                session_id=session_id,
+                opencode_session_id=opencode_session_id,
+                opencode_client=server.client(),
+                server_client=server_client,
+                bridge_dir=bridge_dir,
+                workspace=workspace,
+                # Route OpenCode permission requests through the SAME server-side
+                # policy/approval gate codex-native uses. Without this the
+                # forwarder would fall back to its fail-closed ``reject`` default
+                # and deny every tool; with it, policy decides and an ``ask``
+                # parks a human approval card server-side.
+                policy_evaluator=_build_opencode_policy_evaluator(
+                    server_client=server_client,
+                    conversation_id=session_id,
+                ),
+            )
+            # Bridge state lets prompts in, so tell old history from new before it.
+            await forwarder.mark_existing_history()
+
         # Joined: a cancelled launch must not publish state after its server closes.
         await to_thread_joined(
             write_bridge_state,
@@ -2472,24 +2494,7 @@ async def _auto_create_opencode_terminal(
     # supervisor closes the ``opencode serve`` subprocess when forwarding
     # ends (cancelled on session teardown), mirroring the codex forwarder's
     # ``finally`` — else one server orphans per session.
-    if server_client is not None:
-        forwarder = OpenCodeNativeForwarder(
-            session_id=session_id,
-            opencode_session_id=opencode_session_id,
-            opencode_client=server.client(),
-            server_client=server_client,
-            bridge_dir=bridge_dir,
-            workspace=workspace,
-            # Route OpenCode permission requests through the SAME server-side
-            # policy/approval gate codex-native uses. Without this the
-            # forwarder would fall back to its fail-closed ``reject`` default
-            # and deny every tool; with it, policy decides and an ``ask``
-            # parks a human approval card server-side.
-            policy_evaluator=_build_opencode_policy_evaluator(
-                server_client=server_client,
-                conversation_id=session_id,
-            ),
-        )
+    if forwarder is not None:
         forwarder_task = asyncio.create_task(
             _supervise_opencode_forwarder(session_id, server, forwarder),
             name=f"opencode-forwarder-{session_id}",
