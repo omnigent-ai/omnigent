@@ -25,6 +25,7 @@ All pull requests in a PR tab opened from a chat link steps that same tab to the
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -629,8 +630,46 @@ def test_the_header_refreshes_the_pull_request_from_its_own_button(
 _COMMENT_URL = f"{_PR_URL}#issuecomment-1001"
 
 
+_WATCH_LINK = """link => {
+  const started = performance.now();
+  const log = (window.__moves = []);
+  let mouse = null, last = null, lastHeights = null;
+  document.addEventListener("mousemove", (event) => {
+    mouse = [event.clientX, event.clientY];
+    log.push(["mouse", Math.round(performance.now() - started), ...mouse]);
+  }, true);
+  const name = (node) => node.tagName + "." + String(node.className).slice(0, 50) + "|" + node.textContent.slice(0, 50);
+  const heights = () => {
+    const found = new Map();
+    for (let node = link; node && node !== document.body; node = node.parentElement) {
+      if (node.scrollTop) found.set("scrollTop " + name(node), node.scrollTop);
+      for (let before = node.previousElementSibling; before; before = before.previousElementSibling)
+        found.set(name(before), Math.round(before.getBoundingClientRect().height));
+    }
+    return found;
+  };
+  const sample = () => {
+    const box = link.getBoundingClientRect();
+    const at = [Math.round(box.left), Math.round(box.top), Math.round(box.width), link.isConnected, link.matches(":hover")].join(",");
+    if (at !== last) {
+      const now = heights(), changed = [];
+      if (lastHeights) {
+        for (const [key, value] of now) if (lastHeights.get(key) !== value) changed.push([key, lastHeights.get(key) ?? null, value]);
+        for (const [key, value] of lastHeights) if (!now.has(key)) changed.push([key, value, null]);
+      }
+      const under = mouse && document.elementFromPoint(...mouse);
+      log.push(["link", Math.round(performance.now() - started), at, under && name(under), changed.slice(0, 8)]);
+      last = at; lastHeights = now;
+    }
+    requestAnimationFrame(sample);
+  };
+  sample();
+}"""  # noqa: E501
+
+
+@pytest.mark.parametrize("attempt", range(6))
 def test_a_conversation_comments_time_links_to_the_comment(
-    page: Page, built_spa: None, tmp_path: Path
+    page: Page, built_spa: None, tmp_path: Path, attempt: int
 ) -> None:
     """A comment's time links to it on GitHub, so the browser can copy it or open it."""
     posted = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 2 * 3600))
@@ -653,8 +692,12 @@ def test_a_conversation_comments_time_links_to_the_comment(
         expect(card).to_have_count(1, timeout=60_000)
         link = card.get_by_role("link", name="2h ago")
         expect(link).to_have_attribute("href", _COMMENT_URL)
+        link.evaluate(_WATCH_LINK)
         link.hover()
-        expect(link).to_have_css("text-decoration-line", "underline")
+        page.wait_for_timeout(6_000)
+        for move in page.evaluate("window.__moves"):
+            print("MOVE", attempt, json.dumps(move))
+        expect(link).to_have_css("text-decoration-line", "underline", timeout=1_000)
         card.screenshot(path=str(tmp_path / "comment-time-link.png"))
 
         with page.expect_popup() as popup:
