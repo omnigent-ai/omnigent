@@ -34,11 +34,6 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     description: "Split the main terminal view into several shell panes.",
   },
   {
-    feature: "overview_page",
-    label: "Overview page",
-    description: "A board of every project's sessions, with what is waiting on you first.",
-  },
-  {
     feature: "canvas",
     label: "Canvas",
     description: "A Canvas page with sessions as draggable cards, grouped by project.",
@@ -59,6 +54,11 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     label: "Project home",
     description:
       "Open a project's home page, with its sessions in status columns. An older server may not support it.",
+  },
+  {
+    feature: "overview_page",
+    label: "Overview page",
+    description: "A board of every project's sessions, with what is waiting on you first.",
   },
   {
     feature: "project_repository_creation",

@@ -46,7 +46,6 @@ class Feature(StrEnum):
     PEER_SESSION_MESSAGING = "peer_session_messaging"
     CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
     USAGE_PAGE = "usage_page"
-    OVERVIEW_PAGE = "overview_page"
     HARNESS_INSTALL = "harness_install"
     MCP_DISABLED_SERVERS = "mcp_disabled_servers"
     MCP_DISABLED_SERVERS_CLAUDE = "mcp_disabled_servers_claude"
@@ -83,6 +82,7 @@ class Feature(StrEnum):
     SESSION_OVERVIEW = "session_overview"
     SIDE_CHAT_ANCHORS = "side_chat_anchors"
     PROJECT_KANBAN = "project_kanban"
+    OVERVIEW_PAGE = "overview_page"
     VEGA_LITE_CHARTS = "vega_lite_charts"
     PROJECT_REPOSITORY_CREATION = "project_repository_creation"
     WORKSPACE_DIRECT_ACCESS = "workspace_direct_access"
@@ -522,12 +522,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.11.0",
     ),
     FeatureDefinition(
-        feature=Feature.OVERVIEW_PAGE,
-        description="Web Overview page: every project's sessions on one board",
-        owner="web",
-        review_by_release="0.34.0",
-    ),
-    FeatureDefinition(
         feature=Feature.HARNESS_INSTALL,
         description="Install and configure missing harnesses from the web UI",
         owner="onboarding",
@@ -646,6 +640,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.27.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.OVERVIEW_PAGE,
+        description="Web Overview page: every project's sessions on one board",
+        owner="web",
+        review_by_release="0.34.0",
     ),
     FeatureDefinition(
         feature=Feature.VEGA_LITE_CHARTS,

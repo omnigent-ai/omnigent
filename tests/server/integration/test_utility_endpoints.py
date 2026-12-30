@@ -92,7 +92,6 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     assert data["features"] == {
         "sandbox_profiles": False,
         "usage_page": False,
-        "overview_page": False,
         "harness_install": False,
         "canvas": False,
         "import_review": False,
@@ -110,6 +109,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "session_overview": False,
         "side_chat_anchors": False,
         "project_kanban": True,
+        "overview_page": False,
         "vega_lite_charts": False,
         "project_repository_creation": True,
         "quick_pick_palette": False,
