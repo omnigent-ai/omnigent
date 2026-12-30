@@ -2398,6 +2398,325 @@ async def test_a_blank_space_is_told_apart_from_a_drafted_one(
     assert [event.source for event in events] == ["blank", "blank", "draft"]
 
 
+@pytest.fixture()
+def space_counters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Any:
+    """Capture real OTel SDK counter points emitted by Space routes."""
+    from tests._helpers.otlp import capture_otel_counters
+
+    with capture_otel_counters(monkeypatch) as read:
+        yield read
+
+
+async def test_space_create_sources_are_audited_and_counted(
+    client: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    audit: _AuditRows,
+    space_counters: Any,
+) -> None:
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+
+    runner = token_bound_runner_id(_TOKEN)
+    # 1. Viewer paths: custom prompt, built-in template, blank template, unknown template,
+    #    session rail, omitted legacy API, and spoofed server-only source.
+    for body in (
+        {"name": "Custom", "description": "Track incidents", "source": "new_dialog_custom"},
+        {
+            "name": "Where was I?",
+            "source": "new_dialog_builtin_template",
+            "builtin_template": "where-was-i",
+        },
+        {
+            "name": "Untitled space",
+            "source": "new_dialog_builtin_template",
+            "builtin_template": "blank",
+        },
+        {
+            "name": "Future",
+            "source": "new_dialog_builtin_template",
+            "builtin_template": "future-template-SECRET",
+        },
+        {"name": "Rail", "source": "session_rail"},
+        {"name": "Legacy"},
+        {"name": "Spoofed", "source": "factory_lead", "as_template": True},
+    ):
+        response = await client.post("/v1/spaces", json=body, headers=_as(ALICE))
+        assert response.status_code == 201, response.text
+
+    # 2. Agent paths: regular session (even if client tries to spoof source), Factory Lead,
+    #    subagent under Lead, and side chat on Lead.
+    project_id = "1" * 32
+    normal = stores.conversations.create_conversation(runner_id=runner)
+    lead = stores.conversations.create_conversation(
+        runner_id=runner,
+        project_id=project_id,
+        labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+    )
+    subagent = stores.conversations.create_conversation(
+        runner_id=runner,
+        project_id=project_id,
+        parent_conversation_id=lead.id,
+        labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+    )
+    side_chat = stores.conversations.create_conversation(
+        runner_id=runner,
+        project_id=project_id,
+        labels={
+            PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID,
+            SIDE_CHAT_LABEL_KEY: "1",
+            SIDE_CHAT_SOURCE_LABEL_KEY: lead.id,
+        },
+    )
+    for conv in (normal, lead, side_chat):
+        stores.permissions.grant(ALICE, conv.id, LEVEL_OWNER)
+
+    for conv, body in (
+        (normal, {"name": "From chat", "source": "new_dialog_custom"}),
+        (lead, {"name": "From lead"}),
+        (subagent, {"name": "From subagent"}),
+        (side_chat, {"name": "From side chat"}),
+    ):
+        headers = _as(
+            ALICE, **{ORCHESTRATION_SOURCE_HEADER: conv.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+        )
+        response = await client.post("/v1/spaces", json=body, headers=headers)
+        assert response.status_code == 201, response.text
+
+    # 3. Shared template /use and copy routes.
+    tpl = await client.post(
+        "/v1/spaces", json={"name": "Shared Tpl", "as_template": True}, headers=_as(ALICE)
+    )
+    assert tpl.status_code == 201, tpl.text
+    tpl_id = tpl.json()["id"]
+    rev = await client.post(
+        f"/v1/spaces/{tpl_id}/revisions",
+        json={"html": "<main>Tpl</main>", "sdk_version": 1, "capabilities": []},
+        headers=_as(ALICE),
+    )
+    assert rev.status_code == 201, rev.text
+    pub = await client.post(
+        f"/v1/spaces/{tpl_id}/publish",
+        json={"revision_id": rev.json()["id"], "if_version": None},
+        headers=_as(ALICE),
+    )
+    assert pub.status_code == 200, pub.text
+    template_id = pub.json()["template_id"]
+    used = await client.post(
+        f"/v1/spaces/templates/{template_id}/use", json={"name": "From tpl"}, headers=_as(ALICE)
+    )
+    assert used.status_code == 201, used.text
+    copied = await client.post(
+        f"/v1/spaces/{used.json()['id']}/copy", json={"name": "Copied"}, headers=_as(ALICE)
+    )
+    assert copied.status_code == 201, copied.text
+
+    rows = await audit.settled("copy_space")
+    create_ends = _ends(rows, "create_space")
+    assert [
+        (
+            row["attributes"]["space_caller"],
+            row["attributes"]["space_create_source"],
+            row["attributes"].get("space_builtin_template"),
+            row["attributes"]["space_as_template"],
+        )
+        for row in create_ends
+    ] == [
+        ("viewer", "new_dialog_custom", None, "false"),
+        ("viewer", "new_dialog_builtin_template", "where-was-i", "false"),
+        ("viewer", "new_dialog_builtin_template", "blank", "false"),
+        ("viewer", "new_dialog_builtin_template", "other", "false"),
+        ("viewer", "session_rail", None, "false"),
+        ("viewer", "viewer_api", None, "false"),
+        ("viewer", "viewer_api", None, "true"),
+        ("agent", "session_agent", None, "false"),
+        ("agent", "factory_lead", None, "false"),
+        ("agent", "session_agent", None, "false"),
+        ("agent", "session_agent", None, "false"),
+        ("viewer", "viewer_api", None, "true"),
+    ]
+    [use_end] = _ends(rows, "use_space_template")
+    assert use_end["attributes"]["space_create_source"] == "shared_template"
+    [copy_end] = _ends(rows, "copy_space")
+    assert copy_end["attributes"]["space_create_source"] == "copy"
+
+    created_counts = space_counters("omnigent.spaces.created")
+    assert (
+        created_counts[
+            (("as_template", "false"), ("caller", "viewer"), ("source", "new_dialog_custom"))
+        ]
+        == 1
+    )
+    assert (
+        created_counts[
+            (
+                ("as_template", "false"),
+                ("builtin_template", "where-was-i"),
+                ("caller", "viewer"),
+                ("source", "new_dialog_builtin_template"),
+            )
+        ]
+        == 1
+    )
+    assert (
+        created_counts[
+            (
+                ("as_template", "false"),
+                ("builtin_template", "other"),
+                ("caller", "viewer"),
+                ("source", "new_dialog_builtin_template"),
+            )
+        ]
+        == 1
+    )
+    assert (
+        created_counts[(("as_template", "false"), ("caller", "agent"), ("source", "factory_lead"))]
+        == 1
+    )
+    assert (
+        created_counts[
+            (("as_template", "false"), ("caller", "agent"), ("source", "session_agent"))
+        ]
+        == 3
+    )
+    assert (
+        created_counts[
+            (("as_template", "false"), ("caller", "viewer"), ("source", "shared_template"))
+        ]
+        == 1
+    )
+    assert (
+        created_counts[(("as_template", "false"), ("caller", "viewer"), ("source", "copy"))] == 1
+    )
+
+
+async def test_session_space_link_and_unlink_audit_and_count_transitions_only(
+    client: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    audit: _AuditRows,
+    space_counters: Any,
+) -> None:
+    runner = token_bound_runner_id(_TOKEN)
+    session = stores.conversations.create_conversation(runner_id=runner)
+    stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    space = (await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))).json()
+    url = f"/v1/spaces/{space['id']}/sessions/{session.id}"
+
+    # No-op unlink before any link.
+    assert (await client.put(url, json={"linked": False}, headers=_as(ALICE))).status_code == 200
+    # Real link by viewer.
+    assert (await client.put(url, json={"linked": True}, headers=_as(ALICE))).status_code == 200
+    # Repeated link is a no-op.
+    assert (await client.put(url, json={"linked": True}, headers=_as(ALICE))).status_code == 200
+    # Real unlink by viewer.
+    assert (await client.put(url, json={"linked": False}, headers=_as(ALICE))).status_code == 200
+    # Repeated unlink is a no-op.
+    assert (await client.put(url, json={"linked": False}, headers=_as(ALICE))).status_code == 200
+    # Real link by agent.
+    agent = _as(
+        ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    )
+    assert (await client.put(url, json={"linked": True}, headers=agent)).status_code == 200
+
+    rows = await audit.settled("link_session", ends=6)
+    link_ends = _ends(rows, "link_session")
+    assert [
+        (
+            row["attributes"]["space_caller"],
+            row["attributes"]["space_link_target"],
+            row["attributes"]["space_link_action"],
+            row["attributes"]["space_link_changed"],
+        )
+        for row in link_ends
+    ] == [
+        ("viewer", "session", "unlink", "false"),
+        ("viewer", "session", "link", "true"),
+        ("viewer", "session", "link", "false"),
+        ("viewer", "session", "unlink", "true"),
+        ("viewer", "session", "unlink", "false"),
+        ("agent", "session", "link", "true"),
+    ]
+    assert space_counters("omnigent.spaces.link.changes") == {
+        (("action", "link"), ("caller", "viewer"), ("target", "session")): 1,
+        (("action", "unlink"), ("caller", "viewer"), ("target", "session")): 1,
+        (("action", "link"), ("caller", "agent"), ("target", "session")): 1,
+    }
+
+
+async def test_no_auth_create_attribution_reads_only_the_three_classifier_labels(
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    audit: _AuditRows,
+    space_counters: Any,
+) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+
+    lead = stores.conversations.create_conversation(
+        project_id="2" * 32,
+        labels={
+            PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID,
+            "unrelated.one": "noise-1",
+            "unrelated.two": "noise-2",
+        },
+    )
+    app = _app(
+        stores,
+        tmp_path,
+        auth=UnifiedAuthProvider(source="header", local_single_user=True),
+    )
+    engine = get_or_create_engine(stores.db_uri)
+    label_queries: list[tuple[str, Any]] = []
+
+    def record_label_sql(
+        _conn: Any, _cursor: Any, statement: str, parameters: Any, *_rest: Any
+    ) -> None:
+        if "FROM conversation_labels" in statement:
+            label_queries.append((statement, parameters))
+
+    sa.event.listen(engine, "before_cursor_execute", record_label_sql)
+    try:
+        async for local_client in _client(app):
+            response = await local_client.post(
+                "/v1/spaces",
+                json={"name": "Local lead space"},
+                headers={ORCHESTRATION_SOURCE_HEADER: lead.id},
+            )
+            assert response.status_code == 201, response.text
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_label_sql)
+
+    [row] = _ends(await audit.settled("create_space"), "create_space")
+    assert row["attributes"]["space_caller"] == "agent"
+    assert row["attributes"]["space_create_source"] == "factory_lead"
+    assert space_counters("omnigent.spaces.created") == {
+        (("as_template", "false"), ("caller", "agent"), ("source", "factory_lead")): 1,
+    }
+    expected_keys = {
+        PROJECT_IDENTITY_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    }
+    assert len(label_queries) == 1
+    statement, params = label_queries[0]
+    assert re.search(r'conversation_labels\.[`"]?key[`"]?\s+IN\s*\(', statement), statement
+    bound_values = set(params.values() if isinstance(params, dict) else params)
+    assert expected_keys <= bound_values
+    assert "unrelated.one" not in bound_values and "unrelated.two" not in bound_values
+
+
 def test_an_emitter_failure_is_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
     def broken_emitter(event: object) -> None:
         raise RuntimeError("telemetry is down")

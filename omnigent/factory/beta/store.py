@@ -119,6 +119,7 @@ from omnigent.factory.beta.acceptance import (
     RecountDeliveryBacklogResult,
     TransitionDeliveryResult,
     WatcherCheckpoint,
+    authority_lost,
     checkpoint_reason,
     delivery_key,
     rule_authority_digest,
@@ -483,6 +484,12 @@ class _Pair:
 def claim_kinds() -> list[str]:
     """The registry's claim kinds (those with ``held_by``), in name order."""
     return sorted(name for name, kind in DOC_KINDS.items() if kind.held_by is not None)
+
+
+def held_claim(kind: str) -> str | None:
+    """The claim kind *kind*'s documents hold, or None when they hold none."""
+    claims = (claim for claim in claim_kinds() if _held_by(DOC_KINDS[claim]).kind == kind)
+    return next(claims, None)
 
 
 def paired_kinds() -> frozenset[str]:
@@ -1329,12 +1336,7 @@ class SqlAlchemyBetaFactoryStore:
 
                 def authorizes(stored: dict[str, Any]) -> bool:
                     rule = read_connection_rule(stored)
-                    return (
-                        rule_authority_digest(rule) == current.authority_digest
-                        and rule.desired_state == "active"
-                        and rule.provider == current.provider
-                        and rule.provider_instance == current.provider_instance
-                    )
+                    return rule.desired_state == "active" and authority_lost(rule, current) is None
 
                 if (
                     owner is None
@@ -2060,10 +2062,14 @@ class SqlAlchemyBetaFactoryStore:
         key: str,
         metadata: dict[str, Any],
         *,
-        claim_kind: str,
+        claim_kind: str | None,
         expected_metadata: dict[str, Any] | None = None,
     ) -> bool:
-        """Update an existing holder without changing its channel or recreating it."""
+        """Update an existing document's metadata without recreating it.
+
+        With *claim_kind*, the document holds that claim and keeps its key; None is a plain
+        compare-and-write of a document that holds no claim.
+        """
         return self._update_claim_metadata(
             project_id,
             kind,
@@ -2081,7 +2087,7 @@ class SqlAlchemyBetaFactoryStore:
         key: str,
         metadata: dict[str, Any],
         *,
-        claim_kind: str,
+        claim_kind: str | None,
         expected_metadata: dict[str, Any],
     ) -> bool:
         """Guard deletion, release or roll back metadata without consuming a write token.
@@ -2106,13 +2112,14 @@ class SqlAlchemyBetaFactoryStore:
         key: str,
         metadata: dict[str, Any],
         *,
-        claim_kind: str,
+        claim_kind: str | None,
         expected_metadata: dict[str, Any] | None,
         cleanup: bool,
     ) -> bool:
         if cleanup and not expected_metadata:
             raise BetaStoreError("Claim cleanup requires expected metadata")
-        if _pair(kind, _project(project_id), claim_kind).key_field in metadata or "v" in metadata:
+        key_field = _pair(kind, _project(project_id), claim_kind).key_field if claim_kind else None
+        if (key_field is not None and key_field in metadata) or "v" in metadata:
             raise BetaStoreError("Claim metadata cannot change its key or version")
 
         # A mismatch returns False, not a conflict, so the transaction still commits.
@@ -2216,12 +2223,13 @@ class SqlAlchemyBetaFactoryStore:
         kind: str,
         key: str,
         *,
-        claim_kind: str,
+        claim_kind: str | None,
         expected_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Delete a project's *kind* document and, in the same transaction, the
         workspace-wide *claim_kind* claim its payload names, while that claim still
-        names this document.
+        names this document. With *claim_kind* None, a document that holds no claim is
+        deleted under the same check.
 
         A damaged document is deleted without its claim, which the retention sweep
         then releases. Expected metadata is compared under the document lock before
@@ -2233,12 +2241,15 @@ class SqlAlchemyBetaFactoryStore:
             opened now. Nothing is deleted.
         """
         project = _project(project_id)
-        pair = _pair(kind, project, claim_kind)
-        raw_key = _key(pair.holder, key)
+        if claim_kind is None:
+            _refuse_paired(kind)
+        pair = _pair(kind, project, claim_kind) if claim_kind else None
+        holder = pair.holder if pair is not None else _doc_kind(kind, project)
+        raw_key = _key(holder, key)
         if not self._gate(project):
             return None
         workspace, now = current_workspace_id(), int(self._clock())
-        pk = _doc_pk(workspace, project, pair.holder.code, raw_key)
+        pk = _doc_pk(workspace, project, holder.code, raw_key)
 
         def write(session: Session) -> dict[str, Any] | None:
             current = _locked_payload(session, pk)
@@ -2246,11 +2257,12 @@ class SqlAlchemyBetaFactoryStore:
                 return None
             if _metadata_changed(current, expected_metadata):
                 raise BetaRevisionConflictError("The document changed before deletion")
-            self._release(
-                session, workspace, (project, key), pair, current.get(pair.key_field), now
-            )
+            if pair is not None:
+                self._release(
+                    session, workspace, (project, key), pair, current.get(pair.key_field), now
+                )
             session.execute(delete(SqlBetaFactoryDoc).where(*pk))
-            self._count(session, workspace, project, pair.holder, -1, now)
+            self._count(session, workspace, project, holder, -1, now)
             return current
 
         return self._write("delete_doc_with_claim", write)
