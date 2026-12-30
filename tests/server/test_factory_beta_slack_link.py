@@ -764,6 +764,17 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(make: Any) -> 
     linked = await _link(client, project)
     assert linked.status_code == 200, linked.text
 
+    def stored() -> tuple[Any, ...]:
+        links = app.state.factory.beta.list_docs(project, slack_link.BINDING_KIND, limit=2)
+        return _claim(app), [(doc.key, doc.payload) for doc in links.items]
+
+    # A retry for the linked channel fails the same way and leaves the link and claim alone.
+    before = stored()
+    app.state.factory.factory_team = unreadable
+    with pytest.raises(RuntimeError, match="team lookup failed"):
+        await _link(client, project)
+    assert stored() == before
+
 
 @pytest.mark.asyncio
 async def test_pilot_hook_allows_viewers_but_gates_higher_shares_and_new_links(

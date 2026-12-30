@@ -31,7 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
-from omnigent.entities import Agent, Project, ScheduledTask
+from omnigent.entities import Agent, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.beta.reply_settings import (
     TEAM_POSTS_AS_BOT,
@@ -227,26 +227,22 @@ def _link_page(
     )
 
 
-def require_new_link_allowed(state: Any, project: Project, *, actor: str | None) -> None:
-    """A verified team's new links need no sharing pilot; any other needs its owner's.
+def require_new_link_allowed(
+    state: Any, owner_id: str | None, *, team: FactoryTeam | None, actor: str | None
+) -> None:
+    """A verified *team*'s new links need no sharing pilot; any other needs its owner's.
 
     :raises OmnigentError: ``FORBIDDEN`` when the owner is not in the pilot.
     """
-    if factory_team(state.factory, project) is None:
-        require_factory_sharing_allowed(state, project.user_id, actor=actor)
+    if team is None:
+        require_factory_sharing_allowed(state, owner_id, actor=actor)
 
 
-def new_link_allowed(state: Any, project: Project) -> bool:
-    """Whether :func:`require_new_link_allowed` lets a new link on *project* through.
-
-    For the settings read: a team hook that raises reads as not allowed, not an error.
-    """
+def new_link_allowed(state: Any, owner_id: str | None, *, team: FactoryTeam | None) -> bool:
+    """Whether :func:`require_new_link_allowed` lets a new link through."""
     try:
-        require_new_link_allowed(state, project, actor=None)
+        require_new_link_allowed(state, owner_id, team=team, actor=None)
     except OmnigentError:
-        return False
-    except Exception:
-        _logger.warning("Couldn't read project %s's Factory team", project.id, exc_info=True)
         return False
     return True
 
@@ -843,7 +839,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         if existing is None:
             # Only a new link is refused; a retry for a channel already linked returns it.
             await asyncio.to_thread(
-                require_new_link_allowed, request.app.state, caller.project, actor=caller.user_id
+                require_new_link_allowed,
+                request.app.state,
+                caller.project.user_id,
+                team=team,
+                actor=caller.user_id,
             )
         placement = None
         placement_error = None

@@ -9,6 +9,7 @@ public API reference while Factory is in beta.
 # No ``from __future__ import annotations``: FastAPI must see the routes' dependency
 # annotations, which are local to the router factory, as real objects.
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Annotated, Any
 
@@ -71,6 +72,8 @@ from omnigent.server.routes.projects import shared_project_response
 from omnigent.server.session_sharing import is_reserved_grantee
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
+
+_logger = logging.getLogger(__name__)
 
 #: Default page of ``GET /v1/factory/shared-projects``.
 SHARED_PROJECTS_PAGE = 100
@@ -222,6 +225,7 @@ def _settings_response(
     """The settings response for *project*. Opening its seal may call the key service,
     so routes run this in a thread rather than on the event loop."""
     from omnigent.factory.beta.slack_link import new_link_allowed
+    from omnigent.factory.team import factory_team
 
     view = settings_view(
         factory.settings.snapshot(project),
@@ -231,9 +235,17 @@ def _settings_response(
         owner_handoffs_available=factory.owner_handoffs_enabled(),
     )
     # Whether a new Slack link on the project passes its team or sharing-pilot check.
-    view["slack_connection_available"] = view["beta_available"] and new_link_allowed(
-        app_state, project
-    )
+    view["slack_connection_available"] = False
+    if view["beta_available"]:
+        try:
+            team = factory_team(factory, project)
+        except Exception:
+            # Settings still load; a link attempt reports the failure itself.
+            _logger.warning("Couldn't read project %s's Factory team", project.id, exc_info=True)
+        else:
+            view["slack_connection_available"] = new_link_allowed(
+                app_state, project.user_id, team=team
+            )
     if caller.is_owner:
         view["approval_delegation"] = factory.uses_sql_sharing()
         view["approval_label_filters"] = True
