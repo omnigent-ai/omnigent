@@ -607,7 +607,7 @@ def format_run_time(epoch_seconds: float, timezone: ZoneInfo) -> str:
 # the sent message carries it: the task keeps the prompt its owner wrote, so the
 # automation pages never show it. The chat hides it by exact text, so a change
 # here or to its run-time line also goes in web/src/lib/systemMessage.ts.
-UNATTENDED_RUN_NOTE = (
+_AUTOMATION_NOTE_PREFIX = (
     "<omnigent-automation-context>\n"
     "Note: an Omnigent automation sent this message, and no one is watching this run. "
     "No one can answer questions, approve requests or give input, so work toward the "
@@ -620,28 +620,44 @@ UNATTENDED_RUN_NOTE = (
     "independent work that does not depend on those decisions. If an action is denied or "
     "requires unavailable approval, skip that action and explain the blocker. Continue "
     "independent work and permitted alternatives. Do not change permission settings to "
-    "get past the restriction. If you have the sys_journal tools, start by reading your "
+    "get past the restriction. "
+)
+_JOURNAL_STEPS = (
+    "If you have the sys_journal tools, start by reading your "
     "journal with sys_journal_read; if the session has no plan, write one with "
     "sys_journal_write_plan (one step is fine); and before your final reply, write a "
-    "status for each step you worked on with sys_journal_write_status. Lead your final "
+    "status for each step you worked on with sys_journal_write_status. "
+)
+_AUTOMATION_NOTE_SUFFIX = (
+    "Lead your final "
     "reply with unresolved decisions and assumptions, prioritizing those the user is most "
     "likely to want to change, then summarize what you did and anything you couldn't do.\n"
     "</omnigent-automation-context>"
 )
 
+UNATTENDED_RUN_NOTE = _AUTOMATION_NOTE_PREFIX + _JOURNAL_STEPS + _AUTOMATION_NOTE_SUFFIX
+
+# A trigger check runs every couple of minutes and usually finds nothing, so it keeps
+# no journal. The chat hides this text as the first EARLIER_AUTOMATION_CONTEXT_NOTES.
+TRIGGER_UNATTENDED_RUN_NOTE = _AUTOMATION_NOTE_PREFIX + _AUTOMATION_NOTE_SUFFIX
+
 
 _AUTOMATION_CONTEXT_OPEN = "<omnigent-automation-context>\n"
 
 
-def unattended_run_note(sent_at: float, *, scheduled: bool = False) -> str:
+def unattended_run_note(
+    sent_at: float, *, scheduled: bool = False, trigger_check: bool = False
+) -> str:
     """:data:`UNATTENDED_RUN_NOTE`, opening with the labeled occurrence or send time.
 
     The run time saves the agent a clock lookup; the chat hides this line with the note.
+    A trigger check passes ``trigger_check`` for the variant without the journal steps.
     """
     seconds = int(sent_at)
     run_time = f"{datetime.fromtimestamp(seconds, UTC):%Y-%m-%dT%H:%M:%SZ}"
     label = "Scheduled occurrence time" if scheduled else "Run time"
-    return UNATTENDED_RUN_NOTE.replace(
+    note = TRIGGER_UNATTENDED_RUN_NOTE if trigger_check else UNATTENDED_RUN_NOTE
+    return note.replace(
         _AUTOMATION_CONTEXT_OPEN,
         f"{_AUTOMATION_CONTEXT_OPEN}{label}: {run_time} (Unix time {seconds}).\n",
         1,
@@ -657,11 +673,11 @@ def _scheduled_input_identity() -> dict[str, str]:
     return {"stable_id": uuid.uuid5(uuid.NAMESPACE_URL, key).hex}
 
 
-def _prompt_event(prompt: str) -> SessionEventInput:
+def _prompt_event(prompt: str, *, trigger_check: bool = False) -> SessionEventInput:
     """Build the user-message event that carries a task's prompt to the runner."""
     run = current_scheduled_run()
     at = run.scheduled_at if run is not None else time.time()
-    note = unattended_run_note(at, scheduled=run is not None)
+    note = unattended_run_note(at, scheduled=run is not None, trigger_check=trigger_check)
     text = f"{strip_trigger_header(prompt).rstrip()}\n\n{note}"
     return SessionEventInput(
         type="message",
@@ -676,7 +692,7 @@ def _prompt_event(prompt: str) -> SessionEventInput:
 def _task_event(task: ScheduledTask) -> SessionEventInput:
     """The message a firing sends: a loop's or task's prompt, or a timer's hidden wake."""
     if task.kind != "timer":
-        return _prompt_event(run_prompt_text(task))
+        return _prompt_event(run_prompt_text(task), trigger_check=is_trigger_automation(task))
     if timer_origin(task.name) == "loop":
         # A /loop tick is the prompt itself, shown in the transcript and tagged so
         # the web can label it as the loop's rather than the user's.
@@ -4305,7 +4321,7 @@ def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:
             # No browser preference applies to a fire; keep the server default.
             await deps.startup_inputs.enqueue(
                 conv.id,
-                _prompt_event(run_prompt_text(task)),
+                _prompt_event(run_prompt_text(task), trigger_check=is_trigger_automation(task)),
                 user_id=task.user_id or RESERVED_USER_LOCAL,
                 headers=Headers({BACKGROUND_SESSION_TITLES_HEADER: "on"}),
                 user_authored=False,
