@@ -198,6 +198,9 @@ def _settled_startup(conv: Conversation) -> str | None:
 
 # A new automatic kind is kept until it is added here.
 EXPIRABLE_AUTOMATIC_KINDS = frozenset({"ticket_update", "stuck_tool_call"})
+# How long a refused Factory delivery waits to read a session's failures again after
+# finding none of them automatic, e.g. while only messages people typed fill its queue.
+_FAILED_AUTOMATIC_RESCAN_S = 600.0
 
 
 def automatic_kind(item: ConversationItem, session_id: str | None = None) -> str | None:
@@ -664,13 +667,18 @@ async def deliver_turn_result(
     except FactoryDeliveryCollision:
         raise
     except FactoryDeliveryDeferred as exc:
-        _logger.warning("Factory delivery deferred: %s", exc)
+        _logger.warning("Factory delivery deferred for session %s: %s", conv.id, exc)
         raise
     except OmnigentError as exc:
         if exc.code != ErrorCode.CONFLICT:
             raise
         if factory_delivery:
-            _logger.warning("Factory delivery deferred: %s", exc)
+            _logger.warning("Factory delivery deferred for session %s: %s", conv.id, exc)
+            # Failed notices nobody retries would otherwise refuse every later delivery.
+            try:
+                await inputs._drop_failed_automatic(app, conv.id)
+            except Exception:
+                _logger.exception("Unable to drop failed automatic inputs for session %s", conv.id)
             return None
         # Legacy callers retry by id, including after their text or author changed.
         if await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id) is None:
@@ -719,6 +727,8 @@ class ManagedStartupInputs:
         # Sessions whose capped input waited on a continuation's closure: when to try
         # again and the current back-off, doubling up to a minute.
         self._closed_retries: dict[tuple[int, str], tuple[float, float]] = {}
+        # When a refused Factory delivery may next read each session's failed inputs.
+        self._failed_automatic_rescans: dict[tuple[int, str], float] = {}
         self._catch_up_refusals: dict[tuple[int, str], str | None] = {}
         self._factory_idle: OrderedDict[tuple[int, str], str] = OrderedDict()
         self._factory_idle_loop: asyncio.AbstractEventLoop | None = None
@@ -2001,8 +2011,34 @@ class ManagedStartupInputs:
             _logger.exception("Unable to prepare catch-up for session %s", session_id)
             return False
 
-    async def _expire_automatic(self, app: Any, session_id: str, item: ConversationItem) -> bool:
-        """Count an allowlisted input only after winning its pre-submission drop."""
+    async def _drop_failed_automatic(self, app: Any, session_id: str) -> int:
+        """Drop the session's failed automatic inputs, keeping those people typed.
+
+        Reads at most one queue's worth of failures, and only again after the rescan
+        interval when none of them could be dropped.
+        """
+        key = (current_workspace_id(), session_id)
+        now = time.monotonic()
+        if self._failed_automatic_rescans.get(key, 0.0) > now:
+            return 0
+        self._failed_automatic_rescans[key] = now + _FAILED_AUTOMATIC_RESCAN_S
+        failures = await asyncio.to_thread(
+            self.conversations.list_pending_inputs_by_status,
+            session_id,
+            statuses=("failed",),
+            limit=MAX_PENDING_INPUTS,
+        )
+        dropped = 0
+        for item in failures:
+            dropped += await self._expire_automatic(app, session_id, item, expected="failed")
+        if dropped:
+            self._failed_automatic_rescans.pop(key, None)
+        return dropped
+
+    async def _expire_automatic(
+        self, app: Any, session_id: str, item: ConversationItem, *, expected: str = "in_progress"
+    ) -> bool:
+        """Count an allowlisted unsent or failed input only after winning its drop."""
         if automatic_kind(item, session_id) not in EXPIRABLE_AUTOMATIC_KINDS:
             return False
         counting = _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
@@ -2011,7 +2047,7 @@ class ManagedStartupInputs:
             self.conversations.transition_pending_input,
             session_id,
             item.id,
-            expected="in_progress",
+            expected=expected,
             status=None,
             expired_since=item.created_at if counting else None,
             created_at=item.created_at,
