@@ -462,14 +462,15 @@ def _shell_segments(command: str) -> list[ShellSegment]:
     return [step for step in steps if isinstance(step, ShellSegment)]
 
 
-def _substitution_bodies(command: str) -> list[str] | None:
-    """Return the bodies of *command*'s top-level ``$(...)`` and backtick substitutions.
+def _substitution_bodies(command: str) -> tuple[list[str], bool] | None:
+    """Return top-level substitution bodies before unquoted ``&&`` and whether one occurs.
 
     Single-quoted and here-document text is skipped, so substitutions in an unquoted
     here-document are missed. Returns None for ``||``, ``$'...'``, control flow or
     function definitions, or syntax too complex to bound, since what runs is unknown.
     """
     bodies: list[str] = []
+    seen_and = False
     quote: str | None = None
     parameter_depth = 0
     heredocs: list[_Heredoc] = []
@@ -498,7 +499,7 @@ def _substitution_bodies(command: str) -> list[str] | None:
                 body = command[index + (1 if char == "`" else 2) : (end or 0) - 1]
             if end is None:
                 return None
-            if body is not None:
+            if body is not None and not seen_and:
                 bodies.append(re.sub(r"\\([\\$`])", r"\1", body) if char == "`" else body)
             index = end
         elif char == '"':
@@ -524,6 +525,9 @@ def _substitution_bodies(command: str) -> list[str] | None:
             index = len(command) if end == -1 else end
         elif command.startswith("||", index):
             return None
+        elif command.startswith("&&", index):
+            seen_and = True
+            index += 2
         elif command.startswith("<<<", index):
             index += 3
         elif command.startswith("<<", index):
@@ -542,7 +546,7 @@ def _substitution_bodies(command: str) -> list[str] | None:
             heredocs = []
         else:
             index += 1
-    return bodies
+    return bodies, seen_and
 
 
 def _captured_segments(command: str, depth: int = 0) -> list[ShellSegment]:
@@ -550,8 +554,10 @@ def _captured_segments(command: str, depth: int = 0) -> list[ShellSegment]:
     if depth >= MAX_SHELL_NESTING:
         return []
     found: list[ShellSegment] = []
-    for body in _substitution_bodies(command) or []:
-        if _substitution_bodies(body) is None:
+    bodies, _ = _substitution_bodies(command) or ([], False)
+    for body in bodies:
+        body_scan = _substitution_bodies(body)
+        if body_scan is None or body_scan[1]:
             continue
         found.extend(replace(segment, captured=True) for segment in _shell_segments(body))
         found.extend(_captured_segments(body, depth + 1))
