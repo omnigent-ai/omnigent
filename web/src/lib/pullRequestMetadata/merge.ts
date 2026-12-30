@@ -11,6 +11,7 @@ import {
   type FieldStamp,
   type GroupValidators,
   type PullRequestMetadata,
+  type ReviewDecisionRead,
   type ValidatorGroup,
 } from "./types";
 
@@ -26,6 +27,8 @@ export interface ReadAnswer {
   refresh?: boolean;
   /** When this tab sent the call it answers, on the browser's clock; see the session's host. */
   sentAt?: number;
+  /** A cold fill's review decision, set or cleared only with the reviews it came with. */
+  reviewDecision?: ReviewDecisionRead;
 }
 
 export function emptyEntry(key: CatalogKey, identity: Identity, now: number): CatalogEntry {
@@ -98,6 +101,11 @@ function updateValidators(
   }
 }
 
+function setReviewDecision(entry: CatalogEntry, read: ReviewDecisionRead | undefined): void {
+  if (read) entry.reviewDecision = { ...read };
+  else delete entry.reviewDecision;
+}
+
 /**
  * Merge a read's answer: each field it covers is replaced only when the answer is newer than
  * whatever set it, and `MERGED` only by a refresh. Returns whether anything changed.
@@ -119,6 +127,8 @@ export function applyRead(entry: CatalogEntry, answer: ReadAnswer): boolean {
     applied.add(field);
   }
   if (applied.size === 0) return false;
+  // Reviews read without a decision, as an older host's, leave none to qualify them.
+  if (applied.has("reviews")) setReviewDecision(entry, answer.reviewDecision);
   foundAgain(entry, answer.readAt);
   updateValidators(entry, applied, answer.validators ?? [], answer.readAt);
   return true;
@@ -167,6 +177,7 @@ export function applyWrite(
     entry.data = withField(entry.data, data, field);
     entry.setAt[field] = { readAt, source: "write" };
   }
+  if (written.includes("reviews")) delete entry.reviewDecision;
   foundAgain(entry, readAt);
   for (const group of GROUPS) {
     if (GROUP_FIELDS[group].some((field) => written.includes(field))) {
@@ -183,6 +194,7 @@ export function applyMissing(entry: CatalogEntry, readAt: number): boolean {
   if (entry.status === "missing" && (entry.missingAt ?? 0) >= readAt) return false;
   const { url, repository, number } = entry.data;
   entry.data = { url, repository, number };
+  delete entry.reviewDecision;
   entry.setAt = {};
   entry.validators = {};
   entry.confirmedAt = {};
@@ -217,6 +229,9 @@ export function mergeEntries(stored: CatalogEntry, mine: CatalogEntry): CatalogE
     if (!source) continue;
     merged.data = withField(merged.data, source.data, field);
     merged.setAt[field] = { ...source.setAt[field]! };
+    // The decision goes with the reviews it was read with.
+    if (field === "reviews" && source.reviewDecision)
+      merged.reviewDecision = { ...source.reviewDecision };
   }
   for (const group of GROUPS) {
     const candidates = [mine, stored].filter((side) => {

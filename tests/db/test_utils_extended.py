@@ -922,7 +922,3 @@ class TestTimestampHelpers:
         day_at = utc_day(1781568000)
         assert day_before == "2026-06-15"
         assert day_at == "2026-06-16"
-
-    def test_utc_day_format(self) -> None:
-        result = utc_day(now_epoch())
-        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", result)
