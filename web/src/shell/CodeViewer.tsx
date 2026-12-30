@@ -1396,7 +1396,9 @@ function CodeViewerBody({
                 data-project-document={projectFile.projectId}
                 data-project-file={projectFile.file.id}
               >
-                <ProjectMarkdown linkComponent={ProjectMarkdownLink}>{content}</ProjectMarkdown>
+                <ProjectMarkdown linkComponent={ProjectMarkdownLink} allowLongTokens>
+                  {content}
+                </ProjectMarkdown>
               </div>
             </Suspense>
           ) : undefined
