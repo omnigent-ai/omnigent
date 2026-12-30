@@ -596,15 +596,17 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
     known stdout producers and a stream without redirects or pipes.
     """
     commands: list[tuple[list[str], str | None, str]] = []
-    captured: list[bool] = []
+    captured_create = False
     for segment in segments:
         tokens = _gh_arguments(segment)
         if not tokens or tokens[0] not in {"pr", "api"}:
             continue
+        if segment.captured:
+            captured_create = True
+            continue
         field = _graphql_create_field(tokens)
         projection = (_flag(tokens, "--jq", "-q", last=True) or "").strip()
         commands.append((tokens, field, projection))
-        captured.append(segment.captured)
     output_eligible = not any(field for _, field, _ in commands) or _graphql_output_eligible(
         segments
     )
@@ -625,9 +627,7 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
         field for _, field, projection in commands if field is not None and not projection
     )
     ops: list[ShellPrOp] = []
-    for (tokens, field, projection), was_captured in zip(commands, captured, strict=True):
-        if was_captured:
-            continue
+    for tokens, field, projection in commands:
         parse_result = None
         if field:
             expected_count = (
@@ -656,18 +656,15 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
     from omnigent.runner.git_providers.github_created import created_lookup
     from omnigent.runner.git_providers.github_push import push_operation
 
-    create_capture_flags = [
-        was_captured
-        for (tokens, _, _), was_captured in zip(commands, captured, strict=True)
-        if _creates_pr(tokens) and _command_target(tokens) is None
-    ]
-    if create_capture_flags:
+    immediate_create = any(
+        _creates_pr(tokens) and _command_target(tokens) is None for tokens, _, _ in commands
+    )
+    if captured_create or immediate_create:
         # Captured creates and reads make printed URLs ambiguous; verify them instead.
         ops.append(
             created_lookup(
-                mixed=any(create_capture_flags)
-                or any(not op.tracks or op.content_only for op in ops),
-                metadata_recorded=not all(create_capture_flags),
+                mixed=captured_create or any(not op.tracks or op.content_only for op in ops),
+                metadata_recorded=immediate_create,
                 excluded=explicit_targets,
                 excluded_numbers=frozenset(
                     number
