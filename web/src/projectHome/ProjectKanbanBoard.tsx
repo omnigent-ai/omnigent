@@ -4,6 +4,7 @@
 import {
   createContext,
   Fragment,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
@@ -27,6 +28,7 @@ import {
   CircleAlertIcon,
   CornerDownRightIcon,
   FolderGit2Icon,
+  FolderIcon,
   GitBranchIcon,
   LaptopIcon,
   ListChevronsUpDownIcon,
@@ -56,6 +58,7 @@ import {
   type Conversation,
 } from "@/hooks/useConversations";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
+import { useHasBeenVisible } from "@/hooks/useHasBeenVisible";
 import { useHosts, type Host } from "@/hooks/useHosts";
 import { getSessionState, withUnreadState } from "@/hooks/useSessionState";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -130,6 +133,19 @@ const HostsByIdContext = createContext<ReadonlyMap<string, Host>>(new Map());
 const ArrivedIdsContext = createContext<ReadonlySet<string>>(new Set());
 const ARRIVAL_HIGHLIGHT_MS = 2000;
 
+/** What a waiting session asks, and how many more of its prompts wait. */
+export interface WaitingPrompt {
+  text: string;
+  more: number;
+}
+const NO_WAITING_PROMPTS: ReadonlyMap<string, WaitingPrompt> = new Map();
+// What cards need from their board; the Overview's also show their project and what they ask.
+const CardOptionsContext = createContext<{
+  overview: boolean;
+  projectNameOf: (conversation: Conversation) => string | null;
+  waitingPrompts: ReadonlyMap<string, WaitingPrompt>;
+}>({ overview: false, projectNameOf: () => null, waitingPrompts: NO_WAITING_PROMPTS });
+
 /** Ids of sessions created since the board first loaded, each for a moment. */
 function useArrivedIds(rows: readonly Conversation[], loaded: boolean): ReadonlySet<string> {
   const known = useRef<Set<string> | null>(null);
@@ -197,15 +213,10 @@ export function ProjectKanbanBoard({
   overlayClearance?: string;
 }) {
   const viewerId = useViewerId();
-  const isMobile = useIsMobileViewport();
   const { data: projects } = useProjects();
   const projectId = useProjectNameResolution(projectName, projects)?.id ?? null;
   const query = useProjectSessions(projectName, true);
   const loaded = useOptionalLoadedConversations();
-  // Read marks, drafts and project mutes live outside the query cache; re-render when they change.
-  useUnseenTick();
-  useSessionDraftIds();
-  useMutedProjects();
   const rows = useMemo(
     () =>
       projectBoardRows(
@@ -216,13 +227,85 @@ export function ProjectKanbanBoard({
       ),
     [query.data, loaded, projectId, projectName, viewerId],
   );
+  const projectNameOf = useCallback(() => projectName, [projectName]);
+  return (
+    <KanbanBoard
+      rows={rows}
+      label={`${projectName} kanban board`}
+      status={query.isPending ? "pending" : query.isError ? "error" : "ready"}
+      loadErrorLabel="Couldn’t load this project’s sessions."
+      onRetry={() => void query.refetch()}
+      paging={query}
+      searchQuery={searchQuery}
+      projectNameOf={projectNameOf}
+      quickViewHref={quickViewHref}
+      selectedSessionId={selectedSessionId}
+      onCloseQuickView={onCloseQuickView}
+      overlayClearance={overlayClearance}
+    />
+  );
+}
+
+/**
+ * The status board over `rows`: lanes, cards, drag between Unread and Done, and Load more. A
+ * project's board and the Overview share it; `overview` turns on the cross-project extras.
+ */
+export function KanbanBoard({
+  rows,
+  label,
+  status,
+  loadErrorLabel,
+  onRetry,
+  paging,
+  searchQuery = "",
+  projectNameOf,
+  overview = false,
+  waitingPrompts = NO_WAITING_PROMPTS,
+  quickViewHref,
+  selectedSessionId = null,
+  onCloseQuickView,
+  overlayClearance,
+}: {
+  rows: readonly Conversation[];
+  /** The board's accessible name. */
+  label: string;
+  status: "pending" | "error" | "ready";
+  loadErrorLabel: string;
+  onRetry: () => void;
+  paging: { hasNextPage: boolean; isFetchingNextPage: boolean; fetchNextPage: () => unknown };
+  /** Shows only cards with a session whose title or id contains it. */
+  searchQuery?: string;
+  /** The name of the project a session is filed in. */
+  projectNameOf: (conversation: Conversation) => string | null;
+  /** The board spans projects: cards name theirs, and lanes are ordered for catching up. */
+  overview?: boolean;
+  /** What each waiting session asks, by session id. */
+  waitingPrompts?: ReadonlyMap<string, WaitingPrompt>;
+  /** Where each card's quick-view button links; without it, cards have none. */
+  quickViewHref?: (conversationId: string) => string;
+  /** The session open in quick view, marked on its card. */
+  selectedSessionId?: string | null;
+  /** Closes quick view, e.g. when its session is deleted or archived from its card. */
+  onCloseQuickView?: () => void;
+  /** Room below each lane's last card, so it can scroll clear of an overlay such as the composer. */
+  overlayClearance?: string;
+}) {
+  const isMobile = useIsMobileViewport();
+  // Read marks, drafts and project mutes live outside the query cache; re-render when they change.
+  useUnseenTick();
+  useSessionDraftIds();
+  useMutedProjects();
   const nestedCards = useProjectKanbanNestedCardsPreference();
-  const columns = kanbanColumns(rows, columnOf, { nestedCards });
-  const arrivedIds = useArrivedIds(rows, query.isSuccess);
+  const columns = kanbanColumns(rows, columnOf, { nestedCards, overview });
+  const arrivedIds = useArrivedIds(rows, status === "ready");
   const { data: hosts } = useHosts({ includeSandbox: true });
   const hostsById = useMemo(
     () => new Map((hosts ?? []).map((host) => [host.host_id, host] as const)),
     [hosts],
+  );
+  const cardOptions = useMemo(
+    () => ({ overview, projectNameOf, waitingPrompts }),
+    [overview, projectNameOf, waitingPrompts],
   );
 
   const [dragged, setDragged] = useState<KanbanCard | null>(null);
@@ -232,18 +315,18 @@ export function ProjectKanbanBoard({
     useSensor(TouchSensor, { activationConstraint: { delay: 250, tolerance: 8 } }),
   );
 
-  if (query.isPending) {
+  if (status === "pending") {
     return (
       <div className="flex flex-1 justify-center py-10">
         <Spinner className="size-5 text-muted-foreground" aria-label="Loading sessions" />
       </div>
     );
   }
-  if (query.isError) {
+  if (status === "error") {
     return (
       <div role="alert" className="flex flex-1 flex-col items-center gap-3 p-6">
-        <p className="text-muted-foreground">Couldn’t load this project’s sessions.</p>
-        <Button variant="outline" size="sm" onClick={() => void query.refetch()}>
+        <p className="text-muted-foreground">{loadErrorLabel}</p>
+        <Button variant="outline" size="sm" onClick={onRetry}>
           Try again
         </Button>
       </div>
@@ -257,7 +340,6 @@ export function ProjectKanbanBoard({
     <KanbanColumn
       key={column}
       inTab={inTab}
-      projectName={projectName}
       column={column}
       cards={visibleCards.get(column)!}
       emptyLabel={searchQuery.trim() ? "No matching sessions" : "No sessions"}
@@ -273,62 +355,64 @@ export function ProjectKanbanBoard({
   return (
     <HostsByIdContext.Provider value={hostsById}>
       <ArrivedIdsContext.Provider value={arrivedIds}>
-        <DndContext
-          sensors={sensors}
-          onDragStart={({ active }) => setDragged(active.data.current?.card ?? null)}
-          onDragCancel={() => setDragged(null)}
-          onDragEnd={({ over }) => {
-            const card = dragged;
-            setDragged(null);
-            dragEndedAt.current = Date.now();
-            const target = over?.data.current?.column as StatusBucket | undefined;
-            if (!card || !target) return;
-            const action = kanbanDropAction(card, target);
-            if (action === "mark_read") markCardRead(card);
-            else if (action === "mark_unread") markCardUnread(card);
-          }}
-        >
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <div
-              role="region"
-              aria-label={`${projectName} kanban board`}
-              data-testid="project-kanban-board"
-              className={
-                isMobile
-                  ? "flex min-h-0 flex-1 flex-col"
-                  : "flex min-h-0 flex-1 justify-center-safe gap-3 overflow-x-auto overflow-y-hidden px-[calc(0.5rem-1px)] pt-1 pb-4"
-              }
-            >
-              {isMobile ? (
-                <KanbanLaneTabs
-                  cardCounts={
-                    new Map(
-                      KANBAN_COLUMNS.map((column) => [column, visibleCards.get(column)!.length]),
-                    )
-                  }
-                  renderLane={(column) => renderColumn(column, true)}
-                />
-              ) : (
-                KANBAN_COLUMNS.map((column) => renderColumn(column))
+        <CardOptionsContext.Provider value={cardOptions}>
+          <DndContext
+            sensors={sensors}
+            onDragStart={({ active }) => setDragged(active.data.current?.card ?? null)}
+            onDragCancel={() => setDragged(null)}
+            onDragEnd={({ over }) => {
+              const card = dragged;
+              setDragged(null);
+              dragEndedAt.current = Date.now();
+              const target = over?.data.current?.column as StatusBucket | undefined;
+              if (!card || !target) return;
+              const action = kanbanDropAction(card, target);
+              if (action === "mark_read") markCardRead(card);
+              else if (action === "mark_unread") markCardUnread(card);
+            }}
+          >
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              <div
+                role="region"
+                aria-label={label}
+                data-testid="project-kanban-board"
+                className={
+                  isMobile
+                    ? "flex min-h-0 flex-1 flex-col"
+                    : "flex min-h-0 flex-1 justify-center-safe gap-3 overflow-x-auto overflow-y-hidden px-[calc(0.5rem-1px)] pt-1 pb-4"
+                }
+              >
+                {isMobile ? (
+                  <KanbanLaneTabs
+                    cardCounts={
+                      new Map(
+                        KANBAN_COLUMNS.map((column) => [column, visibleCards.get(column)!.length]),
+                      )
+                    }
+                    renderLane={(column) => renderColumn(column, true)}
+                  />
+                ) : (
+                  KANBAN_COLUMNS.map((column) => renderColumn(column))
+                )}
+              </div>
+              {paging.hasNextPage && (
+                <div className="flex shrink-0 justify-center pb-4">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={paging.isFetchingNextPage}
+                    onClick={() => void paging.fetchNextPage()}
+                  >
+                    {paging.isFetchingNextPage ? "Loading…" : "Load more sessions"}
+                  </Button>
+                </div>
               )}
             </div>
-            {query.hasNextPage && (
-              <div className="flex shrink-0 justify-center pb-4">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={query.isFetchingNextPage}
-                  onClick={() => void query.fetchNextPage()}
-                >
-                  {query.isFetchingNextPage ? "Loading…" : "Load more sessions"}
-                </Button>
-              </div>
-            )}
-          </div>
-          <DragOverlay dropAnimation={null}>
-            {dragged && <KanbanCardBody card={dragged} className="w-64 rotate-1 shadow-xl" />}
-          </DragOverlay>
-        </DndContext>
+            <DragOverlay dropAnimation={null}>
+              {dragged && <KanbanCardBody card={dragged} className="w-64 rotate-1 shadow-xl" />}
+            </DragOverlay>
+          </DndContext>
+        </CardOptionsContext.Provider>
       </ArrivedIdsContext.Provider>
     </HostsByIdContext.Provider>
   );
@@ -363,7 +447,6 @@ export function KanbanLaneTabs({
 
 function KanbanColumn({
   inTab = false,
-  projectName,
   column,
   cards,
   emptyLabel,
@@ -376,7 +459,6 @@ function KanbanColumn({
 }: {
   /** Fills a lane tab, whose trigger already names it, instead of sitting beside the other lanes. */
   inTab?: boolean;
-  projectName: string;
   column: StatusBucket;
   cards: KanbanCard[];
   emptyLabel: string;
@@ -434,7 +516,6 @@ function KanbanColumn({
           <li key={card.conversation.id}>
             <DraggableKanbanCard
               card={card}
-              projectName={projectName}
               hideAwaitingTag={column === "Needs attention"}
               suppressClick={suppressClick}
               quickViewHref={quickViewHref?.(card.conversation.id)}
@@ -453,7 +534,6 @@ function KanbanColumn({
 
 function DraggableKanbanCard({
   card,
-  projectName,
   hideAwaitingTag,
   suppressClick,
   quickViewHref,
@@ -461,7 +541,6 @@ function DraggableKanbanCard({
   onCloseQuickView,
 }: {
   card: KanbanCard;
-  projectName: string;
   hideAwaitingTag: boolean;
   suppressClick: () => boolean;
   quickViewHref?: string;
@@ -504,7 +583,6 @@ function DraggableKanbanCard({
         <SessionActionsProvider>
           <KanbanCardMenu
             card={card}
-            projectName={projectName}
             alwaysShown={menuAlwaysShown}
             onLeave={selected ? onCloseQuickView : undefined}
           />
@@ -542,12 +620,10 @@ function DraggableKanbanCard({
 /** The card's actions menu: the sidebar row's actions that change the board. */
 function KanbanCardMenu({
   card,
-  projectName,
   alwaysShown,
   onLeave,
 }: {
   card: KanbanCard;
-  projectName: string;
   /** Shows the trigger without waiting for the card's hover. */
   alwaysShown: boolean;
   /** Called right before the session is deleted, archived, or left. */
@@ -556,6 +632,7 @@ function KanbanCardMenu({
   const { conversation } = card;
   const viewerId = useViewerId();
   const serverInfo = useServerInfo();
+  const projectName = useContext(CardOptionsContext).projectNameOf(conversation);
   const moveToProject = useMoveToProject();
   const runnerOnline = useSessionRunnerOnline(conversation.id);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -634,7 +711,7 @@ function KanbanCardMenu({
  * The opening sentences of the session's last model response. Refetched once
  * per finished turn; a running turn keeps showing the previous response.
  */
-function useLastResponsePreview(conversation: Conversation): string | undefined {
+function useLastResponsePreview(conversation: Conversation, wanted: boolean): string | undefined {
   // Keep the reply already shown when a refetch fails or finds none.
   const lastShownRef = useRef<string | null>(null);
   // Completion can leave updated_at untouched (whole-second timestamps), so
@@ -643,6 +720,7 @@ function useLastResponsePreview(conversation: Conversation): string | undefined 
   const { data } = useQuery({
     queryKey: ["kanban-last-response", conversation.id, conversation.updated_at, running],
     queryFn: async () => (await fetchPreviousAssistantMessage(conversation.id)) ?? null,
+    enabled: wanted,
     staleTime: Infinity,
     placeholderData: keepPreviousData,
   });
@@ -673,13 +751,18 @@ export function KanbanCardBody({
   className?: string;
 }) {
   const { conversation, members } = card;
+  const { overview, projectNameOf, waitingPrompts } = useContext(CardOptionsContext);
   useMutedProjects();
   const state = withUnreadState(
     getSessionState(conversation),
     showsUnreadFor(conversation, isUnseen(conversation)),
   );
   const nestedCount = members.length - 1;
-  const responsePreview = useLastResponsePreview(conversation);
+  const waitingPrompt = members.map(({ id }) => waitingPrompts.get(id)).find(Boolean);
+  // The Overview can hold hundreds of cards, so each reads its reply once it's on screen.
+  const [bodyRef, seen] = useHasBeenVisible<HTMLDivElement>(overview);
+  const responsePreview = useLastResponsePreview(conversation, seen && !waitingPrompt);
+  const projectName = overview ? projectNameOf(conversation) : null;
   const show = useOptionalSidebarShow();
   const hostsById = useContext(HostsByIdContext);
   const arrived = useContext(ArrivedIdsContext).has(conversation.id);
@@ -715,7 +798,9 @@ export function KanbanCardBody({
       ),
     },
   ];
-  if (nestedCount > 0) {
+  if (card.runCount !== undefined) {
+    metaParts.push({ key: "runs", value: `${card.runCount} runs` });
+  } else if (nestedCount > 0) {
     metaParts.push({ key: "nested", icon: ListChevronsUpDownIcon, value: `${nestedCount} nested` });
   }
   if (card.familyHeadLabel !== undefined) {
@@ -741,10 +826,12 @@ export function KanbanCardBody({
       ),
     });
   }
+  if (projectName) metaParts.push({ key: "project", icon: FolderIcon, value: projectName });
   if (repo !== null) metaParts.push({ key: "repo", icon: FolderGit2Icon, value: repo });
   if (branch !== null) metaParts.push({ key: "branch", icon: GitBranchIcon, value: branch });
   return (
     <div
+      ref={bodyRef}
       className={cn(
         "flex flex-col gap-1.5 rounded-xl border border-border bg-card p-3 text-ui text-foreground shadow-[0_3px_5px_-3px_rgb(var(--ui-shadow-neutral-rgb)/0.1),0_6px_20px_-14px_rgb(var(--ui-shadow-neutral-rgb)/0.12)] transition-[color,background-color,box-shadow] duration-700",
         arrived && "border-primary/60 ring-2 ring-primary/20",
@@ -776,10 +863,17 @@ export function KanbanCardBody({
       </div>
       {/* Always two lines tall, so every card keeps one shape. */}
       <div className="h-[2lh] text-sm text-muted-foreground">
-        {responsePreview && (
-          <p data-testid="kanban-card-response" className="line-clamp-2">
-            {responsePreview}
+        {waitingPrompt ? (
+          <p data-testid="kanban-card-prompt" className="line-clamp-2">
+            {waitingPrompt.text}
+            {waitingPrompt.more > 0 && ` +${waitingPrompt.more} more`}
           </p>
+        ) : (
+          responsePreview && (
+            <p data-testid="kanban-card-response" className="line-clamp-2">
+              {responsePreview}
+            </p>
+          )
         )}
       </div>
       <div

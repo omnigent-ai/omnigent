@@ -7,20 +7,24 @@ describe("sidebarNavCommands", () => {
     const navigate = vi.fn();
     const all = sidebarNavCommands(
       {
+        overview: { enabled: true, to: "/overview" },
         canvas: { enabled: true, to: "/canvas?c=main" },
         usage: { enabled: true, to: "/usage" },
       },
       navigate,
     );
-    expect(all.map((command) => command.label)).toEqual(["Go to Canvas", "Go to Usage"]);
-    all[0]!.run();
-    expect(navigate).toHaveBeenLastCalledWith("/canvas?c=main");
-    all[1]!.run();
-    expect(navigate).toHaveBeenLastCalledWith("/usage");
+    expect(all.map((command) => command.label)).toEqual([
+      "Go to Overview",
+      "Go to Canvas",
+      "Go to Usage",
+    ]);
+    all.forEach((command) => command.run());
+    expect(navigate.mock.calls).toEqual([["/overview"], ["/canvas?c=main"], ["/usage"]]);
 
     expect(
       sidebarNavCommands(
         {
+          overview: { enabled: false, to: "/overview" },
           canvas: { enabled: false, to: "/canvas" },
           usage: { enabled: false, to: "/usage" },
         },

@@ -1835,6 +1835,22 @@ describe("Sidebar session list", () => {
     expect(screen.queryByTestId("canvas-nav")).toBeNull();
   });
 
+  it("renders the Overview nav row after Inbox and highlights it on its page", () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/overview", undefined, {
+      ...FALLBACK_SERVER_INFO,
+      features: { overview_page: true },
+    });
+    const overview = screen.getByTestId("overview-nav");
+    expect(overview).toHaveAttribute("href", "/overview");
+    expect(overview).toHaveAttribute("aria-current", "page");
+    expect(
+      screen.getByTestId("inbox-button").compareDocumentPosition(overview) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(screen.getByTestId("new-chat-button")).not.toHaveClass("bg-[var(--sidebar-active)]");
+  });
+
   it("renders and highlights the Canvas nav row without lighting New session", () => {
     mockConversations(THREE_TYPE_CONVERSATIONS);
     renderSidebar(true, "/canvas", undefined, {

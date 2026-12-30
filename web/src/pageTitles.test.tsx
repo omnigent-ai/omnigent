@@ -11,6 +11,7 @@ import { ApprovePage } from "@/pages/ApprovePage";
 import { InboxPage } from "@/pages/InboxPage";
 import { LoginPage } from "@/pages/LoginPage";
 import { MainSessionPage } from "@/pages/MainSessionPage";
+import { OverviewPage } from "@/pages/OverviewPage";
 import { NotFoundPage } from "@/pages/NotFoundPage";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import { RegisterPage } from "@/pages/RegisterPage";
@@ -29,6 +30,7 @@ vi.mock("@/lib/analytics", () => ({
 
 const PAGES: { path: string; route: string; Page: ComponentType; title: string }[] = [
   { path: "/inbox", route: "/inbox", Page: InboxPage, title: "Inbox" },
+  { path: "/overview", route: "/overview", Page: OverviewPage, title: "Overview" },
   { path: "/main", route: "/main", Page: MainSessionPage, title: "Main session" },
   { path: "/tasks", route: "/tasks", Page: TasksPage, title: "Automations" },
   { path: "/workflows", route: "/workflows", Page: WorkflowsPage, title: "Workflows" },

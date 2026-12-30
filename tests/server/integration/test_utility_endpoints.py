@@ -92,6 +92,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     assert data["features"] == {
         "sandbox_profiles": False,
         "usage_page": False,
+        "overview_page": False,
         "harness_install": False,
         "canvas": False,
         "import_review": False,
