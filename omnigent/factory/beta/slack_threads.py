@@ -24,6 +24,7 @@ from omnigent.factory.beta.slack_reply import record_reply_outcome, reserve_repl
 from omnigent.factory.beta.store import CLAIM_HOLDER_KEY, WORKSPACE_SCOPE, BetaStoreError
 from omnigent.factory.managed_tasks import SLACK
 from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.signoffs import label_values
 from omnigent.factory.stages import project_stages
 from omnigent.factory.team import FactoryTeam, factory_team
 from omnigent.factory.ticket_store import parse_id
@@ -132,7 +133,7 @@ def open_thread_ticket(
     )
     if ticket is None:
         return None
-    value = next((label["value"] for label in ticket.labels if label["key"] == THREAD_LABEL), "")
+    value = label_values(ticket.labels).get(THREAD_LABEL, "")
     try:
         same = parse_permalink(value) == (thread.channel_id, thread.thread_ts)
     except OmnigentError:
@@ -205,7 +206,7 @@ def slot_tool(call: BetaToolCall) -> str:
     ticket = call.runtime.tickets.get_ticket(call.project.id, ticket_id) if ticket_id else None
     if ticket is None:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
-    value = next((label["value"] for label in ticket.labels if label["key"] == THREAD_LABEL), "")
+    value = label_values(ticket.labels).get(THREAD_LABEL, "")
     destination = resolve_thread(call.runtime, call.project, value)
     if not destination.reply.allow_lead_reply:
         raise BetaStoreError(REPLIES_OFF)
