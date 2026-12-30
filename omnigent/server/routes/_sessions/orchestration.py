@@ -2674,6 +2674,13 @@ async def _persist_relay_reported_model(
 # Estimates kept per session. 200 × (32-hex id + 6-decimal float) stays near 12 KB of
 # JSON, far below the 64 KB usage column, so they never fail the authoritative write.
 _MAX_SUBAGENT_COSTS = 200
+# The token counts a native report's growth is logged with (see TurnTokens).
+_REPORTED_TOKEN_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
 _CONVERSATION_ID_RE = re.compile(r"[0-9a-f]{32}")
 
 
@@ -2966,15 +2973,19 @@ def _persist_native_cumulative_usage(
     # Non-negative by the monotonic clamp above; ``max(0.0, ...)`` keeps the
     # daily rollup from ever being clawed back even if that invariant changes.
     # One transaction for the usage and the daily rollup: one commit per report.
-    _set_usage_and_record_daily_cost(
-        session_id, conv, current, max(0.0, new_cost - old_cost), conversation_store
+    # Cost-only reports (claude-native, kiro-native) carry no token counts. Token growth
+    # is read under the write lock: overlapping identical reports must not both log it.
+    report_tokens = has_tokens and conv is not None and bool(conv.project_id)
+    growth = _set_usage_and_record_daily_cost(
+        session_id,
+        conv,
+        current,
+        max(0.0, new_cost - old_cost),
+        conversation_store,
+        growth_keys=_REPORTED_TOKEN_KEYS if report_tokens else (),
     )
     # After the write, as for cost: a rolled-back report is resent from the same baseline.
-    # Cost-only reports (claude-native, kiro-native) carry no token counts.
-    if has_tokens and conv is not None:
-        growth = {
-            key: max(0, int(current.get(key, 0) or 0) - old_tokens[key]) for key in old_tokens
-        }
+    if report_tokens and conv is not None:
         notify_token_usage(
             conv,
             TurnTokens(

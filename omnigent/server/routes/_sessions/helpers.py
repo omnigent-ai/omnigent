@@ -2831,7 +2831,9 @@ def _set_usage_and_record_daily_cost(
     usage: dict[str, Any],
     delta_usd: float,
     conversation_store: ConversationStore,
-) -> None:
+    *,
+    growth_keys: Sequence[str] = (),
+) -> dict[str, int]:
     """
     Persist a session's usage and add its cost growth to the owner's daily rollup.
 
@@ -2848,21 +2850,24 @@ def _set_usage_and_record_daily_cost(
     :param delta_usd: The report's cost growth in USD; ``<= 0`` records no
         daily cost (the usage is still written).
     :param conversation_store: Store for the owner lookup and the write.
+    :param growth_keys: Token keys whose growth over the stored row to return.
+    :returns: ``set_session_usage``'s growth for *growth_keys*.
     """
     priced = conv is not None and delta_usd > 0
     owner = _daily_cost_owner(conv, conversation_store) if priced else None
     if owner is None:
-        conversation_store.set_session_usage(session_id, usage)
+        growth = conversation_store.set_session_usage(session_id, usage, growth_keys=growth_keys)
     else:
         from omnigent.db.account_authority import target_account_scope
         from omnigent.db.utils import now_epoch
         from omnigent.stores.conversation_store import DailyCostDelta
 
         with target_account_scope(owner.user_id, owner.generation):
-            conversation_store.set_session_usage(
+            growth = conversation_store.set_session_usage(
                 session_id,
                 usage,
                 daily_cost=DailyCostDelta(owner.user_id, _utc_day(now_epoch()), delta_usd),
+                growth_keys=growth_keys,
             )
     if priced:
         from omnigent.server.session_hooks import notify_cost_delta
@@ -2871,6 +2876,7 @@ def _set_usage_and_record_daily_cost(
         # so notifying it too would count its growth twice. Also for sessions without an owner
         # grant, such as a single-user server's.
         notify_cost_delta(conv, owner.user_id if owner is not None else None, delta_usd)
+    return growth
 
 
 HIDE_COST_ENV_VAR = "OMNIGENT_HIDE_COST"

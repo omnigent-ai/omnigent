@@ -490,11 +490,17 @@ async def test_native_usage_reports_log_token_growth_only_when_they_carry_tokens
     caplog.clear()
     later = {"model": "example-model", "cumulative_output_tokens": 150}
     later.update(cumulative_input_tokens=3000, cumulative_cache_read_input_tokens=1000)
+    baseline = conversations.get_conversation(session_id)
     _persist_native_cumulative_usage(session_id, later, conversations)
-    # A repeated report adds no tokens, and a cost-only one (as claude-native sends) has none.
+    # A repeated report adds no tokens, even one that overlapped and read the same baseline.
     _persist_native_cumulative_usage(session_id, later, conversations)
+    with monkeypatch.context() as overlap:
+        overlap.setattr(conversations, "get_conversation", lambda _session_id: baseline)
+        _persist_native_cumulative_usage(session_id, later, conversations)
+    # A cost-only report (as claude-native sends) has none.
     _persist_native_cumulative_usage(session_id, {"cumulative_cost_usd": 1.0}, conversations)
     assert session_hooks.flush_session_hooks()
+    assert conversations.get_conversation(session_id).session_usage["input_tokens"] == 2000
     root_session_id = conversations.get_conversation(session_id).root_conversation_id
     ids = {"project_id": conversations.get_conversation(session_id).project_id}
     ids.update(root_session_id=root_session_id, identity_id=identity_id)
