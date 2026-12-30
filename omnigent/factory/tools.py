@@ -491,11 +491,14 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
         ),
     }
 
-    from omnigent.factory.beta.mandates import open_proposals_for_agent
+    if call.factory.may_be_enabled():
+        from omnigent.factory.beta.mandates import open_proposals_for_agent
 
-    result["open_mandate_proposals"] = await to_thread_joined(
-        open_proposals_for_agent, call.factory, project.id, call.conversation.id
-    )
+        result["open_mandate_proposals"] = await to_thread_joined(
+            open_proposals_for_agent, call.factory, project.id, call.conversation.id
+        )
+    else:
+        result["open_mandate_proposals"] = []
     rules = project_work_rules(settings)
     result["work_rules"] = rules.api_document()
     if rules.error:

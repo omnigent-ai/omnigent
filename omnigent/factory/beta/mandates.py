@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from omnigent.db.db_models import current_workspace_id
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.proposal_order import proposal_order, replaced_among
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import PAGE_MAX, BetaCapError, BetaStoreError, Doc
@@ -73,8 +74,11 @@ def proposal_view(doc: Doc) -> dict[str, Any]:
 
 
 def _readable_proposals(runtime: "FactoryRuntime", project_id: str) -> list[Doc]:
-    # The cap is below a page, so this reads every waiting proposal.
-    page = runtime.beta.list_docs(project_id, "mandate_proposal", limit=PAGE_MAX)
+    cap = DOC_KINDS["mandate_proposal"].cap
+    # list_docs reads one extra physical row for its continuation cursor.
+    page = runtime.beta.list_docs(project_id, "mandate_proposal", limit=cap)
+    if page.next_cursor is not None:
+        raise BetaStoreError("Mandate proposal count exceeds its cap")
     return [doc for doc in page.items if _proposal_text(doc) is not None]
 
 
@@ -82,13 +86,11 @@ def open_proposals_for_agent(
     runtime: "FactoryRuntime", project_id: str, session_id: str
 ) -> list[dict[str, Any]] | None:
     """Expose waiting proposals without sharing their text or source sessions."""
-    if (
-        not runtime.may_be_enabled()
-        or not runtime.beta_ready()
-        or not runtime.beta_open(project_id)
-    ):
+    if not runtime.may_be_enabled() or not runtime.beta_ready():
         return []
     try:
+        if not runtime.beta_open(project_id):
+            return []
         docs = _readable_proposals(runtime, project_id)
     except _BEST_EFFORT_ERRORS:
         _log.warning("Could not read open mandate proposals", exc_info=True)
