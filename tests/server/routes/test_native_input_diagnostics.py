@@ -490,6 +490,8 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
     real_asyncio = asyncio
     fire_expiry = asyncio.Event()
     registered_delays: list[float] = []
+    receipt_time = [pending_inputs._now()]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: receipt_time[0])
 
     class ReceiptClock:
         def __getattr__(self, name):
@@ -498,6 +500,7 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
         async def sleep(self, delay):
             registered_delays.append(delay)
             await fire_expiry.wait()
+            receipt_time[0] += delay
 
     monkeypatch.setattr(startup_inputs, "asyncio", ReceiptClock())
     logger = logging.getLogger("owned-expiry-sse")

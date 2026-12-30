@@ -2191,7 +2191,7 @@ class ManagedStartupInputs:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
         await asyncio.sleep(_RECEIPT_TIMEOUT_S)
         while (
-            held_ago := pending_inputs.seconds_since_delivery_held(session_id, pending_id)
+            held_ago := pending_inputs.seconds_since_receipt_renewed(session_id, pending_id)
         ) is not None and held_ago < _RECEIPT_TIMEOUT_S:
             await asyncio.sleep(_RECEIPT_TIMEOUT_S - held_ago)
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
