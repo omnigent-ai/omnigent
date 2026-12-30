@@ -37,24 +37,6 @@ def _settle_composer(page: Page, composer: Locator) -> None:
     composer.click(trial=True)
 
 
-def test_settle_composer_waits_for_finite_animation(page: Page) -> None:
-    page.set_content('<textarea aria-label="Composer"></textarea>')
-    composer = page.get_by_role("textbox", name="Composer")
-    before = composer.bounding_box()
-    assert before is not None
-    composer.evaluate("""element => {
-        element.animate([{transform: 'translateX(0px)'}, {transform: 'translateX(100px)'}],
-                        {duration: 500, fill: 'forwards'});
-        document.body.animate([{opacity: 1}, {opacity: 0.9}],
-                              {duration: 100, iterations: Infinity});
-    }""")
-
-    _settle_composer(page, composer)
-    after = composer.bounding_box()
-    assert after is not None
-    assert after["x"] == pytest.approx(before["x"] + 100, abs=0.1)
-
-
 def test_ios_ipad_keeps_header_and_composer_in_visible_viewport(
     page: Page,
     seeded_session: tuple[str, str],

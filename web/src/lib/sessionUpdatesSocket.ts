@@ -172,6 +172,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private unsubscribeRecovered: (() => void) | null = null;
   // When the current socket opened; null until its handshake completes.
   private openedAt: number | null = null;
+  // The page's 429 count when the current dial started, to see a refusal during its handshake.
+  private refusalsAtDial = 0;
   // Set when the pending reconnect timer was scheduled on the hidden cadence.
   private hiddenRetryPending = false;
   // Set once the pending reconnect has waited for a rate-limit window that
@@ -362,6 +364,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
 
   private connect(): void {
     this.openedAt = null;
+    this.refusalsAtDial = rateLimitRefusalCount();
     const projectId = this.routedProjectId;
     let ws: WebSocket;
     try {
@@ -529,7 +532,13 @@ export class SessionUpdatesSocket implements UpdatesTransport {
    */
   private scheduleReconnect(afterHealthyConnection = false): void {
     if (!this.started || this.reconnectTimer !== null) return;
-    if (this.routedProjectId !== null && this.openedAt === null) this.failedProjectOpens += 1;
+    // Browsers hide an upgrade's 429: a handshake refused for rate limiting keeps the
+    // project route and waits out the window (see nextReconnectDelay).
+    const failedOpen = this.openedAt === null;
+    // Only a 429 noted during this dial marks the failure as a refusal.
+    const refusedByLimit = failedOpen && rateLimitRefusalCount() !== this.refusalsAtDial;
+    if (this.routedProjectId !== null && failedOpen && !refusedByLimit)
+      this.failedProjectOpens += 1;
     this.failedAttempts += 1;
     const hidden = !afterHealthyConnection && isPageHidden();
     this.hiddenRetryPending = hidden;

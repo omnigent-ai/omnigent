@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from omnigent.db.db_models import workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import project_settings
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING
@@ -26,7 +27,14 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.role_agents import native_copy_id
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.factory.tools import TOOLS, FactoryTools, _Call, _set_stages, parse_tool_arguments
+from omnigent.factory.tools import (
+    TOOLS,
+    FactoryTools,
+    _Call,
+    _project,
+    _set_stages,
+    parse_tool_arguments,
+)
 from omnigent.harnesses.claude_native.bridge import (
     _TOOL_RELAY_FILE,
     _read_json_file,
@@ -188,6 +196,119 @@ async def test_tool_names_fit_native_harnesses_and_leave_owner_actions_out() -> 
             assert "project-specific instructions" in text.lower(), tool.name
 
 
+@pytest.mark.parametrize("grant_count", [100, 101])
+async def test_gateway_owner_read_uses_one_bounded_select(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    grant_count: int,
+) -> None:
+    """A returned-row limit alone must not leave the owner's input scan unbounded."""
+    import sqlalchemy as sa
+    from fastapi import Request
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.server.mcp_policy_adapter import McpPolicyAdapter
+
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    session_id, _ = _session_of(agent)
+    app = client._transport.app
+    for index in range(grant_count - 1):
+        app.state.permission_store.grant(f"reader-{index:03}@example.test", session_id, LEVEL_READ)
+    store = app.state.factory.conversation_store
+    source = store.get_conversation(session_id)
+    assert source is not None
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b'{"method":"tools/list"}'}
+
+    request = Request(
+        {
+            "type": "http",
+            "app": app,
+            "headers": [(key.lower(), value) for key, value in httpx.Headers(agent).raw],
+        },
+        receive=receive,
+    )
+    adapter = McpPolicyAdapter(
+        store,
+        app.state.agent_store,
+        None,
+        app.state.permission_store,
+    )
+    bounds: list[tuple[int, int]] = []
+
+    def record_bound(_connection, _cursor, statement, parameters, *_args):
+        if "FROM session_permissions" in statement and "deleted_at" in statement:
+            limit_index = statement[: statement.index("LIMIT ? OFFSET ?")].count("?")
+            bounds.append(tuple(parameters[limit_index : limit_index + 2]))
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record_bound)
+    try:
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            if grant_count > 100:
+                with pytest.raises(OmnigentError, match="within the grant limit") as refused:
+                    await adapter._authorize_factory(request, source, ALICE)
+                assert refused.value.code == ErrorCode.FORBIDDEN
+            else:
+                context = await adapter._authorize_factory(request, source, ALICE)
+                assert context.tool_error is None
+                assert request.state.factory_credential_owner == ALICE
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_bound)
+
+    selects = [sql for sql in statements if sql.lstrip().startswith("SELECT")]
+    owner_reads = [sql for sql in selects if "FROM session_permissions" in sql]
+    assert len(owner_reads) == 1, statements
+    assert "FROM (SELECT session_permissions.user_id AS user_id" in owner_reads[0]
+    assert "ORDER BY session_permissions.user_id" in owner_reads[0]
+    assert "LIMIT ? OFFSET ?" in owner_reads[0]
+    assert "CASE" not in owner_reads[0]
+    assert bounds == [(101, 0)]
+    if grant_count > 100:
+        assert len(selects) == 1, statements
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/factory/mcp", f"/v1/mcp/{FACTORY_MCP_SERVICE}"])
+async def test_gateway_denies_a_child_when_its_root_exceeds_the_owner_grant_limit(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    endpoint: str,
+) -> None:
+    """Both MCP routes must refuse oversized root grants before a child can write."""
+    from tests._helpers.statements import is_write_statement
+
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    parent = _agent_in(db_uri, project_id)
+    root_id, _ = _session_of(parent)
+    child = _agent_in(db_uri, project_id, parent_session_id=root_id, sub_agent_name="worker")
+    permissions = client._transport.app.state.permission_store
+    for index in range(100):
+        permissions.grant(f"reader-{index:03}@example.test", root_id, LEVEL_READ)
+
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        response = await _rpc(
+            client,
+            child,
+            "tools/call",
+            {"name": "ticket_create", "arguments": {"title": "Must be refused"}},
+            endpoint=endpoint,
+        )
+    assert response.status_code == 403, response.text
+    assert response.json() == {
+        "error": {
+            "code": "forbidden",
+            "message": "The session owner cannot be resolved within the grant limit",
+        },
+    }
+    assert not any(map(is_write_statement, statements)), statements
+
+
 @pytest.mark.parametrize(
     ("features", "factory_on"),
     [("", True), ("factory", False)],
@@ -220,6 +341,7 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
             ("file_view", {"file_id": "0" * 32}),
             ("file_comments", {"action": "list", "file_id": "0" * 32}),
             ("home_space_set", {"space_id": "overview_1"}),
+            ("home_space_suggest", {"space_id": "overview_1"}),
         ):
             called = await _rpc(
                 client, agent, "tools/call", {"name": name, "arguments": arguments}
@@ -260,11 +382,120 @@ async def test_a_gateway_mounted_with_factory_off_still_refuses_every_call(
     assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
 
 
+@pytest.mark.parametrize(
+    "availability", ["beta-not-ready", "read-error", "gate-refresh-error", "overflow"]
+)
+async def test_project_get_preserves_mandate_when_proposals_are_unavailable(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    availability: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proposal reads preserve the mandate and add no queries while beta storage is closed."""
+    import sqlalchemy as sa
+
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    headers = _agent_in(db_uri, project_id)
+    app = client._transport.app
+    app.state.factory.settings.update(
+        project_id, actor_user_id=ALICE, changes={"mandate": "Ship the release."}
+    )
+    if availability == "overflow":
+        from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+        from omnigent.db.utils import get_or_create_engine
+        from omnigent.factory.beta.kinds import DOC_KINDS
+
+        spec = DOC_KINDS["mandate_proposal"]
+        # Direct rows model storage that no longer satisfies the write cap.
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.insert(SqlBetaFactoryDoc),
+                [
+                    {
+                        "project_id": project_id,
+                        "kind": spec.code,
+                        "doc_key": uuid.uuid4().hex.encode(),
+                        "payload": {"v": 1, "text": "Ship weekly."},
+                        "updated_at": int(time.time()),
+                    }
+                    for _ in range(spec.cap + 1)
+                ],
+            )
+        failed, result = await _call(client, headers, "project_get")
+        assert not failed, result
+        assert result["mandate"] == "Ship the release."
+        assert result["open_mandate_proposals"] is None
+        return
+    if availability == "gate-refresh-error":
+        from omnigent.db.utils import get_or_create_engine
+        from omnigent.factory.runtime import BETA_GATE_TTL_SECONDS
+
+        factory = app.state.factory
+        session_id, _ = _session_of(headers)
+        conversation = factory.conversation_store.get_conversation(session_id)
+        assert conversation is not None
+        caller = FactoryTools(factory)._caller(conversation, {"run_as": ALICE})
+        arguments = parse_tool_arguments("project_get", {})
+        assert arguments is not None
+        assert factory.beta_open(project_id)
+        expired = factory._monotonic() + BETA_GATE_TTL_SECONDS
+        monkeypatch.setattr(factory, "_monotonic", lambda: expired)
+
+        def gate_unavailable(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            if re.search(r"\bprojects\b", statement):
+                raise sa.exc.OperationalError(statement, None, RuntimeError("Storage unavailable"))
+
+        engine = get_or_create_engine(db_uri)
+        sa.event.listen(engine, "before_cursor_execute", gate_unavailable)
+        try:
+            result = await _project(_Call(factory, caller, conversation, None), arguments)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", gate_unavailable)
+        assert result["mandate"] == "Ship the release."
+        assert result["open_mandate_proposals"] is None
+        return
+    if availability == "read-error":
+
+        def unavailable(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            if "beta_factory_docs" in statement:
+                raise sa.exc.OperationalError(statement, None, RuntimeError("Storage unavailable"))
+
+        engine = app.state.factory.beta._engine
+        sa.event.listen(engine, "before_cursor_execute", unavailable)
+        try:
+            failed, result = await _call(client, headers, "project_get")
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", unavailable)
+        assert not failed, result
+        assert result["mandate"] == "Ship the release."
+        assert result["open_mandate_proposals"] is None
+        return
+    app.state.factory_beta_ready = lambda: False
+    failed, result = await _call(client, headers, "project_get")
+    assert not failed, result
+    assert result["mandate"] == "Ship the release."
+    assert result["open_mandate_proposals"] == []
+
+    factory = app.state.factory
+    session_id, _ = _session_of(headers)
+    conversation = factory.conversation_store.get_conversation(session_id)
+    assert conversation is not None
+    caller = FactoryTools(factory)._caller(conversation, {"run_as": ALICE})
+    arguments = parse_tool_arguments("project_get", {})
+    assert arguments is not None
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        await _project(_Call(factory, caller, conversation, None), arguments)
+    assert statements == []
+
+
 async def test_tools_call_the_board_in_process_as_the_session(
     client_for: Any,  # noqa: F811
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Guard MCP discovery, caller identity and ticket round trips through the real board."""
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
@@ -322,6 +553,8 @@ async def test_tools_call_the_board_in_process_as_the_session(
         "slack_thread_reply_slot",
         "slack_thread_reply_record",
         "line_stats_record",
+        "work_rules_get",
+        "work_rules_set",
         "kpis_get",
         "kpi_values_get",
         "spend_attribution_get",
@@ -330,6 +563,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
         "project_telemetry",
         "memory_read",
         "memory_write",
+        "memory_edit",
         "memory_delete",
         "memory_list",
         "memory_search",
@@ -394,6 +628,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
         "title",
         "description",
         "stage_id",
+        "priority",
         "labels",
         "related_ids",
         "external_ref",
@@ -646,6 +881,7 @@ async def test_write_tools_return_a_receipt_without_the_ticket_body(
         assert {"id", "position"} <= result["comment"].keys(), result
     failed, full = await _call(client, agent, "ticket_get", ticket_id=receipt["id"])
     assert not failed and full["description"] == body, full
+    assert "ticket_url" not in receipt and "ticket_url" not in full
     # Update receipts expose routing from the write without returning the question text.
     if tool == "ticket_update":
         if "add_labels" in arguments:
@@ -653,6 +889,72 @@ async def test_write_tools_return_a_receipt_without_the_ticket_body(
             assert receipt["ask"] == {key: full["ask"][key] for key in ("reason", "responders")}
         else:
             assert receipt["ask"] is None
+
+
+@pytest.mark.parametrize("workspace", [0, 123])
+async def test_runner_completes_authorized_factory_ticket_link(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    workspace: int,
+) -> None:
+    """The real MCP boundary supplies workspace coordinates; the runner builds the link."""
+    with workspace_scope(workspace):
+        client = client_for("factory")
+        _with_tools(client, db_uri)
+        project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+        agent = _agent_in(db_uri, project_id)
+        failed, ticket = await _call(client, agent, "ticket_create", title="Linked ticket")
+        assert not failed, ticket
+        failed, coordinates = await _call(client, agent, "ticket_get_url", ticket_id=ticket["id"])
+        assert not failed and coordinates == {
+            "ticket_url": None,
+            "workspace_id": workspace,
+            "project_id": project_id,
+            "number": ticket["number"],
+        }
+        if workspace:
+            failed, injected = await _call(
+                client, agent, "ticket_get_url", ticket_id=ticket["id"], workspace_id=workspace
+            )
+            assert failed, injected
+        session_id, token = _session_of(agent)
+        spec = AgentSpec(
+            spec_version=1,
+            name="links",
+            mcp_servers=[MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry")],
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(
+                app=client._transport.app, root_path="/api/2.0/omnigent"
+            ),
+            base_url="https://accounts.cloud.databricks.com/api/2.0/omnigent",
+            headers={**HEADERS, RUNNER_TUNNEL_TOKEN_HEADER: token},
+        ) as runner:
+            for _ in range(2):
+                result = json.loads(
+                    await ProxyMcpManager(session_id, runner).call_tool(
+                        spec, f"{FACTORY_MCP_SERVICE}__ticket_get_url", {"ticket_id": ticket["id"]}
+                    )
+                )
+                expected = (
+                    f"https://accounts.cloud.databricks.com/omnigent/projects/{project_id}/T-{ticket['number']}?o={workspace}"
+                    if workspace
+                    else None
+                )
+                assert result == {"ticket_url": expected}
+            # Revoking Factory authority must take effect even with a warm browser-base cache.
+            disabled = await client.put(
+                f"/v1/projects/{project_id}/factory",
+                json={"enabled": False},
+                headers=HEADERS,
+            )
+            assert disabled.status_code == 200, disabled.text
+            assert disabled.json()["enabled"] is False
+            with pytest.raises(RuntimeError, match="403 Forbidden"):
+                await ProxyMcpManager(session_id, runner).call_tool(
+                    spec, f"{FACTORY_MCP_SERVICE}__ticket_get_url", {"ticket_id": ticket["id"]}
+                )
+            assert runner.headers[RUNNER_TUNNEL_TOKEN_HEADER] == token
 
 
 @pytest.mark.parametrize(
@@ -770,6 +1072,7 @@ async def test_tools_use_session_authority_independently_of_the_askers_grant(
         "ticket_search": {"query": "Plan"},
         "ticket_summary": {},
         "ticket_get": {"ticket_id": ticket["id"]},
+        "ticket_get_url": {"ticket_id": ticket["id"]},
         "ticket_events": {"ticket_id": ticket["id"]},
         "ticket_sessions": {"ticket_id": ticket["id"]},
         "ticket_related": {"ticket_id": ticket["id"], "limit": 1},
@@ -1557,6 +1860,81 @@ async def test_restart_preserves_work_and_owner_before_archiving(
         ]
         assert record.event_name == "factory_role_session_start_failed"
         assert getattr(record, "session_id", None) is None
+
+
+async def test_restarted_role_takes_its_source_place_beside_its_workers(restart_case) -> None:
+    """The replacement joins the role's family, so no worker stands for it in the project."""
+    from omnigent.server.session_families import project_families
+
+    async with restart_case() as case:
+        source = case.store.get_conversation(case.source)
+        worker = case.store.create_conversation(
+            title="Worker",
+            project_id=source.project_id,
+            labels={CREATED_BY_SESSION_LABEL_KEY: case.source},
+        )
+        case.store.add_new_sibling(case.source, worker.id, user_id=ALICE)
+        case.app.state.permission_store.grant(ALICE, worker.id, LEVEL_OWNER)
+
+        failed, result = await case.replace()
+
+        assert not failed, result
+        old = case.store.get_conversation(case.source)
+        successor = case.store.get_conversation(result["session_id"])
+        assert old.archived and successor.family_id == old.family_id == case.source
+        rows = [case.store.get_conversation(worker.id), successor]
+        _, families = project_families(case.store, None, rows, None)
+        assert families[worker.id].representative_id == successor.id
+        # The head moves and pins its family by the same rule; a worker can't.
+        moves = [
+            await case.client.patch(
+                f"/v1/sessions/{session_id}",
+                json={"project_id": source.project_id},
+                headers=HEADERS,
+            )
+            for session_id in (worker.id, successor.id)
+        ]
+        assert [response.status_code for response in moves] == [409, 200], moves[0].text
+        pinned = await case.client.patch(
+            f"/v1/sessions/{successor.id}",
+            json={"labels": {"omnigent.pinned": "1721760000000"}},
+            headers=HEADERS,
+        )
+        assert pinned.status_code == 200, pinned.text
+        assert pinned.json()["family"]["pinned"] is True
+
+
+async def test_restart_completes_when_the_replacement_cannot_join_the_family(
+    restart_case,
+) -> None:
+    """The replacement keeps the work and lists on its own; the worker marks the role's family."""
+    from omnigent.server.session_families import project_families
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+
+    async with restart_case() as case:
+        source = case.store.get_conversation(case.source)
+        # A family full of active workers has no room to admit the replacement.
+        workers = [
+            case.store.create_conversation(
+                title="Worker",
+                project_id=source.project_id,
+                labels={CREATED_BY_SESSION_LABEL_KEY: case.source},
+            )
+            for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1)
+        ]
+        for worker in workers:
+            case.store.add_new_sibling(case.source, worker.id, user_id=ALICE)
+        failed, result = await case.replace()
+
+        assert not failed, result
+        successor = case.store.get_conversation(result["session_id"])
+        assert case.store.get_conversation(case.source).archived
+        assert successor.family_id is None
+        rows = [case.store.get_conversation(worker.id) for worker in workers]
+        _, families = project_families(case.store, None, rows, None)
+        (family,) = {info.representative_id: info for info in families.values()}.values()
+        assert family.representative_id in {worker.id for worker in workers}
+        assert family.role_created is True
 
 
 @pytest.mark.parametrize(
@@ -2920,3 +3298,62 @@ async def test_clients_cant_set_or_clear_a_sessions_cap(
         )
         assert created.status_code == 201, created.text
         assert _cap_label(db_uri, created.json()["id"]) is None
+
+
+async def test_priority_tools_round_trip_and_order(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """Guard MCP validation and priority retention through compact write receipts and reads."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project)
+    rows = []
+    for fields in ({}, {"priority": 1}, {"priority": 4}, {"priority": 0}):
+        failed, receipt = await _call(client, agent, "ticket_create", title="Queue", **fields)
+        assert not failed, receipt
+        failed, row = await _call(client, agent, "ticket_get", ticket_id=receipt["id"])
+        assert not failed and row["priority"] == fields.get("priority", 0), row
+        rows.append(row)
+    ticket_id = rows[1]["id"]
+    for fields, expected in (
+        ({"title": "Renamed"}, 1),
+        ({"priority": 2}, 2),
+        ({"priority": 0}, 0),
+    ):
+        failed, result = await _call(client, agent, "ticket_update", ticket_id=ticket_id, **fields)
+        assert not failed, result
+        failed, row = await _call(client, agent, "ticket_get", ticket_id=ticket_id)
+        assert not failed and row["priority"] == expected, row
+    for invalid in (-1, 5):
+        for tool, fields in (
+            ("ticket_create", {"title": "Invalid"}),
+            ("ticket_update", {"ticket_id": ticket_id}),
+        ):
+            failed, error = await _call(client, agent, tool, priority=invalid, **fields)
+            assert failed and error.startswith("Invalid arguments"), error
+    failed, error = await _call(client, agent, "ticket_list", order="priority")
+    assert failed and "stage_id" in error, error
+    failed, error = await _call(
+        client, agent, "ticket_list", stage_id=rows[0]["stage_id"], order="priority", owner=""
+    )
+    assert failed, error
+    failed, page = await _call(
+        client, agent, "ticket_list", order="priority", stage_id=rows[0]["stage_id"], limit=2
+    )
+    assert not failed and [row["priority"] for row in page["data"]] == [4, 0], page
+    cursor = page["next_cursor"]
+    failed, page = await _call(
+        client,
+        agent,
+        "ticket_list",
+        order="priority",
+        stage_id=rows[0]["stage_id"],
+        limit=2,
+        after=cursor,
+    )
+    assert not failed and [row["priority"] for row in page["data"]] == [0, 0], page
+    assert page["next_cursor"] is None
+    failed, error = await _call(client, agent, "ticket_list", after=cursor)
+    assert failed and "cursor" in error, error
