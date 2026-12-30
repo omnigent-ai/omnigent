@@ -468,8 +468,12 @@ async def test_an_edit_handles_at_most_the_cap_and_logs_the_rest(
         _live_session(db_uri, project_id, harness=None, session_id=f"f{index:031x}")
     if provider == "fails":
         # A provider that can't read the text still costs its work, so the cap holds.
+        identity_reads = 0
+
         def unavailable(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            nonlocal identity_reads
             if "FROM project_identities" in statement:
+                identity_reads += 1
                 raise sa.exc.OperationalError(statement, None, RuntimeError("Storage unavailable"))
 
         app.state.factory.settings.update(
@@ -485,6 +489,7 @@ async def test_an_edit_handles_at_most_the_cap_and_logs_the_rest(
                 await _settle()
         finally:
             sa.event.remove(engine, "before_cursor_execute", unavailable)
+        assert 0 < identity_reads <= MAX_SESSIONS_PER_EDIT
         assert _pushed(requests) == []
         past_cap = f"{5 + _UNLABELLED_PAST_CAP} matching session(s)"
         assert any(past_cap in record.getMessage() for record in caplog.records)

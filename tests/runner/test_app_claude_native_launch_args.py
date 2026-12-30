@@ -1930,7 +1930,7 @@ async def test_auto_create_claude_terminal_logs_stage_timings(
     from tests.runner.helpers import make_test_terminal_instance
 
     session_id = "conv_timed_launch"
-    for state in ("_latest", "_given", "_pending"):
+    for state in ("_latest", "_latest_update", "_given", "_pending"):
         monkeypatch.setattr(instructions, state, {})
     monkeypatch.setattr(instructions, "_retired", set())
     instructions.remember_given_instructions(session_id, "A")

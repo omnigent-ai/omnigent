@@ -143,6 +143,7 @@ async def test_reconnect_init_clears_only_on_a_successful_read(
     from omnigent.runner import session_instructions as runner_instructions
 
     monkeypatch.setattr(runner_instructions, "_latest", {"conv_instr": "Earlier text."})
+    monkeypatch.setattr(runner_instructions, "_latest_update", {})
     earlier_skills = frozenset({"setup-project"})
     monkeypatch.setattr(runner_instructions, "_latest_skills", {"conv_instr": earlier_skills})
     for answer in answers:
@@ -473,6 +474,7 @@ async def test_transient_store_read_grid(register, monkeypatch, tmp_path, persis
     monkeypatch.setattr(session_instructions, "_clock", lambda: state.now, raising=False)
     monkeypatch.setattr(session_instructions, "_pause", pause, raising=False)
     monkeypatch.setattr(runner_instructions, "_latest", {"conv_instr": "Cached instructions."})
+    monkeypatch.setattr(runner_instructions, "_latest_update", {})
     register(read)
     try:
         payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
@@ -523,6 +525,7 @@ async def test_slow_uncached_read_keeps_its_slot_until_complete(register, monkey
         return "Slow instructions."
 
     monkeypatch.setattr(runner_instructions, "_latest", {})
+    monkeypatch.setattr(runner_instructions, "_latest_update", {})
     register(read)
     slots = asyncio.Semaphore(1)
     payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
