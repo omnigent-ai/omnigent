@@ -408,6 +408,10 @@ class ServerInfoResponse(BaseModel):
     # ``{"agent_sandbox": "Keep your laptop signed in."}``. The automation form
     # shows the run target's notice. Providers without one are absent.
     sandbox_provider_automation_notices: dict[str, str] = {}
+    # Harness ids each launchable provider's image ships, e.g. ``{"modal": ["claude-sdk"]}``.
+    # New Chat marks other harnesses "Not installed" when no profile declares its own list.
+    # Providers that declare none are absent, and nothing is gated for them.
+    sandbox_provider_harnesses: dict[str, list[str]] = {}
     enabled_connections: list[str]
     sharing_mode: Literal["on", "read_only", "restricted_read_only", "off"]
     public_sharing_enabled: bool
@@ -5641,12 +5645,14 @@ def create_app(
         sandbox_providers: list[str] = []
         sandbox_provider_capabilities: dict[str, dict[str, bool]] = {}
         sandbox_provider_automation_notices: dict[str, str] = {}
+        sandbox_provider_harnesses: dict[str, list[str]] = {}
         if sandbox_config is not None and sandbox_config.managed_launch_supported:
             managed_sandboxes_enabled = True
             sandbox_provider = sandbox_config.default.provider
             sandbox_providers = list(sandbox_config.launchable_providers())
             sandbox_provider_capabilities = sandbox_config.provider_ui_capabilities()
             sandbox_provider_automation_notices = sandbox_config.provider_automation_notices()
+            sandbox_provider_harnesses = sandbox_config.provider_harnesses()
         # enabled_connections lists the connection providers this deploy has
         # wired (config + store present), in a stable order. The web UI shows
         # the Sandbox Integrations nav when the list is non-empty and renders
@@ -5769,6 +5775,7 @@ def create_app(
                 "sandbox_providers": sandbox_providers,
                 "sandbox_provider_capabilities": sandbox_provider_capabilities,
                 "sandbox_provider_automation_notices": sandbox_provider_automation_notices,
+                "sandbox_provider_harnesses": sandbox_provider_harnesses,
                 "enabled_connections": enabled_connections,
                 "sharing_mode": sharing_mode.value,
                 "public_sharing_enabled": public_sharing_enabled,

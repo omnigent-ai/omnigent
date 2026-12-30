@@ -2600,6 +2600,51 @@ def test_provider_automation_notices_list_only_launchable_providers_that_set_one
     }
 
 
+def test_info_reports_each_providers_shipped_harnesses() -> None:
+    """A launchable provider's ``shipped_harnesses`` reach /v1/info keyed by its name;
+    a provider declaring none, or one that can't launch, is absent."""
+    deployment = ManagedSandboxDeployment(
+        configs=(
+            ManagedSandboxConfig(
+                server_url="https://s",
+                provider="shipped",
+                token_ttl_s=3600,
+                launcher_factory=FakeSandboxLauncher,
+                shipped_harnesses=("claude-sdk", "codex-native"),
+            ),
+            ManagedSandboxConfig(
+                server_url="https://s",
+                provider="plain",
+                token_ttl_s=3600,
+                launcher_factory=FakeSandboxLauncher,
+            ),
+            ManagedSandboxConfig(
+                server_url="https://s",
+                provider="unlaunchable",
+                token_ttl_s=3600,
+                launcher_factory=FakeSandboxLauncher,
+                managed_launch_supported=False,
+                shipped_harnesses=("pi",),
+            ),
+        )
+    )
+
+    assert deployment.provider_harnesses() == {"shipped": ["claude-sdk", "codex-native"]}
+
+
+def test_shipped_harnesses_need_a_named_provider() -> None:
+    """The web app looks the list up by provider name, so an unnamed one can't be found."""
+    with pytest.raises(ValueError, match="shipped_harnesses needs a named provider"):
+        ManagedSandboxDeployment.single(
+            ManagedSandboxConfig(
+                server_url="https://s",
+                token_ttl_s=3600,
+                launcher_factory=FakeSandboxLauncher,
+                shipped_harnesses=("pi",),
+            )
+        )
+
+
 def test_provider_ui_capabilities_report_which_providers_take_a_moved_session() -> None:
     """A provider that manages sandbox profiles is reported as no destination for
     a move, which the move route refuses, whether profile discovery is on or not."""
@@ -2882,6 +2927,32 @@ async def test_info_reports_a_providers_automation_notice_apart_from_its_flags(
     capabilities = body["sandbox_provider_capabilities"]
     assert capabilities == {"noted": {"multi_repo": False, "accepts_session_move": True}}
     TypeAdapter(dict[str, dict[str, bool]]).validate_python(capabilities, strict=True)
+
+
+async def test_info_reports_shipped_harnesses_in_their_own_map(
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """``GET /v1/info`` maps a provider to the harnesses its image ships."""
+    config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            server_url="https://s.example.com",
+            provider="shipped",
+            launcher_factory=FakeSandboxLauncher,
+            token_ttl_s=3600,
+            shipped_harnesses=("claude-sdk",),
+        )
+    )
+    app = _capability_probe_app(db_uri, tmp_path, config)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get("/v1/info")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["sandbox_provider_harnesses"] == {"shipped": ["claude-sdk"]}
+
+    app = _capability_probe_app(db_uri, tmp_path, None)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get("/v1/info")
+    assert resp.json()["sandbox_provider_harnesses"] == {}
 
 
 # ── launch_managed_host ─────────────────────────────────────
@@ -8109,6 +8180,52 @@ def test_parse_default_profile_id(
     cfg = parse_sandbox_config(raw)
     assert cfg is not None
     assert cfg.default.default_profile_id == default_profile_id
+
+
+@pytest.mark.parametrize(
+    ("harnesses", "error"),
+    [
+        (["claude-sdk", "codex-native"], None),
+        ([], None),
+        (None, None),
+        ("claude-sdk", "must list at most 64 harness ids"),
+        ([""], "must list at most 64 harness ids"),
+        ([7], "must list at most 64 harness ids"),
+        (["x" * 101], "must list at most 64 harness ids"),
+        ([f"h{index}" for index in range(65)], "must list at most 64 harness ids"),
+    ],
+)
+def test_parse_shipped_harnesses(
+    contributed_acme_provider: None, harnesses: object, error: str | None
+) -> None:
+    """`sandbox.harnesses` declares what the provider's image ships; absent declares nothing."""
+    raw = {
+        "provider": "acme",
+        "server_url": "https://s.example.com",
+        "acme": {"namespace": "sandboxes"},
+    }
+    if harnesses is not None:
+        raw["harnesses"] = harnesses
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            parse_sandbox_config(raw)
+        return
+    cfg = parse_sandbox_config(raw)
+    assert cfg is not None
+    assert cfg.default.shipped_harnesses == (None if harnesses is None else tuple(harnesses))
+
+
+def test_shipped_harnesses_next_to_providers_default_every_entry() -> None:
+    """A list next to ``providers`` reaches each entry, and an entry can set its own."""
+    config = parse_sandbox_config(
+        {
+            "server_url": "https://s.example.com",
+            "harnesses": ["claude-native"],
+            "providers": [{"provider": "modal"}, {"provider": "daytona", "harnesses": ["pi"]}],
+        }
+    )
+    assert config is not None
+    assert config.provider_harnesses() == {"modal": ["claude-native"], "daytona": ["pi"]}
 
 
 def test_default_profile_id_belongs_inside_a_provider_entry() -> None:

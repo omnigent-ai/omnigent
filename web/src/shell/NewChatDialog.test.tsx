@@ -12223,6 +12223,74 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
     await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
     expect(screen.queryByText(/isn't installed on the Build image sandbox profile/)).toBeNull();
   });
+
+  it("gates harnesses the provider doesn't ship when no profile declares its own", async () => {
+    authenticatedFetchMock.mockResolvedValue(new Response(JSON.stringify({ id: "conv_gated" })));
+    renderLanding({
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "agent_sandbox",
+      sandbox_providers: ["agent_sandbox"],
+      sandbox_provider_harnesses: { agent_sandbox: ["codex-native"] },
+    });
+    await selectSandbox();
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    expect(screen.getByTestId("new-chat-landing-agent-warning-a1")).toHaveAttribute(
+      "aria-label",
+      "Not installed",
+    );
+    expect(screen.queryByTestId("new-chat-landing-agent-warning-a2")).toBeNull();
+    closeMenu();
+
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "build it" },
+    });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled());
+    expect(
+      screen.getByText("Claude Code isn't installed on this sandbox. Choose another harness."),
+    ).toBeVisible();
+    expect(authenticatedFetchMock).not.toHaveBeenCalled();
+  });
+
+  it("lets a selected profile's own harness list win over the provider's", async () => {
+    vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+      profiles: [
+        {
+          id: "build",
+          name: "Build image",
+          description: "",
+          provider: "agent_sandbox",
+          revision: "rev-1",
+          harnesses: ["claude-native"],
+        },
+      ],
+      managed_providers: ["agent_sandbox"],
+      default_profile_ids: { agent_sandbox: "build" },
+      next_cursor: null,
+    });
+    renderLanding({
+      features: { sandbox_profiles: true },
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "agent_sandbox",
+      sandbox_providers: ["agent_sandbox"],
+      sandbox_provider_harnesses: { agent_sandbox: ["codex-native"] },
+    });
+    await selectSandbox();
+    expect(
+      await screen.findByRole("button", { name: "Sandbox profile: Build image" }),
+    ).toBeVisible();
+
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "build it" },
+    });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+    expect(screen.queryByText(/isn't installed/)).toBeNull();
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    expect(screen.queryByTestId("new-chat-landing-agent-warning-a1")).toBeNull();
+    expect(screen.getByTestId("new-chat-landing-agent-warning-a2")).toHaveAttribute(
+      "aria-label",
+      "Not installed",
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------

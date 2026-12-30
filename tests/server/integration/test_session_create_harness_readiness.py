@@ -359,12 +359,13 @@ async def test_nested_parent_readiness_has_bounded_reads(
     assert read.call_count == min(depth, 16)
 
 
+@pytest.mark.parametrize("declared_by", ["profile", "provider"])
 @pytest.mark.parametrize(
     ("harness", "shipped"),
     [("native-pi", ("pi-native",)), ("pi-native", ("native-pi",))],
 )
 async def test_sandbox_profile_harness_check_folds_aliases(
-    harness: str, shipped: tuple[str, ...]
+    harness: str, shipped: tuple[str, ...], declared_by: str
 ) -> None:
     from omnigent.server.routes._session_harness_readiness import (
         validate_sandbox_profile_harness,
@@ -372,5 +373,61 @@ async def test_sandbox_profile_harness_check_folds_aliases(
 
     validate_sandbox_profile_harness(
         harness=harness,
-        sandbox_profile={"id": "build", "name": "Build image", "harnesses": shipped},
+        sandbox_profile=(
+            {"id": "build", "name": "Build image", "harnesses": shipped}
+            if declared_by == "profile"
+            else None
+        ),
+        provider_harnesses=shipped if declared_by == "provider" else None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("host_type", "inherits_runner", "parent_session_id", "provider", "expected"),
+    [
+        ("managed", False, None, "modal", ("codex",)),
+        ("managed", False, None, "plain", None),
+        ("host", False, None, "modal", None),
+        ("managed", True, None, "modal", None),
+        ("managed", False, "parent", "modal", None),
+    ],
+)
+def test_only_a_new_top_level_sandbox_meets_the_providers_list(
+    host_type: str,
+    inherits_runner: bool,
+    parent_session_id: str | None,
+    provider: str,
+    expected: tuple[str, ...] | None,
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.server.routes._session_harness_readiness import new_sandbox_harnesses
+
+    configs = {"modal": SimpleNamespace(shipped_harnesses=("codex",))}
+    configs["plain"] = SimpleNamespace(shipped_harnesses=None)
+    deployment = SimpleNamespace(for_provider=configs.get)
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(sandbox_config=deployment))
+    )
+
+    assert (
+        new_sandbox_harnesses(
+            request,  # type: ignore[arg-type]
+            host_type=host_type,
+            sandbox_provider=provider,
+            inherits_runner=inherits_runner,
+            parent_session_id=parent_session_id,
+        )
+        == expected
+    )
+    unconfigured = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+    assert (
+        new_sandbox_harnesses(
+            unconfigured,  # type: ignore[arg-type]
+            host_type="managed",
+            sandbox_provider="modal",
+            inherits_runner=False,
+            parent_session_id=None,
+        )
+        is None
     )

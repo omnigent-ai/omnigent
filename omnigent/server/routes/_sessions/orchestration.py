@@ -16990,6 +16990,7 @@ async def _create_session_from_existing_agent(
         )
 
     from omnigent.server.routes._session_harness_readiness import (
+        new_sandbox_harnesses,
         require_codex_plan_launch_support,
         validate_create_harness_readiness,
         validate_sandbox_profile_harness,
@@ -17035,7 +17036,17 @@ async def _create_session_from_existing_agent(
         require_spec_keeps_approval(
             approval_spec, "an identity's session", harness_override=selected_harness
         )
-    validate_sandbox_profile_harness(harness=selected_harness, sandbox_profile=sandbox_profile)
+    validate_sandbox_profile_harness(
+        harness=selected_harness,
+        sandbox_profile=sandbox_profile,
+        provider_harnesses=new_sandbox_harnesses(
+            request,
+            host_type=body.host_type,
+            sandbox_provider=body.sandbox_provider,
+            inherits_runner=inherited_runner_id is not None,
+            parent_session_id=body.parent_session_id,
+        ),
+    )
     await validate_create_harness_readiness(
         harness=selected_harness,
         host_id=body.host_id,

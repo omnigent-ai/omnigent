@@ -385,6 +385,7 @@ import {
   type SmartRoutingApproval,
 } from "@/lib/nativeHarnessModes";
 import { profileHarnessId } from "@/lib/harnessAliases";
+import { useSandboxHarnessGate } from "./useSandboxHarnessGate";
 import { CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY } from "@/lib/codexPlanMode";
 import {
   fetchHostsNow,
@@ -594,13 +595,6 @@ function createdHarnessOptions({
 interface HarnessBlockedReason {
   badge: string;
   message: string;
-}
-
-function notInstalledOnProfileMessage(
-  name: string | undefined,
-  profileName: string | undefined,
-): string {
-  return `${name ?? "This harness"} isn't installed on the ${profileName ?? "selected"} sandbox profile. Choose another harness or profile.`;
 }
 
 /** Use a local-friendly label only when the desktop shell proves the host id is this machine. */
@@ -4255,12 +4249,13 @@ function NewChatLandingContent({
       cacheUser,
       sandboxPreviewsOffered,
     );
-  // Harnesses the selected profile declares; null when it doesn't say, so nothing is gated.
-  const sandboxProfileHarnesses = useMemo(() => {
-    const declared = sandboxSelected ? currentSandboxProfile?.harnesses : null;
-    return declared ? new Set(declared.map(profileHarnessId)) : null;
-  }, [sandboxSelected, currentSandboxProfile]);
-  const sandboxProfileName = currentSandboxProfile?.name;
+  // Harnesses the new sandbox ships: the selected profile's, else its provider's. null when
+  // neither says, so nothing is gated.
+  const { harnesses: sandboxProfileHarnesses, notInstalledMessage } = useSandboxHarnessGate(
+    sandboxSelected,
+    currentSandboxProfile,
+    previewSandboxProvider,
+  );
   // Gates only harnesses the client can name: native-registry rows, in-process SDK
   // harnesses and SDK labels. Plugin and acp:<slug> ids stay ungated here; the server
   // checks the same list at create.
@@ -4299,7 +4294,7 @@ function NewChatLandingContent({
                 agent.id,
                 {
                   badge: "Not installed",
-                  message: notInstalledOnProfileMessage(agent.display_name, sandboxProfileName),
+                  message: notInstalledMessage(agent.display_name),
                 },
               ],
             ];
@@ -4321,7 +4316,7 @@ function NewChatLandingContent({
       sandboxUnsupportedAgents,
       harnessEntries,
       sandboxProfileHarnesses,
-      sandboxProfileName,
+      notInstalledMessage,
       profileGatedHarness,
     ],
   );
@@ -4333,7 +4328,7 @@ function NewChatLandingContent({
       : selectedAgent?.display_name;
   // Agents can switch brains, so the submit check covers the harness that would launch.
   const sandboxProfileHarnessError = sandboxHarnessBlocked(previewHarness)
-    ? notInstalledOnProfileMessage(sandboxBlockedName, sandboxProfileName)
+    ? notInstalledMessage(sandboxBlockedName)
     : null;
   const sandboxCatalogError = sandboxSelectedUnsupported
     ? (sandboxModels.data?.error ?? noReachableModelsMessage(sandboxBlockedName))
@@ -5178,9 +5173,7 @@ function NewChatLandingContent({
                     ),
                     checked: id === activeSdk,
                     disabled: sandboxHarnessBlocked(id),
-                    title: sandboxHarnessBlocked(id)
-                      ? notInstalledOnProfileMessage(label, sandboxProfileName)
-                      : undefined,
+                    title: sandboxHarnessBlocked(id) ? notInstalledMessage(label) : undefined,
                     onSelect: () =>
                       handleSetPickedHarness(
                         id === selectedAgent.harness ? null : id,
