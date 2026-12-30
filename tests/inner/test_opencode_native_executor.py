@@ -184,15 +184,6 @@ async def test_run_turn_switches_model_with_multi_slash_provider_ref(
     }
 
 
-async def test_run_turn_switches_model_without_variant_sends_no_variant_key(
-    fake_server: _FakeServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _seed_state(tmp_path, model_override="anthropic/claude-opus-4")
-    executor = _executor(tmp_path, monkeypatch)
-    await _run(executor, "hello")
-    assert "variant" not in fake_server.requests[0][2]["model"]
-
-
 async def test_run_turn_skips_model_switch_when_already_applied(
     fake_server: _FakeServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

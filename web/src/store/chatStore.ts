@@ -309,7 +309,7 @@ export interface SendOptions {
    * `failedSendDraft` restored) — for callers like a codex `/side` whose failure
    * belongs to their own surface (a toast + resetting the side-chat tab), not the
    * parent transcript/composer. The optimistic bubble is still rolled back and
-   * status still settles.
+   * status still settles. For `sendSlashCommand` it only notifies; default surfacing still runs.
    */
   onError?: (message: string, refused?: boolean) => void;
   /** Fires when policy denies the input, so a caller can tell denial from acceptance. */
@@ -4371,6 +4371,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         }),
       );
       if (postResult.denied) {
+        opts?.onDenied?.();
         // Denied commands publish no receipt, so nothing will pop the
         // optimistic echo — roll it back here alongside the status settle.
         // Targets the session the command posted to: a backgrounded
@@ -4423,10 +4424,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // A quoted draft comes back only when the skill can't have run: it failed before its POST
       // (binding the session), or the error proves the runner never got it. An unanswered POST,
       // or a coded 5xx such as `runner_unavailable`, may have run the skill.
-      const neverPosted = postedSessionId === null;
-      if (opts?.replyDraft && (neverPosted || provesNotDelivered(err)) && failTarget !== null) {
+      const refused = postedSessionId === null || provesNotDelivered(err);
+      if (opts?.replyDraft && refused && failTarget !== null) {
         restoreQuotedSkillDraft(failTarget, opts.replyDraft);
       }
+      opts?.onError?.(message, refused);
       if (!alreadyStreaming) {
         finalizeActive(failSet, "failed", message, null);
         failSet({ status: "idle" });
@@ -4749,11 +4751,34 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     elicitationVerdictsInFlight.add(elicitationId);
     bumpElicitationVerdictRevision(sessionId, elicitationId);
     try {
-      await approveElicitation(targetSessionId, elicitationId, {
+      const reply = await approveElicitation(targetSessionId, elicitationId, {
         action,
         ...(content === undefined ? {} : { content }),
         ...(meta === undefined ? {} : { _meta: meta }),
       });
+      if (reply.alreadyAnswered) {
+        cancelLocalElicitationResolution(elicitationId, holdToken);
+        write((s) => ({
+          blocks: s.blocks.map((b) =>
+            b.type === "elicitation" &&
+            b.elicitationId === elicitationId &&
+            b.response === responseValue
+              ? {
+                  ...b,
+                  status: "pending",
+                  response: null,
+                  ...(b.nativeDelivery ? { nativeDelivery: originalBlock?.nativeDelivery } : {}),
+                }
+              : b,
+          ),
+        }));
+        toast.info(
+          "Another answer to this prompt is being delivered. Reload if it's still pending.",
+        );
+        if (queryClient) void refreshAnsweredSessions(queryClient, answeredIds);
+        await recheckAnsweredElicitation(sessionId, elicitationId);
+        return;
+      }
       acknowledgeLocalElicitationResolution(elicitationId, holdToken);
       if (queryClient) void refreshAnsweredSessions(queryClient, answeredIds);
       clearAskUserQuestionDraft(elicitationId);
