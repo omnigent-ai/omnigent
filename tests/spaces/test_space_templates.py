@@ -147,6 +147,8 @@ def test_a_template_grantee_reaches_code_only(spaces: Fixture) -> None:
 
 
 NAMES = {person(1): "Ada Lovelace", person(2): "Grace Hopper", person(3): "Sam Doe"}
+# How an agent is told who wrote a record that came with a copy.
+COPIED = {"you": False, "name": None, "copied": True}
 
 
 def named(spaces: Fixture, user: int) -> SpaceService:
@@ -191,6 +193,18 @@ def test_creating_from_a_template_copies_defaults_never_live_records(spaces: Fix
     assert described["publisher_label"] == {"you": True}
     assert described["origin"]["publisher_name"] == "Ada Lovelace"
     assert "copied from someone else" in described["publisher_note"]
+    # The defaults are the template's text, not the user's, though the user's copy wrote them.
+    lessons = named(spaces, 2).rpc(
+        made["id"],
+        made["published_revision"],
+        "data.v1.list",
+        {"collection": "lessons"},
+        for_agent=True,
+    )
+    assert [item["authors"] for item in lessons["items"]] == [
+        {"created_by": COPIED, "updated_by": COPIED}
+    ]
+    assert "marked copied" in lessons["authors_note"]
 
 
 def test_revoking_or_deleting_the_template_leaves_spaces_made_from_it(spaces: Fixture) -> None:
@@ -1074,24 +1088,33 @@ def test_a_space_made_before_origins_named_their_template_still_opens(spaces: Fi
     assert spaces.service(2).copy(made["id"], {})["name"].startswith("Copy of")
 
 
-@pytest.mark.parametrize("damaged", [b"{not json", None])
+@pytest.mark.parametrize(
+    "damaged",
+    [
+        b"{not json",
+        # Readable records: one that names no template, and ones whose name or publisher is
+        # there but not a string, which a copy would otherwise keep as missing.
+        {"template_id": 7},
+        {"template_name": ["Synthetic course"]},
+        {"publisher": 7},
+    ],
+    ids=["unreadable", "no-template", "name-not-text", "publisher-not-text"],
+)
 def test_a_space_with_a_damaged_origin_opens_but_is_not_copied(
-    spaces: Fixture, damaged: bytes | None
+    spaces: Fixture, damaged: bytes | dict
 ) -> None:
     """Damage can't be used to copy a space without saying where it came from."""
     app = publish_template(spaces)
     user = spaces.service(2)
     made = user.use_template(app["template_id"], {})
-    if damaged is None:
+    if isinstance(damaged, dict):
         from omnigent.spaces.documents import ImmutableDocumentStore
 
-        # A readable record that names no template.
         state = ImmutableDocumentStore(spaces.store.space_files(made["id"]), "code/state")
         current = state.get("template", "source")
         assert current is not None
-        state.replace(
-            "template", "source", {"template_id": 7}, current.version, "damage", person(2)
-        )
+        value = damaged if "template_id" in damaged else {**current.value, **damaged}
+        state.replace("template", "source", value, current.version, "damage", person(2))
     else:
         # Damage the stored file itself, below the service.
         sources = [
@@ -1104,8 +1127,15 @@ def test_a_space_with_a_damaged_origin_opens_but_is_not_copied(
             spaces.write_bytes(name, damaged)
     before = [item["id"] for item in user.list_owned()["items"]]
 
-    assert user.get(made["id"])["origin"] is None
-    assert user.describe(made["id"])["origin"] is None
+    if isinstance(damaged, dict) and "template_id" not in damaged:
+        # Opening reads the damaged field as missing and keeps the rest.
+        (field,) = damaged
+        origin = user.get(made["id"])["origin"]
+        assert origin["template_id"] == app["template_id"] and origin[field] is None
+        assert user.describe(made["id"])["origin"] == origin
+    else:
+        assert user.get(made["id"])["origin"] is None
+        assert user.describe(made["id"])["origin"] is None
     with pytest.raises(CorruptData):
         user.copy(made["id"], {})
     assert [item["id"] for item in user.list_owned()["items"]] == before

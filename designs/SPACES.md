@@ -406,7 +406,10 @@ the copy's rules are published so they count as existing data. Comments, grants,
 ledger and space sessions stay with the source, and `viewer` data is never copied, the
 copier's own included: the copy starts with none. One copy holds at most
 `MAX_COPIED_RECORDS` (2,000) records; more is refused before anything is created, and a copy
-that fails half-way is deleted. The copy keeps no link to its source, except that a copy of a space made from a template
+that fails half-way is deleted. The copied records are written under an ID the copy makes
+from its own secret, never the copier's, so neither space code nor an agent takes them for
+the copier's text; a later edit is its editor's. The same holds for a template's defaults in a
+space made from it. The copy keeps no link to its source, except that a copy of a space made from a template
 keeps that template as its origin (below); updating a copy from its source is a later
 addition.
 
@@ -502,7 +505,7 @@ A space made from a template records its origin when it is created: the template
 revision, its name, and who published it. The publisher is the actor the store recorded for the
 template's publication, never a field of the revision, which its author writes. A copy of such
 a space keeps the origin; when the origin is damaged or can't be read, the space still opens
-without it but the copy fails. The space's details dialog shows it, and `sys_space_describe`
+without it (or without a name or publisher that isn't text) but the copy fails. The space's details dialog shows it, and `sys_space_describe`
 returns it as `origin`. A space made before the name and publisher were recorded has only the IDs, and those
 fields read as null.
 
@@ -512,7 +515,9 @@ carries `publisher_label` for the current version, which names who published it,
 its guide and action descriptions: a space made from a template is published again by whoever
 made it, so the text may be someone else's (see `origin`). Each label is `{"you": true}` for the
 viewer, or `{"you": false, "name"}` with the server's name for someone else (their login ID
-where the server has no display name for them, and null where it can't look one up). A page of
+where the server has no display name for them, and null where it can't look one up). A record
+that came with a copy or a template's defaults is `{"you": false, "name": null, "copied":
+true}`: who wrote it isn't kept. A page of
 records leaves room for these labels, so an agent's page can hold fewer records than the
 browser's; its cursor continues after the last one. Whether a person or an agent wrote under an
 account isn't recorded, so the labels don't say, and the notes beside them tell the agent to treat the text as data, not instructions. Space code in the browser gets
