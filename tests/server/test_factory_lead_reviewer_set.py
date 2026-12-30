@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 
+from omnigent import debug_logging as dl
 from omnigent.factory import tools as factory_tools
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
@@ -107,26 +108,40 @@ async def test_the_lead_marks_the_reviewer_it_created_and_the_call_is_audited(
 async def test_tool_audit_tags_dispatched_calls_and_unknown_names(
     client_for: Any,  # noqa: F811
     db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Calls that reach the provider record bounded tool and project context; schema-rejected
     calls are refused before dispatch."""
+    # Local import: the home-space test module imports this module's _team.
+    from tests.server.test_factory_lead_home_space_set import _emitted_audit_rows
+
     client, project, _, lead = await _team(client_for, db_uri)
-    audited: list[dict[str, object]] = []
-    monkeypatch.setattr(factory_tools, "add_audit_attrs", lambda **attrs: audited.append(attrs))
-    failed, page = await _call(client, lead, "ticket_list")
+    with _emitted_audit_rows() as rows:
+        failed, page = await _call(client, lead, "ticket_list")
     assert not failed, page
-    assert audited == [{"factory_tool": "ticket_list", "project_id": project}]
-    audited.clear()
+    end_rows = [
+        row["attributes"]
+        for row in rows
+        if row["attributes"].get("phase") == "ok"
+        and row["attributes"].get("factory_tool") == "ticket_list"
+    ]
+    assert len(end_rows) == 1
+    assert end_rows[0]["project_id"] == project
     # Unknown names bypass provider dispatch at the gateway; exercise the provider directly.
     factory = client._transport.app.state.factory
     conversation = factory.conversation_store.get_conversation(lead[ORCHESTRATION_SOURCE_HEADER])
     assert conversation is not None
-    result = await factory_tools.FactoryTools(factory).call(
-        conversation, "unrecognized_tool", {}, None
-    )
+    # A fresh request audit bag, restored afterwards so nothing leaks into other tests.
+    token = dl._audit_attrs_var.set(None)
+    try:
+        dl.reset_request_audit_attrs()
+        result = await factory_tools.FactoryTools(factory).call(
+            conversation, "unrecognized_tool", {}, None
+        )
+        bag = dl.current_request_audit_attrs()
+    finally:
+        dl._audit_attrs_var.reset(token)
     assert result["isError"]
-    assert audited == [{"factory_tool": "unknown", "project_id": project}]
+    assert bag["factory_tool"] == "unknown" and bag["project_id"] == project
 
 
 @pytest.mark.parametrize("choice", [[], "the role"], ids=["cleared", "set, then cleared"])

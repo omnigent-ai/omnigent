@@ -62,22 +62,6 @@ def test_resolve_audit_route_session_scoped_extracts_id() -> None:
     assert project_id is None
 
 
-def test_resolve_audit_route_project_scoped_extracts_id() -> None:
-    """Board routes carry their project id without acquiring a session id."""
-    app = _app()
-
-    @app.get("/v1/projects/{project_id}/tickets")
-    def list_tickets(project_id: str) -> list[str]:
-        return []
-
-    assert _resolve_audit_route(_request(app, "GET", "/v1/projects/project_1/tickets")) == (
-        "list_tickets",
-        "/v1/projects/{project_id}/tickets",
-        None,
-        "project_1",
-    )
-
-
 def test_resolve_audit_route_list_has_no_session_id() -> None:
     # The list route must NOT capture a spurious session id (the loose path
     # regex would treat a literal next segment as one; the route param does not).
@@ -343,6 +327,7 @@ def test_handler_audit_attrs_ride_the_envelope_end_event(
         if project_scoped:
             assert end_row["event_name"] == "list_tickets"
             assert end_row["attributes"]["project_id"] == "project_1"
+            assert end_row.get("session_id") is None
         else:
             assert end_row["event_name"] == "post_event"
             assert end_row["session_id"] == "conv_9"
