@@ -55,6 +55,13 @@ from omnigent.factory.beta.slack_threads import (
 )
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
+from omnigent.factory.beta.waits import (
+    ConditionWaits,
+    WaitCreate,
+    WaitList,
+    WaitRef,
+    create_for_runtime,
+)
 from omnigent.factory.beta.work_rules_tools import SetWorkRules
 from omnigent.factory.beta.work_rules_tools import get_tool as get_work_rules_tool
 from omnigent.factory.beta.work_rules_tools import set_tool as set_work_rules_tool
@@ -211,6 +218,75 @@ TOOLS: dict[str, BetaTool] = {
         min_level=LEVEL_EDIT,
     ),
 }
+
+
+def _wait_tool(operation: str, call: BetaToolCall) -> str:
+    model = {"create": WaitCreate, "list": WaitList, "resolve": WaitRef, "drop": WaitRef}[
+        operation
+    ]
+    try:
+        body = model.model_validate(call.arguments)
+    except ValidationError as exc:
+        raise BetaStoreError("Invalid wait arguments") from exc
+    service = ConditionWaits(call.runtime.beta, call.project.id)
+    if isinstance(body, WaitCreate):
+        defaults: dict[str, Any] = {}
+        if "owner_session_id" not in body.model_fields_set:
+            defaults["owner_session_id"] = call.conversation.id
+        if "owner_identity_id" not in body.model_fields_set:
+            defaults["owner_identity_id"] = call.runtime.session_identity(
+                call.conversation.id, call.project.id
+            )
+        if "owner_user_id" not in body.model_fields_set:
+            defaults["owner_user_id"] = (
+                call.actor.get("run_as") if call.actor is not None else current_account_user()
+            )
+        result = create_for_runtime(
+            call.runtime, call.project.id, body.model_copy(update=defaults)
+        )
+    elif isinstance(body, WaitList):
+        result = service.list_waits(**body.model_dump())
+    elif operation == "resolve":
+        result = service.resolve(body.wait_id, reason=body.reason)
+    else:
+        result = service.drop(body.wait_id, reason=body.reason)
+    return _memory_output(result)
+
+
+for _operation, _model, _level, _description in (
+    (
+        "create",
+        WaitCreate,
+        LEVEL_EDIT,
+        "Create a wait for a ticket. Kinds: pr_merged, pr_closed, pr_checks_settled, "
+        "ticket_done, ask_answered, deadline. Supply target_ref or deadline_at as needed; "
+        "title, detail and owner fields are optional.",
+    ),
+    (
+        "list",
+        WaitList,
+        LEVEL_READ,
+        "List waits by optional ticket_id, status (waiting, due, done or dropped), and limit.",
+    ),
+    (
+        "resolve",
+        WaitRef,
+        LEVEL_EDIT,
+        "Resolve an open wait by wait_id, optionally recording a reason.",
+    ),
+    (
+        "drop",
+        WaitRef,
+        LEVEL_EDIT,
+        "Drop an open wait by wait_id; a non-blank reason is required.",
+    ),
+):
+    TOOLS[f"wait_{_operation}"] = BetaTool(
+        _description,
+        _model.model_json_schema(),
+        partial(_wait_tool, _operation),
+        min_level=_level,
+    )
 
 
 def _telemetry(call: BetaToolCall) -> str:

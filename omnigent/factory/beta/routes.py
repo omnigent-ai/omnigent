@@ -44,6 +44,13 @@ from omnigent.factory.beta.store import (
     cipher_unavailable,
 )
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
+from omnigent.factory.beta.waits import (
+    ConditionWaits,
+    WaitClose,
+    WaitCreate,
+    WaitList,
+    create_for_runtime,
+)
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
@@ -271,8 +278,54 @@ def telemetry_routes(router: APIRouter, gate: BetaGate) -> None:
         )
 
 
+def wait_routes(router: APIRouter, gate: BetaGate) -> None:
+    """Read and manage a project's condition waits."""
+    base = "/v1/projects/{project_id}/waits"
+    reader = Annotated[BetaCaller, Depends(gate.project())]
+    editor = Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_EDIT))]
+
+    @router.get(base)
+    async def list_waits(
+        request: Request, caller: reader, options: Annotated[WaitList, Depends()]
+    ) -> list[dict[str, Any]]:
+        service = ConditionWaits(request.app.state.factory.beta, caller.project.id)
+        return await asyncio.to_thread(service.list_waits, **options.model_dump())
+
+    @router.post(base)
+    async def create_wait(request: Request, caller: editor, body: WaitCreate) -> dict[str, Any]:
+        if "owner_user_id" not in body.model_fields_set:
+            body = body.model_copy(update={"owner_user_id": caller.user_id})
+        return await asyncio.to_thread(
+            create_for_runtime, request.app.state.factory, caller.project.id, body
+        )
+
+    @router.post(base + "/{wait_id}/resolve")
+    async def resolve_wait(
+        request: Request, wait_id: str, caller: editor, body: WaitClose
+    ) -> dict[str, Any]:
+        service = ConditionWaits(request.app.state.factory.beta, caller.project.id)
+        result = await asyncio.to_thread(service.resolve, wait_id, reason=body.reason)
+        if result is None:
+            raise OmnigentError("Wait not found or already closed", code=ErrorCode.NOT_FOUND)
+        return result
+
+    @router.post(base + "/{wait_id}/drop")
+    async def drop_wait(
+        request: Request, wait_id: str, caller: editor, body: WaitClose
+    ) -> dict[str, Any]:
+        service = ConditionWaits(request.app.state.factory.beta, caller.project.id)
+        result = await asyncio.to_thread(service.drop, wait_id, reason=body.reason)
+        if result is None:
+            raise OmnigentError("Wait not found or already closed", code=ErrorCode.NOT_FOUND)
+        return result
+
+
 #: Functions that add a beta feature's routes to the beta router, given its gate.
-ROUTES: list[Callable[[APIRouter, BetaGate], None]] = [memory_routes, telemetry_routes]
+ROUTES: list[Callable[[APIRouter, BetaGate], None]] = [
+    memory_routes,
+    telemetry_routes,
+    wait_routes,
+]
 
 
 def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:

@@ -461,6 +461,14 @@ POST /v1/projects/{project_id}/tickets/{ticket_id}/attachments/images/v1 [omnige
 POST /v1/projects/{project_id}/tickets/{ticket_id}/attachments/images/v1 [omnigent.factory.file_routes:create_file_router.attach_image] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_event.write | project_tickets
 POST /v1/projects/{project_id}/tickets/{ticket_id}/attachments/images/v1 [omnigent.factory.file_routes:create_file_router.attach_image] | omnigent.factory.ticket_store:_append | project_ticket_events
 POST /v1/projects/{project_id}/tickets/{ticket_id}/attachments/images/v1 [omnigent.factory.file_routes:create_file_router.attach_image] | omnigent.factory.ticket_store:_append | project_tickets
+POST /v1/projects/{project_id}/waits [omnigent.factory.beta.routes:wait_routes.create_wait] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
+POST /v1/projects/{project_id}/waits [omnigent.factory.beta.routes:wait_routes.create_wait] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
+POST /v1/projects/{project_id}/waits/{wait_id}/drop [omnigent.factory.beta.routes:wait_routes.drop_wait] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
+POST /v1/projects/{project_id}/waits/{wait_id}/drop [omnigent.factory.beta.routes:wait_routes.drop_wait] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
+POST /v1/projects/{project_id}/waits/{wait_id}/drop [omnigent.factory.beta.routes:wait_routes.drop_wait] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
+POST /v1/projects/{project_id}/waits/{wait_id}/resolve [omnigent.factory.beta.routes:wait_routes.resolve_wait] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
+POST /v1/projects/{project_id}/waits/{wait_id}/resolve [omnigent.factory.beta.routes:wait_routes.resolve_wait] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
+POST /v1/projects/{project_id}/waits/{wait_id}/resolve [omnigent.factory.beta.routes:wait_routes.resolve_wait] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
 POST /v1/scheduled-tasks [omnigent.server.routes.scheduled_tasks:create_scheduled_tasks_router.create_scheduled_task] | omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore.create_user_agent.write | agents
 POST /v1/scheduled-tasks [omnigent.server.routes.scheduled_tasks:create_scheduled_tasks_router.create_scheduled_task] | omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore.delete.write | agents
 POST /v1/scheduled-tasks [omnigent.server.routes.scheduled_tasks:create_scheduled_tasks_router.create_scheduled_task] | omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore._fork_conversation_with_id.insert_metadata | agents
@@ -617,7 +625,10 @@ PUT /v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem
 PUT /v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem/{relative_path:path} [omnigent.server.routes.sessions.routes_resources:register_resources_routes.write_environment_file] | omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.update_conversation_with_changes.update_metadata | omnigent_conversation_metadata[project_id]
 PUT /v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem/{relative_path:path} [omnigent.server.routes.sessions.routes_resources:register_resources_routes.write_environment_file] | omnigent.stores.scheduled_task_store.sqlalchemy_store:_purge_finished_deleted_task | scheduled_tasks
 WEBSOCKET /v1/hosts/{host_id}/tunnel [omnigent.server.routes.host_tunnel:create_host_tunnel_router.tunnel] | omnigent.stores.host_store:HostStore._repoint_rotated_scheduled_tasks | scheduled_tasks
+worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
+worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
 worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.acquire_lease.write | beta_factory_queue
+worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
 worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_event.write | project_tickets
 worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_scan_reminder.write | project_ticket_events
 worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_scan_reminder.write | project_tickets

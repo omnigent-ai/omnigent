@@ -31,6 +31,7 @@ from omnigent.factory.background import (
     background_scope,
     project_owner_scope,
 )
+from omnigent.factory.beta.waits import ConditionWaits, _decode, evaluate_wait
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages
@@ -62,6 +63,7 @@ SCAN_LEASE = "factory-board-stall-scan"
 SYSTEM_ACTOR = uuid.uuid5(uuid.NAMESPACE_URL, "omnigent:board-stall-scanner").hex
 #: The most linked pull requests whose state one tick reads per project.
 MERGE_CHECKS_PER_TICK = 10
+CONDITION_WAIT_PR_CHECKS_PER_TICK = 10
 #: How long before the scan reads the same pull request's state again.
 MERGE_REREAD_SECONDS = 300.0
 #: How long one tick waits for GitHub before moving on.
@@ -279,6 +281,7 @@ class BoardScan:
         )
         # Each project's own rotation through its active tickets.
         self._merge_cursor: dict[tuple[int, str], str | None] = {}
+        self._condition_cursor: dict[tuple[int, str], str | None] = {}
 
     async def _seconds_between_scans(self) -> float | None:
         """The scan interval, read off the event loop: ``None`` is off, a failed read is 60 s."""
@@ -787,6 +790,10 @@ class BoardScan:
             if not budget.remaining and active_attempted:
                 after = resume_after
                 self._cycles[(workspace, project_id)] = (after, ceiling, unseen_stalls)
+            if budget.remaining:
+                await self._condition_wait_wakes(
+                    workspace, project, board, roles, sessions, budget, deadline
+                )
             if budget.remaining and scan_stages:
                 # Merge reminders share the tick's ten-write budget with stall reminders.
                 await self._merge_wakes(
@@ -813,6 +820,150 @@ class BoardScan:
                     unreadable_tickets,
                     invalid_waits,
                 )
+
+    async def _condition_wait_wakes(
+        self,
+        workspace: int,
+        project: Project,
+        stages: Any,
+        roles: Roles,
+        sessions: _ScanSessions,
+        budget: _ReminderBudget,
+        deadline: float,
+    ) -> None:
+        """Evaluate one bounded page of waits and share the scanner's reminder budget."""
+        if not self._runtime.beta_ready() or not await asyncio.to_thread(self._open):
+            return
+        if self._monotonic() >= deadline:
+            return
+        scope = (workspace, project.id)
+        page = await asyncio.to_thread(
+            self._runtime.beta.list_docs,
+            project.id,
+            "ticket_wait",
+            after=self._condition_cursor.get(scope),
+            limit=100,
+        )
+        self._condition_cursor[scope] = page.next_cursor
+        waits = [
+            _decode(doc.payload) for doc in page.items if doc.payload.get("status") == "waiting"
+        ]
+        if not waits:
+            return
+        urls: dict[str, bool] = {}
+        previous_wait_id: str | None = None
+        resume_set = False
+        for wait in waits:
+            if wait["kind"].startswith("pr_"):
+                url = wait["target_ref"]
+                if url in urls or len(urls) < CONDITION_WAIT_PR_CHECKS_PER_TICK:
+                    urls[url] = urls.get(url, False) or wait["kind"] == "pr_checks_settled"
+                elif not resume_set and previous_wait_id is not None:
+                    self._condition_cursor[scope] = previous_wait_id.encode().hex()
+                    resume_set = True
+            previous_wait_id = wait["id"]
+        statuses: dict[str, dict[str, Any]] = {}
+        if urls and self._monotonic() < deadline and await asyncio.to_thread(self._open):
+            credential, token = await self._github_credential(project.user_id)
+            if credential != github_pr_status.PUBLIC_SCOPE and not github_pr_status.account_paused(
+                credential, self._monotonic()
+            ):
+                for checks in (False, True):
+                    selected = [
+                        url for url, needs_checks in urls.items() if needs_checks is checks
+                    ]
+                    if (
+                        not selected
+                        or self._monotonic() >= deadline
+                        or not await asyncio.to_thread(self._open)
+                    ):
+                        continue
+                    try:
+                        found = await github_pr_status.pull_request_statuses(
+                            selected,
+                            scope=credential,
+                            token=token,
+                            transport=self._github_transport,
+                            deadline_s=min(
+                                MERGE_READ_DEADLINE_S, max(0.01, deadline - self._monotonic())
+                            ),
+                            checks=checks,
+                            include_metadata=True,
+                            public_fallback=False,
+                            pause_account=True,
+                            now=self._monotonic,
+                        )
+                        statuses.update((status["url"], status) for status in found)
+                    except Exception:
+                        _logger.warning(
+                            "Board scan could not read condition wait PRs", exc_info=True
+                        )
+        service = ConditionWaits(self._runtime.beta, project.id)
+        stage_map = {stage.id: stage for stage in stages}
+        await sessions.resolve(
+            [wait["owner_session_id"] for wait in waits if wait.get("owner_session_id")]
+        )
+        for wait in waits:
+            if (
+                not budget.remaining
+                or self._monotonic() >= deadline
+                or not await asyncio.to_thread(self._open)
+            ):
+                return
+            ticket = await asyncio.to_thread(
+                self._runtime.tickets.get_ticket, project.id, wait["ticket_id"]
+            )
+            if ticket is None:
+                continue
+            target_ticket = None
+            if wait["kind"] in {"ticket_done", "ask_answered"}:
+                target_ticket = await asyncio.to_thread(
+                    self._runtime.tickets.get_ticket, project.id, wait["target_ref"]
+                )
+            result = evaluate_wait(
+                wait,
+                now=int(self._clock()),
+                pr_status=statuses.get(wait["target_ref"]),
+                target_ticket=target_ticket,
+                target_stage=stage_map.get(target_ticket.stage_id) if target_ticket else None,
+            )
+            if result is None:
+                continue
+            target = (
+                await sessions.setter(wait["owner_session_id"])
+                if wait.get("owner_session_id")
+                else None
+            )
+            role_id = wait.get("owner_identity_id") or assignee_role(ticket.labels)
+            if target is None and role_id not in roles.retired:
+                target = await sessions.role(role_id)
+            if target is None:
+                target = await sessions.router()
+            if target is None:
+                continue
+            outcome, summary = result
+            event_id = reminder_id(workspace, project.id, ticket.id, wait["id"], kind="cond-wait")
+            saved = await self._append_reminder(
+                ticket,
+                event_id=event_id,
+                actor=EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR),
+                text=SYSTEM_MESSAGE_PREFIX
+                + f"T-{ticket.number}: condition {wait['kind']} {outcome}: {summary}",
+                recipient=target,
+                remote=self._delivery is not None,
+            )
+            if not saved and not await asyncio.to_thread(
+                self._runtime.tickets.has_event, project.id, ticket.id, event_id
+            ):
+                continue
+            budget.remaining -= 1
+            await asyncio.to_thread(
+                service.mark_due,
+                wait["id"],
+                outcome=outcome,
+                summary=summary,
+                now=int(self._clock()),
+            )
 
     async def _merge_wakes(
         self,

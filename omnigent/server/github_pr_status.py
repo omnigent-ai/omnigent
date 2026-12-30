@@ -258,7 +258,9 @@ def _merge_state(pr: dict[str, Any]) -> str | None:
     return mergeable.upper() if isinstance(mergeable, str) else None
 
 
-async def _read_status(url: str, fetch: Fetch, *, checks: bool = True) -> dict[str, Any] | None:
+async def _read_status(
+    url: str, fetch: Fetch, *, checks: bool = True, include_metadata: bool = False
+) -> dict[str, Any] | None:
     match = _PR_URL.match(url)
     if match is None:
         return None
@@ -284,7 +286,12 @@ async def _read_status(url: str, fetch: Fetch, *, checks: bool = True) -> dict[s
         "checks_supported": supported,
         "checks": found,
     }
-    if not checks:
+    if not checks or include_metadata:
+        status["labels"] = [
+            label["name"]
+            for label in (pr.get("labels") or [])
+            if isinstance(label, dict) and isinstance(label.get("name"), str)
+        ][:50]
         merged_at = pr.get("merged_at")
         status["merged_at"] = merged_at if isinstance(merged_at, str) else None
         # Public only when GitHub says so; a missing field counts as private.
@@ -333,6 +340,7 @@ async def pull_request_statuses(
     checks: bool = True,
     public_fallback: bool = True,
     pause_account: bool = False,
+    include_metadata: bool = False,
 ) -> list[dict[str, Any]]:
     """The live status or unavailability of each GitHub PR at *urls*, in order.
 
@@ -375,6 +383,7 @@ async def pull_request_statuses(
                 now=now,
                 deadline_s=deadline_s,
                 checks=checks,
+                include_metadata=include_metadata,
             )
     statuses: list[dict[str, Any] | None] = [
         {"url": url, "availability": "unavailable", "reason": "timeout"}
@@ -385,11 +394,13 @@ async def pull_request_statuses(
     slots = asyncio.Semaphore(_CONCURRENT_READS)
 
     async def read(index: int, url: str) -> None:
-        if checks:
+        if checks and not include_metadata:
             statuses[index] = await _status(url, scope, fetch, now, slots)
             return
         async with slots:
-            statuses[index] = await _read_status(url, fetch, checks=False)
+            statuses[index] = await _read_status(
+                url, fetch, checks=checks, include_metadata=include_metadata
+            )
 
     deadline = asyncio.timeout(deadline_s)
     try:
