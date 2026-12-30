@@ -5581,6 +5581,36 @@ def _send_prompt(store: SqlAlchemyScheduledTaskStore, run: Any):
     )
 
 
+def test_delivered_runs_reported_blocked_wait_longer_until_one_is_not(store, exact_times):
+    task = _recurring(store, max_retries=2, session_mode="continue")
+
+    def deliver_and_report(reported: bool = True) -> int:
+        """Seconds from a delivered run until the task's next one."""
+        run = _start(store, task.id, "succeeded", None, after=0)
+        if reported:
+            assert store.report_delivered_run(
+                run, code="agent_reported_blocked", reason="No access.", now=run.fired_at
+            )
+            assert store.get_run(run.id).status == "failed"
+        assert not _pending_retries(store, task.id)
+        return store.get(task.id).next_run_at - run.fired_at
+
+    waits = [deliver_and_report() for _ in range(5)]
+    assert waits[:2] == [120, 120]
+    # Each wait runs to the two-minute schedule's next time.
+    for wait, minimum in zip(waits[2:], (300, 600, 1200), strict=True):
+        assert minimum <= wait <= minimum + 120
+    newest = store.list_runs(task.id)[0][0]
+    assert newest.error == (
+        "No access. The last 5 runs were reported this way, so the next one waits longer. "
+        "Use Run now to try sooner."
+    )
+    assert store.get(task.id).state == "active"
+
+    assert deliver_and_report(reported=False) == 120
+    assert deliver_and_report() == 120
+
+
 # A sandbox run saves its prompt before its sandbox starts, and has still failed to start.
 @pytest.mark.parametrize(
     "error_code", ["launch_failed", "sandbox_registration_timeout", "runner_start_failed"]

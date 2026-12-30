@@ -8525,6 +8525,51 @@ async def test_a_run_that_continues_a_session_cannot_report_its_outcome(
     assert bool(labels) is expected["recorded"]
 
 
+async def test_a_continued_run_reported_blocked_fails_and_shows_in_the_inbox(
+    auth_app, auth_client, db_uri
+):
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "automation_failure_backoff"}
+    )
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+    )
+    task_id, session_id = created.json()["id"], _owned_session(db_uri)
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    store.update(task_id, session_mode="continue", session_id=session_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+
+    def deliver(scheduled_at: int) -> str:
+        run = store.create_run(
+            uuid.uuid4().hex, task_id, "succeeded", scheduled_at, conversation_id=session_id
+        )
+        conversations.set_labels(session_id, {SCHEDULED_TASK_RUN_LABEL_KEY: run.id})
+        return run.id
+
+    async def report(reason: str) -> dict[str, object]:
+        response = await auth_client.post(
+            f"/v1/sessions/{session_id}/scheduled-run-outcome",
+            json={"outcome": "blocked", "reason": reason},
+            headers=_headers(),
+        )
+        return response.json()
+
+    run_id = deliver(100)
+    assert await report("No access") == {"recorded": True, "run_id": run_id}
+    # The last report in the turn wins.
+    assert await report("Slack is signed out") == {"recorded": True, "run_id": run_id}
+    inbox = await auth_client.get("/v1/scheduled-tasks/inbox", headers=_headers())
+    assert [(item["run_id"], item["reason"]) for item in inbox.json()["data"]] == [
+        (run_id, "Slack is signed out")
+    ]
+
+    # A report that arrives once a newer run exists changes neither run.
+    newer = store.create_run(uuid.uuid4().hex, task_id, "starting", 200)
+    assert await report("Too late") == {"recorded": False, "reason": "no_running_run"}
+    assert store.get_run(run_id).error == "Slack is signed out"
+    assert store.get_run(newer.id).status == "starting"
+
+
 async def test_automation_inbox_owner_scope_and_cursor(auth_client, db_uri):
     created = await auth_client.post(
         "/v1/scheduled-tasks", json=_create_body(), headers=_headers()

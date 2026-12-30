@@ -21,9 +21,9 @@ Kanban card instead.
   even when the session is already read or outside the loaded session pages, unless the
   run's agent reported it blocked or failed with `sys_scheduled_run_report`; that item shows
   the agent's one-line reason.
-- `continued-session-limit`: a run that continues an existing session ends when its prompt
-  is delivered, so its agent can't report it; the tool returns
-  `continued_session_not_supported`.
+- `continued-session-report`: a run that continues an existing session ends when its prompt
+  is delivered. With `automation_failure_backoff` on, its agent can still report it, which
+  changes it to failed; off, the tool returns `continued_session_not_supported`.
 - `read-state`: Mark as read dismisses that occurrence in this browser, including after reload;
   a new failed run can surface again. Reading does not clear the automation's warning.
 - `pagination`: Check more automations examines another page, including after an empty page.

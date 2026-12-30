@@ -6099,6 +6099,23 @@ def test_a_factory_slack_manager_run_sends_the_sender_note_with_its_saved_prompt
     assert text.index(MANAGER_SENDER_FACTS_NOTE) < text.index("<omnigent-automation-context>")
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_a_trigger_check_is_told_to_report_a_source_it_cannot_read(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    from omnigent.server import feature_flags
+
+    flags = feature_flags.resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "automation_failure_backoff" if enabled else ""}
+    )
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
+    prompt = "This automation watches Slack and starts one Omnigent session for each match."
+    trigger = run_prompt_text(_task(session_mode="continue", prompt=prompt))
+    assert trigger.startswith(prompt)
+    assert ("sys_scheduled_run_report" in trigger) is enabled
+    assert run_prompt_text(_task(session_mode="continue", prompt="Do it.")) == "Do it."
+
+
 def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() -> None:
     assert run_prompt_text(_task(prompt="Do the work.")) == "Do the work."
     assert run_prompt_text(_task(source_session_id="conv_source", prompt=" ")) == (

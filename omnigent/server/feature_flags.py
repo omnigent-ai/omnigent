@@ -343,8 +343,9 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Put off an automation's next run, by up to 4 hours, once three scheduled runs in "
             "a row fail to start, and pause it after five over at least an hour when only a "
-            "person can clear the cause, such as an archived session or a missing host. Off, "
-            "every run keeps its usual time"
+            "person can clear the cause, such as an archived session or a missing host. Also let "
+            "the agent of a run that continues a session report it blocked or failed, and put off "
+            "the next run after three such reports in a row. Off, every run keeps its usual time"
         ),
         owner="server",
         review_by_release="0.34.0",
@@ -1250,6 +1251,11 @@ def child_questions_to_parent_stamp() -> bool | None:
     if _serving_feature_flags is None:
         return None
     return _serving_feature_enabled(Feature.CHILD_QUESTIONS_TO_PARENT)
+
+
+def automation_failure_backoff_enabled() -> bool:
+    """Whether automations that keep failing are slowed down, read live."""
+    return _serving_feature_enabled(Feature.AUTOMATION_FAILURE_BACKOFF)
 
 
 def kms_envelope_writes_enabled() -> bool:

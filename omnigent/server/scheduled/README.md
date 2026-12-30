@@ -538,11 +538,17 @@ scheduled runs keep failing to start slows down instead of repeating at full pac
   fails after its server stopped counts, but sets no wait.
 - **Telling the owner.** The failed run's error says that the next one waits or that the
   automation is paused. The Inbox shows that text once the automation is paused.
+- **Runs whose agent can't do its job.** A run that continues a session succeeds when its
+  prompt is delivered. If its agent then calls `sys_scheduled_run_report`, for example because
+  a trigger can't read what it watches, that run changes to `failed` with the agent's reason,
+  as long as it is the automation's newest run and no person has written to the session since.
+  From the third such run in a row the next one waits as above, but nothing is paused or
+  retried. A run without a report ends the count. Trigger automations are told to report this.
 
-Timers and the hidden proactive task are left alone. Each failed scheduled start adds one
-indexed read of at most 50 of the automation's runs; a run that starts adds none. Turning
-the feature off stops new waits and pauses. A wait already set still ends, and a paused
-automation stays paused until it is resumed.
+Timers and the hidden proactive task are left alone. Each failed scheduled start, and each such
+report, adds one indexed read of at most 50 of the automation's runs; a run that starts adds
+none. Turning the feature off stops new waits, pauses and reports. A wait already set still
+ends, and a paused automation stays paused until it is resumed.
 
 ### Acting as the owner
 

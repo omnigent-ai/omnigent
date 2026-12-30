@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import itertools
 import json
 import logging
 import secrets
@@ -1206,6 +1207,19 @@ def _failed_starts_in_a_row(session: Session, task: SqlScheduledTask) -> tuple[i
         if run.status == _FAILED and run.trigger_kind == _SCHEDULE_KIND:
             failures, first_failed_at = failures + 1, run.finished_at or run.scheduled_at
     return failures, first_failed_at
+
+
+def _agent_reported(run: Any) -> bool:
+    return run.status == _FAILED and run.error_code in AGENT_REPORTED_ERROR_CODES.values()
+
+
+def _agent_reports_in_a_row(session: Session, task: SqlScheduledTask) -> int:
+    """How many of the task's newest finished runs in a row their agents reported as failed."""
+    newest = session.execute(
+        _newest_run(task.workspace_id, task.id, limit=_FAILED_STARTS_READ_LIMIT)
+    )
+    finished = (run for run in newest if run.status in (_SUCCEEDED, _FAILED))
+    return sum(1 for _ in itertools.takewhile(_agent_reported, finished))
 
 
 def _purge_finished_deleted_task(
@@ -2458,6 +2472,44 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         with self._session("select_task_run") as session:
             row = session.get(SqlScheduledTaskRun, (current_workspace_id(), run_id))
             return _run_to_entity(row) if row is not None else None
+
+    def report_delivered_run(
+        self, run: ScheduledTaskRun, *, code: str, reason: str, now: int
+    ) -> bool:
+        """Change a delivered run to failed and slow the task; see the base class."""
+
+        def write(session: Session) -> bool:
+            key = (run.workspace_id, run.scheduled_task_id)
+            task = session.get(SqlScheduledTask, key, with_for_update=True)
+            row = session.get(SqlScheduledTaskRun, (run.workspace_id, run.id))
+            newest = session.execute(_newest_run(*key)).first()
+            if (
+                task is None
+                or task.kind != encode_scheduled_task_kind("automation")
+                or row is None
+                or newest is None
+                or newest.id != row.id
+                or not (row.status == _SUCCEEDED or _agent_reported(row))
+            ):
+                return False
+            row.status, row.error_code, row.error = _FAILED, code, reason
+            if task.state != encode_scheduled_task_state("active") or task.next_run_at is None:
+                return True
+            failures = _agent_reports_in_a_row(session, task)
+            wait, later = failure_backoff_s(failures), None
+            if wait:
+                # Recording the report matters more than moving the next run.
+                with contextlib.suppress(RRuleSearchError):
+                    later = self._next_run_after(task, now + wait)
+            if later is not None and later > task.next_run_at:
+                task.next_run_at = later
+                row.error = (
+                    f"{reason.rstrip('. ')}. The last {failures} runs were reported this way, so "
+                    "the next one waits longer. Use Run now to try sooner."
+                )
+            return True
+
+        return run_write_transaction(self._session_immediate, "report_delivered_run", write)
 
     def list_runs(
         self,

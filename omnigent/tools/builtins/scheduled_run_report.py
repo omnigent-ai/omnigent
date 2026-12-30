@@ -22,12 +22,11 @@ class SysScheduledRunReportTool(Tool):
         return (
             "Use only during a scheduled automation run, when the run could not do its "
             "job: report it as blocked (waiting on something outside your control, such "
-            "as access or a missing input) or failed. When the turn ends, the run is "
-            "saved as failed with your one-line reason, so the owner sees it in the "
-            "Automations inbox. The last report in the run wins. Outside a scheduled "
-            "run it records nothing (returns no_running_run). Reports aren't supported "
-            "for a run that continues an existing session, because that run ends when "
-            "its prompt is delivered (returns continued_session_not_supported)."
+            "as access or a missing input) or failed. The run is saved as failed with "
+            "your one-line reason, so the owner sees it in the Automations inbox. The "
+            "last report in the run wins. Outside a scheduled run it records nothing "
+            "(returns no_running_run). A server may not support reports for a run that "
+            "continues an existing session (returns continued_session_not_supported)."
         )
 
     def get_schema(self) -> dict[str, Any]:
