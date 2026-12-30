@@ -1932,12 +1932,14 @@ async def test_auto_create_claude_terminal_logs_stage_timings(
     from tests.runner.helpers import make_test_terminal_instance
 
     session_id = "conv_timed_launch"
-    for state in ("_latest", "_given", "_pending"):
+    for state in ("_latest", "_latest_update", "_given", "_pending"):
         monkeypatch.setattr(instructions, state, {})
     monkeypatch.setattr(instructions, "_retired", set())
     instructions.remember_given_instructions(session_id, "A")
     instructions.transfer_session_instructions(session_id, "conv_replacement")
-    instructions.remember_session_instructions(session_id, "C")
+    update_text = "Shared project guidance."
+    launch_text = f"Saved checkpoint.\n\n{update_text}"
+    instructions.remember_session_instructions(session_id, launch_text, update_text)
     delayed = instructions.claim_instructions_publication()
     prepare_bridge_dir = bridge.prepare_bridge_dir
 
@@ -1958,6 +1960,9 @@ async def test_auto_create_claude_terminal_logs_stage_timings(
 
     async def launch(**kwargs):
         nonlocal delayed
+        args = kwargs["spec"].args
+        startup = Path(args[args.index("--append-system-prompt-file") + 1]).read_text()
+        assert launch_text in startup
         if publication_stage == "during-launch":
             delayed = instructions.claim_instructions_publication()
         instance = make_test_terminal_instance("claude", "main", bridge_dir)
@@ -1992,7 +1997,10 @@ async def test_auto_create_claude_terminal_logs_stage_timings(
         bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
     ):
         assert not (shared / name).exists()
-    assert instructions._given[session_id] == "C"
+    instructions.remember_session_instructions(
+        session_id, f"Newer checkpoint.\n\n{update_text}", update_text
+    )
+    assert instructions.session_instructions_update(session_id) is None
     newest = instructions.claim_instructions_publication(session_id)
     assert newest > 0
     instructions.deliver_in_claim_order(shared, "D", publication=newest)

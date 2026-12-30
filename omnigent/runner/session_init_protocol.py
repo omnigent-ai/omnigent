@@ -110,6 +110,8 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # the text, or "" to clear it. It leaves the field out when a provider read fails, and
     # older servers never send it; either way, the runner keeps the text it already has.
     session_instructions: str | None = None
+    # Omitted when mid-session updates use the full launch text.
+    session_update_instructions: str | None = None
     # The part of ``session_instructions`` from providers that also serve claude-sdk, which
     # adds it when its client starts. Sent only when there is some; the runner updates it
     # whenever ``session_instructions`` arrives, so an init without it clears the part.
@@ -303,6 +305,7 @@ def build_runner_session_init_payload(
             mode="json",
             exclude={
                 "session_instructions",
+                "session_update_instructions",
                 "sdk_session_instructions",
                 "session_skills",
                 "execution_source",

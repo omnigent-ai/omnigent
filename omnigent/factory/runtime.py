@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import batched
-from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeGuard, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, NamedTuple, Protocol, TypeGuard, TypeVar
 
 from omnigent.db.account_authority import (
     account_authority_scope,
@@ -473,6 +473,13 @@ def role_session_event(
     )
 
 
+class RoleMemoryGuidance(NamedTuple):
+    """A role's launch-only checkpoint and shared memory index."""
+
+    checkpoint: str | None = None
+    index: str | None = None
+
+
 class FactoryRuntime:
     """Factory's gates and stores for one server.
 
@@ -603,9 +610,9 @@ class FactoryRuntime:
         self._lock = threading.Lock()
         self._stores: dict[str, Any] = {}
         self._tool_providers: list[FactoryToolProvider] = []
-        self._working_state_provider: Callable[[Project, ProjectIdentity], str | None] | None = (
-            None
-        )
+        self._working_state_provider: (
+            Callable[[Project, ProjectIdentity], RoleMemoryGuidance] | None
+        ) = None
         self._cost_callbacks: list[_SessionCallback[SessionCostDelta]] = []
         self._turn_callbacks: list[_SessionCallback[SessionTurnEnd]] = []
         self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
@@ -800,7 +807,7 @@ class FactoryRuntime:
         return self._sessions
 
     def register_working_state_guidance(
-        self, provider: Callable[[Project, ProjectIdentity], str | None]
+        self, provider: Callable[[Project, ProjectIdentity], RoleMemoryGuidance]
     ) -> Callable[[], None]:
         """Register beta's role-memory reader without importing it at the call site."""
         with self._lock:
@@ -815,6 +822,13 @@ class FactoryRuntime:
 
     def working_state_guidance(self, project: Project, identity: ProjectIdentity) -> str | None:
         """Read a verified role's state after its caller checked the project gate."""
+        parts = self.role_memory_guidance(project, identity)
+        return "\n\n".join(block for block in parts if block) or None
+
+    def role_memory_guidance(
+        self, project: Project, identity: ProjectIdentity
+    ) -> RoleMemoryGuidance:
+        """Read the checkpoint and index together after the caller checked the project gate."""
         with self._lock:
             provider = self._working_state_provider
         if (
@@ -823,7 +837,7 @@ class FactoryRuntime:
             or not self.enabled_for(project.user_id)
             or not self.beta_ready()
         ):
-            return None
+            return RoleMemoryGuidance()
         try:
             return provider(project, identity)
         except Exception as error:  # noqa: BLE001 - Optional state must not suppress startup text.
@@ -833,7 +847,7 @@ class FactoryRuntime:
                 project.id,
                 type(error).__name__,
             )
-            return None
+            return RoleMemoryGuidance()
 
     @contextmanager
     def bounded_session_reads(

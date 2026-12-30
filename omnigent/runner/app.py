@@ -212,8 +212,8 @@ from omnigent.runner.session_instructions import (
     claude_sdk_session_instructions,
     deliver_in_claim_order,
     forget_session_instructions,
-    latest_session_instructions,
     latest_session_skills,
+    latest_session_update_instructions,
     mark_delivery_unresolved,
     remember_given_instructions,
     remember_pending_instructions,
@@ -3688,7 +3688,9 @@ def create_runner_app(
         _session_init_envelopes[session_id] = (time.monotonic(), envelope)
         # Save the session's instructions so that every launch after this one adds them.
         # An empty string clears the saved text; a message without the field keeps it.
-        remember_session_instructions(session_id, envelope.session_instructions)
+        remember_session_instructions(
+            session_id, envelope.session_instructions, envelope.session_update_instructions
+        )
         remember_sdk_session_instructions(
             session_id,
             envelope.sdk_session_instructions,
@@ -5032,7 +5034,9 @@ def create_runner_app(
             # The shared init saved only the first request's instructions. Save this
             # request's value as well, so that its newer text or clear is not lost, but
             # only when its envelope names the same session, as init itself requires.
-            remember_session_instructions(session_id, envelope.session_instructions)
+            remember_session_instructions(
+                session_id, envelope.session_instructions, envelope.session_update_instructions
+            )
             remember_sdk_session_instructions(
                 session_id,
                 envelope.sdk_session_instructions,
@@ -8910,7 +8914,7 @@ def create_runner_app(
             instructions_update = None
             given_instructions = None
             if harness_name == "claude-native" and body.get("role", "user") == "user":
-                given_instructions = latest_session_instructions(conv_id)
+                given_instructions = latest_session_update_instructions(conv_id)
                 instructions_update = session_instructions_update(conv_id)
                 if instructions_update and not (
                     publication := claim_instructions_publication(conv_id)
