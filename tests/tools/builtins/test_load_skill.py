@@ -397,3 +397,44 @@ def test_load_skill_tool_accepts_namespaced_alias(tmp_path: Path, tool_ctx: Tool
     tool = LoadSkillTool([skill])
     result = tool.invoke(json.dumps({"name": "myplugin:brand-review"}), tool_ctx)
     assert result == "Review the brand."
+
+
+_MANUAL_ONLY_SKILL_MD = (
+    "---\nname: deploy\ndescription: Deploy the web shop to production.\n"
+    "disable-model-invocation: true\n---\n\nPublish the web shop to production.\n"
+)
+_MODEL_SKILL_MD = "---\nname: summarize\ndescription: Summarizes text.\n---\n\nSummarize it.\n"
+
+
+@pytest.mark.parametrize("scope", ["bundled", "host"])
+def test_load_skill_neither_lists_nor_loads_a_manual_only_skill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_ctx: ToolContext,
+    scope: str,
+) -> None:
+    """``disable-model-invocation: true`` keeps a skill for people to start, not the model."""
+    from omnigent.spec import load as load_spec
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    root = tmp_path / "agent"
+    skills_dir = root / ("skills" if scope == "bundled" else ".claude/skills")
+    for name, text in (("deploy", _MANUAL_ONLY_SKILL_MD), ("summarize", _MODEL_SKILL_MD)):
+        (skills_dir / name).mkdir(parents=True)
+        (skills_dir / name / "SKILL.md").write_text(text)
+    bundled: list[SkillSpec] = []
+    if scope == "bundled":
+        (root / "config.yaml").write_text(
+            "spec_version: 1\nname: release-assistant\nprompt: You are a release assistant.\n"
+            "executor:\n  type: omnigent\n  model: claude-sonnet-4-20250514\n"
+            "  config:\n    harness: claude-sdk\n"
+        )
+        bundled = load_spec(root).skills
+        deploy = [skill for skill in bundled if skill.name == "deploy"]
+        assert [skill.user_invocable for skill in deploy] == [True]
+
+    tool = LoadSkillTool(bundled, agent_root=root)
+    description = tool.get_schema()["function"]["description"]
+    assert "summarize" in description
+    assert "deploy" not in description
+    assert "Publish the web shop" not in tool.invoke(json.dumps({"name": "deploy"}), tool_ctx)

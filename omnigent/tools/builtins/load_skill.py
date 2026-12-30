@@ -19,6 +19,8 @@ class LoadSkillTool(Tool):
     ``~/.claude/skills/``, ``~/.agents/skills/``). Returns the
     skill content with an optional resource file listing appended.
     Framework fallbacks never replace a bundled or host-scope skill.
+    Skills marked ``disable-model-invocation: true`` are neither listed
+    nor loaded; only a person may start them.
 
     :param skills: The agent's bundled skill list.
     :param agent_root: Path to the agent's working directory,
@@ -68,11 +70,14 @@ class LoadSkillTool(Tool):
             skill for skill in fallback_skills or [] if skill.name not in discovered_names
         )
         self._skills = all_skills
-        self._skills_by_name: dict[str, SkillSpec] = {s.name: s for s in all_skills}
 
     @property
     def skills(self) -> list[SkillSpec]:
-        """All bundled, host-scope and fallback skills, in precedence order."""
+        """All bundled, host-scope and fallback skills, in precedence order.
+
+        Includes skills the model may not load, so ``read_skill_file`` can still
+        serve the resources of one a person started.
+        """
         return self._skills
 
     @classmethod
@@ -98,7 +103,7 @@ class LoadSkillTool(Tool):
 
         :returns: A tool schema dict.
         """
-        skill_names = [s.name for s in self._skills]
+        skill_names = self._model_skill_names()
         return {
             "type": "function",
             "function": {
@@ -147,10 +152,16 @@ class LoadSkillTool(Tool):
             return "Error: 'name' must be a string"
         skill = find_skill_by_name(self._skills, skill_name)
         if skill is None:
-            available = list(self._skills_by_name.keys())
+            available = self._model_skill_names()
             return f"Error: skill {skill_name!r} not found. Available skills: {available}"
+        if not skill.model_invocable:
+            return f"Error: skill {skill_name!r} can only be started by the user."
         resources = list_skill_resources(skill)
         return format_skill_content(skill, resources)
+
+    def _model_skill_names(self) -> list[str]:
+        """The names of the skills the model may load, in precedence order."""
+        return [s.name for s in self._skills if s.model_invocable]
 
 
 def list_skill_resources(skill: SkillSpec) -> list[str]:

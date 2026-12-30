@@ -17,11 +17,11 @@ SKILL_MD = (
 )
 
 
-def _write_host_skill(workspace: Path, name: str = "example") -> None:
+def _write_host_skill(workspace: Path, name: str = "example", skill_md: str = SKILL_MD) -> None:
     """Install a host-scope skill with a root-level auxiliary file."""
     skill_dir = workspace / ".claude" / "skills" / name
     skill_dir.mkdir(parents=True)
-    (skill_dir / "SKILL.md").write_text(SKILL_MD)
+    (skill_dir / "SKILL.md").write_text(skill_md)
     (skill_dir / "EXTRA.md").write_text("Auxiliary content.\n")
 
 
@@ -231,6 +231,35 @@ def test_read_skill_file_resolves_bundled_skill(
         workflows_enabled=True,
     )
     assert read == "Bundled notes.\n"
+
+
+def test_relayed_load_skill_refuses_a_manual_only_skill_but_its_files_stay_readable(
+    tmp_path: Path,
+    isolated_home: Path,
+) -> None:
+    """The model cannot load the skill; a person who starts it still gets its files."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _write_host_skill(
+        workspace,
+        skill_md=(
+            "---\nname: example\ndescription: An example skill.\n"
+            "disable-model-invocation: true\n---\n\nBody of the example skill.\n"
+        ),
+    )
+    spec = AgentSpec(spec_version=1, skills_filter="all")
+
+    loaded = _execute_skill_tool(
+        "load_skill", {"name": "example"}, agent_spec=spec, runner_workspace=workspace
+    )
+    assert loaded == "Error: skill 'example' can only be started by the user."
+    read = _execute_skill_tool(
+        "read_skill_file",
+        {"skill_name": "example", "path": "EXTRA.md"},
+        agent_spec=spec,
+        runner_workspace=workspace,
+    )
+    assert read == "Auxiliary content.\n"
 
 
 def test_skill_tools_agree_when_filter_suppresses_host_skills(

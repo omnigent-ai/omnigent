@@ -2917,6 +2917,8 @@ def _discover_skills(
 # ``bool``, caught by the ``raw is False`` branch below; this set only catches
 # the *quoted* forms (e.g. ``user-invocable: "no"``) that arrive as ``str``.
 _FALSEY_STRINGS = frozenset({"false", "no", "off", "0"})
+# The quoted spellings treated as boolean true, for flags that default to false.
+_TRUTHY_STRINGS = frozenset({"true", "yes", "on", "1"})
 
 
 def _falsey_flag(raw: object) -> bool:
@@ -2939,6 +2941,21 @@ def _falsey_flag(raw: object) -> bool:
     if raw is False:
         return True
     return isinstance(raw, str) and raw.strip().lower() in _FALSEY_STRINGS
+
+
+def _truthy_flag(raw: object) -> bool:
+    """
+    Return whether a YAML frontmatter flag reads as boolean ``true``.
+
+    The counterpart of :func:`_falsey_flag`, accepting quoted spellings in
+    :data:`_TRUTHY_STRINGS` as well as a genuine YAML ``True``.
+
+    :param raw: The raw frontmatter value, e.g. ``True``, ``"yes"``, or ``None``.
+    :returns: ``True`` only when *raw* means boolean true.
+    """
+    if raw is True:
+        return True
+    return isinstance(raw, str) and raw.strip().lower() in _TRUTHY_STRINGS
 
 
 # The only line recovery rewrites: a top-level ``description:`` whose value
@@ -3124,6 +3141,7 @@ def _parse_skill(skill_md: Path) -> SkillSpec:
         skill_dir=skill_md.parent,
         user_invocable=user_invocable,
         display_name=label if label != skill_md.parent.name else None,
+        model_invocable=not _truthy_flag(frontmatter.get("disable-model-invocation")),
     )
 
 
