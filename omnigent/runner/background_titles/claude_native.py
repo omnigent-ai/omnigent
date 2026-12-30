@@ -53,6 +53,10 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
     )
     args = [
         "--safe-mode",
+        "--strict-mcp-config",
+        "--mcp-config",
+        '{"mcpServers":{}}',
+        "--disable-slash-commands",
         "--system-prompt",
         build_background_title_instructions(context.additional_instructions),
         "-p",
