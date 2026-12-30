@@ -34,6 +34,7 @@ export function factoryRuntimeConfigChanged(before: ProjectConfig, after: Projec
   return (
     before.host_type !== after.host_type ||
     before.host_id !== after.host_id ||
+    before.sandbox_provider !== after.sandbox_provider ||
     before.workspace !== after.workspace
   );
 }

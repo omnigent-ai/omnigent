@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Conversation, SessionSortBy } from "@/hooks/useConversations";
 import { clearOptimisticTitles, recordOptimisticTitle } from "@/lib/optimisticTitles";
+import { LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ } from "@/lib/permissionsApi";
 import { orderSessionFamilies } from "@/lib/sessionFamilies";
 import type { SidebarCustomOrder } from "@/lib/sidebarViewPreferences";
 import {
@@ -15,6 +16,7 @@ import {
   groupConversations,
   getConversationAgentType,
   customSortOrder,
+  isOwnedByViewer,
   isSharedAutomationRun,
   migratePinnedConversationIds,
   moveCustomOrder,
@@ -116,6 +118,24 @@ describe("computeNextActiveOverride", () => {
 
   it("drops the override while the new active chat hasn't loaded yet", () => {
     expect(computeNextActiveOverride("c", [a, b], { id: "a", updatedAt: 100 })).toBeNull();
+  });
+});
+
+describe("isOwnedByViewer", () => {
+  it("prefers the owner, then reads the viewer's own grant level", () => {
+    const me = "me@example.com";
+    const cases: [string, Parameters<typeof isOwnedByViewer>[0], boolean][] = [
+      ["the viewer's own row", { owner: me }, true],
+      ["another owner's row", { owner: "other@example.com" }, false],
+      ["no owner or level (permissions off)", {}, true],
+      ["no owner, owner level", { owner: null, permission_level: LEVEL_OWNER }, true],
+      // No owner-level grant left: the server sends owner: null with the viewer's own grant.
+      ["no owner, read grant", { owner: null, permission_level: LEVEL_READ }, false],
+      ["no owner, edit grant", { owner: null, permission_level: LEVEL_EDIT }, false],
+    ];
+    for (const [name, row, owned] of cases) {
+      expect(isOwnedByViewer(row, me), name).toBe(owned);
+    }
   });
 });
 
