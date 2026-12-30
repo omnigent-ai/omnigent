@@ -70,7 +70,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
 
 from omnigent.policies.schema import (
     SESSION_COST_ASK_APPROVED_STATE_KEY,
@@ -569,6 +568,8 @@ def _todays_daily_record(event: PolicyEvent) -> Mapping[str, object] | None:
     :returns: Today's ``event["context"]["user_daily_cost"]`` record, or
         ``None`` when the engine didn't inject one for today.
     """
+    from omnigent.db.utils import now_epoch, utc_day
+
     context = event.get("context") or {}
     daily_records = context.get("user_daily_cost") or []
     if not isinstance(daily_records, list) or not daily_records:
@@ -576,7 +577,7 @@ def _todays_daily_record(event: PolicyEvent) -> Mapping[str, object] | None:
     if not any(isinstance(record, dict) and record.get("day_utc") for record in daily_records):
         record = daily_records[0]
         return record if isinstance(record, dict) else None
-    today = datetime.now(UTC).date().isoformat()
+    today = utc_day(now_epoch())
     return next(
         (
             record

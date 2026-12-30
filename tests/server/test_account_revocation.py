@@ -10,7 +10,7 @@ import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
 
-from tests._helpers.cost_days import earlier_day_in_period
+from tests._helpers.utc_clock import freeze_utc_day
 from tests.server.helpers import build_agent_bundle
 
 # Import the helper's app factory before setup_app temporarily replaces it.
@@ -474,12 +474,8 @@ def test_daily_budget_write_obeys_account_lifecycle(
 
 
 def test_daily_budget_counts_only_today_beside_period_budget(setup_app, monkeypatch):
-    from omnigent.db.utils import now_epoch, utc_day
-    from omnigent.server.routes._sessions import helpers
-
     _, alice, stores, _ = setup_app
-    today = date.fromisoformat(utc_day(now_epoch()))
-    period, earlier = earlier_day_in_period(today)
+    earlier, today = date(2026, 8, 24), date(2026, 8, 26)
     guardrails = {
         "policies": {
             "daily_budget": {
@@ -493,16 +489,16 @@ def test_daily_budget_counts_only_today_beside_period_budget(setup_app, monkeypa
                 "type": "function",
                 "function": {
                     "path": "omnigent.policies.builtins.cost.user_period_cost_budget",
-                    "arguments": {"period": period, "max_cost_usd": 100.0},
+                    "arguments": {"period": "month", "max_cost_usd": 100.0},
                 },
             },
         }
     }
 
     earlier_session = create_session(alice, guardrails=guardrails).json()["session_id"]
-    with monkeypatch.context() as clock:
-        clock.setattr(helpers, "_utc_day", lambda _epoch: earlier.isoformat())
-        assert report_cost(alice, earlier_session, 0.1).status_code == 202
+    freeze_utc_day(monkeypatch, earlier)
+    assert report_cost(alice, earlier_session, 0.1).status_code == 202
+    freeze_utc_day(monkeypatch, today)
     session_id = create_session(alice, guardrails=guardrails).json()["session_id"]
     assert report_cost(alice, session_id, 10.0).status_code == 202
     recorded = stores["conversation_store"].list_daily_cost_states("alice", earlier.isoformat())

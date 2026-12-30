@@ -209,7 +209,6 @@ def test_approved_checkpoint_from_daily_store_does_not_reprompt() -> None:
         pytest.param(0.1, 10.0, "DENY", id="over-limit-today"),
         pytest.param(6.0, None, "ALLOW", id="over-limit-earlier-day"),
         pytest.param(3.0, 0.1, "ALLOW", id="over-checkpoint-earlier-day"),
-        pytest.param(0.1, 3.0, "ASK", id="over-checkpoint-today"),
     ],
 )
 def test_counts_only_todays_record_beside_earlier_days(

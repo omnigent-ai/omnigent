@@ -33,7 +33,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from tests._helpers.cost_days import earlier_day_in_period
+from tests._helpers.utc_clock import freeze_utc_day
 
 
 def _engine_with_owner(
@@ -205,15 +205,17 @@ _TOOL_CALL = EvaluationContext(
     content={"name": "sys_os_shell", "arguments": {}},
     tool_name="sys_os_shell",
 )
+_TODAY = date(2026, 8, 26)
+_EARLIER_THIS_MONTH = date(2026, 8, 24)
 
 
 @pytest.mark.asyncio
 async def test_daily_approval_refreshes_todays_record_beside_earlier_day(
     conversation_store: SqlAlchemyConversationStore,
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    today = date.fromisoformat(utc_day(now_epoch()))
-    period, earlier = earlier_day_in_period(today)
+    freeze_utc_day(monkeypatch, _TODAY)
     injected: list[list[dict]] = []
 
     def record_injected_days(event: dict) -> dict:
@@ -233,29 +235,29 @@ async def test_daily_approval_refreshes_todays_record_beside_earlier_day(
             _tool_call_policy(
                 "period",
                 "omnigent.policies.builtins.cost.user_period_cost_budget",
-                user_period_cost_budget(period=period, max_cost_usd=100.0),
+                user_period_cost_budget(period="month", max_cost_usd=100.0),
             ),
             _tool_call_policy("injected_days", "tests.record_injected_days", record_injected_days),
         ],
-        {earlier: 3.0, today: 3.0},
+        {_EARLIER_THIS_MONTH: 3.0, _TODAY: 3.0},
     )
 
     first = await engine.evaluate(_TOOL_CALL)
     assert first.action == PolicyAction.ASK
     engine.apply_state_updates(first.state_updates, approved=True)
-    await engine.evaluate(_TOOL_CALL)
+    assert (await engine.evaluate(_TOOL_CALL)).action == PolicyAction.ALLOW
 
     approved_by_day = {day["day_utc"]: day["ask_approved_usd"] for day in injected[-1]}
-    assert approved_by_day == {earlier.isoformat(): 0.0, today.isoformat(): 2.0}
+    assert approved_by_day == {_EARLIER_THIS_MONTH.isoformat(): 0.0, _TODAY.isoformat(): 2.0}
 
 
 @pytest.mark.asyncio
 async def test_period_approval_before_spend_today_does_not_reask_on_same_engine(
     conversation_store: SqlAlchemyConversationStore,
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    today = date.fromisoformat(utc_day(now_epoch()))
-    period, earlier = earlier_day_in_period(today)
+    freeze_utc_day(monkeypatch, _TODAY)
     engine = _engine_over_two_days(
         conversation_store,
         db_uri,
@@ -265,11 +267,11 @@ async def test_period_approval_before_spend_today_does_not_reask_on_same_engine(
                 "period",
                 "omnigent.policies.builtins.cost.user_period_cost_budget",
                 user_period_cost_budget(
-                    period=period, max_cost_usd=100.0, ask_thresholds_usd=[50.0]
+                    period="month", max_cost_usd=100.0, ask_thresholds_usd=[50.0]
                 ),
             )
         ],
-        {earlier: 60.0},
+        {_EARLIER_THIS_MONTH: 60.0},
     )
 
     first = await engine.evaluate(_TOOL_CALL)
