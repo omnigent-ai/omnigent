@@ -694,13 +694,9 @@ def test_a_conversation_comments_time_links_to_the_comment(
         expect(link).to_have_attribute("href", _COMMENT_URL)
         link.evaluate(_WATCH_LINK)
         link.hover()
-        page.wait_for_timeout(2_000)
+        page.wait_for_timeout(12_000)
         if attempt >= 3:
-            link.evaluate(
-                "node => { node.closest('[data-pull-request-details], [role=tabpanel]')"
-                ".querySelector('.scroll-mt-4.space-y-4').style.paddingBottom = '49px'; }"
-            )
-        page.wait_for_timeout(9_000)
+            link.hover()
         for move in page.evaluate("window.__moves"):
             print("MOVE", attempt, json.dumps(move))
         expect(link).to_have_css("text-decoration-line", "underline", timeout=1_000)
