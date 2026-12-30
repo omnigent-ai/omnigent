@@ -8109,29 +8109,75 @@ async def test_live_host_seen_after_a_saved_failure_does_not_hold_back(db_uri: s
     assert await other.load_unattended_backoff(session_id, host_seen_at=wall[0] - 5) is None
 
 
-async def test_conflicting_launch_failure_saves_keep_retrying(db_uri: str) -> None:
-    """A save that keeps losing conditional writes retries until it lands."""
+async def test_launch_failure_save_merges_with_competing_saves(db_uri: str) -> None:
+    """A save that loses its conditional write to another replica's save merges with it
+    and counts its failure after the other's."""
+    import json
 
-    class ConflictingStore(_HeldStreakStore):
-        conflicts = 5
+    class RacingStore(_HeldStreakStore):
+        """Lets another replica save a failure between each read and write, twice."""
 
-        def replace_label_if(
-            self, conversation_id: str, key: str, *, expected: str | None, value: str | None
-        ) -> bool:
-            if self.conflicts:
-                self.conflicts -= 1
-                return False
-            return super().replace_label_if(conversation_id, key, expected=expected, value=value)
+        races = 2
+
+        def get_labels(self, conversation_id: str, keys: tuple[str, ...]) -> dict[str, str]:
+            labels = super().get_labels(conversation_id, keys)
+            if self.races:
+                self.races -= 1
+                (key,) = keys
+                current = labels.get(key)
+                count = 0 if current is None else int(json.loads(current)["failures"])
+                competing = json.dumps(
+                    {
+                        "failures": count + 1,
+                        "reset_at": 0,
+                        "recent": [1_699_999_000 + i for i in range(count + 1)],
+                        "error": "another replica",
+                    }
+                )
+                assert self._store.replace_label_if(
+                    conversation_id, key, expected=current, value=competing
+                )
+            return labels
 
     store = SqlAlchemyConversationStore(db_uri)
     session_id = store.create_conversation().id
-    conflicting = ConflictingStore(store)
-    conflicting.release.set()
-    tracker = ManagedLaunchTracker(streak_store=conflicting)
+    racing = RacingStore(store)
+    racing.release.set()
+    tracker = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_000.0, streak_store=racing)
     _fail_launch(tracker, session_id)
     await poll_until_async(lambda: not tracker._streak_saves)
-    assert conflicting.conflicts == 0
+
+    assert racing.races == 0
+    assert _saved_failure_count(store, session_id) == 3
+    backoff = await tracker.load_unattended_backoff(session_id)
+    assert backoff is not None
+    assert backoff[0].failures == 3
+    assert "did not come online" in backoff[0].error
+
+
+async def test_late_saved_success_drops_failures_before_it(db_uri: str) -> None:
+    """A success whose save lands after a later failure was saved elsewhere still drops
+    the failures before it, so the later failure counts as the first."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    early = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_000.0, streak_store=store)
+    _fail_launch(early, session_id)
+    await poll_until_async(lambda: _saved_failure_count(store, session_id) == 1)
+
+    held = _HeldStreakStore(store)
+    succeeded = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_100.0, streak_store=held)
+    succeeded.begin(session_id)
+    succeeded.finish(session_id)
+    late = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_200.0, streak_store=store)
+    _fail_launch(late, session_id)
+    await poll_until_async(lambda: _saved_failure_count(store, session_id) == 2)
+
+    held.release.set()
+    await poll_until_async(lambda: not succeeded._streak_saves)
     assert _saved_failure_count(store, session_id) == 1
+    backoff = await late.load_unattended_backoff(session_id)
+    assert backoff is not None
+    assert backoff[0].failures == 1
 
 
 async def test_draining_launch_failure_saves_waits_for_a_pending_save(db_uri: str) -> None:

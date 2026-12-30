@@ -820,9 +820,13 @@ class LaunchFailureStreak:
 # a restart, backs off from the same count. Server-owned, so clients can't reset it.
 MANAGED_LAUNCH_FAILURES_LABEL_KEY = SERVER_OWNED_LABEL_PREFIX + "managed_launch_failures.v1"
 _PERSISTED_STREAK_ERROR_MAX_LEN = 160
-# Conflicting writes a save retries quietly before it warns; it keeps retrying after.
-_PERSISTED_STREAK_QUIET_CONFLICTS = 3
-_PERSISTED_STREAK_RETRY_MAX_S = 2.0
+# Each save is one bounded task per launch outcome: this many conditional writes, with a
+# short pause after each conflict. What doesn't land stays for the session's next save.
+_PERSISTED_STREAK_WRITE_ATTEMPTS = 5
+_PERSISTED_STREAK_RETRY_S = 0.05
+# Failure times kept on the label, so a success saved late drops the failures before it.
+# The backoff caps from the fifth failure, so older ones only change the reported count.
+_PERSISTED_STREAK_RECENT_FAILURES = 4
 # How long shutdown waits for pending saves.
 _PERSISTED_STREAK_DRAIN_S = 5.0
 
@@ -849,18 +853,23 @@ class _PersistedStreak:
 
     :param failures: Failed launches since *reset_at*; ``0`` after a success.
     :param error: The latest failure's detail.
-    :param retry_after_epoch: Epoch deadline of the latest failure's backoff.
+    :param recent: Epoch times of the latest failures, oldest first, at most
+        :data:`_PERSISTED_STREAK_RECENT_FAILURES`.
     :param reset_at: Epoch time of the latest successful launch, ``0`` when unknown.
     """
 
     failures: int
     error: str
-    retry_after_epoch: float
+    recent: tuple[float, ...] = ()
     reset_at: float = 0.0
 
     @property
     def failed_at_epoch(self) -> float:
-        return self.retry_after_epoch - unattended_relaunch_backoff_s(self.failures)
+        return self.recent[-1] if self.recent else 0.0
+
+    @property
+    def retry_after_epoch(self) -> float:
+        return self.failed_at_epoch + unattended_relaunch_backoff_s(self.failures)
 
 
 @dataclass(frozen=True, eq=False)
@@ -880,9 +889,9 @@ def _merge_launch_state(
     """
     Combine the saved state with a replica's unsaved success and failures.
 
-    Only failures after the latest success count, wherever either ran. A saved
-    streak whose last failure is newer than that success is kept whole, since
-    the label doesn't record when its earlier failures happened.
+    Only failures after the latest success count, wherever either ran. The label
+    keeps the latest failures' times; when all of them follow this replica's
+    success, failures older than those are counted too, since their times aren't kept.
 
     :param saved: The session's saved state, or ``None`` when it has none.
     :param success_at: Epoch time of this replica's unsaved success, if any.
@@ -893,31 +902,25 @@ def _merge_launch_state(
     saved_reset_at = saved.reset_at if saved is not None else 0.0
     reset_at = max(saved_reset_at, success_at or 0.0)
     failures = 0
-    latest_failure = 0.0
-    latest_error = ""
-    # This replica's success is newer than a saved failure from the same instant.
-    if (
-        saved is not None
-        and saved.failures > 0
-        and (success_at is None or saved.failed_at_epoch > success_at)
-    ):
-        failures = saved.failures
-        latest_failure = saved.failed_at_epoch
-        latest_error = saved.error
+    recent: list[float] = []
+    if saved is not None and saved.failures > 0:
+        # This replica's success is newer than a saved failure from the same instant.
+        kept = [t for t in saved.recent if success_at is None or t > success_at]
+        # With every known failure after the success, the older uncounted ones may be too.
+        failures = saved.failures if len(kept) == len(saved.recent) else len(kept)
+        recent = kept
     # This replica's own success dropped its earlier failures, so these all follow it.
     # Against a success saved elsewhere a tie counts as a failure: a coarse clock can
     # give a failure right after it the same time.
     newer = [t for t in failed_at if t >= saved_reset_at]
-    if newer:
-        failures += len(newer)
-        latest_failure = max(latest_failure, *newer)
-        latest_error = error
+    failures += len(newer)
     if failures == 0:
-        return _PersistedStreak(failures=0, error="", retry_after_epoch=0.0, reset_at=reset_at)
+        return _PersistedStreak(failures=0, error="", reset_at=reset_at)
+    latest_error = error if newer else (saved.error if saved is not None else "")
     return _PersistedStreak(
         failures=failures,
         error=latest_error,
-        retry_after_epoch=latest_failure + unattended_relaunch_backoff_s(failures),
+        recent=tuple(sorted(recent + newer)[-_PERSISTED_STREAK_RECENT_FAILURES:]),
         reset_at=reset_at,
     )
 
@@ -927,7 +930,7 @@ def _encode_persisted_streak(streak: _PersistedStreak) -> str:
     while True:
         data: dict[str, Any] = {"failures": streak.failures, "reset_at": round(streak.reset_at, 3)}
         if streak.failures:
-            data["retry_after"] = round(streak.retry_after_epoch, 3)
+            data["recent"] = [round(t, 3) for t in streak.recent]
             data["error"] = error
         value = json.dumps(data, separators=(",", ":"))
         # Escaping can lengthen the error past what a label holds.
@@ -943,14 +946,17 @@ def _decode_persisted_streak(raw: str | None) -> _PersistedStreak | None:
         data = json.loads(raw)
         failures = int(data["failures"])
         reset_at = float(data.get("reset_at", 0.0))
-        retry_after = float(data["retry_after"]) if failures > 0 else 0.0
+        recent = tuple(sorted(float(t) for t in data.get("recent", ())))
         error = str(data.get("error", ""))
     except (ValueError, TypeError, KeyError, AttributeError):
         return None
-    if failures < 0:
+    if failures < 0 or (failures > 0 and not recent):
         return None
     return _PersistedStreak(
-        failures=failures, error=error, retry_after_epoch=retry_after, reset_at=reset_at
+        failures=failures,
+        error=error,
+        recent=recent[-_PERSISTED_STREAK_RECENT_FAILURES:],
+        reset_at=reset_at,
     )
 
 
@@ -1155,7 +1161,7 @@ class ManagedLaunchTracker:
             unsaved = len(self._unsaved_failures.get(session_id, ()))
             success = self._unsaved_successes.get(session_id)
             try:
-                labels = await asyncio.to_thread(
+                labels = await to_thread_joined(
                     store.get_labels, session_id, (MANAGED_LAUNCH_FAILURES_LABEL_KEY,)
                 )
             except Exception:
@@ -1252,13 +1258,16 @@ class ManagedLaunchTracker:
         store = self._streak_store
         assert store is not None
         key = MANAGED_LAUNCH_FAILURES_LABEL_KEY
-        conflicts = 0
-        while True:
+        for attempt in range(_PERSISTED_STREAK_WRITE_ATTEMPTS):
+            if attempt:
+                # Another replica saved meanwhile; merge with what it wrote.
+                await asyncio.sleep(_PERSISTED_STREAK_RETRY_S * attempt)
             failed_at = list(self._unsaved_failures.get(session_id, ()))
             success = self._unsaved_successes.get(session_id)
             if not failed_at and success is None:
                 return
-            labels = await asyncio.to_thread(store.get_labels, session_id, (key,))
+            # Joined, so a cancelled save never leaves a write landing behind the next one.
+            labels = await to_thread_joined(store.get_labels, session_id, (key,))
             if (
                 self._unsaved_failures.get(session_id, []) != failed_at
                 or self._unsaved_successes.get(session_id) is not success
@@ -1273,19 +1282,16 @@ class ManagedLaunchTracker:
                 error=local.error if local is not None else "",
             )
             value = _encode_persisted_streak(merged)
-            if value == raw or await asyncio.to_thread(
+            if value == raw or await to_thread_joined(
                 partial(store.replace_label_if, session_id, key, expected=raw, value=value)
             ):
                 self._settle_saved(session_id, merged, success=success, failures=len(failed_at))
                 return
-            # Another replica saved meanwhile; merge with what it wrote.
-            conflicts += 1
-            if conflicts == _PERSISTED_STREAK_QUIET_CONFLICTS:
-                _logger.warning(
-                    "Saving the launch failures of session %s keeps conflicting; retrying",
-                    session_id,
-                )
-            await asyncio.sleep(min(0.05 * 2**conflicts, _PERSISTED_STREAK_RETRY_MAX_S))
+        _logger.warning(
+            "Could not save the launch failures of session %s: the saved value kept "
+            "changing; the session's next save includes them",
+            session_id,
+        )
 
     def _settle_saved(
         self,

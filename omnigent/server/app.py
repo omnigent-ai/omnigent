@@ -3894,8 +3894,6 @@ def create_app(
                 unregister_factory_tools()
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
-            # Saves still writing a launch's outcome would otherwise be lost with the process.
-            await app_inst.state.managed_launches.drain_streak_saves()
             # Record the events the trigger worker still holds, briefly; then another app
             # in this process must not record into this one's stores.
             await asyncio.to_thread(session_triggers.flush)
@@ -3932,6 +3930,8 @@ def create_app(
             await cancel_managed_launch_tasks(
                 drain_s=sandbox_config.shutdown_drain_s if sandbox_config is not None else 0.0
             )
+            # After the launches settle, so a cancelled launch's outcome is saved too.
+            await app_inst.state.managed_launches.drain_streak_saves()
             if startup_inputs is not None:
                 await startup_inputs.shutdown()
             if factory_inputs is not None and factory_inputs is not startup_inputs:
