@@ -6,6 +6,6 @@
   "dependencies": {
     "@anthropic-ai/claude-code": "2.1.295",
     "@earendil-works/pi-coding-agent": "1.3.0",
-    "@openai/codex": "0.179.0"
+    "@openai/codex": "0.180.0"
   }
 }
