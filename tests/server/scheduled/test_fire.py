@@ -3732,26 +3732,51 @@ async def test_continue_sends_the_prompt_into_the_session(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("run_now", "cleared_by"),
-    [(False, "consumed"), (True, "interrupted"), (False, "evicted"), (False, "restart")],
+    ("run_now", "cleared_by", "forged_author"),
+    [
+        (False, "consumed", None),
+        (True, "interrupted", None),
+        (False, "evicted", None),
+        (False, "restart", None),
+        (False, "consumed", "editor@example.com"),
+    ],
 )
 async def test_continue_skips_while_its_previous_prompt_waits(
-    run_now: bool, cleared_by: str, monkeypatch: pytest.MonkeyPatch
+    run_now: bool,
+    cleared_by: str,
+    forged_author: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.runtime import pending_inputs
 
     session = _continued_session()
-    store = FakeScheduledTaskStore(
-        rows={"task_1": _continuing_task(), "task_2": _continuing_task(id="task_2")}
-    )
+    task = _continuing_task(user_id="owner@example.com" if forged_author else None)
+    store = FakeScheduledTaskStore(rows={"task_1": task, "task_2": _continuing_task(id="task_2")})
     deps = _deps(store, conversation_store=_ExistingConversationStore(session))
 
     async def queue_prompt(conv: Any, task: ScheduledTask) -> None:
         event = fire_mod._task_event(task)
-        pending_inputs.record(conv.id, event.data["content"], origin=event.data.get("origin"))
+        pending_inputs.record(
+            conv.id,
+            event.data["content"],
+            created_by=task.user_id or RESERVED_USER_LOCAL,
+            origin=event.data.get("origin"),
+        )
 
     try:
+        if forged_author is not None:
+            event = fire_mod._task_event(task)
+            forged = pending_inputs.record(
+                session.id,
+                event.data["content"],
+                created_by=forged_author,
+                origin=event.data["origin"],
+            )
         await _fire_legacy(deps, run_now=False, launch_dispatch=queue_prompt)
+        if forged_author is not None:
+            assert [run["status"] for run in store.runs] == ["succeeded"]
+            assert len(pending_inputs.snapshot_for(session.id)) == 2
+            pending_inputs.resolve(session.id, forged)
         [first] = pending_inputs.snapshot_for(session.id)
         await _fire_legacy(deps, run_now=run_now, launch_dispatch=queue_prompt)
 
