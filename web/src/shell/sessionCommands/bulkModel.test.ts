@@ -18,7 +18,8 @@ const FACTS: BulkSessionFacts = {
   unread: 0,
   flaggable: 2,
   owned: 2,
-  ownedArchived: 0,
+  archivable: 2,
+  archivableArchived: 0,
   canMove: true,
   busy: false,
 };
@@ -53,10 +54,10 @@ describe("bulkSessionCommands", () => {
     expect(commandsFor({ flaggable: 0 }).reason("mark-unread")).toBe(BULK_NONE_FLAGGABLE_REASON);
   });
 
-  it("swaps Archive for Unarchive only when every owned session is archived", () => {
-    expect(commandsFor({ ownedArchived: 1 }).listed).toContain("archive");
-    expect(commandsFor({ ownedArchived: 1 }).listed).not.toContain("unarchive");
-    const archived = commandsFor({ ownedArchived: 2 });
+  it("swaps Archive for Unarchive only when every archivable session is archived", () => {
+    expect(commandsFor({ archivableArchived: 1 }).listed).toContain("archive");
+    expect(commandsFor({ archivableArchived: 1 }).listed).not.toContain("unarchive");
+    const archived = commandsFor({ archivableArchived: 2 });
     expect(archived.listed).toContain("unarchive");
     expect(archived.listed).not.toContain("archive");
   });

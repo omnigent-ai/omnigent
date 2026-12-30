@@ -129,6 +129,7 @@ def _pull_request_stack(
     comments: list[dict[str, Any]] | None = None,
     size: dict[str, Any] | None = None,
     threads: list[dict[str, Any]] | None = None,
+    overview: dict[str, Any] | None = None,
     host_env: dict[str, str] | None = None,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
@@ -149,6 +150,7 @@ def _pull_request_stack(
     :param comments: The PR's conversation comments.
     :param threads: The PR's review conversations.
     :param size: The diff size and update time the PR's overview reports.
+    :param overview: More of the PR's ``gh pr view`` fields, such as its reviews and checks.
     :param host_env: More environment for the host, such as a proxy for its HTTPS reads.
     """
     workspace = tmp_path / "workspace"
@@ -189,6 +191,7 @@ def _pull_request_stack(
         comments=comments,
         size=size,
         threads=threads,
+        overview=overview,
     )
     write_fake_gh(binary, {**config, "revisions": revisions})
     server_env = {
@@ -448,6 +451,40 @@ def test_the_list_shows_and_sorts_by_the_hosts_diff_sizes_and_update_times(
         _assert_no_gh_call_failed(session.gh_binary)
 
 
+# One reviewer approved, but GitHub still requires another: the PR is blocked, its checks failing.
+_ONE_OF_SEVERAL_APPROVALS = {
+    "latestReviews": [
+        {"author": {"login": "reviewer-a"}, "state": "APPROVED", "submittedAt": _UPDATED_AT}
+    ],
+    "reviewRequests": [{"__typename": "User", "login": "reviewer-b"}],
+    "reviewDecision": "REVIEW_REQUIRED",
+    "mergeStateStatus": "BLOCKED",
+    "statusCheckRollup": [
+        {
+            "__typename": "CheckRun",
+            "name": "unit-tests",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+        }
+    ],
+}
+
+
+def test_a_row_still_needing_approvals_does_not_say_approved(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """A PR GitHub still requires reviews for isn't Approved, though one reviewer approved."""
+    with _pull_request_stack(tmp_path, overview=_ONE_OF_SEVERAL_APPROVALS) as session:
+        sidebar = _open_pull_request_list(page, session)
+        row = _row_in_group(sidebar, "Open")
+        # The failing checks show once the row's own read, which carries its reviews, lands.
+        expect(row.locator(".pr-list-checks.failing")).to_be_visible(timeout=60_000)
+        expect(row.locator('[data-status-meaning="approved"]')).to_have_count(0, timeout=5_000)
+        expect(row.get_by_role("img", name="Approved", exact=True)).to_have_count(0)
+        expect(row.get_by_role("img", name="Review Requested", exact=True)).to_be_visible()
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
 @pytest.mark.parametrize(
     ("color_scheme", "purple"),
     [("light", "rgb(117, 63, 204)"), ("dark", "rgb(191, 168, 255)")],
@@ -616,8 +653,14 @@ def test_a_conversation_comments_time_links_to_the_comment(
         expect(card).to_have_count(1, timeout=60_000)
         link = card.get_by_role("link", name="2h ago")
         expect(link).to_have_attribute("href", _COMMENT_URL)
-        link.hover()
-        expect(link).to_have_css("text-decoration-line", "underline")
+
+        # Late content can move the link from under the pointer, so point at it again.
+        def underlined_on_hover() -> bool:
+            link.hover()
+            decoration = link.evaluate("element => getComputedStyle(element).textDecorationLine")
+            return decoration == "underline"
+
+        poll_until(underlined_on_hover, timeout_s=15)
         card.screenshot(path=str(tmp_path / "comment-time-link.png"))
 
         with page.expect_popup() as popup:
@@ -1035,6 +1078,12 @@ def test_the_pull_requests_app_opens_the_sessions_only_pull_request(
 ) -> None:
     """The app opens the session's one PR, here its branch's, until the list is asked for."""
     with _pull_request_stack(tmp_path, linked=False) as session:
+        # Import the branch's PR first: the app keeps its list when the list isn't imported yet.
+        httpx.get(
+            f"{session.base_url}/v1/sessions/{session.session_id}/resources/github",
+            timeout=60.0,
+            trust_env=False,
+        ).raise_for_status()
         page.set_viewport_size({"width": 1440, "height": 900})
         page.goto(f"{session.base_url}/c/{session.session_id}")
         sidebar = _open_pull_requests_app(page)

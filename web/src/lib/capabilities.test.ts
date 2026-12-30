@@ -29,6 +29,7 @@ function info(overrides: Partial<ServerInfo>): ServerInfo {
     enabled_connections: [],
     sharing_mode: "on",
     public_sharing_enabled: true,
+    comment_sharing_enabled: false,
     server_version: null,
     smart_routing_enabled: false,
     smart_routing_sources: { external: false, oss: false },
@@ -223,6 +224,16 @@ describe("resolveServerInfo sandbox_providers", () => {
     },
   );
 
+  it.each([
+    [true, true],
+    [false, false],
+    [undefined, undefined],
+    ["false", undefined],
+    [null, undefined],
+  ])("keeps only a boolean ticket-cleanup answer (%j)", async (value, expected) => {
+    expect((await probe({ factory_ticket_cleanup: value })).factory_ticket_cleanup).toBe(expected);
+  });
+
   it.each([undefined, false, "true", true])(
     "requires an explicit durable-input capability (%s)",
     async (value) => {
@@ -284,6 +295,24 @@ describe("resolveServerInfo sandbox_providers", () => {
       sandbox_providers: ["modal", 7, null, "e2b"],
     });
     expect(resolved.sandbox_providers).toEqual(["modal", "e2b"]);
+  });
+});
+
+describe("resolveServerInfo comment_sharing_enabled", () => {
+  it("keeps an explicit true", async () => {
+    const resolved = await probe({ comment_sharing_enabled: true });
+    expect(resolved.comment_sharing_enabled).toBe(true);
+  });
+
+  it("fails closed when an older server omits the field", async () => {
+    // A missing field means the server can't accept comment grants.
+    const resolved = await probe({ sharing_mode: "on" });
+    expect(resolved.comment_sharing_enabled).toBe(false);
+  });
+
+  it("fails closed on a non-boolean value", async () => {
+    const resolved = await probe({ comment_sharing_enabled: "true" });
+    expect(resolved.comment_sharing_enabled).toBe(false);
   });
 });
 
@@ -557,6 +586,64 @@ it.each([
   expect((await probe({ session_message_max_chars: advertised })).session_message_max_chars).toBe(
     expected,
   );
+});
+
+it.each([
+  [{ session_leave_enabled: true }, true],
+  [{ session_leave_enabled: false }, false],
+  // Leave shows only when the server advertises it.
+  [{ sharing_mode: "on" }, false],
+])("parses session_leave_enabled fail closed for %j", async (body, expected) => {
+  expect((await probe(body)).session_leave_enabled).toBe(expected);
+});
+
+describe("resolveServerInfo user_directory_available", () => {
+  // Only an explicit false rules Members out. A server that predates the field
+  // omits it, and Members then follows the usual admin and single-user rules.
+  it.each([
+    [true, true, true],
+    [false, false, false],
+    [undefined, undefined, true],
+    ["false", undefined, true],
+  ] as const)("reads %j as %j, so Members can load: %j", async (advertised, decoded, available) => {
+    const resolved = await probe({
+      sharing_mode: "on",
+      ...(advertised === undefined ? {} : { user_directory_available: advertised }),
+    });
+    const { userDirectoryAvailable } = await import("./capabilities");
+    expect(resolved.user_directory_available).toBe(decoded);
+    expect(userDirectoryAvailable(resolved)).toBe(available);
+  });
+
+  it("leaves Members to the usual rules while the probe loads", async () => {
+    const { userDirectoryAvailable } = await import("./capabilities");
+    expect(userDirectoryAvailable("loading")).toBe(true);
+  });
+});
+
+describe("resolveServerInfo sharing_settings_editable", () => {
+  // Only an explicit false rules the Sharing page out. A server that predates
+  // the field omits it, and Sharing then follows the usual admin and
+  // single-user rules.
+  it.each([
+    [true, true, true],
+    [false, false, false],
+    [undefined, undefined, true],
+    ["false", undefined, true],
+  ] as const)("reads %j as %j, so Sharing can load: %j", async (advertised, decoded, available) => {
+    const resolved = await probe({
+      sharing_mode: "on",
+      ...(advertised === undefined ? {} : { sharing_settings_editable: advertised }),
+    });
+    const { sharingSettingsAvailable } = await import("./capabilities");
+    expect(resolved.sharing_settings_editable).toBe(decoded);
+    expect(sharingSettingsAvailable(resolved)).toBe(available);
+  });
+
+  it("leaves Sharing to the usual rules while the probe loads", async () => {
+    const { sharingSettingsAvailable } = await import("./capabilities");
+    expect(sharingSettingsAvailable("loading")).toBe(true);
+  });
 });
 
 describe("resolveServerInfo scheduled_task_session_modes", () => {

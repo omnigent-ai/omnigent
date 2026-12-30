@@ -6,8 +6,9 @@ import { apiErrorFromResponse } from "@/lib/sessionsApi";
 
 export type SuggestionKind = "followup" | "info" | "reminder";
 export type SuggestionStatus = "unread" | "read" | "done" | "dismissed";
-export type SuggestionResolution =
+type UserResolution =
   "none" | "action_taken" | "already_done" | "useful" | "not_relevant" | "incorrect" | "not_now";
+export type SuggestionResolution = UserResolution | "withdrawn";
 
 export interface SuggestionLink {
   type: "session" | "pr" | "url";
@@ -15,10 +16,16 @@ export interface SuggestionLink {
   label?: string;
 }
 
-/** An agent-defined button that opens a new session prefilled with `prompt`. */
+/**
+ * An agent-defined button carrying `prompt`. It opens a new session prefilled
+ * with the prompt, or, with `target: "source_session"`, sends the prompt as the
+ * viewer's message to the session that posted the item.
+ */
 export interface SuggestionAction {
   label: string;
   prompt: string;
+  /** Present only for "source_session"; absent, or any other value, means a new session. */
+  target?: "source_session";
 }
 
 /** One suggestion an agent posted to the viewer's Inbox. Times are epoch seconds. */
@@ -55,7 +62,7 @@ interface SuggestionWire {
   title: string;
   body_md: string;
   links?: SuggestionLink[];
-  actions?: SuggestionAction[];
+  actions?: (Omit<SuggestionAction, "target"> & { target?: unknown })[];
   media?: unknown;
   source_session_id: string;
   agent_id?: string;
@@ -88,7 +95,7 @@ export const PROACTIVE_INBOX_QUERY_ROOT = "proactive-inbox";
 
 /** Reasons the Dismiss menu offers, in menu order. */
 export const DISMISS_REASONS: readonly {
-  resolution: Exclude<SuggestionResolution, "none" | "action_taken">;
+  resolution: Exclude<UserResolution, "none" | "action_taken">;
   label: string;
 }[] = [
   { resolution: "already_done", label: "Already done" },
@@ -98,6 +105,9 @@ export const DISMISS_REASONS: readonly {
   { resolution: "not_now", label: "Not now" },
 ];
 
+/** What the plain Dismiss click records: the least committal dismissal. */
+export const DISMISS_WITHOUT_REASON: SuggestionUpdate = { resolution: "not_now" };
+
 export function suggestionFromWire(wire: SuggestionWire): Suggestion {
   return {
     id: wire.id,
@@ -105,8 +115,17 @@ export function suggestionFromWire(wire: SuggestionWire): Suggestion {
     title: wire.title,
     bodyMd: wire.body_md,
     links: wire.links ?? [],
-    actions: (wire.actions ?? []).filter(
-      (action) => typeof action?.label === "string" && typeof action?.prompt === "string",
+    actions: (wire.actions ?? []).flatMap((action) =>
+      typeof action?.label === "string" && typeof action?.prompt === "string"
+        ? [
+            {
+              label: action.label,
+              prompt: action.prompt,
+              // A value this client doesn't know falls back to a new session.
+              ...(action.target === "source_session" ? { target: "source_session" as const } : {}),
+            },
+          ]
+        : [],
     ),
     media: Array.isArray(wire.media)
       ? wire.media.filter(
@@ -151,7 +170,7 @@ export async function listSuggestions(
 export type SuggestionUpdate =
   | { status: "read" | "unread" }
   | { resolution: "action_taken"; resolutionAction: number }
-  | { resolution: Exclude<SuggestionResolution, "action_taken"> };
+  | { resolution: Exclude<UserResolution, "action_taken"> };
 
 /** The server's reply to an update: the item, and the viewer's unread total after it. */
 export interface SuggestionUpdateResult {
@@ -188,28 +207,43 @@ export async function updateSuggestion(
   };
 }
 
-/** The server's reply to one mark-read batch. */
+/** The server's reply to one mark-read (or batch dismiss) call. */
 export interface MarkReadBatchResult {
-  /** The suggestions this batch marked read. */
+  /** The open suggestions this call changed. */
   markedIds: string[];
-  /** Pass to the next call; `null` once no unread suggestion is left past this batch. */
+  /** Pass to the next call; `null` once no item is left past this batch. */
   nextCursor: string | null;
+  /**
+   * On a walk that starts at the newest (no `after`), the newest scanned
+   * row's key: the caller bounds its newer-items walk with it. `null`
+   * otherwise.
+   */
+  firstCursor: string | null;
   unreadCount: number;
   unreadCountCapped: boolean;
 }
 
 /**
- * Mark one bounded batch of the viewer's unread suggestions read, or only
- * *agentId*'s, starting after *after*. Needs `inbox_mark_all_read` in the
- * server info.
+ * Mark one bounded batch of the viewer's unread suggestions read — or, with
+ * *dismiss*, close its open (unread or read) suggestions with the ``not_now``
+ * resolution, atomically open-only — for *agentId* only when set, starting
+ * after *after*. The write re-checks each item's status, so an item resolved
+ * concurrently keeps its resolution. Needs `inbox_mark_all_read` in the server
+ * info; *dismiss* needs `inbox_dismiss_all`.
  */
 export async function markAllSuggestionsRead(
   agentId: string | null,
   after: string | null = null,
+  dismiss = false,
+  newerThan: string | null = null,
 ): Promise<MarkReadBatchResult> {
-  const body: Record<string, string> = {};
+  const body: Record<string, unknown> = {};
   if (agentId !== null) body.agent_id = agentId;
   if (after !== null) body.after = after;
+  if (dismiss) {
+    body.dismiss = true;
+    if (newerThan !== null) body.newer_than = newerThan;
+  }
   const res = await authenticatedFetch("/v1/inbox/items/mark-read", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -219,33 +253,39 @@ export async function markAllSuggestionsRead(
   const reply = (await res.json()) as {
     marked_ids: string[];
     next_cursor: string | null;
+    first_cursor?: string | null;
     unread_count: number;
     unread_count_capped?: boolean;
   };
   return {
     markedIds: reply.marked_ids,
     nextCursor: reply.next_cursor,
+    firstCursor: reply.first_cursor ?? null,
     unreadCount: reply.unread_count,
     unreadCountCapped: reply.unread_count_capped === true,
   };
 }
 
 /**
- * Write a mark-read batch into cached pages: the items it marked read, and
- * every page's total set to the server's count after it.
+ * Write a mark-read or dismiss batch into cached pages: with *dismiss*, the
+ * changed items leave the open lists; otherwise the unread ones turn read.
+ * Every page's total is set to the server's count after the batch.
  */
 export function reconcileMarkAllRead(
   pages: SuggestionPage[],
   saved: MarkReadBatchResult,
+  dismiss = false,
 ): SuggestionPage[] {
   const marked = new Set(saved.markedIds);
   return pages.map((page) => ({
     ...page,
     unreadCount: saved.unreadCount,
     unreadCountCapped: saved.unreadCountCapped,
-    data: page.data.map((item) =>
-      marked.has(item.id) && item.status === "unread" ? { ...item, status: "read" } : item,
-    ),
+    data: page.data.flatMap((item) => {
+      if (!marked.has(item.id)) return [item];
+      if (dismiss) return [];
+      return item.status === "unread" ? [{ ...item, status: "read" }] : [item];
+    }),
   }));
 }
 

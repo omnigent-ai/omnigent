@@ -22,11 +22,12 @@ from pydantic import (
     RootModel,
     SerializerFunctionWrapHandler,
     Strict,
+    field_serializer,
     field_validator,
     model_serializer,
     model_validator,
 )
-from pydantic.json_schema import SkipJsonSchema
+from pydantic.json_schema import JsonValue, SkipJsonSchema
 
 from omnigent.entities import (
     DEFAULT_GENERATED_TITLE_MAX_CHARS,
@@ -45,6 +46,8 @@ from omnigent.entities import (
 from omnigent.entities.conversation import StartupInputOptions
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
+from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.client_capabilities import client_permission_level
 
 # ── Shared ──────────────────────────────────────────────────────
 
@@ -1556,6 +1559,15 @@ class ElicitationResult(BaseModel):
         return data
 
 
+class PendingElicitationAnswer(BaseModel):
+    """A one-shot server verdict delivered only to an existing runner waiter."""
+
+    model_config = ConfigDict(extra="forbid")
+    result: ElicitationResult
+    resolved_by: str | None = None
+    deadline_epoch: float | None = Field(default=None, allow_inf_nan=False)
+
+
 # ── Sessions (/v1/sessions) ────────────────────────────────────
 
 
@@ -2470,6 +2482,8 @@ class SessionFamily(BaseModel):
     id: str
     representative_id: str | None
     representative_title: str | None = None
+    # The representative is a worker that a role session in this family started.
+    role_created: bool = False
     pinned: bool = False
     pinned_at: str | None = None
 
@@ -2573,7 +2587,7 @@ class SessionResponse(BaseModel):
         ``root_conversation_id`` column (not expected post-migration).
     :param permission_level: The requesting user's numeric
         permission level on this session: ``1`` = read, ``2`` =
-        edit, ``3`` = manage. ``None`` when permissions are
+        edit, ``3`` = manage, ``4`` = owner, ``5`` = comment. ``None`` when permissions are
         disabled (single-user mode without a permission store).
     :param llm_model: The model this session is actually on. When the
         harness has reported one (``reported_model``, written by
@@ -2792,6 +2806,11 @@ class SessionResponse(BaseModel):
     reasoning_effort: str | None = None
     items: list[ConversationItem] = Field(default_factory=list)
     permission_level: int | None = None
+
+    @field_serializer("permission_level")
+    def _serialize_permission_level(self, level: int | None) -> int | None:
+        return client_permission_level(level)
+
     sub_agent_name: str | None = None
     kind: str = "default"
     parent_session_id: str | None = None
@@ -2922,11 +2941,11 @@ class UpdateSessionRequest(BaseModel):
         it can be changed at any point in a session.
     :param share_workspace_files: Opt-in that lets people with *view*
         (read-only) access browse the session's workspace files. ``True``
-        turns sharing on, ``False`` turns it off (back to edit-only, the
-        default), ``None`` leaves it unchanged. Manage-gated — it sits with
-        the grant/revoke and public-access controls that decide who can see
-        the session. Never widens absolute-path browsing, which stays
-        owner-only.
+        turns sharing on, ``False`` turns it off (back to the default, where
+        browsing needs comment access), ``None`` leaves it unchanged.
+        Manage-gated — it sits with the grant/revoke and public-access
+        controls that decide who can see the session. Never widens
+        absolute-path browsing, which stays owner-only.
     :param external_session_id: Runtime-native session id captured
         by a wrapper bridge (e.g. Claude Code's session uuid for
         ``omnigent claude`` sessions). Idempotent on same-value
@@ -4113,7 +4132,7 @@ class SessionListItem(BaseModel):
     :param reasoning_effort: Per-session reasoning-effort hint.
     :param permission_level: The requesting user's numeric
         permission level on this session: ``1`` = read, ``2`` =
-        edit, ``3`` = manage. ``None`` when permissions are
+        edit, ``3`` = manage, ``4`` = owner, ``5`` = comment. ``None`` when permissions are
         disabled.
     :param owner: The user_id of the session owner, or ``None``
         when permissions are disabled. Included so the sidebar
@@ -4226,6 +4245,11 @@ class SessionListItem(BaseModel):
     host_online: bool | None = None
     reasoning_effort: str | None = None
     permission_level: int | None = None
+
+    @field_serializer("permission_level")
+    def _serialize_permission_level(self, level: int | None) -> int | None:
+        return client_permission_level(level)
+
     owner: str | None = None
     external_session_id: str | None = None
     shared_with_others: bool | None = None
@@ -4264,7 +4288,7 @@ class SessionPageBoundary(BaseModel):
 
 
 class SessionList(BaseModel):
-    """Paginated list of sessions; ``data`` is a page of ``SessionListItem``."""
+    """Session page. Cursors may be opaque; an empty page may still have more results."""
 
     object: Literal["list"] = "list"
     data: list[SessionListItem] = Field(default_factory=list)
@@ -4611,6 +4635,17 @@ class UsageReport(BaseModel):
 # ── Permissions ────────────────────────────────────────────────────
 
 
+#: Levels a grant request may set. Owner (4) comes only from creating the session.
+GRANTABLE_PERMISSION_LEVELS: tuple[int, ...] = (
+    LEVEL_READ,
+    LEVEL_EDIT,
+    LEVEL_MANAGE,
+    LEVEL_COMMENT,
+)
+#: The same levels, typed for the grant request's JSON schema ``enum``.
+_GRANTABLE_PERMISSION_LEVELS_JSON: list[JsonValue] = [*GRANTABLE_PERMISSION_LEVELS]
+
+
 class GrantPermissionRequest(BaseModel):
     """
     Request body for ``PUT /v1/sessions/{id}/permissions``.
@@ -4619,13 +4654,21 @@ class GrantPermissionRequest(BaseModel):
         ``"alice@example.com"`` or ``"__public__"`` for public
         access subject to the server's public permission ceiling.
     :param level: Numeric permission level: ``1`` = read,
-        ``2`` = edit, ``3`` = manage.
+        ``2`` = edit, ``3`` = manage, ``5`` = comment.
     :param ensure_minimum: Preserve a stronger existing grant atomically.
     """
 
     user_id: str
-    level: int = Field(ge=1, le=3)
+    # A plain int, not a Literal, so a numeric string such as "2" coerces.
+    level: int = Field(json_schema_extra={"enum": _GRANTABLE_PERMISSION_LEVELS_JSON})
     ensure_minimum: bool = False
+
+    @field_validator("level")
+    @classmethod
+    def _require_grantable_level(cls, level: int) -> int:
+        if level not in GRANTABLE_PERMISSION_LEVELS:
+            raise ValueError(f"level must be one of {list(GRANTABLE_PERMISSION_LEVELS)}")
+        return level
 
 
 class PermissionObject(BaseModel):
@@ -4636,12 +4679,17 @@ class PermissionObject(BaseModel):
     :param conversation_id: The session, e.g.
         ``"conv_abc123"``.
     :param level: Numeric permission level (1=read, 2=edit,
-        3=manage).
+        3=manage, 4=owner, 5=comment). A comment grant reads as 1 to
+        clients that don't advertise the comment level.
     """
 
     user_id: str
     conversation_id: str
     level: int
+
+    @field_serializer("level")
+    def _serialize_level(self, level: int) -> int:
+        return client_permission_level(level)
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -6771,6 +6819,25 @@ class SessionTitleInstructionsResponse(BaseModel):
     max_chars: int
 
 
+class DefaultSystemPromptRequest(BaseModel):
+    """Replace the caller's default system prompt; null or blank clears it.
+
+    The stripped value may hold at most 8,000 characters. The raw bound only caps
+    request size before stripping.
+    """
+
+    instructions: str | None = Field(..., max_length=32_000)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class DefaultSystemPromptResponse(BaseModel):
+    """The caller's saved default system prompt and the limit the server enforces."""
+
+    instructions: str | None
+    max_chars: int
+
+
 # ── Projects ──────────────────────────────────────────────────────
 
 
@@ -6847,6 +6914,8 @@ class SessionProjectSummary(BaseModel):
     :param icon: Chosen emoji icon from ``config``, or ``None`` when unset.
     :param muted: Whether the owner muted the project's notifications.
     :param factory_enabled: Whether the project's config enables Factory.
+    :param sessions_follow_project_acl: Whether the project's Share alone gives its sessions'
+        access now, so they refuse their own shares. Sent only when true.
     """
 
     id: str
@@ -6854,6 +6923,7 @@ class SessionProjectSummary(BaseModel):
     icon: str | None = None
     muted: bool = False
     factory_enabled: bool = False
+    sessions_follow_project_acl: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class CreateProjectRequest(BaseModel):

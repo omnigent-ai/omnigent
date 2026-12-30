@@ -7,6 +7,7 @@ import {
 } from "@/lib/nestedSessionDrafts";
 import {
   EVERY_SESSION_FAMILY_COLLAPSED,
+  continuesSessionFamily,
   heldFolderRows,
   orderSessionFamilies,
   isIndentedSibling,
@@ -56,6 +57,8 @@ import {
   useSidebarTeamSessions,
   useSidebarSharedTeamSessions,
   useFactorySessionProjectFixed,
+  useFactoryRoleSessionActionsHidden,
+  isCachedFactoryRoleCurrentSession,
   isFactorySessionSummary,
 } from "@/projectHome/useFactorySessionRole";
 import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
@@ -431,6 +434,7 @@ import {
   computeNextActiveOverride,
   conversationDisplayLabel,
   dedupeConversationsById,
+  EXPANDED_AUTOMATION_FAMILIES_STORAGE_KEY,
   EXPANDED_PROJECT_SECTIONS_STORAGE_KEY,
   groupConversations,
   MAX_STORED_COLLAPSED_SESSION_FAMILIES,
@@ -487,10 +491,12 @@ import {
 } from "./sessionRowMeta";
 import { AutomationSourcesDeleteNotice } from "@/components/scheduled/AutomationSourceDeleteNotice";
 import {
+  automationPagePath,
   canCreateAutomationFromSession,
   automationDeletedWith,
   useDeleteSourceAutomations,
 } from "@/lib/automationFromSession";
+import { automationRunTaskId } from "@/lib/automationSessions";
 import { SessionActionMenuItem } from "@/components/SessionActionMenuItem";
 import { useSessionActionRestrictions } from "@/hooks/useSessionActionRestrictions";
 import {
@@ -1883,7 +1889,7 @@ function SidebarImpl({
           // the same distance it translates, keeping the divider under the
           // finger while the chat expands into the space it vacates.
           sideBySide && [
-            "max-md:relative max-md:inset-auto max-md:z-auto max-md:w-[var(--sidebar-width)] max-md:shrink-0 max-md:overflow-hidden",
+            "max-md:relative max-md:inset-auto max-md:z-auto max-md:w-[var(--omnigent-sidebar-width)] max-md:shrink-0 max-md:overflow-hidden",
             !resizing &&
               "max-md:transition-[margin-right,opacity,transform] max-md:duration-150 max-md:ease-out",
             !effectiveOpen && "max-md:border-0 max-md:opacity-0",
@@ -1904,7 +1910,7 @@ function SidebarImpl({
           // floating-card positioning below (same `md:` layer, source order wins).
           !peek && "md:relative md:inset-auto",
           open || peek
-            ? "md:m-0 md:w-[var(--sidebar-width)] "
+            ? "md:m-0 md:w-[var(--omnigent-sidebar-width)] "
             : "md:m-0 md:w-0 md:border-0 md:opacity-0",
           // Peek: float as a card 4px off the viewport edge (capped at 300px wide),
           // ringed and shadowed, sliding+fading in from the left so it reads as an
@@ -1918,7 +1924,7 @@ function SidebarImpl({
         )}
         style={
           {
-            "--sidebar-width": `${sidebarWidth}px`,
+            "--omnigent-sidebar-width": `${sidebarWidth}px`,
             ...(keyboardInset > 0 ? { paddingBottom: keyboardInset } : null),
             // Track the finger: map the 0→1 open fraction to translateX
             // -100%→0% and kill the transition so it follows the drag exactly.
@@ -1941,7 +1947,7 @@ function SidebarImpl({
                     marginRight: `${effectiveOpen ? 0 : -sidebarWidth}px`,
                   }
                 : null),
-          } as CSSProperties & { "--sidebar-width": string }
+          } as CSSProperties & { "--omnigent-sidebar-width": string }
         }
         // Hide from the accessibility tree when closed so screen readers
         // don't see the empty-state contents while focus is elsewhere.
@@ -2516,6 +2522,7 @@ function ProjectFolder({
     expanded ? conversations.findIndex((c) => c.id === activeConversationId) : -1,
     isListed,
     query.data?.pages.length,
+    continuesSessionFamily,
   );
   const visibleCount = display.rows.length;
   // The project-scoped composer lists a ghost row at the top of the folder, as a
@@ -2745,7 +2752,6 @@ function ProjectFolder({
         loading={display.isLoadingMore || (!shared && query.isFetchingNextPage)}
         marker={hiddenMarker}
         onShowMore={showMore}
-        alignTitleWithFamilies={collapsedFamilies !== EVERY_SESSION_FAMILY_COLLAPSED}
       />
     );
   }
@@ -3075,13 +3081,10 @@ function ProjectShowMoreRow({
   loading,
   marker,
   onShowMore,
-  alignTitleWithFamilies = false,
 }: {
   loading: boolean;
   marker: SessionState | null;
   onShowMore: () => unknown;
-  /** Start the label at the session titles' edge past the family icon gutter. */
-  alignTitleWithFamilies?: boolean;
 }) {
   return (
     <div className="pl-6">
@@ -3097,7 +3100,6 @@ function ProjectShowMoreRow({
           SIDEBAR_ROW,
           "relative flex w-full cursor-pointer items-center text-left text-muted-foreground transition-colors aria-disabled:cursor-default",
           SIDEBAR_HOVER_HIGHLIGHT,
-          alignTitleWithFamilies && "pl-8",
         )}
       >
         {loading ? (
@@ -3210,31 +3212,6 @@ function ConversationList({
   const grids = useGridSessions();
   const nestedDrafts = useNestedSessionDrafts();
   const draftQueryClient = useQueryClient();
-  const [storedCollapsedFamilies, setCollapsedFamilies] = useState<Set<string>>(
-    () => new Set(readStoredStringList(COLLAPSED_SESSION_FAMILIES_STORAGE_KEY)),
-  );
-  useEffect(() => {
-    writeStoredStringList(
-      COLLAPSED_SESSION_FAMILIES_STORAGE_KEY,
-      [...storedCollapsedFamilies].slice(-MAX_STORED_COLLAPSED_SESSION_FAMILIES),
-    );
-  }, [storedCollapsedFamilies]);
-  const toggleFamily = useCallback((familyId: string) => {
-    setCollapsedFamilies((previous) => {
-      const next = new Set(previous);
-      if (next.has(familyId)) next.delete(familyId);
-      else next.add(familyId);
-      return next;
-    });
-  }, []);
-  // Row-invariant values resolved once here and shared with rows via context
-  // (see IsMobileContext etc.), so each row doesn't run its own copy.
-  const isMobile = useIsMobileViewport();
-  // Phones hide the session title, so they keep nested agents in the sidebar.
-  const nestedAgentsInTitle = useNestedAgentsPlacement() === "title" && !isMobile;
-  const collapsedFamilies: CollapsedSessionFamilies = nestedAgentsInTitle
-    ? EVERY_SESSION_FAMILY_COLLAPSED
-    : storedCollapsedFamilies;
   const serverInfo = useServerInfo();
   // Host metadata is shared by every row tooltip. Resolve it once at the list
   // owner so ordinary rows do not each create their own polling observer.
@@ -3398,6 +3375,85 @@ function ConversationList({
   const allConversations = useMemo(
     () => withNestedSessionDrafts(authoritativeRows, nestedDrafts, unavailableDraftRows),
     [authoritativeRows, nestedDrafts, unavailableDraftRows],
+  );
+  const [storedCollapsedFamilies, setCollapsedFamilies] = useState<Set<string>>(
+    () => new Set(readStoredStringList(COLLAPSED_SESSION_FAMILIES_STORAGE_KEY)),
+  );
+  useEffect(() => {
+    writeStoredStringList(
+      COLLAPSED_SESSION_FAMILIES_STORAGE_KEY,
+      [...storedCollapsedFamilies].slice(-MAX_STORED_COLLAPSED_SESSION_FAMILIES),
+    );
+  }, [storedCollapsedFamilies]);
+  // Automation families default to collapsed, so this set holds the expanded ones.
+  const [expandedAutomationFamilies, setExpandedAutomationFamilies] = useState<Set<string>>(
+    () => new Set(readStoredStringList(EXPANDED_AUTOMATION_FAMILIES_STORAGE_KEY)),
+  );
+  useEffect(() => {
+    writeStoredStringList(
+      EXPANDED_AUTOMATION_FAMILIES_STORAGE_KEY,
+      [...expandedAutomationFamilies].slice(-MAX_STORED_COLLAPSED_SESSION_FAMILIES),
+    );
+  }, [expandedAutomationFamilies]);
+  const automationFamilyIds = useMemo(
+    () =>
+      new Set(
+        allConversations.flatMap((row) =>
+          row.family && automationRunTaskId(row) !== null ? [row.family.id] : [],
+        ),
+      ),
+    [allConversations],
+  );
+  const toggleFamily = useCallback(
+    (familyId: string) => {
+      if (automationFamilyIds.has(familyId)) {
+        setExpandedAutomationFamilies((previous) => {
+          const next = new Set(previous);
+          if (next.has(familyId)) next.delete(familyId);
+          else next.add(familyId);
+          return next;
+        });
+        return;
+      }
+      setCollapsedFamilies((previous) => {
+        const next = new Set(previous);
+        if (next.has(familyId)) next.delete(familyId);
+        else next.add(familyId);
+        return next;
+      });
+    },
+    [automationFamilyIds],
+  );
+  // Opening a nested agent of an automation family expands it, so the open row stays listed.
+  const openRow = allConversations.find((row) => row.id === activeId);
+  const openAutomationFamilyId =
+    openRow?.family && isIndentedSibling(openRow) && automationFamilyIds.has(openRow.family.id)
+      ? openRow.family.id
+      : null;
+  useEffect(() => {
+    if (openAutomationFamilyId === null) return;
+    setExpandedAutomationFamilies((previous) =>
+      previous.has(openAutomationFamilyId)
+        ? previous
+        : new Set(previous).add(openAutomationFamilyId),
+    );
+  }, [openAutomationFamilyId]);
+  // Row-invariant values resolved once here and shared with rows via context
+  // (see IsMobileContext etc.), so each row doesn't run its own copy.
+  const isMobile = useIsMobileViewport();
+  // Phones hide the session title, so they keep nested agents in the sidebar.
+  const nestedAgentsInTitle = useNestedAgentsPlacement() === "title" && !isMobile;
+  const collapsedFamilies: CollapsedSessionFamilies = useMemo(
+    () =>
+      nestedAgentsInTitle
+        ? EVERY_SESSION_FAMILY_COLLAPSED
+        : {
+            has: (familyId: string) =>
+              automationFamilyIds.has(familyId)
+                ? !expandedAutomationFamilies.has(familyId)
+                : storedCollapsedFamilies.has(familyId),
+          },
+    [nestedAgentsInTitle, automationFamilyIds, expandedAutomationFamilies, storedCollapsedFamilies],
   );
   useEffect(() => {
     const knownRows = [
@@ -3790,6 +3846,9 @@ function ConversationList({
     conversationsQuery.hasNextPage,
     conversationsQuery.fetchNextPage,
     listRows.findIndex((c) => c.id === resolvedActiveId),
+    undefined,
+    undefined,
+    continuesSessionFamily,
   );
   const sections = useMemo(() => {
     const sharedCount = Math.min(loadedSections.shared.length, displayPagination.rows.length);
@@ -4212,6 +4271,11 @@ function ConversationList({
       if (
         (action.kind === "move" || action.kind === "ungroup") &&
         event.active.data.current?.canMoveProject === false
+      )
+        return;
+      if (
+        (action.kind === "pin" || action.kind === "unpin") &&
+        event.active.data.current?.canPin === false
       )
         return;
       if (action.kind === "move") {
@@ -6237,7 +6301,11 @@ function ConversationSection({
   const activeFamilyHeadId =
     activeFamilyId === undefined ? undefined : fullFamilies.get(activeFamilyId)?.[0]?.id;
   const familyMenuCount = (row: Conversation) => {
-    if (!headsOnly || !row.family) return undefined;
+    if (!row.family) return undefined;
+    // A collapsed automation head badges the runs it hides, as a title-menu family head does.
+    const hidesRuns =
+      headsOnly || (automationRunTaskId(row) !== null && collapsedFamilies.has(row.family.id));
+    if (!hidesRuns) return undefined;
     const members = fullFamilies.get(row.family.id);
     if (!members || members[0].id !== row.id) return undefined;
     return members.filter((member) => member !== row && !member.nested_draft_source_id).length;
@@ -6295,7 +6363,6 @@ function ConversationSection({
       familyParentId={familyParentId(conv)}
       familyExpanded={familyExpandedState(conv)}
       familyMenuCount={familyMenuCount(conv) || undefined}
-      alignTitleWithFamilies={!headsOnly}
       onToggleFamily={() => onToggleFamily(conv.family!.id)}
       isActive={isRowActive(conv)}
       inActiveGrid={gridMembers.has(conv.id)}
@@ -6577,7 +6644,9 @@ export function ConversationMenuItems({
   reorder?: { previousId?: string; nextId?: string };
 }) {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
+  const roleActionsHidden = useFactoryRoleSessionActionsHidden(conversation);
   const info = useServerInfo();
+  const automationTaskId = automationRunTaskId(conversation);
   useMutedProjects();
   const isMuted = isSessionMuted(conversation);
   // Only the project's own menu can lift a mute that comes from the project, and
@@ -6729,6 +6798,18 @@ export function ConversationMenuItems({
           <C.Separator />
         </>
       )}
+      {!kanbanCard &&
+        isOwner &&
+        automationTaskId !== null &&
+        info !== "loading" &&
+        info.automations_enabled !== false && (
+          <C.Item asChild data-testid="open-automation-from-session">
+            <Link to={automationPagePath(info, { id: automationTaskId })} onClick={onNavigate}>
+              <ClockIcon className="size-3.5" />
+              Open automation
+            </Link>
+          </C.Item>
+        )}
       {!kanbanCard && !isArchived && gridOptions.length > 0 && (
         <C.Sub>
           <C.SubTrigger className="mobile-touch-target">
@@ -6760,17 +6841,21 @@ export function ConversationMenuItems({
       )}
       {/* Desktop pins from the hover button unless Settings hides it; archived
           rows omit Pin (archive outranks pin). */}
-      {onTogglePinned && !kanbanCard && !isArchived && !isIndentedSibling(conversation) && (
-        <C.Item
-          data-testid="pin-conversation"
-          disabled={pinSaving || (!isPinned && atPinCap)}
-          className={cn("mobile-touch-target", showQuickActions && "md:hidden")}
-          onSelect={() => onTogglePinned(conversation.id)}
-        >
-          {isPinned ? <PinOffIcon className="size-3.5" /> : <PinIcon className="size-3.5" />}
-          {isPinned ? "Unpin" : "Pin"}
-        </C.Item>
-      )}
+      {onTogglePinned &&
+        !kanbanCard &&
+        !isArchived &&
+        !roleActionsHidden &&
+        !isIndentedSibling(conversation) && (
+          <C.Item
+            data-testid="pin-conversation"
+            disabled={pinSaving || (!isPinned && atPinCap)}
+            className={cn("mobile-touch-target", showQuickActions && "md:hidden")}
+            onSelect={() => onTogglePinned(conversation.id)}
+          >
+            {isPinned ? <PinOffIcon className="size-3.5" /> : <PinIcon className="size-3.5" />}
+            {isPinned ? "Unpin" : "Pin"}
+          </C.Item>
+        )}
       {/* Single-user mode has no other users to share with — omit the item
           entirely rather than showing it disabled. */}
       {!kanbanCard &&
@@ -6993,7 +7078,7 @@ export function ConversationMenuItems({
             </TooltipContent>
           </Tooltip>
         ))}
-      {isOwner ? (
+      {roleActionsHidden ? null : isOwner ? (
         <C.Item
           className="mobile-touch-target"
           data-testid="archive-conversation"
@@ -7034,7 +7119,9 @@ export function ConversationMenuItems({
           always-dead row; Leave is the action that row should have offered all
           along, so it reuses the slot, the trash icon, and the destructive
           styling rather than adding a button beneath it. Single-user mode has no
-          sharing, so it keeps the plain owner Delete. */}
+          sharing, so it keeps the plain owner Delete. Leave shows only when the
+          server advertises it; until then, or where grants come from outside the
+          server, the owner-only Delete comes back, greyed with its reason like Archive. */}
       {isOwner || isSingleUser ? (
         <C.Item
           className="mobile-touch-target"
@@ -7045,6 +7132,25 @@ export function ConversationMenuItems({
           <Trash2Icon className="size-3.5" />
           Delete
         </C.Item>
+      ) : info === "loading" || info.session_leave_enabled !== true ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <div>
+              <C.Item
+                className="mobile-touch-target"
+                data-testid="delete-conversation"
+                variant="destructive"
+                disabled
+              >
+                <Trash2Icon className="size-3.5" />
+                Delete
+              </C.Item>
+            </div>
+          </TooltipTrigger>
+          <TooltipContent side="left">
+            Only the session owner can delete this session
+          </TooltipContent>
+        </Tooltip>
       ) : (
         <C.Item
           className="mobile-touch-target"
@@ -7556,7 +7662,6 @@ function ConversationRowImpl({
   conversation,
   familyIndented = false,
   familyExpanded,
-  alignTitleWithFamilies = false,
   familyNestedCount,
   familyMenuCount,
   familyParentTitle,
@@ -7585,11 +7690,9 @@ function ConversationRowImpl({
   placement?: VirtualRowPlacement;
   familyIndented?: boolean;
   familyExpanded?: boolean;
-  /** Reserve the family icon's gutter so every title lines up with nested titles. */
-  alignTitleWithFamilies?: boolean;
   /** Loaded nested sessions under this family parent, for its tooltip. */
   familyNestedCount?: number;
-  /** Nested sessions reached from the session title menu, badged on their hidden family's head. */
+  /** Nested sessions hidden under a collapsed family head (title menu, or an automation family). */
   familyMenuCount?: number;
   /** The family parent's title, for a nested session's tooltip. */
   familyParentTitle?: string;
@@ -7619,6 +7722,7 @@ function ConversationRowImpl({
   reorderIndex?: number;
 }) {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
+  const roleActionsHidden = useFactoryRoleSessionActionsHidden(conversation);
   const atPinCap = useContext(PinCapacityContext);
   const pinSaving = useContext(PinSavingContext);
   let pinTooltip = isPinned ? "Unpin" : "Pin";
@@ -7810,6 +7914,10 @@ function ConversationRowImpl({
   const viewerId = useContext(ViewerIdContext);
   const resolvedViewerId = useContext(ResolvedViewerIdContext);
   const isOwner = isOwnedByViewer(conversation, viewerId);
+  // When pins hold only the viewer's own sessions, pinning someone else's
+  // session is refused, so its row offers no Pin.
+  const { pinsIncludeShared, sharedAvailable } = useContext(SidebarConfigContext);
+  const canPin = isOwner || (pinsIncludeShared && sharedAvailable);
   // Server-wide sharing kill switch (OMNIGENT_SHARING_MODE=off) reported by
   // /v1/info — disables the row's Share item even for managers. Fail open
   // (share enabled) while the capability probe is still loading. From context.
@@ -8014,6 +8122,7 @@ function ConversationRowImpl({
       isPinned,
       canManage: isOwner && !familyIndented && !isIndentedSibling(conversation),
       canMoveProject: !isIndentedSibling(conversation) && !hasFixedFactoryProject(conversation),
+      canPin: !roleActionsHidden,
       canMoveNest: canMoveNest && nestMoves.canJoin,
       canDetachNest: canMoveNest && !!conversation.family,
       familyId: conversation.family?.id,
@@ -8094,9 +8203,7 @@ function ConversationRowImpl({
       <li ref={setPlacedRowRef} className={cn(familyIndented && "ml-6")} {...placementProps}>
         <SidebarEditRow
           // Same gutter as the row's title: pl-7 + the input's px-1 match the row's pl-8.
-          className={cn(
-            (familyExpanded !== undefined || (alignTitleWithFamilies && !familyIndented)) && "pl-7",
-          )}
+          className={familyExpanded !== undefined ? "pl-7" : undefined}
           // Prefer the just-committed name so a rename reopened before the
           // prop catches up starts from what the row shows.
           initialTitle={pendingTitle ?? conversation.title ?? ""}
@@ -8134,7 +8241,7 @@ function ConversationRowImpl({
     canStop,
     canMarkUnread,
     currentProject,
-    onTogglePinned,
+    onTogglePinned: canPin ? onTogglePinned : undefined,
     onMarkUnread: () => markConversationUnread(conversation.id, conversation.updated_at),
     onMarkRead: () => markConversationRead(conversation.id, conversation.updated_at),
     onProjectAssigned,
@@ -8273,9 +8380,7 @@ function ConversationRowImpl({
           "w-full",
           // Touch reaches the row menu by long press.
           "mobile-touch-target",
-          // Aligns the parent title with its nested rows' titles (ml-6 + px-2); other
-          // top-level rows keep the same gutter so every title starts at one edge.
-          (familyExpanded !== undefined || (alignTitleWithFamilies && !familyIndented)) && "pl-8",
+          familyExpanded !== undefined && "pl-8",
           // Mobile drops the pin + kebab (see the trailing controls below), so it
           // reserves only what the badge needs — the same width desktop uses at
           // rest, before hover reveals the controls.
@@ -8481,7 +8586,9 @@ function ConversationRowImpl({
           {/* Archived rows omit the pin entirely: pinning is meaningless there
               (archive outranks pin), so there's no pin action even on hover. */}
           {showQuickActions &&
+            canPin &&
             !isArchived &&
+            !roleActionsHidden &&
             !familyIndented &&
             !isIndentedSibling(conversation) && (
               <Tooltip disableHoverableContent>
@@ -8524,7 +8631,7 @@ function ConversationRowImpl({
           {/* Archive is owner-only, same as the kebab's Archive item; non-owners
               don't get the quick affordance and instead see that item disabled
               with an explanation. */}
-          {showQuickActions && isOwner && (
+          {showQuickActions && isOwner && !roleActionsHidden && (
             <Tooltip disableHoverableContent>
               <TooltipContent
                 shortcut={
@@ -8954,7 +9061,6 @@ const ConversationRow = memo(ConversationRowImpl, (prev, next) => {
   return (
     prev.familyIndented === next.familyIndented &&
     prev.familyExpanded === next.familyExpanded &&
-    prev.alignTitleWithFamilies === next.alignTitleWithFamilies &&
     prev.familyNestedCount === next.familyNestedCount &&
     prev.familyMenuCount === next.familyMenuCount &&
     prev.familyParentTitle === next.familyParentTitle &&
@@ -9984,6 +10090,7 @@ function BulkActionBar({
   onProjectAssigned?: (projectName: string) => void;
 }) {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
+  const factoryOn = useFactoryFeature();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const quickPick = useQuickPickPaletteEnabled();
@@ -10025,18 +10132,21 @@ function BulkActionBar({
   );
   const deleteSourceAutomations = useDeleteSourceAutomations();
 
-  const archivedSelected = useMemo(
-    () => ownedSelected.filter((c) => c.archived === true),
-    [ownedSelected],
+  // A role's current session offers no Archive, so archiving the selection leaves it out.
+  // Read from the cached rosters each render; nothing is fetched.
+  const archivableSelected = ownedSelected.filter(
+    (c) => !isCachedFactoryRoleCurrentSession(queryClient, c, factoryOn),
   );
-
-  const nonArchivedSelected = useMemo(
-    () => ownedSelected.filter((c) => c.archived !== true),
-    [ownedSelected],
-  );
+  const archivedSelected = archivableSelected.filter((c) => c.archived === true);
+  const nonArchivedSelected = archivableSelected.filter((c) => c.archived !== true);
 
   const allSelectedSameArchiveGroup =
-    ownedSelected.length > 0 && (archivedSelected.length === 0 || nonArchivedSelected.length === 0);
+    archivableSelected.length > 0 &&
+    (archivedSelected.length === 0 || nonArchivedSelected.length === 0);
+  // Owned rows that are all a role's current session leave nothing to archive.
+  const showArchive =
+    (ownedSelected.length === 0 || archivableSelected.length > 0) &&
+    !(allSelectedSameArchiveGroup && archivedSelected.length > 0);
 
   const count = selectedIds.size;
   const isBusy = bulkArchive.isPending || bulkDelete.isPending || bulkMove.isPending;
@@ -10198,7 +10308,8 @@ function BulkActionBar({
       unread: unreadSelected.length,
       flaggable: flaggableSelected.length,
       owned: ownedSelected.length,
-      ownedArchived: archivedSelected.length,
+      archivable: archivableSelected.length,
+      archivableArchived: archivedSelected.length,
       canMove: canMoveSelection,
       busy: isBusy,
     },
@@ -10277,7 +10388,7 @@ function BulkActionBar({
                 <TooltipContent side="bottom">Mark as unread</TooltipContent>
               </Tooltip>
             )}
-            {!(allSelectedSameArchiveGroup && archivedSelected.length > 0) && (
+            {showArchive && (
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button

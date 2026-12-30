@@ -38,6 +38,7 @@ from omnigent.factory.signoffs import (
     pending_sign_offs,
 )
 from omnigent.factory.ticket_store import TicketEvent
+from omnigent.factory.work_rules import InvalidWorkRules, WorkRules
 from omnigent.git_providers import resolve_pr_url
 from omnigent.server.auth import LEVEL_MANAGE
 
@@ -91,9 +92,10 @@ class Ask:
             "options": list(self.options),
         }
 
-    def view(self) -> dict[str, Any]:
+    def view(self, *, owner: str | None = None) -> dict[str, Any]:
         return {
             **self.payload(),
+            **({"deciders": [owner]} if self.reason == APPROVED_LABEL and owner else {}),
             "position": self.position,
             "raised_at": self.raised_at,
             "raised_by_user_id": self.asker,
@@ -213,6 +215,7 @@ def open_ask(
     stage_id: str,
     previous_stage_id: str | None = None,
     settings: Mapping[str, Any] | None = None,
+    rules: WorkRules | InvalidWorkRules | None = None,
 ) -> Ask | None:
     """The ticket's open ask: its latest ``ask`` event while ``needs-human`` is set.
 
@@ -230,6 +233,7 @@ def open_ask(
         stage_id=stage_id,
         previous_stage_id=previous_stage_id,
         settings=settings,
+        rules=rules,
     )
     reason = next(
         (

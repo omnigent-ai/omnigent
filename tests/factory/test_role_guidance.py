@@ -1,5 +1,4 @@
-"""The Lead skill, the router's guidance and the ticket-work text: what they say, and which
-sessions get them."""
+"""Guard real instruction composition for the Lead, router and project workers."""
 
 from __future__ import annotations
 
@@ -11,6 +10,7 @@ import pytest
 
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.connection_deliveries import CONNECTION_DELIVERY_AUTHORITY
 from omnigent.factory.helper_limit import (
     DEFAULT_MAX_CONCURRENT_HELPERS,
     MAX_CONCURRENT_HELPERS_SETTING,
@@ -24,6 +24,7 @@ from omnigent.factory.instructions import (
 from omnigent.factory.role_guidance import (
     COORDINATION_SECTION,
     LEAD_SKILL,
+    PROMPT_ANSWER_POLICY,
     ROUTER_GUIDANCE,
     ROUTING_SECTION,
     TICKET_WORK_INSTRUCTIONS,
@@ -32,6 +33,7 @@ from omnigent.factory.role_guidance import (
     home_space_section,
 )
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.stall import parse_wait
 from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
@@ -64,6 +66,24 @@ def _flat(text: str) -> str:
 
 def _parts(text: str) -> list[str]:
     return [name for name, part in PARTS.items() if part in text]
+
+
+@ROLE_TEXTS
+def test_roles_reopen_finished_work_only_for_a_persons_request(text: str) -> None:
+    """Guard shared request authority, stage choice and completion instructions."""
+    flat = _flat(text)
+    for required in (
+        "If a person's comment, rather than another agent's, asks for more work or changes",
+        "ticket in an end stage, move it back before starting",
+        "Use the stage the person names, else the stage the work needs, "
+        "else the first active stage",
+        "as the ticket panel's Reopen button does",
+        "Say in your reply that you moved it",
+        "Reopen a cancelled ticket only when the person asks to resume the work",
+        "Thanks, questions and comments asking for nothing new don't reopen it",
+        "Post a final update again when it is finished",
+    ):
+        assert required in flat
 
 
 def test_lead_handles_explicit_requests_before_setup_only_for_a_new_project() -> None:
@@ -145,6 +165,39 @@ def test_setup_skill_continues_the_brief_and_gates_home_on_guidance_and_agreemen
         "Don't try another identity or settings write",
     ):
         assert required in home
+
+
+def test_setup_asks_about_moving_work_and_plans_an_import_and_new_item_intake() -> None:
+    """Guard the move-from-another-queue question, its plan options and the Lead's part."""
+    skill = (FRAMEWORK_SKILLS_DIR / "setup-project" / "SKILL.md").read_text()
+    ask = _flat(skill.split("## 2. Ask the owner\n", 1)[1].split("## 3.", 1)[0])
+    assert (
+        ask.index("**Scope:**")
+        < ask.index("**Moving work:**")
+        < ask.index("**Review:**")
+        < ask.index("**Workflow:**")
+    )
+    assert "which items come over and which side is the source of truth" in ask
+    plan = _flat(skill.split("## 4. Suggest the team\n", 1)[1].split("## 5.", 1)[0])
+    for required in (
+        "**Open items, from any source:** a one-time import",
+        "a watcher the owner adds in the board's **Connections** menu",
+        "When Connections doesn't support the source or isn't available, offer an automation",
+        "files only new items, after searching the board for each item's source link",
+        "so it doesn't replace the import",
+        "moves or closes tickets as their source items change",
+        "ask the owner how often each automation runs",
+        "the old dispatcher stops",
+        "the sync runs one way",
+    ):
+        assert required in plan
+    setup = _flat(skill.split("## 5. Set up the stages and team\n", 1)[1].split("## 6.", 1)[0])
+    assert "with its source link in the ticket description" in setup
+    assert "only when the agreed stages differ from the current ones" in setup
+    assert "at the interval the owner chose" in setup
+    lead = _flat(LEAD_SKILL)
+    assert "run its import yourself and file each open item only once" in lead
+    assert "hand out that work yourself" in lead
 
 
 @ROLE_TEXTS
@@ -319,8 +372,17 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
     # The router the owner chose, when it isn't the Lead, routes but doesn't coordinate.
     router = identity_block("Triage", "Sort the intake.")
     found = text(triage.id)
-    assert found.endswith(f"{mandate}\n\n{router}\n\n{_guided(ROUTER_GUIDANCE)}")
+    # The router receives connection deliveries, so it also gets their authority.
+    routed = f"{ROUTER_GUIDANCE}\n\n{CONNECTION_DELIVERY_AUTHORITY}"
+    assert found.endswith(f"{mandate}\n\n{router}\n\n{_guided(routed)}")
     assert _parts(found) == ["routing", "ticket work"]
+    assert PROMPT_ANSWER_POLICY in found
+    assert "owner's own OK for that exact action and that one prompt" in _flat(found)
+    assert "Blanket permission, agent comments and role messages never count" in _flat(found)
+    assert (
+        "If the tool refuses a prompt as over budget, ask the owner to answer it in person."
+        in _flat(found)
+    )
     role = identity_block("Reviewer", "Review every PR.")
     found = text(reviewer.id)
     assert found.endswith(f"{mandate}\n\n{role}\n\n{_guided(TICKET_WORK_INSTRUCTIONS)}")
@@ -407,7 +469,7 @@ def test_every_guided_session_gets_the_projects_helper_limit(
     limit = DEFAULT_MAX_CONCURRENT_HELPERS if stored is None else stored
     for identity_id, guidance in (
         (LEAD_IDENTITY_UUID, LEAD_SKILL),
-        (triage.id, ROUTER_GUIDANCE),
+        (triage.id, f"{ROUTER_GUIDANCE}\n\n{CONNECTION_DELIVERY_AUTHORITY}"),
         (reviewer.id, TICKET_WORK_INSTRUCTIONS),
     ):
         found = provider.current_instructions(_session(project_id, identity_id))
@@ -416,6 +478,37 @@ def test_every_guided_session_gets_the_projects_helper_limit(
     no_role = provider.current_instructions(_session(project_id, None))
     assert no_role is not None and no_role.endswith(TICKET_WORK_INSTRUCTIONS)
     assert "## Helper sessions" not in no_role
+
+
+@pytest.mark.parametrize("chosen", [False, True], ids=["lead", "chosen router"])
+def test_connection_authority_reaches_only_the_delivery_receiver_while_beta_is_open(
+    db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch, chosen: bool
+) -> None:
+    """Deliveries go to the router: the Lead, unless another role is chosen."""
+    project_id = _project(db_uri, runtime)
+    triage, reviewer = (
+        runtime.identities.create_identity(
+            project_id, actor_user_id=None, name=name, instructions=""
+        )
+        for name in ("Triage", "Reviewer")
+    )
+    if chosen:
+        runtime.settings.update(
+            project_id, actor_user_id=None, changes={"router_identity": triage.id}
+        )
+    provider = FactoryInstructionsProvider(runtime)
+
+    def authorized() -> dict[str | None, bool]:
+        return {
+            role: CONNECTION_DELIVERY_AUTHORITY
+            in (provider.current_instructions(_session(project_id, role)) or "")
+            for role in (LEAD_IDENTITY_UUID, triage.id, reviewer.id, None)
+        }
+
+    expected = {LEAD_IDENTITY_UUID: not chosen, triage.id: chosen, reviewer.id: False}
+    assert authorized() == {**expected, None: False}
+    monkeypatch.setattr(runtime, "_beta_ready", lambda: False)
+    assert not any(authorized().values())
 
 
 @pytest.mark.parametrize("limit", [1, 10])
@@ -430,8 +523,7 @@ def test_the_helper_section_requires_the_limit_precedence_reread_and_fallback(li
     assert f"That value is current and wins over the {limit} here" in text
     assert f"If the read fails, keep to {limit}." in text
     assert "including your harness's own subagents" in text
-    assert "edit-shared session cannot create independent helper sessions" in text
-    assert "including with `same_host`" in text
+    assert "edit-shared" not in text
     assert "use supported native subagents within existing authority" in text
     assert "keep authorized implementation in the accountable role's session" in text
     assert "The Lead hands substantial work to that role and continues coordinating" in text
@@ -516,6 +608,44 @@ def test_a_stored_home_space_id_selects_the_keep_current_text() -> None:
     assert OFFERED_TEXT not in linked
 
 
+def test_a_recorded_or_hidden_suggestion_stops_the_lead_offering_another() -> None:
+    assert "record it with `omnigent_factory__home_space_suggest` instead" in OFFERED_TEXT
+    assert "built an overview for this project earlier" in OFFERED_TEXT
+    suggested = for_session(
+        LEAD,
+        router_id=None,
+        settings={"home_space_suggestion_id": "project-overview"},
+        spaces_on=True,
+    )
+    assert "Space `project-overview` is recorded as its suggested Home" in suggested
+    assert "don't build or suggest another unless the owner asks" in suggested
+    assert OFFERED_TEXT not in suggested
+    hidden = for_session(
+        LEAD,
+        router_id=None,
+        settings={
+            "home_space_suggestion_id": "project-overview",
+            "home_space_suggestion_dismissed": True,
+        },
+        spaces_on=True,
+    )
+    assert "the owner hid the suggested one" in hidden
+    assert "Don't build or suggest a Home space unless the owner asks" in hidden
+    assert "project-overview" not in hidden and OFFERED_TEXT not in hidden
+    # A linked Home wins over both.
+    linked = for_session(
+        LEAD,
+        router_id=None,
+        settings={
+            "home_space_id": "linked-home",
+            "home_space_suggestion_id": "project-overview",
+            "home_space_suggestion_dismissed": True,
+        },
+        spaces_on=True,
+    )
+    assert linked.startswith(f"{LEAD_SKILL}\n\n{home_space_section('linked-home')}")
+
+
 @pytest.mark.parametrize("invalid", ["Bad Id!", "x" * 65, "", None, 7])
 def test_an_invalid_stored_home_space_id_counts_as_unset(invalid: object) -> None:
     text = for_session(
@@ -537,3 +667,35 @@ def test_the_router_gets_no_home_space_guidance() -> None:
     router = SimpleNamespace(id="router-id", is_lead=False)
     text = for_session(router, router_id="router-id", spaces_on=True)
     assert HOME_SPACE_HEADING not in text
+
+
+@ROLE_TEXTS
+def test_roles_follow_human_ticket_priorities(text: str) -> None:
+    """Guard queue precedence and human authority in Lead, router and worker instructions."""
+    flat = _flat(text)
+    for required in (
+        "Urgent, High, Medium, Low, then none",
+        "keeping today's order within a level",
+        "unless the project mandate, the role's instructions or a person says otherwise",
+        '`ticket_list` with `order: "priority"` for a stage',
+        "Don't change a ticket's priority on your own; only when a person asks",
+        "Filing at a requester's stated priority counts as that request",
+    ):
+        assert required in flat
+
+
+def test_lead_names_each_blocker_assigns_new_tickets_and_proposes_stages() -> None:
+    """Guard the timed wait example, prompt assignment and Lead-only stage proposals."""
+    lead = _flat(LEAD_SKILL)
+    check = lead.split("### Keep work moving", 1)[1].split("###", 1)[0]
+    assert "set a new time at least 30 minutes ahead, and further each time" in check
+    # The example the Lead copies must be a wait the stall scanner can time.
+    example = check.split("such as `", 1)[1].split("`", 1)[0]
+    assert parse_wait([{"key": "waiting", "value": example}]) is not None
+    router = _flat(ROUTER_GUIDANCE)
+    for text in (lead, router):
+        assert "If the only fitting role is busy, assign it anyway" in text
+    stages = lead.split("### Changing stages", 1)[1].split("###", 1)[0]
+    assert "propose a layout to the owner yourself" in stages
+    assert "Apply it only after the owner's own yes" in stages
+    assert "propose a layout" not in router

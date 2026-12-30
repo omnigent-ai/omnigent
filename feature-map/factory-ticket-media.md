@@ -1,4 +1,4 @@
-# Factory inline ticket creation and media
+# Factory tickets, priority and media
 
 Create tickets beside the board and include image or video context in their
 descriptions and comments, with recoverable drafts and authenticated previews.
@@ -33,6 +33,11 @@ The ticket's activity shows it as an external link; each create still files a ne
   the matching draft scope, including outstanding media selections.
 - `completed-result`: Completed tickets show their current final update below the
   description, with loading, absent, unavailable and retry states; reopening hides it.
+- `chat-ticket-references`: Assistant replies in main and side chats link ticket
+  references to that session's Factory project, with summaries on hover or focus.
+  Other chats, user messages, code, authored links and URL text stay unchanged.
+
+- `priority`: Ticket properties show and edit priority; board cards show its icon.
 
 ## How to get to it (user POV)
 
@@ -58,6 +63,21 @@ An agent's non-image file output or saved link shows in the ticket's activity as
 row named by its title, or its filename, that opens the file in the shared viewer.
 In ticket activity, a comment's ordinary Markdown link to one of the project's files
 opens the same viewer. Modified and middle clicks keep the browser default; links in descriptions are unchanged.
+
+### Ticket priority
+
+On a server that returns ticket priority, open a card or a direct ticket link.
+Editors can open the Priority dropdown beside Stage and Assignee. P opens it
+from the selected card, the ticket panel (also narrow and expanded), or the page
+body, outside text fields and other menus. Choose No priority, Urgent, High,
+Medium or Low; the current level has a check mark. While the dropdown is open,
+0–4 choose those levels; 0 clears priority and 5 does nothing. Arrow keys and
+name typeahead also navigate the options. Escape closes it without saving and
+returns focus to Priority. Pending writes disable the dropdown; errors appear
+below it. Readers see an outline badge with the icon and name. Tickets with an
+omitted or unknown priority show no badge or picker.
+
+Cards show a priority icon except for No priority.
 
 ### Completed-ticket final update
 
@@ -93,10 +113,39 @@ update section to retry; a settings mismatch also refreshes project settings,
 while keeping the open question and drafts. Older settings responses without the
 fingerprint omit this optional section and keep the ordinary panel available.
 
+### Chat ticket references
+
+In main and side chats, `T-<number>` in an assistant message links to the session's
+Factory project. Hover or keyboard focus loads the ticket's title, stage and
+assignee. A normal click or Enter waits for the lookup before opening the ticket.
+Modified and middle clicks before the summary loads do nothing; after the lookup
+finishes they use the browser's normal behavior. An unknown
+number says `No ticket T-<number> in this project` and stays in the chat. Other
+chats and user messages keep plain references. Code, authored links and URL text
+stay unchanged.
+
+Switching routes, closing the message or activating another ticket in any chat
+pane on screen cancels the older pending navigation. Repeated clicks during a
+lookup create one history entry.
+
 ## Driving it with the repro environment
 
 Preconditions: a Factory project with Editor access, and supported images or short
 videos under 50 MB. Reuse the existing project's ticket when verifying edits.
+
+### Chat ticket references
+
+1. In a Factory project's main or side chat, find an assistant reply mentioning
+   an existing ticket, such as `T-1`. Hover or focus it to see the title, stage and
+   assignee, then activate it to open the ticket. Press Back once to return.
+2. Find a reference to an unused number, such as `T-9`. Its summary says
+   `No ticket T-9 in this project`, and activating it keeps the chat open.
+3. In the browser's network tools, temporarily block the ticket-number request
+   for a reference whose summary has not loaded. Focus it to see
+   `Could not load ticket summary`; activation still opens the board. Unblock the
+   request, then close and reopen its tooltip to load the summary.
+
+### Ticket creation and media
 
 - `web/src/projectHome/FactoryTicketBoard.test.tsx`: Existing inline creation,
   draft, permissions and navigation scenarios, plus the three-editor media matrix.
@@ -108,6 +157,12 @@ videos under 50 MB. Reuse the existing project's ticket when verifying edits.
   detected image types, ticket outputs, permissions and refusal on older servers.
 - Real server: attach an image and a short video in the inline panel, save it,
   edit the description and comment with media; reload and verify both previews.
+
+For `priority`, run `FactorySmokeJourneys.test.tsx`, `FactoryTicketCardStatus.test.tsx`
+and `FactoryTicketPriority.test.ts`. Open a ticket on a priority-capable server,
+choose each level and clear it with 0. Verify the current level with a screen
+reader and check the card icon for each level except No priority. Readers cannot
+edit; old servers show no ticket priority chip.
 
 For `completed-result`, use a disposable ticket in a project with an active stage
 and at least two end stages so one can be reclassified without removing the last:
@@ -149,6 +204,10 @@ search results, related tickets and Files links lead to the same panel.
 interval, encrypted history and query budget.
 
 ## Gotchas
+
+Ticket summaries are cached while the chat's message content stays mounted;
+empty or loading views can reset that cache. A temporary lookup failure still
+allows navigation, and reopening its tooltip retries the summary.
 
 Each file is capped at 50 MB; descriptions remain 3000 characters and comments
 2000, including Markdown references. Media picked before a ticket exists is saved

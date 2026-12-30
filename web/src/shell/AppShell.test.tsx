@@ -2,7 +2,7 @@ vi.mock("@/lib/fetchSessionHostId", () => ({
   fetchSessionHostId: vi.fn().mockResolvedValue("local-host"),
 }));
 import type { ReactNode } from "react";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 // Counts renders of ⌘K's Mark all as read and Resume sandbox, which render nothing themselves.
 const paletteCommandMounts = vi.hoisted(() => ({ markAllRead: 0, resumeSandbox: 0 }));
@@ -691,6 +691,7 @@ function serverInfo(overrides: Partial<ServerInfo> = {}): ServerInfo {
     enabled_connections: [],
     sharing_mode: "on",
     public_sharing_enabled: true,
+    comment_sharing_enabled: false,
     server_version: null,
     smart_routing_enabled: false,
     smart_routing_sources: { external: false, oss: false },
@@ -3167,6 +3168,8 @@ describe("space full screen contract", () => {
     features: { spaces: true, workspace_sidebar_v2: true },
   });
 
+  // Its first import takes seconds, which would count against one test's time limit.
+  beforeAll(() => import("./workspaceTabs/WorkspaceTabsHost"));
   beforeEach(() => {
     mockConversations([{ id: "conv_abc", permission_level: null }]);
     vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
@@ -4105,19 +4108,41 @@ describe("FilesPanel visibility", () => {
     expect(listings).toEqual([]);
   });
 
-  it("keeps FilesPanel for an edit-level collaborator", () => {
-    // Edit collaborators can already write files and run shell in the shared
-    // workspace, so the browsing surfaces stay available.
-    useEnvironmentMock.mockReturnValue({
-      data: { available: true, root: null },
-      isLoading: false,
-    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
-    mockConversations([{ id: "conv_abc", permission_level: 2 }]);
+  it.each([2, 3, 4, 5])(
+    "keeps FilesPanel for permission level %s with file sharing off",
+    (level) => {
+      useEnvironmentMock.mockReturnValue({
+        data: { available: true, root: null },
+        isLoading: false,
+      } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+      mockConversations([{ id: "conv_abc", permission_level: level }]);
+      useSessionMock.mockReturnValue({
+        session: {
+          id: "conv_abc",
+          agentId: "ag_owner",
+          agentName: "developer",
+          runnerId: null,
+          status: "idle",
+          createdAt: 1_700_000_000,
+          title: "Shared session",
+          labels: {},
+          items: [],
+          pendingElicitations: [],
+          permissionLevel: level,
+          shareWorkspaceFiles: false,
+          parentSessionId: null,
+          subAgentName: null,
+          kind: "default",
+        },
+        isLoading: false,
+        error: null,
+      });
 
-    renderShell("/c/conv_abc");
+      renderShell("/c/conv_abc");
 
-    expect(screen.getByTestId("files-panel")).toBeInTheDocument();
-  });
+      expect(screen.getByTestId("files-panel")).toBeInTheDocument();
+    },
+  );
 
   it("shows FilesPanel to a view-only collaborator once the owner shares files", () => {
     // The share opt-in (share_workspace_files on the snapshot) lets a view
@@ -6763,7 +6788,7 @@ describe("Mobile session menu", () => {
 
     const drawer = screen.getByTestId("github-panel-drawer");
     expect(drawer).toHaveAttribute("data-state", "open");
-    expect(within(drawer).getByTestId("pull-request-panel")).toHaveAttribute(
+    expect(await within(drawer).findByTestId("pull-request-panel")).toHaveAttribute(
       "data-conversation-id",
       "conv_abc",
     );
@@ -7738,9 +7763,13 @@ describe("Mobile header actions menu", () => {
     });
   });
 
-  it("offers no Share to a read-only collaborator", () => {
-    // level 1 = read: can fork, but not share (needs ≥3).
-    mockConversations([{ id: "conv_shared", permission_level: 1 }]);
+  it.each([
+    [1, "read"],
+    [5, "comment"],
+  ])("offers no Share to a level-%d (%s) collaborator", (permissionLevel) => {
+    // Read and comment can fork but not share (manage or owner only). Comment
+    // (5) is numerically above owner, so a `>=` check would wrongly allow it.
+    mockConversations([{ id: "conv_shared", permission_level: permissionLevel }]);
 
     renderShell("/c/conv_shared");
     openActionsMenu();

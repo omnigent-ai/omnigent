@@ -19,6 +19,7 @@ import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
@@ -103,6 +104,7 @@ from tests._helpers.session import bundle_files
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.budgets import budget
 from tests.factory.test_session_ids import DECIMAL, OWNER, _project
+from tests.server.helpers import observe_activity
 from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
 from tests.server.test_runner_session_init import _Agents, _Client, _conversation, _Registry
 
@@ -167,7 +169,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
     clients: list[httpx.AsyncClient] = []
 
     def make(
-        features: str,
+        features: str | FeatureFlags,
         *,
         conversations: SqlAlchemyConversationStore | None = None,
         permissions: SqlAlchemyPermissionStore | None = None,
@@ -209,7 +211,11 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             if authenticated
             else None,
             account_store=account_store,
-            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+            feature_flags=(
+                features
+                if isinstance(features, FeatureFlags)
+                else resolve_feature_flags({"OMNIGENT_FEATURES": features})
+            ),
             plane=plane,
             mount_factory_gateway=mount_factory_gateway,
             space_store=space_store,
@@ -236,7 +242,7 @@ async def _project_with_identity(
     response = await client.post(
         "/v1/projects",
         json={"name": "Board", "config": {"agent_id": PROJECT_AGENT_ID, "workspace": "/work/p"}},
-        headers=HEADERS,
+        headers=HEADERS if owner is None else {"X-Forwarded-Email": owner},
     )
     assert response.status_code == 200, response.text
     project_id = response.json()["id"]
@@ -701,6 +707,133 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
 
 
 @pytest.mark.parametrize(
+    "entry,own_agent",
+    [
+        ("session-create", False),
+        ("session-create", True),
+        ("role-start", False),
+        ("role-start", True),
+        ("explicit-request", True),
+    ],
+)
+@pytest.mark.parametrize("project_harness", ["codex-native"])
+async def test_project_harness_edits_keep_an_unpinned_own_agents_harness(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    own_agent: bool,
+    project_harness: str,
+) -> None:
+    """Project harness edits affect default roles while own native agents keep their harness."""
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    config = {
+        "agent_id": NATIVE_AGENT_ID,
+        "host_id": _online_host(app, monkeypatch),
+        "workspace": "/work/p",
+        "harness": "claude-native",
+    }
+    projects = SqlAlchemyProjectStore(db_uri)
+    projects.update(project_id, user_id=ALICE, config=config)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    identities.update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=NATIVE_PARENT_AGENT_ID if own_agent else None,
+        session_overrides={},
+    )
+    changed = await client.patch(
+        f"/v1/projects/{project_id}",
+        headers=HEADERS,
+        json={
+            "config": {
+                **config,
+                "harness": project_harness,
+                "model": "project-model",
+                "effort": "high",
+                "permission_mode": "plan" if project_harness == "claude-native" else "read-only",
+            }
+        },
+    )
+    assert changed.status_code == 200, changed.text
+    # A fresh server must resolve a custom native agent from its spec, not its name.
+    app.state.factory.agent_cache.evict(NATIVE_PARENT_AGENT_ID)
+    if entry == "role-start":
+        started = await _start(client, project_id, identity_id)
+        assert started.status_code == 200, started.text
+        session_id = started.json()["session_id"]
+    else:
+        started = await client.post(
+            "/v1/sessions",
+            headers=HEADERS,
+            json={
+                "project_id": project_id,
+                "project_identity_id": identity_id,
+                **({"harness_override": project_harness} if entry == "explicit-request" else {}),
+            },
+        )
+        assert started.status_code == 201, started.text
+        session_id = started.json()["id"]
+    launched = await client.get(f"/v1/sessions/{session_id}", headers=HEADERS)
+    assert launched.status_code == 200, launched.text
+    different = own_agent and project_harness != "claude-native" and entry != "explicit-request"
+    assert launched.json()["harness"] == ("claude-native" if different else project_harness)
+    assert launched.json()["model_override"] == (None if different else "project-model")
+    assert launched.json()["reasoning_effort"] == (None if different else "high")
+    role = await client.get(f"/v1/projects/{project_id}/identities/{identity_id}", headers=HEADERS)
+    assert role.status_code == 200, role.text
+    assert role.json()["effective_harness"] == ("claude-native" if own_agent else project_harness)
+    stored = identities.get_identity(project_id, identity_id)
+    assert stored is not None and "harness" not in stored.session_overrides
+
+
+@pytest.mark.parametrize("entry,damage", [("session-create", "yaml"), ("role-start", "archive")])
+async def test_a_broken_project_bundle_does_not_block_an_own_agent_start(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    damage: str,
+) -> None:
+    """A broken unused project bundle cannot prevent either path from launching a valid role."""
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyProjectStore(db_uri).update(
+        project_id,
+        user_id=ALICE,
+        config={"agent_id": PROJECT_AGENT_ID, "host_id": _online_host(app, monkeypatch)},
+    )
+    app.state.factory.identities.update_identity(
+        project_id, identity_id, actor_user_id=ALICE, agent_id=NATIVE_PARENT_AGENT_ID
+    )
+    project_agent = app.state.agent_store.get(PROJECT_AGENT_ID)
+    assert project_agent is not None
+    app.state.factory.artifact_store.put(
+        project_agent.bundle_location,
+        bundle_files({"config.yaml": b"invalid: ["}) if damage == "yaml" else b"not an archive",
+    )
+    app.state.factory.agent_cache.evict(PROJECT_AGENT_ID)
+    if entry == "role-start":
+        started = await _start(client, project_id, identity_id)
+        assert started.status_code == 200, started.text
+        session_id = started.json()["session_id"]
+    else:
+        started = await client.post(
+            "/v1/sessions",
+            headers=HEADERS,
+            json={"project_id": project_id, "project_identity_id": identity_id},
+        )
+        assert started.status_code == 201, started.text
+        session_id = started.json()["id"]
+    session = app.state.factory.conversation_store.get_conversation(session_id)
+    assert session is not None and session.agent_id == NATIVE_PARENT_AGENT_ID
+
+
+@pytest.mark.parametrize(
     ("name", "spec", "project", "role", "override", "expected"),
     [
         (
@@ -712,7 +845,7 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
             "codex-native",
         ),
         (CODEX_NATIVE_AGENT_NAME, "codex-native", None, "claude-native", None, "claude-native"),
-        (CLAUDE_NATIVE_AGENT_NAME, "claude-native", "codex-native", None, None, "codex-native"),
+        (CLAUDE_NATIVE_AGENT_NAME, "claude-native", "codex-native", None, None, "claude-native"),
         (CLAUDE_NATIVE_AGENT_NAME, "codex-native", None, None, None, "codex-native"),
         (CLAUDE_NATIVE_AGENT_NAME, "load-error", None, None, None, "claude-native"),
         ("sdk-parent", "claude-sdk", None, None, None, "codex-native"),
@@ -1135,11 +1268,20 @@ async def test_a_plane_down_for_the_whole_join_window_gets_a_bounded_number_of_l
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from unittest.mock import Mock
+
     # Backoff keeps an unavailable plane to a few late creates across the whole join window.
     client = client_for("factory")
     app = client._transport.app
     plane = _use_unavailable_role_plane(client, refused_requests=None)
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    private_prompt = "Private automatic start instructions"
+    app.state.factory.identities.update_identity(
+        project_id, identity_id, actor_user_id=ALICE, instructions=private_prompt
+    )
+    queue_usage = Mock()
+    monkeypatch.setattr(app.state.factory, "queue_usage", queue_usage)
+    caplog.clear()
     delays = _virtual_late_start_clock(monkeypatch, app.state.factory)
     response = await _start(client, project_id, identity_id)
     assert response.status_code == 503, response.text
@@ -1161,17 +1303,66 @@ async def test_a_plane_down_for_the_whole_join_window_gets_a_bounded_number_of_l
         is None
     )
 
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", "").startswith("factory_role_session_")
+    ]
+    assert record.event_name == "factory_role_session_start_failed"
+    assert record.levelname == "WARNING"
+    assert record.attributes == {
+        "project_id": project_id,
+        "identity_id": identity_id,
+        "role_kind": "role",
+        # A person's Start keeps its trigger when the late finisher reports it.
+        "trigger": "manual",
+        "error_class": "timeout",
+    }
+    assert all(private_prompt not in str(value) for value in record.attributes.values())
+    queue_usage.assert_not_called()
+
+    async def fail_adoption() -> None:
+        raise RuntimeError(private_prompt)
+
+    caplog.clear()
+    await app.state.factory._finish_role_start(
+        (current_workspace_id(), project_id, identity_id, ALICE, None, "start-key"), fail_adoption
+    )
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", "").startswith("factory_role_session_")
+    ]
+    assert record.event_name == "factory_role_session_start_failed"
+    assert record.levelname == "WARNING" and record.exc_info is not None
+    assert record.attributes == {
+        "project_id": project_id,
+        "identity_id": identity_id,
+        "role_kind": "role",
+        "trigger": "automatic",
+        "error_class": "unexpected",
+    }
+    assert all(private_prompt not in str(value) for value in record.attributes.values())
+    queue_usage.assert_not_called()
+
 
 async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
     client_for: Any,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from unittest.mock import Mock
+
     # A plane that refuses a few creates and then answers adopts the one session it creates.
     client = client_for("factory")
     app = client._transport.app
     _use_unavailable_role_plane(client, refused_requests=4)
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    queue_usage = Mock()
+    monkeypatch.setattr(app.state.factory, "queue_usage", queue_usage)
+    caplog.set_level("INFO")
+    caplog.clear()
     _virtual_late_start_clock(monkeypatch, app.state.factory)
     response = await _start(client, project_id, identity_id)
     assert response.status_code == 503, response.text
@@ -1182,6 +1373,22 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
     assert identity.active_session_id == session.id
     assert session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity_id
     assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels
+    # The late adoption reports the person's Start once, as a start.
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", "").startswith("factory_role_session_")
+    ]
+    assert record.event_name == "factory_role_session_started"
+    assert record.session_id == session.id
+    assert record.attributes["trigger"] == "manual"
+    queue_usage.assert_called_once_with(
+        "session.started",
+        project_id=project_id,
+        user_id=ALICE,
+        session_id=session.id,
+        subject_id=identity_id,
+    )
 
 
 @pytest.mark.parametrize(
@@ -1203,9 +1410,16 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
             "shared-joiner-first",
             "timed-out",
             "deadline-adopt",
+            "deadline-cancel-while-ready",
             "deadline-cancel",
             "deadline-lost",
             "deadline-retry",
+            "deadline-retry-joins-first",
+            "deadline-retry-joins-last",
+            "deadline-retry-joins-fail-first",
+            "deadline-retry-joins-fail-last",
+            "deadline-retry-outlives-finisher",
+            "deadline-retry-replaces-finisher",
             "deadline-expired",
             "deadline-limit",
             "deadline-shutdown",
@@ -1221,7 +1435,14 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
             "deleted-project-off",
         ]
         for form in ("inprocess", "http")
-        if (state, form) != ("deadline-cancel", "http")
+        if not (state in {"deadline-cancel", "deadline-cancel-while-ready"} and form == "http")
+        # Only a split plane's caller gives up and retries while the plane still answers.
+        and not (
+            state.startswith(
+                ("deadline-retry-joins", "deadline-retry-outlives", "deadline-retry-replaces")
+            )
+            and form == "inprocess"
+        )
     ]
     + [
         (state, form)
@@ -1532,6 +1753,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
         from tests.server.routes.test_factory_identity_routes import _alice_host
 
         monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 0.2, raising=False)
+        caplog.set_level("INFO")
         if state == "deadline-expired":
             monkeypatch.setattr(runtime, "_ROLE_FINISH_TTL", 0.05)
         if state == "deadline-limit":
@@ -1554,11 +1776,60 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     "use_worktree": True,
                 },
             )
+            if state == "deadline-cancel-while-ready":
+                from unittest.mock import Mock
+
+                from omnigent.server.routes.sessions import routes_core
+
+                before = routes_core._unattended_work.copy()
+                entered, resume = asyncio.Event(), asyncio.Event()
+                wait_ready = app.state.factory.wait_identity_session_ready
+                usage = Mock()
+                monkeypatch.setattr(app.state.factory, "queue_usage", usage)
+
+                async def hold_readiness(session_id: str) -> Any:
+                    entered.set()
+                    await resume.wait()
+                    return await wait_ready(session_id)
+
+                monkeypatch.setattr(
+                    app.state.factory, "wait_identity_session_ready", hold_readiness
+                )
             pending = asyncio.create_task(_start(first, project_id, identity_id))
             try:
                 async with asyncio.timeout(10):
                     while not worktrees:
                         await asyncio.sleep(0)
+                if state == "deadline-cancel-while-ready":
+                    release.set()
+                    await asyncio.wait_for(entered.wait(), 10)
+                    pending.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+                    resume.set()
+                    await asyncio.wait_for(
+                        asyncio.gather(*(routes_core._unattended_work - before)), 10
+                    )
+                    [session] = store.list_conversations(limit=10, include_archived=True).data
+                    assert not session.archived
+                    assert (
+                        identities.get_identity(project_id, identity_id).active_session_id
+                        == session.id
+                    )
+                    assert [
+                        (record.event_name, getattr(record, "session_id", None))
+                        for record in caplog.records
+                        if getattr(record, "event_name", "").startswith("factory_role_session_")
+                    ] == [("factory_role_session_started", session.id)]
+                    usage.assert_called_once_with(
+                        "session.started",
+                        project_id=project_id,
+                        user_id=ALICE,
+                        session_id=session.id,
+                        subject_id=identity_id,
+                    )
+                    assert len(worktrees) == 1
+                    return
                 if state == "deadline-adopt" and form == "inprocess":
                     await asyncio.wait({pending}, timeout=0.4)
                     assert not pending.done(), "A connected in-process caller must keep waiting"
@@ -1609,6 +1880,125 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 if form == "http":
                     # Initial starts use the short HTTP budget; recovery gets the default one.
                     monkeypatch.setattr(HttpRoleSessions, "_timeout", recovery_budget)
+                if state.startswith("deadline-retry-joins"):
+                    # A retry that joins the late start adopts it before or after the finisher.
+                    monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 10)
+                    adopt = identity_sessions._adopt_role_session
+                    finisher_turn, retry_turn = asyncio.Event(), asyncio.Event()
+                    retry_adopting = asyncio.Event()
+                    failing = "-fail-" in state
+
+                    async def adopt_in_turn(*args: Any, **kwargs: Any) -> Any:
+                        late = asyncio.current_task() in set(
+                            app.state.factory._role_finishers.values()
+                        )
+                        if not late:
+                            retry_adopting.set()
+                        await (finisher_turn if late else retry_turn).wait()
+                        if failing:
+                            # The bind is lost with no winner, as adoption reports it.
+                            raise OmnigentError(
+                                "The role start changed; retry", code=ErrorCode.CONFLICT
+                            )
+                        return await adopt(*args, **kwargs)
+
+                    monkeypatch.setattr(identity_sessions, "_adopt_role_session", adopt_in_turn)
+                    joining = asyncio.create_task(_start(first, project_id, identity_id))
+                    release.set()
+                    if state.endswith("-first"):
+                        retry_turn.set()
+                        joined = await joining
+                    else:
+                        # The retry has joined the creation before the finisher adopts it.
+                        await asyncio.wait_for(retry_adopting.wait(), 10)
+                        finisher_turn.set()
+                        await asyncio.wait_for(
+                            asyncio.gather(*app.state.factory._role_finishers.values()), 10
+                        )
+                        retry_turn.set()
+                        joined = await joining
+                    finisher_turn.set()
+                    if failing:
+                        # The retry and the finisher it joined report one failure.
+                        assert joined.status_code == 409, joined.text
+                        await asyncio.wait_for(
+                            asyncio.gather(
+                                *app.state.factory._role_finishers.values(),
+                                return_exceptions=True,
+                            ),
+                            10,
+                        )
+                        assert [
+                            record.event_name
+                            for record in caplog.records
+                            if getattr(record, "event_name", "").startswith(
+                                "factory_role_session_"
+                            )
+                        ] == ["factory_role_session_start_failed"]
+                        return
+                    assert joined.status_code == 200, joined.text
+                if state in {
+                    "deadline-retry-outlives-finisher",
+                    "deadline-retry-replaces-finisher",
+                }:
+                    # A retry still creating when the finisher fails keeps their shared report.
+                    from unittest.mock import Mock
+
+                    replaces = state == "deadline-retry-replaces-finisher"
+                    monkeypatch.setattr(
+                        identity_sessions, "_ROLE_START_WAIT", 1 if replaces else 10
+                    )
+                    usage = Mock()
+                    monkeypatch.setattr(app.state.factory, "queue_usage", usage)
+                    role_sessions = app.state.role_sessions
+                    create = role_sessions.create
+                    retry_creating, fail_finisher = asyncio.Event(), asyncio.Event()
+                    finisher_creating = asyncio.Event()
+
+                    async def create_or_fail(request: Any, *, recovering: bool = False) -> Any:
+                        if asyncio.current_task() in set(
+                            app.state.factory._role_finishers.values()
+                        ):
+                            finisher_creating.set()
+                            await fail_finisher.wait()
+                            raise OmnigentError("Late start refused", code=ErrorCode.CONFLICT)
+                        retry_creating.set()
+                        if replaces:
+                            await release.wait()
+                            raise OmnigentError("Late start refused", code=ErrorCode.CONFLICT)
+                        return await create(request, recovering=recovering)
+
+                    monkeypatch.setattr(role_sessions, "create", create_or_fail)
+                    if replaces:
+                        await asyncio.wait_for(finisher_creating.wait(), 10)
+                    retrying = asyncio.create_task(_start(first, project_id, identity_id))
+                    await asyncio.wait_for(retry_creating.wait(), 10)
+                    fail_finisher.set()
+                    await asyncio.wait_for(
+                        asyncio.gather(
+                            *app.state.factory._role_finishers.values(), return_exceptions=True
+                        ),
+                        10,
+                    )
+                    if replaces:
+                        retried = await retrying
+                        assert retried.status_code == 503, retried.text
+                        assert len(app.state.factory._role_finishers) == 1
+                        release.set()
+                        await asyncio.wait_for(
+                            asyncio.gather(*app.state.factory._role_finishers.values()), 10
+                        )
+                        assert [
+                            record.event_name
+                            for record in caplog.records
+                            if getattr(record, "event_name", "").startswith(
+                                "factory_role_session_"
+                            )
+                        ] == ["factory_role_session_start_failed"]
+                        return
+                    release.set()
+                    retried = await retrying
+                    assert retried.status_code == 200, retried.text
                 if state == "deadline-expired":
                     await poll_until_async(lambda: "finisher expired" in caplog.text, timeout_s=5)
                 if state == "deadline-limit":
@@ -1657,9 +2047,28 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     assert candidate.archived is (form == "inprocess")
                 else:
                     assert len(rows) == 1 and bound == rows[0].id and not rows[0].archived
+                events = [
+                    (record.event_name, getattr(record, "session_id", None))
+                    for record in caplog.records
+                    if getattr(record, "event_name", "").startswith("factory_role_session_")
+                ]
+                if state == "deadline-retry-outlives-finisher":
+                    assert events == [
+                        ("factory_role_session_start_failed", None),
+                        ("factory_role_session_started", bound),
+                    ]
+                    assert [call.kwargs["session_id"] for call in usage.call_args_list] == [bound]
+                elif state.startswith("deadline-retry"):
+                    # The first Start, its retry and the late finisher report one start.
+                    assert events == [("factory_role_session_started", bound)]
+                if state == "deadline-lost":
+                    # The late start lost the bind, so it joined the winner's session.
+                    assert events == [("factory_role_session_resumed", winner.id)]
                 assert len(worktrees) == 1
             finally:
                 release.set()
+                if state == "deadline-cancel-while-ready":
+                    resume.set()
                 await asyncio.gather(pending, return_exceptions=True)
                 await asyncio.wait_for(
                     asyncio.gather(
@@ -2843,6 +3252,162 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
     for headers in (_from_agent(db_uri, ALICE), _token_only(ALICE)):
         assert (await _start(client, project_id, identity_id, headers)).status_code == 403
     assert (await _start(client, project_id, "0" * 31 + "2")).status_code == 404
+
+
+@pytest.mark.parametrize("succeeds", [True, False])
+async def test_factory_start_telemetry(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    succeeds: bool,
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    factory = client._transport.app.state.factory
+    private_prompt = "Private ticket instructions for the role"
+    factory.identities.update_identity(
+        project_id, identity_id, actor_user_id=ALICE, instructions=private_prompt
+    )
+    queue_usage = Mock()
+    monkeypatch.setattr(factory, "queue_usage", queue_usage)
+    if not succeeds:
+        monkeypatch.setattr(
+            client._transport.app.state.role_sessions,
+            "create",
+            AsyncMock(side_effect=OmnigentError(private_prompt, code=ErrorCode.CONFLICT)),
+        )
+    caplog.set_level("INFO")
+    caplog.clear()
+    response = await _start(client, project_id, identity_id)
+    assert response.status_code == (200 if succeeds else 409), response.text
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", "").startswith("factory_role_session_")
+    ]
+    assert record.event_name == (
+        "factory_role_session_started" if succeeds else "factory_role_session_start_failed"
+    )
+    assert record.levelname == ("INFO" if succeeds else "WARNING")
+    assert record.attributes == {
+        "project_id": project_id,
+        "identity_id": identity_id,
+        "role_kind": "role",
+        "trigger": "manual",
+        **({} if succeeds else {"error_class": ErrorCode.CONFLICT}),
+    }
+    assert all(private_prompt not in str(value) for value in record.attributes.values())
+    if not succeeds:
+        queue_usage.assert_not_called()
+        return
+    session_id = response.json()["session_id"]
+    assert record.session_id == session_id
+    queue_usage.assert_called_once_with(
+        "session.started",
+        project_id=project_id,
+        user_id=ALICE,
+        session_id=session_id,
+        subject_id=identity_id,
+    )
+
+    queue_usage.reset_mock()
+    caplog.clear()
+    resumed = await _start(client, project_id, identity_id)
+    assert resumed.status_code == 200 and resumed.json()["created"] is False
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", "").startswith("factory_role_session_")
+    ]
+    assert record.event_name == "factory_role_session_resumed"
+    assert record.session_id == session_id
+    queue_usage.assert_called_once_with(
+        "session.started",
+        project_id=project_id,
+        user_id=ALICE,
+        session_id=session_id,
+        subject_id=identity_id,
+    )
+
+
+async def test_factory_stop_telemetry(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from unittest.mock import Mock, call
+
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    factory = client._transport.app.state.factory
+    queue_usage = Mock()
+    monkeypatch.setattr(factory, "queue_usage", queue_usage)
+    caplog.set_level("INFO")
+
+    def role_events() -> list[Any]:
+        return [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", "").startswith("factory_role_session_")
+        ]
+
+    def stop() -> Any:
+        return client.post(
+            f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
+        )
+
+    # Start, Stop, then Start again: the restart reuses the session and counts as a resume.
+    response = await _start(client, project_id, "orchestrator")
+    assert response.status_code == 200, response.text
+    session_id = response.json()["session_id"]
+    stopped = await stop()
+    assert stopped.status_code == 200, stopped.text
+    restarted = await _start(client, project_id, "orchestrator")
+    assert restarted.status_code == 200, restarted.text
+    assert restarted.json()["session_id"] == session_id
+    assert [(record.event_name, record.session_id) for record in role_events()] == [
+        ("factory_role_session_started", session_id),
+        ("factory_role_session_stopped", session_id),
+        ("factory_role_session_resumed", session_id),
+    ]
+    assert queue_usage.call_args_list == 2 * [
+        call(
+            "session.started",
+            project_id=project_id,
+            user_id=ALICE,
+            session_id=session_id,
+            subject_id=LEAD_IDENTITY_UUID,
+        )
+    ]
+    private_prompt = "Private stop ticket text"
+
+    async def fail_stop(*args: Any, **kwargs: Any) -> None:
+        await kwargs["before_stop"]()
+        raise OmnigentError(private_prompt, code=ErrorCode.RUNNER_UNAVAILABLE)
+
+    for succeeds in (True, False):
+        if not succeeds:
+            monkeypatch.setattr(client._transport.app.state, "role_session_stop", fail_stop)
+        caplog.clear()
+        stopped = await stop()
+        assert stopped.status_code == (200 if succeeds else 503), stopped.text
+        [record] = role_events()
+        assert record.event_name == "factory_role_session_stopped"
+        assert record.levelname == ("INFO" if succeeds else "WARNING")
+        assert record.session_id == session_id
+        assert record.attributes == {
+            "project_id": project_id,
+            "identity_id": LEAD_IDENTITY_UUID,
+            "role_kind": "lead",
+            "trigger": "manual",
+            "outcome": "succeeded" if succeeds else "failed",
+            **({} if succeeds else {"error_class": ErrorCode.RUNNER_UNAVAILABLE}),
+        }
+        assert all(private_prompt not in str(value) for value in record.attributes.values())
 
 
 @pytest.mark.parametrize("form", ["inprocess", "http"])
@@ -4101,11 +4666,11 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         manual = PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
         automatic = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
         for features, name, expected, expected_count, source in (
-            ("factory", "read_only", read_only, 34, ordinary),
-            ("", "read_only", read_only, 34, ordinary),
-            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 34, ordinary),
-            ("factory", "default_native", manual, 36, ordinary),
-            ("factory", "default_native", automatic, 36, named),
+            ("factory", "read_only", read_only, 32, ordinary),
+            ("", "read_only", read_only, 32, ordinary),
+            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 32, ordinary),
+            ("factory", "default_native", manual, 34, ordinary),
+            ("factory", "default_native", automatic, 34, named),
         ):
             client._transport.app.state.feature_flags = resolve_feature_flags(
                 {"OMNIGENT_FEATURES": features}
@@ -4309,6 +4874,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         monkeypatch.setattr(FactoryRuntime, "wait_identity_session_ready", observe_redirect)
         sa.event.listen(sa.orm.Session, "after_commit", hold_snapshot)
         sa.event.listen(sa.orm.Session, "after_transaction_create", hold_grant)
+        observer = observe_activity()
         role = asyncio.create_task(_start(second, project_id, identity_id))
         public = watching = None
         try:
@@ -4335,6 +4901,13 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             assert [response.status_code for response in responses] == expected, [
                 r.text for r in responses
             ]
+            # The role start logs the session it stored, with no error, though it lost the
+            # race: it archived that session and then returned the winner or failed.
+            [started] = [r for r in observer.named("session.created") if r.request is None]
+            assert started.error is None and "joined" not in started.attributes
+            stored = SqlAlchemyConversationStore(db_uri).get_conversation(started.session_id)
+            assert stored is not None and stored.archived
+            assert stored.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
             if race_kind == "identity-success":
                 winner = responses[0].json()["id"]
                 assert responses[1].json()["session_id"] == winner
@@ -4345,6 +4918,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
                     .data
                 )
                 [loser] = [row for row in rows if row.id != winner]
+                assert loser.id == started.session_id
                 assert loser.archived and loser.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
                 assert not next(row for row in rows if row.id == winner).archived
         finally:
@@ -4578,6 +5152,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             "workspace": None,
             "initial_input": _message("From the second"),
         }
+    observer = observe_activity()
     losing = second.post("/v1/sessions", json=losing_body, headers=HEADERS)
     responses = await asyncio.gather(
         first.post(
@@ -4595,6 +5170,11 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         assert [response.status_code for response in responses] == [409, 409], [
             r.text for r in responses
         ]
+        # Neither start joined: the one that lost waited for a winner that never became ready.
+        failures = observer.named("session.created")
+        assert [(r.session_id, r.http_status, "joined" in r.attributes) for r in failures] == [
+            (None, 409, False)
+        ] * 2
         conversations = SqlAlchemyConversationStore(db_uri)
         assert all(conversations.get_conversation(session_id) is None for session_id in made)
         monkeypatch.setattr(FactoryRuntime, "identity_session_fields", read)
@@ -4602,6 +5182,8 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         monkeypatch.setattr(SqlAlchemyPermissionStore, "grant", grant)
         retried = await second.post("/v1/sessions", json=losing_body, headers=HEADERS)
         assert retried.status_code == 201, retried.text
+        retry = observer.named("session.created")[2:]
+        assert [(r.session_id, r.http_status) for r in retry] == [(retried.json()["id"], 201)]
         texts = [
             block["text"]
             for item in conversations.list_items(retried.json()["id"]).data
@@ -4619,6 +5201,10 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
     winner = identity.active_session_id
     assert responses[0].json()["id"] == winner
     assert responses[1].json()["id"] == winner
+    # Each start logs the session it returned; the one that lost logs that it joined.
+    logs = observer.named("session.created")
+    assert [(r.session_id, r.http_status) for r in logs] == [(winner, 201)] * 2
+    assert sorted(r.attributes.get("joined", False) for r in logs) == [False, True]
     conversations = SqlAlchemyConversationStore(db_uri)
     [loser] = [session_id for session_id in made if session_id != winner]
     retired = conversations.get_conversation(loser)
@@ -5595,6 +6181,20 @@ CODEX_NEVER_ASK_EDITS: list[dict[str, Any]] = [
 ]
 
 
+# Owner-only label edits that skip approval, canonical key first, then spellings the key
+# column folds onto it: ASCII case, accents, trailing space, zero-width space.
+OWNER_LABEL_SPELLING_EDITS: list[dict[str, Any]] = [
+    {"labels": {"omnigent.claude_native.permission_mode": "bypassPermissions"}},
+    {"labels": {"Omnigent.Claude_Native.Permission_Mode": "bypassPermissions"}},
+    {"labels": {"omnigent.claudé_native.permission_mode": "bypassPermissions"}},
+    {"labels": {"omnigent.claude_native.permission_mode ": "bypassPermissions"}},
+    {"labels": {"omnigent.claude_native.permission_mode\u200b": "bypassPermissions"}},
+    {"labels": {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}},
+    {"labels": {"OMNIGENT.CODEX_NATIVE.BYPASS_SANDBOX": "1"}},
+    {"labels": {"omnigent.codéx_native.bypass_sandbox ": "1"}},
+]
+
+
 # An agent's skip-mode edits are refused outside role sessions too.
 @pytest.mark.parametrize(
     ("actor", "operation"),
@@ -5705,6 +6305,30 @@ async def test_an_agent_in_factory_never_sets_a_mode_that_skips_approval(
         # The controls still save a raw skip flag, as they do today.
         saved = SqlAlchemyConversationStore(db_uri).get_conversation(target.id)
         assert saved is not None and saved.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
+
+
+async def test_an_agent_cannot_skip_approval_through_a_spelling_of_an_owner_label(
+    client_for: Any, db_uri: str
+) -> None:
+    """An agent's owner-label edit that skips approval is refused under any key spelling the
+    database folds onto the canonical key, as the canonical key itself is."""
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    target = SqlAlchemyConversationStore(db_uri).create_conversation(
+        title="Ordinary",
+        agent_id=IDENTITY_AGENT_ID,
+        project_id=project_id,
+        harness_override="codex-native",
+    )
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, target.id, LEVEL_OWNER)
+    headers = _agent_in(db_uri, project_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    before = conversations.get_conversation(target.id)
+    for edit in OWNER_LABEL_SPELLING_EDITS:
+        refused = await client.patch(f"/v1/sessions/{target.id}", json=edit, headers=headers)
+        assert refused.status_code == 400, (edit, refused.text)
+        assert "skips approval" in refused.text, (edit, refused.text)
+    assert conversations.get_conversation(target.id) == before
 
 
 @pytest.mark.parametrize(
@@ -6077,7 +6701,6 @@ async def test_factory_worker_checks_owner_before_loading_a_different_parent_age
 async def test_uploaded_child_uses_the_project_owners_factory_flag(
     client_for: Any,
     db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
     scenario: str,
     expected: str | None,
 ) -> None:
@@ -6086,7 +6709,17 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     from tests.server.integration.test_session_orchestration import _upload_native_worker
 
     globally_off = scenario == "direct-grant-globally-off"
-    client = client_for("" if globally_off else "factory")
+    enabled_users = {ALICE}
+    if scenario == "direct-grant-collaborator-only":
+        enabled_users = {BOB}
+    elif globally_off or scenario.endswith("owner-off"):
+        enabled_users = set()
+
+    class OwnerFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return user_id in enabled_users if feature is Feature.FACTORY else False
+
+    client = client_for("" if globally_off else OwnerFlags())
     project_id, identity_id = await _project_with_identity(
         client, db_uri, factory_on=scenario != "project-off"
     )
@@ -6095,14 +6728,6 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     if scenario == "collaborator":
         _share(db_uri, project_id, LEVEL_EDIT)
     client.headers.update(AS_BOB if collaborator else HEADERS)
-    enabled_users = {ALICE}
-    if scenario == "direct-grant-collaborator-only":
-        enabled_users = {BOB}
-    elif globally_off or scenario.endswith("owner-off"):
-        enabled_users = set()
-    monkeypatch.setattr(
-        client._transport.app.state.factory, "_enabled_for", enabled_users.__contains__
-    )
     agent_id = NATIVE_AGENT_ID
     parent_args = (
         None if collaborator or scenario == "claude-bundle" else ["--permission-mode", "plan"]
@@ -6149,6 +6774,9 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         uploaded = await post_session_bundle(
             client.post, "/v1/sessions", bundle, metadata=metadata
         )
+    if scenario == "direct-grant":
+        assert uploaded.status_code == 404, uploaded.text
+        return
     assert uploaded.status_code == 201, uploaded.text
     child = store.get_conversation(uploaded.json()["session_id"])
     assert child is not None
@@ -6169,7 +6797,9 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         )
         assert not any("FROM agents" in sql for sql in statements)
     if direct_grant:
-        assert sum("FROM projects" in sql for sql in statements) == int(not globally_off)
+        # With Factory on for the deployment, the stale grant's check reads the project once to
+        # learn its owner's flag, apart from the runtime's own read.
+        assert sum("FROM projects" in sql for sql in statements) == (0 if globally_off else 2)
         assert sum("FROM project_identities" in sql for sql in statements) == int(
             scenario == "direct-grant"
         )
@@ -6313,20 +6943,25 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
     )
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.grant(ALICE, session.id, LEVEL_OWNER)
-    permissions.grant(BOB, session.id, LEVEL_EDIT)
+    _share(db_uri, project_id, LEVEL_EDIT)
     runner = install_recording_runner(monkeypatch)
     try:
         url = f"/v1/sessions/{session.id}"
+        readable = await client.get(url, headers=AS_BOB)
+        assert readable.status_code == 200, readable.text
+        assert readable.json()["permission_level"] == LEVEL_EDIT
         refused = await client.patch(url, json={picker: selected}, headers=AS_BOB)
         assert refused.status_code == 403, refused.text
-        assert (
-            store.get_conversation(session.id).terminal_launch_args == session.terminal_launch_args
-        )
+        unchanged = store.get_conversation(session.id)
+        assert unchanged is not None
+        assert unchanged.terminal_launch_args == session.terminal_launch_args
+        assert unchanged.labels == session.labels
         response = await client.patch(url, json={picker: selected}, headers=HEADERS)
         assert response.status_code == 200, response.text
         resumed = store.get_conversation(session.id)
         assert resumed is not None
         assert resumed.terminal_launch_args == role_permission_args(harness, selected)
+        assert resumed.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == selected
         assert role_session_permission_args(
             harness, resumed.labels, resumed.terminal_launch_args
         ) == (role_permission_args(harness, selected))
@@ -6415,7 +7050,7 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
     sa.event.listen(engine, "before_cursor_execute", record_loop_agent_read)
     # Refused for the owner too: a role's session runs with the owner's credentials.
     try:
-        for edit in APPROVAL_SKIPPING_EDITS:
+        for edit in [*APPROVAL_SKIPPING_EDITS, *OWNER_LABEL_SPELLING_EDITS]:
             refused = await client.patch(role, json=edit, headers=HEADERS)
             assert refused.status_code == 400, (edit, refused.text)
             assert "skips approval" in refused.text, (edit, refused.text)
@@ -7232,13 +7867,20 @@ async def test_a_sandbox_role_without_a_default_agent_requests_agent_selection(
     assert app.state.factory.conversation_store.list_conversations().data == []
 
 
+@pytest.mark.parametrize(
+    "copyable,dashed",
+    [(True, False), (True, True), (False, True)],
+    ids=["hex-copied", "dashed-copied", "dashed-shared"],
+)
 async def test_a_reset_follows_the_current_default_not_the_old_copy(
-    client_for: Any, monkeypatch: pytest.MonkeyPatch
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, copyable: bool, dashed: bool
 ) -> None:
     """ "Project default" inherits what the project runs NOW: a reset after the
     default changed gives the role its own copy of the new default, and a reset
     after the default was removed means plain inheritance, where a fresh
     session resolves the native default — never a retained copy of the old."""
+    from omnigent.db.utils import get_or_create_engine
+
     client = client_for("factory")
     app = client._transport.app
     created = await client.post(
@@ -7342,45 +7984,107 @@ async def test_a_reset_follows_the_current_default_not_the_old_copy(
     assert await app.state.factory.conversation_store.delete_conversation(
         started_again.json()["session_id"]
     )
+    named_agent_id = IDENTITY_AGENT_ID
+    if not copyable:
+        named_agent_id = uuid.uuid4().hex
+        monkeypatch.setenv("EXAMPLE_FACTORY_KEY", "example-value")
+        app.state.factory.artifact_store.put(
+            f"{named_agent_id}/bundle",
+            bundle_files(
+                {
+                    "config.yaml": _spec("shared-default", "harness: codex-native")
+                    + b"llm:\n  model: openai/gpt-4o\n  connection:\n"
+                    b"    api_key: ${EXAMPLE_FACTORY_KEY}\n"
+                }
+            ),
+        )
+        app.state.agent_store.create(named_agent_id, "shared-default", f"{named_agent_id}/bundle")
     named = await client.patch(
         f"/v1/projects/{pid}",
         json={
             "config": {
                 "host_type": "managed",
-                "agent_id": IDENTITY_AGENT_ID,
+                "agent_id": str(uuid.UUID(named_agent_id)) if dashed else named_agent_id,
                 "workspace": "/work/p",
+                "model": "project-model",
+                "effort": "high",
             }
         },
         headers=HEADERS,
     )
     assert named.status_code == 200, named.text
-    started_named = await _start(client, pid, role.json()["id"])
+    named_copy = role_agent_id(current_workspace_id(), pid, role.json()["id"], named_agent_id)
+    project_agent_reads = []
+
+    def record_project_agent_reads(_conn, _cursor, statement, parameters, *_args):
+        if "FROM agents" not in statement:
+            return
+        values = parameters.values() if isinstance(parameters, dict) else parameters
+        identifiers = {
+            bytes(value).hex()
+            if isinstance(value, (bytes, memoryview))
+            else str(value).replace("-", "")
+            for value in values
+        }
+        if named_agent_id in identifiers:
+            project_agent_reads.append(statement)
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record_project_agent_reads)
+    try:
+        started_named = await _start(client, pid, role.json()["id"])
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_project_agent_reads)
     assert started_named.status_code == 200, started_named.text
+    # Shared defaults add locked revalidation, create validation and the response snapshot.
+    assert len(project_agent_reads) == (1 if copyable else 4)
     session_named = app.state.factory.conversation_store.get_conversation(
         started_named.json()["session_id"]
     )
     assert session_named is not None
-    named_copy = role_agent_id(current_workspace_id(), pid, role.json()["id"], IDENTITY_AGENT_ID)
-    assert session_named.agent_id == named_copy
+    assert session_named.agent_id == (named_copy if copyable else named_agent_id)
+    assert session_named.model_override == "project-model"
+    assert session_named.reasoning_effort == "high"
+    if not copyable:
+        launched = await client.get(f"/v1/sessions/{session_named.id}", headers=HEADERS)
+        assert launched.status_code == 200, launched.text
+        assert launched.json()["harness"] == "codex-native"
     listed_named = await client.get(f"/v1/projects/{pid}/identities", headers=HEADERS)
     pm_named = next(item for item in listed_named.json()["data"] if item["name"] == "PM")
-    assert pm_named["agent_id"] == named_copy and pm_named["agent_is_role_copy"] is True
+    assert pm_named["agent_id"] == (named_copy if copyable else native_copy)
+    assert pm_named["agent_is_role_copy"] is True
     assert app.state.factory.agent_store.get_for_factory(native_copy) is not None
 
 
-@pytest.mark.parametrize("saved_agent", [False, True], ids=["absent", "deleted"])
 @pytest.mark.parametrize(
-    "project_default", [False, True], ids=["native-default", "project-default"]
+    ("saved_agent", "project_default", "entry"),
+    [
+        (False, False, "role-start"),
+        (True, False, "role-start"),
+        (False, True, "role-start"),
+        (True, True, "role-start"),
+        (False, True, "session-create"),
+        (True, True, "session-create"),
+    ],
 )
 async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection(
-    client_for: Any, monkeypatch: pytest.MonkeyPatch, saved_agent: bool, project_default: bool
+    client_for: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    saved_agent: bool,
+    project_default: bool,
+    entry: str,
 ) -> None:
     """A deleted saved selection requires repair while existing project defaults still apply."""
     client = client_for("factory")
     app = client._transport.app
     config = {"host_type": "managed"}
     if project_default:
-        config["agent_id"] = PROJECT_AGENT_ID
+        config.update(
+            agent_id=NATIVE_PARENT_AGENT_ID,
+            harness="codex-native",
+            model="project-model",
+            effort="high",
+        )
     created = await client.post(
         "/v1/projects", json={"name": "Role choices", "config": config}, headers=HEADERS
     )
@@ -7416,7 +8120,14 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
     if saved_agent:
         assert app.state.agent_store.delete(agent_id)
     _online_host(app, monkeypatch)
-    started = await _start(client, pid, role.json()["id"])
+    if entry == "session-create":
+        started = await client.post(
+            "/v1/sessions",
+            headers=HEADERS,
+            json={"project_id": pid, "project_identity_id": role.json()["id"]},
+        )
+    else:
+        started = await _start(client, pid, role.json()["id"])
     if saved_agent and not project_default:
         assert started.status_code == 400, started.text
         assert started.json()["error"] == {
@@ -7425,9 +8136,9 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         }
         assert app.state.factory.conversation_store.list_conversations().data == []
     else:
-        assert started.status_code == 200, started.text
+        assert started.status_code == (201 if entry == "session-create" else 200), started.text
         session = app.state.factory.conversation_store.get_conversation(
-            started.json()["session_id"]
+            started.json()["id" if entry == "session-create" else "session_id"]
         )
         assert session is not None
         stored = app.state.factory.identities.get_identity(pid, role.json()["id"])
@@ -7438,11 +8149,15 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         expected = (
             stored.agent_id
             if not saved_agent and project_default
-            else PROJECT_AGENT_ID
+            else NATIVE_PARENT_AGENT_ID
             if project_default
             else _native_copy_id(pid, role.json()["id"], CLAUDE_NATIVE_AGENT_NAME)
         )
         assert session.agent_id == expected
+        if project_default:
+            assert session.harness_override == "codex-native"
+            assert session.model_override == "project-model"
+            assert session.reasoning_effort == "high"
 
 
 # Guards that a sandbox project's role launches its own sandbox; missed because role starts
@@ -8188,6 +8903,63 @@ async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: A
     return response.json()["id"]
 
 
+async def test_list_and_watch_keep_factory_root_sharing_metadata_stable(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    active_project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    root_id = await _filed_session(client, active_project_id, agent_id=PROJECT_AGENT_ID)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(BOB)
+    permissions.grant(BOB, root_id, LEVEL_READ)
+
+    def watched_rows(session_ids: list[str]) -> dict[str, dict[str, Any]]:
+        with TestClient(client._transport.app).websocket_connect(
+            "/v1/sessions/updates", headers=HEADERS
+        ) as socket:
+            socket.send_json({"type": "watch", "session_ids": session_ids})
+            snapshot = socket.receive_json()
+        assert snapshot["type"] == "snapshot"
+        return {row["id"]: row for row in snapshot["items"]}
+
+    async def listed_rows(kind: str) -> dict[str, dict[str, Any]]:
+        response = await client.get(f"/v1/sessions?kind={kind}&limit=1000", headers=HEADERS)
+        assert response.status_code == 200, response.text
+        return {row["id"]: row for row in response.json()["data"]}
+
+    # An owned root with a historical direct grant is filtered even when it is
+    # the only row in the authorization batch.
+    assert (await listed_rows("default"))[root_id]["shared_with_others"] is False
+    assert watched_rows([root_id])[root_id]["shared_with_others"] is False
+
+    child = conversations.create_conversation(
+        kind="sub_agent",
+        title="child",
+        parent_conversation_id=root_id,
+        project_id=active_project_id,
+        agent_id=IDENTITY_AGENT_ID,
+    )
+    permissions.grant(ALICE, child.id, LEVEL_OWNER)
+    all_rows = await listed_rows("any")
+    assert {root_id, child.id} <= all_rows.keys()
+    assert all_rows[root_id]["shared_with_others"] is False
+    assert watched_rows([root_id, child.id])[root_id]["shared_with_others"] is False
+
+    # Projects opted out of Factory keep their stored session grants.
+    inactive_project = await client.post(
+        "/v1/projects",
+        json={"name": "Opt out", "config": {"agent_id": PROJECT_AGENT_ID}},
+        headers=HEADERS,
+    )
+    assert inactive_project.status_code == 200, inactive_project.text
+    inactive_project_id = inactive_project.json()["id"]
+    inactive_root_id = await _filed_session(client, inactive_project_id, agent_id=PROJECT_AGENT_ID)
+    permissions.grant(BOB, inactive_root_id, LEVEL_READ)
+    assert (await listed_rows("default"))[inactive_root_id]["shared_with_others"] is True
+    assert watched_rows([inactive_root_id])[inactive_root_id]["shared_with_others"] is True
+
+
 # A role session stays in its Factory project on every move path, which the UI's row gate
 # can't promise for a family's hidden role member or for API callers.
 async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_moves(
@@ -8294,7 +9066,7 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     # An exact real-route SQL budget: the off path reads no session owner. Five are the
     # Mac Chrome write middleware's one-time look at this session's provenance stamp on a
     # fresh app, which it then remembers.
-    assert len(statements) == 75, statements
+    assert len(statements) == 71, statements
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}

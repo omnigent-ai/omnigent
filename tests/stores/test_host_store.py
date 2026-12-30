@@ -16,18 +16,27 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import account_authority_scope
-from omnigent.db.db_models import SqlHost, SqlUser, current_workspace_id, workspace_scope
+from omnigent.db.db_models import (
+    SqlHost,
+    SqlPreference,
+    SqlUser,
+    current_workspace_id,
+    workspace_scope,
+)
 from omnigent.db.enum_codecs import encode_host_status
 from omnigent.db.utils import get_or_create_engine, now_epoch, run_write_transaction
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.feature_flags import Feature
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import (
     HOST_LIVENESS_TTL_S,
+    MANAGED_RESUME_LEASE,
     Host,
     HostNameConflictError,
     HostStore,
     host_is_live,
 )
+from tests._helpers.import_host_harness import serving_features
 
 
 @pytest.mark.asyncio
@@ -779,6 +788,147 @@ def test_reconnect_with_rotated_host_id_repoints_bound_conversations(
     )
 
 
+def _scheduled_task_store(db_uri: str) -> Any:
+    """A scheduled-task store over the test database that accepts host pins."""
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+        SqlAlchemyScheduledTaskStore,
+    )
+
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks.configure_dispatch(True)
+    return tasks
+
+
+def _create_pinned_task(
+    tasks: Any, user_id: str | None, host_id: str, *, task_id: str | None = None, **fields: Any
+) -> str:
+    """Create a daily task owned by *user_id* and pinned to *host_id*; returns its id."""
+    fields.setdefault("rrule", "FREQ=DAILY;BYHOUR=9;BYMINUTE=0")
+    task = tasks.create(
+        scheduled_task_id=task_id or uuid.uuid4().hex,
+        name="Nightly triage",
+        prompt="Triage the inbox",
+        user_id=user_id,
+        agent_id=uuid.uuid4().hex,
+        timezone="UTC",
+        host_id=host_id,
+        **fields,
+    )
+    return task.id
+
+
+def test_reconnect_with_rotated_host_id_repoints_pinned_scheduled_tasks(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """A machine that lost its identity file keeps its automations and timers on reconnect."""
+    from omnigent.server.scheduled.fire import _require_pinned_host
+    from omnigent.server.scheduled.schedule import timer_rule
+
+    old_host_id, new_host_id = uuid.uuid4().hex, uuid.uuid4().hex
+    owner = "dana@example.com"
+    host_store.upsert_on_connect(host_id=old_host_id, name="dev-box", user_id=owner)
+    conversation = SqlAlchemyConversationStore(db_uri).create_conversation(
+        host_id=old_host_id, workspace="/work/proj"
+    )
+    tasks = _scheduled_task_store(db_uri)
+
+    def pinned(user_id: str | None, **fields: Any) -> str:
+        return _create_pinned_task(tasks, user_id, old_host_id, **fields)
+
+    automation = pinned(owner)
+    ownerless = pinned(None)
+    first_run_at = now_epoch() + 600
+    timer = pinned(
+        owner,
+        rrule=timer_rule(600, repeat=True),
+        session_mode="continue",
+        session_id=conversation.id,
+        first_run_at=first_run_at,
+        kind="timer",
+        schedule_anchor=first_run_at - 600,
+    )
+    # Another owner's task could never run on this host, so the rotation leaves it alone.
+    foreign = pinned("erin@example.com")
+
+    with serving_features({Feature.ROTATION_MOVES_SCHEDULED_TASKS}):
+        rotated = host_store.upsert_on_connect(host_id=new_host_id, name="dev-box", user_id=owner)
+
+    assert rotated.host_id == new_host_id
+    rebound = SqlAlchemyConversationStore(db_uri).get_conversation(conversation.id)
+    assert rebound is not None and rebound.host_id == new_host_id
+    for task_id in (automation, ownerless, timer):
+        task = tasks.get(task_id)
+        assert task is not None and task.host_id == new_host_id
+        host = _require_pinned_host(
+            host_store.get_host(task.host_id),
+            task.user_id,
+            task.account_generation,
+            task.host_id,
+        )
+        assert host.host_id == new_host_id
+    assert tasks.get(foreign).host_id == old_host_id
+
+
+@pytest.mark.parametrize(("pinned_count", "moved"), [(3, 3), (5, 3)], ids=["at_limit", "over"])
+def test_rotated_host_moves_at_most_its_pin_limit_in_one_bounded_read(
+    host_store: HostStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    pinned_count: int,
+    moved: int,
+) -> None:
+    """A rotation reads its pins once with a LIMIT, moves up to the limit by key, and warns."""
+    from tests._helpers.statements import recorded_statements
+
+    monkeypatch.setattr("omnigent.stores.host_store.HOST_PINNED_TASK_LIMIT", 3)
+    old_host_id, other_host_id, new_host_id = (uuid.uuid4().hex for _ in range(3))
+    owner = "dana@example.com"
+    host_store.upsert_on_connect(host_id=old_host_id, name="dev-box", user_id=owner)
+    tasks = _scheduled_task_store(db_uri)
+    # Created with the flag off, so the pin limit doesn't stop the host passing it.
+    owned = [_create_pinned_task(tasks, owner, old_host_id) for _ in range(pinned_count)]
+    elsewhere = _create_pinned_task(tasks, owner, other_host_id)
+
+    with (
+        serving_features({Feature.ROTATION_MOVES_SCHEDULED_TASKS}),
+        recorded_statements(engines=[host_store._engine]) as statements,
+    ):
+        host_store.upsert_on_connect(host_id=new_host_id, name="dev-box", user_id=owner)
+
+    owned_hosts = [tasks.get(task_id).host_id for task_id in owned]
+    assert owned_hosts.count(new_host_id) == moved
+    assert owned_hosts.count(old_host_id) == pinned_count - moved
+    assert tasks.get(elsewhere).host_id == other_host_id
+    task_statements = [sql for sql in statements if "scheduled_tasks" in sql]
+    [read] = [sql for sql in task_statements if sql.lstrip().startswith("SELECT")]
+    assert "LIMIT" in read and "scheduled_tasks.host_id =" in read
+    [write] = [sql for sql in task_statements if sql.lstrip().startswith("UPDATE")]
+    assert re.search(r"scheduled_tasks\.id IN", write)
+    warned = [record for record in caplog.records if "stay on the old host id" in record.message]
+    assert bool(warned) is (pinned_count > moved)
+
+
+def test_rotation_with_the_flag_off_leaves_pinned_tasks_and_reads_none(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """With the rotation flag off, a rotation neither reads nor moves scheduled tasks."""
+    from tests._helpers.statements import recorded_statements
+
+    old_host_id, new_host_id = uuid.uuid4().hex, uuid.uuid4().hex
+    owner = "dana@example.com"
+    host_store.upsert_on_connect(host_id=old_host_id, name="dev-box", user_id=owner)
+    tasks = _scheduled_task_store(db_uri)
+    pinned = [_create_pinned_task(tasks, user_id, old_host_id) for user_id in (owner, None)]
+
+    with recorded_statements(engines=[host_store._engine]) as statements:
+        rotated = host_store.upsert_on_connect(host_id=new_host_id, name="dev-box", user_id=owner)
+
+    assert rotated.host_id == new_host_id
+    assert [tasks.get(task_id).host_id for task_id in pinned] == [old_host_id, old_host_id]
+    assert not [sql for sql in statements if "scheduled_tasks" in sql]
+
+
 def test_reown_host_id_across_owner_change_preserves_conversation_binding(
     host_store: HostStore,
     db_uri: str,
@@ -1222,6 +1372,23 @@ def test_owner_host_probe_counts_deleted_rows_in_its_bounded_window(
             .values(deleted_at=now_epoch())
         )
     assert host_store.owner_may_have_online_host("alice@example.com") is expected
+
+
+@pytest.mark.parametrize("user_hosts_only", [False, True])
+def test_owner_host_probe_can_leave_out_managed_sandboxes(
+    host_store: HostStore, db_uri: str, user_hosts_only: bool
+) -> None:
+    """A live sandbox is one of the owner's hosts unless only user hosts are asked for."""
+    host_id = uuid.uuid4().hex
+    host_store.upsert_on_connect(host_id, "sandbox", "alice@example.com")
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            update(SqlHost)
+            .where(SqlHost.workspace_id == current_workspace_id(), SqlHost.host_id == host_id)
+            .values(sandbox_provider="modal")
+        )
+    probe = host_store.owner_may_have_online_host
+    assert probe("alice@example.com", user_hosts_only=user_hosts_only) is not user_hosts_only
 
 
 def test_is_online_true_for_fresh_online_host(host_store: HostStore) -> None:
@@ -2073,6 +2240,47 @@ def test_stale_completion_removes_host_deleted_after_detach(
             )
 
 
+def _lifecycle_leases(db_uri: str, host_id: str) -> set[str]:
+    """The lease kinds still stored for *host_id*."""
+    with Session(get_or_create_engine(db_uri)) as session:
+        return {
+            kind
+            for kind in ("recovery", MANAGED_RESUME_LEASE)
+            if session.get(
+                SqlPreference, (current_workspace_id(), "__host_lifecycle__", f"{kind}:{host_id}")
+            )
+            is not None
+        }
+
+
+@pytest.mark.parametrize("single_flight", [False, True], ids=["off-keeps", "on-removes"])
+def test_host_removal_takes_a_dead_replicas_resume_lease_only_with_single_flight(
+    host_store: HostStore, db_uri: str, single_flight: bool
+) -> None:
+    """Off, removing a host deletes the lifecycle keys it always did, so a resume lease a
+    replica died holding stays; on, that lease goes with the host."""
+    host = host_store.register_managed_host(
+        host_id=uuid.uuid4().hex,
+        name="managed-dead-resume",
+        user_id="alice@example.com",
+        token="dead-resume-token",
+        provider="modal",
+        sandbox_id="dead-resume-sandbox",
+        token_expires_at=now_epoch() + 3600,
+    )
+    assert host_store.claim_managed_recovery(host, "relaunch")
+    assert host_store.claim_managed_recovery(host, "dead-replica", lease=MANAGED_RESUME_LEASE)
+
+    with serving_features({Feature.MANAGED_RESUME_SINGLE_FLIGHT} if single_flight else set()):
+        assert host_store.delete_host(host.host_id) is not None
+        assert host_store.mark_sandbox_terminated(host.host_id, sandbox_id="dead-resume-sandbox")
+
+    assert host_store.get_host(host.host_id, include_deleted=True) is None
+    assert _lifecycle_leases(db_uri, host.host_id) == (
+        set() if single_flight else {MANAGED_RESUME_LEASE}
+    )
+
+
 def test_replace_managed_host_sandbox_cannot_recreate_missing_host(db_uri: str) -> None:
     store = HostStore(db_uri)
 
@@ -2670,7 +2878,7 @@ def test_replace_managed_host_sandbox_refuses_cross_owner(db_uri: str) -> None:
 
 
 def test_recovery_fences_expired_attempts_and_connected_hosts(
-    host_store: HostStore, monkeypatch
+    host_store: HostStore, db_uri: str, monkeypatch
 ) -> None:
     started_at = now_epoch()
     monkeypatch.setattr("omnigent.stores.host_store.now_epoch", lambda: started_at)
@@ -2685,7 +2893,21 @@ def test_recovery_fences_expired_attempts_and_connected_hosts(
     )
     with pytest.raises(ValueError, match="no longer available"):
         host_store.managed_recovery_result(host.host_id)
+    # A resume and a relaunch lease are separate rows: holding one doesn't block the other.
+    assert host_store.claim_managed_recovery(host, "resume", lease=MANAGED_RESUME_LEASE)
     assert host_store.claim_managed_recovery(host, "first")
+    assert not host_store.claim_managed_recovery(host, "second")
+    assert not host_store.claim_managed_recovery(host, "resume-2", lease=MANAGED_RESUME_LEASE)
+    assert _lifecycle_leases(db_uri, host.host_id) == {"recovery", MANAGED_RESUME_LEASE}
+    # Nothing reads a resume's result, so finishing it deletes its row, and a late renewal
+    # can't bring it back; the relaunch lease is still held.
+    assert host_store.update_managed_recovery(
+        host.host_id, "resume", finished=True, lease=MANAGED_RESUME_LEASE
+    )
+    assert not host_store.update_managed_recovery(
+        host.host_id, "resume", lease=MANAGED_RESUME_LEASE
+    )
+    assert _lifecycle_leases(db_uri, host.host_id) == {"recovery"}
     assert not host_store.claim_managed_recovery(host, "second")
     monkeypatch.setattr("omnigent.stores.host_store.now_epoch", lambda: started_at + 30)
     assert host_store.update_managed_recovery(host.host_id, "first")

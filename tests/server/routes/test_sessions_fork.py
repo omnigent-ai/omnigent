@@ -64,6 +64,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
+    ConversationStore,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -149,6 +150,8 @@ class _ConversationStore:
     :param conversations: Pre-populated map of id → Conversation.
     :param items_by_conv: Pre-populated map of conv_id → item list.
     """
+
+    create_background_task = ConversationStore.create_background_task
 
     def __init__(
         self,
@@ -3245,6 +3248,56 @@ async def test_failed_cross_user_fork_removes_its_copied_bundle() -> None:
     assert resp.status_code == 500, resp.text
     assert len(written) == 1 and not written[0].startswith("30f9aa4d"), written
     assert set(artifacts.blobs) == {original}, "the unused copy must be deleted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("child_proxy", [True, False], ids=["proxy-refused", "no-proxy-copies"])
+async def test_cross_user_fork_inspects_a_child_this_server_cannot_run(
+    child_proxy: bool,
+) -> None:
+    """A child naming a harness this server does not recognize is pruned from the
+    spec the server runs, but a cross-user copy keeps the bundle's original
+    bytes, so the credential-proxy check must still cover that child."""
+    agent_id = "30f9aa4d441e344d3eb273f8cc13e4a5"
+    child: dict[str, Any] = {
+        "name": "child",
+        "executor": {"type": "omnigent", "config": {"harness": "unsupported-harness"}},
+    }
+    if child_proxy:
+        child["os_env"] = {
+            "type": "caller_process",
+            "sandbox": {
+                "type": "linux_bwrap",
+                "egress_rules": ["GET example.test/**"],
+                "credential_proxy": [
+                    {
+                        "type": "https_bearer",
+                        "target": "example.test",
+                        "source": {"env": "TEST_CREDENTIAL"},
+                    }
+                ],
+            },
+        }
+    bundle = build_agent_bundle("orion", sub_agents=[child])
+    artifacts = _ArtifactStore({f"{agent_id}/e70dc208": bundle})
+    client, conv_store = _cross_user_fork(artifact_store=artifacts)
+
+    resp = client.post(
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={},
+        headers={"X-Forwarded-Email": "forker@example.com"},
+    )
+
+    if child_proxy:
+        assert resp.status_code == 403, resp.text
+        assert "Select a different agent" in resp.json()["error"]["message"]
+        assert conv_store.fork_calls == []
+        assert set(artifacts.blobs) == {f"{agent_id}/e70dc208"}
+    else:
+        assert resp.status_code == 201, resp.text
+        call = conv_store.fork_calls[0]
+        assert call["agent_id"] != agent_id
+        assert artifacts.blobs[call["cloned_agent_bundle_location"]] == bundle
 
 
 @pytest.mark.asyncio

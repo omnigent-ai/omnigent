@@ -71,8 +71,13 @@ implements them separately, so a fix for one harness does not reach the others.
   File paths resolve in the terminal workspace; later caller values win, then
   Omnigent's bridge values win conflicts. Caller hooks precede bridge hooks and a
   caller status line follows bridge context capture. The selected CLI must support
-  the read-only `--bare doctor` check. Unsandboxed validation supports plain Claude
-  and parsed `env` wrappers; opaque wrappers require a sandbox. CLI composition
+  the read-only `--bare doctor` check. Unsandboxed validation supports commands
+  named `claude`, directly or through parsed `env` wrappers. Sandboxed automatic
+  launches also require a command that resolves to `claude`; opaque wrappers are
+  refused because they can hide Claude's working directory or config home. Use a
+  supported command or the default launch. Sandboxed sessions also can't move into
+  or out of a worktree (`EnterWorktree`/`ExitWorktree` are refused), because that
+  would move the transcript out of its pinned folder. CLI composition
   requires an upgraded runner. Invalid merged settings refuse startup with a
   configuration error. Unreadable or malformed inputs keep their original argument
   and emit a warning without settings contents.
@@ -188,6 +193,14 @@ implements them separately, so a fix for one harness does not reach the others.
   Claude native and Codex native children send `child_question` for a direct
   parent's `sys_session_answer_question` answer within 60 seconds. Claude SDK
   shares this flow; pass-up, expiry or failed delivery preserves the human card.
+  Parent answers claim the shared delivery boundary before forwarding. A parent
+  that already claimed its handoff wins against a competing UI holder after a
+  release wait capped at one second; an unsent timeout restores the handoff.
+  A router holding the claim prevents an SDK parent from sending a second verdict.
+  Human answers wait asynchronously for up to five seconds, then recheck; a still-held
+  claim returns retryable 409, and the REPL restores the prompt.
+  The router's `session_prompt_answer` tool does not check consent; projects state
+  any owner-approval rule in their router's instructions.
 - `devin-questions`: Devin's native question picker appears in Chat and Inbox;
   selected options and custom answers return to the running tool.
 - `resume`: resume a previous conversation from the CLI (`--resume`, or a bare
@@ -302,7 +315,9 @@ implements them separately, so a fix for one harness does not reach the others.
   Sessions can add to or override these host defaults. Project config can
   choose the default harness, but commands and arguments come only from user config.
   Codex's `harness.codex-native.app_server` (`command` plus `args`) is a separate,
-  config-file-only wrapper for its session app-servers; unset runs Codex directly.
+  config-file-only wrapper for its session app-servers, its model and account probes,
+  and background titles. Omnigent appends the Codex arguments (`app-server …`, or
+  `exec …` for titles), so the wrapper must pass them through. Unset runs Codex directly.
   Other harnesses keep their credential card only.
 - `skill-contents`: open plain or plugin skills to read their SKILL.md markdown,
   with loading, truncation, unavailable-host, and older-server states.
@@ -379,8 +394,10 @@ memory off, the same sessions show no memory tools and no note. A session shared
 with someone who can add input refuses the memory tools.
 
 Open **Settings > Manage memory**, or search Settings for "memory" and select
-**Managed memory**. View the saved note. On a backend that supports search, enter
-words to find ranked matches or a leading `/` to filter by path prefix. Other
+**Managed memory**. Notes show as folders built from their paths; open the folders
+on the note's path, which load as they open, and select the note to read it. On a
+backend that supports search, enter words to find a flat list of ranked matches
+or a leading `/` to filter by path prefix. Other
 backends offer path-prefix filtering. Turn off **Use managed memory**. The
 current session can no longer read or write memories, but its chat history stays
 intact. New Claude Code and Codex sessions follow their own memory settings and
@@ -1774,6 +1791,27 @@ confirm `sys_scheduled_task_list` shows no `Reminder: ...` task. Ask again,
 approve, and confirm the list shows one while the Automations page does not, that
 the message arrives as a new turn about 15 minutes later, and that
 `GET /v1/scheduled-tasks/{id}` then reports it `completed`.
+
+A session's own `sys_watch_set` and `sys_reminder_set` skip the prompt in those
+modes, and in a Claude SDK session whose live worker runs `auto` or
+`bypassPermissions` (only the session's bound runner can report that). A session
+started by another agent, as a child or as a top-level worker that only its
+created-by label ties to its creator, skips it only when one owner runs every
+session up to the one a person started, each in that root's mode or a stricter
+one. A Claude SDK, Pi or ACP session anywhere in that chain keeps the prompt, and
+so does a link the server cannot trace. A wakeup the ordinary rules already allow,
+such as the native reminder exceptions above, stays allowed without that check.
+With the `worker_task_chain_review` release flag on, in a chain that qualifies, the
+worker's task creates and updates get the strictest review that any session in it
+would get if a person had started it, so they still ask if any session in the chain
+would ask. With it off, they ask.
+Once a session runs 5 watches, the next one asks; watch calls sent together also
+count the ones still under review ahead of them. When the call reports no count
+(Pi sends its tools straight to the server), a Claude SDK session asks and a
+native session keeps only the runner's own limit of 16.
+`tests/e2e/test_claude_sdk_unattended_wakeups_e2e.py` covers the Claude SDK case
+and `tests/e2e/test_nested_agent_permission_mode_e2e.py` the agent-started one,
+including a worker's scheduled task.
 
 **`space-tools`:** start the instance with `OMNIGENT_FEATURES=spaces` and ask a
 native session to build a small space; it should call `sys_space_create`,

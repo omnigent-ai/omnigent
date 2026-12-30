@@ -31,6 +31,7 @@ from omnigent.entities.conversation import (
     StartupInputOptions,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.notification_outcomes import no_host_retry
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -47,7 +48,7 @@ from omnigent.server.scheduled.telemetry import (
     start_fire_stage,
 )
 from omnigent.server.schemas import ErrorDetail, SessionEventInput, SessionStartupInput
-from omnigent.server.session_wake import start_session_wake
+from omnigent.server.session_wake import start_held_turn_wake
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
@@ -196,7 +197,8 @@ def _settled_startup(conv: Conversation) -> str | None:
 
 
 # A new automatic kind is kept until it is added here.
-EXPIRABLE_AUTOMATIC_KINDS = frozenset({"ticket_update", "stuck_tool_call"})
+# Outcome notices can expire like other automatic inputs; project_get has the current mandate.
+EXPIRABLE_AUTOMATIC_KINDS = frozenset({"ticket_update", "stuck_tool_call", "mandate_outcome"})
 
 
 def automatic_kind(item: ConversationItem, session_id: str | None = None) -> str | None:
@@ -259,6 +261,7 @@ async def restore_pending_inputs(
                 created_by=item.created_by,
                 origin=item.data.origin if isinstance(item.data, MessageData) else None,
                 background_titles_enabled=bool(options and options.background_titles_enabled),
+                state_at_submit="startup",
             )
             # A receipt can settle this input after the list read and clear its
             # cache entry before record recreates it. Recheck after recording.
@@ -289,6 +292,8 @@ class StartupInputContext:
     input_created_at: int | None = None
     factory_level_cap: int | None = None
     factory_source_session_id: str | None = None
+    #: The connection delivery a saved forward's notice names.
+    factory_connection_delivery: dict[str, str] | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
     # Automation can record a sender without being a person's input.
@@ -529,8 +534,8 @@ async def deliver_turn(
 
 
 def _wake_held_turn(app: Any, inputs: ManagedStartupInputs, conv: Conversation) -> None:
-    """Start a background wake for a turn held for its sleeping host, deduped per session."""
-    start_session_wake(
+    """Start a held turn's wake with a minimum gap between attempts for its session."""
+    start_held_turn_wake(
         conv,
         app.state,
         inputs.conversations,
@@ -625,6 +630,8 @@ async def deliver_turn_result(
             ):
                 return "saved"
             if conv.host_id is None:
+                if no_host_retry.get() is not None:
+                    no_host_retry.set(True)
                 return None
             held = True
     event = SessionEventInput(
@@ -684,9 +691,17 @@ async def deliver_turn_result(
 class ManagedStartupInputs:
     """Recover pending conversation items on the replica connected to their host."""
 
-    def __init__(self, conversations: ConversationStore, hosts: HostRegistry) -> None:
+    def __init__(
+        self,
+        conversations: ConversationStore,
+        hosts: HostRegistry,
+        *,
+        runner_recovery_enabled: bool = True,
+    ) -> None:
         self.conversations = conversations
         self.hosts = hosts
+        #: Whether :meth:`runner_changed` scans a connecting runner's sessions.
+        self.runner_recovery_enabled = runner_recovery_enabled
         _services.add(self)
         self.dispatch: StartupDispatch | None = None
         self._workers: dict[
@@ -812,6 +827,7 @@ class ManagedStartupInputs:
         factory_source_session_id: str | None = None,
         delivery_claim: DeliveryClaim | None = None,
         factory_delivery: bool = False,
+        factory_connection_delivery: dict[str, str] | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
@@ -871,6 +887,7 @@ class ManagedStartupInputs:
                     factory_level_cap=factory_level_cap,
                     factory_source_session_id=factory_source_session_id,
                     factory_delivery=factory_delivery,
+                    factory_connection_delivery=factory_connection_delivery,
                 )
             }
         )
@@ -1306,6 +1323,8 @@ class ManagedStartupInputs:
 
     def runner_changed(self, app: Any, runner_id: str) -> None:
         """Recover saved turns in one paged pass for this runner connection."""
+        if not self.runner_recovery_enabled:
+            return
         key = (current_workspace_id(), runner_id)
         tunnels = app.state.tunnel_registry
         connection = tunnels.get(runner_id)
@@ -1779,6 +1798,9 @@ class ManagedStartupInputs:
                 input_created_at=item.created_at,
                 waiting_inputs=waiting_inputs,
                 factory_source_session_id=options.factory_source_session_id if options else None,
+                factory_connection_delivery=(
+                    options.factory_connection_delivery if options else None
+                ),
                 user_authored=bool(
                     options
                     and options.user_authored
@@ -2170,7 +2192,7 @@ class ManagedStartupInputs:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
         await asyncio.sleep(_RECEIPT_TIMEOUT_S)
         while (
-            held_ago := pending_inputs.seconds_since_delivery_held(session_id, pending_id)
+            held_ago := pending_inputs.seconds_since_receipt_renewed(session_id, pending_id)
         ) is not None and held_ago < _RECEIPT_TIMEOUT_S:
             await asyncio.sleep(_RECEIPT_TIMEOUT_S - held_ago)
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
