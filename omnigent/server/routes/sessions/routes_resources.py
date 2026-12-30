@@ -1284,6 +1284,7 @@ def register_resources_routes(
         *,
         required_level: int = LEVEL_READ,
         browse: bool = False,
+        owner: Conversation | None = None,
     ) -> tuple[str | None, HostConnection | None, str | None, tuple[list[Any], bool, str] | None]:
         """Return the host a session runs on, its tunnel here, its workspace, and its reach.
 
@@ -1300,10 +1301,12 @@ def register_resources_routes(
         :param required_level: The level the host session must grant, unless *browse*.
         :param browse: Whether the call is a browse read, which checks the browse gate
             on the host session.
+        :param owner: The session's routing host session, when the caller already resolved it.
         :returns: ``(host id, local host connection or None, workspace, reach)``, where
             ``reach`` is the session's own reach, or ``None`` without a connected host.
         """
-        owner = await asyncio.to_thread(routing_host_session, conv, conversation_store) or conv
+        if owner is None:
+            owner = await asyncio.to_thread(routing_host_session, conv, conversation_store) or conv
         workspace = conv.workspace or owner.workspace
         reach: tuple[list[Any], bool, str] | None = None
         if owner.id != conv.id:
@@ -3883,6 +3886,13 @@ def register_resources_routes(
             session_owner = viewer is PullRequestViewer.OWNER
         else:
             session_owner = False
+        host_session = (
+            await asyncio.to_thread(routing_host_session, conv, conversation_store) or conv
+        )
+        if session_owner and host_session.id != conv.id:
+            # An inherited host acts as its own session owner's code-host account, so owning
+            # the side chat or sub-agent that routes to it isn't enough.
+            session_owner = await _caller_is_session_owner(host_session, request)
         if gate is WorkspaceGate.SESSION_OWNER and not session_owner:
             raise OmnigentError(
                 "Only the session's owner can use this through the workspace API",
@@ -3894,6 +3904,7 @@ def register_resources_routes(
             request,
             required_level=LEVEL_EDIT if mutating else LEVEL_READ,
             browse=gate is WorkspaceGate.BROWSE,
+            owner=host_session,
         )
         target: HostTarget | ConnectError
         if host is None or host_registry is None:
