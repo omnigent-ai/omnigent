@@ -86,6 +86,8 @@ def test_owner_publishes_a_template_draft_and_its_link_makes_a_named_space(
     dialog = page.get_by_role("dialog", name="Publish this template?")
     dialog.get_by_role("checkbox", name="The sample data is made up. I checked it.").click()
     dialog.get_by_role("button", name="Publish template").click()
+    # The open dialog hides the banner from role queries; it closes once the draft is published.
+    expect(dialog).to_be_hidden(timeout=_UI_MS)
     expect(banner).to_be_hidden(timeout=_UI_MS)
     published = _space(base, space_id)
     assert published["published_revision"] is not None

@@ -48,6 +48,11 @@ MCP independent creation.
   the session and its sub-agents. Its `total_cost_usd` is `null` when the session is
   unpriced or the operator hides cost. The aggregate is opt-in because it reads every
   descendant session (`tests/runner/test_runner_dispatch.py`).
+  `lifecycle` sums up the session for a polling orchestrator: `turn_state` (`idle`,
+  `running`, `waiting_on_input`, `waiting_on_background`, `failed` or `unknown`),
+  `runner_state` (`connected`, `disconnected`, `unbound` or `unknown`) and
+  `observed_at`. It is a point-in-time observation, not a lease
+  (`tests/runner/test_runner_dispatch.py`).
 - `cli-create`: `omnigent session create` starts a session from a script with no
   terminal. It creates the session as the signed-in user on this machine's host
   (started if needed) in the current directory, or on another owned host with

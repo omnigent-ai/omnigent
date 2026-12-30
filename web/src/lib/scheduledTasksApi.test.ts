@@ -72,6 +72,23 @@ afterEach(() => {
   setOmnigentHostConfig({});
 });
 
+describe("scheduled task ownership", () => {
+  it.each([
+    [undefined, undefined],
+    [null, null],
+    [{ kind: "unverified" }, { kind: "unverified" }],
+    [{ kind: "something_new", project_id: "proj_1" }, { kind: "unverified" }],
+    [{ kind: "slack_binding" }, { kind: "slack_binding" }],
+    [{ kind: "connection_rule" }, { kind: "connection_rule" }],
+  ])("normalizes ownership %j in lists and details", async (managedBy, expected) => {
+    const wire = { ...TASK_WIRE, managed_by: managedBy };
+    fetchMock.mockResolvedValueOnce(mockResponse({ scheduled_tasks: [wire] }));
+    expect((await listScheduledTasks())[0].managedBy).toEqual(expected);
+    fetchMock.mockResolvedValueOnce(mockResponse(wire));
+    expect((await getScheduledTask("st_1")).managedBy).toEqual(expected);
+  });
+});
+
 describe("runScheduledTaskNow", () => {
   it.each([
     [{ triggered: true, id: "st_1", run_id: "run_1" }, "run_1"],
@@ -148,6 +165,20 @@ describe("getScheduledTask", () => {
     const current = await getScheduledTask("st_1");
     expect([older.maxRetries, current.maxRetries]).toEqual([0, 2]);
     expect([older.overlapMode, current.overlapMode]).toEqual(["allow", "skip"]);
+  });
+
+  it("reads the last run's error code, defaulting to none on older servers", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({
+        ...TASK_WIRE,
+        last_run_status: "skipped",
+        last_run_error_code: "host_offline",
+      }),
+    );
+    const older = await getScheduledTask("st_1");
+    const current = await getScheduledTask("st_1");
+    expect([older.lastRunErrorCode, current.lastRunErrorCode]).toEqual([null, "host_offline"]);
   });
 
   it("GETs /v1/scheduled-tasks/{id} and encodes the id", async () => {
@@ -849,6 +880,7 @@ it("requests bounded automation Inbox pages and preserves empty continuations", 
         scheduledAt: 100,
         finishedAt: null,
         errorCode: "host_offline",
+        reason: null,
       },
     ],
     nextCursor: null,

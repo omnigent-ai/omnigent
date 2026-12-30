@@ -89,10 +89,26 @@ class _LaunchHarness:
         monkeypatch.setattr(
             codex_app, "resolve_native_codex_launch", _REAL_RESOLVE_NATIVE_CODEX_LAUNCH
         )
+        self.use_real_server_builder(monkeypatch)
+
+    def use_real_server_builder(
+        self, monkeypatch: pytest.MonkeyPatch, *, provider_tables_written: bool = False
+    ) -> None:
+        """Run the real server builder; only the app-server process is faked.
+
+        :param provider_tables_written: Drop the provider tables the faked start
+            would write into ``CODEX_HOME``, as a Databricks profile launch needs.
+        """
 
         def build_real_server(**kwargs: Any) -> Any:
             self.builds.append(kwargs)
             server = _REAL_BUILD_CODEX_NATIVE_SERVER(**kwargs)
+            if provider_tables_written:
+                server.config_overrides = [
+                    override
+                    for override in server.config_overrides
+                    if not override.startswith("model_providers.")
+                ]
             self.servers.append(server)
             return server
 
@@ -239,6 +255,7 @@ async def codex_launch_harness(
         listen_url=None,
         start=AsyncMock(side_effect=lambda: events.append("app-server-start")),
         close=AsyncMock(),
+        retrust_plugin_hooks=AsyncMock(return_value=[]),
     )
 
     def build_server(**kwargs: Any) -> SimpleNamespace:
@@ -442,7 +459,7 @@ async def test_profile_launch_validates_the_pick_against_its_workspace_listing(
     codex_launch_harness: _LaunchHarness,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The live workspace listing decides; a miss in ucode's copy or no listing keeps the pick."""
+    """The live workspace listing decides; a cached-copy miss or no listing keeps the pick."""
     harness = codex_launch_harness
     harness.routing["databricks_profile"] = True
     pick = "gpt-6.1-sol"
@@ -477,6 +494,67 @@ async def test_profile_launch_validates_the_pick_against_its_workspace_listing(
         "https://workspace.example.com", "workspace-token"
     )
     harness.probe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pick", [None, "system.ai.gpt-5-6-sol"], ids=["default", "picked"])
+async def test_a_profile_launch_lists_its_workspace_once(
+    pick: str | None, codex_launch_harness: _LaunchHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pick check and the server builder share one workspace listing per launch."""
+    harness = codex_launch_harness
+    harness.routing["databricks_profile"] = True
+    harness.use_real_server_builder(monkeypatch, provider_tables_written=True)
+    monkeypatch.setenv("HOME", str(harness.home))
+    harness.snapshot["model_override"] = pick
+    harness.workspace_models.return_value = ("system.ai.gpt-5-6-sol",)
+
+    await harness.launch()
+
+    assert harness.builds[0]["profile"] == "session-provider"
+    harness.workspace_models.assert_called_once_with(
+        "https://workspace.example.com", "workspace-token"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_managed_host_launch_lists_its_workspace_once(
+    codex_launch_harness: _LaunchHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A managed connect host resolves its launch twice but lists its workspace once."""
+    from omnigent.inner import databricks_executor
+    from omnigent.onboarding import ambient, detected, provider_config
+    from omnigent.runtime import workflow
+
+    harness = codex_launch_harness
+    harness.snapshot["model_override"] = None
+    monkeypatch.setattr(
+        codex_app, "resolve_native_codex_launch", _REAL_RESOLVE_NATIVE_CODEX_LAUNCH
+    )
+    # No provider is configured, so the launch takes the managed host's broker route.
+    monkeypatch.setattr(provider_config, "load_config", dict)
+    monkeypatch.setattr(ambient, "codex_config_detection", lambda: None)
+    monkeypatch.setattr(detected, "dismissed_detection_names", lambda cfg: frozenset())
+    monkeypatch.setattr(detected, "effective_config_with_detected", lambda cfg: {})
+    monkeypatch.setattr(provider_config, "default_provider_for_harness", lambda cfg, harness: None)
+    monkeypatch.setattr(workflow, "_load_global_auth", lambda: None)
+    monkeypatch.setattr(
+        databricks_executor,
+        "_read_databrickscfg_host",
+        lambda profile: "https://workspace.example.com",
+    )
+    monkeypatch.setattr(
+        "omnigent.host.databricks_credential.broker_token_command",
+        lambda host, *args, **kwargs: "broker-token-command",
+    )
+    harness.workspace_models.return_value = ("system.ai.gpt-6-astra",)
+
+    await harness.launch()
+
+    assert harness.builds[0]["model"] == "system.ai.gpt-6-astra"
+    harness.workspace_models.assert_called_once_with(
+        "https://workspace.example.com", "workspace-token"
+    )
 
 
 @pytest.mark.asyncio

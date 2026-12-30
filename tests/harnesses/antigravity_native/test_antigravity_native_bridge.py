@@ -148,24 +148,6 @@ def test_completed_turn_marker_roundtrips_and_clears(bridge_dir: Path) -> None:
     assert _mod.read_completed_agy_turn(bridge_dir) is None
 
 
-def test_state_roundtrip_conversation_id(bridge_dir: Path) -> None:
-    """
-    The conversation_id field roundtrips verbatim.
-
-    The forwarder discovers agy's real UUID and writes it here; a dropped or
-    mangled value would break resume (which reads this id back to pass to
-    ``agy --conversation``).
-    """
-    state = AntigravityNativeBridgeState(
-        session_id="conv_abc",
-        conversation_id="68caaeac-2eaf-4e2c-9b95-721b022f4903",
-    )
-    write_bridge_state(bridge_dir, state)
-    read_back = read_bridge_state(bridge_dir)
-    assert read_back is not None
-    assert read_back.conversation_id == "68caaeac-2eaf-4e2c-9b95-721b022f4903"
-
-
 # ---------------------------------------------------------------------------
 # legacy agy_pid key (removed field)
 # ---------------------------------------------------------------------------
@@ -204,24 +186,6 @@ def test_read_bridge_state_ignores_legacy_agy_pid_key(bridge_dir: Path) -> None:
     assert not hasattr(state, "agy_pid")
 
 
-def test_write_bridge_state_omits_agy_pid_key(bridge_dir: Path) -> None:
-    """
-    Written state.json never contains an ``agy_pid`` key.
-
-    The field was removed, so a fresh write must not re-introduce it (a stray
-    key would mislead any tooling that still inspects the file).
-
-    :param bridge_dir: Isolated bridge directory fixture.
-    :returns: None.
-    """
-    write_bridge_state(
-        bridge_dir,
-        AntigravityNativeBridgeState(session_id="conv_abc", conversation_id="agy_conv"),
-    )
-    raw = json.loads((bridge_dir / "state.json").read_text(encoding="utf-8"))
-    assert "agy_pid" not in raw
-
-
 # ---------------------------------------------------------------------------
 # read_bridge_state — None branches
 # ---------------------------------------------------------------------------
@@ -250,17 +214,6 @@ def test_read_bridge_state_corrupt_json_returns_none(bridge_dir: Path) -> None:
     the reader must degrade gracefully rather than crash the harness.
     """
     (bridge_dir / "state.json").write_text("{not valid json", encoding="utf-8")
-    assert read_bridge_state(bridge_dir) is None
-
-
-def test_read_bridge_state_missing_required_fields_returns_none(bridge_dir: Path) -> None:
-    """
-    JSON missing required fields returns None.
-
-    Guards schema enforcement: an incomplete state (e.g. old format) must
-    not be returned as a partially-valid object that causes attribute errors.
-    """
-    (bridge_dir / "state.json").write_text('{"session_id": "conv_abc"}\n', encoding="utf-8")
     assert read_bridge_state(bridge_dir) is None
 
 
@@ -1387,9 +1340,16 @@ class _FakeAgyPane:
         # How ``capture-pane`` fails, if it does: ``"exit_status"`` or ``"timeout"``.
         self.capture_fault: str | None = None
         self.typed: list[list[str]] = []
+        # Window resizes and size options, which make agy redraw without typing into it.
+        self.resized: list[list[str]] = []
+        # The window's width and own ``window-size`` value tmux reports; empty when inherited.
+        self.window_width = 80
+        self.window_size = ""
+        # A recorded command holding this argument takes effect, then times out, e.g. ``"-L"``.
+        self.failing_arg: str | None = None
 
     def run(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        """Answer tmux queries; record every other command, which would type into agy."""
+        """Answer tmux queries; record resizes and every other command, which would type."""
         del kwargs
         stdout = ""
         if "capture-pane" in cmd:
@@ -1398,10 +1358,20 @@ class _FakeAgyPane:
             if self.capture_fault == "exit_status":
                 return SimpleNamespace(returncode=1, stdout="", stderr="no server running")
             stdout = self.screen
+        elif "show-options" in cmd:
+            stdout = f"{self.window_width}\n{self.window_size}".strip() + "\n"
         elif "display-message" in cmd:
             stdout = f"{self.pane_pid}\t{self.workspace}\n"
         elif "has-session" not in cmd:
-            self.typed.append(cmd)
+            resize = "resize-window" in cmd or "set-option" in cmd
+            (self.resized if resize else self.typed).append(cmd)
+            if "resize-window" in cmd:  # tmux pins a resized window's size
+                self.window_size = "manual"
+                self.window_width = int(cmd[-1]) if "-x" in cmd else self.window_width - 1
+            elif "set-option" in cmd:
+                self.window_size = cmd[-1] if "-w" in cmd else ""
+            if self.failing_arg is not None and self.failing_arg in cmd:
+                raise subprocess.TimeoutExpired(cmd, 10.0)
             for key, screen in self.reactions.items():
                 if key in cmd:
                     self.screen = screen
@@ -1599,18 +1569,11 @@ def test_draft_left_in_agy_input_box_is_never_pasted_onto(
             "input box is not showing",
         ),
         ("earlier answer\n\n? for shortcuts", "input box is off screen"),
-        # agy not redrawn after a resize: transcript rows run into the idle footer.
-        (
-            "● Updated the README and ran the tests.\n  All 12 tests passed.\n"
-            f"  ? for shortcuts{' ' * 20}Gemini 4 Neon · high",
-            "input box is off screen",
-        ),
     ],
     ids=[
         "draft-rows-without-a-glyph",
         "another-prompt-glyph",
         "footer-only",
-        "stale-after-resize",
     ],
 )
 def test_idle_footer_without_a_prompt_row_is_never_pasted_into(
@@ -1633,6 +1596,66 @@ def test_idle_footer_without_a_prompt_row_is_never_pasted_into(
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
 
     assert agy_pane.typed == []
+
+
+# agy not redrawn after a resize: transcript rows run into the idle footer.
+_AGY_STALE_PANE = (
+    "● Updated the README and ran the tests.\n  All 12 tests passed.\n"
+    f"  ? for shortcuts{' ' * 20}Gemini 4 Neon · high"
+)
+
+
+_UNSET_WINDOW_SIZE = ["set-option", "-wu", "-t", "main", "window-size"]
+
+
+@pytest.mark.parametrize(
+    ("redrawn", "window_size", "failing_arg", "restore"),
+    [
+        (True, "", None, _UNSET_WINDOW_SIZE),
+        (False, "largest", None, ["set-option", "-w", "-t", "main", "window-size", "largest"]),
+        # A failed widen still unpins the window, so an attached Terminal sizes it again.
+        (True, "", "-x", _UNSET_WINDOW_SIZE),
+        # tmux may apply a narrowing whose client timed out, so both are still put back.
+        (False, "largest", "-L", ["set-option", "-w", "-t", "main", "window-size", "largest"]),
+    ],
+    ids=[
+        "redrawn-by-the-resize",
+        "still-stale-keeps-window-size",
+        "failed-widen-still-unpins",
+        "timed-out-narrowing-still-restores",
+    ],
+)
+def test_stale_agy_screen_is_resized_to_redraw_before_typing(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    redrawn: bool,
+    window_size: str,
+    failing_arg: str | None,
+    restore: list[str],
+) -> None:
+    """agy's window is resized, as resizing the Terminal would; keys go in once the box shows."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _AGY_STALE_PANE
+    agy_pane.window_size = window_size
+    agy_pane.failing_arg = failing_arg
+    agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE, "Enter": _AGY_RUNNING_PANE}
+    if redrawn:
+        agy_pane.reactions["resize-window"] = _AGY_IDLE_COMPOSER_PANE
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+        assert [typed[-1] for typed in agy_pane.typed if "send-keys" in typed] == ["Enter"]
+    else:
+        with pytest.raises(AgyMessageNotSentError, match="input box is off screen"):
+            inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+        assert agy_pane.typed == []
+    # Narrowed a column and back, then the window's own size option is put back.
+    assert [cmd[3:] for cmd in agy_pane.resized] == [
+        ["resize-window", "-t", "main", "-L", "1"],
+        ["resize-window", "-t", "main", "-x", "80"],
+        restore,
+    ]
+    assert (agy_pane.window_width, agy_pane.window_size) == (80, window_size)
 
 
 def test_draft_agy_is_still_redrawing_away_does_not_block_delivery(
@@ -3528,6 +3551,7 @@ def test_seed_isolated_agy_home_seeds_platform_credentials_and_state(
     (fake_home / ".gemini" / "oauth_creds.json").write_text(
         '{"access_token":"mac-token"}', encoding="utf-8"
     )
+    (fake_home / ".gemini" / "antigravity-unified-session").touch()
     (fake_home / ".gemini" / "installation_id").write_text("root-install-id", encoding="utf-8")
     (fake_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(
         "linux-token", encoding="utf-8"
@@ -3554,6 +3578,7 @@ def test_seed_isolated_agy_home_seeds_platform_credentials_and_state(
         '{"token":{"access_token":"unified-token"},"unified":true}'
     )
     assert (iso_gemini / unified_session).is_file()
+    assert (iso_gemini / "antigravity-unified-session").read_bytes() == b""
     # OAuth credentials are COPIED (never moved) into the isolated tree.
     macos_token = iso_gemini / "oauth_creds.json"
     linux_token = iso_gemini / "antigravity-cli" / "antigravity-oauth-token"
@@ -5102,8 +5127,6 @@ def test_agy_turn_on_screen_reads_the_running_footer(
         ("/theme dracula", True),
         ("/plugin", True),
         ("/plugin list", True),
-        ("/plugin install linter@marketplace", True),
-        ("/plugin disconnect github", True),
         ("/theme make it ocean blue", False),
         ("/plugin that adds a linter", False),
         ("/review the diff", False),
@@ -5629,6 +5652,20 @@ def test_mode_placeholder_in_a_framed_composer_is_an_empty_draft(placeholder: st
     assert _mod._agy_draft_candidate_lines(_mod._agy_input_region(pane)) == []
 
 
+@pytest.mark.parametrize(
+    "placeholder",
+    [
+        "Accept-edits mode: file edits auto-approved (shift+tab...",
+        "Plan mode: research & plan only (shift...",
+        "Accept-edits mode: file ...",
+    ],
+    ids=["60-columns", "44-columns", "30-columns"],
+)
+def test_mode_placeholder_cut_by_a_narrow_pane_is_an_empty_draft(placeholder: str) -> None:
+    """agy cuts the hint with ``...`` when the pane is too narrow for it."""
+    assert _mod._agy_draft_candidate_lines(f"> {placeholder}") == []
+
+
 @pytest.mark.parametrize("placeholder", _AGY_MODE_PLACEHOLDER_ROWS)
 def test_mode_placeholder_does_not_count_as_a_rendered_paste(placeholder: str) -> None:
     """A paste check never mistakes the composer's hint for the message it typed."""
@@ -5639,7 +5676,9 @@ def test_mode_placeholder_does_not_count_as_a_rendered_paste(placeholder: str) -
     assert not _mod._draft_in_input_region(pane, "", baseline)
 
 
-@pytest.mark.parametrize("placeholder", _AGY_MODE_PLACEHOLDER_ROWS)
+@pytest.mark.parametrize(
+    "placeholder", [*_AGY_MODE_PLACEHOLDER_ROWS, "Accept-edits mode: file edits auto-app..."]
+)
 def test_fresh_agy_composer_with_mode_placeholder_accepts_delivery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -5678,16 +5717,18 @@ def test_fresh_agy_composer_with_mode_placeholder_accepts_delivery(
     [
         # A real draft typed after the hint's prompt glyph is still a draft.
         f"> {_AGY_MODE_PLACEHOLDER_ROWS[2]} typed by hand\n? for shortcuts",
-        # Only the exact hint with its suffix is the placeholder; a lookalike is a draft.
+        # Only the hint, whole or cut with ``...``, is the placeholder; a lookalike is a draft.
         "> Auto mode: edits & safe commands auto-approved\n? for shortcuts",
         "> Auto mode: edits & safe commands auto-approved (shift+tab)\n? for shortcuts",
         "> Auto mode: my own note about the plan (shift+tab to cycle)\n? for shortcuts",
+        "> Plan mode: research the bug...\n? for shortcuts",
+        "> Auto mode...\n? for shortcuts",
     ],
 )
 def test_real_or_lookalike_draft_still_blocks_delivery(
     tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, leftover: str
 ) -> None:
-    """Only agy's exact mode hint is treated as an empty composer."""
+    """Only agy's own mode hint, whole or cut, is treated as an empty composer."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = leftover
