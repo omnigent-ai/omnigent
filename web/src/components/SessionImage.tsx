@@ -5,6 +5,12 @@ import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentHostConfig } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
+import {
+  getCachedImage,
+  loadBlobUrl,
+  sessionImageKey,
+  type CachedImage,
+} from "@/lib/sessionImageCache";
 import { registerRateLimitRecovery } from "@/lib/throttleWindow";
 import { ZoomableImage } from "@/components/ImageLightbox";
 
@@ -114,7 +120,17 @@ export function SessionImage({ path, alt, className, variant }: SessionImageProp
       />
     );
   }
-  return <EmbeddedSessionImage path={path} alt={alt} className={className} variant={variant} />;
+  const cacheKey = sessionImageKey(path ?? "");
+  return (
+    <EmbeddedSessionImage
+      key={cacheKey}
+      cacheKey={cacheKey}
+      path={path}
+      alt={alt}
+      className={className}
+      variant={variant}
+    />
+  );
 }
 
 /**
@@ -267,113 +283,38 @@ function useRateLimitedImageReload(path: string | undefined) {
   };
 }
 
-type LoadState = "loading" | "loaded" | "error";
-
-/**
- * Object URLs for image bytes already pulled through the host fetcher, keyed by
- * content path. A file id addresses one immutable set of bytes, so a hit is
- * always current — re-opening a session re-renders the same attachments, and
- * without this every remount re-downloaded and re-decoded megabytes.
- *
- * Bounded and evicted least-recently-used: entries outlive the components that
- * created them, so nothing else would ever release them.
- */
-const MAX_CACHED_IMAGES = 32;
-
-/** The bytes ride along so a download still works after eviction revokes the URL. */
-interface CachedImage {
-  url: string;
-  blob: Blob;
-}
-
-const blobUrlCache = new Map<string, CachedImage>();
-
-/** In-flight fetches, so concurrent mounts of one path share a single download. */
-const inFlight = new Map<string, Promise<CachedImage>>();
-
-function cacheBlobUrl(path: string, image: CachedImage): void {
-  blobUrlCache.set(path, image);
-  while (blobUrlCache.size > MAX_CACHED_IMAGES) {
-    const oldest = blobUrlCache.keys().next();
-    if (oldest.done) break;
-    const evicted = blobUrlCache.get(oldest.value);
-    blobUrlCache.delete(oldest.value);
-    if (evicted) URL.revokeObjectURL(evicted.url);
-  }
-}
-
-function loadBlobUrl(path: string): Promise<CachedImage> {
-  const cached = blobUrlCache.get(path);
-  if (cached) {
-    // Re-insert to mark it most-recently-used.
-    blobUrlCache.delete(path);
-    blobUrlCache.set(path, cached);
-    return Promise.resolve(cached);
-  }
-  const pending = inFlight.get(path);
-  if (pending) return pending;
-
-  // Route this host-scoped file-content read through authenticatedFetch (not
-  // hostFetch) so it stamps the slice-key routing header and reaches the replica
-  // holding the session's runner tunnel (the oxlint no-restricted-imports rule
-  // forbids direct hostFetch here for exactly this reason).
-  const request = authenticatedFetch(path)
-    .then((res) => (res.ok ? res.blob() : Promise.reject(new Error(`HTTP ${res.status}`))))
-    .then((blob) => {
-      const image = { url: URL.createObjectURL(blob), blob };
-      cacheBlobUrl(path, image);
-      return image;
-    })
-    .finally(() => {
-      inFlight.delete(path);
-    });
-  inFlight.set(path, request);
-  return request;
-}
-
-function EmbeddedSessionImage({ path, alt, className, variant = "preview" }: SessionImageProps) {
-  // Seed from cache so a revisited image paints on the first frame instead of
-  // flashing the placeholder.
-  const [image, setImage] = useState<CachedImage | null>(() =>
-    path ? (blobUrlCache.get(path) ?? null) : null,
-  );
-  const [state, setState] = useState<LoadState>(() =>
-    path && blobUrlCache.has(path) ? "loaded" : "loading",
+function EmbeddedSessionImage({
+  cacheKey,
+  path,
+  alt,
+  className,
+  variant = "preview",
+}: SessionImageProps & { cacheKey: string }) {
+  // A new cache key remounts this slot, so it never paints the previous viewer's image.
+  const [image, setImage] = useState<CachedImage | "loading" | "error">(() =>
+    path ? (getCachedImage(cacheKey) ?? "loading") : "error",
   );
 
   useEffect(() => {
-    if (!path) {
-      setState("error");
-      return;
-    }
-    const cached = blobUrlCache.get(path);
-    if (cached) {
-      setImage(cached);
-      setState("loaded");
-      return;
-    }
-    setState("loading");
-    setImage(null);
+    if (!path) return;
     let cancelled = false;
-    loadBlobUrl(path)
+    loadBlobUrl(cacheKey, path)
       .then((loaded) => {
-        if (cancelled) return;
-        setImage(loaded);
-        setState("loaded");
+        if (!cancelled) setImage(loaded);
       })
       .catch(() => {
-        if (!cancelled) setState("error");
+        if (!cancelled) setImage("error");
       });
     return () => {
       cancelled = true;
     };
-  }, [path]);
+  }, [cacheKey, path]);
 
-  if (state === "error") {
+  if (image === "error") {
     return <UnavailableImage alt={alt} className={className} variant={variant} />;
   }
 
-  if (state === "loading" || !image) {
+  if (image === "loading") {
     return (
       <div
         role="status"
