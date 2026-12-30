@@ -49,11 +49,9 @@ const EMPTY_GRIDS: SessionGrid[] = [];
 export const useGridSessions = () => useContext(GridSessionsContext);
 
 export function GridSessionsProvider({ children }: { children: ReactNode }) {
-  const enabled = isFeatureEnabled(useServerInfo(), "grid_sessions_display_ui");
-  return enabled ? <EnabledGridSessionsProvider>{children}</EnabledGridSessionsProvider> : children;
-}
-
-function EnabledGridSessionsProvider({ children }: { children: ReactNode }) {
+  // The flag arrives with the server info, after the page is up. Keep one wrapper for both
+  // values: swapping it would remount the page and close whatever is open.
+  const featureEnabled = isFeatureEnabled(useServerInfo(), "grid_sessions_display_ui");
   const desktop = !useIsMobileViewport();
   const viewerId = useViewerId();
   const identityReady = useIdentityReady();
@@ -64,7 +62,7 @@ function EnabledGridSessionsProvider({ children }: { children: ReactNode }) {
   const conversationId = isTempConvId(routeConversationId) ? undefined : routeConversationId;
   const navigate = useNavigate();
   const storageKey =
-    viewerId === null || !desktop
+    !featureEnabled || viewerId === null || !desktop
       ? null
       : `omnigent:session-grids:${getOmnigentServerIdentity() ?? "default"}:${viewerId}`;
   const read = useCallback(() => {
@@ -171,7 +169,11 @@ function EnabledGridSessionsProvider({ children }: { children: ReactNode }) {
     identityReady,
     desktop,
   ]);
-  return <GridSessionsContext.Provider value={value}>{children}</GridSessionsContext.Provider>;
+  return (
+    <GridSessionsContext.Provider value={featureEnabled ? value : null}>
+      {children}
+    </GridSessionsContext.Provider>
+  );
 }
 
 /** The grid's name, or its sessions' titles in pane order. */
