@@ -462,8 +462,8 @@ def _shell_segments(command: str) -> list[ShellSegment]:
     return [step for step in steps if isinstance(step, ShellSegment)]
 
 
-def _substitution_bodies(command: str) -> tuple[list[str], bool] | None:
-    """Return top-level substitution bodies before unquoted ``&&`` and whether one occurs.
+def _substitution_bodies(command: str) -> list[str] | None:
+    """Return substitution bodies before unquoted ``&&``; callers require one simple command.
 
     Single-quoted and here-document text is skipped, so substitutions in an unquoted
     here-document are missed. Returns None for ``||``, ``$'...'``, control flow or
@@ -546,21 +546,21 @@ def _substitution_bodies(command: str) -> tuple[list[str], bool] | None:
             heredocs = []
         else:
             index += 1
-    return bodies, seen_and
+    return bodies
 
 
-def _captured_segments(command: str, depth: int = 0) -> list[ShellSegment]:
-    """Return the simple commands *command* runs inside substitutions, marked captured."""
-    if depth >= MAX_SHELL_NESTING:
-        return []
+def _captured_segments(command: str) -> list[ShellSegment]:
+    """Return captured segments only when a substitution body is one simple command."""
     found: list[ShellSegment] = []
-    bodies, _ = _substitution_bodies(command) or ([], False)
-    for body in bodies:
-        body_scan = _substitution_bodies(body)
-        if body_scan is None or body_scan[1]:
+    for body in _substitution_bodies(command) or []:
+        if "$(" in body or "`" in body:
             continue
-        found.extend(replace(segment, captured=True) for segment in _shell_segments(body))
-        found.extend(_captured_segments(body, depth + 1))
+        items = _shell_items(body)
+        if items is None or len(items) != 1 or not isinstance(items[0], list):
+            continue
+        segments = _shell_segments(body)
+        if len(segments) == 1:
+            found.append(replace(segments[0], captured=True))
     return found
 
 

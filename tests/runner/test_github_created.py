@@ -356,6 +356,7 @@ def test_creates_inside_substitutions_record_the_printed_pr(
         'echo "${x:-$(gh pr create --fill)}"',
         'pr=$(false && gh pr create --fill); echo "$pr"',
         'false && pr=$(gh pr create --fill); echo "$pr"',
+        "echo " + NEW + "\npr=$(exit 0; gh pr create --fill)",
     ],
 )
 def test_substitutions_without_a_create_record_nothing(
