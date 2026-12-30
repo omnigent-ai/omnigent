@@ -24,6 +24,9 @@ Env vars read at startup:
   API at ``/ai-gateway/codex/v1``) is one producer of this
   transport; generic ``key`` / ``gateway`` providers are another.
   Otherwise the executor uses Codex's built-in API path.
+- ``HARNESS_CODEX_DIRECT_GATEWAY_AUTH``: internal marker allowing the direct
+  Databricks route to use ``HARNESS_CODEX_GATEWAY_AUTH_CONFIG`` and its selected
+  profile-file locator. Brokered and signer-backed routes do not use them.
 - ``HARNESS_CODEX_DATABRICKS_PROFILE``: Databricks-specific
   ``~/.databrickscfg`` profile name, used by the executor for
   Databricks credential resolution / token refresh when the
@@ -97,6 +100,7 @@ from fastapi import FastAPI
 
 from omnigent.harness_startup_config import resolve_harness_path
 from omnigent.inner.codex_executor import CodexExecutor
+from omnigent.inner.codex_worker import BROKERED_CODEX_AUTH_COMMAND
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.model_egress import UCODE_SIGNER_BINDING_ID, registered_model_provider_binding
@@ -133,6 +137,9 @@ _ENV_AGENT_NAME = "HARNESS_CODEX_AGENT_NAME"
 _ENV_GATEWAY_BASE_URL = "HARNESS_CODEX_GATEWAY_BASE_URL"
 _ENV_GATEWAY_AUTH_COMMAND = "HARNESS_CODEX_GATEWAY_AUTH_COMMAND"
 _ENV_GATEWAY_AUTH_REFRESH_INTERVAL_MS = "HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS"
+_ENV_GATEWAY_AUTH_CONFIG = "HARNESS_CODEX_GATEWAY_AUTH_CONFIG"
+_ENV_GATEWAY_PROFILE_CONFIG_FILE = "HARNESS_CODEX_GATEWAY_PROFILE_CONFIG_FILE"
+_ENV_DIRECT_GATEWAY_AUTH = "HARNESS_CODEX_DIRECT_GATEWAY_AUTH"
 _ENV_SIGNER_PROVIDER = "HARNESS_CODEX_SIGNER_PROVIDER"
 _ENV_SIGNER_ENDPOINT = "HARNESS_CODEX_SIGNER_ENDPOINT"
 _ENV_MODEL_EGRESS = "HARNESS_CODEX_MODEL_EGRESS"
@@ -353,6 +360,18 @@ def _build_codex_executor() -> Executor:
     agent_name = agent_name_raw or None
     signer_launch_config = _resolve_signer_launch_config()
     route = _codex_route(os.environ)
+    brokered_gateway = _parse_truthy(_ENV_BROKERED_GATEWAY, default=False)
+    direct_gateway = (
+        route.gateway
+        and not brokered_gateway
+        and os.environ.get(_ENV_GATEWAY_AUTH_COMMAND) != BROKERED_CODEX_AUTH_COMMAND
+        and _parse_truthy(_ENV_DIRECT_GATEWAY_AUTH, default=False)
+    )
+    auth_config = None
+    if direct_gateway and (raw_auth_config := os.environ.get(_ENV_GATEWAY_AUTH_CONFIG)):
+        auth_config = json.loads(raw_auth_config)
+        if not isinstance(auth_config, dict):
+            raise ValueError("Codex gateway auth config must be a JSON object")
     return CodexExecutor(
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
         cwd=os.environ.get(_ENV_CWD) or os.environ.get("OMNIGENT_RUNNER_WORKSPACE") or None,
@@ -360,7 +379,7 @@ def _build_codex_executor() -> Executor:
         model=os.environ.get(_ENV_MODEL),
         codex_path=resolve_harness_path("codex"),
         gateway=route.gateway,
-        brokered_gateway=_parse_truthy(_ENV_BROKERED_GATEWAY, default=False),
+        brokered_gateway=brokered_gateway,
         databricks_profile=None
         if signer_launch_config is not None
         else os.environ.get(_ENV_DATABRICKS_PROFILE),
@@ -385,6 +404,10 @@ def _build_codex_executor() -> Executor:
         gateway_auth_refresh_interval_ms=None
         if signer_launch_config is not None
         else os.environ.get(_ENV_GATEWAY_AUTH_REFRESH_INTERVAL_MS) or None,
+        gateway_auth_config=auth_config,
+        gateway_profile_config_file=(
+            (os.environ.get(_ENV_GATEWAY_PROFILE_CONFIG_FILE) or None) if direct_gateway else None
+        ),
         retry_policy=_resolve_retry_policy(),
         bundle_dir=bundle_dir,
         agent_name=agent_name,
