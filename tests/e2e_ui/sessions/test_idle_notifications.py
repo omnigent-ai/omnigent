@@ -249,6 +249,8 @@ def _turn_held_running(page: Page, session_id: str, mock_url: str) -> Iterator[N
         )
         yield
     finally:
+        # Drop the reply if it was never requested, so it can't hold a later turn.
+        configure_mock_llm(mock_url, [], key="idle-notification")
         httpx.post(f"{mock_url}/gate/release", timeout=5.0)
 
 
