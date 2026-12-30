@@ -96,7 +96,7 @@ def bridge_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path / "opencode-native"
 
 
-def _seed_source(workspace: str) -> None:
+def _seed_source(workspace: str, bridge_session: str = "ses_src") -> None:
     import sqlite3
 
     source_dir = opencode_bridge.prepare_bridge_dir("conv_source")
@@ -109,21 +109,23 @@ def _seed_source(workspace: str) -> None:
         OpenCodeNativeBridgeState(
             session_id="conv_source",
             server_base_url="http://127.0.0.1:1",
-            opencode_session_id="ses_src",
+            opencode_session_id=bridge_session,
             workspace=workspace,
         ),
     )
 
 
-def test_prepare_native_fork_copies_source_db(bridge_root: Path) -> None:
-    _seed_source("/repo")
+@pytest.mark.parametrize("bridge_session", ["ses_src", "ses_switched_in_tui"])
+def test_prepare_native_fork_copies_source_db(bridge_root: Path, bridge_session: str) -> None:
+    """The clone forks the session the source's TUI is on, not its first one."""
+    _seed_source("/repo", bridge_session)
     clone_dir = opencode_bridge.prepare_bridge_dir("conv_clone")
 
     source_session = _prepare_opencode_native_fork(
         _fork_config(), bridge_dir=clone_dir, workspace="/repo"
     )
 
-    assert source_session == "ses_src"
+    assert source_session == bridge_session
     assert opencode_db_path_for_bridge_dir(clone_dir).is_file()
 
 

@@ -137,6 +137,16 @@ def test_update_opencode_session_id_clears_the_previous_sessions_model(bridge_di
     assert loaded.last_applied_model is None
 
 
+def test_update_opencode_session_id_records_each_root_left_once(bridge_dir: Path) -> None:
+    write_bridge_state(bridge_dir, _state(bridge_dir))
+    for root_id in ("ses_b", "ses_c", "ses_abc"):
+        update_opencode_session_id(bridge_dir, root_id)
+    loaded = read_bridge_state(bridge_dir)
+    assert loaded is not None
+    assert loaded.opencode_session_id == "ses_abc"
+    assert loaded.prior_opencode_session_ids == ("ses_b", "ses_c")
+
+
 def test_update_model_override(bridge_dir: Path) -> None:
     write_bridge_state(bridge_dir, _state(bridge_dir))
     assert update_model_override(bridge_dir, "anthropic/claude-opus-4") is True

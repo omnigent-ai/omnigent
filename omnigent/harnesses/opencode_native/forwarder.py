@@ -29,6 +29,8 @@ from urllib.parse import quote
 import httpx
 
 from omnigent.harnesses.opencode_native.bridge import (
+    read_bridge_state,
+    sessions_before,
     update_active_message_id,
     update_opencode_session_id,
 )
@@ -242,6 +244,22 @@ class _UsageSums(NamedTuple):
     input_tokens: int
     output_tokens: int
     cache_read_tokens: int
+
+
+def _step_usage(data: Mapping[str, Any], model: str | None) -> _AssistantUsage | None:
+    """One assistant message's ``cost`` (USD), ``tokens`` and model, if it reports any."""
+    tokens = data.get("tokens")
+    cost = data.get("cost")
+    if not isinstance(tokens, Mapping) and not isinstance(cost, (int, float)):
+        return None
+    return {
+        "cost": float(cost) if isinstance(cost, (int, float)) else 0.0,
+        "tokens": {key: value for key, value in tokens.items() if isinstance(key, str)}
+        if isinstance(tokens, Mapping)
+        else {},
+        "model": model,
+        "model_id": model.split("/", 1)[1] if model else None,
+    }
 
 
 def _int_or_zero(value: object) -> int:
@@ -1337,18 +1355,9 @@ class OpenCodeNativeForwarder:
         self, message_id: str, data: Mapping[str, Any], model: str | None
     ) -> None:
         """Cache one assistant message's ``cost`` (USD) + ``tokens`` + model."""
-        tokens = data.get("tokens")
-        cost = data.get("cost")
-        if not isinstance(tokens, Mapping) and not isinstance(cost, (int, float)):
-            return
-        self._usage_by_message[message_id] = {
-            "cost": float(cost) if isinstance(cost, (int, float)) else 0.0,
-            "tokens": {key: value for key, value in tokens.items() if isinstance(key, str)}
-            if isinstance(tokens, Mapping)
-            else {},
-            "model": model,
-            "model_id": model.split("/", 1)[1] if model else None,
-        }
+        usage = _step_usage(data, model)
+        if usage is not None:
+            self._usage_by_message[message_id] = usage
 
     async def _on_usage_updated(self, event: OpenCodeEvent) -> None:
         """Handle ``session.usage.updated`` — authoritative cumulative totals."""
@@ -2091,6 +2100,7 @@ class OpenCodeNativeForwarder:
         Best effort: a history failure leaves the dedupe set empty. Rebuilds
         cumulative usage and the last mirrored model from assistant messages.
         """
+        await self._seed_prior_root_usage()
         try:
             messages = await self._opencode.list_messages(self._opencode_session_id)
         except OpenCodeListenerOwnershipError:
@@ -2116,6 +2126,33 @@ class OpenCodeNativeForwarder:
             _logger.debug(
                 "OpenCode forwarder could not re-post usage after seeding", exc_info=True
             )
+
+    async def _seed_prior_root_usage(self) -> None:
+        """Rebuild the usage of roots the TUI left before a relaunch from their history."""
+        if self._bridge_dir is None:
+            return
+        state = await asyncio.to_thread(read_bridge_state, self._bridge_dir)
+        for root_id in sessions_before(state, self._opencode_session_id) if state else ():
+            if root_id in self._prior_root_usage:
+                continue
+            try:
+                messages = await self._opencode.list_messages(root_id)
+            except OpenCodeListenerOwnershipError:
+                raise
+            except Exception:
+                _logger.debug(
+                    "OpenCode forwarder could not read usage of session=%s", root_id, exc_info=True
+                )
+                continue
+            usage: dict[str, _AssistantUsage] = {}
+            for message in messages:
+                if not isinstance(message, Mapping) or message.get("type") != "assistant":
+                    continue
+                message_id = _str_field(message, "id")
+                step = _step_usage(message, _model_ref(message.get("model")))
+                if message_id is not None and step is not None:
+                    usage[message_id] = step
+            self._prior_root_usage[root_id] = (usage, None)
 
     def _mark_history_message(self, message: Mapping[str, Any]) -> None:
         """Pre-mark one history message's dedupe keys and record its usage."""

@@ -343,6 +343,8 @@ class OpenCodeNativeBridgeState:
     :param last_applied_model: Model most recently pushed to the OpenCode
         session via ``POST /api/session/{id}/model``, e.g.
         ``"opencode/big-pickle"``; ``None`` until the first switch.
+    :param prior_opencode_session_ids: Root sessions the TUI left for
+        ``opencode_session_id``, oldest first, so their usage still counts.
     """
 
     session_id: str
@@ -359,6 +361,7 @@ class OpenCodeNativeBridgeState:
     last_applied_model: str | None = None
     server_pid: int | None = None
     server_start_id: str | None = None
+    prior_opencode_session_ids: tuple[str, ...] = ()
 
     def auth_headers(self) -> dict[str, str]:
         """
@@ -915,6 +918,7 @@ def _write_bridge_state_unlocked(bridge_dir: Path, state: OpenCodeNativeBridgeSt
                     "last_applied_model": state.last_applied_model,
                     "server_pid": state.server_pid,
                     "server_start_id": state.server_start_id,
+                    "prior_opencode_session_ids": list(state.prior_opencode_session_ids),
                 },
                 handle,
                 sort_keys=True,
@@ -1000,6 +1004,7 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
         else None
     )
     status = raw.get("status")
+    raw_prior = raw.get("prior_opencode_session_ids")
     return OpenCodeNativeBridgeState(
         session_id=session_id,
         server_base_url=server_base_url,
@@ -1015,7 +1020,24 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
         last_applied_model=_opt_str("last_applied_model"),
         server_pid=server_pid,
         server_start_id=_opt_str("server_start_id"),
+        prior_opencode_session_ids=tuple(
+            root for root in raw_prior if isinstance(root, str) and root
+        )
+        if isinstance(raw_prior, list)
+        else (),
     )
+
+
+def sessions_before(state: OpenCodeNativeBridgeState, opencode_session_id: str) -> tuple[str, ...]:
+    """
+    List the roots *state*'s conversation mirrored before *opencode_session_id*.
+
+    :param state: Bridge state recorded before the switch or relaunch.
+    :param opencode_session_id: Root mirrored from now on, e.g. ``"ses_abc123"``.
+    :returns: Earlier root ids, oldest first, without *opencode_session_id*.
+    """
+    roots = (*state.prior_opencode_session_ids, state.opencode_session_id)
+    return tuple(dict.fromkeys(root for root in roots if root != opencode_session_id))
 
 
 def update_active_message_id(
@@ -1056,7 +1078,8 @@ def update_opencode_session_id(bridge_dir: Path, opencode_session_id: str) -> No
     Point web prompts and controls at the OpenCode session the TUI switched to.
 
     The model last applied belonged to the previous session, so it is cleared
-    and the next web prompt applies its model to the new session.
+    and the next web prompt applies its model to the new session. The previous
+    session joins ``prior_opencode_session_ids`` so a relaunch still counts it.
 
     :param bridge_dir: Native OpenCode bridge directory.
     :param opencode_session_id: Root session id, e.g. ``"ses_abc123"``.
@@ -1073,7 +1096,10 @@ def update_opencode_session_id(bridge_dir: Path, opencode_session_id: str) -> No
         _write_bridge_state_unlocked(
             bridge_dir,
             dataclasses.replace(
-                state, opencode_session_id=opencode_session_id, last_applied_model=None
+                state,
+                opencode_session_id=opencode_session_id,
+                last_applied_model=None,
+                prior_opencode_session_ids=sessions_before(state, opencode_session_id),
             ),
         )
 

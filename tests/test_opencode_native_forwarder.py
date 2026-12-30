@@ -14,6 +14,11 @@ import httpx
 import pytest
 
 import omnigent.harnesses.opencode_native.forwarder as fwd_mod
+from omnigent.harnesses.opencode_native.bridge import (
+    OpenCodeNativeBridgeState,
+    read_bridge_state,
+    write_bridge_state,
+)
 from omnigent.harnesses.opencode_native.client import (
     OpenCodeClientError,
     OpenCodeEvent,
@@ -51,6 +56,8 @@ class _FakeOpenCodeClient:
 
     def __init__(self) -> None:
         self.messages: list[dict[str, Any]] = []
+        # session id -> its history; other sessions serve ``messages``.
+        self.history: dict[str, list[dict[str, Any]]] = {}
         self.after_ids: list[str | None] = []
         self.permission_replies: list[tuple[str, str, str]] = []
         self.form_replies: list[tuple[str, str, dict[str, Any]]] = []
@@ -74,7 +81,7 @@ class _FakeOpenCodeClient:
         self, session_id: str, *, after_id: str | None = None
     ) -> list[dict[str, Any]]:
         self.after_ids.append(after_id)
-        return self.messages
+        return self.history.get(session_id, self.messages)
 
     async def reply_permission(
         self, session_id: str, request_id: str, decision: str, message: str | None = None
@@ -1383,6 +1390,21 @@ async def test_cancelled_inbox_prompt_is_never_posted() -> None:
 # --- TUI session switch -----------------------------------------------------
 
 
+def _tokens(count: int) -> dict[str, Any]:
+    return {"input": count, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+
+
+def _bridge_on(bridge_dir: Path, opencode_session_id: str) -> None:
+    write_bridge_state(
+        bridge_dir,
+        OpenCodeNativeBridgeState(
+            session_id="conv_1",
+            server_base_url="http://127.0.0.1:1",
+            opencode_session_id=opencode_session_id,
+        ),
+    )
+
+
 async def _tui_turn(
     fwd: fwd_mod.OpenCodeNativeForwarder,
     session_id: str,
@@ -1410,16 +1432,9 @@ async def _tui_turn(
     await fwd.handle_event(_event("session.execution.succeeded", sessionID=session_id))
 
 
-async def test_tui_prompt_into_another_root_mirrors_that_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_tui_prompt_into_another_root_mirrors_that_session(tmp_path: Path) -> None:
     """After ``/new`` or picking a session, the TUI's prompt moves the mirror to that root."""
-    retargets: list[str] = []
-    monkeypatch.setattr(
-        fwd_mod,
-        "update_opencode_session_id",
-        lambda _bridge_dir, root_id: retargets.append(root_id),
-    )
+    _bridge_on(tmp_path, _SESSION)
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     opencode.sessions["ses_2"] = OpenCodeSession(id="ses_2")
     opencode.messages = [{"id": "msg_earlier", "type": "user"}, {"id": "msg_u2", "type": "user"}]
@@ -1431,7 +1446,9 @@ async def test_tui_prompt_into_another_root_mirrors_that_session(
     await fwd.handle_event(_event("session.execution.started"))
     await fwd.handle_event(_step_started("msg_stale"))
 
-    assert retargets == ["ses_2"]
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    assert (state.opencode_session_id, state.prior_opencode_session_ids) == ("ses_2", (_SESSION,))
     assert [(edge["status"], edge["response_id"]) for edge in _status_edges(server.posts)] == [
         ("running", "msg_a1"),
         ("idle", "msg_a1"),
@@ -1465,9 +1482,6 @@ async def test_usage_accumulates_across_tui_session_switches() -> None:
     }
     fwd = _forwarder(server, opencode)
 
-    def _tokens(count: int) -> dict[str, Any]:
-        return {"input": count, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}}
-
     await _tui_turn(fwd, _SESSION, "msg_u1", "msg_a1", cost=0.01, tokens=_tokens(100))
     await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2", cost=0.02, tokens=_tokens(20))
     await _tui_turn(fwd, _SESSION, "msg_u3", "msg_a3", cost=0.04, tokens=_tokens(3))
@@ -1476,6 +1490,41 @@ async def test_usage_accumulates_across_tui_session_switches() -> None:
     assert usage["cumulative_cost_usd"] == 0.07
     assert usage["cumulative_input_tokens"] == 123
     assert usage["cumulative_output_tokens"] == 3
+
+
+async def test_relaunch_after_a_tui_switch_keeps_the_usage_of_the_root_it_left(
+    tmp_path: Path,
+) -> None:
+    """A relaunched forwarder on the root the TUI switched to still counts the root it left."""
+    _bridge_on(tmp_path, _SESSION)
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    opencode.sessions["ses_2"] = OpenCodeSession(id="ses_2")
+    fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
+    await _tui_turn(fwd, _SESSION, "msg_u1", "msg_a1", cost=0.01, tokens=_tokens(100))
+    await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2", cost=0.02, tokens=_tokens(20))
+    opencode.history = {
+        _SESSION: [
+            {"id": "msg_u1", "type": "user"},
+            _assistant_message("msg_a1", cost=0.01, tokens=_tokens(100)),
+        ],
+        "ses_2": [
+            {"id": "msg_u2", "type": "user"},
+            _assistant_message("msg_a2", cost=0.02, tokens=_tokens(20)),
+        ],
+    }
+
+    relaunched_server = _RecordingServerClient()
+    relaunched = _forwarder(
+        relaunched_server, opencode, opencode_session_id="ses_2", bridge_dir=tmp_path
+    )
+    await relaunched.seed_dedupe_from_history()
+    await _tui_turn(relaunched, "ses_2", "msg_u3", "msg_a3", cost=0.04, tokens=_tokens(3))
+
+    usage = _datas(relaunched_server.posts, "external_session_usage")
+    assert [(post["cumulative_cost_usd"], post["cumulative_input_tokens"]) for post in usage] == [
+        (0.03, 120),
+        (0.07, 123),
+    ]
 
 
 # --- permissions ------------------------------------------------------------

@@ -1965,7 +1965,8 @@ def _prepare_opencode_native_fork(
     Stage a same-harness native fork before the clone's server starts.
 
     Copies the source conversation's OpenCode DB into *bridge_dir* so the
-    clone's ``opencode serve`` can fork the source session. Only an unbound
+    clone's ``opencode serve`` can fork the source session, the one its bridge
+    state last targeted after any TUI switch. Only an unbound
     clone whose source ran opencode in the same workspace qualifies; every
     other case returns ``None`` and the launch falls back to the preamble.
 
@@ -1996,6 +1997,8 @@ def _prepare_opencode_native_fork(
     # A forked session inherits the parent's directory, so only fork in place.
     if source_state is not None and source_state.workspace not in (None, workspace):
         return None
+    if source_state is not None:
+        source_session = source_state.opencode_session_id
     # A relaunch before the clone recorded its own session id finds the earlier
     # copy in place; re-copying would delete the turns run on it since the fork.
     if opencode_db_path_for_bridge_dir(bridge_dir).exists():
@@ -2156,6 +2159,7 @@ async def _auto_create_opencode_terminal(
         restore_user_api_keys,
         seed_opencode_auth,
         seeded_provider_ids,
+        sessions_before,
         write_bridge_state,
         write_opencode_policy_plugin,
         write_relay_bridge_config,
@@ -2461,6 +2465,12 @@ async def _auto_create_opencode_terminal(
         finally:
             await client.aclose()
 
+        # /clear starts over; other relaunches keep the roots the TUI left so their usage counts.
+        prior_session_ids = (
+            sessions_before(previous_bridge_state, opencode_session_id)
+            if previous_bridge_state is not None and not fresh
+            else ()
+        )
         # Joined: a cancelled launch must not publish state after its server closes.
         await to_thread_joined(
             write_bridge_state,
@@ -2476,6 +2486,7 @@ async def _auto_create_opencode_terminal(
                 workspace=workspace,
                 server_pid=server.process.pid if server.process is not None else None,
                 server_start_id=getattr(server, "process_start_id", None),
+                prior_opencode_session_ids=prior_session_ids,
             ),
         )
     except BaseException:
