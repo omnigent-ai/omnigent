@@ -53,6 +53,8 @@ function TooltipProvider({
 // which a list of rows pays per tooltip. It mounts once the tooltip first opens instead.
 const TooltipOpenedContext = React.createContext(true);
 
+const TooltipCloseContext = React.createContext(() => {});
+
 function Tooltip({
   open: openProp,
   defaultOpen = false,
@@ -71,14 +73,17 @@ function Tooltip({
     },
     [openProp, onOpenChange],
   );
+  const close = React.useCallback(() => setUncontrolledOpen(false), []);
   return (
     <TooltipOpenedContext.Provider value={opened}>
-      <TooltipPrimitive.Root
-        data-slot="tooltip"
-        open={open}
-        onOpenChange={handleOpenChange}
-        {...props}
-      />
+      <TooltipCloseContext.Provider value={close}>
+        <TooltipPrimitive.Root
+          data-slot="tooltip"
+          open={open}
+          onOpenChange={handleOpenChange}
+          {...props}
+        />
+      </TooltipCloseContext.Provider>
     </TooltipOpenedContext.Provider>
   );
 }
@@ -88,8 +93,20 @@ function Tooltip({
 const TooltipTrigger = React.forwardRef<
   React.ElementRef<typeof TooltipPrimitive.Trigger>,
   React.ComponentPropsWithoutRef<typeof TooltipPrimitive.Trigger>
->(function TooltipTrigger(props, ref) {
-  return <TooltipPrimitive.Trigger ref={ref} data-slot="tooltip-trigger" {...props} />;
+>(function TooltipTrigger({ onClick, ...props }, ref) {
+  const close = React.useContext(TooltipCloseContext);
+  return (
+    <TooltipPrimitive.Trigger
+      ref={ref}
+      data-slot="tooltip-trigger"
+      {...props}
+      onClick={(event) => {
+        onClick?.(event);
+        // Radix skips the close when the click lands before a just-requested open has rendered.
+        if (!event.defaultPrevented) close();
+      }}
+    />
+  );
 });
 
 const TooltipContent = React.forwardRef<

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useEffect, type ComponentProps } from "react";
 import type * as TooltipPrimitiveModule from "radix-ui/tooltip";
@@ -93,6 +93,23 @@ describe("Tooltip content mounting", () => {
     fireEvent.focus(screen.getByRole("button", { name: "Copy" }));
     expect(await screen.findByRole("tooltip")).toHaveTextContent("Copy path");
     expect(portalRenders.mounts).toBe(1);
+  });
+
+  it("stays closed when a click lands before the opening tooltip has rendered", async () => {
+    vi.useFakeTimers();
+    try {
+      render(<CopyTooltip />);
+      const trigger = screen.getByRole("button", { name: "Copy" });
+      fireEvent.pointerMove(trigger);
+      await act(async () => {
+        vi.advanceTimersByTime(0);
+        trigger.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      expect(screen.queryByRole("tooltip")).toBeNull();
+      expect(trigger).toHaveAttribute("data-state", "closed");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("opens and closes a controlled tooltip that starts closed", () => {
