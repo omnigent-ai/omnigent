@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
-import { StrictMode } from "react";
+import { Profiler, StrictMode } from "react";
 import type * as StickToBottomModule from "use-stick-to-bottom";
 import { afterEach, expect, it, vi } from "vitest";
 import type * as ChatBubblePartsModule from "./chatBubbleParts";
@@ -242,6 +242,76 @@ it("mounts the incoming bottom first, and returns to a saved middle anchor", asy
   await act(async () => {});
   expect(topVisibleRow(scrollEl)).toEqual(beforePrepend);
 });
+
+it("holds the top row while a full page of older rows is measured", async () => {
+  stubRowRects();
+  const scrollEl = makeScroller();
+  const items = bubbles("history");
+  const view = render(transcript(scrollEl, "history", items), { container: scrollEl });
+  await act(async () => {});
+  const anchor = topVisibleRow(scrollEl);
+  expect(anchor).toEqual({ key: "user:history-0", offset: 0 });
+  view.rerender(transcript(scrollEl, "history", [...bubbles("older").slice(0, 20), ...items]));
+  await act(async () => {});
+  fireEvent.scroll(scrollEl);
+  await act(async () => {});
+  expect(topVisibleRow(scrollEl)).toEqual(anchor);
+});
+
+it.each([
+  { action: "return to bottom", isAtBottom: true, messageId: undefined, follows: true },
+  { action: "scroll up", isAtBottom: false, messageId: undefined, follows: false },
+  { action: "open a deep link", isAtBottom: true, messageId: "older-1", follows: false },
+])("respects $action when older history arrives", async ({ isAtBottom, messageId, follows }) => {
+  stubRowRects();
+  const scrollEl = makeScroller();
+  const items = bubbles("late");
+  const view = render(transcript(scrollEl, "late", items, messageId), { container: scrollEl });
+  await act(async () => {});
+  scrollEl.scrollTop = scrollEl.scrollHeight - viewport - 1;
+  fireEvent.scroll(scrollEl);
+  await act(async () => {});
+  scrollEl.scrollTop = scrollEl.scrollHeight - viewport - 1;
+  lock.state.isAtBottom = isAtBottom;
+  lock.state.escapedFromLock = true;
+  const page = [...bubbles("older").slice(0, 20), ...items];
+  view.rerender(transcript(scrollEl, "late", page, messageId));
+  await act(async () => {});
+  expect(lock.state.isAtBottom).toBe(follows);
+  expect(lock.state.escapedFromLock).toBe(!follows);
+  if (follows) expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBe(1);
+});
+
+it.each([100, 120])(
+  "starts a prepend at the top of a short transcript (%ipx rows)",
+  async (height) => {
+    stubRowRects(height);
+    const scrollEl = makeScroller(height);
+    const items = bubbles("short-page").slice(0, 1);
+    const firstRows: string[] = [];
+    const capture = () => {
+      const first = scrollEl.querySelector<HTMLElement>("[data-bubble-key]");
+      if (first) firstRows.push(first.dataset.bubbleKey!);
+    };
+    const renderList = (rows: Bubble[]) => (
+      <Profiler id="short-page" onRender={capture}>
+        {transcript(scrollEl, "short-page", rows)}
+      </Profiler>
+    );
+    const view = render(renderList(items), { container: scrollEl });
+    await act(async () => {});
+    expect(scrollEl.scrollHeight).toBe(viewport);
+    expect(scrollEl.scrollTop).toBe(0);
+    firstRows.length = 0;
+    const page = [...bubbles("older").slice(0, 3), ...items];
+    view.rerender(renderList(page));
+    await act(async () => {});
+    expect(firstRows[0]).toBe("user:older-0");
+    expect(scrollEl.scrollTop).toBe(Math.max(0, page.length * (height + gap) - gap - viewport));
+    expect(lock.state.isAtBottom).toBe(false);
+    expect(lock.state.escapedFromLock).toBe(true);
+  },
+);
 
 it("mounts every row of a conversation that measures shorter than its viewport", async () => {
   const shortRow = 40;

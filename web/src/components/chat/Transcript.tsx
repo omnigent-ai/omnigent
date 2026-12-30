@@ -1532,6 +1532,46 @@ export function VirtualBubbleList({
   }, []);
 
   const totalSize = virtualizer.getTotalSize();
+  // Select the surviving row before windowing so the prepend measures the rows
+  // around the reader, not a page at the old offset. A renamed bubble grew at
+  // the top, so hold its bottom edge only when no unchanged row survives.
+  let prependAnchor: { index: number; edge: "start" | "end"; offset: number } | undefined;
+  const prevFirstKey = prevFirstKeyRef.current ?? fallbackRows[0]?.key;
+  const wasScrollable =
+    prependCommitRef.current && scrollEl && scrollEl.scrollHeight - scrollEl.clientHeight > 1;
+  if (
+    scrollEl &&
+    prependCommitRef.current &&
+    prevFirstKey !== undefined &&
+    prevFirstKey !== firstBubbleKey
+  ) {
+    const prevSnapshot = fallbackRows.length > 0 ? fallbackRows : rowSnapshotRef.current;
+    const indexByKey = new Map(bubbles.map((bubble, index) => [rowKey(bubble), index]));
+    const survivors = prevSnapshot.filter((row) => indexByKey.has(row.key));
+    const unrenamed = survivors.find((row) => !renamedRowKeysRef.current.has(row.key));
+    const anchor = unrenamed ?? survivors[0];
+    if (anchor) {
+      const index = indexByKey.get(anchor.key)!;
+      const edge = unrenamed ? "start" : "end";
+      prependAnchor = { index, edge, offset: anchor[edge] };
+      const estimated = virtualizer.measurementsCache[index];
+      if (wasScrollable && estimated && estimated[edge] > anchor[edge]) {
+        const maxOffset = Math.max(0, scrollMargin + totalSize - scrollEl.clientHeight);
+        virtualizer.scrollOffset = Math.min(
+          maxOffset,
+          scrollEl.scrollTop + estimated[edge] - anchor[edge],
+        );
+      }
+    }
+  }
+  const followingPrepend =
+    prependAnchor &&
+    wasScrollable &&
+    !messageId &&
+    ctx.state.isAtBottom &&
+    scrollEl &&
+    scrollEl.scrollTop > 0 &&
+    scrollEl.scrollHeight - scrollEl.clientHeight - scrollEl.scrollTop <= 2;
   const virtualItems = virtualizer.getVirtualItems();
   const range = virtualizer.range;
 
@@ -1565,15 +1605,7 @@ export function VirtualBubbleList({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bubbles, scrollEl, range, totalSize, virtualizer]);
 
-  // Older-history prepend compensation. Native scroll anchoring is off for
-  // this scroller, so it can't hold the read position across a prepend.
-  // Snapshot every mounted row's offset each render; when a
-  // prepend lands, restore scrollTop so the topmost snapshotted row that still
-  // exists keeps its pre-prepend viewport position. A bubble the page renamed
-  // is skipped when any other row survives, and otherwise held by its bottom
-  // edge: the page grew it at its top (the turn's earlier items), and what the
-  // reader sees below it aligns to that edge, not to its start. Measured purely
-  // from the virtualizer, so content above the list is irrelevant.
+  // Snapshot mounted rows in list coordinates; the observer handles content above the list.
   const snapshotRows = (undelivered: boolean) =>
     virtualizer.getVirtualItems().flatMap((item) => {
       const bubble = bubbles[item.index];
@@ -1601,34 +1633,26 @@ export function VirtualBubbleList({
         if (virtualizer.itemSizeCache.has(key) && !renamedRowKeysRef.current.has(key)) continue;
         virtualizer.resizeItem(Number(node.dataset.index), node.getBoundingClientRect().height);
       }
-      // The restore can pin before the observer delivers the list's new offset.
-      if (conversationId && restoringRef.current === conversationId)
+      // A bottom pin or restore can run before the observer delivers the list's new offset.
+      if (followingPrepend || (conversationId && restoringRef.current === conversationId))
         measureListOffsetRef.current?.(true);
     }
     prependCommitRef.current = false;
     virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
-    const prevFirstKey = prevFirstKeyRef.current ?? fallbackRows[0]?.key;
-    const prevSnapshot = fallbackRows.length > 0 ? fallbackRows : rowSnapshotRef.current;
     prevFirstKeyRef.current = firstBubbleKey;
     // The rows as measured in this commit, for the next prepend.
     rowSnapshotRef.current = snapshotRows(false);
     undeliveredRowSnapshotRef.current = snapshotRows(true);
-    // Only a prepend (grew or was renamed at the top, some earlier row still
-    // present). A switch replaces the list (no row survives) — handled by the
-    // mount scroll-to-bottom. Streaming appends leave the first key unchanged.
-    if (!scrollEl || prevFirstKey === undefined || firstBubbleKey === prevFirstKey) return;
-    const indexByKey = new Map(bubbles.map((bubble, index) => [rowKey(bubble), index]));
-    const survivors = prevSnapshot.filter((row) => indexByKey.has(row.key));
-    const unrenamed = survivors.find((row) => !renamedRowKeysRef.current.has(row.key));
-    const anchor = unrenamed ?? survivors[0];
-    // No survivor means a conversation switch, not a prepend.
-    if (!anchor) return;
-    // Older history is the opposite of the bottom: release the lock so
-    // StickToBottom doesn't answer the growth by snapping back down. Every
-    // prepend, even one that renames the only mounted bubble — a transcript too
-    // short to scroll fires no scroll event on wheel-up, so nothing else has
-    // released it by the time the page that makes it scrollable lands.
+    if (!scrollEl || !prependAnchor) return;
     const c = ctxRef.current;
+    if (followingPrepend && c.state.isAtBottom) {
+      c.state.escapedFromLock = false;
+      c.state.scrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight - 1);
+      virtualizer.scrollOffset = scrollEl.scrollTop;
+      return;
+    }
+    // A transcript too short to scroll fires no scroll event on wheel-up, so
+    // nothing else has released the lock when the page makes it scrollable.
     c.stopScroll();
     c.state.isAtBottom = false;
     c.state.escapedFromLock = true;
@@ -1638,15 +1662,16 @@ export function VirtualBubbleList({
     // scrollable range, which on a transcript that only just outgrew its
     // viewport would shortchange the hold.
     virtualizer.getVirtualItems();
-    const measured = virtualizer.measurementsCache[indexByKey.get(anchor.key)!];
+    const measured = virtualizer.measurementsCache[prependAnchor.index];
     if (measured === undefined) return;
-    const delta = unrenamed ? measured.start - anchor.start : measured.end - anchor.end;
+    const delta = measured[prependAnchor.edge] - prependAnchor.offset;
     if (delta <= 0) return;
     // A transcript shorter than its viewport has no offset to hold yet.
     if (scrollEl.scrollHeight - scrollEl.clientHeight <= 1) return;
     // Write the offset through StickToBottom's state so it doesn't read the
     // write as a reader scroll.
     c.state.scrollTop = scrollEl.scrollTop + delta;
+    if (wasScrollable) virtualizer.scrollOffset = scrollEl.scrollTop;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bubbles, scrollEl, virtualizer]);
 
