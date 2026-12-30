@@ -7,10 +7,7 @@ import { useSyncExternalStore } from "react";
 export const SOURCEGRAPH_URL_STORAGE_KEY = "omnigent:sourcegraph-url";
 const CHANGE_EVENT = "omnigent:sourcegraph-url-changed";
 
-/**
- * The instance's base URL, such as `https://sourcegraph.example.com`, without a trailing
- * slash; null for a blank value or anything but a plain http(s) URL.
- */
+/** The instance's base URL without a trailing slash; null unless a plain http(s) URL. */
 export function normalizeSourcegraphUrl(value: string | null | undefined): string | null {
   const trimmed = value?.trim() ?? "";
   if (trimmed === "") return null;

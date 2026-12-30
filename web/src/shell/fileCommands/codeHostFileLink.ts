@@ -301,12 +301,8 @@ interface WorkspaceLinkDestination {
   url: (location: BlobLocation) => string;
 }
 
-/**
- * Opens a workspace file in the repository its branch pushes to: at HEAD when the push
- * remote has it, so line anchors match, otherwise at the pushed branch without them. Null
- * when the destination serves none of the remotes, the path is outside the workspace, or
- * the host is too old to say where the workspace sits in its repository.
- */
+// A workspace file in the repository its branch pushes to: at HEAD (with line anchors) when
+// the push remote has it, else at the pushed branch. Null when no remote or path fits.
 function workspaceDestinationLink(
   facts: Omit<WorkspaceFileLinkFacts, "githubHosts">,
   destination: WorkspaceLinkDestination,
@@ -363,10 +359,8 @@ export function workspaceFileLink(facts: WorkspaceFileLinkFacts): CodeHostFileLi
   });
 }
 
-/**
- * `<instance>/<host>/<owner>/<repo>@<revision>/-/blob/<path>?L<a>-<b>`, as Sourcegraph names
- * a file in a repository it mirrors under its default `{host}/{owner}/{repo}` name.
- */
+// `<instance>/<host>/<owner>/<repo>@<revision>/-/blob/<path>?L<a>-<b>`, for a repository
+// mirrored under Sourcegraph's default `{host}/{owner}/{repo}` name.
 export function sourcegraphBlobUrl(
   instanceUrl: string,
   { host, owner, repo, revision, path, lines }: BlobLocation,
@@ -384,10 +378,7 @@ export interface WorkspaceSourcegraphLinkFacts extends Omit<WorkspaceFileLinkFac
   sourcegraphUrl: string;
 }
 
-/**
- * "Open in Sourcegraph" for a workspace file, at the revision "Open in GitHub" would use.
- * Sourcegraph mirrors repositories from any code host, so any remote it can name serves.
- */
+// "Open in Sourcegraph" at the revision "Open in GitHub" would use; any code host serves.
 export function workspaceSourcegraphLink(
   facts: WorkspaceSourcegraphLinkFacts,
 ): CodeHostFileLink | null {
