@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
-from omnigent.spaces.access import TEMPLATE_ONLY
+from omnigent.spaces.access import FULL_ACCESS, TEMPLATE_ONLY, SpacePermissions
 from omnigent.spaces.documents import ImmutableDocumentStore
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer
 from omnigent.stores.space_store import (
@@ -17,9 +18,17 @@ from omnigent.stores.space_store import (
     CorruptData,
     InvalidInput,
     NotFound,
+    Space,
 )
 from tests._helpers.file_access import posix_path
-from tests.spaces.conftest import EDIT, ON_PRODUCTION_HANDLES, READ, Fixture, person
+from tests.spaces.conftest import (
+    EDIT,
+    ON_PRODUCTION_HANDLES,
+    READ,
+    Fixture,
+    GrantedAccess,
+    person,
+)
 
 COLLECTIONS = {
     "courses": {"type": "object", "properties": {"title": {"type": "string"}}},
@@ -911,6 +920,79 @@ def test_only_the_owners_own_read_repairs_the_owner_a_template_names(spaces: Fix
     assert named() == person(3)
     assert spaces.service(1).get(app["id"])["owner_id"] == person(1)
     assert named() == person(1)
+
+
+def _name_another_owner(spaces: Fixture, app: dict) -> Callable[[], str]:
+    """Make the template's settings name ``person(3)``, as a publisher could write them or a
+    move to another owner leaves them; returns a reader of the owner they name."""
+    state = ImmutableDocumentStore(spaces.store.space_files(app["id"]), "code/state")
+    current = state.get("settings", "current")
+    assert current is not None
+    state.replace(
+        "settings",
+        "current",
+        {**current.value, "owner_id": person(3)},
+        current.version,
+        "forged",
+        person(3),
+    )
+
+    def named() -> str:
+        found = state.get("settings", "current")
+        assert found is not None
+        return found.value["owner_id"]
+
+    return named
+
+
+class CaseBlindAccess(GrantedAccess):
+    """The fixture's grants for a deployment whose usernames ignore case."""
+
+    def same_user(self, left: str, right: str) -> bool:
+        return left.casefold() == right.casefold()
+
+    def permissions(self, viewer_id: str, space: Space) -> SpacePermissions:
+        if self.same_user(viewer_id, space.owner_id):
+            return FULL_ACCESS
+        return super().permissions(viewer_id, space)
+
+
+def test_listing_templates_repairs_one_whose_settings_name_someone_else(spaces: Fixture) -> None:
+    app = publish_template(spaces)
+    named = _name_another_owner(spaces, app)
+
+    # Not left out of its owner's templates until they open the space: the listing repairs it.
+    items = spaces.service(1).templates()["items"]
+    assert [(item["template_id"], item["shared_via"]) for item in items] == [
+        (app["template_id"], "owner")
+    ]
+    assert named() == person(1)
+
+
+def test_where_usernames_ignore_case_the_owner_under_another_case_repairs_and_uses_it(
+    spaces: Fixture,
+) -> None:
+    app = publish_template(spaces)
+    named = _name_another_owner(spaces, app)
+    access = CaseBlindAccess(spaces.store)
+    owner = SpaceService(spaces.store, access, SpaceViewer(person(1).upper()))
+
+    owner.get(app["id"])
+    assert named() == person(1)
+    assert owner.template(app["template_id"])["template_id"] == app["template_id"]
+    # Their own template, so not noted among the templates shared with them.
+    assert owner._shelf.get("templates", "all") is None
+
+
+def test_by_default_usernames_differing_by_case_or_registration_are_someone_else(
+    spaces: Fixture,
+) -> None:
+    app = publish_template(spaces)
+    named = _name_another_owner(spaces, app)
+    spaces.access.grants[person(1).upper(), app["id"]] = EDIT
+    for viewer in (SpaceViewer(person(1).upper()), SpaceViewer(person(1), "registered-again")):
+        SpaceService(spaces.store, spaces.access, viewer).get(app["id"])
+        assert named() == person(3)
 
 
 @pytest.mark.parametrize("reason", [(), ("Sharing is off",)])

@@ -1215,7 +1215,7 @@ class SpaceService:
             # may publish can write. Only the owner's own read repairs it.
             or (
                 stored.value.get("owner_id") != space.owner_id
-                and self.viewer.user_id == space.owner_id
+                and self._is_viewer(space.owner_id, space.owner_registration)
             )
         ):
             if fences_another_space(space.id):
@@ -1979,7 +1979,7 @@ class SpaceService:
             raise NotFound("Template not found")
         owner = settings["owner_id"]
         registration = settings.get("owner_registration")
-        mine = owner == self.viewer.user_id and registration == self.viewer.registration
+        mine = self._is_viewer(owner, registration)
         try:
             usable = mine or (
                 settings.get("mode") == "template"
@@ -2032,9 +2032,15 @@ class SpaceService:
             _log.warning("could not record an opened template on the shelf", exc_info=True)
 
     def _owns_template(self, settings: dict) -> bool:
+        return self._is_viewer(settings.get("owner_id"), settings.get("owner_registration"))
+
+    def _is_viewer(self, user_id: Any, registration: Any) -> bool:
+        """Whether the owner *user_id* and *registration* (a space's, or the ones its settings
+        name) are the viewer, by the deployment's usernames (:meth:`SpaceAccess.same_user`)."""
         return (
-            settings.get("owner_id") == self.viewer.user_id
-            and settings.get("owner_registration") == self.viewer.registration
+            isinstance(user_id, str)
+            and self.access.same_user(user_id, self.viewer.user_id)
+            and registration == self.viewer.registration
         )
 
     def _template_item(self, template_id: str, settings: dict, revision: dict) -> dict:
@@ -2089,7 +2095,10 @@ class SpaceService:
         )
         owned: list[dict] = []
         for space in spaces:
-            if self._settings(space)["mode"] != "template":
+            # Reconciled: a template whose settings still name its previous owner (it moved, or
+            # a publisher wrote them) is repaired here, as listing the spaces repairs it, not
+            # left out of its owner's list.
+            if self._reconciled_settings(space)["mode"] != "template":
                 continue
             try:
                 found = self._template(self.store.template_id(space.id))
