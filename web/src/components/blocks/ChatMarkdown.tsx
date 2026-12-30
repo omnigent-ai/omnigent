@@ -1333,7 +1333,10 @@ function longestUnbrokenRun(text: string): number {
  * `text` must be exactly what the renderer gets, math delimiters already
  * normalized to `$$`.
  */
-export function isPathologicalText(text: string): boolean {
+export function isPathologicalText(
+  text: string,
+  { allowLongTokens = false }: { allowLongTokens?: boolean } = {},
+): boolean {
   if (text.length > MAX_MARKDOWN_TEXT_LENGTH) return true;
   if (longestUnbrokenRun(text) <= MAX_UNBROKEN_TOKEN_LENGTH) return false;
   // Math lays out its whole source unbroken, link syntax included.
@@ -1341,6 +1344,8 @@ export function isPathologicalText(text: string): boolean {
   // Reject known parser-amplification shapes before parsing.
   if ((text.match(/\]\(<?https?:\/\//gi)?.length ?? 0) > MAX_PARSED_LINK_TAILS) return true;
   if ((text.match(/[[\]*_`~<|]/g)?.length ?? 0) > MAX_PARSED_DELIMITERS) return true;
+  // Project previews wrap long tokens, but still need the parser guards above.
+  if (allowLongTokens) return false;
   // Only parse when cutting every `](http…` tail, link or not, could bring the runs under the limit.
   const linkTailsCut = text.replace(/\]\(<?https?:\/\/\S*/gi, "");
   if (longestUnbrokenRun(linkTailsCut) > MAX_UNBROKEN_TOKEN_LENGTH) return true;
@@ -1644,6 +1649,7 @@ export function FilePathAwareMessageResponse({
   children,
   breaks = false,
   literalHtml = false,
+  allowLongTokens = false,
   leadingCommand,
   isStreaming = false,
   linkPullRequestRefs = false,
@@ -1656,6 +1662,7 @@ export function FilePathAwareMessageResponse({
 }: React.ComponentProps<typeof MessageResponse> & {
   breaks?: boolean;
   literalHtml?: boolean;
+  allowLongTokens?: boolean;
   linkPullRequestRefs?: boolean | PullRequestRefOptions;
   linkFactoryTicketRefs?: boolean;
   personMentions?: readonly PersonMentionForm[];
@@ -1767,8 +1774,8 @@ export function FilePathAwareMessageResponse({
   // It checks the throttled text, the exact string the renderer gets, so its
   // parse runs at most once per throttle window.
   const pathological = useMemo(
-    () => isString && isPathologicalText(throttledText),
-    [isString, throttledText],
+    () => isString && isPathologicalText(throttledText, { allowLongTokens }),
+    [isString, throttledText, allowLongTokens],
   );
   if (pathological) {
     return <PlainTextFallback text={children as string} className={props.className} />;
@@ -1818,6 +1825,7 @@ export function ProseMarkdown({
   className,
   components,
   allowWorkspaceImages,
+  allowLongTokens,
   personMentions,
   roleMentions,
   linkPullRequestRefs,
@@ -1826,6 +1834,7 @@ export function ProseMarkdown({
   className?: string;
   components?: React.ComponentProps<typeof MessageResponse>["components"];
   allowWorkspaceImages?: boolean;
+  allowLongTokens?: boolean;
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
   linkPullRequestRefs?: boolean | PullRequestRefOptions;
@@ -1837,6 +1846,7 @@ export function ProseMarkdown({
       literalHtml
       components={components}
       allowWorkspaceImages={allowWorkspaceImages}
+      allowLongTokens={allowLongTokens}
       personMentions={personMentions}
       roleMentions={roleMentions}
       linkPullRequestRefs={linkPullRequestRefs}
