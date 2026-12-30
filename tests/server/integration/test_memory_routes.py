@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -490,6 +491,79 @@ async def test_memory_tools_round_trip_through_the_real_server(
     assert [e["description"] for e in listed["entries"]] == ["Retries"]
     assert deleted == {"deleted": True}
     assert after["error"] == "server returned 404"
+
+
+async def test_memory_write_header_validation_and_unconditional_reads(
+    auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    reads = []
+    original_get = SqlAlchemyMemoryStore.get
+
+    def counted_get(store, actor, path):
+        reads.append(path)
+        return original_get(store, actor, path)
+
+    monkeypatch.setattr(SqlAlchemyMemoryStore, "get", counted_get)
+    client = auth_client
+    header = "X-Omnigent-Memory-If-Match"
+    assert (await _write(client, ALICE, "/a", "original")).status_code == 200
+    for bad_hash in ("", "g" * 64, "a" * 63, "a" * 65):
+        response = await _write(client, {**ALICE, header: bad_hash}, "/a", "bad")
+        assert response.status_code == 400
+    assert reads == []
+    expected = sha256(b"original").hexdigest().upper()
+    assert (await _write(client, {**ALICE, header: expected}, "/a", "changed")).status_code == 200
+    conflict = await _write(client, {**ALICE, header: expected}, "/a", "bad")
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["memory_content_changed"] is True
+    assert reads == ["/a", "/a"]
+
+
+async def test_memory_writes_guard_each_sessions_last_seen_content(
+    auth_client: httpx.AsyncClient, db_uri: str
+):
+    client = auth_client
+
+    async def write_tool(session, path, content):
+        return await _tool(client, session, "memory_write", path=path, content=content)
+
+    first = (await _create_session_as(client, "", "alice"))["id"]
+    second = (await _create_session_as(client, "", "alice"))["id"]
+    other_user = (await _create_session_as(client, "", "bob"))["id"]
+    for session in (first, second, other_user):
+        client.headers.update(_bind_runner(db_uri, session))
+    client.headers.update(ALICE)
+    assert (await _write(client, ALICE, "/shared", "original")).status_code == 200
+    assert (await _tool(client, first, "memory_get", path="/shared"))["content"] == "original"
+    assert (await _tool(client, second, "memory_get", path="/shared"))["content"] == "original"
+    assert (await write_tool(second, "/shared", "second"))["content"] == "second"
+
+    conflict = await write_tool(first, "/shared", "first")
+    assert "another session" in conflict["error"].lower()
+    assert conflict["current"]["content"] == "second"
+    current = await client.get("/v1/memory/entry", params={"path": "/shared"})
+    assert current.json()["content"] == "second"
+    merged = await write_tool(first, "/shared", "merged")
+    assert merged["content"] == "merged"
+    assert (await write_tool(first, "/shared", "again"))["content"] == "again"
+
+    await _tool(client, first, "memory_get", path="/shared")
+    assert (await _write(client, ALICE, "/shared", "again")).status_code == 200
+    assert (await write_tool(first, "/shared", "unchanged"))["content"] == "unchanged"
+
+    # A session that never read this path does not inherit another session's hash.
+    assert (await _write(client, ALICE, "/blind", "before")).status_code == 200
+    await _tool(client, first, "memory_get", path="/blind")
+    assert (await _write(client, ALICE, "/blind", "changed")).status_code == 200
+    assert (await write_tool(second, "/blind", "blind"))["content"] == "blind"
+    client.headers.update(BOB)
+    assert (await _write(client, BOB, "/blind", "bob")).status_code == 200
+    assert (await write_tool(other_user, "/blind", "bob new"))["content"] == "bob new"
+
+    client.headers.update(ALICE)
+    await _tool(client, first, "memory_get", path="/blind")
+    assert (await client.delete("/v1/memory/entry", params={"path": "/blind"})).status_code == 200
+    assert (await write_tool(first, "/blind", "restored"))["content"] == "restored"
 
 
 async def test_memory_list_pages_through_the_real_server(

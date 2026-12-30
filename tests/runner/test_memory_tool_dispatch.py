@@ -13,20 +13,25 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from hashlib import sha256
 from pathlib import Path
 
 import jsonschema
 import pytest
 
 from omnigent.harnesses.claude_native import bridge
+from omnigent.memory_availability import MEMORY_IF_MATCH_HEADER
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.tool_dispatch import (
     _ALL_LOCAL_TOOLS,
     _MEMORY_TOOLS,
     _NATIVE_RELAY_BUILTIN_TOOLS,
     _execute_memory_tool,
+    _memory_seen,
     build_native_relay_tool_schemas,
     execute_tool,
+    forget_memory_session,
     should_dispatch_locally,
 )
 from omnigent.spec.parser import parse
@@ -35,6 +40,13 @@ from omnigent.tools.manager import ToolManager
 
 _NAMES = {"memory_search", "memory_get", "memory_list", "memory_write", "memory_delete"}
 _SESSION = "0123456789abcdef0123456789abcdef"
+
+
+@pytest.fixture(autouse=True)
+def _clear_memory_versions() -> Iterator[None]:
+    _memory_seen.clear()
+    yield
+    _memory_seen.clear()
 
 
 class _Resp:
@@ -190,6 +202,77 @@ async def test_server_errors_are_reported_with_status_and_details() -> None:
 
     assert result["error"] == "server returned 403"
     assert "no" in result["details"]
+
+
+async def test_search_records_full_content_but_list_does_not() -> None:
+    client = _RecordingClient(_Resp(body={"entries": [{"path": "/listed", "content": ""}]}))
+    await _call(client, "memory_list", {})
+    client._response = _Resp(body={"ok": True})
+    await _call(client, "memory_write", {"path": "/listed", "content": "x"})
+    assert MEMORY_IF_MATCH_HEADER not in client.calls[-1][3]
+
+    client._response = _Resp(body={"hits": [{"entry": {"path": "/found", "content": "héllo"}}]})
+    await _call(client, "memory_search", {"query": "hello"})
+    client._response = _Resp(body={"ok": True})
+    await _call(client, "memory_write", {"path": "/found", "content": "x"})
+    assert client.calls[-1][3][MEMORY_IF_MATCH_HEADER] == sha256("héllo".encode()).hexdigest()
+    await _call(client, "memory_delete", {"path": "/found"})
+    await _call(client, "memory_write", {"path": "/found", "content": "x"})
+    assert MEMORY_IF_MATCH_HEADER not in client.calls[-1][3]
+
+
+async def test_no_session_does_not_record_or_use_a_seen_version() -> None:
+    client = _RecordingClient(_Resp(body={"path": "/a", "content": "seen"}))
+    await _call(client, "memory_get", {"path": "/a"})
+    await _execute_memory_tool(
+        "memory_write", json.dumps({"path": "/a", "content": "x"}), server_client=client
+    )
+    assert client.calls[-1][3] is None
+    client._response = _Resp(body={"path": "/no-session", "content": "seen"})
+    await _execute_memory_tool("memory_get", '{"path": "/no-session"}', server_client=client)
+    assert (None, "/no-session") not in _memory_seen
+
+
+async def test_replacing_client_preserves_the_seen_version() -> None:
+    client = _RecordingClient(_Resp(body={"path": "/a", "content": "seen"}))
+    await _call(client, "memory_get", {"path": "/a"})
+    replacement = _RecordingClient()
+    await _call(replacement, "memory_write", {"path": "/a", "content": "x"})
+    assert replacement.calls[-1][3][MEMORY_IF_MATCH_HEADER] == sha256(b"seen").hexdigest()
+
+
+async def test_store_conflict_is_not_treated_as_a_stale_memory() -> None:
+    client = _RecordingClient(_Resp(body={"path": "/a", "content": "seen"}))
+    await _call(client, "memory_get", {"path": "/a"})
+    client._response = _Resp(
+        status_code=409, body={"error": {"code": "conflict", "message": "retry"}}
+    )
+    result = await _call(client, "memory_write", {"path": "/a", "content": "x"})
+    assert result["error"] == "server returned 409"
+    assert client.calls[-1][0] == "PUT"
+
+
+async def test_stale_memory_fetch_failure_requires_a_read() -> None:
+    client = _RecordingClient(_Resp(body={"path": "/a", "content": "seen"}))
+    await _call(client, "memory_get", {"path": "/a"})
+    client._response = _Resp(status_code=409, body={"error": {"memory_content_changed": True}})
+    result = await _call(client, "memory_write", {"path": "/a", "content": "x"})
+    assert "another session" in result["error"].lower()
+    assert "memory_get" in result["error"]
+    assert client.calls[-1][3] == {ORCHESTRATION_SOURCE_HEADER: _SESSION}
+
+
+def test_memory_versions_are_bounded_and_forgotten_per_session(monkeypatch) -> None:
+    from omnigent.runner.tool_dispatch import _remember_memory_entry
+
+    monkeypatch.setattr("omnigent.runner.tool_dispatch._MEMORY_SEEN_LIMIT", 2)
+    _remember_memory_entry("first", {"path": "/a", "content": "a"})
+    _remember_memory_entry("first", {"path": "/b", "content": "b"})
+    _remember_memory_entry("second", {"path": "/c", "content": "c"})
+    assert ("first", "/a") not in _memory_seen
+    forget_memory_session("first")
+    assert ("first", "/b") not in _memory_seen
+    assert ("second", "/c") in _memory_seen
 
 
 async def test_missing_client_and_bad_arguments_return_errors() -> None:

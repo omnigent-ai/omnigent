@@ -5315,8 +5315,9 @@ def create_runner_app(
         await asyncio.to_thread(shutdown_session_router, session_id)
         forget_session_routing_class(session_id)
 
-        from omnigent.runner.tool_dispatch import forget_spawn_family
+        from omnigent.runner.tool_dispatch import forget_memory_session, forget_spawn_family
 
+        forget_memory_session(session_id)
         forget_spawn_family(session_id)
         forget_session_instructions(session_id)
         await host_restart_notices.forget(session_id)

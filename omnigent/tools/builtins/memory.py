@@ -159,7 +159,8 @@ class MemoryWriteTool(Tool):
             "Save a preference, correction, or durable project decision for future "
             "sessions. Use this when the user asks you to remember something or "
             "corrects an earlier note. Writing to an existing path replaces it, so "
-            "read it first and preserve details that still apply. Do not save secrets, "
+            "read it first and preserve details that still apply. If another session "
+            "changed it, merge the current note and retry. Do not save secrets, "
             "credentials or one-off task details."
         )
 

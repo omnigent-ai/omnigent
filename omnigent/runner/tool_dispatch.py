@@ -36,6 +36,7 @@ import tempfile
 import time
 import uuid
 import weakref
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -74,6 +75,11 @@ from omnigent.harness_aliases import (
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.inner.async_utils import run_sync_cleanup
 from omnigent.inner.executor import ToolCallStatus, classify_tool_result
+from omnigent.memory_availability import (
+    MEMORY_CONTENT_CHANGED_FIELD,
+    MEMORY_IF_MATCH_HEADER,
+    memory_content_hash,
+)
 from omnigent.models.model_override import (
     harness_supports_model_override,
     model_family_mismatch,
@@ -6929,10 +6935,42 @@ async def _execute_user_inbox_tool(
 # Servers (or tool calls) known to expose ``/v1/memory``, so a turn pays for the
 # ``/v1/info`` probe once per connection rather than once per tool call.
 _memory_capable_clients: weakref.WeakSet[httpx.AsyncClient] = weakref.WeakSet()
+_memory_seen: OrderedDict[tuple[str, str], str] = OrderedDict()
+_MEMORY_SEEN_LIMIT = 1000
 _MEMORY_UNAVAILABLE = (
     "long-term memory is not available on this server (it is disabled or too old); "
     "continue without it"
 )
+
+
+def _remember_memory_entry(conversation_id: str | None, entry: object) -> None:
+    if not conversation_id or not isinstance(entry, dict):
+        return
+    path, content = entry.get("path"), entry.get("content")
+    if not isinstance(path, str) or not isinstance(content, str) or not content:
+        return
+    key = (conversation_id, path)
+    _memory_seen[key] = memory_content_hash(content)
+    _memory_seen.move_to_end(key)
+    if len(_memory_seen) > _MEMORY_SEEN_LIMIT:
+        _memory_seen.popitem(last=False)
+
+
+def forget_memory_session(conversation_id: str) -> None:
+    """Forget the versions observed by a deleted session."""
+    for key in list(_memory_seen):
+        if key[0] == conversation_id:
+            del _memory_seen[key]
+
+
+async def _get_current_memory(
+    client: httpx.AsyncClient, path: str, headers: dict[str, str]
+) -> httpx.Response:
+    return await wait_out_rate_limits(
+        lambda: client.get(
+            "/v1/memory/entry", params={"path": path}, headers=headers, timeout=30.0
+        )
+    )
 
 
 async def _server_has_memory(server_client: httpx.AsyncClient) -> bool:
@@ -7012,9 +7050,38 @@ async def _execute_memory_tool(
             )
         elif tool_name == "memory_write":
             payload = {k: args[k] for k in ("path", "content", "description") if k in args}
+            if conversation_id:
+                seen = _memory_seen.get((conversation_id, path))
+                if seen is not None:
+                    headers = {**(headers or {}), MEMORY_IF_MATCH_HEADER: seen}
             resp = await server_client.put(
                 "/v1/memory/entry", json=payload, headers=headers, timeout=30.0
             )
+            if resp.status_code == 409 and headers and MEMORY_IF_MATCH_HEADER in headers:
+                try:
+                    error = resp.json().get("error", {})
+                except (ValueError, AttributeError):
+                    error = {}
+                if isinstance(error, dict) and error.get(MEMORY_CONTENT_CHANGED_FIELD) is True:
+                    message = "Another session changed this memory after you read it."
+                    try:
+                        current = await _get_current_memory(
+                            server_client,
+                            path,
+                            {ORCHESTRATION_SOURCE_HEADER: headers[ORCHESTRATION_SOURCE_HEADER]},
+                        )
+                    except httpx.HTTPError:
+                        current = None
+                    if current is None or current.status_code >= 400:
+                        return json.dumps({"error": f"{message} Use memory_get before retrying."})
+                    entry = current.json()
+                    _remember_memory_entry(conversation_id, entry)
+                    return json.dumps(
+                        {
+                            "error": f"{message} Merge into the current entry and write again.",
+                            "current": _with_memory_dates(entry),
+                        }
+                    )
         elif tool_name == "memory_delete":
             resp = await server_client.delete(
                 "/v1/memory/entry", params={"path": path}, headers=headers, timeout=30.0
@@ -7028,7 +7095,16 @@ async def _execute_memory_tool(
         return json.dumps(
             {"error": f"server returned {resp.status_code}", "details": resp.text[:500]}
         )
-    return json.dumps(_with_memory_dates(resp.json()))
+    result = resp.json()
+    if tool_name in ("memory_get", "memory_write"):
+        _remember_memory_entry(conversation_id, result)
+    elif tool_name == "memory_search" and isinstance(result, dict):
+        for hit in result.get("hits", []):
+            if isinstance(hit, dict):
+                _remember_memory_entry(conversation_id, hit.get("entry"))
+    elif tool_name == "memory_delete" and conversation_id:
+        _memory_seen.pop((conversation_id, path), None)
+    return json.dumps(_with_memory_dates(result))
 
 
 def _with_memory_dates(value: object) -> object:
