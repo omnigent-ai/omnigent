@@ -158,6 +158,10 @@ _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
 _INJECTION_LOCKS_GUARD = threading.Lock()
 _INJECTION_LOCKS: dict[str, threading.Lock] = {}
 _INJECTION_LOCK_POLL_INTERVAL_S = 0.1
+# Each write of a bridge's permission-hook file starts a new generation, so a refresh
+# that began earlier cannot replace a newer launch's or refresh's credentials.
+_PERMISSION_HOOK_PUBLISH_LOCK = threading.Lock()
+_PERMISSION_HOOK_GENERATIONS: dict[str, int] = {}
 _InjectionFunction = TypeVar("_InjectionFunction", bound=Callable[..., Any])
 
 BRIDGE_DIR_ENV_VAR = "HARNESS_CLAUDE_NATIVE_BRIDGE_DIR"
@@ -166,8 +170,12 @@ BRIDGE_ID_LABEL_KEY = bridge_labels.CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY
 RESUME_COPY_MARKER_SUFFIX = ".omnigent-resume-copy"
 
 
+def _bridge_key(bridge_dir: Path) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(bridge_dir)))
+
+
 def _bridge_injection_lock(bridge_dir: Path) -> threading.Lock:
-    key = os.path.normcase(os.path.abspath(os.fspath(bridge_dir)))
+    key = _bridge_key(bridge_dir)
     with _INJECTION_LOCKS_GUARD:
         return _INJECTION_LOCKS.setdefault(key, threading.Lock())
 
@@ -460,8 +468,11 @@ _COMPOSER_CLEAR_MAX_ROUNDS = 3
 # Footer rows Claude Code draws under the input box (mode hints, status line).
 _SCROLLED_DRAFT_MAX_FOOTER_ROWS = 4
 # Label Claude Code 2.1.332 puts on the opening rule of a height-capped input box
-# whose draft has scrolled past its top, e.g. "─── ↑ 6 more ───".
-_SCROLLED_BOX_LABEL_RE = re.compile(r"↑ \d+ more")
+# whose draft has scrolled past its top, e.g. "─── ↑ 6 more ───", with a titled
+# session's title kept on the same rule: "─── ↑ 6 more ──── my session ─".
+_SCROLLED_BOX_LABEL_RE = re.compile(
+    rf"↑ \d+ more(?: [{_TITLED_RULE_EDGE_GLYPHS}]+ [^{_BOX_RULE_GLYPHS}]*[^\s{_BOX_RULE_GLYPHS}])?"
+)
 # How long to wait for the pasted draft to visibly land in Claude's
 # input box before sending the submit Enter. Claude Code coalesces
 # rapid stdin bursts into a paste, so an Enter sent while the TUI is
@@ -2662,24 +2673,54 @@ def read_permission_hook_config(bridge_dir: Path) -> _JsonObject:
     return payload if isinstance(payload, dict) else {}
 
 
+def permission_hook_generation(bridge_dir: Path) -> int:
+    """Current write generation of a bridge's permission-hook file.
+
+    Lock-free so the event loop never waits behind a write stuck on a hung filesystem.
+
+    :param bridge_dir: Native Claude bridge directory.
+    :returns: A counter that increases on every write of the hook file.
+    """
+    return _PERMISSION_HOOK_GENERATIONS.get(_bridge_key(bridge_dir), 0)
+
+
+def _publish_permission_hook_config(
+    bridge_dir: Path, payload: _JsonObject, *, expected_generation: int | None = None
+) -> bool:
+    """Write the hook file unless a newer write happened since *expected_generation*."""
+    key = _bridge_key(bridge_dir)
+    with _PERMISSION_HOOK_PUBLISH_LOCK:
+        generation = _PERMISSION_HOOK_GENERATIONS.get(key, 0)
+        if expected_generation is not None and generation != expected_generation:
+            return False
+        _write_json_file(bridge_dir / _PERMISSION_HOOK_FILE, payload)
+        _PERMISSION_HOOK_GENERATIONS[key] = generation + 1
+    return True
+
+
 def update_permission_hook_auth_headers(
     bridge_dir: Path,
     headers: dict[str, str],
+    *,
+    expected_generation: int | None = None,
 ) -> bool:
     """Atomically replace the permission hook's server auth headers.
 
     :param bridge_dir: Native Claude bridge directory.
     :param headers: Fresh server request headers.
+    :param expected_generation: :func:`permission_hook_generation` read when the
+        refresh began; a newer write since then wins and this update is dropped.
+        ``None`` always writes.
     :returns: ``True`` when the hook config existed and was updated.
     """
-    path = bridge_dir / _PERMISSION_HOOK_FILE
-    payload = _read_json_file(path)
+    payload = _read_json_file(bridge_dir / _PERMISSION_HOOK_FILE)
     if not payload:
         return False
     payload["ap_auth_headers"] = dict(headers)
     payload["updated_at"] = time.time()
-    _write_json_file(path, payload)
-    return True
+    return _publish_permission_hook_config(
+        bridge_dir, payload, expected_generation=expected_generation
+    )
 
 
 def build_mcp_config(bridge_dir: Path, *, python_executable: str | None = None) -> _JsonObject:
@@ -3131,8 +3172,8 @@ def build_hook_settings(
     if turn_routing:
         hooks["UserPromptSubmit"].append({"hooks": [_claude_route_turn_hook(bridge_dir, python)]})
     if ap_server_url:
-        _write_json_file(
-            bridge_dir / _PERMISSION_HOOK_FILE,
+        _publish_permission_hook_config(
+            bridge_dir,
             {
                 "ap_server_url": ap_server_url,
                 "ap_auth_headers": ap_auth_headers or {},
@@ -5572,17 +5613,16 @@ def _merge_disallowed_tools(args: list[str], extra: tuple[str, ...]) -> list[str
     return args
 
 
-# Transcript roots of sandboxed sessions. The runner, which every relay and forwarder
-# read runs in, holds them in memory; ``prepare_bridge_dir`` sets the entry before any
-# reader starts. Readers in other host processes, such as the native executor, use an
-# owner-only record the runner writes beside the bridge folders, never inside one, so
-# the sandboxed session can neither reach nor remove it. A record that exists but
-# can't be read refuses every transcript read; no record means unsandboxed.
+# Pins and launch markers live outside the child-writable bridge. A separate
+# marker preserves sandbox provenance if the pin file is lost.
 _TRANSCRIPT_ROOT_RECORD_DIR_NAME = "transcript-roots"
+_SANDBOXED_TRANSCRIPT_MARKER_DIR_NAME = "sandboxed"
 # A root that matches no path, used when a sandboxed session's record is unreadable.
 _REFUSED_TRANSCRIPT_ROOT = Path(os.sep, "\x00refused-transcript-root")
 # Records a sandboxed session whose own transcript folder is not known yet.
 REFUSE_TRANSCRIPT_READS = _REFUSED_TRANSCRIPT_ROOT
+# An observed sandbox record whose durable marker still needs confirmation.
+_UNPRESERVED_TRANSCRIPT_ROOT = Path(os.sep, "\x00unpreserved-transcript-root")
 
 
 class PinnedTranscriptRoot(Path):
@@ -5603,10 +5643,14 @@ class PinnedTranscriptRoot(Path):
         self.resolved = resolved
         self.device = device
         self.inode = inode
+        # Whether this session has logged that its root became unusable.
+        self.reported_unusable = False
 
 
 _SANDBOXED_TRANSCRIPT_ROOTS: dict[str, Path | None] = {}
 _TRANSCRIPT_ROOT_RECORDS: dict[str, tuple[tuple[int, int, int], PinnedTranscriptRoot]] = {}
+# A presence hint only: absence and ordinary-session authority are never cached.
+_TRANSCRIPT_ROOT_RECORD_FOLDERS: set[Path] = set()
 _SANDBOXED_TRANSCRIPT_ROOTS_LOCK = threading.Lock()
 _TRANSCRIPT_READ_CYCLE_ROOTS: ContextVar[Mapping[str, Path | None] | None] = ContextVar(
     "claude_transcript_read_cycle_roots", default=None
@@ -5619,6 +5663,39 @@ def _transcript_root_key(bridge_dir: Path) -> str:
 
 def _transcript_root_record(bridge_dir: Path) -> Path:
     return bridge_dir.parent / _TRANSCRIPT_ROOT_RECORD_DIR_NAME / bridge_dir.name
+
+
+def _sandboxed_transcript_marker(bridge_dir: Path) -> Path:
+    return (
+        _transcript_root_record(bridge_dir).parent
+        / _SANDBOXED_TRANSCRIPT_MARKER_DIR_NAME
+        / bridge_dir.name
+    )
+
+
+def _has_sandboxed_transcript_marker(bridge_dir: Path) -> bool | None:
+    """Return marker presence, or ``None`` when its metadata cannot be read."""
+    try:
+        os.lstat(_sandboxed_transcript_marker(bridge_dir))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    # Successful observation is provenance; a lookup error is only uncertainty.
+    key = _transcript_root_key(bridge_dir)
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        if _SANDBOXED_TRANSCRIPT_ROOTS.get(key) in (None, _UNPRESERVED_TRANSCRIPT_ROOT):
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = REFUSE_TRANSCRIPT_READS
+    return True
+
+
+def _mark_sandboxed_transcripts(bridge_dir: Path) -> None:
+    """Persist provenance before a pin; independent readers can outlive bridge cleanup."""
+    _write_json_file(_sandboxed_transcript_marker(bridge_dir), {})
+    key = _transcript_root_key(bridge_dir)
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        if _SANDBOXED_TRANSCRIPT_ROOTS.get(key) in (None, _UNPRESERVED_TRANSCRIPT_ROOT):
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = REFUSE_TRANSCRIPT_READS
 
 
 def _open_directory_chain(path: Path) -> int:
@@ -5730,11 +5807,11 @@ def _pin_transcript_root(
 
 def transcript_root_records_writable(bridge_dir: Path, write_grants: Iterable[Path]) -> bool:
     """
-    Whether any sandbox write grant reaches the folder of transcript-root records.
+    Whether a sandbox write grant reaches transcript pins or sandbox launch markers.
 
     :param bridge_dir: Bridge directory path.
     :param write_grants: The sandbox's writable folders and files, absolute.
-    :returns: ``True`` when a grant is that folder, one of its parents, or inside it.
+    :returns: ``True`` when a grant overlaps the records folder or anything below it.
     """
     records = os.path.realpath(_transcript_root_record(bridge_dir).parent)
     for grant in write_grants:
@@ -5766,19 +5843,28 @@ def set_sandboxed_transcript_root(
     :raises ValueError: When *root* is not an absolute path.
     :raises RuntimeError: When *root* is reached through a symlink outside *write_roots*,
         or is not a real directory.
+    :raises OSError: When launch metadata cannot be published or cleared safely.
     """
     if root is not None and not root.is_absolute():
         raise ValueError("a sandboxed transcript root must be absolute")
     record = _transcript_root_record(bridge_dir)
+    key = _transcript_root_key(bridge_dir)
+    # Failed preparation must not retain an earlier launch's unrestricted reads.
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        _TRANSCRIPT_ROOT_RECORDS.pop(key, None)
+        _SANDBOXED_TRANSCRIPT_ROOTS[key] = REFUSE_TRANSCRIPT_READS
     trusted: Path | None = None
     if root is None:
         record.unlink(missing_ok=True)
-    elif root == REFUSE_TRANSCRIPT_READS:
+        _sandboxed_transcript_marker(bridge_dir).unlink(missing_ok=True)
+    else:
+        _mark_sandboxed_transcripts(bridge_dir)
+    if root == REFUSE_TRANSCRIPT_READS:
         trusted = REFUSE_TRANSCRIPT_READS
         _ensure_secure_dir(record.parent)
         # A record without a root reads as one that refuses every read.
         _write_json_file(record, {})
-    else:
+    elif root is not None:
         path, resolved, device, inode = _pin_transcript_root(
             root, write_roots, masked_roots, allow_hidden
         )
@@ -5788,20 +5874,45 @@ def set_sandboxed_transcript_root(
             record, {"root": path, "resolved": resolved, "device": device, "inode": inode}
         )
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
-        _SANDBOXED_TRANSCRIPT_ROOTS[_transcript_root_key(bridge_dir)] = trusted
+        _SANDBOXED_TRANSCRIPT_ROOTS[key] = trusted
 
 
 def _read_transcript_root_record(bridge_dir: Path) -> Path | None:
-    """Read the owner-only record; ``None`` only when there is none at all."""
+    """Resolve a pin; a sandbox launch whose pin is lost refuses every read."""
     record = _transcript_root_record(bridge_dir)
+    key = _transcript_root_key(bridge_dir)
+    owner = os.getuid() if hasattr(os, "getuid") else None
+    folder = None
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        known_folder = record.parent in _TRANSCRIPT_ROOT_RECORD_FOLDERS
     try:
+        if not known_folder:
+            # One failed probe proves neither the pin nor its nested marker exists.
+            folder = os.lstat(record.parent)
+            if (
+                not stat.S_ISDIR(folder.st_mode)
+                or (owner is not None and folder.st_uid != owner)
+                or stat.S_IMODE(folder.st_mode) & 0o077
+            ):
+                return _REFUSED_TRANSCRIPT_ROOT
+            with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+                _TRANSCRIPT_ROOT_RECORD_FOLDERS.add(record.parent)
         status = os.lstat(record)
-        folder = os.lstat(record.parent)
+        if folder is None:
+            folder = os.lstat(record.parent)
     except FileNotFoundError:
+        with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+            known_root = _SANDBOXED_TRANSCRIPT_ROOTS.get(key)
+            had_pin = key in _TRANSCRIPT_ROOT_RECORDS
+        if known_root is not None or had_pin:
+            return _REFUSED_TRANSCRIPT_ROOT
+        if (known_folder or folder is not None) and _has_sandboxed_transcript_marker(
+            bridge_dir
+        ) is not False:
+            return _REFUSED_TRANSCRIPT_ROOT
         return None
     except OSError:
         return _REFUSED_TRANSCRIPT_ROOT
-    owner = os.getuid() if hasattr(os, "getuid") else None
     if (
         not stat.S_ISREG(status.st_mode)
         or not stat.S_ISDIR(folder.st_mode)
@@ -5810,12 +5921,30 @@ def _read_transcript_root_record(bridge_dir: Path) -> Path | None:
         or stat.S_IMODE(folder.st_mode) & 0o077
     ):
         return _REFUSED_TRANSCRIPT_ROOT
+    # Preserve evidence from older launchers before serving their first read.
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        known_root = _SANDBOXED_TRANSCRIPT_ROOTS.get(key)
+        known = (
+            known_root is not None and known_root != _UNPRESERVED_TRANSCRIPT_ROOT
+        ) or key in _TRANSCRIPT_ROOT_RECORDS
+        # A trusted record remains sandbox evidence even if its contents refuse reads.
+        if known_root is None:
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = _UNPRESERVED_TRANSCRIPT_ROOT
+    if not known:
+        marker = _has_sandboxed_transcript_marker(bridge_dir)
+        if marker is None:
+            return _REFUSED_TRANSCRIPT_ROOT
+        if not marker:
+            try:
+                _mark_sandboxed_transcripts(bridge_dir)
+            except (OSError, RuntimeError):
+                return _REFUSED_TRANSCRIPT_ROOT
     identity = (status.st_ino, status.st_mtime_ns, status.st_size)
-    key = _transcript_root_key(bridge_dir)
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
         cached = _TRANSCRIPT_ROOT_RECORDS.get(key)
-    if cached is not None and cached[0] == identity:
-        return cached[1]
+        if cached is not None and cached[0] == identity:
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = cached[1]
+            return cached[1]
     try:
         data = _read_json_file(record)
     except (OSError, ValueError):
@@ -5836,14 +5965,22 @@ def _read_transcript_root_record(bridge_dir: Path) -> Path | None:
     pinned = PinnedTranscriptRoot(raw, resolved=resolved, device=device, inode=inode)
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
         _TRANSCRIPT_ROOT_RECORDS[key] = (identity, pinned)
+        _SANDBOXED_TRANSCRIPT_ROOTS[key] = pinned
     return pinned
 
 
 @contextlib.contextmanager
 def transcript_read_cycle(bridge_dir: Path) -> Iterator[None]:
-    """Share one trusted root snapshot with this cycle's readers and child scans."""
+    """Refresh the durable pin once, then share it with this cycle's readers and scans."""
     key = _transcript_root_key(bridge_dir)
-    root = sandboxed_transcript_root(bridge_dir)
+    root = _read_transcript_root_record(bridge_dir)
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        # Refresh known provenance without turning transient errors into provenance.
+        if root is not None and _SANDBOXED_TRANSCRIPT_ROOTS.get(key) not in (
+            None,
+            _UNPRESERVED_TRANSCRIPT_ROOT,
+        ):
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = root
     token = _TRANSCRIPT_READ_CYCLE_ROOTS.set(
         {**(_TRANSCRIPT_READ_CYCLE_ROOTS.get() or {}), key: root}
     )
@@ -5867,8 +6004,10 @@ def sandboxed_transcript_root(bridge_dir: Path) -> Path | None:
     if cycle_roots is not None and key in cycle_roots:
         return cycle_roots[key]
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
-        if key in _SANDBOXED_TRANSCRIPT_ROOTS:
-            return _SANDBOXED_TRANSCRIPT_ROOTS[key]
+        root = _SANDBOXED_TRANSCRIPT_ROOTS.get(key)
+        if root is not None:
+            return root
+    # Another process can reuse a prepared ordinary bridge for a sandbox launch.
     return _read_transcript_root_record(bridge_dir)
 
 
@@ -5882,6 +6021,32 @@ def _pinned_root(root: Path) -> tuple[str, str, int, int] | None:
     ):
         return None
     return os.path.normpath(str(root)), root.resolved, root.device, root.inode
+
+
+def _report_unusable_root(root: Path | None) -> None:
+    """After a refused read, warn once per session if its pinned root itself is unusable."""
+    if not isinstance(root, PinnedTranscriptRoot) or root.reported_unusable:
+        return
+    pin = _pinned_root(root)
+    if pin is None:
+        return
+    _trusted, resolved, device, inode = pin
+    try:
+        descriptor = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            anchor = os.fstat(descriptor)
+        finally:
+            os.close(descriptor)
+        if (anchor.st_dev, anchor.st_ino) == (device, inode):
+            return
+    except OSError:
+        pass
+    root.reported_unusable = True
+    _logger.warning(
+        "Sandboxed Claude transcript root %s is gone, replaced or unreadable; this session's "
+        "transcript is not delivered until it is relaunched",
+        root,
+    )
 
 
 def _under(path: str, base: str) -> bool:
@@ -5979,6 +6144,22 @@ def open_transcript(path: str | Path, root: Path | None) -> BinaryIO:
         os.close(descriptor)
         raise
     return os.fdopen(descriptor, "rb")
+
+
+def stat_transcript(path: str | Path, root: Path | None) -> os.stat_result:
+    """
+    Stat a transcript, on a handle :func:`open_transcript` confined when *root* is set.
+
+    :param path: Transcript path to stat.
+    :param root: The session's recorded root, or ``None`` when unsandboxed, which stats
+        the path as before.
+    :returns: The file's status.
+    :raises OSError: As ``os.stat`` raises, or as :func:`open_transcript` refuses the path.
+    """
+    if root is None:
+        return os.stat(path)
+    with open_transcript(path, root) as handle:
+        return os.fstat(handle.fileno())
 
 
 def open_transcript_directory(directory: str | Path, root: Path) -> int:
@@ -7751,6 +7932,7 @@ def _read_complete_jsonl_records(
                     )
                 )
     except FileNotFoundError as exc:
+        _report_unusable_root(transcript_root)
         return _JsonlReadResult(
             line_cursor=start_line,
             byte_offset=byte_offset,
@@ -7761,6 +7943,7 @@ def _read_complete_jsonl_records(
         if transcript_root is None:
             raise
         # A confined read that fails for any reason reads as missing.
+        _report_unusable_root(transcript_root)
         return _JsonlReadResult(
             line_cursor=start_line, byte_offset=byte_offset, records=[], os_error=exc
         )
@@ -11000,9 +11183,13 @@ def _box_rule_start(line: str) -> int | None:
         if start != 1 or trail > _OVERFLOWED_LABEL_MAX_TRAIL:
             return None
         label, start = f" {label}", 0
+    # A scrolled box's count and the session title share one rule, split by a run of glyphs.
+    padded = label.startswith(" ") and label.endswith(" ")
+    if lead >= 1 and padded and _SCROLLED_BOX_LABEL_RE.fullmatch(label.strip()):
+        return start
     if any(ch in _BOX_RULE_CHARS for ch in label):
         return None
-    if label.startswith(" ") and label.endswith(" ") and label.strip():
+    if padded and label.strip():
         return start
     return None
 

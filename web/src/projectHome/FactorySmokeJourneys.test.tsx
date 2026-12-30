@@ -276,6 +276,8 @@ function serve({
     refuseEdit: false,
     editGate: null as Promise<void> | null,
     commentGate: null as Promise<void> | null,
+    commentResponseGate: null as Promise<void> | null,
+    commentLabels: null as Ticket["labels"] | null,
     refuseComment: false,
     shareGate: null as Promise<void> | null,
     refuseShare: false,
@@ -595,7 +597,21 @@ function serve({
       state.events.push(entry);
       state.ticket.last_position = entry.position;
       state.ticket.comment_count += 1;
-      return json({ ticket: state.ticket, comment: entry });
+      state.ticket.latest_update = body.text;
+      state.ticket.updated_at += 1;
+      if (state.commentLabels) {
+        state.ticket.labels = state.commentLabels;
+        const position = state.events.length;
+        state.events.push({
+          ...comment(position, ""),
+          kind: "updated",
+          payload: { changes: { labels: state.commentLabels } },
+        });
+        state.ticket.last_position = position;
+      }
+      const response = json({ ticket: state.ticket, comment: entry });
+      if (state.commentResponseGate) await state.commentResponseGate;
+      return response;
     }
     if (path === `${TICKET}/seen`) {
       state.seen = body.position;
@@ -2640,6 +2656,357 @@ it("opens a ticket, edits it, mentions a role and attaches a pull request", asyn
   mount(<TicketView />);
   expect(await screen.findByRole("heading", { name: "Fix the redirect loop" })).toBeVisible();
   expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("");
+});
+
+/** A posted comment refreshes activity and enriched board cards without rereading unchanged sections. */
+it("applies the comment response while keeping activity and the open board current", async () => {
+  const server = serve();
+  await resolveIdentity();
+  const view = mount(
+    <Routes>
+      <Route path="/projects/:projectName" element={<BoardView />} />
+    </Routes>,
+  );
+  await screen.findByText("Initial report");
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  await waitFor(() => expect(server.seen).toBe(0));
+  server.requests.length = 0;
+
+  fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+    target: { value: "Checked the redirect" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+  await waitFor(() =>
+    expect(document.querySelector('[data-ticket-event-position="1"]')).toHaveTextContent(
+      "Checked the redirect",
+    ),
+  );
+  await waitFor(() => expect(server.seen).toBe(1));
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("");
+  expect(screen.getByTestId("factory-card-comments")).toHaveTextContent("1 comment");
+  expect(screen.getByTestId("factory-card-comments")).not.toHaveAttribute("data-unread");
+  expect(view.client.getQueryData(factoryKeys.ticket(PROJECT_ID, TICKET_ID))).toMatchObject({
+    comment_count: 1,
+    last_position: 1,
+    latest_update: "Checked the redirect",
+    updated_at: 1_700_000_101,
+  });
+  expect(server.requests.toSorted()).toEqual(
+    [
+      `POST ${TICKET}/comments`,
+      `POST ${TICKET}/seen`,
+      `GET ${TICKET}/events`,
+      `GET ${TICKET}/sign-offs`,
+      `GET ${PROJECT}/tickets/summary`,
+      ...STAGES.flatMap(() => [`GET ${PROJECT}/tickets`, `GET ${PROJECT}/read-state`]),
+    ].toSorted(),
+  );
+});
+
+/** Cancelling an older detail read preserves the comment's labels without a redundant re-read. */
+it("keeps the comment response when an older ticket read is cancelled", async () => {
+  const server = serve();
+  server.ticket.labels = [{ key: "review", value: "pending" }];
+  server.commentLabels = [{ key: "review", value: "settled" }];
+  await resolveIdentity();
+  const view = mount(<TicketView />);
+  await screen.findByText("Initial report");
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  expect(screen.getByTestId("factory-ticket-labels")).toHaveTextContent("review: pending");
+  let release!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const pending = view.client.refetchQueries({
+    queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID),
+    exact: true,
+  });
+  try {
+    await waitFor(() => expect(server.ticketReadGate).toBeNull());
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+      target: { value: "The new update wins" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await screen.findByText("The new update wins");
+    await waitFor(() =>
+      expect(screen.getByTestId("factory-ticket-labels")).toHaveTextContent("review: settled"),
+    );
+  } finally {
+    await act(async () => {
+      release();
+      await pending;
+    });
+  }
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  expect(view.client.getQueryData(factoryKeys.ticket(PROJECT_ID, TICKET_ID))).toMatchObject({
+    last_position: 2,
+    comment_count: 1,
+    latest_update: "The new update wins",
+  });
+  expect(document.querySelector('[data-ticket-event-position="1"]')).toHaveTextContent(
+    "The new update wins",
+  );
+  expect(screen.getByTestId("factory-ticket-labels")).toHaveTextContent("review: settled");
+  expect(screen.getByTestId("factory-ticket-labels")).not.toHaveTextContent("review: pending");
+  expect(server.requests.filter((request) => request === `GET ${TICKET}`)).toHaveLength(2);
+});
+
+/** A comment landing before a reopened reader's first detail must restart its cancelled read. */
+it("leaves loading when the comment response arrives before any detail is cached", async () => {
+  const server = serve();
+  await resolveIdentity();
+  function ToggleTicket() {
+    const [open, setOpen] = useState(true);
+    return (
+      <>
+        <button type="button" onClick={() => setOpen(!open)}>
+          {open ? "Hide ticket" : "Show ticket"}
+        </button>
+        {open && <TicketView />}
+      </>
+    );
+  }
+  const view = mount(<ToggleTicket />);
+  const queryKey = factoryKeys.ticket(PROJECT_ID, TICKET_ID);
+  await screen.findByText("Initial report");
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  let releaseComment!: () => void;
+  server.commentResponseGate = new Promise<void>((resolve) => {
+    releaseComment = resolve;
+  });
+  let releaseDetail!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    releaseDetail = resolve;
+  });
+  try {
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+      target: { value: "Checked while reconnecting" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(server.ticket.last_position).toBe(1));
+    fireEvent.click(screen.getByRole("button", { name: "Hide ticket" }));
+    // Model detail garbage collection while the pending comment survives closing the panel.
+    view.client.removeQueries({ queryKey, exact: true });
+    fireEvent.click(screen.getByRole("button", { name: "Show ticket" }));
+    await waitFor(() => expect(server.ticketReadGate).toBeNull());
+    expect(view.client.getQueryData(queryKey)).toBeUndefined();
+    expect(screen.getByLabelText("Loading ticket")).toBeVisible();
+    await act(async () => releaseComment());
+    await waitFor(() => expect(view.client.isMutating()).toBe(0));
+    await act(async () => releaseDetail());
+    expect(await screen.findByRole("region", { name: server.ticket.title })).toBeVisible();
+    expect(await screen.findByText("Checked while reconnecting")).toBeVisible();
+    expect(screen.queryByLabelText("Loading ticket")).toBeNull();
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(server.requests.filter((request) => request === `GET ${TICKET}`)).toHaveLength(3);
+  } finally {
+    await act(async () => {
+      releaseComment();
+      releaseDetail();
+    });
+  }
+});
+
+/** A delayed comment response must not strand detail behind activity that already saw a newer edit. */
+it("rereads a newer label change when the comment response cancels its detail read", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const server = serve();
+  // Detail freshness must not depend on an independent section being available.
+  server.sectionStatuses[`${TICKET}/sign-offs`] = 403;
+  await resolveIdentity();
+  const view = mount(<TicketView />);
+  await screen.findByText("Initial report");
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  let releaseComment!: () => void;
+  server.commentResponseGate = new Promise<void>((resolve) => {
+    releaseComment = resolve;
+  });
+  let releaseDetail!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    releaseDetail = resolve;
+  });
+  try {
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+      target: { value: "Checking the redirect" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(server.ticket.last_position).toBe(1));
+    server.ticket.labels = [{ key: "review", value: "ready" }];
+    server.ticket.last_position = 2;
+    server.events.push({
+      ...comment(2, ""),
+      kind: "updated",
+      session_id: "lead-session",
+      payload: { changes: { labels: server.ticket.labels } },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[data-ticket-event-position="2"]')).toHaveTextContent(
+        "review: ready",
+      ),
+    );
+    await waitFor(() => expect(server.ticketReadGate).toBeNull());
+    expect(
+      view.client.isFetching({
+        queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID),
+        exact: true,
+      }),
+    ).toBe(1);
+    expect(screen.getByTestId("factory-ticket-labels")).not.toHaveTextContent("review: ready");
+    releaseComment();
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue(""));
+    await waitFor(() =>
+      expect(screen.getByTestId("factory-ticket-labels")).toHaveTextContent("review: ready"),
+    );
+  } finally {
+    await act(async () => {
+      releaseComment();
+      releaseDetail();
+    });
+  }
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  expect(screen.getByTestId("factory-ticket-labels")).toHaveTextContent("review: ready");
+  expect(server.requests.filter((request) => request === `GET ${TICKET}`)).toHaveLength(3);
+});
+
+/** Cancelling a detail retry paused in a hidden tab must still recover the newer labels. */
+it("rereads a newer label change when the comment response cancels a paused detail retry", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const server = serve();
+  server.sectionStatuses[`${TICKET}/sign-offs`] = 403;
+  await resolveIdentity();
+  const view = mount(<TicketView />, undefined, undefined, {
+    retry: 1,
+    retryDelay: 0,
+    refetchOnWindowFocus: false,
+  });
+  const queryKey = factoryKeys.ticket(PROJECT_ID, TICKET_ID);
+  await screen.findByText("Initial report");
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  let releaseComment!: () => void;
+  server.commentResponseGate = new Promise<void>((resolve) => {
+    releaseComment = resolve;
+  });
+  let releaseDetail!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    releaseDetail = resolve;
+  });
+  try {
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+      target: { value: "Checking the redirect" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(server.ticket.last_position).toBe(1));
+    server.ticket.labels = [{ key: "review", value: "ready" }];
+    server.ticket.last_position = 2;
+    server.events.push({
+      ...comment(2, ""),
+      kind: "updated",
+      session_id: "lead-session",
+      payload: { changes: { labels: server.ticket.labels } },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[data-ticket-event-position="2"]')).toHaveTextContent(
+        "review: ready",
+      ),
+    );
+    await waitFor(() => expect(server.ticketReadGate).toBeNull());
+    await act(async () => {
+      focusManager.setFocused(false);
+      server.ticketStatus = 503;
+      releaseDetail();
+    });
+    await waitFor(() => expect(view.client.getQueryState(queryKey)?.fetchStatus).toBe("paused"));
+    expect(screen.getByTestId("factory-ticket-labels")).not.toHaveTextContent("review: ready");
+    server.ticketStatus = null;
+    releaseComment();
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue(""));
+    await waitFor(() =>
+      expect(screen.getByTestId("factory-ticket-labels")).toHaveTextContent("review: ready"),
+    );
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(server.requests.filter((request) => request === `GET ${TICKET}`)).toHaveLength(3);
+  } finally {
+    await act(async () => {
+      releaseComment();
+      releaseDetail();
+      focusManager.setFocused(undefined);
+    });
+  }
+});
+
+/** A failed catch-up must recover newer labels when the delayed comment response arrives. */
+it("rereads a newer label change after the detail read exhausts its retries", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const server = serve();
+  server.sectionStatuses[`${TICKET}/sign-offs`] = 403;
+  await resolveIdentity();
+  const view = mount(<TicketView />, undefined, undefined, {
+    retry: 3,
+    refetchOnWindowFocus: false,
+  });
+  const queryKey = factoryKeys.ticket(PROJECT_ID, TICKET_ID);
+  await screen.findByText("Initial report");
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  let releaseComment!: () => void;
+  server.commentResponseGate = new Promise<void>((resolve) => {
+    releaseComment = resolve;
+  });
+  try {
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+      target: { value: "Checking the redirect" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(server.ticket.last_position).toBe(1));
+    server.ticket.labels = [{ key: "review", value: "ready" }];
+    server.ticket.last_position = 2;
+    server.events.push({
+      ...comment(2, ""),
+      kind: "updated",
+      session_id: "lead-session",
+      payload: { changes: { labels: server.ticket.labels } },
+    });
+    server.ticketStatus = 503;
+    await waitFor(
+      async () => {
+        await act(() => vi.advanceTimersByTimeAsync(100));
+        expect(document.querySelector('[data-ticket-event-position="2"]')).toHaveTextContent(
+          "review: ready",
+        );
+      },
+      { timeout: 10_000 },
+    );
+    await waitFor(
+      async () => {
+        await act(() => vi.advanceTimersByTimeAsync(100));
+        expect(view.client.getQueryState(queryKey)).toMatchObject({
+          fetchStatus: "idle",
+          status: "error",
+          error: expect.objectContaining({ status: 503 }),
+          data: expect.objectContaining({ last_position: 0 }),
+        });
+      },
+      { timeout: 10_000 },
+    );
+    expect(server.requests.filter((request) => request === `GET ${TICKET}`)).toHaveLength(5);
+    expect(screen.getByTestId("factory-ticket-labels")).not.toHaveTextContent("review: ready");
+    server.ticketStatus = null;
+    releaseComment();
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue(""));
+    await waitFor(() =>
+      expect(screen.getByTestId("factory-ticket-labels")).toHaveTextContent("review: ready"),
+    );
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(server.requests.filter((request) => request === `GET ${TICKET}`)).toHaveLength(6);
+  } finally {
+    await act(async () => releaseComment());
+  }
 });
 
 it.each([

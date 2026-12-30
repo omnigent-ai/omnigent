@@ -34,12 +34,12 @@ describe("project home navigation", () => {
     expect(new URLSearchParams(search).get(PROJECT_PANEL_SESSION_PARAM)).toBe("a b/c&d");
   });
 
-  it("opens a team session panel on the board and closes conflicting side surfaces", () => {
+  it("opens a team session panel beside the view and closes conflicting side surfaces", () => {
     const search = new URLSearchParams(
-      "tab=summary&ticket=t1&chat=s1&event=3&tool=team&owner=owner%40example.com",
+      "tab=rules&ticket=t1&chat=s1&event=3&tool=team&owner=owner%40example.com",
     );
     expect(projectBoardSessionPanelSearch(search, "agent/1")).toBe(
-      "owner=owner%40example.com&session=agent%2F1",
+      "tab=rules&owner=owner%40example.com&session=agent%2F1",
     );
   });
 

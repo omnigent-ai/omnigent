@@ -1334,6 +1334,38 @@ def test_permission_request_hook_moves_unforwarded_question_to_chat_text(
     ], "a lost question poll keeps retrying only while the server holds its answer"
 
 
+def test_permission_request_hook_leaves_a_question_settled_in_the_terminal_to_claude(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """
+    An empty 200 flagged as resolved elsewhere means the terminal answered first.
+
+    Claude has already moved past that question, so the hook gives no decision
+    instead of the "could not show this question" denial a timeout gets.
+    """
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
+
+    def _settled_in_terminal(*_args: object, **_kwargs: object) -> httpx.Response:
+        return httpx.Response(200, headers={"X-Omnigent-Elicitation-Resolved-Elsewhere": "1"})
+
+    monkeypatch.setattr(claude_native_hook, "_post_hook_with_reattach", _settled_in_terminal)
+    bridge_dir = _prepare_permission_bridge(tmp_path, "conv_ask_terminal")
+    payload = {
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "AskUserQuestion",
+        "tool_input": {"questions": [{"question": "Which fix?", "options": []}]},
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+
+    exit_code = claude_native_hook.main(["permission-request", "--bridge-dir", str(bridge_dir)])
+
+    assert exit_code == 0
+    assert capsys.readouterr().out == ""
+
+
 @pytest.mark.parametrize("empty_response", [False, True], ids=["transport-failed", "timed-out"])
 def test_permission_request_hook_leaves_other_unforwarded_tools_to_the_terminal(
     tmp_path: Path,
