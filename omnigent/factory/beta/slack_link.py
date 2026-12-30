@@ -548,13 +548,12 @@ async def check_manager_host(
     task_id = binding.get("manager_task_id") if binding else None
     tasks = factory.slack_manager_tasks()
     task = await asyncio.to_thread(tasks.get, task_id) if task_id and tasks else None
-    if task is not None and not owns_scheduled_task(
-        task, scheduled_task_owner_id(caller.project.user_id), include_deleted=True
-    ):
+    owner = scheduled_task_owner_id(connection_owner(caller.project))
+    if task is not None and not owns_scheduled_task(task, owner, include_deleted=True):
         raise OmnigentError("The watcher changed; retry", code=ErrorCode.CONFLICT)
     host_id = task.host_id if task is not None else None
     placement = await check(
-        scheduled_task_owner_id(caller.user_id),
+        owner,
         host_id,
         caller.project.id,
         task.execution_target if task is not None else "connected_host",

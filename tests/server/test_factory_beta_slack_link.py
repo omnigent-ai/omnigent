@@ -770,7 +770,7 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(
     assert await available() is True
     linked = await _link(client, project)
     assert linked.status_code == 200, linked.text
-    # Fire stays owner-only, so a team-host pin needs repair.
+    # Preparing the session checks the team-host pin as fire does, owner-only, so it needs Repair.
     reason = f"connected host {team_host!r} is not owned by the scheduled task owner"
     found = linked.json()
     assert (found["manager_state"], found["manager_reason"]) == ("needs_repair", reason)
