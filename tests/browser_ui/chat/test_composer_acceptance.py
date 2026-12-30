@@ -9,6 +9,7 @@ import pytest
 from playwright.sync_api import Page, expect
 
 from tests._helpers.workspace_geometry import workspace_bar_needs_collapse
+from tests.browser_ui.chat._geometry_helpers import PHONE, box, open_live
 from tests.browser_ui.chat.session_contract import ChatSessionContract
 
 _MONITOR_TASK = {
@@ -424,6 +425,34 @@ def test_long_model_and_permission_remain_single_row(
     page.get_by_test_id("composer-agent-edit").click()
     expect(page.get_by_role("menuitemcheckbox", name=display_name, exact=True)).to_be_visible()
     assert all(results.values()), results
+
+
+@pytest.mark.browser_context_args(has_touch=True, is_mobile=True)
+def test_dismissing_add_over_send_requires_a_separate_tap_to_submit(
+    page: Page, chat_session_contract: ChatSessionContract
+) -> None:
+    chat = chat_session_contract
+    open_live(page, chat, PHONE)
+    composer = page.get_by_label("Message the agent")
+    composer.fill("Keep this draft")
+    bounds = box(page.get_by_role("button", name="Send", exact=True))
+    send_center = (bounds["x"] + bounds["width"] / 2, bounds["y"] + bounds["height"] / 2)
+    add = page.get_by_test_id("composer-attach")
+    add.tap()
+    menu = page.get_by_role("menu", name="Add", exact=True)
+    expect(menu).to_be_visible()
+
+    page.touchscreen.tap(*send_center)
+    expect(add).to_have_attribute("aria-expanded", "false")
+    expect(composer).to_have_value("Keep this draft")
+    assert chat.event_posts == []
+
+    page.touchscreen.tap(*send_center)
+    expect(menu).to_be_hidden()
+    expect(composer).to_have_value("")
+    bubble = page.get_by_test_id("message-bubble").filter(has_text="Keep this draft")
+    expect(bubble).to_have_count(1)
+    assert [post["body"]["type"] for post in chat.event_posts] == ["message"]
 
 
 def test_prompt_history_preserves_drafts_during_real_arrow_navigation(
