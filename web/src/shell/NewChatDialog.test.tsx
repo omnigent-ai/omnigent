@@ -12251,6 +12251,62 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
     expect(authenticatedFetchMock).not.toHaveBeenCalled();
   });
 
+  it("gates an Agent SDK override and submit on the provider's declared harnesses", async () => {
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("a3", "polly", { display_name: "Polly", harness: "claude-sdk" }),
+    ]);
+    authenticatedFetchMock.mockResolvedValue(new Response(JSON.stringify({ id: "conv_gated" })));
+    renderLanding({
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "agent_sandbox",
+      sandbox_providers: ["agent_sandbox"],
+      sandbox_provider_harnesses: { agent_sandbox: ["claude-native", "claude-sdk"] },
+    });
+    // Choose the Codex override on the host, then move to a sandbox whose provider ships the
+    // agent's own claude-sdk harness but not Codex, so only the override can block it. The
+    // managed default is the sandbox, so switch to the connected host first.
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-host-chip").getAttribute("aria-label")).toContain(
+        "Sandbox",
+      ),
+    );
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-host-host_1"));
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("new-chat-landing-host-chip").getAttribute("aria-label"),
+      ).not.toContain("Sandbox"),
+    );
+    selectAgent("a3");
+    openAgentConfig("a3");
+    pickSelectOption("new-chat-landing-config-harness", "Codex");
+    saveConfig();
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("Codex");
+    await selectSandbox();
+
+    openAgentConfig("a3");
+    const codex = screen.getByTestId("new-chat-landing-harness-codex");
+    expect(codex).toHaveAttribute("data-disabled");
+    expect(codex).toHaveTextContent("Not installed");
+    expect(codex).toHaveAttribute(
+      "title",
+      "Codex isn't installed on this sandbox. Choose another harness.",
+    );
+    closeMenu();
+
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "build it" },
+    });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled());
+    expect(
+      screen.getByText("Codex isn't installed on this sandbox. Choose another harness."),
+    ).toBeVisible();
+    fireEvent.submit(screen.getByTestId("new-chat-landing-composer"));
+    await act(async () => {});
+    expect(authenticatedFetchMock.mock.calls.some(([url]) => url === "/v1/sessions")).toBe(false);
+  });
+
   it("lets a selected profile's own harness list win over the provider's", async () => {
     vi.mocked(fetchSandboxProfiles).mockResolvedValue({
       profiles: [
