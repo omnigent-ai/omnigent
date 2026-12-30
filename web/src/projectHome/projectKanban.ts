@@ -59,6 +59,37 @@ function nestedFamilyHeadLabel(
     : family.representative_title || null;
 }
 
+/**
+ * A family's lane: its most urgent member's, except that a nested failure older
+ * than the family's latest activity doesn't count. `counted` lists the nested
+ * members that do count, with their lanes.
+ */
+function familyLane(
+  members: readonly Conversation[],
+  columnOf: (row: Conversation) => StatusBucket,
+): {
+  column: StatusBucket;
+  headColumn: StatusBucket;
+  counted: { member: Conversation; bucket: StatusBucket }[];
+} {
+  const [head, ...nested] = members;
+  const headColumn = columnOf(head);
+  const counted = nested.flatMap((member) => {
+    const bucket = columnOf(member);
+    return bucket === "Needs attention" && isStaleNestedFailure(member, members)
+      ? []
+      : [{ member, bucket }];
+  });
+  const column =
+    STATUS_BUCKETS[
+      Math.min(
+        STATUS_BUCKETS.indexOf(headColumn),
+        ...counted.map(({ bucket }) => STATUS_BUCKETS.indexOf(bucket)),
+      )
+    ];
+  return { column, headColumn, counted };
+}
+
 /** The board's left-to-right lanes, so a finished turn moves right into Unread beside Done. */
 export const KANBAN_COLUMNS: readonly StatusBucket[] = [
   "Draft",
@@ -117,21 +148,8 @@ export function kanbanColumns(
     if (placed.has(row.id)) continue;
     const members = row.family ? families.get(row.family.id)! : [row];
     for (const member of members) placed.add(member.id);
-    const [head, ...nested] = members;
-    const headColumn = columnOf(head);
-    const counted = nested.flatMap((member) => {
-      const bucket = columnOf(member);
-      return bucket === "Needs attention" && isStaleNestedFailure(member, members)
-        ? []
-        : [{ member, bucket }];
-    });
-    const column =
-      STATUS_BUCKETS[
-        Math.min(
-          STATUS_BUCKETS.indexOf(headColumn),
-          ...counted.map(({ bucket }) => STATUS_BUCKETS.indexOf(bucket)),
-        )
-      ];
+    const head = members[0];
+    const { column, headColumn, counted } = familyLane(members, columnOf);
     const attentionMembers =
       headColumn === "Needs attention"
         ? []
@@ -270,9 +288,10 @@ export function releasedKanbanPlacements(
 
 /**
  * The placements after moving the card to `target`, once the drop's read change
- * has applied: each member whose live lane isn't `target` is held there, and the
- * others drop any placement, so a card moved back to its live lane follows it again.
- * Every member follows the head's read state, so reading the head releases the card.
+ * has applied. A card moved back to its live lane drops every member's placement,
+ * so it follows that lane again; otherwise each member whose own live lane isn't
+ * `target` is held there. Every member follows the head's read state, so reading
+ * the head releases the card.
  */
 export function placeKanbanCard(
   placements: ProjectKanbanPlacements,
@@ -286,6 +305,7 @@ export function placeKanbanCard(
     placements,
     card.members.map((member) => member.id),
   );
+  if (familyLane(card.members, liveColumnOf).column === target) return next;
   const readStateOf = card.conversation.id;
   const unread = isUnread(readStateOf);
   for (const member of card.members) {

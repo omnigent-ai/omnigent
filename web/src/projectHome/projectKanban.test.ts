@@ -4,6 +4,7 @@ import {
   DEFAULT_AUTOMATION_PROJECT,
   SCHEDULED_TASK_LAUNCH_LABEL_KEY,
 } from "@/lib/automationSessions";
+import type { ProjectKanbanPlacements } from "@/lib/projectKanbanPreferences";
 import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import { statusBucket, type StatusBucket } from "@/shell/sidebarNav";
 import {
@@ -414,6 +415,32 @@ describe("project kanban", () => {
       expect(Object.keys(placeKanbanCard({}, card, "Done", liveColumnOf, notFlagged, 5))).toEqual([
         "nested",
       ]);
+      // Moved away and back to the family's live lane, no member keeps a placement,
+      // so the card follows the nested session when it later succeeds.
+      const boardCard = (rows: Conversation[], held: ProjectKanbanPlacements) =>
+        [
+          ...kanbanColumns(rows, (c) => placedKanbanColumn(c, liveColumnOf(c), held, notFlagged)),
+        ].flatMap(([, cards]) => cards)[0];
+      const away = placeKanbanCard(
+        {},
+        boardCard([head, nested], {}),
+        "Done",
+        liveColumnOf,
+        notFlagged,
+        5,
+      );
+      expect(boardCard([head, nested], away).column).toBe("Done");
+      const back = placeKanbanCard(
+        away,
+        boardCard([head, nested], away),
+        "Needs attention",
+        liveColumnOf,
+        notFlagged,
+        6,
+      );
+      expect(back).toEqual({});
+      const succeeded = { ...nested, status: "idle", updated_at: 20, labels: {} } as Conversation;
+      expect(boardCard([head, succeeded], back).column).toBe("Done");
     });
 
     it("never shows a muted session in Unread on its own card", () => {
