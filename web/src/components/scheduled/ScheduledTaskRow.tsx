@@ -60,7 +60,7 @@ import { automationOwnerName, isSharedWithViewer, OWNER_ONLY_REASONS } from "./o
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { automationTaskFacts, FactoryWatcherProvider } from "@/hooks/useFactoryWatcher";
 import { isCommandListed } from "@/store/paletteCommands";
-import type { ScheduledTask } from "@/lib/scheduledTasksApi";
+import { lastRunSkippedForOfflineHost, type ScheduledTask } from "@/lib/scheduledTasksApi";
 
 import {
   automationDetailActions,
@@ -68,7 +68,11 @@ import {
   automationOwnerAction,
   type AutomationDetailActionId,
 } from "./automationDetailActions";
-import { FactoryWatcherAction } from "./FactoryWatcherAction";
+import {
+  FactoryWatcherAction,
+  FactoryWatcherLink,
+  MANAGE_IN_CONNECTIONS,
+} from "./FactoryWatcherAction";
 
 export function ScheduledTaskRow(props: ComponentProps<typeof ScheduledTaskRowContent>) {
   return (
@@ -119,6 +123,7 @@ function ScheduledTaskRowContent({
   const [menuOpen, setMenuOpen] = useState(false);
   const failureLabelId = useId();
   const failed = task.lastRunStatus === "failed";
+  const hostOffline = lastRunSkippedForOfflineHost(task);
   const paused = task.state === "paused";
   const readOnly = isSharedWithViewer(task);
   // Subtitle: the schedule summary, plus the SERVER's next-run time when armed
@@ -158,6 +163,15 @@ function ScheduledTaskRowContent({
             data-testid="task-failed-warning"
           >
             <TriangleAlertIcon className="size-4" aria-hidden="true" />
+          </span>
+        )}
+        {hostOffline && (
+          <span
+            data-testid="task-host-offline-label"
+            title="The last run was skipped because the host was offline"
+            className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+          >
+            Host offline
           </span>
         )}
         {paused && (
@@ -262,14 +276,9 @@ function ScheduledTaskRowContent({
               <MoreHorizontalIcon className="size-4" />
             </Button>
           </DropdownMenuTrigger>
-          {/* The menu content portals to the body, so a click inside it can't
-            bubble to the card; guard anyway for the rare non-portalled path and
-            to keep item selection from triggering navigation. */}
-          <DropdownMenuContent
-            align="end"
-            onClick={(e) => e.stopPropagation()}
-            onPointerDown={(e) => e.stopPropagation()}
-          >
+          {/* Let pointerdown reach Radix's outside-click check; stop portalled clicks
+            from bubbling to the card and opening the task. */}
+          <DropdownMenuContent align="end" onClick={(e) => e.stopPropagation()}>
             <TaskMenuItems Item={DropdownMenuItem} {...menuItemProps} />
           </DropdownMenuContent>
         </DropdownMenu>
@@ -281,14 +290,17 @@ function ScheduledTaskRowContent({
   if (hideActions) return card;
   return (
     <ContextMenu>
-      <ContextMenuTrigger asChild disabled={busy}>
+      <ContextMenuTrigger
+        asChild
+        disabled={busy}
+        onPointerDown={(event) => {
+          // A touch held in the portalled dropdown must not open the row context menu.
+          if (!event.currentTarget.contains(event.target as Node)) event.preventDefault();
+        }}
+      >
         {card}
       </ContextMenuTrigger>
-      <ContextMenuContent
-        className="min-w-40"
-        onClick={(e) => e.stopPropagation()}
-        onPointerDown={(e) => e.stopPropagation()}
-      >
+      <ContextMenuContent className="min-w-40" onClick={(e) => e.stopPropagation()}>
         <TaskMenuItems Item={ContextMenuItem} {...menuItemProps} />
       </ContextMenuContent>
     </ContextMenu>
@@ -379,6 +391,7 @@ function TaskMenuItems({
   onClone?: (task: ScheduledTask) => void;
 }) {
   const { trackClick } = useOmnigentAnalytics();
+  const navigate = useNavigate();
   const facts = automationTaskFacts(task, { busy, canShare: !!onShare, shareDisabledReason });
   const paused = facts.paused;
   const actions = automationDetailActions(facts);
@@ -419,6 +432,9 @@ function TaskMenuItems({
   return (
     <>
       {facts.watcherLock && <Item onSelect={onOpenWatcher}>Open watcher</Item>}
+      <FactoryWatcherLink
+        render={(path) => <Item onSelect={() => navigate(path)}>{MANAGE_IN_CONNECTIONS}</Item>}
+      />
       {isCommandListed(automationAction(actions, "run-now").availability) &&
         action(
           "run-now",

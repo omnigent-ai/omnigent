@@ -274,8 +274,7 @@ def test_permissions_modal_controls_drive_server_state(
 
     # ── Change that user's role Viewer → Editor via the row select ───
     level_select = dialog.get_by_role("combobox", name=f"Permission level for {grantee}")
-    level_select.click()
-    page.get_by_role("option", name="Editor", exact=True).click()
+    level_select.select_option(label="Editor")
     _wait_for(lambda: _permissions(base_url, session_id).get(grantee) == _LEVEL_EDIT)
 
     # ── Revoke the user: row disappears, grant is gone server-side ───
@@ -385,7 +384,8 @@ def test_public_edit_ceiling_grant_downgrade_revoke(
         role = dialog.get_by_role("combobox", name="General access role")
         expect(role).to_have_text("Viewer")
         role.click()
-        page.get_by_role("option", name="Editor", exact=True).click()
+        # Scoped to the open menu: the dialog's native role selects hold options too.
+        page.get_by_role("listbox").get_by_role("option", name="Editor", exact=True).click()
         expect(role).to_have_text("Editor")
         _wait_for(
             lambda: (
@@ -481,22 +481,23 @@ def test_multi_user_shows_enabled_share_button(
     expect(share).to_be_enabled()
 
 
-def test_multi_user_admin_sees_members_and_sharing_settings(
+def test_multi_user_admin_sees_sharing_settings(
     browser: Browser,
     multi_user_server: MultiUserServer,
 ) -> None:
-    """On a NON-single-user server an admin's Settings nav shows the full Admin
-    group — Members, Policies, and Sharing.
+    """On a NON-single-user server an admin's Settings nav shows Sharing and
+    Policies in the Admin group.
 
     Counterpart to ``test_single_user_hides_members_and_sharing_settings``: the
     same auth shape (accounts off / no login) keeps these when the server isn't
     single-user. The admin browser identity is what surfaces the Admin group.
+    Members stays out: header mode mounts no ``GET /auth/users`` for it to list.
     """
     page = _admin_page(browser)
     page.goto(f"{multi_user_server.public_url}/c/{multi_user_server.session_id}")
     page.get_by_test_id("sidebar-profile-settings").click()
     page.wait_for_url("**/settings**", timeout=30_000)
 
-    expect(page.get_by_test_id("settings-nav-members")).to_be_visible(timeout=30_000)
-    expect(page.get_by_test_id("settings-nav-sharing")).to_be_visible()
+    expect(page.get_by_test_id("settings-nav-sharing")).to_be_visible(timeout=30_000)
     expect(page.get_by_test_id("settings-nav-policies")).to_be_visible()
+    expect(page.get_by_test_id("settings-nav-members")).to_have_count(0)
