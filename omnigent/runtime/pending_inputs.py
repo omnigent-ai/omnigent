@@ -526,8 +526,11 @@ def record(
             predecessor_gap_ms=(
                 max(0, recorded_ms - previous_ms) if previous_ms is not None else None
             ),
+            # Interrupted entries stay for reconciliation but are no longer waiting.
             queued_behind=sum(
-                1 for _ in _active_entries(_pending.get(conversation_id, {}), _now())
+                1
+                for _, queued in _active_entries(_pending.get(conversation_id, {}), _now())
+                if not queued.interrupted
             ),
             state_at_submit=state_at_submit,
         )

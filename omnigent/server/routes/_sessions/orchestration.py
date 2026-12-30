@@ -12262,7 +12262,9 @@ async def _dispatch_session_event_to_runner_impl(
             else None
         )
         input_delivery = (
-            pending_inputs.delivery_attributes_for(session_id, pending_id)
+            pending_inputs.delivery_attributes_for(
+                session_id, pending_id, with_submit_context=True
+            )
             if pending_id is not None
             else {}
         )
@@ -12271,9 +12273,7 @@ async def _dispatch_session_event_to_runner_impl(
                 _logger,
                 "native_input_enqueued",
                 session_id=session_id,
-                attributes=pending_inputs.delivery_attributes_for(
-                    session_id, pending_id, with_submit_context=True
-                ),
+                attributes=input_delivery,
             )
         # ── Server-side routing for native terminal sessions ────────
         # Same logic as the SDK path in _forward_event_to_runner: if
