@@ -324,7 +324,7 @@ def test_discarded_trace_storage_failure_preserves_caller_stop(tmp_path, browser
         assert any(
             e["kind"] == "collection_error" and e["operation"] == "trace_prepare" for e in saved
         )
-        assert list(collector.directory.glob("screen-*.png"))
+        assert list(collector.directory.glob("screen-*.png")), collector.journal.errors
     finally:
         collector.patch.undo()
 
@@ -340,7 +340,7 @@ def test_unstopped_caller_trace_reports_incomplete_capture(tmp_path, browser):
         assert any(
             e["kind"] == "collection_incomplete" and e["operation"] == "trace_stop" for e in saved
         )
-        assert list(collector.directory.glob("screen-*.png"))
+        assert list(collector.directory.glob("screen-*.png")), collector.journal.errors
     finally:
         collector.patch.undo()
 
@@ -407,7 +407,7 @@ def test_collector_close_records_native_stop_failure_once(tmp_path, browser, mon
         assert len(saved_errors) == 1
         assert context not in collector.contexts
         assert list(collector.directory.glob("trace-*.zip"))
-        assert list(collector.directory.glob("screen-*.png"))
+        assert list(collector.directory.glob("screen-*.png")), collector.journal.errors
     finally:
         collector.patch.undo()
 
@@ -436,6 +436,6 @@ def test_optional_chunk_failure_does_not_change_caller_stop(
         ]
         assert len(errors) == 1
         assert errors[0]["phase"] == ("caller_stop" if caller_stop else "before_browser_close")
-        assert list(collector.directory.glob("screen-*.png"))
+        assert list(collector.directory.glob("screen-*.png")), collector.journal.errors
     finally:
         collector.patch.undo()
