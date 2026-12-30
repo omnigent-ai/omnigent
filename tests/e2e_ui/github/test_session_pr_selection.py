@@ -247,6 +247,8 @@ def test_session_pr_list_long_title(
         header.get_by_role("button", name="Refresh", exact=True).click()
         header.get_by_role("button", name="Link a PR", exact=True).click()
         expect(panel.get_by_role("textbox", name="Pull request URL")).to_be_visible()
+        # A mouse resting on the button opens its tooltip, which covers Cancel.
+        page.mouse.move(0, 0)
         panel.get_by_role("button", name="Cancel", exact=True).click()
     row = panel.get_by_role("button", name=label, exact=True)
     expect(row).to_have_attribute("title", label)
