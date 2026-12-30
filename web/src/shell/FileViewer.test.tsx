@@ -39,9 +39,18 @@ import { registerFindSurface } from "@/lib/findRouting";
 import { unloadBlocked } from "@/test/unloadBlocked";
 
 const codeViewerRenders = vi.hoisted(() => vi.fn());
+const sandboxResume = vi.hoisted(() => ({
+  status: "none" as "none" | "asleep" | "resuming" | "failed",
+  failure: null as string | null,
+  availability: { available: false } as { available: boolean; reason?: string },
+  resume: vi.fn(),
+}));
 
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(() => Promise.resolve()) }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock("@/hooks/useSandboxResume", () => ({
+  useSandboxResume: () => sandboxResume,
+}));
 
 // ── Mock heavy child components ───────────────────────────────────────────────
 
@@ -95,8 +104,11 @@ vi.mock("./CommentsPanel", () => ({
     comments,
     addressedComments,
     activeSelection,
+    canAddress,
+    canComment,
     addressCount,
     addressFileCount,
+    pendingBodyRef,
   }: {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     onClickComment?: (comment: any) => void;
@@ -106,15 +118,27 @@ vi.mock("./CommentsPanel", () => ({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     addressedComments?: any[];
     activeSelection?: { comment_id?: string } | null;
+    canAddress?: boolean;
+    canComment?: boolean;
     addressCount?: number;
     addressFileCount?: number;
+    pendingBodyRef?: { current: string };
   }) => (
     <div
       data-testid="comments-panel"
       data-active-comment-id={activeSelection?.comment_id ?? ""}
+      data-can-address={String(!!canAddress)}
+      data-can-comment={String(canComment ?? true)}
+      data-selection={JSON.stringify(activeSelection)}
       data-address-count={addressCount}
       data-address-file-count={addressFileCount}
     >
+      <textarea
+        aria-label="Draft comment"
+        onChange={(event) => {
+          if (pendingBodyRef) pendingBodyRef.current = event.target.value;
+        }}
+      />
       {[...(comments ?? []), ...(addressedComments ?? [])].map((c: { id: string }) => (
         <button
           key={c.id}
@@ -228,7 +252,11 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useOptionalCommentSender } from "@/hooks/CommentSenderContext";
 import { type FileDiffResponse, useFileDiff } from "@/hooks/useFileDiff";
 import { prepareDiffEditor } from "./MonacoDiffViewer";
-import { MAX_PREVIEW_MARKDOWN_BYTES, MAX_RICH_MARKDOWN_BYTES } from "./codeViewerHelpers";
+import {
+  MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES,
+  MAX_PREVIEW_MARKDOWN_BYTES,
+  MAX_RICH_MARKDOWN_BYTES,
+} from "./codeViewerHelpers";
 import { useFileContent } from "@/hooks/useFileContent";
 import { getSeenCommentIds } from "@/hooks/useSeenComments";
 import { useWorkspaceChangedFiles } from "@/hooks/useWorkspaceChangedFiles";
@@ -318,10 +346,12 @@ interface RenderProps {
   onShare?: () => void;
   shareDisabledReason?: string;
   linkedCommentId?: string;
+  commentSelection?: ComponentProps<typeof FileViewer>["commentSelection"];
   comparisonDiff?: ComponentProps<typeof FileViewer>["comparisonDiff"];
   onShowChanges?: () => void;
   /** The client the tree reads through, so a test can wait for a query to settle. */
   queryClient?: QueryClient;
+  permissionLevel?: number | null;
 }
 
 /**
@@ -355,9 +385,11 @@ function viewerTree({
   shareDisabledReason,
   registerLeaveGuard,
   linkedCommentId,
+  commentSelection,
   comparisonDiff,
   onShowChanges,
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  permissionLevel,
 }: RenderProps = {}) {
   const url = initialSearch ? `/?${initialSearch}` : "/";
   return (
@@ -386,8 +418,10 @@ function viewerTree({
           shareDisabledReason={shareDisabledReason}
           registerLeaveGuard={registerLeaveGuard}
           linkedCommentId={linkedCommentId}
+          commentSelection={commentSelection}
           comparisonDiff={comparisonDiff}
           onShowChanges={onShowChanges}
+          permissionLevel={permissionLevel}
         />
       </MemoryRouter>
     </QueryClientProvider>
@@ -417,6 +451,10 @@ function localDesktopContext() {
 beforeEach(() => {
   useCommentsMock.mockReset();
   useOptionalCommentSenderMock.mockReturnValue(null);
+  sandboxResume.status = "none";
+  sandboxResume.failure = null;
+  sandboxResume.availability = { available: false };
+  sandboxResume.resume.mockReset();
   // FileViewer persists global view preferences (diff/layout/preview) to
   // localStorage. Clear it between tests so a preference written by one test
   // can't leak into another that asserts the hardcoded defaults.
@@ -696,6 +734,93 @@ describe("FileViewer mobile keyboard inset", () => {
 });
 
 describe("FileViewer comments panel open/close semantics", () => {
+  it("keeps a comment being written when another handed selection arrives", () => {
+    vi.mocked(toast.error).mockClear();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    const mockFile = vi.mocked(useFileContent);
+    try {
+      mockFile.mockReturnValue({ data: { content: "hello world", path: "file1.py" } } as ReturnType<
+        typeof useFileContent
+      >);
+      const handed = (id: string, start: number, anchor: string) => ({
+        id,
+        path: "file1.py",
+        start_index: start,
+        end_index: start + anchor.length,
+        anchor_content: anchor,
+        text: "hello world",
+      });
+      const props = { open: true, path: "file1.py", commentSelection: handed("a", 0, "hello") };
+      const { rerender } = renderViewer(props);
+      const first = JSON.stringify({ start_index: 0, end_index: 5, anchor_content: "hello" });
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-selection", first);
+      fireEvent.change(screen.getByLabelText("Draft comment"), { target: { value: "Draft" } });
+      rerender(viewerTree({ ...props, commentSelection: handed("b", 6, "world") }));
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-selection", first);
+      expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/comment you're writing/));
+    } finally {
+      mockFile.mockReset();
+    }
+  });
+
+  it("opens the thread of a comment a handed selection exactly covers", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+    const mockFile = vi.mocked(useFileContent);
+    try {
+      mockFile.mockReturnValue({ data: { content: "hello world", path: "file1.py" } } as ReturnType<
+        typeof useFileContent
+      >);
+      renderViewer({
+        open: true,
+        path: "file1.py",
+        commentSelection: {
+          id: "on-c1",
+          path: "file1.py",
+          start_index: 0,
+          end_index: 5,
+          anchor_content: "hello",
+          text: "hello world",
+        },
+      });
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
+    } finally {
+      mockFile.mockReset();
+    }
+  });
+
+  it("starts a comment on a handed selection once the file loads, over a stale comment link", () => {
+    useCommentsMock.mockReturnValue(
+      makeCommentsQuery([
+        { ...makeComment("c1"), start_index: 6, end_index: 11, anchor_content: "world" },
+      ]),
+    );
+    const mockFile = vi.mocked(useFileContent);
+    try {
+      mockFile.mockReturnValue({ data: undefined } as ReturnType<typeof useFileContent>);
+      const commentSelection = {
+        id: "review",
+        path: "file1.py",
+        start_index: 0,
+        end_index: 5,
+        anchor_content: "hello",
+        text: "hello world",
+      };
+      const props = { open: true, path: "file1.py", commentSelection, initialSearch: "comment=c1" };
+      const { rerender } = renderViewer(props);
+      expect(screen.queryByTestId("comments-panel")).toBeNull();
+      mockFile.mockReturnValue({ data: { content: "hello world", path: "file1.py" } } as ReturnType<
+        typeof useFileContent
+      >);
+      rerender(viewerTree(props));
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute(
+        "data-selection",
+        JSON.stringify({ start_index: 0, end_index: 5, anchor_content: "hello" }),
+      );
+    } finally {
+      mockFile.mockReset();
+    }
+  });
+
   it("keeps the panel closed on fresh open even when the file has comments", () => {
     // The panel no longer auto-opens — users open it manually via the icon.
     useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
@@ -1148,7 +1273,7 @@ describe("FileViewer URL sync — diff param", () => {
       renderViewer({ open: true, path, initialSearch: "diff=1" });
       await act(async () => {});
       expect(prepareDiffEditor).not.toHaveBeenCalled();
-      expect(useFileDiff).toHaveBeenLastCalledWith("conv_1", path, { requested: false });
+      expect(useFileDiff).toHaveBeenLastCalledWith("conv_1", null, { requested: false });
     },
   );
 
@@ -1592,6 +1717,27 @@ describe("FileViewer Address All", () => {
       expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-address-count", "2");
     },
   );
+});
+
+describe("FileViewer comment permissions", () => {
+  // Comment-only collaborators (level 5) may write comments but must never
+  // send them to the agent; read-only viewers may do neither.
+  it.each([
+    [1, "false", "false"],
+    [5, "true", "false"],
+    [2, "true", "true"],
+    [4, "true", "true"],
+  ])("level %d → canComment %s, canAddress %s", (level, canComment, canAddress) => {
+    useOptionalCommentSenderMock.mockReturnValue({ mutate: vi.fn(), isPending: false });
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    renderViewer({ open: true, path: "file1.py", permissionLevel: level });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+
+    const panel = screen.getByTestId("comments-panel");
+    expect(panel).toHaveAttribute("data-can-comment", canComment);
+    expect(panel).toHaveAttribute("data-can-address", canAddress);
+  });
 });
 
 describe("FileViewer copy-link button", () => {
@@ -2310,13 +2456,16 @@ describe("FileViewer markdown preview/edit/source modes", () => {
     expect(viewModeOf()).toBe("editor");
   });
 
-  it("offers Preview, Edit, and Source options in the view-mode menu", () => {
-    renderViewer({ open: true, path: "notes.md" });
-    openModeMenu();
-    expect(screen.getByRole("menuitem", { name: "Preview" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "Edit" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "Source" })).toBeInTheDocument();
-  });
+  it.each(["notes.md", "page.mdx"])(
+    "offers Preview, Edit, and Source options in the view-mode menu for %s",
+    (path) => {
+      renderViewer({ open: true, path });
+      openModeMenu();
+      expect(screen.getByRole("menuitem", { name: "Preview" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Edit" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Source" })).toBeInTheDocument();
+    },
+  );
 
   it("switches markdown to the rich-text editor when Edit is chosen", () => {
     renderViewer({ open: true, path: "notes.md" });
@@ -2626,16 +2775,26 @@ describe("FileViewer markdown preview/edit/source modes", () => {
     expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
   });
 
-  it("restores the chosen markdown mode across a remount (persistence)", () => {
-    // Mirror the diff/layout refresh test for the tri-state previewable mode:
-    // pick Source, tear the tree down, remount with no URL params, and confirm
-    // the seed-on-mount read restores Source rather than the preview default.
+  it("opens Markdown in the editor on every visit, keeping a picked mode only for that visit", () => {
     const first = render(viewerTree({ open: true, path: "notes.md" }));
     selectMode("Source");
     expect(viewModeOf()).toBe("source");
     first.unmount();
-    render(viewerTree({ open: true, path: "notes.md" }));
+    const second = render(viewerTree({ open: true, path: "notes.md" }));
+    expect(viewModeOf()).toBe("editor");
+    selectMode("Preview");
+    second.rerender(viewerTree({ open: true, path: "other.md" }));
+    expect(viewModeOf()).toBe("editor");
+  });
+
+  it("does not let an HTML Source choice open Markdown in source or get overwritten by it", () => {
+    const view = render(viewerTree({ open: true, path: "page.html" }));
+    fireEvent.click(screen.getByRole("button", { name: "View source" }));
     expect(viewModeOf()).toBe("source");
+    view.rerender(viewerTree({ open: true, path: "notes.md" }));
+    expect(viewModeOf()).toBe("editor");
+    selectMode("Preview");
+    expect(readFileViewPreferences().previewableViewMode).toBe("source");
   });
 
   it.each(["preview", "source"] as const)(
@@ -3263,6 +3422,23 @@ describe("FileViewer Cmd+F opens find on Monaco surfaces", () => {
     expect(searchOpenOf("code-viewer")).toBe("false");
   });
 
+  it("leaves medium Markdown in the rich editor to CodeViewer's find handler, and owns Source find", () => {
+    vi.mocked(useFileContent).mockReturnValue({
+      data: { content: "a".repeat(MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES + 1), encoding: "utf-8" },
+    } as ReturnType<typeof useFileContent>);
+    render(viewerTree({ open: true, path: "medium.md" }));
+    const viewMode = () => screen.getByTestId("code-viewer").getAttribute("data-view-mode");
+    expect(viewMode()).toBe("editor");
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    expect(searchOpenOf("code-viewer")).toBe("false");
+    fireEvent.pointerDown(screen.getByRole("button", { name: /^View mode/ }), { button: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Source" }));
+    expect(viewMode()).toBe("source");
+    fireEvent.mouseDown(screen.getByTestId("code-viewer"));
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux");
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    expect(searchOpenOf("code-viewer")).toBe("true");
+  });
   const insideButton = () =>
     within(screen.getByTestId("file-viewer")).getByRole("button", { name: "make dirty" });
 
@@ -3572,6 +3748,22 @@ describe("FileViewer video files", () => {
 describe("FileViewer content refresh", () => {
   afterEach(() => vi.mocked(useFileContent).mockReset());
 
+  it("shows resume progress and retry while the file read waits on its sandbox", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    vi.mocked(useFileContent).mockReturnValue({ data: undefined } as never);
+    sandboxResume.status = "resuming";
+    const view = renderViewer({ open: true });
+    expect(screen.getByRole("status")).toHaveTextContent("Resuming sandbox…");
+
+    sandboxResume.status = "failed";
+    sandboxResume.failure = "The sandbox didn't come online.";
+    sandboxResume.availability = { available: true };
+    view.rerender(viewerTree({ open: true }));
+    expect(screen.getByRole("alert")).toHaveTextContent("The sandbox didn't come online.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(sandboxResume.resume).toHaveBeenCalledOnce();
+  });
+
   it.each([
     { name: "open in the active viewport", open: true, visible: true },
     { name: "closed", open: false, visible: false },
@@ -3724,7 +3916,8 @@ describe("file position navigation", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: /Preview/ }));
     unmount();
     renderViewer(props);
-    expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "preview");
+    // The picked mode lasts one visit; the dismissed citation must not force source again.
+    expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "editor");
   });
 
   it("opens source instead of a preferred Markdown preview and allows switching back", () => {
@@ -3903,6 +4096,8 @@ describe("file position navigation", () => {
 });
 
 describe("large Markdown file routing", () => {
+  // Largest size the rich editor opens; above it Markdown has no Preview and opens in Source.
+  const rich = "a".repeat(MAX_RICH_MARKDOWN_BYTES);
   const large = "a".repeat(MAX_RICH_MARKDOWN_BYTES + 1);
   const setContent = (content: string | undefined) => {
     vi.mocked(useFileContent).mockReturnValue({
@@ -3924,63 +4119,64 @@ describe("large Markdown file routing", () => {
       wrapLines: false,
       stickyScroll: true,
     });
-  const selectMode = (mode: "Preview" | "Edit") => {
+  const selectMode = (mode: "Preview" | "Edit" | "Source") => {
     fireEvent.pointerDown(screen.getByRole("button", { name: /^View mode/ }), { button: 0 });
     fireEvent.click(screen.getByRole("menuitem", { name: mode }));
   };
 
-  it.each([
-    { preference: "editor", opensIn: "preview" },
-    { preference: "preview", opensIn: "preview" },
-    { preference: "source", opensIn: "source" },
-  ] as const)(
-    "opens in $opensIn for a $preference preference without changing it",
-    ({ preference, opensIn }) => {
+  it.each(["editor", "preview", "source"] as const)(
+    "opens at the rich limit in editor for a %s preference without changing it",
+    (preference) => {
       seedPreference(preference);
-      setContent(large);
-      const view = render(viewerTree({ open: true, path: "large.md" }));
-      expect(viewModeOf()).toBe(opensIn);
-      expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-markdown-source", "true");
+      setContent(rich);
+      const view = render(viewerTree({ open: true, path: "rich.md" }));
+      expect(viewModeOf()).toBe("editor");
+      expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-markdown-source", "false");
       setContent("# Small");
       view.rerender(viewerTree({ open: true, path: "small.md" }));
-      expect(viewModeOf()).toBe(preference);
-      expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-markdown-source", "false");
+      expect(viewModeOf()).toBe("editor");
     },
   );
 
-  it("offers only Preview and an Edit that opens source", () => {
-    setContent(large);
-    render(viewerTree({ open: true, path: "large.md" }));
+  it("offers Preview, Edit and Source at the rich limit", () => {
+    setContent(rich);
+    render(viewerTree({ open: true, path: "rich.md" }));
     fireEvent.pointerDown(screen.getByRole("button", { name: /^View mode/ }), { button: 0 });
     expect(screen.getByRole("menuitem", { name: "Preview" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "Edit" })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "Source" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Edit" }));
+    expect(screen.getByRole("menuitem", { name: "Source" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Source" }));
     expect(viewModeOf()).toBe("source");
-    fireEvent.mouseDown(screen.getByTestId("code-viewer"));
-    vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux");
-    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
-    expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-search-open", "true");
   });
 
-  it("keeps Edit for this visit only, then reopens in Preview", () => {
+  it("keeps Preview for this visit only, then reopens in Edit", () => {
     seedPreference("editor");
-    setContent(large);
-    const view = render(viewerTree({ open: true, path: "large.md" }));
-    selectMode("Edit");
-    expect(viewModeOf()).toBe("source");
+    setContent(rich);
+    const view = render(viewerTree({ open: true, path: "rich.md" }));
+    selectMode("Preview");
+    expect(viewModeOf()).toBe("preview");
     setContent("# Small");
     view.rerender(viewerTree({ open: true, path: "small.md" }));
     expect(viewModeOf()).toBe("editor");
+    setContent(rich);
+    view.rerender(viewerTree({ open: true, path: "rich.md" }));
+    expect(viewModeOf()).toBe("editor");
+  });
+
+  it("opens Edit chosen before the size resolved as source once the file is over the limit", () => {
+    setContent(undefined);
+    const view = render(viewerTree({ open: true, path: "late.md" }));
+    selectMode("Source");
+    selectMode("Edit");
     setContent(large);
-    view.rerender(viewerTree({ open: true, path: "large.md" }));
-    expect(viewModeOf()).toBe("preview");
+    view.rerender(viewerTree({ open: true, path: "late.md" }));
+    expect(viewModeOf()).toBe("source");
   });
 
   it("guards unsaved source edits when returning to Preview", () => {
-    setContent(large);
-    render(viewerTree({ open: true, path: "large.md" }));
-    selectMode("Edit");
+    setContent(rich);
+    render(viewerTree({ open: true, path: "rich.md" }));
+    selectMode("Source");
     fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
     selectMode("Preview");
     expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
@@ -3991,7 +4187,11 @@ describe("large Markdown file routing", () => {
 
   it.each([
     { name: "beyond the preview limit", content: "a".repeat(MAX_PREVIEW_MARKDOWN_BYTES + 1) },
-    { name: "truncated", content: large, truncated: true },
+    {
+      name: "truncated beyond the preview limit",
+      content: "a".repeat(MAX_PREVIEW_MARKDOWN_BYTES + 1),
+      truncated: true,
+    },
   ])("opens $name Markdown straight in source with no mode picker", (c) => {
     seedPreference("preview");
     vi.mocked(useFileContent).mockReturnValue({
@@ -4003,6 +4203,50 @@ describe("large Markdown file routing", () => {
     expect(screen.queryByRole("button", { name: /^View mode/ })).not.toBeInTheDocument();
   });
 
+  it.each([
+    { size: "within the rich limit", content: "# Partial", viewMode: "editor" },
+    { size: "above the rich limit", content: large, viewMode: "source" },
+  ])("opens truncated Markdown $size read-only, not in source", (c) => {
+    vi.mocked(useFileContent).mockReturnValue({
+      data: { content: c.content, encoding: "utf-8", truncated: true },
+    } as ReturnType<typeof useFileContent>);
+    render(viewerTree({ open: true, path: "partial.md" }));
+    expect(viewModeOf()).toBe(c.viewMode);
+  });
+
+  it("keeps a medium Markdown draft opened from Preview when a plain link clears the citation", () => {
+    setContent("a".repeat(MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES + 1));
+    const view = render(viewerTree({ open: true, path: "medium.md" }));
+    selectMode("Preview");
+    expect(viewModeOf()).toBe("preview");
+    view.rerender(viewerTree({ open: true, path: "medium.md", position: { line: 1 } }));
+    expect(viewModeOf()).toBe("source");
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    view.rerender(viewerTree({ open: true, path: "medium.md" }));
+    expect(viewModeOf()).toBe("source");
+    selectMode("Preview");
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(viewModeOf()).toBe("source");
+  });
+
+  it("keeps a cited medium Markdown source and its draft after the citation clears", () => {
+    seedPreference("editor");
+    setContent("a".repeat(MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES + 1));
+    const view = render(viewerTree({ open: true, path: "medium.md", position: { line: 1 } }));
+    expect(viewModeOf()).toBe("source");
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    view.rerender(viewerTree({ open: true, path: "medium.md" }));
+    expect(viewModeOf()).toBe("source");
+    selectMode("Edit");
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(viewModeOf()).toBe("source");
+    selectMode("Edit");
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(viewModeOf()).toBe("editor");
+  });
+
   it("keeps a citation's source editor when the citation clears, guarding unsaved edits", () => {
     seedPreference("editor");
     setContent(large);
@@ -4010,13 +4254,8 @@ describe("large Markdown file routing", () => {
     expect(viewModeOf()).toBe("source");
     fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
     view.rerender(viewerTree({ open: true, path: "large.md" }));
+    // Over the rich limit there is no mode picker, so the cited source and its draft stay.
     expect(viewModeOf()).toBe("source");
-    selectMode("Preview");
-    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
-    expect(viewModeOf()).toBe("source");
-    selectMode("Preview");
-    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
-    expect(viewModeOf()).toBe("preview");
   });
 
   it("opens a comment deep link in source, where its anchor is shown", () => {
@@ -4027,19 +4266,16 @@ describe("large Markdown file routing", () => {
   });
 
   it.each([
-    { size: "large", content: large, monaco: true },
+    { size: "over-limit", content: large, monaco: true },
     { size: "small", content: "# Small", monaco: false },
   ])("offers Wrap lines in $size Markdown source only when it opens in Monaco", (c) => {
-    writeFileViewPreferences({
-      diffActive: false,
-      diffLayout: "unified",
-      previewableViewMode: "source",
-      hideWhitespace: false,
-      wrapLines: false,
-      stickyScroll: true,
-    });
     setContent(c.content);
     render(viewerTree({ open: true, path: `${c.size}.md` }));
+    // Large Markdown's "Edit" opens source; small Markdown has a separate Source option.
+    if (!c.monaco) {
+      fireEvent.pointerDown(screen.getByRole("button", { name: /^View mode/ }), { button: 0 });
+      fireEvent.click(screen.getByRole("menuitem", { name: "Source" }));
+    }
     expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "source");
     fireEvent.pointerDown(screen.getByRole("button", { name: "View settings" }), { button: 0 });
     expect(screen.getByRole("menuitem", { name: "Find in file" })).toBeInTheDocument();

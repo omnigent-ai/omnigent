@@ -20,6 +20,7 @@ from omnigent.server.scheduled.scheduler import (
     MISFIRE_GRACE_TIME_S,
     ScheduledTaskScheduler,
 )
+from tests.budgets import budget
 
 
 @dataclass
@@ -37,6 +38,7 @@ class _FakeTask:
     session_mode: str = "new"
     execution_target: str = "connected_host"
     kind: str = "automation"
+    trigger_config: dict[str, object] | None = None
 
 
 # ── Fakes ────────────────────────────────────────────────────────────────────
@@ -754,27 +756,28 @@ async def test_host_reconnect_and_missed_run_history(
     capture = contextlib.ExitStack()
     try:
         if scenario == "gate_off":
-            # The real run must fail offline without reconnect reads or a grace timer.
+            # The real run must be skipped offline without reconnect reads or a grace timer.
             from tests._helpers.statements import recorded_statements
             from tests.server.scheduled.test_fire import _drain
 
             with recorded_statements(db_uri) as reconnect_statements:
                 assert (
                     await asyncio.wait_for(
-                        fire_module._await_host_reconnect(deps, task), timeout=0.25
+                        fire_module._await_host_reconnect(deps, task), timeout=budget(0.25)
                     )
                     is None
                 )
             assert reconnect_statements == []
             with recorded_statements(db_uri) as statements:
                 await fire_module.build_on_fire(deps)(task.workspace_id, task.id)
-                await asyncio.wait_for(_drain(), timeout=1)
+                await asyncio.wait_for(_drain(), timeout=budget(1))
             assert not checked_clock.is_set()
-            # The ordinary fire retains its one existing pinned-host authorization read.
-            assert len([sql for sql in statements if "from hosts" in sql.lower()]) == 1
+            # Pinned-host authorization reads the row once; a refused run reads it again to
+            # tell an offline host from one live on another server.
+            assert len([sql for sql in statements if "from hosts" in sql.lower()]) == 2
             rows, _ = store.list_runs(task.id)
             assert len(rows) == 1 and rows[0].error_code == "host_offline"
-            assert rows[0].status == "failed" and rows[0].conversation_id is None
+            assert rows[0].status == "skipped" and rows[0].conversation_id is None
             return
         if scenario in {"run_now", "run_now_claimed"}:
             # Manual runs must fail promptly while scheduled runs retain their grace.
@@ -805,7 +808,7 @@ async def test_host_reconnect_and_missed_run_history(
                     checked_clock.is_set()
                     or any(row.status == "failed" for row in store.list_runs(task.id)[0])
                 ),
-                timeout_s=5,
+                timeout_s=budget(5),
                 interval_s=0.01,
             )
             assert not checked_clock.is_set(), "Manual Run now entered the reconnect grace"
@@ -826,7 +829,9 @@ async def test_host_reconnect_and_missed_run_history(
             statements.clear()
             peer = asyncio.create_task(host_peer())
             await timers.fire_latest()
-            await poll_until_async(lambda: bool(launch_frames), timeout_s=10, interval_s=0.01)
+            await poll_until_async(
+                lambda: bool(launch_frames), timeout_s=budget(10), interval_s=0.01
+            )
             host_reads = [query for query in statements if "from hosts" in query.lower()]
             assert host_reads and len(host_reads) <= 6, host_reads
             assert all("hosts.host_id =" in query for query in host_reads), host_reads
@@ -854,7 +859,7 @@ async def test_host_reconnect_and_missed_run_history(
                 checked_clock.is_set()
                 or any(row.status != "starting" for row in store.list_runs(task.id)[0])
             ),
-            timeout_s=5,
+            timeout_s=budget(5),
             interval_s=0.01,
         )
         assert checked_clock.is_set(), "The fire failed before its reconnect grace"
@@ -920,7 +925,7 @@ async def test_host_reconnect_and_missed_run_history(
             if changed_during_wait:
                 await poll_until_async(
                     lambda: bool(launch_frames) or bool(store.list_runs(task.id)[0]),
-                    timeout_s=10,
+                    timeout_s=budget(10),
                     interval_s=0.01,
                 )
                 assert not launch_frames, "A task edited during reconnect still launched"
@@ -932,7 +937,7 @@ async def test_host_reconnect_and_missed_run_history(
                 lambda: (
                     bool(launch_frames) or (scheduled_fire is not None and scheduled_fire.done())
                 ),
-                timeout_s=10,
+                timeout_s=budget(10),
                 interval_s=0.01,
             )
             assert launch_frames, store.list_runs(task.id)[0]
@@ -946,11 +951,12 @@ async def test_host_reconnect_and_missed_run_history(
         else:
             clock.advance(1)
             await poll_until_async(
-                lambda: bool(store.list_runs(task.id)[0]), timeout_s=5, interval_s=0.01
+                lambda: bool(store.list_runs(task.id)[0]), timeout_s=budget(5), interval_s=0.01
             )
             rows, _ = store.list_runs(task.id)
             assert len(rows) == 1
-            assert rows[0].status == "failed" and rows[0].error_code == "host_offline"
+            # A repeating task's offline occurrence is skipped, not failed: the next slot runs.
+            assert rows[0].status == "skipped" and rows[0].error_code == "host_offline"
             assert rows[0].scheduled_at == due and rows[0].fired_at >= due + 180
             assert not launch_frames
     finally:

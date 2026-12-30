@@ -1,4 +1,4 @@
-"""Ticket privacy, wait/session interpretation and bounded database work."""
+"""Guards ticket privacy, option scanning, wait interpretation and bounded database work."""
 
 import contextlib
 import threading
@@ -34,7 +34,6 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
-from tests.server.conftest import _sqlite_db_template as _sqlite_db_template
 from tests.server.conftest import mock_llm as mock_llm
 from tests.server.conftest import runtime_init as runtime_init
 from tests.server.routes.test_factory_routes import AS_ALICE
@@ -179,7 +178,10 @@ def test_service_permissions(db_uri: str) -> None:
                 if user is not None and level >= required:
                     action(factory, reader, **args)
                     continue
-                with recorded_statements(engines=[factory.tickets._engine]) as statements:
+                # Usage from earlier calls is written on a background thread; count only this call.
+                with recorded_statements(
+                    engines=[factory.tickets._engine], own_work_only=True
+                ) as statements:
                     with pytest.raises(OmnigentError) as error:
                         action(factory, reader, **args)
                 assert error.value.code == ErrorCode.FORBIDDEN
@@ -515,7 +517,8 @@ def test_singleton_recipient_on_retry(
 @pytest.mark.parametrize(
     "kind,custom,expected",
     [
-        ("bug", None, "bug"),
+        ("bug", None, None),
+        ("bug", ["bug"], "bug"),
         ("private prose", None, None),
         ("private prose", ["private prose"], None),
         ("bug", ["private prose"], None),
@@ -692,7 +695,7 @@ def test_event_cap_provenance_is_private_and_unforgeable(
         )
         stored = store.list_events(project, ticket.id, limit=1, newest_first=True).items[0]
         assert stored.actor.level_cap == kept
-        assert stored.payload == {"text": "Noted"}
+        assert stored.payload == {"text": "Noted", "ticket_owner_id": ticket.owner_id}
     # A stored cap that can't be read still marks its event as capped, at no level at all.
     comment = store.latest_event(project, ticket.id, "comment")
     assert comment is not None
@@ -841,7 +844,7 @@ def test_redacted_ask_boundaries(service: Any, db_uri: str, source: str) -> None
             title="Repeated ask",
             labels=[{"key": "needs-human", "value": secret + "?"}],
         )
-        for suffix in ("", "B", "B"):
+        for suffix, options in (("", None), ("B", None), ("B", ["Ship", "Hold"])):
             previous = filed["ask"]["position"]
             filed = tickets.update_ticket(
                 factory,
@@ -849,9 +852,12 @@ def test_redacted_ask_boundaries(service: Any, db_uri: str, source: str) -> None
                 filed["id"],
                 add_labels=[{"key": "needs-human", "value": secret + suffix + "?"}],
                 comment="@peer please review.",
+                ask_options=options,
             )
             assert filed["ask"]["responders"] == [peer]
             assert filed["ask"]["position"] > previous
+            # A refresh whose label redacts to the same stored value still takes choices.
+            assert filed["ask"].get("options", []) == (options or [])
         previous = filed["ask"]["position"]
         filed = tickets.update_ticket(
             factory,
@@ -1052,6 +1058,111 @@ def test_missing_parent_create_stays_not_found_without_partial_writes(
         tickets.create_ticket(factory, owner, title="Project disappeared")
     assert raised.value.code == ErrorCode.NOT_FOUND
     assert counts() == before == (0, 0, 0)
+
+
+def test_ticket_event_owner_context_preserves_author_and_snapshot(service: Any) -> None:
+    factory, owner = service
+    source = tickets.create_ticket(factory, owner, title="Source")
+    created = factory.tickets.list_events(owner.project.id, source["id"]).items[0]
+    assert created.payload[ticket_store.TICKET_OWNER_PAYLOAD_KEY] == owner.user_id
+    factory.tickets.edit_ticket(
+        owner.project.id,
+        source["id"],
+        actor=owner.actor,
+        edit=lambda _project, _ticket, _ask: ticket_store.TicketChange(
+            owner_id="next@example.test"
+        ),
+    )
+    actor = EventActor(
+        user_id="editor@example.test", session_id=uuid.uuid4().hex, level_cap=LEVEL_EDIT
+    )
+    factory.tickets.append_event(
+        owner.project.id,
+        source["id"],
+        kind="comment",
+        payload={
+            "text": "Follow-up needed",
+            ticket_store.TICKET_OWNER_PAYLOAD_KEY: "forged@example.test",
+        },
+        actor=actor,
+        latest_update="Follow-up needed",
+    )
+    events = factory.tickets.list_events(owner.project.id, source["id"]).items
+    assert events[0].payload == created.payload
+    assert events[-1].payload[ticket_store.TICKET_OWNER_PAYLOAD_KEY] == "next@example.test"
+    assert events[-1].actor == actor
+    assert ticket_store.public_event_payload(events[-1]) == {
+        "text": "Follow-up needed",
+        "ticket_owner_id": "next@example.test",
+    }
+
+
+@pytest.mark.parametrize("change", ["owner", "unowned", "access", "missing"])
+def test_follow_up_resolves_source_and_authority_in_write_transaction(
+    service: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    factory, owner = service
+    monkeypatch.setattr(factory, "_project_store", SqlAlchemyProjectStore(db_uri))
+    source = tickets.create_ticket(factory, owner, title="Source")
+    collaborator = "editor@example.test"
+    shares = SqlProjectShareProvider(db_uri)
+    shares.grant(owner.project, collaborator, LEVEL_EDIT, actor=ALICE)
+    session = uuid.uuid4().hex
+    SqlAlchemyConversationStore(db_uri).create_conversation(
+        conversation_id=session, project_id=owner.project.id
+    )
+    caller = replace(owner, user_id=collaborator, level=LEVEL_EDIT, source_session_id=session)
+    monkeypatch.setattr(factory, "_session_owner", lambda _conversation: collaborator)
+    from omnigent.db.query_context import current_query_name
+
+    changed = False
+
+    def changed_before_write(_connection: Any, _record: Any, _proxy: Any) -> None:
+        nonlocal changed
+        if changed or current_query_name() != "omnigent.factory.ticket_store.insert_ticket":
+            return
+        changed = True
+        if change == "access":
+            shares.grant(owner.project, collaborator, LEVEL_READ, actor=ALICE)
+        else:
+            with factory.tickets._engine.begin() as connection:
+                query = (
+                    sa.update(SqlProjectTicket).values(
+                        owner_id="new-owner@example.test" if change == "owner" else None
+                    )
+                    if change in ("owner", "unowned")
+                    else sa.delete(SqlProjectTicket)
+                )
+                connection.execute(query.where(SqlProjectTicket.id == source["id"]))
+
+    sa.event.listen(factory.tickets._engine, "checkout", changed_before_write)
+    try:
+        if change in ("owner", "unowned"):
+            result = tickets.create_ticket(
+                factory,
+                caller,
+                title="Follow-up",
+                source_ticket_id=source["id"],
+                follow_up_for="source_owner",
+            )
+            assert (
+                result["requested_by"]
+                == result["owner_id"]
+                == (None if change == "unowned" else "new-owner@example.test")
+            )
+        else:
+            with pytest.raises(OmnigentError) as raised:
+                tickets.create_ticket(
+                    factory, caller, title="Refused", source_ticket_id=source["id"]
+                )
+            assert raised.value.code == (
+                ErrorCode.FORBIDDEN if change == "access" else ErrorCode.NOT_FOUND
+            )
+            page = factory.tickets.list_tickets(owner.project.id)
+            assert all(ticket.title != "Refused" for ticket in page.items)
+    finally:
+        sa.event.remove(factory.tickets._engine, "checkout", changed_before_write)
+    assert changed
 
 
 def test_ticket_number_backfill_is_bounded_ordered_and_resumable(
@@ -1671,6 +1782,94 @@ def test_card_agent_interpretation(
         archived=archived,
         background_work_running=background,
     )
-    agent = _agent(session.id, {session.id: session}, {session.id}, {}, None, now)
+    agent = _agent(session.id, {session.id: session}, {session.id}, {}, {}, None, now)
     assert agent["state"] == expected and agent["can_respond"] is respond
     assert agent["name"] == "Builder" and agent["last_update"] == now - 60
+    assert agent["redacted"] is False
+
+
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        (["Use token=example", "Other"], ["Use token=[REDACTED]", "Other"]),
+        (["token=first", "token=second"], None),
+        (["x " * 54 + "token=x", "Other"], None),
+    ],
+)
+def test_ask_options_are_scanned_and_revalidated(
+    service: Any, db_uri: str, options: list[str], expected: list[str] | None
+) -> None:
+    factory, owner = service
+    session = uuid.uuid4().hex
+    SqlAlchemyConversationStore(db_uri).create_conversation(
+        conversation_id=session, project_id=owner.project.id
+    )
+    agent = replace(owner, source_session_id=session)
+    filed = tickets.create_ticket(factory, owner, title="Choose wording")
+    arguments = {
+        "add_labels": [{"key": "needs-human", "value": "Choose wording"}],
+        "comment": "Which wording?",
+        "ask_options": options,
+    }
+    if expected is None:
+        with pytest.raises(OmnigentError) as error:
+            tickets.update_ticket(factory, agent, filed["id"], **arguments)
+        assert error.value.code == ErrorCode.INVALID_INPUT
+        assert tickets.get_ticket(factory, owner, filed["id"]) == filed
+    else:
+        raised = tickets.update_ticket(factory, agent, filed["id"], **arguments)
+        assert raised["ask"]["options"] == expected
+        event = tickets.list_events(factory, owner, filed["id"])["data"][-1]
+        assert event["payload"]["redacted"] == [
+            {"field": "ask_options:0", "rules": ["labeled_secret"]}
+        ]
+        assert "token=example" not in repr(event)
+
+
+def test_ask_options_are_accepted_and_advertised(service: Any) -> None:
+    from omnigent.factory.tools import FactoryTools, parse_tool_arguments
+    from omnigent.planes.api import TicketUpdateRequest
+
+    factory, _ = service
+    arguments = {"ticket_id": "a" * 32, "ask_options": ["First", "Second"]}
+    parsed = parse_tool_arguments("ticket_update", arguments)
+    assert parsed is not None and parsed.ask_options == ["First", "Second"]
+    request = TicketUpdateRequest(
+        workspace_id=0,
+        project_id="b" * 32,
+        actor={"session_id": "c" * 32, "user_id": None, "agent_identity_id": None},
+        **parsed.model_dump(),
+    )
+    assert TicketUpdateRequest.model_validate_json(request.model_dump_json()).ask_options == [
+        "First",
+        "Second",
+    ]
+    tool = next(tool for tool in FactoryTools(factory).tools() if tool["name"] == "ticket_update")
+    assert "ask_options" in tool["inputSchema"]["properties"]
+    assert (
+        "Pass one-line choices without @ in ask_options; keep them readable in the question too."
+        in tool["description"]
+    )
+
+
+def test_priority_edit_records_only_changed_scalars(service: Any) -> None:
+    """Guard atomic before/after audit, no-op edits and unrelated writes preserving priority."""
+    factory, caller = service
+    created = tickets.create_ticket(factory, caller, title="Queue", priority=3)
+    ticket_id = created["id"]
+    unchanged = tickets.update_ticket(factory, caller, ticket_id, priority=3)
+    assert unchanged["last_position"] == created["last_position"]
+    changed = tickets.update_ticket(factory, caller, ticket_id, priority=1, title="Urgent work")
+    assert changed["priority"] == 1
+    kept = tickets.update_ticket(factory, caller, ticket_id, description="Details")
+    assert kept["priority"] == 1
+    cleared = tickets.update_ticket(factory, caller, ticket_id, priority=0)
+    assert cleared["priority"] == 0
+    events = factory.tickets.list_events(caller.project.id, ticket_id).items
+    assert events[0].payload["priority"] == 3
+    assert events[1].payload["changes"] == {
+        "title": "Urgent work",
+        "priority": {"before": 3, "after": 1},
+    }
+    assert events[2].payload["changes"] == {"description": "Details"}
+    assert events[3].payload["changes"] == {"priority": {"before": 1, "after": 0}}

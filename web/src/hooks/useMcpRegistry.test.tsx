@@ -1,7 +1,8 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { authorizeRegistryService, type RegistryService } from "@/lib/mcpRegistry";
-import { useRegistrySignIn } from "./useMcpRegistry";
+import * as host from "@/lib/host";
+import { authorizeRegistryService, registryRequest, type RegistryService } from "@/lib/mcpRegistry";
+import { useMcpRegistryCatalog, useRegistrySignIn } from "./useMcpRegistry";
 
 vi.mock("@/lib/mcpRegistry", () => ({
   registryRequest: vi.fn(),
@@ -137,5 +138,34 @@ describe("useRegistrySignIn", () => {
 
     act(() => result.current.clearError());
     expect(result.current.error).toBeNull();
+  });
+});
+
+describe("useMcpRegistryCatalog focus refresh", () => {
+  afterEach(() => {
+    host.setOmnigentHostConfig({});
+  });
+
+  it("refreshes the catalog on window focus as a focus_refresh host task", async () => {
+    const kinds: string[] = [];
+    host.setOmnigentHostConfig({
+      runBackgroundTask: (kind, task) => {
+        kinds.push(kind);
+        task();
+      },
+    });
+    vi.mocked(registryRequest).mockResolvedValue({ data: [tracker] });
+
+    const { result } = renderHook(() => useMcpRegistryCatalog());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(registryRequest).toHaveBeenCalledTimes(1);
+    expect(kinds).toEqual([]);
+
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+
+    await waitFor(() => expect(registryRequest).toHaveBeenCalledTimes(2));
+    expect(kinds).toEqual(["focus_refresh"]);
   });
 });

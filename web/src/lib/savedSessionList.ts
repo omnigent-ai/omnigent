@@ -68,6 +68,7 @@ const isFamily = hasFields({
   id: isString,
   representative_id: nullable(isString),
   representative_title: nullable(isString),
+  role_created: optional(isBoolean),
   pinned: isBoolean,
   pinned_at: nullable(isString),
 });
@@ -119,10 +120,14 @@ const SAVED_ROW_FIELDS: { [Field in keyof Conversation]-?: FieldCheck } = {
   comments_count: optional(isNumber),
   comments_updated_at: nullable(isNumber),
   pull_request: nullable(isPullRequest),
+  additional_pull_request_numbers: nullable(
+    (value) => Array.isArray(value) && value.every(isNumber),
+  ),
   pull_requests_synced: nullable(isBoolean),
   shared_with_others: nullable(isBoolean),
   viewer_last_seen: nullable(isNumber),
   viewer_unread: optional(isBoolean),
+  viewer_read_state_revision: nullable(isNumber),
   search_snippet: nullable(isString),
   parent_session_id: nullable(isString),
   project_id: nullable(isString),

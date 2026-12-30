@@ -459,6 +459,22 @@ describe("BrowserPane cold-start (no view yet)", () => {
     expect(screen.getByRole("button", { name: /toggle devtools/i })).toBeDisabled();
   });
 
+  it("shows a visible tooltip for a toolbar button, even a disabled one", async () => {
+    render(<BrowserPane conversationId="conv_tip" />);
+    await screen.findByRole("textbox", { name: /address bar/i });
+    const devTools = screen.getByRole("button", { name: /toggle devtools/i });
+    devTools.getBoundingClientRect = () =>
+      ({ left: 100, top: 4, right: 124, bottom: 28, width: 24, height: 24 }) as DOMRect;
+    // Disabled, so the pointer's move lands on the toolbar row.
+    fireEvent.pointerMove(devTools.parentElement!, {
+      clientX: 110,
+      clientY: 10,
+      pointerType: "mouse",
+    });
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Toggle DevTools");
+    expect(devTools).not.toHaveAttribute("title");
+  });
+
   it("disables back and forward while no view is attached", async () => {
     render(<BrowserPane conversationId="conv_c" />);
 

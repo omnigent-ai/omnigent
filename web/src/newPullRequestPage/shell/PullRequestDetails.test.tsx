@@ -245,10 +245,9 @@ it("saves the description verbatim and closes the editor", async () => {
   expect(edits[0].body).toEqual({ pr_url: PR_URL, body: "## Summary\n<!-- kept -->\n" });
   await act(async () => edits[0].respond(details("Old title", "New body")));
 
-  // The cache feeds the rendered body (Streamdown only re-renders new text in a browser).
-  await waitFor(() =>
-    expect(client.getQueryData<PullRequestInfo>(INFO_KEY)?.pr?.body).toBe("New body"),
-  );
+  expect(await screen.findByText("New body")).toBeInTheDocument();
+  expect(screen.queryByText("Old body")).not.toBeInTheDocument();
+  expect(client.getQueryData<PullRequestInfo>(INFO_KEY)?.pr?.body).toBe("New body");
   expect(
     screen.queryByRole("textbox", { name: "Pull request description" }),
   ).not.toBeInTheDocument();
@@ -661,6 +660,29 @@ function inlineReviewThread(): ReviewThread {
     },
   };
 }
+
+it("shows no empty link for a review comment whose time can't be read", () => {
+  stubFetch();
+  const thread = inlineReviewThread();
+  const comment = { ...thread.comments.data[0]!, url: `${PR_URL}#discussion_r1` };
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <PullRequestReviewThread
+        thread={{ ...thread, comments: { ...thread.comments, data: [comment] } }}
+        context={{
+          conversationId: "conv_1",
+          prUrl: PR_URL,
+          account: "octocat",
+          canReply: true,
+          loadComments: vi.fn(),
+          loadingComments: null,
+        }}
+      />
+    </QueryClientProvider>,
+  );
+  expect(screen.getByText("Why?")).toBeVisible();
+  expect(document.querySelector(`a[href="${PR_URL}#discussion_r1"]`)).toBeNull();
+});
 
 it("renders suggestions as replacement diffs while keeping ordinary Markdown and code", async () => {
   const thread = inlineReviewThread();

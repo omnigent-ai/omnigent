@@ -45,10 +45,9 @@ export const SHOW_LABELS: Record<SidebarShowField, string> = {
   branch: "Branch",
 };
 export const SIDEBAR_FILTERS: readonly { value: SidebarOwnerFilter; label: string }[] = [
-  { value: "all", label: "Me and Others" },
-  { value: "mine", label: "Me" },
+  { value: "all", label: "All" },
+  { value: "mine", label: "Mine" },
   { value: "shared", label: "Others" },
-  { value: "none", label: "None" },
 ];
 
 /** ⌘K's setting names for the menu's sections, with the context its submenus give. */

@@ -1,42 +1,99 @@
 // How a Factory ticket's activity entries read: what each one changed, its text and tag,
-// and which runs of agent notes fold together.
+// and which repeated entries fold together.
 
 import type { TicketEvent, TicketLabel } from "@/lib/factoryApi";
 import { ASSIGNEE_LABEL, NEEDS_HUMAN_LABEL, labelText } from "./factoryTicketLabels";
 
-/** A note an agent session wrote for other agents; the timeline folds each run of them. */
+/**
+ * A note an agent session wrote for other agents; the timeline folds each run of them. A
+ * comment that asks a question stays in view, whoever it's written for.
+ */
 export function isAgentNote(event: TicketEvent): boolean {
   return (
     event.session_id !== null &&
     (event.kind === "comment" || event.kind === "execution") &&
-    event.payload.audience === "agents"
+    event.payload.audience === "agents" &&
+    event.payload.ask !== true
   );
 }
 
-/** The entries in order, with each run of consecutive agent notes collected into one array. */
-export function groupAgentNotes(
+function isDescriptionEdit(event: TicketEvent): boolean {
+  const { changes, stage } = event.payload;
+  return (
+    event.kind === "updated" &&
+    !stage &&
+    typeof changes === "object" &&
+    changes !== null &&
+    Object.keys(changes).length === 1 &&
+    "description" in changes
+  );
+}
+
+/** Description edits fold at their newest entry; adjacent agent notes share a fold. */
+export function groupTicketEvents(
   events: readonly TicketEvent[],
   breakBeforePosition: number | null = null,
 ): (TicketEvent | TicketEvent[])[] {
-  const entries: (TicketEvent | TicketEvent[])[] = [];
+  const entries: (TicketEvent | TicketEvent[] | null)[] = [];
+  const editsByActor = new Map<string, { events: TicketEvent[]; index: number }>();
+  let unread = false;
   for (const event of events) {
-    const last = entries.at(-1);
-    if (!isAgentNote(event)) entries.push(event);
-    else if (Array.isArray(last) && event.position !== breakBeforePosition) last.push(event);
-    else entries.push([event]);
+    const crossesUnread =
+      !unread && breakBeforePosition !== null && event.position >= breakBeforePosition;
+    if (crossesUnread) {
+      editsByActor.clear();
+      unread = true;
+    }
+    if (isDescriptionEdit(event)) {
+      const actor = JSON.stringify([event.user_id, event.session_id, event.system]);
+      const fold = editsByActor.get(actor);
+      if (fold) {
+        // Leave an empty slot instead of shifting every intervening entry.
+        entries[fold.index] = null;
+        fold.events.push(event);
+        fold.index = entries.length;
+        entries.push(fold.events);
+      } else {
+        editsByActor.set(actor, { events: [event], index: entries.length });
+        entries.push(event);
+      }
+    } else {
+      const last = entries.at(-1);
+      if (isAgentNote(event)) {
+        if (Array.isArray(last) && isAgentNote(last[0]) && !crossesUnread) last.push(event);
+        else entries.push([event]);
+      } else entries.push(event);
+    }
   }
-  return entries;
+  // Removing moved edits can leave neighboring note runs.
+  const grouped: (TicketEvent | TicketEvent[])[] = [];
+  for (const entry of entries) {
+    if (entry === null) continue;
+    const last = grouped.at(-1);
+    if (
+      Array.isArray(entry) &&
+      isAgentNote(entry[0]) &&
+      Array.isArray(last) &&
+      isAgentNote(last[0]) &&
+      (breakBeforePosition === null ||
+        entry[0].position < breakBeforePosition ||
+        last[0].position >= breakBeforePosition)
+    ) {
+      for (const note of entry) last.push(note);
+    } else grouped.push(entry);
+  }
+  return grouped;
 }
 
 /**
- * Each fold's key, by the ids of its notes. A run that grows at either end, from a page or
- * a live update, keeps the key one of its notes had in *previous*, so it stays one element.
+ * Each row's key by entry id, including lone entries that can later join a fold.
+ * Growing groups keep an existing entry's key so their rows stay mounted.
  */
-export function agentNoteFoldKeys(
+export function ticketEventFoldKeys(
   groups: readonly (TicketEvent | TicketEvent[])[],
   previous: ReadonlyMap<string, string>,
 ): Map<string, string> {
-  const folds = groups.filter((group): group is TicketEvent[] => Array.isArray(group));
+  const folds = groups.map((group) => (Array.isArray(group) ? group : [group]));
   const keys = new Map<string, string>();
   const claimed = new Set<string>();
   const selected = new Map<TicketEvent[], string>();
@@ -65,6 +122,48 @@ export function agentNoteFoldKeys(
     for (const note of group) keys.set(note.id, key);
   }
   return keys;
+}
+
+/**
+ * The ask each question comment raised, by the comment's id. One write stores the comment,
+ * then its ask with the comment's text capped as the question; the feed shows them as one.
+ */
+export function askingComments(events: readonly TicketEvent[]): Map<string, TicketEvent> {
+  const asks = new Map<string, TicketEvent>();
+  for (const [index, ask] of events.entries()) {
+    const comment = events[index - 1];
+    const { question } = ask.payload;
+    const { text } = comment?.payload ?? {};
+    if (
+      comment !== undefined &&
+      ask.kind === "ask" &&
+      comment.kind === "comment" &&
+      comment.payload.ask === true &&
+      ask.position === comment.position + 1 &&
+      ask.user_id === comment.user_id &&
+      ask.session_id === comment.session_id &&
+      typeof question === "string" &&
+      typeof text === "string" &&
+      text.trim().startsWith(question)
+    )
+      asks.set(comment.id, ask);
+  }
+  return asks;
+}
+
+/** The loaded comment that raised the ask at *askPosition*, which the timeline shows in its place. */
+export function askComment(
+  events: readonly TicketEvent[],
+  askPosition: number,
+): TicketEvent | undefined {
+  const asks = askingComments(events);
+  return events.find((event) => asks.get(event.id)?.position === askPosition);
+}
+
+/** The whole text of the comment that raised the ask at *askPosition*, once it has loaded. */
+export function askCommentText(events: readonly TicketEvent[], askPosition: number): string | null {
+  const text = askComment(events, askPosition)?.payload.text;
+  return typeof text === "string" ? text.trim() : null;
 }
 
 /** The text an entry shows under its summary: a comment, an update or a question. */
@@ -169,6 +268,8 @@ function joined(phrases: readonly string[]): string {
 export function eventSummary(event: TicketEvent, labelsBefore?: readonly TicketLabel[]): string {
   const { payload } = event;
   switch (event.kind) {
+    case "ticket_approval":
+      return `${payload.approved ? "approved" : "withdrew approval for"} “${payload.name}”`;
     case "created":
       return "filed the ticket";
     case "comment":

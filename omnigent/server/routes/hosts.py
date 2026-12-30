@@ -90,11 +90,13 @@ from omnigent.server.host_registry import (
     update_harness_accounts,
 )
 from omnigent.server.managed_hosts import parse_project_repository
+from omnigent.server.project_session_cleanup import runner_binding_options
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._host_launch import (
     LAUNCH_TIMEOUT_ENV_VAR,
     host_absent_error,
     resolve_host_launch,
+    resolve_host_liveness_window_s,
     resolve_launch_timeout_s,
 )
 from omnigent.server.routes._workspace_validation import (
@@ -116,23 +118,15 @@ _HARNESS_LOGIN_TERMINAL_GRACE_S = 5 * 60
 _runner_launch_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
     weakref.WeakValueDictionary()
 )
-# custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
-_runner_launch_cleanup_tasks: set[asyncio.Task[None]] = set()
 
 
 def _track_runner_launch_cleanup(task: asyncio.Task[None]) -> None:
     """Keep detached launch cleanup alive and report failures."""
-    _runner_launch_cleanup_tasks.add(task)
+    from omnigent.inner.async_utils import track_background_task
 
-    def _done(completed: asyncio.Task[None]) -> None:
-        _runner_launch_cleanup_tasks.discard(completed)
-        if not completed.cancelled() and (error := completed.exception()) is not None:
-            _logger.warning(
-                "Detached runner launch cleanup failed",
-                exc_info=(type(error), error, error.__traceback__),
-            )
-
-    task.add_done_callback(_done)
+    track_background_task(
+        task, logger=_logger, failure_message="Detached runner launch cleanup failed"
+    )
 
 
 # Per-call timeout for host.list_dir round-trips. Listing is a single
@@ -1062,6 +1056,12 @@ def create_hosts_router(
         # One clock for the whole batch so every host is classified
         # against a consistent "now" (host_is_live's documented idiom).
         now = now_epoch()
+        # Liveness freshness window: a deployment can configure it
+        # (create_app(host_liveness_ttl_s=...)); falls back to the module
+        # default when unset or invalid.
+        ttl_s = resolve_host_liveness_window_s(
+            getattr(request.app.state, "host_liveness_ttl_s", None)
+        )
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
         result: list[dict[str, Any]] = []
         for host in hosts:
@@ -1080,7 +1080,7 @@ def create_hosts_router(
                 "host_id": host.host_id,
                 "name": host.name,
                 "owner": host.user_id,
-                "status": "online" if host_is_live(host, now=now) else "offline",
+                "status": "online" if host_is_live(host, now=now, ttl_s=ttl_s) else "offline",
                 # Non-None marks a server-managed sandbox host (e.g.
                 # "modal"). Clients use it to hide sandbox-backed
                 # hosts from manual host pickers — they are launch
@@ -1094,6 +1094,7 @@ def create_hosts_router(
                 # gateway-backed".
                 "gateway_inference": host_registry.gateway_inference(host.host_id),
                 "interactive_shells": host_registry.interactive_shells(host.host_id),
+                "workspace_file_mentions": conn.hello.workspace_file_mentions if conn else None,
                 # False also when another replica holds the tunnel: unverified.
                 "long_session_messages_supported": bool(
                     conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
@@ -1143,7 +1144,11 @@ def create_hosts_router(
 
         # Status comes from the DB so the answer is consistent across
         # replicas, gated on the liveness freshness window — see
-        # list_hosts above for the full rationale.
+        # list_hosts above for the full rationale (incl. the deployment-
+        # configurable window).
+        ttl_s = resolve_host_liveness_window_s(
+            getattr(request.app.state, "host_liveness_ttl_s", None)
+        )
         conn = host_registry.get(host.host_id)
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
         result: dict[str, Any] = {
@@ -1151,7 +1156,7 @@ def create_hosts_router(
             "host_id": host.host_id,
             "name": host.name,
             "owner": host.user_id,
-            "status": "online" if host_is_live(host) else "offline",
+            "status": "online" if host_is_live(host, ttl_s=ttl_s) else "offline",
             # Same semantics as list_hosts: non-None marks a
             # server-managed sandbox host (e.g. "modal").
             "sandbox_provider": host.sandbox_provider,
@@ -1160,6 +1165,7 @@ def create_hosts_router(
             # memory, so ``None`` is "no report on this replica yet".
             "gateway_inference": host_registry.gateway_inference(host.host_id),
             "interactive_shells": host_registry.interactive_shells(host.host_id),
+            "workspace_file_mentions": conn.hello.workspace_file_mentions if conn else None,
             "long_session_messages_supported": bool(
                 conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
             ),
@@ -1391,7 +1397,10 @@ def create_hosts_router(
                     exc_info=True,
                 )
 
-        from omnigent.stores.conversation_store import ProfileHostBinding
+        from omnigent.stores.conversation_store import (
+            CleanupArchivedLaunchError,
+            ProfileHostBinding,
+        )
 
         profile_binding: ProfileHostBinding | None = None
         profile_catalog = getattr(request.app.state, "sandbox_profiles", None)
@@ -1531,6 +1540,9 @@ def create_hosts_router(
                     workspace = worktree.workspace or worktree.worktree_path
                     git_branch = worktree.branch
 
+            binding_options = await runner_binding_options(
+                getattr(request.app.state, "factory", None), target.conv
+            )
             try:
                 await host_registry.admit_launch(
                     conn,
@@ -1542,17 +1554,19 @@ def create_hosts_router(
                 await _rollback_worktree()
                 raise
 
-            bound = host_profile is not None or await asyncio.to_thread(
-                conversation_store.set_runner_id,
-                body.session_id,
-                runner_id,
-            )
+            refusal = "session already has a runner bound"
+            try:
+                bound = host_profile is not None or await asyncio.to_thread(
+                    conversation_store.set_runner_id,
+                    body.session_id,
+                    runner_id,
+                    **binding_options,
+                )
+            except CleanupArchivedLaunchError as error:
+                bound, refusal = False, error.message
             if not bound:
                 await _rollback_worktree()
-                raise HTTPException(
-                    status_code=400,
-                    detail="session already has a runner bound",
-                )
+                raise HTTPException(status_code=400, detail=refusal)
 
             async def persist_binding() -> None:
                 """Record cleanup identity before making the new binding visible."""
@@ -1609,6 +1623,7 @@ def create_hosts_router(
                             git_branch=git_branch,
                             expected_binding=profile_binding,
                             replace_stale_runner=True,
+                            **binding_options,
                         )
                     except ValueError as exc:
                         raise HTTPException(status_code=409, detail=str(exc)) from exc

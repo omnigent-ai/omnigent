@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
+import type { FileDiffLoadedFiles, FileDiffMetadata } from "@pierre/diffs";
 import { DiffReview, type DiffReviewProps } from "@/components/diff-review/DiffReview";
 import {
   DiffContentLoader,
@@ -36,6 +37,8 @@ import {
   type BranchPointComparison,
   ComparisonFileError,
   type EffectiveComparison,
+  fetchComparisonFilePatch,
+  fetchComparisonFileText,
   hostListing,
   isSettledFileReason,
   needsRelist,
@@ -43,6 +46,8 @@ import {
 } from "@/lib/workingCopyComparison";
 import type { WorkingCopyComparisonOwner } from "@/lib/workingCopyComparisonOwner";
 import { useComparisonOwner } from "@/hooks/useComparisonOwner";
+import { comparisonPatchDiffsEnabled } from "@/lib/capabilities";
+import { filePatchDiff } from "@/lib/patchFileDiffs";
 import { hasNoTextDiff } from "./codeViewerHelpers";
 import { type ChangedSort, groupChangedFiles } from "./FlatFileList";
 import { isFilePositionPending } from "./filePositionState";
@@ -173,10 +178,32 @@ export async function fetchBranchPointText(
   path: string,
   base: ComparisonFileDiffBase,
   signal: AbortSignal,
+  ignoreWhitespace = false,
 ): Promise<DiffSourceText> {
   const queryKey = comparisonFileDiffQueryKey(conversationId, path, base);
   const cached = queryClient.getQueryData<FileDiffResponse>(queryKey);
   if (cached) return { before: cached.before, after: cached.after };
+  // The host's patch between the listing's two commits, when it serves one; else both texts.
+  // With whitespace hidden, a patch's context lines can't match both whole texts, so
+  // expanding it would fail: both texts are diffed instead.
+  const patch =
+    comparisonPatchDiffsEnabled() && !ignoreWhitespace
+      ? await fetchComparisonFilePatch(
+          conversationId,
+          base.comparisonId,
+          path,
+          ignoreWhitespace,
+          signal,
+        )
+      : null;
+  const fileDiff =
+    patch === null ? null : filePatchDiff(path, patch, `${base.comparisonId}:${path}`);
+  if (patch !== null && fileDiff !== null) {
+    const version = { owner, conversationId, path, base };
+    if (!isCurrentVersion(version)) throw new StaleComparisonReadError();
+    patchDiffVersions.set(fileDiff, version);
+    return { patch, fileDiff, ignoreWhitespace };
+  }
   let response: FileDiffResponse;
   try {
     response = await fetchComparisonFileDiff(owner, conversationId, path, base, signal);
@@ -198,6 +225,46 @@ export async function fetchBranchPointText(
     queryClient.setQueryData(queryKey, response);
   }
   return { before: response.before, after: response.after };
+}
+
+interface PatchDiffVersion {
+  owner: WorkingCopyComparisonOwner;
+  conversationId: string;
+  path: string;
+  base: ComparisonFileDiffBase;
+}
+
+/** The listing each diff from a patch was read under, so expanding it reads that version. */
+const patchDiffVersions = new WeakMap<FileDiffMetadata, PatchDiffVersion>();
+
+function isCurrentVersion({ owner, conversationId, path, base }: PatchDiffVersion): boolean {
+  return owner.isCurrent(
+    conversationId,
+    base.generation,
+    base.comparisonId,
+    path,
+    base.fingerprint,
+  );
+}
+
+/**
+ * Both whole texts of a listed comparison's file, for a diff parsed from its patch. A diff
+ * read for a version the listing moved past, as when HEAD moves under the same comparison,
+ * isn't expanded with the new version's text.
+ */
+export async function fullTextOfComparisonFile(
+  conversationId: string,
+  comparisonId: string,
+  fileDiff: FileDiffMetadata,
+): Promise<FileDiffLoadedFiles> {
+  const version = patchDiffVersions.get(fileDiff);
+  if (version && !isCurrentVersion(version)) throw new StaleComparisonReadError();
+  const text = await fetchComparisonFileText(conversationId, comparisonId, fileDiff.name);
+  if (version && !isCurrentVersion(version)) throw new StaleComparisonReadError();
+  return {
+    oldFile: { name: fileDiff.prevName ?? fileDiff.name, contents: text.before ?? "" },
+    newFile: { name: fileDiff.name, contents: text.after ?? "" },
+  };
 }
 
 /** Which comparison a review's loader reads; a new one gets a new loader. */
@@ -235,7 +302,7 @@ function useDiffContentLoader(
       holdsFailure: (cause) => cause instanceof ComparisonFileError && needsRelist(cause.reason),
       isSuperseded: (cause) => cause instanceof StaleComparisonReadError,
       ignoreWhitespace: initialIgnoreWhitespace.current,
-      fetchText: (path, { fresh, fingerprint, signal }) =>
+      fetchText: (path, { fresh, fingerprint, signal, ignoreWhitespace: withoutWhitespace }) =>
         scoped.base === "branch-point"
           ? fetchBranchPointText(
               queryClient,
@@ -248,6 +315,7 @@ function useDiffContentLoader(
                 fingerprint,
               },
               signal,
+              withoutWhitespace,
             )
           : fetchWorkingCopyText(queryClient, conversationId, path, {
               fresh,
@@ -415,6 +483,22 @@ export function WorkingCopyDiffReviewBody({
     [changedFiles.data?.data, sort],
   );
   const files = useMemo(() => entries.map(workingCopyReviewFile), [entries]);
+  // A diff from the host's patch holds only its hunks; expanding them, or the rich Markdown
+  // view, reads the file's two blobs whole.
+  const comparisonId = scope?.base === "branch-point" ? scope.comparisonId : null;
+  const source = useMemo(
+    () =>
+      comparisonId === null
+        ? undefined
+        : {
+            expandContext: {
+              load: (fileDiff: FileDiffMetadata) =>
+                fullTextOfComparisonFile(conversationId, comparisonId, fileDiff),
+              lineCount: 10,
+            },
+          },
+    [conversationId, comparisonId],
+  );
 
   // Runs on every successful listing refresh, even an identical one, so files
   // whose last load failed are tried again.
@@ -509,6 +593,11 @@ export function WorkingCopyDiffReviewBody({
   const saveScrollAnchor = useCallback((anchor: ReviewScrollAnchor) => {
     scrollAnchors.set(latestAnchorKey.current, anchor);
   }, []);
+  // The files on screen load before the ones above or below them that are still waiting.
+  const loadRenderedFilesFirst = useCallback(
+    (paths: readonly string[]) => loader?.prioritize(...paths),
+    [loader],
+  );
 
   const placeholder = (
     <WorkingCopyComparisonPlaceholder sessionId={conversationId} comparison={comparison} />
@@ -587,8 +676,10 @@ export function WorkingCopyDiffReviewBody({
         markedLines={markedLines}
         initialScrollAnchor={initialScrollAnchor}
         onScrollAnchorChange={saveScrollAnchor}
+        onRenderedFilesChange={loadRenderedFilesFirst}
         reviewScope={reviewScope}
         presentation={presentation}
+        source={source}
       />
       {commentLayer.actions}
     </>

@@ -16,7 +16,7 @@ import { toast } from "sonner";
 import { isPinnedTab } from "./pinnedTabs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { browserViewId } from "@/lib/browserTabs";
@@ -28,6 +28,7 @@ import { pullRequestRecordKey, sessionRecordOwner } from "@/lib/pullRequestRecor
 import type * as PullRequestPageRouteModule from "@/pullRequestPage/pullRequestPageRoute";
 import type { PullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
 import type * as PanesViewGateModule from "../panesViewGate";
+import type * as UseTabsSidebarModule from "../useTabsSidebar";
 import {
   appPaneTabActions,
   useAppPaneTitles,
@@ -48,9 +49,11 @@ import type { PaneSizing } from "../paneSizing";
 import { registerSplitSizing } from "../splitTargetActions";
 import { mainSplitTarget } from "../terminalSplitTarget";
 import { type TerminalLayout, terminalLayoutKeys } from "@/lib/terminalSplitLayout";
+import { useChatStore } from "@/store/chatStore";
 import { useFileFinderStore } from "@/store/fileFinder";
 import type { TerminalGroup } from "@/lib/terminalGroups";
 import {
+  defaultWorkspaceTabs,
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
   writeDefaultWorkspaceTab,
   writePinnedWorkspaceTabs,
@@ -61,7 +64,7 @@ import { requestTerminalOpen, resetTerminalOpenRequestsForTests } from "../termi
 import { resetTerminalPlacement, usePublishMainTerminalKeys } from "../terminalPlacement";
 import { MOUNTED_SHELL_TAB_LIMIT } from "./shellTabBudget";
 import { SWITCH_APP_LABEL } from "../workspaceCommands/model";
-import { LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ } from "@/lib/permissionsApi";
+import { LEVEL_COMMENT, LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ } from "@/lib/permissionsApi";
 import { terminalsQueryKey } from "@/lib/terminals";
 import { readRecentWorkspaceFiles } from "@/lib/recentWorkspaceFiles";
 import { LOCAL_RECONNECT_DESCRIPTION, LOCAL_RECONNECT_TITLE } from "@/shell/ReconnectSessionDialog";
@@ -92,7 +95,16 @@ import {
   workspaceTabsSession,
 } from "./workspaceTabsSessions";
 import { MAX_WORKSPACE_TABS, saveWorkspaceTabsSession } from "./workspaceTabsPersistence";
-import { placeIdentity } from "./workspacePlace";
+import { placeIdentity, type WorkspacePlace } from "./workspacePlace";
+import { resolveServerInfo } from "@/lib/capabilities";
+import { isChromeBrowserDrawing } from "@/components/ChromeBrowserPane/chromeBrowserDrawing";
+import type { ChromeBrowserTab } from "@/components/ChromeBrowserPane/chromeBrowserProtocol";
+import { resetChromeBrowserTabsForTests } from "@/components/ChromeBrowserPane/useChromeBrowserTab";
+import { resetDesignTools } from "@/components/BrowserPane/designTools/core/designToolsStore";
+import { openLinkInChromeBrowser, takeChromeBrowserLink } from "@/lib/chromeBrowserLinks";
+import { writeDefaultBrowser } from "@/lib/linkOpenPreferences";
+import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { chromeFrame, FakeChromeWebSocket } from "@/test/fakeChromeWebSocket";
 
 // The tabs' content has its own suites; these tests cover which panel owns the keyboard, and
 // what the panel hands each place view.
@@ -155,7 +167,8 @@ vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequest
 vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<typeof PullRequestPageRouteModule>()),
   // As the real hook, a view with no session asks for no route.
-  usePullRequestPageRoute: (sessionId: string) => (sessionId ? pullRequestPage.route : null),
+  usePullRequestNewPage: (sessionId: string) =>
+    pullRequestPage.route === "loading" ? "loading" : !!sessionId && pullRequestPage.route !== null,
 }));
 // Pull request facts a test knows already, as if the session had read them; null reads the cache.
 const knownPullRequests = vi.hoisted(() => ({
@@ -192,6 +205,26 @@ vi.mock("@/components/blocks/TerminalView", () => ({
   ),
 }));
 
+// A side chat's pane has its own suite; this stub only sends a draft's first message.
+vi.mock("@/components/chat/SideChatPane", () => ({
+  SideChatPane: ({
+    childId,
+    onStart,
+  }: {
+    childId: string;
+    onStart?: (text: string) => Promise<void>;
+  }) => (
+    <div data-testid="side-chat-pane-stub">
+      {childId}
+      {childId.startsWith("pending:") && onStart && (
+        <button type="button" onClick={() => void onStart("question")}>
+          Start side chat
+        </button>
+      )}
+    </div>
+  ),
+}));
+
 // Whether the session's main area shows the panes view; off unless a case turns it on.
 const panesGate = vi.hoisted(() => ({ shown: false }));
 vi.mock("../panesViewGate", async (importOriginal) => ({
@@ -200,10 +233,11 @@ vi.mock("../panesViewGate", async (importOriginal) => ({
   usePanesSplitsAllowed: (readOnly: boolean) => panesGate.shown && !readOnly,
 }));
 
-const floatingPanes = vi.hoisted(() => ({ on: false, wide: true }));
-vi.mock("../useFloatingPanes", () => ({
-  useFloatingPanes: () => floatingPanes.on,
-  useFloatingPanesShown: () => floatingPanes.on && floatingPanes.wide,
+// `layout`: the tabs sidebar's wide strip; `wide`: the window is 48rem or wider.
+const wideStrip = vi.hoisted(() => ({ wide: true, layout: true }));
+vi.mock("../useTabsSidebar", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseTabsSidebarModule>()),
+  useWideTabsSidebar: () => wideStrip.layout && wideStrip.wide,
 }));
 
 // How many strip entries the strip shares its width among, as the panel last said.
@@ -304,8 +338,8 @@ beforeEach(() => {
   placeViews.bySession.clear();
   placeViews.ran.length = 0;
   placeViews.owns.clear();
-  floatingPanes.on = false;
-  floatingPanes.wide = true;
+  wideStrip.wide = true;
+  wideStrip.layout = true;
 });
 
 afterEach(() => {
@@ -478,53 +512,27 @@ describe("the panel's placement", () => {
   });
 });
 
-describe("the gutter beside floating panes", () => {
-  const gutter = () => document.querySelector<HTMLElement>("[data-workspace-rail-gutter-handle]");
-  const rail = () => document.querySelector<HTMLElement>('aside[aria-label="Workspace"]')!;
+describe("the strip's Close right panel button", () => {
+  const close = () => screen.getByRole("button", { name: "Close right panel", hidden: true });
 
-  it("drags the docked rail from a band beside it, placed by the rail's width", () => {
-    floatingPanes.on = true;
-    const onMouseDown = vi.fn();
-    renderPanels([
-      { conversationId: "conv_a", open: true, handleProps: { tabIndex: 0, onMouseDown } },
-    ]);
-    expect(rail().nextElementSibling).toBe(gutter());
-    expect(gutter()!.style.right).toBe("355px");
-    fireEvent.mouseDown(gutter()!);
-    expect(onMouseDown).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([
-    ["without floating panes", { floating: false }],
-    ["full screen", { floating: true, maximized: true }],
-    ["in a grid cell", { floating: true, contained: true }],
-  ])("has no band %s", (_case, { floating, ...overrides }) => {
-    floatingPanes.on = floating;
-    renderPanels([{ conversationId: "conv_a", open: true, ...overrides }]);
-    expect(gutter()).toBeNull();
-  });
-});
-
-describe("the strip's Collapse right panel button", () => {
-  const collapse = () => screen.getByRole("button", { name: "Collapse right panel", hidden: true });
-
-  it("with floating panes, shows the collapse-right icon, stays in a narrow strip and hides the sidebar", () => {
-    floatingPanes.on = true;
+  // The header's toggle beside Share collapses the panel; the corner holds a distinct X.
+  it("closes the sidebar from an X after Full screen, not a Collapse", () => {
     const onHide = vi.fn();
     renderPanels([{ conversationId: "conv_a", open: true, onHide }]);
-    expect(collapse().querySelector(".lucide-panel-right-close")).not.toBeNull();
-    expect(collapse().querySelector(".lucide-x")).toBeNull();
-    // The header hides its own toggle while this sidebar is open, so this one never folds away.
-    expect(collapse().className).not.toContain("@max-[240px]/rail:hidden");
-    fireEvent.click(collapse());
+    expect(close().querySelector(".lucide-x")).not.toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Collapse right panel", hidden: true }),
+    ).not.toBeInTheDocument();
+    // The X's tooltip wrapper sits in the strip's trailing controls, which end Full screen, X.
+    const controls = within(close().parentElement!.parentElement!).getAllByRole("button", {
+      hidden: true,
+    });
+    expect(controls.slice(-2)).toEqual([
+      screen.getByRole("button", { name: "Full screen", hidden: true }),
+      close(),
+    ]);
+    fireEvent.click(close());
     expect(onHide).toHaveBeenCalledTimes(1);
-  });
-
-  it("without floating panes, keeps its X and leaves a narrow strip to the header's toggle", () => {
-    renderPanels([{ conversationId: "conv_a", open: true, onHide: vi.fn() }]);
-    expect(collapse().querySelector(".lucide-x")).not.toBeNull();
-    expect(collapse().querySelector(".lucide-panel-right-close")).toBeNull();
-    expect(collapse().className).toContain("@max-[240px]/rail:hidden");
   });
 });
 
@@ -554,6 +562,7 @@ describe("All tabs' place in the strip", () => {
     document.querySelectorAll('aside[aria-label="Workspace"] [data-slot="separator"]');
 
   it("leads the strip as layers before the tabs, with the divider after New tab", () => {
+    wideStrip.layout = false;
     renderPanels([{ conversationId: "conv_a", open: true }]);
     const allTabs = button("All tabs");
     expect(precedes(allTabs, firstTab())).toBe(true);
@@ -563,8 +572,7 @@ describe("All tabs' place in the strip", () => {
     expect(precedes(stripDividers()[0]!, button("Full screen"))).toBe(true);
   });
 
-  it("with floating panes, opens from a chevron beside Full screen, after the divider", () => {
-    floatingPanes.on = true;
+  it("opens from a chevron beside Full screen, after the divider", () => {
     renderPanels([{ conversationId: "conv_a", open: true }]);
     const allTabs = button("All tabs");
     expect(precedes(firstTab(), allTabs)).toBe(true);
@@ -577,8 +585,7 @@ describe("All tabs' place in the strip", () => {
     expect(precedes(stripDividers()[0]!, allTabs)).toBe(true);
   });
 
-  it("keeps the classic place in a grid cell, which floating panes leave as it is", () => {
-    floatingPanes.on = true;
+  it("keeps the classic place in a grid cell", () => {
     renderPanels([{ conversationId: "conv_a", open: true, contained: true }]);
     const allTabs = button("All tabs");
     expect(precedes(allTabs, firstTab())).toBe(true);
@@ -586,13 +593,12 @@ describe("All tabs' place in the strip", () => {
     expect(precedes(button("New tab"), stripDividers()[0]!)).toBe(true);
   });
 
-  // The drawer holds the tabs below the desktop breakpoint, past 48rem too, where the panes float.
+  // The drawer holds the tabs below the desktop breakpoint, past 48rem too.
   it.each([
     ["a narrow window's", false],
     ["a wider window's", true],
   ])("in %s drawer, stays before the tabs as layers with the flag on", async (_, wide) => {
-    floatingPanes.on = true;
-    floatingPanes.wide = wide;
+    wideStrip.wide = wide;
     renderPanels([{ conversationId: "conv_a", open: true, placement: "drawer" }]);
     const allTabs = button("All tabs");
     expect(precedes(allTabs, firstTab())).toBe(true);
@@ -607,8 +613,7 @@ describe("All tabs' place in the strip", () => {
     );
   });
 
-  it("with floating panes, lines its list up with the button's end", async () => {
-    floatingPanes.on = true;
+  it("lines its list up with the button's end", async () => {
     renderPanels([{ conversationId: "conv_a", open: true }]);
     await userEvent.click(button("All tabs"));
     const list = await screen.findByRole("dialog", { hidden: true });
@@ -721,6 +726,66 @@ describe("a changed file's own Diffs tab", () => {
 });
 
 describe("WorkspaceTabsPanel diff links", () => {
+  it("opens a review's comment selection in the file tab, at its lines", async () => {
+    const sessionId = "s-review-comment";
+    renderPanels([{ conversationId: sessionId }]);
+    const session = workspaceTabsSession(sessionId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const request = {
+      id: "selection-1",
+      path: "src/app.ts",
+      start_index: 0,
+      end_index: 4,
+      anchor_content: "code",
+      text: "code",
+    };
+    await waitFor(() => expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeDefined());
+    await act(async () => placeViews.latest.get("changes:")!.onCommentOnFile!(request));
+    await waitFor(() =>
+      expect(placeViews.latest.get("files:src/app.ts")?.commentSelection).toBe(request),
+    );
+    expect(placeViews.latest.get("files:src/app.ts")?.position).toEqual({ line: 1 });
+  });
+
+  it("hands a commenter's review comment to the file tab as well", async () => {
+    const sessionId = "s-review-comment-commenter";
+    renderPanels([{ conversationId: sessionId, permissionLevel: LEVEL_COMMENT }]);
+    await act(async () => {
+      await workspaceTabsSession(sessionId).store.open(
+        { place: { kind: "changes" } },
+        { opener: "user" },
+      );
+    });
+    const request = {
+      id: "selection-commenter",
+      path: "src/app.ts",
+      start_index: 0,
+      end_index: 4,
+      anchor_content: "code",
+      text: "code",
+    };
+    await waitFor(() => expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeDefined());
+    await act(async () => placeViews.latest.get("changes:")!.onCommentOnFile!(request));
+    await waitFor(() =>
+      expect(placeViews.latest.get("files:src/app.ts")?.commentSelection).toBe(request),
+    );
+  });
+
+  it("does not offer review comments to a read-only viewer", async () => {
+    const sessionId = "s-review-comment-read-only";
+    renderPanels([{ conversationId: sessionId, permissionLevel: LEVEL_READ }]);
+    await act(async () => {
+      await workspaceTabsSession(sessionId).store.open(
+        { place: { kind: "changes" } },
+        { opener: "user" },
+      );
+    });
+    await waitFor(() => expect(placeViews.latest.get("changes:")).toBeDefined());
+    expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeUndefined();
+  });
+
   it("opens a diff link's cited lines in the review, replacing an earlier citation", async () => {
     const sessionId = "s-diff-link";
     renderPanels([{ conversationId: sessionId }]);
@@ -791,8 +856,17 @@ describe("WorkspaceTabsPanel and the Workspace settings", () => {
     await waitFor(() => expect(store.selectedTab()?.place.kind).toBe("files"));
   });
 
-  it("keeps a file a link opened before the sidebar first showed, with Settings as shipped", async () => {
+  it("pins no pages in a new session with Settings as shipped", async () => {
     window.localStorage.removeItem(PINNED_WORKSPACE_TABS_STORAGE_KEY);
+    renderPanels([{ conversationId: "s-settings-shipped" }]);
+    const { store } = workspaceTabsSession("s-settings-shipped");
+    await waitFor(() => expect(store.selectedTab()?.place.kind).toBe("new"));
+    await act(async () => {});
+    expect(store.tabs().map((tab) => ("place" in tab ? tab.place.kind : null))).toEqual(["new"]);
+  });
+
+  it("keeps a file a link opened before the sidebar first showed, with every page pinned", async () => {
+    writePinnedWorkspaceTabs(defaultWorkspaceTabs);
     const sessionId = "s-settings-link";
     await openWorkspaceFile(sessionId, "src/linked.ts", { line: 7, commentId: "c1" }, "link");
     const { store } = workspaceTabsSession(sessionId);
@@ -829,6 +903,55 @@ describe("WorkspaceTabsPanel and the Workspace settings", () => {
     });
     await waitFor(() => expect(hasTasks()).toBe(true));
     expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+  });
+});
+
+describe("pinning a page for every session from its tab's menu", () => {
+  it("offers it on a settings page's tab only, labelled by the setting as it changes", async () => {
+    renderPanels([{ conversationId: "s-pin-settings", showContentSearch: true }]);
+    const { store } = workspaceTabsSession("s-pin-settings");
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+      await store.open({ place: { kind: "search" } }, { opener: "user" });
+    });
+    const entryOf = (kind: string) =>
+      document
+        .querySelector(
+          `[data-workspace-tab-id="${store.tabs().find((tab) => "place" in tab && tab.place.kind === kind)!.id}"]`,
+        )!
+        .closest("[data-tab-strip-entry]")!;
+    const menuRows = async (kind: string) => {
+      fireEvent.contextMenu(entryOf(kind));
+      const rows = (await screen.findAllByRole("menuitem")).map((row) => row.textContent ?? "");
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      return rows.filter((row) => row.endsWith("for every session"));
+    };
+    const stored = () => window.localStorage.getItem(PINNED_WORKSPACE_TABS_STORAGE_KEY);
+
+    expect(await menuRows("search")).toEqual([]);
+    expect(await menuRows("changes")).toEqual(["Pin for every session"]);
+    // A change in Settings relabels the row.
+    act(() => writePinnedWorkspaceTabs(["changes"]));
+    const pinnedInSettings = stored();
+    expect(await menuRows("changes")).toEqual(["Unpin for every session"]);
+    act(() => writePinnedWorkspaceTabs([]));
+    const unpinnedInSettings = stored();
+    expect(await menuRows("changes")).toEqual(["Pin for every session"]);
+
+    // Choosing the row stores what Settings stores.
+    fireEvent.contextMenu(entryOf("changes"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Pin for every session" }));
+    expect(stored()).toBe(pinnedInSettings);
+    // The strip follows the setting, as it does a change in Settings.
+    const changesPinned = () =>
+      isPinnedTab(store.tabs().find((tab) => "place" in tab && tab.place.kind === "changes")!);
+    await waitFor(() => expect(changesPinned()).toBe(true));
+
+    fireEvent.contextMenu(entryOf("changes"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Unpin for every session" }));
+    expect(stored()).toBe(unpinnedInSettings);
+    await waitFor(() => expect(changesPinned()).toBe(false));
   });
 });
 
@@ -1305,67 +1428,6 @@ describe("a shell's tab", () => {
     );
     await waitFor(() => expect(stubOf("term_0")).not.toBeNull());
     expect(shownTerminals()).toHaveLength(MOUNTED_SHELL_TAB_LIMIT);
-  });
-
-  it.each([
-    {
-      name: "floats its body while a shown split's panes are cards",
-      floating: true,
-      contained: false,
-      cards: true,
-    },
-    {
-      name: "keeps its body's card without floating panes",
-      floating: false,
-      contained: false,
-      cards: false,
-    },
-    {
-      // A grid's sidebar keeps flush panes even with floating panes on.
-      name: "keeps its body's card in a contained grid with floating panes",
-      floating: true,
-      contained: true,
-      cards: false,
-    },
-  ])("$name", async ({ floating, contained, cards }) => {
-    panesGate.shown = true;
-    floatingPanes.on = floating;
-    const { select } = await openShells("s-split-cards", ["term_a", "term_b", "term_c"], {
-      permissionLevel: LEVEL_OWNER,
-      contained,
-    });
-    select("term_c");
-    const host = screen
-      .getAllByTestId("terminal-view-stub")[0]
-      .closest<HTMLElement>("[data-workspace-terminal-host]")!;
-    const body = host.closest<HTMLElement>("[data-workspace-panel-content]")!;
-    // A lone shell stays flush in the body's card.
-    expect(body).not.toHaveAttribute("data-panes-float");
-    expect(host).toHaveClass("bg-card");
-
-    act(() =>
-      updateTerminalGroups("s-split-cards", () => [
-        {
-          id: "g_ab",
-          split: {
-            layout: {
-              axis: "columns",
-              ratio: 0.5,
-              children: ["terminal:term_a", "terminal:term_b"],
-            },
-            focusedKey: "terminal:term_a",
-          },
-        },
-      ]),
-    );
-    select("term_a");
-    await waitFor(() => expect(body.hasAttribute("data-panes-float")).toBe(cards));
-    expect(host.classList.contains("bg-card")).toBe(!cards);
-
-    // Another tab shows: the body is a card again, though the split stays mounted behind it.
-    act(() => void openWorkspaceNewTab("s-split-cards"));
-    await waitFor(() => expect(body).not.toHaveAttribute("data-panes-float"));
-    expect(host).toHaveClass("bg-card");
   });
 
   it("keeps only the selected split's shells attached while the sidebar is closed", async () => {
@@ -2396,8 +2458,6 @@ describe("dragging a tab onto the session's panes", () => {
 
   beforeEach(() => {
     panesGate.shown = true;
-    // With floating panes only the main view's panes take a dropped tab, not the sidebar's split.
-    floatingPanes.on = true;
     // jsdom has no layout: the strip's entries sit in a row for the drag's collisions.
     vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
       this: Element,
@@ -2685,9 +2745,8 @@ describe("dragging a tab onto the session's panes", () => {
     expect(store.tabs().map((tab) => tab.id)).toEqual([before[1], before[0]]);
   });
 
-  it("measures and previews a dropped tab in the main view's split only, without floating panes", async () => {
+  it("measures and previews a dropped tab in the main view's split only", async () => {
     const conversationId = "s-drag-one-drop-target";
-    floatingPanes.on = false;
     const store = await openWithSplit(conversationId);
     // The sidebar shows its split of shells a and b.
     act(() => void store.select(store.tabs()[2]!.id));
@@ -3594,5 +3653,570 @@ describe("a tab shown as a pane", () => {
     act(() => void openTabAsPane(conversationId, filesId!, { agentKey: AGENT_KEY }));
     act(() => appPaneTabActions(conversationId)!.close(filesId!));
     await waitFor(() => expect(session.store.findTab(filesId!)).toBeUndefined());
+  });
+});
+
+describe("a draft side chat on a native fork", () => {
+  let restore: Pick<
+    ReturnType<typeof useChatStore.getState>,
+    "sessionHarness" | "boundAgentId" | "send"
+  >;
+  beforeEach(() => {
+    const { sessionHarness, boundAgentId, send } = useChatStore.getState();
+    restore = { sessionHarness, boundAgentId, send };
+    useChatStore.setState({
+      sessionHarness: "codex-native",
+      boundAgentId: "agent_x",
+      send: vi.fn(() => Promise.resolve()),
+      awaitingSideChatDrafts: [],
+    });
+  });
+  afterEach(() => {
+    useChatStore.setState({ ...restore, sideChatToOpen: null, awaitingSideChatDrafts: [] });
+  });
+
+  /** Open a draft side chat and send its first message, which then waits for Codex's fork. */
+  async function sendFromDraft(sessionId: string) {
+    renderPanels([{ conversationId: sessionId }]);
+    act(() => useChatStore.getState().openSideChatWithDraft("pending:one", "", sessionId));
+    fireEvent.click(await screen.findByRole("button", { name: "Start side chat" }));
+    await waitFor(() => expect(useChatStore.getState().send).toHaveBeenCalled());
+  }
+
+  it("still takes its fork when the sidebar remounts during the fork", async () => {
+    await sendFromDraft("s-side-chat");
+    cleanup();
+    renderPanels([{ conversationId: "s-side-chat" }]);
+
+    act(() => {
+      useChatStore.setState({
+        sideChatToOpen: { childId: "conv_fork", parentId: "s-side-chat" },
+      });
+    });
+
+    const chats = workspaceTabsSession("s-side-chat")
+      .store.tabs()
+      .filter((tab) => "place" in tab && tab.place.kind === "chat");
+    expect(chats).toHaveLength(1);
+    expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_fork");
+  });
+
+  it("stops waiting for its fork once its tab closes", async () => {
+    await sendFromDraft("s-side-chat-closed");
+    expect(useChatStore.getState().awaitingSideChatDrafts).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Close .*side chat$/i }));
+
+    await waitFor(() => expect(useChatStore.getState().awaitingSideChatDrafts).toEqual([]));
+  });
+});
+
+describe("the Chrome browser tab", () => {
+  let sessionCount = 0;
+  let sessionId = "";
+  const store = () => workspaceTabsSession(sessionId).store;
+  const chromeRecords = () =>
+    store()
+      .tabs()
+      .filter((tab) => "place" in tab && tab.place.kind === "chrome");
+  const hostTab = (id: string, title: string): ChromeBrowserTab => ({
+    id,
+    title,
+    url: `https://example.com/${id}`,
+  });
+  const ONE = hostTab("one", "First page");
+  const TWO = hostTab("two", "Second page");
+  const hostState = (
+    tabs: ChromeBrowserTab[],
+    shown: string | null = tabs[0]?.id ?? null,
+    opened: Record<string, string> = {},
+  ) => ({
+    type: "state",
+    url: tabs.find((tab) => tab.id === shown)?.url ?? "",
+    title: tabs.find((tab) => tab.id === shown)?.title ?? "",
+    can_go_back: false,
+    can_go_forward: false,
+    loading: false,
+    tab_id: shown,
+    tabs,
+    opened_requests: opened,
+    failed_requests: [],
+  });
+  /** The pane's connection to the host: the latest one. */
+  const socket = () => FakeChromeWebSocket.instances.at(-1)!;
+  const sockets = () => FakeChromeWebSocket.instances.length;
+  /** How many of the pane's connections the host has answered. */
+  let answered = 0;
+  /** The host's first messages on a connection; an older host can't open or close tabs. */
+  const connect = async (state: object, tabControls = true) => {
+    answered = sockets();
+    await act(async () => {
+      socket().receiveJson(state);
+      socket().receiveJson({
+        type: "ready",
+        read_only: false,
+        ...(tabControls ? { tab_controls: true, tab_requests: true } : {}),
+      });
+    });
+  };
+  /** Wait for the pane's next connection, then answer it with the host's tabs. */
+  const connectNext = async (tabs: ChromeBrowserTab[], shown = tabs[0]?.id ?? null) => {
+    await waitFor(() => expect(sockets()).toBeGreaterThan(answered));
+    await connect(hostState(tabs, shown));
+  };
+  const hostSays = (...state: Parameters<typeof hostState>) =>
+    act(async () => socket().receiveJson(hostState(...state)));
+  const sent = (type: string) =>
+    FakeChromeWebSocket.instances.flatMap((each) => each.sentOfType(type));
+  const renderChrome = (overrides: Partial<PanelOverrides> = {}) =>
+    renderPanels([{ conversationId: sessionId, showChromeBrowser: true, ...overrides }]);
+  const chooseChrome = async () =>
+    userEvent.click(await screen.findByRole("option", { name: /^Chrome browser/ }));
+  /** Show the Chrome browser from the New tab page, answering with the host's tabs. */
+  const startChrome = async (tabs: ChromeBrowserTab[], shown = tabs[0]?.id ?? null) => {
+    await chooseChrome();
+    await connectNext(tabs, shown);
+  };
+  /** Ask the host for another tab from a New tab page; it opens `tab`, shown. */
+  const openAnother = async (tabs: ChromeBrowserTab[], tab: ChromeBrowserTab) => {
+    act(() => void openWorkspaceNewTab(sessionId));
+    await chooseChrome();
+    // Its pane connects again, now shown.
+    await connectNext(tabs);
+    await waitFor(() => expect(sent("new_tab")).toHaveLength(1));
+    const [request] = sent("new_tab");
+    await hostSays([...tabs, tab], tab.id, { [String(request.request_id)]: tab.id });
+  };
+  /** Forget everything in memory, as a reload does; what was saved stays. */
+  const reload = (view: ReturnType<typeof renderPanels>) => {
+    view.rerender([]);
+    resetWorkspaceTabsSessionsForTests();
+    resetChromeBrowserTabsForTests();
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
+  };
+  const isSelected = (name: string) =>
+    expect(screen.getByRole("tab", { name })).toHaveAttribute("aria-selected", "true");
+  /** A desktop app whose menu commands the returned function sends. */
+  const stubDesktop = () => {
+    type CommandListener = (event: { command: string; browserViewId: string | null }) => void;
+    let sendCommand: CommandListener = () => {};
+    Object.assign(window, {
+      omnigentDesktop: {
+        kind: "electron",
+        onDesktopCommand: (callback: CommandListener) => {
+          sendCommand = callback;
+          return () => {};
+        },
+        setDesktopCommandState: () => {},
+      },
+    });
+    onTestFinished(() => {
+      resetDesktopCommandsForTests();
+      Reflect.deleteProperty(window, "omnigentDesktop");
+    });
+    return (command: string) => act(() => sendCommand({ command, browserViewId: null }));
+  };
+  /** Paint a frame of the page, with the stage box Draw needs, and open Draw on it. */
+  const openDraw = async () => {
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(async () => ({ width: 1280, height: 800, close: vi.fn() })),
+    );
+    const box = { left: 10, top: 20, width: 640, height: 400 } as DOMRect;
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+      new Proxy({}, { get: () => vi.fn() }) as unknown as CanvasRenderingContext2D,
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, "getBoundingClientRect").mockReturnValue(box);
+    vi.spyOn(HTMLDivElement.prototype, "getBoundingClientRect").mockReturnValue(box);
+    await act(async () => socket().receive(chromeFrame(1, 1280, 800)));
+    await userEvent.click(await screen.findByRole("button", { name: "Draw on the page" }));
+    await waitFor(() => expect(isChromeBrowserDrawing(sessionId)).toBe(true));
+  };
+  const savedChrome = {
+    id: "saved-chrome",
+    place: { kind: "chrome" as const },
+    binding: { kind: "chrome" as const },
+    openedBy: "user" as const,
+  };
+  const saveWithChrome = () =>
+    saveWorkspaceTabsSession(sessionId, {
+      tabs: [{ id: "saved-files", place: { kind: "files" }, openedBy: "user" }, savedChrome],
+      selectedTabId: savedChrome.id,
+      timeline: [{ tabId: savedChrome.id, place: savedChrome.place }],
+      cursor: 0,
+      closed: [],
+    });
+
+  const openFilesBehind = () =>
+    act(async () => {
+      await store().open(
+        { place: { kind: "files" } },
+        { opener: "user", disposition: "background" },
+      );
+    });
+  const closeOthersFromFiles = async () => {
+    if (!screen.queryByRole("tab", { name: /^Files/ })) await openFilesBehind();
+    fireEvent.contextMenu(
+      screen.getByRole("tab", { name: /^Files/ }).closest("[data-tab-strip-entry]")!,
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close other tabs" }));
+  };
+  const reopenClosedTab = () =>
+    act(() =>
+      registeredPaletteCommands()
+        .find((command) => command.label === "Reopen closed workspace tab")!
+        .run(),
+    );
+
+  // Server info is read once and cached, so it's faked before any test renders.
+  beforeAll(async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ features: { chrome_browser: true } }))),
+    );
+    await resolveServerInfo();
+    vi.unstubAllGlobals();
+  });
+
+  beforeEach(() => {
+    sessionId = `chrome-${++sessionCount}`;
+    queryClient.setQueryData(["session", sessionId], { id: sessionId, sideChatAllowed: true });
+    FakeChromeWebSocket.instances = [];
+    answered = 0;
+    vi.stubGlobal("WebSocket", FakeChromeWebSocket);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    resetChromeBrowserTabsForTests();
+    resetDesignTools();
+    takeChromeBrowserLink(sessionId);
+  });
+
+  it.each([
+    ["the server doesn't offer it", false, true],
+    ["the viewer isn't the session's owner, as an admin", true, false],
+  ])("offers no Chrome browser where %s", async (_, showChromeBrowser, owner) => {
+    queryClient.setQueryData(["session", sessionId], { id: sessionId, sideChatAllowed: owner });
+    renderChrome({ showChromeBrowser, permissionLevel: LEVEL_OWNER });
+    expect(await screen.findByRole("option", { name: /^Browser/ })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /^Chrome browser/ })).toBeNull();
+    expect(
+      registeredPaletteCommands().some(
+        (command) => command.label === "Open a new Chrome browser tab",
+      ),
+    ).toBe(false);
+  });
+
+  it("shows each host tab as a strip tab of one Chrome tab, picking it on the host", async () => {
+    renderChrome();
+    await startChrome([ONE]);
+    expect(chromeRecords()).toEqual([expect.objectContaining({ place: { kind: "chrome" } })]);
+    // The New tab page gave way to it.
+    expect(store().tabs()).toHaveLength(1);
+    isSelected("First page");
+
+    await openAnother([ONE], TWO);
+    expect(store().tabs()).toHaveLength(1);
+    isSelected("Second page");
+    expect(stripWidthCounts.latest).toBe(2);
+
+    await userEvent.click(screen.getByRole("tab", { name: "First page" }));
+    expect(sent("select_tab").at(-1)).toEqual({ type: "select_tab", id: "one" });
+    isSelected("First page");
+  });
+
+  it("closes a host tab from its strip tab, and the last one closes Chrome with nothing to reopen", async () => {
+    renderChrome();
+    await startChrome([ONE, TWO]);
+    await userEvent.click(screen.getByRole("button", { name: "Close Second page" }));
+    expect(sent("close_tab")).toEqual([{ type: "close_tab", id: "two" }]);
+    await hostSays([ONE]);
+    expect(screen.queryByRole("tab", { name: "Second page" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Close First page" }));
+    expect(sent("close_tab").at(-1)).toEqual({ type: "close_tab", id: "one" });
+    // Chrome shows a blank tab in place of its last: the browser closed.
+    await hostSays([hostTab("blank", "New Tab")]);
+    expect(chromeRecords()).toEqual([]);
+    expect(screen.queryByRole("tab", { name: "New Tab" })).toBeNull();
+    expect(store().snapshot().canReopen).toBe(false);
+  });
+
+  it("drops a saved Chrome tab whose browser closed elsewhere once access is known", () => {
+    saveWithChrome();
+    writeSessionWorkspaceState(sessionId, { chromeBrowserOpen: false });
+    const view = renderChrome({ showChromeBrowser: false, chromeBrowserPending: true });
+    expect(chromeRecords()).toHaveLength(1);
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
+    expect(chromeRecords()).toEqual([]);
+    expect(store().selectedTab()?.place).toEqual({ kind: "files" });
+    expect(store().snapshot().canReopen).toBe(false);
+    expect(sockets()).toBe(0);
+  });
+
+  it("hides the Chrome tab while access is lost, then shows it again", async () => {
+    const view = renderChrome();
+    await startChrome([ONE]);
+    const record = chromeRecords()[0].id;
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: false }]);
+    expect(screen.queryByRole("tab", { name: "First page" })).toBeNull();
+    // Nothing else could show, so a New tab does; the Chrome tab stays saved.
+    await waitFor(() => expect(store().selectedTab()?.place).toEqual({ kind: "new" }));
+    expect(store().findTab(record)).toBeDefined();
+
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
+    expect(await screen.findByRole("tab", { name: "First page" })).toBeInTheDocument();
+    expect(chromeRecords().map((tab) => tab.id)).toEqual([record]);
+  });
+
+  it("closes as one tab with Close other tabs, hiding Chrome, and Reopen shows it again", async () => {
+    renderChrome();
+    await startChrome([ONE, TWO]);
+    await closeOthersFromFiles();
+    await waitFor(() => expect(chromeRecords()).toEqual([]));
+    expect(sent("close_tab")).toEqual([]);
+
+    act(() => void store().reopenClosed());
+    await connectNext([ONE, TWO]);
+    isSelected("First page");
+    expect(screen.getByRole("tab", { name: "Second page" })).toBeInTheDocument();
+  });
+
+  it("steps through the host tabs with Next and Previous tab", async () => {
+    const send = stubDesktop();
+    renderChrome();
+    await startChrome([ONE, TWO]);
+    await act(async () => {
+      await store().open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    send("previous-tab");
+    isSelected("Second page");
+    await connectNext([ONE, TWO]);
+    await waitFor(() =>
+      expect(sent("select_tab").at(-1)).toEqual({ type: "select_tab", id: "two" }),
+    );
+    await hostSays([ONE, TWO], "two");
+    send("previous-tab");
+    isSelected("First page");
+    expect(sent("select_tab").at(-1)).toEqual({ type: "select_tab", id: "one" });
+    send("next-tab");
+    send("next-tab");
+    expect(store().selectedTab()?.place).toEqual({ kind: "files" });
+  });
+
+  it("keeps one Chrome browser tab for a host that can't open tabs, across a reload", async () => {
+    const view = renderChrome();
+    await chooseChrome();
+    await waitFor(() => expect(sockets()).toBe(1));
+    await connect(hostState([ONE]), false);
+    isSelected("Chrome browser");
+    expect(chromeRecords()).toHaveLength(1);
+
+    reload(view);
+    isSelected("Chrome browser");
+    await waitFor(() => expect(sockets()).toBeGreaterThan(answered));
+    await connect(hostState([ONE]), false);
+    expect(chromeRecords()).toHaveLength(1);
+    expect(sent("new_tab")).toEqual([]);
+  });
+
+  it("keeps the Chrome tab and the host tab it showed across a reload", async () => {
+    const view = renderChrome();
+    await startChrome([ONE, TWO], "two");
+    const record = chromeRecords()[0].id;
+    reload(view);
+    isSelected("Second page");
+    expect(chromeRecords().map((tab) => tab.id)).toEqual([record]);
+    expect(store().selectedTabId()).toBe(record);
+  });
+
+  it("opens a link in a new Chrome tab, showing the Chrome browser first", async () => {
+    renderChrome();
+    let handled = false;
+    act(() => {
+      handled = openLinkInChromeBrowser(sessionId, "https://example.com/linked");
+    });
+    expect(handled).toBe(true);
+    await connectNext([ONE]);
+    const [request] = sent("new_tab");
+    expect(request).toMatchObject({ url: "https://example.com/linked" });
+    const linked = hostTab("linked", "Linked page");
+    await hostSays([ONE, linked], "linked", { [String(request.request_id)]: "linked" });
+    isSelected("Linked page");
+    expect(chromeRecords()).toHaveLength(1);
+  });
+
+  it("keeps Chrome open for a link sent while its last tab is closing", async () => {
+    renderChrome();
+    await startChrome([ONE]);
+    await userEvent.click(screen.getByRole("button", { name: "Close First page" }));
+    expect(sent("close_tab")).toEqual([{ type: "close_tab", id: "one" }]);
+    act(() => void openLinkInChromeBrowser(sessionId, "https://example.com/linked"));
+    await waitFor(() => expect(sent("new_tab")).toHaveLength(1));
+    const [request] = sent("new_tab");
+
+    // The host closes the last tab, showing a blank one in its place, then opens the link's.
+    const blank = hostTab("blank", "New Tab");
+    await hostSays([blank], "blank");
+    const linked = hostTab("linked", "Linked page");
+    await hostSays([blank, linked], "linked", { [String(request.request_id)]: "linked" });
+    isSelected("Linked page");
+    expect(chromeRecords()).toHaveLength(1);
+    expect(readSessionWorkspaceState(sessionId).chromeBrowserOpen).toBe(true);
+  });
+
+  it("passes over the closed Chrome tab for Reopen while access is lost", async () => {
+    const view = renderChrome();
+    await startChrome([ONE]);
+    await closeOthersFromFiles();
+    await waitFor(() => expect(chromeRecords()).toEqual([]));
+
+    const reopenAvailable = () =>
+      isCommandAvailable(
+        registeredPaletteCommands().find(
+          (command) => command.label === "Reopen closed workspace tab",
+        )?.availability,
+      );
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: false }]);
+    expect(reopenAvailable()).toBe(false);
+    reopenClosedTab();
+    expect(chromeRecords()).toEqual([]);
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
+    expect(reopenAvailable()).toBe(true);
+    reopenClosedTab();
+    await connectNext([ONE]);
+    isSelected("First page");
+  });
+
+  it("brings the Chrome browser back for a Reopen while access loads after a reload", async () => {
+    const view = renderChrome();
+    await startChrome([ONE]);
+    await closeOthersFromFiles();
+    await waitFor(() => expect(chromeRecords()).toEqual([]));
+
+    view.rerender([]);
+    resetWorkspaceTabsSessionsForTests();
+    resetChromeBrowserTabsForTests();
+    view.rerender([
+      { conversationId: sessionId, showChromeBrowser: false, chromeBrowserPending: true },
+    ]);
+    reopenClosedTab();
+    expect(chromeRecords()).toHaveLength(1);
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
+    await connectNext([ONE]);
+    isSelected("First page");
+  });
+
+  it("returns focus to the strip after a keyboard close of a Chrome tab", async () => {
+    renderChrome();
+    await startChrome([ONE, TWO]);
+    act(() => screen.getByRole("tab", { name: "First page" }).focus());
+    pressCloseTab();
+    expect(sent("close_tab")).toEqual([{ type: "close_tab", id: "one" }]);
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Second page" })).toHaveFocus());
+  });
+
+  it("shows another tab in place of a hidden Chrome tab that Back lands on, keeping Forward", async () => {
+    const view = renderChrome();
+    const openNew = (place: WorkspacePlace) =>
+      act(async () => {
+        await store().open({ place }, { opener: "user", disposition: "new" });
+      });
+    await openNew({ kind: "files" });
+    act(() => void openWorkspaceNewTab(sessionId));
+    await startChrome([ONE]);
+    await openNew({ kind: "tasks" });
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: false }]);
+
+    await act(async () => void (await store().go("back")));
+    await waitFor(() => expect(store().selectedTab()?.place.kind).not.toBe("chrome"));
+    expect(screen.queryByRole("tab", { name: "First page" })).toBeNull();
+    await act(async () => void (await store().go("forward")));
+    expect(store().selectedTab()?.place).toEqual({ kind: "tasks" });
+  });
+
+  it("offers Move and Close other tabs by the Chrome tab, not by its host tabs", async () => {
+    renderChrome();
+    await startChrome([ONE, TWO]);
+    const availableNow = (label: string) =>
+      isCommandAvailable(
+        registeredPaletteCommands().find((command) => command.label === label)?.availability,
+      );
+    const labels = [
+      "Move workspace tab left",
+      "Move workspace tab right",
+      "Close other workspace tabs",
+    ];
+    expect(labels.map(availableNow)).toEqual([false, false, false]);
+
+    await act(async () => {
+      await store().open(
+        { place: { kind: "files" } },
+        { opener: "user", disposition: "background", position: "end" },
+      );
+    });
+    await userEvent.click(screen.getByRole("tab", { name: "Second page" }));
+    expect(labels.map(availableNow)).toEqual([false, true, true]);
+
+    // Move right takes the whole Chrome tab past Files, its host tabs as they were.
+    act(() =>
+      registeredPaletteCommands()
+        .find((command) => command.label === "Move workspace tab right")!
+        .run(),
+    );
+    const stripNames = () => screen.getAllByRole("tab").map((tab) => tab.textContent);
+    await waitFor(() => expect(stripNames()).toEqual(["Files", "First page", "Second page"]));
+    isSelected("Second page");
+  });
+
+  it.each([
+    ["Chrome is the default browser", true],
+    ["the embedded Browser is unavailable", false],
+  ])(
+    "opens a new Chrome tab from the desktop's New Browser Tab where %s",
+    async (_, showBrowserTab) => {
+      const send = stubDesktop();
+      if (showBrowserTab) writeDefaultBrowser("chrome");
+      renderChrome({ showBrowserTab });
+      await startChrome([ONE]);
+      send("new-browser-tab");
+      await waitFor(() => expect(sent("new_tab")).toHaveLength(1));
+      const [request] = sent("new_tab");
+      await hostSays([ONE, TWO], "two", { [String(request.request_id)]: "two" });
+      isSelected("Second page");
+      expect(chromeRecords()).toHaveLength(1);
+      expect(browserTabCount(sessionId)).toBe(0);
+    },
+  );
+
+  it("holds the Chrome tab on screen while Draw is open", async () => {
+    renderChrome();
+    await startChrome([ONE, TWO]);
+    await openDraw();
+    const picks = sent("select_tab").length;
+    await userEvent.click(screen.getByRole("tab", { name: "Second page" }));
+    expect(sent("select_tab")).toHaveLength(picks);
+    isSelected("First page");
+    expect(screen.queryByRole("button", { name: "Close First page" })).toBeNull();
+    const open = registeredPaletteCommands().find(
+      (command) => command.label === "Open a new Chrome browser tab",
+    );
+    expect(open && isCommandAvailable(open.availability)).toBe(false);
+  });
+
+  it("keeps the Chrome tab through Close other tabs while Draw is open", async () => {
+    renderChrome();
+    await startChrome([ONE, TWO]);
+    const record = chromeRecords()[0].id;
+    await openFilesBehind();
+    await openDraw();
+    await closeOthersFromFiles();
+    // Close other tabs shows Files, which ends Draw as leaving the Chrome tab does.
+    await waitFor(() => expect(store().selectedTab()?.place).toEqual({ kind: "files" }));
+    expect(chromeRecords().map((tab) => tab.id)).toEqual([record]);
+    expect(screen.getByRole("tab", { name: "Second page" })).toBeInTheDocument();
+    expect(sent("close_tab")).toEqual([]);
   });
 });

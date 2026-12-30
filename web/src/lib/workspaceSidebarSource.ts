@@ -12,7 +12,7 @@ import {
 } from "@/hooks/useWorkspaceChangedFiles";
 import type { RevisionSpec } from "@/lib/customComparison";
 import { authenticatedFetch } from "@/lib/identity";
-import type { ListedEntry } from "@/lib/workspaceApi";
+import type { ComparisonPatchPage, ListedEntry } from "@/lib/workspaceApi";
 import {
   type ComparisonInit,
   ComparisonKind,
@@ -101,6 +101,17 @@ export interface WorkspaceSidebarSource {
     /** A folder relative to the workspace, such as a worktree; empty for the workspace. */
     repository?: string,
   ) => Promise<FileContentResponse>;
+  /**
+   * One page of a comparison's patch, or null where no route serves it or the host refused
+   * it; a source without it has every file read whole.
+   */
+  readComparisonPatch?: (
+    sessionId: string,
+    request: { base: string; head: string; startAfter: string; ignoreWhitespace: boolean },
+    signal?: AbortSignal,
+    /** A folder relative to the workspace, such as a worktree; empty for the workspace. */
+    repository?: string,
+  ) => Promise<ComparisonPatchPage | null>;
   readLinkText: (sessionId: string, path: string, signal?: AbortSignal) => Promise<Uint8Array>;
   listRepositoryRefs: (
     sessionId: string,
@@ -337,6 +348,8 @@ export const DEFAULT_WORKSPACE_SIDEBAR_SOURCE: WorkspaceSidebarSource = {
         nestedRepositories,
       ),
     ),
+  readComparisonPatch: (sessionId, request, signal, repository) =>
+    workspaceSidebarApi().readComparisonPatch(sessionId, request, signal, repository),
   readBaseFile: (sessionId, file, signal, repository) =>
     hostOnly("readBaseFile", signal, () =>
       workspaceSidebarApi().readBaseFile(sessionId, file, signal, repository),

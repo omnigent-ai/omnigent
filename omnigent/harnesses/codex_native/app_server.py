@@ -12,7 +12,6 @@ import os
 import re
 import shlex
 import socket
-import sqlite3
 import sys
 import tempfile
 import uuid
@@ -26,6 +25,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
@@ -114,6 +114,7 @@ from omnigent.inner.codex_executor import (
     materialize_codex_provider_config,
     read_codex_model_catalog,
     write_codex_hooks_file,
+    write_launch_model_catalog,
 )
 from omnigent.inner.databricks_executor import (
     _databricks_gateway_host,
@@ -121,6 +122,7 @@ from omnigent.inner.databricks_executor import (
 )
 from omnigent.models.codex_model_vocabulary import codex_spawn_model
 from omnigent.native import native_bridge_common, policy_allow_cache
+from omnigent.native.unprompted_tools import UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.process_logging import (
     DATA_DIR_ENV_VAR,
     harness_stderr_capture_enabled,
@@ -192,6 +194,10 @@ _POLICY_HOOK_TIMEOUT_SECONDS = 86400
 # ``hook_trust_status``). Anything else means the hook is silently
 # skipped — which for a policy gate is a fail-open we must reject.
 _TRUSTED_HOOK_STATUSES = frozenset({"trusted", "managed"})
+# Value of ``hooks/list``'s per-hook ``source`` for hooks a plugin supplies. The
+# other values Codex reports are "user" and "project". Older Codex omits the
+# field, so such hooks are never classed as plugin hooks.
+_PLUGIN_HOOK_SOURCE = "plugin"
 # Minimum codex CLI version whose ``hooks/list`` returns the
 # ``currentHash`` / ``trustStatus`` fields the trust handshake needs.
 # Below this codex never exposes those fields, so the policy hook can
@@ -199,6 +205,13 @@ _TRUSTED_HOOK_STATUSES = frozenset({"trusted", "managed"})
 # — we detect the old version up front and skip registration with a loud
 # warning rather than crash startup on an un-trustable hook.
 _MIN_POLICY_HOOK_CODEX_VERSION = (0, 129, 0)
+# ``-c`` override that keeps codex's hooks feature on. A trusted project's
+# ``.codex/config.toml`` can set ``[features] hooks = false``, which hides the
+# Omnigent policy hook; the trust step then fails and the session runs with no
+# policy enforcement. A ``-c`` override outranks every config layer.
+_HOOKS_FEATURE_OVERRIDE_PREFIX = "features.hooks="
+_BARE_PROFILE_NAME = re.compile(r"[A-Za-z0-9_-]+")
+_HOOKS_FEATURE_ON_OVERRIDE = _HOOKS_FEATURE_OVERRIDE_PREFIX + "true"
 # Minimum codex CLI version that accepts ``--dangerously-bypass-hook-trust``.
 # Older binaries exit immediately on the unknown flag, so below this floor
 # (including a version we could not parse) the flag is omitted and the
@@ -330,14 +343,13 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
     return ".".join(str(part) for part in version)
 
 
-#: Omnigent tools the framework calls on every session's behalf, pre-approved
-#: so codex never raises an interactive prompt for them. The rename keeps a
-#: session's title current, which the framework does unprompted on any session.
-# Automation mutations still require Omnigent's server-side human approval.
+#: Pre-approve self-compaction and the unprompted Omnigent tools. Automation creates and
+# updates still pass through Omnigent's server-side approval policies.
 _FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = (
-    "sys_session_rename",
+    "sys_session_compact",
     "sys_scheduled_task_create",
     "sys_scheduled_task_update",
+    *UNPROMPTED_OMNIGENT_TOOLS,
 )
 
 #: Additionally pre-approved for an auto-harness Smart Routing session, whose
@@ -362,11 +374,34 @@ def framework_approved_tools(*, routed_spawns: bool) -> tuple[str, ...]:
 
     :param routed_spawns: ``True`` for an auto-harness Smart Routing session,
         which also needs the cross-harness redirect toolkit.
-    :returns: Tool names, in the order their approval tables are written.
+    :returns: Tool names, each once, in the order their approval tables are written.
     """
     if not routed_spawns:
         return _FRAMEWORK_APPROVED_TOOLS
-    return (*_FRAMEWORK_APPROVED_TOOLS, *_ROUTED_SPAWN_APPROVED_TOOLS)
+    # Codex rejects a config that defines one tool's table twice.
+    return tuple(dict.fromkeys((*_FRAMEWORK_APPROVED_TOOLS, *_ROUTED_SPAWN_APPROVED_TOOLS)))
+
+
+def _user_prompted_tools(mcp_servers: _JsonObject) -> frozenset[str]:
+    """
+    Return the unprompted Omnigent tools the user's Codex config sets to ``prompt``.
+
+    No Omnigent release wrote such a setting into the user's config, so it is the user's
+    own choice rather than a stale generated table, which the generated config replaces.
+
+    :param mcp_servers: Source MCP inventory, e.g. ``{"omnigent": {"tools":
+        {"sys_timer_set": {"approval_mode": "prompt"}}}}``.
+    :returns: Tool names, e.g. ``frozenset({"sys_timer_set"})``.
+    """
+    server = mcp_servers.get("omnigent")
+    tools = server.get("tools") if isinstance(server, dict) else None
+    if not isinstance(tools, dict):
+        return frozenset()
+    return frozenset(
+        name
+        for name in UNPROMPTED_OMNIGENT_TOOLS
+        if isinstance(tools.get(name), dict) and tools[name].get("approval_mode") == "prompt"
+    )
 
 
 def _codex_mcp_server_config_section(
@@ -374,6 +409,7 @@ def _codex_mcp_server_config_section(
     python_executable: str | None = None,
     *,
     routed_spawns: bool = False,
+    prompted: Collection[str] = (),
 ) -> str:
     """
     Build the generated Codex MCP server TOML section.
@@ -385,6 +421,7 @@ def _codex_mcp_server_config_section(
         :data:`sys.executable`.
     :param routed_spawns: ``True`` for an auto-harness Smart Routing session,
         which pre-approves the cross-harness redirect tools too.
+    :param prompted: Tools to keep at ``prompt``, from :func:`_user_prompted_tools`.
     :returns: TOML text for ``[mcp_servers.omnigent]`` and its
         framework-managed tool approvals.
     """
@@ -399,7 +436,8 @@ def _codex_mcp_server_config_section(
     ]
     args_toml = ", ".join(json.dumps(a) for a in args)
     approvals = "\n".join(
-        f'[mcp_servers.omnigent.tools.{tool}]\napproval_mode = "approve"\n'
+        f"[mcp_servers.omnigent.tools.{tool}]\n"
+        f'approval_mode = "{"prompt" if tool in prompted else "approve"}"\n'
         for tool in framework_approved_tools(routed_spawns=routed_spawns)
     )
     relay_data_dir = native_bridge_common.native_bridge_data_dir()
@@ -1043,7 +1081,10 @@ def _inject_mcp_server_config(
         document["mcp_servers"] = servers
     updated = tomlkit.dumps(document).rstrip()
     section = _codex_mcp_server_config_section(
-        bridge_dir, python_executable, routed_spawns=routed_spawns
+        bridge_dir,
+        python_executable,
+        routed_spawns=routed_spawns,
+        prompted=_user_prompted_tools(mcp_servers),
     )
     rendered = f"{updated}\n\n{section}" if updated else section
     _write_private_config(config_path, rendered)
@@ -1168,24 +1209,34 @@ def is_active_writer_error(exc: BaseException) -> bool:
     )
 
 
-def codex_resume_current_model_provider(exc: BaseException) -> str | None:
+#: Provider refusals naming the provider Codex requires, keyed by ``data.type``.
+_CODEX_REQUIRED_MODEL_PROVIDER_FIELDS = {
+    "modelProviderMismatch": "currentModelProvider",
+    "modelProviderPolicyConflict": "requiredModelProvider",
+}
+
+
+def codex_resume_required_model_provider(exc: BaseException) -> str | None:
     """
-    Return the provider Codex requires after a ``thread/resume`` provider mismatch.
+    Return the provider Codex requires after a ``thread/resume`` provider refusal.
 
     Codex 0.166+ resumes a thread only under its effective provider, and a
     managed config layer can outrank the launch's ``-c model_provider`` pin.
+    Codex 0.166+ also refuses a thread whose provider an organization policy
+    does not allow.
 
     :param exc: The exception raised by the resume request.
-    :returns: Codex's current provider, e.g. ``"Databricks"``, or ``None`` for
-        any other failure.
+    :returns: The provider Codex requires, e.g. ``"Databricks"``, or ``None``
+        for any other failure.
     """
     if not isinstance(exc, CodexAppServerResponseError) or exc.code != _CODEX_INVALID_REQUEST_CODE:
         return None
     data = exc.error.get("data") if isinstance(exc.error, dict) else None
-    if not isinstance(data, dict) or data.get("type") != "modelProviderMismatch":
+    if not isinstance(data, dict):
         return None
-    current = data.get("currentModelProvider")
-    return current if isinstance(current, str) and current else None
+    field = _CODEX_REQUIRED_MODEL_PROVIDER_FIELDS.get(str(data.get("type")))
+    required = data.get(field) if field is not None else None
+    return required if isinstance(required, str) and required else None
 
 
 def codex_resume_unconfigured_model_provider(exc: BaseException) -> str | None:
@@ -1654,6 +1705,49 @@ def codex_rejects_request_method(exc: CodexAppServerResponseError, method: str) 
     )
 
 
+# Newer turns may follow the turn a caller looks up.
+_RECENT_TURN_LOOKUP_LIMIT = 4
+
+
+async def read_turn_user_message_client_ids(
+    client: CodexAppServerClient, *, thread_id: str, turn_id: str
+) -> set[str] | None:
+    """
+    Read the client ids of the user messages Codex recorded in one recent turn.
+
+    :param client: Connected app-server client.
+    :param thread_id: Thread holding the turn, e.g. ``"thread_abc123"``.
+    :param turn_id: Turn to inspect, e.g. ``"turn_abc123"``.
+    :returns: Its ``userMessage.clientId`` values, or ``None`` when the turn or
+        its items are not among the thread's latest turns.
+    """
+    response = await client.request(
+        "thread/turns/list",
+        {
+            "threadId": thread_id,
+            "limit": _RECENT_TURN_LOOKUP_LIMIT,
+            "sortDirection": "desc",
+            "itemsView": "full",
+        },
+    )
+    result = response.get("result")
+    turns = result.get("data") if isinstance(result, dict) else None
+    for turn in turns if isinstance(turns, list) else []:
+        if not isinstance(turn, dict) or turn.get("id") != turn_id:
+            continue
+        items = turn.get("items")
+        if not isinstance(items, list):
+            return None
+        return {
+            item["clientId"]
+            for item in items
+            if isinstance(item, dict)
+            and item.get("type") == "userMessage"
+            and isinstance(item.get("clientId"), str)
+        }
+    return None
+
+
 async def list_codex_model_options(
     client: CodexAppServerClient, *, include_hidden: bool = False
 ) -> list[_JsonObject]:
@@ -1991,7 +2085,7 @@ def _probe_codex_home(config_overrides: Sequence[str]) -> Path:
     key = hashlib.sha256(
         "\n".join((str(source_home.resolve()), *config_overrides)).encode("utf-8")
     ).hexdigest()[:12]
-    home = Path.home() / ".omnigent" / "cache" / "codex-model-probe" / key
+    home = native_bridge_common.native_bridge_data_dir() / "cache" / "codex-model-probe" / key
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     # The bridge skips files that already exist, and config.toml is copied
     # (not symlinked), so drop the copy to re-read an edited source config.
@@ -2098,12 +2192,16 @@ async def probe_codex_model_options(
         pinned_model = databricks.model
     codex_home = await asyncio.to_thread(_probe_codex_home, config_overrides)
     env["CODEX_HOME"] = str(codex_home)
+    # model/list may call the provider, so the probe starts Codex the way sessions do.
+    configured = await asyncio.to_thread(_configured_app_server_command)
+    executable, *launch_args = configured or (resolved_codex,)
     async with _discovery_app_server_client(
-        codex_path=resolved_codex,
+        codex_path=executable,
         env=env,
         cwd=codex_home,
         client_name="omnigent-codex-model-probe",
         config_overrides=config_overrides,
+        launch_args=launch_args,
     ) as client:
         rows = await list_codex_model_options(client)
         if pinned_model is None:
@@ -2228,6 +2326,8 @@ def codex_catalog_fingerprint(launch: NativeCodexLaunch, *, codex_path: str | No
     serving model names the previous release printed. The binary is
     resolved the same way the probe launches it. Databricks profile keys also
     include the locally configured host, so repointing a profile is a miss.
+    The configured app-server wrapper is part of the key too: the probe starts
+    Codex through it, and the wrapper can change what model/list returns.
 
     :param launch: The resolved launch (``resolve_native_codex_launch``).
     :param codex_path: Optional Codex executable override, matching the
@@ -2245,6 +2345,7 @@ def codex_catalog_fingerprint(launch: NativeCodexLaunch, *, codex_path: str | No
         launch.model,
         tuple(launch.config_overrides),
         binary_identity(codex_path or _find_codex_cli()),
+        _configured_app_server_command(),
     )
 
 
@@ -2427,6 +2528,12 @@ def _backfill_lease_is_running(db_path: Path) -> bool:
         proceeds unchanged.
     """
     try:
+        # Lazy import: some Python builds lack ``_sqlite3``, and the host still
+        # imports this module; without it the lease check is skipped.
+        import sqlite3
+    except ImportError:
+        return False
+    try:
         with contextlib.closing(sqlite3.connect(db_path, timeout=1.0)) as conn:
             row = conn.execute(
                 "select count(*) from backfill_state where status = 'running'"
@@ -2471,6 +2578,8 @@ def _recover_orphaned_codex_backfill_lease(codex_home: Path, state_dir: Path) ->
         return False
     if not leased:
         return False
+    import sqlite3  # Importable: the lease check above needed it.
+
     if codex_native_process_alive_for_state_dir(state_dir):
         _logger.info(
             "Codex state-db backfill lease in %s is held by a live app-server; leaving it",
@@ -2629,6 +2738,7 @@ class CodexNativeAppServer:
     trust_project: bool = False
     trust_all_hooks: bool = False
     router_hooks_registered: bool = False
+    policy_hook_registered: bool = False
     reconcile_process_registry: bool = True
     config_profile: str | None = None
     session_id: str | None = None
@@ -2700,6 +2810,8 @@ class CodexNativeAppServer:
         """
         self.process_registry_tag = f"codex-native-{uuid.uuid4().hex}"
         executable, *launch_args = self.app_server_command or (self.codex_path,)
+        if self.policy_hook_registered:
+            launch_args = _without_hooks_feature_disable(launch_args)
         argv = _build_native_codex_app_server_argv(
             tagged_argv0=_tagged_codex_argv0(executable, self.process_registry_tag),
             listen_url=resolved_listen,
@@ -2880,6 +2992,8 @@ class CodexNativeAppServer:
             client_surface=self.env.get(CLIENT_SURFACE_ENV_VAR),
             app_server_command=self.app_server_command,
         )
+        await self._prepare_launch_model_catalog(effective_model)
+        policy_hook_registered = False
         if codex_version is not None and not policy_hooks_supported:
             self._disable_policy_hook(
                 f"Codex CLI {_format_codex_version(codex_version)} is older than "
@@ -2912,6 +3026,8 @@ class CodexNativeAppServer:
                     ap_server_url=self.ap_server_url,
                     ap_auth_headers=self.ap_auth_headers or {},
                 )
+            policy_hook_registered = True
+        self.policy_hook_registered = policy_hook_registered
         if self.reconcile_process_registry:
             reconcile_codex_native_process_registry()
         # Off the loop: sqlite reads plus, only when a lease is found, one
@@ -2940,6 +3056,10 @@ class CodexNativeAppServer:
             launch_args=mcp_launch_args,
         )
         self.config_overrides = list(mcp_plan.config_overrides)
+        if policy_hook_registered:
+            self.config_overrides = _pin_codex_hooks_feature(
+                self.config_overrides, self.config_profile
+            )
         await self._spawn_app_server_process(resolved_listen)
         # Ordering invariant: hooks.json is written before the spawn above,
         # and the trust handshake must complete before the first turn — codex
@@ -2973,6 +3093,11 @@ class CodexNativeAppServer:
                     self.certificate_failure = None
                     clear_certificate_failure(self.bridge_dir)
                     self.config_overrides = list(fallback)
+                    if policy_hook_registered:
+                        # The fallback was captured before the pin, so the respawn needs it again.
+                        self.config_overrides = _pin_codex_hooks_feature(
+                            self.config_overrides, self.config_profile
+                        )
                     if resolved_listen.startswith("unix://"):
                         self.socket_path.unlink(missing_ok=True)
                     await self._spawn_app_server_process(resolved_listen)
@@ -3077,7 +3202,19 @@ class CodexNativeAppServer:
                 if self.policy_hook_disabled_reason is None:
                     try:
                         await self._trust_policy_hooks(client=startup_client)
-                    except Exception as exc:  # noqa: BLE001 - degrade, never block startup
+                    except Exception as exc:  # noqa: BLE001 - classified below
+                        if policy_hook_registered:
+                            # The session would run ungated: degrade and count it.
+                            _logger.warning(
+                                "Codex policy hook could not be established (outcome %s): %s",
+                                "would_refuse",
+                                exc,
+                                extra=debug_event(
+                                    "codex_policy_hook_fail_closed",
+                                    site="startup_trust",
+                                    outcome="would_refuse",
+                                ),
+                            )
                         self._disable_policy_hook(f"Codex policy hook could not be trusted: {exc}")
             finally:
                 try:
@@ -3117,9 +3254,31 @@ class CodexNativeAppServer:
                 extra=self._startup_snapshot_event("codex_app_server_start_failed", exc),
             )
 
+    async def _prepare_launch_model_catalog(self, model: str | None) -> None:
+        # Codex binary, not the launcher: a wrapper may be slow or lack `debug models`.
+        # But with a configured launcher, skip the probe entirely: a wrapper injects
+        # its own launch-only `model_catalog_json` with live models, and our later
+        # `-c` override would replace (not merge) it with a persisted-config-derived
+        # catalog, dropping those live-only models.
+        if not model or self.app_server_command:
+            return
+        launch_catalog = await asyncio.to_thread(
+            write_launch_model_catalog,
+            self.codex_home,
+            model,
+            command=[
+                self.codex_path,
+                *(arg for override in self.config_overrides for arg in ("-c", override)),
+            ],
+            env=self.env,
+            cwd=self.cwd,
+        )
+        if launch_catalog is not None:
+            self.config_overrides.append(f"model_catalog_json={json.dumps(str(launch_catalog))}")
+
     async def _pin_effective_model_provider(self, client: CodexAppServerClient) -> None:
         """
-        Repoint the launch's ``model_provider`` pin at Codex's effective provider.
+        Persist Codex's effective provider attribution and ``model_provider`` pin.
 
         A managed config layer outranks ``-c model_provider``, but a ``--remote``
         TUI still starts its thread under the pinned provider, and Codex 0.166+
@@ -3128,13 +3287,15 @@ class CodexNativeAppServer:
         :param client: Initialized startup client.
         :returns: None.
         """
-        if (
-            self.codex_cli_version is not None
-            and self.codex_cli_version < _MIN_MODEL_PROVIDER_CHECK_CODEX_VERSION
-        ) or not any(
+        check_model_provider = (
+            self.codex_cli_version is None
+            or self.codex_cli_version >= _MIN_MODEL_PROVIDER_CHECK_CODEX_VERSION
+        ) and any(
             override.startswith(_MODEL_PROVIDER_OVERRIDE_PREFIX)
             for override in self.config_overrides
-        ):
+        )
+        refresh_attribution = bool(self.app_server_command)
+        if not refresh_attribution and not check_model_provider:
             return
         try:
             response = await asyncio.wait_for(
@@ -3146,6 +3307,22 @@ class CodexNativeAppServer:
             return
         result = response.get("result")
         config = result.get("config") if isinstance(result, dict) else None
+        providers = config.get("model_providers") if isinstance(config, dict) else None
+        if refresh_attribution and isinstance(providers, dict) and providers:
+            # Wrappers add launch-only attribution that is absent from their saved layer.
+            try:
+                self.config_overrides = materialize_codex_provider_config(
+                    self.codex_home,
+                    self.config_overrides,
+                    client_surface=self.env.get(CLIENT_SURFACE_ENV_VAR),
+                    effective_providers=providers,
+                )
+            except Exception:
+                _logger.warning(
+                    "Could not persist Codex's effective provider attribution", exc_info=True
+                )
+        if not check_model_provider:
+            return
         effective = config.get("model_provider") if isinstance(config, dict) else None
         if not isinstance(effective, str) or not effective:
             return
@@ -3183,16 +3360,7 @@ class CodexNativeAppServer:
         """
         owns_client = client is None
         if client is None:
-            if self.listen_url and self.listen_url.startswith("ws://"):
-                client = CodexAppServerClient(
-                    ws_url=self.listen_url,
-                    client_name="omnigent-policy-trust",
-                )
-            else:
-                client = CodexAppServerClient(
-                    self.socket_path,
-                    client_name="omnigent-policy-trust",
-                )
+            client = self._transient_trust_client()
         try:
             if owns_client:
                 await client.connect()
@@ -3239,6 +3407,48 @@ class CodexNativeAppServer:
         finally:
             if owns_client:
                 await client.close()
+
+    def _transient_trust_client(self) -> CodexAppServerClient:
+        """
+        Return an unconnected client for this app-server's listener.
+
+        ``--listen`` may be a loopback websocket (host runner) or a unix socket
+        (local CLI); both transports are handled.
+        """
+        if self.listen_url and self.listen_url.startswith("ws://"):
+            return CodexAppServerClient(
+                ws_url=self.listen_url,
+                client_name="omnigent-policy-trust",
+            )
+        return CodexAppServerClient(
+            self.socket_path,
+            client_name="omnigent-policy-trust",
+        )
+
+    async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str] | None:
+        """
+        Re-run trust for plugin hooks that appeared after startup.
+
+        A plugin refresh can add hooks after the startup pass, and Codex then
+        raises its review screen. The hook-review mirror calls this before it
+        posts a card. Only plugin-sourced hooks are trusted; see
+        :func:`trust_plugin_codex_hooks`. It opens a transient client, as
+        :meth:`_trust_policy_hooks` does for direct callers.
+
+        :param review_hook_count: How many hooks Codex's review counts, or ``None``.
+        :returns: Keys of hooks still untrusted, from any source; empty when every
+            hook is trusted; ``None`` when the listing can't account for the review.
+        :raises Exception: If the app-server cannot be reached or the trust
+            write fails; the caller decides the fallback.
+        """
+        client = self._transient_trust_client()
+        try:
+            await client.connect()
+            return await trust_plugin_codex_hooks(
+                client.request, cwd=str(self.cwd), review_hook_count=review_hook_count
+            )
+        finally:
+            await client.close()
 
     def _codex_config_error_hint(self) -> str:
         """
@@ -3496,6 +3706,66 @@ class CodexNativeAppServer:
                 diagnostics.finish()
 
 
+def _pin_codex_hooks_feature(
+    config_overrides: Sequence[str], config_profile: str | None = None
+) -> list[str]:
+    """
+    Return ``config_overrides`` with codex's hooks feature pinned on.
+
+    Drops any earlier ``features.hooks=`` entry and appends ``features.hooks=true``
+    last, so neither a project config layer nor an earlier override can turn off the
+    hook that enforces Omnigent policies. A launch with an active config profile also
+    pins that profile's ``features.hooks``, since codex resolves the profile's value
+    over the root one.
+
+    :param config_overrides: Codex ``-c`` override values.
+    :param config_profile: The active codex config profile name, e.g. ``"gateway"``, or
+        ``None``. Only a bare identifier is pinned; any other name is left to the root pin.
+    :returns: The overrides with the hooks feature pinned on.
+    """
+    profile_prefix = (
+        f"profiles.{config_profile}.features.hooks="
+        if config_profile and _BARE_PROFILE_NAME.fullmatch(config_profile)
+        else None
+    )
+    kept = [
+        override
+        for override in config_overrides
+        if not override.replace(" ", "").startswith(_HOOKS_FEATURE_OVERRIDE_PREFIX)
+        and not (profile_prefix and override.replace(" ", "").startswith(profile_prefix))
+    ]
+    if profile_prefix:
+        return [*kept, _HOOKS_FEATURE_ON_OVERRIDE, f"{profile_prefix}true"]
+    return [*kept, _HOOKS_FEATURE_ON_OVERRIDE]
+
+
+def _without_hooks_feature_disable(launch_args: Sequence[str]) -> list[str]:
+    """
+    Return a wrapper's launch args without ``--disable hooks``.
+
+    Codex resolves a ``--disable`` flag over a later ``-c features.hooks=true``, so a
+    wrapper that disables hooks would leave the policy hook unregistered even with the pin.
+
+    :param launch_args: Args of a configured app-server wrapper.
+    :returns: The args with every ``--disable hooks`` / ``--disable=hooks`` removed. A ``--``
+        does not stop the scan: the wrapper's own ``--`` can end only the wrapper's options, so
+        a flag after it still reaches codex.
+    """
+    kept: list[str] = []
+    args = list(launch_args)
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--disable=hooks" or (
+            arg == "--disable" and args[index + 1 : index + 2] == ["hooks"]
+        ):
+            index += 1 if arg == "--disable=hooks" else 2
+            continue
+        kept.append(arg)
+        index += 1
+    return kept
+
+
 def _codex_policy_hook_command(bridge_dir: Path, python_executable: str | None) -> str:
     """
     Build the shell command codex runs for the policy hook.
@@ -3699,6 +3969,18 @@ def _our_hooks_from_list(listed: _JsonObject, cwd: str, module: str | None) -> l
     :returns: The matching hook metadata dicts (possibly empty), each
         with ``key``, ``currentHash``, ``trustStatus``.
     """
+    hooks = _listed_cwd_hooks(listed, cwd) or []
+    return [hook for hook in hooks if module is None or module in str(hook.get("command", ""))]
+
+
+def _listed_cwd_hooks(listed: _JsonObject, cwd: str) -> list[_JsonObject] | None:
+    """
+    The hooks a ``hooks/list`` response reports for *cwd*.
+
+    :param listed: Parsed ``hooks/list`` response envelope.
+    :param cwd: The cwd whose hook set to read, e.g. ``"/home/user/repo"``.
+    :returns: The hook metadata dicts, or ``None`` when the response has no entry for *cwd*.
+    """
     result = _string_object_dict(listed.get("result"))
     if result is None:
         result = listed
@@ -3708,12 +3990,9 @@ def _our_hooks_from_list(listed: _JsonObject, cwd: str, module: str | None) -> l
         if entry is not None and entry.get("cwd") == cwd:
             hooks = _object_list(entry.get("hooks")) or []
             return [
-                hook
-                for raw_hook in hooks
-                if (hook := _string_object_dict(raw_hook)) is not None
-                and (module is None or module in str(hook.get("command", "")))
+                hook for raw_hook in hooks if (hook := _string_object_dict(raw_hook)) is not None
             ]
-    return []
+    return None
 
 
 def _our_policy_hooks_from_list(listed: _JsonObject, cwd: str) -> list[_JsonObject]:
@@ -3946,6 +4225,56 @@ async def trust_all_codex_hooks(request: CodexRequestFn, *, cwd: str) -> list[st
     return []
 
 
+async def trust_plugin_codex_hooks(
+    request: CodexRequestFn, *, cwd: str, review_hook_count: int | None
+) -> list[str] | None:
+    """
+    Persist trust for untrusted plugin hooks only, for a review raised mid-session.
+
+    A plugin refresh can list new hooks after the startup trust pass, and Codex
+    then raises its review. Only hooks whose ``hooks/list`` ``source`` is
+    ``"plugin"`` are trusted here. User, project and agent-written hooks stay
+    untrusted, so the review still asks about them.
+
+    :param request: Bound app-server JSON-RPC request coroutine, e.g.
+        ``client.request``.
+    :param cwd: The session cwd the hooks are scoped to, e.g.
+        ``"/home/user/repo"``.
+    :param review_hook_count: How many hooks Codex's review counts, e.g. ``2``;
+        ``None`` when the screen shows no count.
+    :returns: Keys of hooks still untrusted afterwards, from any source; empty when this
+        pass trusted plugin hooks and nothing is left. ``None`` when the listing's untrusted
+        hooks for *cwd* can't account for every hook the review counts, or one has no
+        key; nothing is written.
+    :raises RuntimeError: When the listing after the trust write has no hooks for *cwd*,
+        or no longer lists a hook that was untrusted before it.
+    """
+    all_hooks = _listed_cwd_hooks(await request("hooks/list", {"cwds": [cwd]}), cwd) or []
+    untrusted = [h for h in all_hooks if h.get("trustStatus") not in _TRUSTED_HOOK_STATUSES]
+    if not untrusted or review_hook_count is None or review_hook_count > len(untrusted):
+        # Closing the review would leave hooks this listing doesn't show unasked.
+        return None
+    if any(not h.get("key") for h in untrusted):
+        # A keyless hook can't be found again in the re-list.
+        return None
+    plugin_untrusted = [h for h in untrusted if h.get("source") == _PLUGIN_HOOK_SOURCE]
+    if not plugin_untrusted:
+        return [str(h.get("key")) for h in untrusted]
+    await _persist_hook_trust(request, plugin_untrusted)
+    relisted = _listed_cwd_hooks(await request("hooks/list", {"cwds": [cwd]}), cwd)
+    if not relisted:
+        raise RuntimeError(f"hooks/list lists no hooks for {cwd} after the plugin trust write")
+    if not {str(h.get("key")) for h in untrusted} <= {str(h.get("key")) for h in relisted}:
+        # A hook the review counts dropped out of the re-list, so its trust is unknown.
+        raise RuntimeError(f"hooks/list dropped a reviewed hook for {cwd} after the trust write")
+    _logger.info(
+        "codex plugin hook trust: trusted %d hook(s) for cwd %s", len(plugin_untrusted), cwd
+    )
+    return [
+        str(h.get("key")) for h in relisted if h.get("trustStatus") not in _TRUSTED_HOOK_STATUSES
+    ]
+
+
 async def trust_native_policy_hooks(client: CodexAppServerClient, *, cwd: str) -> None:
     """
     Trust the Omnigent policy hook so codex actually runs it.
@@ -4142,7 +4471,7 @@ def _databricks_launch_materialization(
 
 
 def _databricks_codex_gateway(
-    host: str, profile: str
+    host: str, profile: str | None
 ) -> tuple[str, str, int | None, dict[str, object] | None]:
     """
     Return the Codex gateway URL, shell helper, cadence and structured auth for *host*.
@@ -4252,8 +4581,60 @@ def databricks_profile_codex_models(profile: str) -> DatabricksCodexModelListing
     return _databricks_servable_codex_models(host.rstrip("/"), profile)
 
 
+class _LaunchListings:
+    """One launch's workspace listings by ``(host, profile)``; unused once the launch ends."""
+
+    def __init__(self) -> None:
+        self.open = True
+        self.by_workspace: dict[tuple[str, str], DatabricksCodexModelListing] = {}
+
+
+_launch_listings: ContextVar[_LaunchListings | None] = ContextVar(
+    "codex_launch_listings", default=None
+)
+
+
+@contextlib.contextmanager
+def codex_launch_listing_scope() -> Iterator[None]:
+    """
+    Ask each Databricks workspace for its model list at most once during one launch.
+
+    Inside the scope, every listing of the same host and profile reuses the first
+    answer, including an empty one. Nothing outlives the scope, so the next launch
+    asks the workspace again. A scope opened inside an open one shares it.
+    """
+    current = _launch_listings.get()
+    if current is not None and current.open:
+        yield
+        return
+    listings = _LaunchListings()
+    token = _launch_listings.set(listings)
+    try:
+        yield
+    finally:
+        listings.open = False
+        listings.by_workspace.clear()
+        _launch_listings.reset(token)
+
+
 def _databricks_servable_codex_models(host: str, profile: str) -> DatabricksCodexModelListing:
-    """List codex-servable ids in Codex's preference order; empty when no listing reads."""
+    """List codex-servable ids in Codex's preference order; empty when no listing reads.
+
+    Inside :func:`codex_launch_listing_scope`, a workspace already listed returns its answer.
+    """
+    listings = _launch_listings.get()
+    if listings is not None and listings.open:
+        known = listings.by_workspace.get((host, profile))
+        if known is not None:
+            return known
+    listing = _ordered_servable_codex_models(host, profile)
+    if listings is not None and listings.open:
+        listings.by_workspace[(host, profile)] = listing
+    return listing
+
+
+def _ordered_servable_codex_models(host: str, profile: str) -> DatabricksCodexModelListing:
+    """List the workspace live, then order its ids by Codex's catalog."""
     from omnigent.models.databricks_model_discovery import order_by_codex_catalog
 
     listing = _databricks_listed_codex_models(host, profile)
@@ -5370,10 +5751,68 @@ def codex_model_window_overrides(terminal_launch_args: Sequence[str] | None) -> 
     return [f"{key}={value}" for key, value in windows.items()]
 
 
+def _sets_auto_compact_limit(args: Sequence[str], *, past_separator: bool) -> bool:
+    """Whether *args* carry an explicit ``model_auto_compact_token_limit`` assignment.
+
+    Each token is expanded with the app server's canonicalization, so every spelling
+    Codex accepts counts. A session's args stop at a ``--`` separator, since what follows
+    is prompt text. A configured wrapper's tail is scanned past it, as its ``-c`` options
+    still reach Codex before the generated overrides.
+    """
+    tokens: list[str] = []
+    for arg in args:
+        if arg == "--" and not past_separator:
+            break
+        tokens.extend(canonical_codex_launch_args([arg]))
+    for index, token in enumerate(tokens):
+        if token in ("-c", "--config") and index + 1 < len(tokens):
+            assignment = tokens[index + 1]
+        elif token.startswith(("--config=", "-c=")):
+            assignment = token.split("=", 1)[1]
+        else:
+            continue
+        if assignment.partition("=")[0].strip() == "model_auto_compact_token_limit":
+            return True
+    return False
+
+
+def codex_auto_compact_launch_args(
+    terminal_launch_args: Sequence[str] | None,
+    auto_compact_window: int | None,
+    *,
+    configured_args: Sequence[str] = (),
+) -> list[str] | None:
+    """Return the launch args with Codex's auto-compaction limit set, unless one is explicit.
+
+    An explicit limit is one in the session's launch args or in the configured app-server
+    args, which precede the generated overrides, so a Factory default there would win.
+    The limit goes first, ahead of any ``--`` prompt separator the args carry.
+
+    :param terminal_launch_args: Persisted Codex launch arguments, e.g.
+        ``["--model", "gpt-6"]``.
+    :param auto_compact_window: Token count to compact at, e.g. ``250000``;
+        ``None`` leaves the args unchanged.
+    :param configured_args: The configured app-server wrapper's args, e.g.
+        ``["-c", "model_auto_compact_token_limit=90000"]``.
+    :returns: The launch args, e.g. ``["-c", "model_auto_compact_token_limit=250000", ...]``.
+    """
+    args = list(terminal_launch_args) if terminal_launch_args is not None else None
+    if (
+        auto_compact_window is None
+        or _sets_auto_compact_limit(configured_args, past_separator=True)
+        or _sets_auto_compact_limit(terminal_launch_args or [], past_separator=False)
+    ):
+        return args
+    return ["-c", f"model_auto_compact_token_limit={auto_compact_window}", *(args or [])]
+
+
+_OMNIGENT_TOOL_APPROVAL_KEY = re.compile(r"mcp_servers\.omnigent\.tools\.([a-z_]+)\.approval_mode")
+
+
 def codex_mcp_tool_approval_overrides(
     terminal_launch_args: Sequence[str] | None,
 ) -> list[str]:
-    """Return the launch args' explicit approval modes for Omnigent ``sys_*`` tools.
+    """Return the launch args' explicit approval modes for Omnigent ``sys_*`` and unprompted tools.
 
     These ``mcp_servers.omnigent.tools.<tool>.approval_mode`` assignments must
     also reach the app-server that runs web-chat turns. Other MCP servers,
@@ -5387,7 +5826,8 @@ def codex_mcp_tool_approval_overrides(
         # Codex applies overrides in order: a later key or parent-table assignment wins.
         for tracked_key in [tracked for tracked in modes if tracked.startswith(f"{key}.")]:
             del modes[tracked_key]
-        if re.fullmatch(r"mcp_servers\.omnigent\.tools\.sys_[a-z_]+\.approval_mode", key):
+        match = _OMNIGENT_TOOL_APPROVAL_KEY.fullmatch(key)
+        if match and (match[1].startswith("sys_") or match[1] in UNPROMPTED_OMNIGENT_TOOLS):
             modes[key] = _codex_config_string(raw_value)
     # Only explicit grants and prompts are carried; Codex rejects "deny" at startup.
     return [
@@ -5555,8 +5995,9 @@ async def preload_codex_thread_for_resume(
     :param model_provider: Launch-selected provider to apply over persisted thread settings.
         None preserves Codex's default resume behavior.
     :param rollout_path: Thread rollout to restamp when Codex refuses the resume
-        because its effective provider differs, e.g. under a managed config, or
-        because the thread's recorded provider is no longer configured.
+        because its effective provider differs, e.g. under a managed config,
+        because an organization policy requires another provider, or because
+        the thread's recorded provider is no longer configured.
         None surfaces that refusal.
     :returns: The subscribed client when retained, otherwise None.
     :raises RuntimeError: If the app-server rejects the resume.
@@ -5615,7 +6056,7 @@ async def preload_codex_thread_for_resume(
         except CodexAppServerResponseError as exc:
             if rollout_path is None:
                 raise
-            current_provider = codex_resume_current_model_provider(exc)
+            current_provider = codex_resume_required_model_provider(exc)
             unconfigured_provider = codex_resume_unconfigured_model_provider(exc)
             if unconfigured_provider is not None:
                 # The refusal names only the thread's missing provider; move the
@@ -5628,8 +6069,7 @@ async def preload_codex_thread_for_resume(
             if current_provider is None:
                 raise
             _logger.warning(
-                "Codex resumes thread %s only under its effective provider %r "
-                "(requested %r); restamping %s",
+                "Codex resumes thread %s only under provider %r (requested %r); restamping %s",
                 thread_id,
                 current_provider,
                 model_provider,

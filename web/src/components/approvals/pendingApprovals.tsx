@@ -30,6 +30,21 @@ function refetchPendingSnapshot(queryClient: QueryClient, sessionId: string): vo
     .then(() => queryClient.invalidateQueries({ queryKey }));
 }
 
+const PENDING_SNAPSHOT_FIRST_REFETCH_MS = 1000;
+const PENDING_SNAPSHOT_MAX_REFETCH_MS = 15_000;
+
+/**
+ * Delay before re-reading an unsettled prompt snapshot after `completedReads` reads under one
+ * key: 1 s after the first, doubling each read, capped at 15 s.
+ */
+export function pendingSnapshotRefetchDelayMs(completedReads: number): number {
+  const doublings = Math.max(0, completedReads - 1);
+  return Math.min(
+    PENDING_SNAPSHOT_FIRST_REFETCH_MS * 2 ** doublings,
+    PENDING_SNAPSHOT_MAX_REFETCH_MS,
+  );
+}
+
 /** An optimistic verdict, mirroring the chat store's flip until the server drops the prompt. */
 export interface ApprovalVerdict {
   action: "accept" | "decline" | "cancel";
@@ -63,14 +78,16 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
       // A row that leaves the waiting set drops its snapshot at once: its next prompt can repeat
       // this key, and a cached snapshot would show the answered prompt again.
       gcTime: 0,
-      // The count and snapshot can disagree briefly while a native request re-parks.
+      // The count and snapshot can disagree briefly while a native request re-parks. Re-reads
+      // back off; a row change gives a new key, so its query starts again at the first delay.
+      // Interval reads already pause while the tab is hidden.
       refetchInterval: (query: Query<Session>) =>
         query.state.data?.pendingElicitations?.length === 0 ||
         query.state.data?.pendingElicitations?.some((event) => {
           const params = event.params as Record<string, unknown> | undefined;
           return params?.native_delivery !== undefined;
         })
-          ? 1000
+          ? pendingSnapshotRefetchDelayMs(query.state.dataUpdateCount)
           : false,
     })),
   });
@@ -177,13 +194,43 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
         ),
         { nativeDelivery: Boolean(item.elicitation.nativeDelivery) },
       );
+      const restorePending = (reason: ApprovalSendFailure["reason"]) => {
+        if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
+        pendingSubmissions.current.delete(elicitationId);
+        cancelLocalElicitationResolution(elicitationId, holdToken);
+        setResponded((prev) => {
+          if (prev[elicitationId] !== verdict) return prev;
+          return omitKey(prev, elicitationId);
+        });
+        // A reused prompt id must not inherit another request's failed answer.
+        const current = currentFingerprints.current.get(elicitationId);
+        if (current !== undefined && current !== fingerprint) return;
+        setFailures((prev) => ({
+          ...prev,
+          [elicitationId]: {
+            fingerprint,
+            failure: {
+              reason,
+              action,
+              ...(content === undefined ? {} : { content }),
+              ...(meta === undefined ? {} : { meta }),
+            },
+          },
+        }));
+      };
       void approve(item.resolveSessionId, elicitationId, {
         action,
         ...(content === undefined ? {} : { content }),
         ...(meta === undefined ? {} : { _meta: meta }),
       }).then(
-        () => {
+        (reply) => {
           if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
+          if (reply.alreadyAnswered) {
+            // The competing answer can still fail, so keep this answer ready to retry.
+            restorePending("in_flight");
+            refetchPendingSnapshot(queryClient, item.row.id);
+            return;
+          }
           pendingSubmissions.current.delete(elicitationId);
           acknowledgeLocalElicitationResolution(elicitationId, holdToken);
           clearAskUserQuestionDraft(elicitationId);
@@ -193,29 +240,7 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
           refetchPendingSnapshot(queryClient, item.row.id);
         },
         (error: unknown) => {
-          if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
-          pendingSubmissions.current.delete(elicitationId);
-          cancelLocalElicitationResolution(elicitationId, holdToken);
-          // Back to pending with the verdict kept, so the card says it wasn't sent and offers Retry.
-          setResponded((prev) => {
-            if (prev[elicitationId] !== verdict) return prev;
-            return omitKey(prev, elicitationId);
-          });
-          // A prompt id that now names a different request must not take this request's failure.
-          const current = currentFingerprints.current.get(elicitationId);
-          if (current !== undefined && current !== fingerprint) return;
-          setFailures((prev) => ({
-            ...prev,
-            [elicitationId]: {
-              fingerprint,
-              failure: {
-                reason: approvalSendFailureReason(error),
-                action,
-                ...(content === undefined ? {} : { content }),
-                ...(meta === undefined ? {} : { meta }),
-              },
-            },
-          }));
+          restorePending(approvalSendFailureReason(error));
         },
       );
     };
@@ -260,6 +285,8 @@ export function PendingApprovalCard({
   sendFailure = null,
   onSubmit,
   className,
+  readOnly = false,
+  answerable,
 }: {
   item: InboxItem;
   verdict: ApprovalVerdict | undefined;
@@ -267,9 +294,14 @@ export function PendingApprovalCard({
   sendFailure?: ApprovalSendFailure | null;
   onSubmit: SubmitApprovalFn;
   className?: string;
+  // A structurally read-only session shows its prompt without answer controls.
+  readOnly?: boolean;
+  /** Whether the viewer may answer; defaults to edit access on the listed session. */
+  answerable?: boolean;
 }) {
   return (
     <ApprovalCard
+      readOnly={readOnly}
       elicitationId={item.elicitation.elicitationId}
       message={item.elicitation.message}
       phase={item.elicitation.phase}
@@ -289,7 +321,7 @@ export function PendingApprovalCard({
       status={verdict && !item.elicitation.nativeDelivery ? "responded" : "pending"}
       response={verdict ?? null}
       sendFailure={verdict ? null : sendFailure}
-      answerable={isEditorLevel(item.row.permission_level)}
+      answerable={answerable ?? isEditorLevel(item.row.permission_level)}
       askUserQuestion={item.elicitation.askUserQuestion}
       exitPlanMode={item.elicitation.exitPlanMode}
       fileEdit={item.elicitation.fileEdit}

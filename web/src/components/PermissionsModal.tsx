@@ -3,7 +3,7 @@
  *
  * Displays current grants, allows granting/revoking access, and
  * toggling public visibility. Only accessible to users with
- * manage-level (3) permission on the session. An automation or a workflow
+ * manage access on the session. An automation or a workflow
  * is shared by its owner at read access only, with no public or link sharing.
  * A space is shared by its managers at Can use as template, Can view, Can edit or Can manage, also
  * without public or link sharing.
@@ -20,7 +20,15 @@ import {
   useState,
 } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { CheckIcon, InfoIcon, LinkIcon, QrCodeIcon, Trash2Icon, UserPlusIcon } from "lucide-react";
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  InfoIcon,
+  LinkIcon,
+  QrCodeIcon,
+  Trash2Icon,
+  UserPlusIcon,
+} from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -41,6 +49,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   AutomationCallout,
   AutomationLink,
@@ -55,14 +64,24 @@ import {
 import { sessionQueryOptions, useSession } from "@/hooks/useSession";
 import { usePublicSharingMaxLevel } from "@/hooks/useSharing";
 import { useUserSearch } from "@/hooks/useUserSearch";
+import { useOmnigentAnalytics } from "@/lib/analytics";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { SHARING_OFF_REASON } from "@/lib/capabilities";
 import { copyText } from "@/lib/clipboard";
 import { updateSession } from "@/lib/sessionsApi";
 import { getOmnigentUserSearch, type UserSuggestion } from "@/lib/host";
 import { getSessionSharePath, getShareableSessionLink } from "@/lib/shareLink";
-import { workspaceSharingBlocked } from "@/lib/permissionsApi";
-import { useRebasePath } from "@/lib/routing";
+import {
+  grantCovers,
+  LEVEL_COMMENT,
+  LEVEL_EDIT,
+  LEVEL_MANAGE,
+  LEVEL_OWNER,
+  LEVEL_READ,
+  workspaceSharingBlocked,
+} from "@/lib/permissionsApi";
+import { Link, useRebasePath } from "@/lib/routing";
+import { useFactorySessionProjectSharePath } from "@/projectHome/useFactorySessionRole";
 import { automationSharePath } from "@/lib/automationFromSession";
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
 import type { SavedWorkflow } from "@/hooks/useSavedWorkflows";
@@ -70,16 +89,157 @@ import type { Session } from "@/lib/types";
 import type { Space } from "@/spaces/api/spaceApi";
 import { spaceLink, spaceTemplateLink } from "@/spaces/ui/spaceNavigation";
 import { cn } from "@/lib/utils";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 
 const PUBLIC_USER = "__public__";
 
-/** Numeric permission level → display label for fixed (non-editable) rows. */
+/** Numeric permission level → role name, for fixed (non-editable) rows. */
 const LEVEL_LABELS: Record<number, string> = {
-  1: "Read",
-  2: "Edit",
-  3: "Manage",
-  4: "Owner",
+  [LEVEL_READ]: "Viewer",
+  [LEVEL_COMMENT]: "Commenter",
+  [LEVEL_EDIT]: "Editor",
+  [LEVEL_MANAGE]: "Manager",
+  [LEVEL_OWNER]: "Owner",
 };
+
+/** A role the dialog offers, with what it lets someone do. */
+interface RoleOption {
+  value: number;
+  label: string;
+  description: string;
+}
+
+const VIEWER_ROLE: RoleOption = {
+  value: LEVEL_READ,
+  label: "Viewer",
+  description:
+    "Reads the chat and the agent's outputs. Can't send messages. Sees files only if Viewers can see files is on.",
+};
+
+const COMMENTER_ROLE: RoleOption = {
+  value: LEVEL_COMMENT,
+  label: "Commenter",
+  description: "Everything a Viewer can do, plus leave comments. Always sees files.",
+};
+
+const EDITOR_ROLE: RoleOption = {
+  value: LEVEL_EDIT,
+  label: "Editor",
+  description:
+    "Everything a Viewer can do, plus send messages, approve tool calls, edit files, open terminals and merge PRs.",
+};
+
+/** The roles a session's dialog grants. Manage is never granted here; existing grants still show. */
+const SESSION_ROLES: readonly RoleOption[] = [VIEWER_ROLE, COMMENTER_ROLE, EDITOR_ROLE];
+
+/** The files setting's name, also used in messages that point to it. */
+const VIEWER_FILES_LABEL = "Viewers can see files";
+
+/** Role name for a level, e.g. `"Editor"`; an unknown level shows as a Viewer, the least access. */
+function roleLabel(level: number): string {
+  return LEVEL_LABELS[level] ?? LEVEL_LABELS[LEVEL_READ];
+}
+
+/** A role menu option: its name, with what it lets someone do beneath. */
+function RoleSelectItem({ role, disabled }: { role: RoleOption; disabled?: boolean }) {
+  const id = useId();
+  return (
+    <SelectItem
+      value={String(role.value)}
+      textValue={role.label}
+      disabled={disabled}
+      aria-labelledby={`${id}-label`}
+      aria-describedby={`${id}-description`}
+      className="py-2"
+    >
+      <span className="flex flex-col gap-0.5">
+        <span id={`${id}-label`} className="font-medium">
+          {role.label}
+        </span>
+        <span id={`${id}-description`} className="whitespace-normal text-sm text-muted-foreground">
+          {role.description}
+        </span>
+      </span>
+    </SelectItem>
+  );
+}
+
+/**
+ * A session role picker as a native `<select>`: the browser owns its keyboard and focus
+ * handling, and it opens without a portal. Each option's title says what the role lets
+ * someone do.
+ */
+function RoleNativeSelect({
+  id,
+  ariaLabel,
+  value,
+  roles,
+  disabled,
+  className,
+  componentId,
+  onValueChange,
+}: {
+  id?: string;
+  ariaLabel: string;
+  value: string;
+  roles: readonly RoleOption[];
+  disabled?: boolean;
+  className?: string;
+  /** Records each choice under this id. A role carries no PII. */
+  componentId?: string;
+  onValueChange: (value: string) => void;
+}) {
+  const { trackValueChange } = useOmnigentAnalytics();
+  return (
+    <div className={cn("relative", className)}>
+      <select
+        id={id}
+        aria-label={ariaLabel}
+        className="h-8 w-full cursor-pointer appearance-none rounded-lg border border-input bg-transparent py-1 pr-8 pl-2.5 text-ui outline-none transition-colors focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 enabled:hover:border-border-strong disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30 dark:hover:bg-muted"
+        value={value}
+        disabled={disabled}
+        onChange={(event) => {
+          if (componentId) {
+            trackValueChange(componentId, "select", event.target.value, { valueHasNoPii: true });
+          }
+          onValueChange(event.target.value);
+        }}
+      >
+        {roles.map((role) => (
+          <option key={role.value} value={String(role.value)} title={role.description}>
+            {role.label}
+          </option>
+        ))}
+      </select>
+      <ChevronDownIcon
+        aria-hidden="true"
+        className="pointer-events-none absolute top-1/2 right-2 size-4 -translate-y-1/2 text-muted-foreground"
+      />
+    </div>
+  );
+}
+
+/**
+ * Focus the dialog's first enabled control that isn't a tooltip trigger, else the dialog.
+ * Radix opens a tooltip when focus lands on its trigger, so opening focus skips them.
+ */
+function focusFirstNonTooltipControl(content: HTMLElement) {
+  const controls = content.querySelectorAll<HTMLElement>(
+    'button, input, select, textarea, [tabindex]:not([tabindex="-1"])',
+  );
+  for (const control of controls) {
+    if (
+      control.tabIndex < 0 ||
+      control.matches(":disabled") ||
+      control.closest('[data-slot="tooltip-trigger"]')
+    ) {
+      continue;
+    }
+    control.focus();
+    if (document.activeElement === control) return;
+  }
+  content.focus();
+}
 
 /** The automation fields its share dialog shows. */
 export type SharedAutomation = Pick<ScheduledTask, "id" | "name" | "sessionMode">;
@@ -146,17 +306,15 @@ type PermissionsModalProps = {
     }
 );
 
-/** What sharing one file opens up: the whole workspace, to every reader of the session. */
+/** What sharing one file opens up: every file in the session's folder, to every Viewer. */
 const FILE_SHARE_SCOPE_NOTICE =
-  "Everyone with view access to this session, including anyone with its link, can read all of its workspace files, not just this one.";
+  "Every Viewer of this session, including anyone with general access, can see all files in its folder, not just this one.";
 
 /** Shown where the dialog shares a file only once the owner has shared the workspace's files. */
-export const WORKSPACE_FILES_NOT_SHARED_MESSAGE =
-  "Workspace files aren't shared. Turn on Workspace files in this session's Share dialog to share this file.";
+export const WORKSPACE_FILES_NOT_SHARED_MESSAGE = `Viewers can't see this session's files. Turn on ${VIEWER_FILES_LABEL} in this session's Share dialog to share this file.`;
 
 /** A copied file link that readers can't open yet, because workspace files went unshared. */
-const LINK_COPIED_FILES_NOT_SHARED_MESSAGE =
-  "Link copied, but it won't open for anyone else until Workspace files is turned on in this session's Share dialog.";
+const LINK_COPIED_FILES_NOT_SHARED_MESSAGE = `Link copied, but it won't open for anyone else until ${VIEWER_FILES_LABEL} is turned on in this session's Share dialog.`;
 
 /** Workspace files aren't shared, and this dialog may not turn them on. */
 class WorkspaceFilesNotSharedError extends Error {
@@ -197,10 +355,6 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   // set when it is made. Template use is offered where the server supports template links.
   const templateLinks = info !== "loading" && info.space_template_links === true;
   const templateMode = templateLinks && space?.share_mode === "template";
-  // A deployment's own access rules can share templates without grants kept here; then the
-  // dialog offers the template link, not a list of grants it can't read.
-  const grantsManaged =
-    !space || info === "loading" || info.space_sharing !== false || !templateLinks;
   const spaceLevels = SPACE_LEVELS.filter((level) =>
     templateMode ? level.value === 0 : level.value !== 0,
   );
@@ -208,6 +362,21 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   const sharingOff = sharingMode === "off";
   const sharingReadOnly = sharingMode === "read_only" || sharingMode === "restricted_read_only";
   const { session, error: sessionError } = useSession(open && !sharingOff ? sessionId : null);
+  const projectSharePath = useFactorySessionProjectSharePath(
+    sessionId !== null && session?.id === sessionId
+      ? {
+          id: session.id,
+          project_id: session.projectId,
+          parent_session_id: session.parentSessionId,
+        }
+      : null,
+  );
+  // A deployment's own access rules can share templates without grants kept here; then the
+  // dialog offers the template link, not a list of grants it can't read. A live Factory
+  // project's Share gives its sessions' access, so their grants are managed there.
+  const grantsManaged =
+    !projectSharePath &&
+    (!space || info === "loading" || info.space_sharing !== false || !templateLinks);
   const sharingWorkspace = workspace ?? (filePath ? session?.workspace : undefined);
   const workspaceBlocked =
     sharingMode === "restricted_read_only" && workspaceSharingBlocked(sharingWorkspace);
@@ -218,8 +387,11 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   );
   const publicMaxLevel =
     (livePublicMaxLevel ?? (info === "loading" ? "read" : info.public_sharing_max_level)) === "edit"
-      ? 2
-      : 1;
+      ? LEVEL_EDIT
+      : LEVEL_READ;
+  // Comment grants are opt-in per server; fail closed while the probe loads so
+  // the option never flashes in on a server that would reject it.
+  const commentSharingEnabled = info !== "loading" && info.comment_sharing_enabled;
   // In "off" mode never fetch the grant list — the modal short-circuits to a
   // notice below. Closing keeps the loaded list through the close animation.
   // With sharing off, a space's managers still see who has access, and can take it away.
@@ -239,9 +411,15 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   const revoke = useRevokePermission(target);
 
   const [newUserId, setNewUserId] = useState("");
-  const [newLevel, setNewLevel] = useState("1");
+  const [newLevel, setNewLevel] = useState(String(LEVEL_READ));
   // The level a new grant starts at follows the mode: template use is the only one there.
-  useEffect(() => setNewLevel(templateMode ? "0" : "1"), [templateMode]);
+  useEffect(() => setNewLevel(templateMode ? "0" : String(LEVEL_READ)), [templateMode]);
+  // Comment sharing can turn off while Commenter is picked. The picker then leaves Commenter
+  // out, so a new grant goes back to Viewer rather than ask for a level the server refuses.
+  if (newLevel === String(LEVEL_COMMENT) && !commentSharingEnabled) setNewLevel(String(LEVEL_READ));
+  // Likewise read-only sharing, which can arrive with the server info after Editor is picked:
+  // the session picker leaves Editor out and, being native, can't show a level it doesn't list.
+  if (!space && sharingReadOnly && newLevel === String(LEVEL_EDIT)) setNewLevel(String(LEVEL_READ));
   const [error, setError] = useState<string | null>(null);
   const [showQr, setShowQr] = useState(false);
   const [checkingPermissions, setCheckingPermissions] = useState(false);
@@ -250,6 +428,9 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   // away, kept apart because 0 is a level too (Can use as template).
   const [selfChange, setSelfChange] = useState<{ level: number; remove?: true } | null>(null);
   const blockedNoticeId = useId();
+  const generalAccessHeadingId = useId();
+  const filesHeadingId = useId();
+  const filesDescriptionId = useId();
 
   // Whether the owner shared the workspace files with view-level collaborators.
   // Read from the (shared-cache) session snapshot; the toggle PATCHes it and
@@ -264,7 +445,10 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
       );
       void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
     },
-    onError: (err: Error) => setError(err.message),
+    // A newer toggle replaced this one while it waited out a rate limit; it reports for itself.
+    onError: (err: Error) => {
+      if (!isSupersededWrite(err)) setError(err.message);
+    },
   });
   // Only a session with a workspace on disk has files to share; a plain
   // chat agent has none, so the toggle would be inert — hide it there.
@@ -287,7 +471,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
     try {
       fresh = await queryClient.fetchQuery({ ...sessionQueryOptions(sessionId), staleTime: 0 });
     } catch (err) {
-      const message = `Couldn't check whether workspace files are shared: ${(err as Error).message}`;
+      const message = `Couldn't check whether Viewers can see files: ${(err as Error).message}`;
       setError(message);
       throw new Error(message, { cause: err });
     }
@@ -299,7 +483,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   async function prepareFileShare() {
     if (!filePath) return;
     if (fileShareUnavailable) {
-      const message = "Workspace files are unavailable for sharing.";
+      const message = "This session's files are unavailable for sharing.";
       setError(message);
       throw new Error(message);
     }
@@ -323,12 +507,29 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
     space?.owner_id !== undefined
       ? {
           user_id: space.owner_id,
-          level: 4,
+          level: LEVEL_OWNER,
           display_name: space.owner_id === space.viewer_id ? "You" : space.owner_id,
         }
       : null;
   const publicGrant = (permissions ?? []).find((p) => p.user_id === PUBLIC_USER);
-  const publicLevel = publicGrant ? Math.min(publicGrant.level, publicMaxLevel) : 0;
+  // Public access is Read or Edit only; a clamp by value would read Comment (5) as Edit.
+  const publicLevel = !publicGrant
+    ? 0
+    : publicGrant.level === LEVEL_EDIT && publicMaxLevel === LEVEL_EDIT
+      ? LEVEL_EDIT
+      : LEVEL_READ;
+  // The files switch only changes what Viewers see, so with none it has no effect yet. It stays
+  // usable: Share file needs files shared before anyone is a Viewer. Unknown until the list loads.
+  const filesSwitchHasNoEffect =
+    !filePath &&
+    permissions !== undefined &&
+    publicLevel !== LEVEL_READ &&
+    !userGrants.some((userGrant) => userGrant.level === LEVEL_READ);
+  // "Commenter" is longer than a session's other levels, so every row's level
+  // widens once it can show; the rows stay aligned.
+  const commentLevelShown =
+    sessionId !== null &&
+    (commentSharingEnabled || userGrants.some((p) => p.level === LEVEL_COMMENT));
 
   async function grantAccess(
     userId: string,
@@ -336,7 +537,8 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
     existingLevel = 0,
     ensureMinimum = false,
   ) {
-    let accessGranted = existingLevel >= level;
+    // -1 is no grant (see handleGrant); it must not cover template use (0).
+    let accessGranted = existingLevel >= 0 && grantCovers(existingLevel, level);
     try {
       // A file share that can't turn workspace files on grants nothing until they're shared.
       await requireSharedWorkspaceFiles();
@@ -344,7 +546,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
         const saved = await grant.mutateAsync({ userId, level, ensureMinimum });
         accessGranted = true;
         // The server kept a higher grant than the one asked for: say so instead of lowering it.
-        if (space && saved.level > level) {
+        if (space && !grantCovers(level, saved.level)) {
           const name = saved.display_name ?? saved.user_id;
           const current = SPACE_LEVELS.find((l) => l.value === saved.level)?.label;
           setError(`${name} already has ${current ?? "more access"}. Change it in the list above.`);
@@ -384,7 +586,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
       const existingGrant = currentPermissions?.find((p) => p.user_id === trimmed);
       // Granting a space grantee less than they have would quietly take access away.
       const listed = space ? permissions?.find((p) => p.user_id === trimmed) : undefined;
-      if (listed && listed.level > parseInt(newLevel, 10)) {
+      if (listed && !grantCovers(parseInt(newLevel, 10), listed.level)) {
         const name = listed.display_name ?? listed.user_id;
         const current = SPACE_LEVELS.find((level) => level.value === listed.level)?.label;
         setError(`${name} already has ${current ?? "more access"}. Change it in the list above.`);
@@ -402,7 +604,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
         )
       ) {
         setNewUserId("");
-        setNewLevel(templateMode ? "0" : "1");
+        setNewLevel(templateMode ? "0" : String(LEVEL_READ));
       }
     } catch (err) {
       setError((err as Error).message);
@@ -416,7 +618,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   const isViewerManage = (userId: string) =>
     viewerId !== undefined &&
     userId === viewerId &&
-    (permissions?.find((p) => p.user_id === userId)?.level ?? 0) >= 3;
+    grantCovers(permissions?.find((p) => p.user_id === userId)?.level ?? 0, LEVEL_MANAGE);
   // Losing Can manage closes the dialog, whose list only managers may read, and refreshes the
   // space, which shows the viewer's new access.
   function afterSelfChange() {
@@ -442,7 +644,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   async function handleChangeLevel(userId: string, level: number, confirmed = false) {
     if (workspaceBlocked || fileShareUnavailable) return;
     setError(null);
-    if (!confirmed && level < 3 && isViewerManage(userId)) {
+    if (!confirmed && !grantCovers(level, LEVEL_MANAGE) && isViewerManage(userId)) {
       setSelfChange({ level });
       return;
     }
@@ -463,9 +665,9 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
     }
   }
 
-  let description = "Invite others to view or collaborate on this session.";
+  let description = "Choose who can see this session and what they can do.";
   if (automation) {
-    description = "Each run's session is shared with the people below, with Read access.";
+    description = "Each run's session is shared with the people below, as Viewers.";
   } else if (workflow) {
     description =
       "The people below can view this workflow, run it and make a copy. Their runs stay private.";
@@ -480,8 +682,12 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
       : "Can view lets people use it; Can edit also lets them change its data and publish versions, which decide what its actions ask an agent to do; Can manage also lets them share and delete it.";
   } else if (filePath) {
     description = "This link opens the selected file in full screen.";
+  } else if (projectSharePath) {
+    description = "People get access to this session from its project.";
   } else if (sharingReadOnly) {
-    description = "This server allows read-only sharing — invite others to view this session.";
+    description = commentSharingEnabled
+      ? "This server allows read-only sharing, so people can only be added as Viewers or Commenters."
+      : "This server allows read-only sharing, so people can only be added as Viewers.";
   }
 
   // "off" short-circuit: sharing is disabled server-wide, so skip the whole
@@ -510,10 +716,14 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
       <DialogContent
         className="sm:max-w-md"
         // Opened from a control outside a Radix trigger, so Radix has nothing to return focus to.
-        onOpenAutoFocus={() => {
+        onOpenAutoFocus={(event) => {
           const active = document.activeElement;
           openerRef.current =
             active instanceof HTMLElement && active !== document.body ? active : null;
+          // Radix would focus the first tabbable control, which can be the files info button
+          // when the add form is disabled; that opens its tooltip unasked.
+          event.preventDefault();
+          focusFirstNonTooltipControl(event.currentTarget as HTMLElement);
         }}
         onCloseAutoFocus={(event) => {
           const opener = openerRef.current;
@@ -544,12 +754,6 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
                   General access are kept.
                 </p>
               )}
-              {sharingReadOnly && !filePath && !space && (
-                <p>
-                  Please be careful when sharing. Read access will allow for reading of all session
-                  outputs.
-                </p>
-              )}
             </div>
           </DialogDescription>
         </DialogHeader>
@@ -570,106 +774,43 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
         {filePath && (
           <Alert role="note" className="bg-muted/50">
             <InfoIcon />
-            <AlertTitle>Shares the entire session and all workspace files</AlertTitle>
+            <AlertTitle>Shares the entire session and all its files</AlertTitle>
             <AlertDescription>
               {FILE_SHARE_SCOPE_NOTICE}{" "}
               {!workspaceShared &&
                 (enablesWorkspaceSharing
                   ? "Sharing this file turns that on. "
                   : `${WORKSPACE_FILES_NOT_SHARED_MESSAGE} `)}
-              Includes all messages. New invites default to read-only; existing permissions stay.
+              Includes all messages. New invites default to Viewer; existing roles stay.
             </AlertDescription>
           </Alert>
         )}
 
-        {!readOnlyShare && (publicSharingEnabled || publicGrant) && (
-          <div className="flex min-w-0 items-center justify-between gap-3 rounded-lg border px-3 py-2">
-            <div className="min-w-0">
-              <p className="text-ui font-medium">General access</p>
-              <p className="text-sm text-muted-foreground">
-                Anyone with the link, sign-in required
-              </p>
-            </div>
-            <Select
-              value={String(publicLevel)}
-              onValueChange={handlePublicLevel}
-              disabled={
-                isLoading ||
-                shareBusy ||
-                ((workspaceBlocked || fileShareUnavailable) && !publicGrant)
-              }
-              componentId="diagnostics.permissions.public_level"
-              valueHasNoPii
-            >
-              <SelectTrigger className="h-8 w-28 shrink-0" aria-label="General access">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent position="popper" align="start">
-                <SelectItem value="0">No access</SelectItem>
-                <SelectItem
-                  value="1"
-                  disabled={workspaceBlocked || fileShareUnavailable || !publicSharingEnabled}
-                >
-                  Read
-                </SelectItem>
-                {publicMaxLevel === 2 && (
-                  <SelectItem
-                    value="2"
-                    disabled={
-                      sharingReadOnly ||
-                      workspaceBlocked ||
-                      fileShareUnavailable ||
-                      !publicSharingEnabled
-                    }
-                  >
-                    Edit
-                  </SelectItem>
-                )}
-              </SelectContent>
-            </Select>
-          </div>
-        )}
-
-        {/* Workspace-files toggle — off by default so a view-only share never
-            leaks the session's files (which routinely hold secrets). Only the
-            file surfaces open up; edit collaborators already have them. Shown
-            only for sessions that actually have a workspace on disk. */}
-        {hasWorkspace && (
-          <div className="rounded-lg border px-3 py-2" data-testid="share-workspace-files">
-            {filePath && <p className="mb-2 break-all font-mono text-sm">{filePath}</p>}
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-ui font-medium">
-                  {filePath ? "All workspace files" : "Workspace files"}
-                </p>
-                <p className="text-sm text-muted-foreground">
-                  {!mayEnableWorkspaceFiles && !workspaceShared
-                    ? "Turn this on in this session's Share dialog"
-                    : filePath
-                      ? "Let everyone with Read access browse all workspace files"
-                      : "Let people with view access browse this session's files"}
-                </p>
-              </div>
-              <Switch
-                aria-label={filePath ? "All workspace files" : "Workspace files"}
-                checked={workspaceShared}
-                onCheckedChange={(checked) => {
-                  // Where this dialog may not share workspace files, it can only stop sharing them.
-                  if (checked && !mayEnableWorkspaceFiles) return;
-                  setError(null);
-                  shareWorkspace.mutate(checked);
-                }}
-                disabled={shareBusy || (!workspaceShared && !mayEnableWorkspaceFiles)}
-                componentId="diagnostics.permissions.share_workspace_toggle"
-              />
-            </div>
-          </div>
+        {projectSharePath && (
+          <section className="min-w-0 space-y-1.5" data-testid="share-project-access">
+            <h3 className="text-sm font-medium text-muted-foreground">People with access</h3>
+            <p className="text-ui">
+              Manage who has access in{" "}
+              <Link
+                to={projectSharePath}
+                className="font-medium text-primary hover:underline"
+                onClick={() => onOpenChange(false)}
+              >
+                Project Share
+              </Link>
+              .
+            </p>
+          </section>
         )}
 
         {/* Current grants. DialogContent is a grid, and grid items default to
             min-width:auto — without min-w-0 a long nowrap email sets the whole
             track's min-content and pushes every row past the dialog edge. */}
         <div className="min-w-0" data-testid="share-grants" hidden={!grantsManaged}>
+          {/* A session's dialog names its sections; other targets keep the column headers. */}
+          {sessionId !== null && grantsManaged && (
+            <h3 className="pb-1.5 text-sm font-medium text-muted-foreground">People with access</h3>
+          )}
           {!grantsManaged ? null : isLoading ? (
             <p className="text-ui text-muted-foreground py-2">Loading…</p>
           ) : grantsFailed && !permissions ? (
@@ -681,7 +822,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
           ) : (
             <>
               {/* Column headers */}
-              <div className="flex items-center gap-2 px-2 pb-0.5">
+              <div className="flex items-center gap-2 px-2 pb-0.5" hidden={sessionId !== null}>
                 <span className="flex-1 text-sm font-medium uppercase tracking-wide text-muted-foreground">
                   Name
                 </span>
@@ -705,6 +846,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
                     levelDisabled
                     readOnly
                     levels={SPACE_LEVELS_WITH_OWNER}
+                    commentSharingEnabled={commentSharingEnabled}
                   />
                 )}
                 {userGrants.map((p) => (
@@ -722,12 +864,15 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
                           ? // Read-only sharing still lets a grant go down to Can view, or
                             // to template use.
                             spaceLevels.filter(
-                              (level) => level.value <= 1 || level.value === p.level,
+                              (level) =>
+                                !grantCovers(level.value, LEVEL_EDIT) || level.value === p.level,
                             )
                           : spaceLevels
                         : undefined
                     }
                     youLabel={p.user_id === viewerId ? "you" : undefined}
+                    commentSharingEnabled={commentSharingEnabled}
+                    wideLevel={commentLevelShown}
                   />
                 ))}
               </div>
@@ -782,7 +927,13 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
         {!revokeOnly && grantsManaged && (
           <form onSubmit={handleGrant} className="flex items-end gap-2">
             <div className="flex-1">
-              <label htmlFor="perm-user" className="text-sm font-medium text-muted-foreground">
+              <label
+                htmlFor="perm-user"
+                className={cn(
+                  "text-sm font-medium text-muted-foreground",
+                  sessionId !== null && "sr-only",
+                )}
+              >
                 User ID
               </label>
               <AddUserField value={newUserId} onChange={setNewUserId} disabled={workspaceBlocked} />
@@ -791,46 +942,62 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
               <div>
                 <span className="text-sm font-medium text-muted-foreground">Level</span>
                 <p className="mt-1 flex h-8 w-24 items-center px-3 text-ui text-muted-foreground">
-                  Read
+                  {LEVEL_LABELS[LEVEL_READ]}
                 </p>
               </div>
             ) : (
               <div>
-                <label htmlFor="perm-level" className="text-sm font-medium text-muted-foreground">
+                <label
+                  htmlFor="perm-level"
+                  className={cn(
+                    "text-sm font-medium text-muted-foreground",
+                    sessionId !== null && "sr-only",
+                  )}
+                >
                   Level
                 </label>
-                <Select
-                  value={newLevel}
-                  onValueChange={setNewLevel}
-                  disabled={workspaceBlocked}
-                  componentId="diagnostics.permissions.grant_level"
-                  valueHasNoPii
-                >
-                  <SelectTrigger
-                    className={cn("mt-1", space ? "w-32" : "w-24")}
-                    aria-label="New user permission"
+                {space ? (
+                  <Select
+                    value={newLevel}
+                    onValueChange={setNewLevel}
+                    disabled={workspaceBlocked}
+                    componentId="diagnostics.permissions.grant_level"
+                    valueHasNoPii
                   >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent position="popper" align="start">
-                    {space ? (
-                      // Read-only sharing caps new grants at view (or template use).
-                      spaceLevels
-                        .filter((level) => !sharingReadOnly || level.value <= 1)
+                    <SelectTrigger className="mt-1 w-32" aria-label="New user permission">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent position="popper" align="start">
+                      {/* Read-only sharing caps new grants below Edit: view or template use. */}
+                      {spaceLevels
+                        .filter(
+                          (level) => !sharingReadOnly || !grantCovers(level.value, LEVEL_EDIT),
+                        )
                         .map((level) => (
                           <SelectItem key={level.value} value={String(level.value)}>
                             {level.label}
                           </SelectItem>
-                        ))
-                    ) : (
-                      <>
-                        <SelectItem value="1">Read</SelectItem>
-                        {/* Read-only sharing caps new grants at view; hide Edit. */}
-                        {!sharingReadOnly && <SelectItem value="2">Edit</SelectItem>}
-                      </>
+                        ))}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <RoleNativeSelect
+                    id="perm-level"
+                    ariaLabel="New user permission"
+                    className={cn("mt-1", commentSharingEnabled ? "w-32" : "w-24")}
+                    value={newLevel}
+                    disabled={workspaceBlocked}
+                    componentId="diagnostics.permissions.grant_level"
+                    // Read-only sharing caps new grants at Viewer or Comment; hide Editor.
+                    // Comment is offered only where comment sharing is on.
+                    roles={SESSION_ROLES.filter(
+                      (role) =>
+                        (role.value !== LEVEL_COMMENT || commentSharingEnabled) &&
+                        (!sharingReadOnly || role.value !== LEVEL_EDIT),
                     )}
-                  </SelectContent>
-                </Select>
+                    onValueChange={setNewLevel}
+                  />
+                )}
               </div>
             )}
             <Button
@@ -847,9 +1014,128 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
               componentId="diagnostics.permissions.grant"
             >
               <UserPlusIcon className="mr-1 size-3.5" />
-              Grant
+              {sessionId !== null ? "Invite" : "Grant"}
             </Button>
           </form>
+        )}
+
+        {!readOnlyShare && grantsManaged && (publicSharingEnabled || publicGrant) && (
+          <section className="min-w-0 space-y-1.5" aria-labelledby={generalAccessHeadingId}>
+            <h3 id={generalAccessHeadingId} className="text-sm font-medium text-muted-foreground">
+              General access
+            </h3>
+            <div className="flex min-w-0 items-center justify-between gap-3 rounded-lg border px-3 py-2">
+              <div className="min-w-0">
+                <p className="text-ui font-medium">Anyone in your workspace with the link</p>
+                <p className="text-sm text-muted-foreground">
+                  They need the link; it won&apos;t appear in their sidebar.
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                {/* A server that allows Editors through general access gets a role menu; with
+                    Viewer the only choice, the switch says it all. */}
+                {publicLevel > 0 && publicMaxLevel === LEVEL_EDIT && (
+                  <Select
+                    value={String(publicLevel)}
+                    onValueChange={handlePublicLevel}
+                    disabled={isLoading || shareBusy || workspaceBlocked || fileShareUnavailable}
+                    componentId="diagnostics.permissions.public_role"
+                    valueHasNoPii
+                  >
+                    <SelectTrigger className="h-8 w-28" aria-label="General access role">
+                      <SelectValue>{roleLabel(publicLevel)}</SelectValue>
+                    </SelectTrigger>
+                    <SelectContent position="popper" align="start" className="w-72">
+                      <RoleSelectItem role={VIEWER_ROLE} disabled={!publicSharingEnabled} />
+                      <RoleSelectItem
+                        role={EDITOR_ROLE}
+                        disabled={sharingReadOnly || !publicSharingEnabled}
+                      />
+                    </SelectContent>
+                  </Select>
+                )}
+                <Switch
+                  aria-label="General access"
+                  checked={publicLevel > 0}
+                  onCheckedChange={(checked) =>
+                    void handlePublicLevel(checked ? String(LEVEL_READ) : "0")
+                  }
+                  // Turning it off always works; turning it on follows the sharing policy.
+                  disabled={
+                    isLoading ||
+                    shareBusy ||
+                    (!publicGrant &&
+                      (workspaceBlocked || fileShareUnavailable || !publicSharingEnabled))
+                  }
+                  componentId="diagnostics.permissions.public_level"
+                />
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* Files switch — off by default so a Viewer never sees the session's
+            files (which routinely hold secrets). Only the file surfaces open up;
+            Editors already have them. Shown only for sessions with a folder on disk. */}
+        {hasWorkspace && (
+          <section
+            className="min-w-0 space-y-1.5"
+            aria-labelledby={filesHeadingId}
+            data-testid="share-workspace-files"
+          >
+            <h3 id={filesHeadingId} className="text-sm font-medium text-muted-foreground">
+              Files in this session&apos;s folder
+            </h3>
+            <div className="rounded-lg border px-3 py-2">
+              {filePath && <p className="mb-2 break-all font-mono text-sm">{filePath}</p>}
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <p className="text-ui font-medium">{VIEWER_FILES_LABEL}</p>
+                    <Tooltip>
+                      <TooltipTrigger
+                        type="button"
+                        aria-label="About file access by role"
+                        className="shrink-0 rounded text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      >
+                        <InfoIcon className="size-3.5" />
+                      </TooltipTrigger>
+                      <TooltipContent className="max-w-64">
+                        Commenters always see files and can comment. Editors can also change files.
+                      </TooltipContent>
+                    </Tooltip>
+                  </div>
+                  <p id={filesDescriptionId} className="text-sm text-muted-foreground">
+                    {!mayEnableWorkspaceFiles && !workspaceShared
+                      ? "Turn this on in this session's Share dialog"
+                      : "The file tree, diffs and search. Applies to every Viewer, including general access. Commenters and Editors always see files."}
+                  </p>
+                </div>
+                <Switch
+                  aria-label={VIEWER_FILES_LABEL}
+                  aria-describedby={filesDescriptionId}
+                  checked={workspaceShared}
+                  onCheckedChange={(checked) => {
+                    // Where this dialog may not share workspace files, it can only stop sharing them.
+                    if (checked && !mayEnableWorkspaceFiles) return;
+                    setError(null);
+                    shareWorkspace.mutate(checked);
+                  }}
+                  disabled={shareBusy || (!workspaceShared && !mayEnableWorkspaceFiles)}
+                  componentId="diagnostics.permissions.share_workspace_toggle"
+                />
+              </div>
+              {!filePath && (
+                <p className="mt-1.5 text-sm text-muted-foreground" data-testid="share-files-hint">
+                  {filesSwitchHasNoEffect
+                    ? "Nobody is a Viewer yet, so this has no effect until you add one."
+                    : workspaceShared
+                      ? "Viewers can see files now."
+                      : "Viewers see the chat but not the files."}
+                </p>
+              )}
+            </div>
+          </section>
         )}
 
         {visibleError && <p className="text-sm text-destructive">{visibleError}</p>}
@@ -859,15 +1145,17 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
         <DialogFooter className="sm:justify-between">
           {space &&
             (templateMode && space.template_id ? (
-              <SpaceCopyLinkButton
+              <ShareLinkCopyButton
                 link={(rebase) => spaceTemplateLink(space.template_id ?? "", rebase)}
                 label="Copy template link"
+                componentId="diagnostics.permissions.copy_space_link"
                 onError={setError}
               />
             ) : (
-              <SpaceCopyLinkButton
+              <ShareLinkCopyButton
                 link={(rebase) => spaceLink(space.id, rebase)}
                 label="Copy link"
+                componentId="diagnostics.permissions.copy_space_link"
                 onError={setError}
               />
             ))}
@@ -1201,13 +1489,16 @@ function getDeepLink(
   }
 }
 
-function SpaceCopyLinkButton({
+/** A share dialog's "Copy link" button: copies *link* and shows "Copied" for 2 s. */
+export function ShareLinkCopyButton({
   link,
   label,
+  componentId,
   onError,
 }: {
   link: (rebasePath: (path: string) => string) => string;
   label: string;
+  componentId: string;
   onError: (message: string | null) => void;
 }) {
   const [copied, setCopied] = useState(false);
@@ -1221,7 +1512,7 @@ function SpaceCopyLinkButton({
     <Button
       variant="ghost"
       className="gap-1.5 text-primary"
-      componentId="diagnostics.permissions.copy_space_link"
+      componentId={componentId}
       onClick={() => {
         onError(null);
         copyText(link(rebasePath)).then(
@@ -1292,7 +1583,7 @@ function CopyLinkButton({
     if (clipboard.status === "rejected") {
       if (filePath) {
         onError(
-          "Could not copy the link. Workspace files are shared with everyone who has Read access. Please try copying again.",
+          "Could not copy the link. Every Viewer can now see this session's files. Please try copying again.",
         );
       } else {
         onError("Could not copy the link. Please try again or use the mobile QR code.");
@@ -1385,6 +1676,8 @@ function GrantRow({
   readOnly,
   levels,
   youLabel,
+  commentSharingEnabled,
+  wideLevel = false,
 }: {
   permission: ShareGrant;
   onRevoke: (userId: string) => void;
@@ -1396,17 +1689,20 @@ function GrantRow({
   levels?: readonly { value: number; label: string }[];
   /** Marks the viewer's own row. */
   youLabel?: string;
+  commentSharingEnabled: boolean;
+  /** Fits the longest level the dialog can show (a session's Commenter). */
+  wideLevel?: boolean;
 }) {
-  const isOwner = permission.level === 4;
+  const isOwner = permission.level === LEVEL_OWNER;
   // Manage is not grantable from a session's dialog, so a pre-existing manage
   // grant renders as a fixed label rather than a dropdown choice. Unlike the
   // owner row it can still be revoked.
-  const isManage = permission.level === 3 && levels === undefined;
+  const isManage = permission.level === LEVEL_MANAGE && levels === undefined;
   // Read-only sharing mode: existing grants can't be re-leveled, so the level
   // shows as a fixed label (like owner/manage) — but the row stays revocable.
   const fixedLevel = isOwner || isManage || readOnly || (levels !== undefined && levels.length < 2);
-  // A space's levels are longer words than a session's Read and Edit.
-  const levelWidth = levels ? "w-32" : "w-28";
+  // A space's levels, and a session's Commenter, are longer words than a session's Read and Edit.
+  const levelWidth = levels || wideLevel ? "w-32" : "w-28";
   // An automation's grants carry a display name; the ID follows when it differs.
   const name = permission.display_name ?? permission.user_id;
 
@@ -1427,10 +1723,9 @@ function GrantRow({
           className={cn("flex h-8 items-center px-3 text-ui text-muted-foreground", levelWidth)}
         >
           {levels?.find((level) => level.value === permission.level)?.label ??
-            LEVEL_LABELS[permission.level] ??
-            "Read"}
+            roleLabel(permission.level)}
         </span>
-      ) : (
+      ) : levels ? (
         <Select
           value={String(permission.level)}
           onValueChange={(v) => onChangeLevel(permission.user_id, parseInt(v, 10))}
@@ -1443,20 +1738,29 @@ function GrantRow({
             <SelectValue />
           </SelectTrigger>
           <SelectContent position="popper" align="start">
-            {levels ? (
-              levels.map((level) => (
-                <SelectItem key={level.value} value={String(level.value)}>
-                  {level.label}
-                </SelectItem>
-              ))
-            ) : (
-              <>
-                <SelectItem value="1">Read</SelectItem>
-                <SelectItem value="2">Edit</SelectItem>
-              </>
-            )}
+            {levels.map((level) => (
+              <SelectItem key={level.value} value={String(level.value)}>
+                {level.label}
+              </SelectItem>
+            ))}
           </SelectContent>
         </Select>
+      ) : (
+        <RoleNativeSelect
+          ariaLabel={`Permission level for ${permission.user_id}`}
+          className={levelWidth}
+          value={String(permission.level)}
+          disabled={busy || levelDisabled}
+          // Keep an existing comment grant's value renderable even after the server turns
+          // comment sharing off.
+          roles={SESSION_ROLES.filter(
+            (role) =>
+              role.value !== LEVEL_COMMENT ||
+              commentSharingEnabled ||
+              permission.level === LEVEL_COMMENT,
+          )}
+          onValueChange={(v) => onChangeLevel(permission.user_id, parseInt(v, 10))}
+        />
       )}
       {isOwner ? (
         <span className="size-7 shrink-0" aria-hidden="true" />

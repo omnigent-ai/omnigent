@@ -9,7 +9,9 @@ agent must enable the ``user_inbox`` tool group. ``GET``, ``PATCH`` and
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
+import logging
 import re
 import time
 from collections.abc import Callable
@@ -19,6 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from omnigent.db.db_models import INBOX_MAX_STORED_BYTES
+from omnigent.debug_logging import debug_event
 from omnigent.entities import InboxItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime.workflow import _find_spec_by_name
@@ -33,6 +36,7 @@ from omnigent.server.inbox_dedupe import (
     normalize_topic,
 )
 from omnigent.server.inbox_media import MAX_MEDIA_BLOCKS, InboxMediaBlock, stored_media
+from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore
@@ -44,6 +48,9 @@ from omnigent.stores.inbox_item_store import (
     InboxSessionCapError,
     NewInboxItem,
 )
+from omnigent.util.uuid import normalize_uuid
+
+_logger = logging.getLogger(__name__)
 
 MAX_ITEMS_PER_SESSION = INBOX_ITEMS_PER_SESSION
 MAX_ACTIONS_PER_ITEM = 3
@@ -91,13 +98,42 @@ class InboxItemLink(BaseModel):
     label: str | None = Field(default=None, max_length=200)
 
 
+# C0 controls Claude Code's terminal drops, which would otherwise hide a leading "!".
+_DROPPED_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_HARNESS_EXIT_WORDS = frozenset({"exit", "quit", ":q", ":q!", ":wq", ":wq!"})
+
+
+def _is_harness_command(prompt: str) -> bool:
+    """Whether some harness would run *prompt* itself instead of giving it to the model."""
+    text = _DROPPED_CONTROLS.sub("", prompt).strip()
+    return text.startswith(("!", "/")) or text in _HARNESS_EXIT_WORDS
+
+
 class InboxItemAction(BaseModel):
-    """An agent-defined action: a button that opens a session prefilled with ``prompt``."""
+    """
+    An agent-defined action: a button carrying ``prompt``.
+
+    ``target`` says where the prompt goes. ``"new_session"`` (the default when
+    omitted) opens a new session prefilled with it; ``"source_session"`` sends
+    it as the user's message to the session that posted the item.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     label: str = Field(min_length=1, max_length=60)
     prompt: str = Field(min_length=1, max_length=4000)
+    target: Literal["source_session", "new_session"] | None = None
+
+    @model_validator(mode="after")
+    def _reply_is_plain_text(self) -> InboxItemAction:
+        # The agent writes the prompt but it runs as the user's own input, where a
+        # direct shell command bypasses the session's tool policies.
+        if self.target == "source_session" and _is_harness_command(self.prompt):
+            raise ValueError(
+                "a source_session prompt must be a plain message, not a shell (!) or slash (/) "
+                "command"
+            )
+        return self
 
 
 class CreateInboxItemRequest(BaseModel):
@@ -142,19 +178,22 @@ class UpdateInboxItemRequest(BaseModel):
 class MarkAllReadRequest(BaseModel):
     """Body for ``POST /v1/inbox/items/mark-read``.
 
-    ``agent_id`` limits the mark to one posting agent's items, as the web
-    Inbox does on that agent's tab. Each call marks one bounded batch; pass the
-    reply's ``next_cursor`` as ``after`` until it is ``null``.
+    One bounded batch of the owner's items; ``agent_id`` scopes it to one
+    posting agent, ``dismiss`` closes open items with ``not_now`` instead of
+    marking them read, and ``after``/``newer_than`` bound the walk's range.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     agent_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     after: str | None = Field(default=None, max_length=64)
+    dismiss: bool = False
+    newer_than: str | None = Field(default=None, max_length=64)
 
 
 def _item_json(item: InboxItem) -> dict[str, Any]:
-    return dataclasses.asdict(item)
+    # Content is already JSON; response serialization owns the recursive walk.
+    return {field.name: getattr(item, field.name) for field in dataclasses.fields(item)}
 
 
 def _parse_cursor(after: str | None) -> tuple[int, str] | None:
@@ -247,6 +286,14 @@ def create_inbox_items_router(
         )
         assert source_session_id is not None
         agent_id = await asyncio.to_thread(_posting_agent, source_session_id)
+        # Its session is hidden from the viewer, so a reply into it would be unseen.
+        if normalize_uuid(agent_id) in PROACTIVE_AGENT_IDS and any(
+            action.target == "source_session" for action in body.actions
+        ):
+            raise OmnigentError(
+                "Omni Advisor items cannot use target 'source_session'; omit target",
+                code=ErrorCode.INVALID_INPUT,
+            )
 
         links = [link.model_dump(exclude_none=True) for link in body.links]
         try:
@@ -282,7 +329,7 @@ def create_inbox_items_router(
             title=body.title,
             body_md=body.body_md,
             links=links,
-            actions=[action.model_dump() for action in body.actions],
+            actions=[action.model_dump(exclude_none=True) for action in body.actions],
             media=media,
             primary_link=inputs.primary_link,
             topic=inputs.topic,
@@ -291,7 +338,10 @@ def create_inbox_items_router(
         )
         retire = match.expired.id if match.expired is not None else None
         try:
-            item = await asyncio.to_thread(lambda: store.create(new_item, retire_item_id=retire))
+            created = await asyncio.to_thread(
+                lambda: store.create_with_result(new_item, retire_item_id=retire)
+            )
+            item = created.item
         except DuplicateInboxItemError:
             # A concurrent post with the same key won the insert.
             existing = await asyncio.to_thread(store.get_by_dedupe_key, owner, new_item.dedupe_key)
@@ -309,6 +359,18 @@ def create_inbox_items_router(
                 f"({_STORED_SIZE_LIMIT})",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
+        with contextlib.suppress(Exception):
+            _logger.info(
+                "Inbox item posted",
+                extra=debug_event(
+                    "inbox_item_posted",
+                    user_id=owner,
+                    session_id=source_session_id,
+                    item_id=item.id,
+                    kind=item.kind,
+                    replaced_expired=created.replaced_expired,
+                ),
+            )
         return {"item": _item_json(item), "duplicate": False}
 
     @router.get("/inbox/items")
@@ -322,41 +384,66 @@ def create_inbox_items_router(
         """List the caller's items, newest first, with a bounded unread count."""
         owner = _owner(request)
         cursor = _parse_cursor(after)
-        items, next_cursor = await asyncio.to_thread(
-            lambda: store.list_for_user(
-                owner,
-                statuses=frozenset(status) if status else None,
-                created_after=created_after,
-                after=cursor,
-                limit=limit,
-            )
+        items, next_cursor, unread = await asyncio.to_thread(
+            store.list_for_user_with_unread_count,
+            owner,
+            statuses=frozenset(status) if status else None,
+            created_after=created_after,
+            after=cursor,
+            limit=limit,
         )
-        unread = await asyncio.to_thread(
-            lambda: store.count_unread(owner, limit=UNREAD_COUNT_LIMIT)
-        )
+        if unread is None:
+            unread = await asyncio.to_thread(store.count_unread, owner, limit=UNREAD_COUNT_LIMIT)
         return {
             "data": [_item_json(item) for item in items],
             "next_cursor": f"{next_cursor[0]}:{next_cursor[1]}" if next_cursor else None,
-            "unread_count": unread,
+            "unread_count": min(unread, UNREAD_COUNT_LIMIT),
             "unread_count_capped": unread >= UNREAD_COUNT_LIMIT,
         }
 
     @router.post("/inbox/items/mark-read")
     async def mark_inbox_items_read(request: Request, body: MarkAllReadRequest) -> dict[str, Any]:
-        """Mark one batch of the caller's unread items read, and report the unread total after."""
+        """Mark one batch of the caller's unread items read — or, with
+        ``dismiss``, close its open items with the ``not_now`` resolution — and
+        report the unread total after."""
         owner = _owner(request)
         cursor = _parse_cursor(body.after)
-        marked, next_cursor = await asyncio.to_thread(
+        newer_than_cursor = _parse_cursor(body.newer_than)
+        batch = await asyncio.to_thread(
             lambda: store.mark_read_batch(
-                owner, agent_id=body.agent_id, after=cursor, limit=MARK_READ_BATCH_LIMIT
+                owner,
+                agent_id=body.agent_id,
+                after=cursor,
+                limit=MARK_READ_BATCH_LIMIT,
+                dismiss=body.dismiss,
+                newer_than=newer_than_cursor,
+                now=int(time.time()),
             )
         )
+        marked, next_cursor = batch.ids, batch.next_cursor
+        if marked:
+            with contextlib.suppress(Exception):
+                _logger.info(
+                    "Inbox response recorded",
+                    extra=debug_event(
+                        "inbox_item_updated",
+                        user_id=owner,
+                        operation="mark_read_batch",
+                        resolution="not_now" if body.dismiss else "mark_read",
+                        action_index="none",
+                        status="dismissed" if body.dismiss else "read",
+                        item_count=len(marked),
+                    ),
+                )
         unread = await asyncio.to_thread(
             lambda: store.count_unread(owner, limit=UNREAD_COUNT_LIMIT)
         )
         return {
             "marked_ids": marked,
             "next_cursor": f"{next_cursor[0]}:{next_cursor[1]}" if next_cursor else None,
+            "first_cursor": (
+                f"{batch.first_cursor[0]}:{batch.first_cursor[1]}" if batch.first_cursor else None
+            ),
             "unread_count": unread,
             "unread_count_capped": unread >= UNREAD_COUNT_LIMIT,
         }
@@ -395,6 +482,27 @@ def create_inbox_items_router(
             ) from exc
         if item is None:
             raise OmnigentError("Inbox item not found", code=ErrorCode.NOT_FOUND)
+        # A late read/unread PATCH cannot reopen a resolved item.
+        if body.resolution is not None or (body.status is not None and item.status == body.status):
+            with contextlib.suppress(Exception):
+                _logger.info(
+                    "Inbox response recorded",
+                    extra=debug_event(
+                        "inbox_item_updated",
+                        user_id=owner,
+                        session_id=item.source_session_id,
+                        item_id=item.id,
+                        operation="patch",
+                        resolution=body.resolution
+                        if body.resolution is not None
+                        else f"mark_{body.status}",
+                        action_index=body.resolution_action
+                        if body.resolution_action is not None
+                        else "none",
+                        status=item.status,
+                        item_count=1,
+                    ),
+                )
         # The caller's unread total after this change, so a client can set its
         # badge from the server's count instead of inferring the move from a
         # page it fetched at some unknown point during the request.

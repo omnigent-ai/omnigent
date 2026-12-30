@@ -19,8 +19,8 @@ comments, and schema on "scheduled task"; only presentation strings say
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Literal, get_args
+from dataclasses import dataclass, field
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict
 
@@ -42,6 +42,30 @@ def create_uses_default_automation_project(args: Mapping[str, object]) -> bool:
     return (
         "project_name" not in args and "project_id" not in args and args.get("session_id") is None
     )
+
+
+# The most policies a task can give the sessions its runs start.
+MAX_SCHEDULED_TASK_POLICIES = 16
+# The longest name one of them can have.
+SCHEDULED_TASK_POLICY_NAME_MAX_CHARS = 128
+
+
+@dataclass(frozen=True)
+class ScheduledTaskPolicy:
+    """
+    A policy a scheduled task gives every session its runs start.
+
+    :param name: The policy's name in the session, unique within the task,
+        e.g. ``"no_mail_send"``.
+    :param handler: Dotted path of a handler in the policy registry, e.g.
+        ``"omnigent.policies.builtins.safety.block_skills"``.
+    :param factory_params: Arguments for a handler that is a factory, e.g.
+        ``{"blocked": ["deploy"]}``. ``None`` for a handler called as it is.
+    """
+
+    name: str
+    handler: str
+    factory_params: Mapping[str, Any] | None = None
 
 
 # What a due occurrence can do while the task's previous run is still going.
@@ -68,7 +92,9 @@ class ScheduledTask:
     """
     A scheduled task persisted in the ``scheduled_tasks`` table.
 
-    A task's trigger is a required recurring ``rrule``.
+    A task runs on a recurring ``rrule``, or on events when it has a
+    ``trigger_config``. An event-triggered task keeps a rule too: servers that
+    read ``trigger_config`` skip its occurrences, and older ones still run them.
 
     :param id: Primary key from the store's allocator; by default a bare 32-char hex UUID.
     :param workspace_id: Tenant partition key that owns this row.
@@ -99,6 +125,10 @@ class ScheduledTask:
         blocks all models once cumulative spend reaches this limit. ``None``
         means no per-firing cost cap (the session runs unconstrained unless the
         agent spec or server-wide defaults impose one).
+    :param policies: Policies every session a run starts is given before its
+        prompt is sent, and a continued session is given again on each run. A
+        session one of them launches with ``sys_session_create`` is given them
+        too, and sub-agents inherit them. Empty means none.
     :param notifications: Whether the sessions its runs start, and the sessions
         those runs launch, notify ``user_id``. ``False`` starts them muted;
         sessions already started keep their own mute.
@@ -139,6 +169,9 @@ class ScheduledTask:
         firing, or ``None``.
     :param updated_at: Unix epoch seconds of the last write, or ``None`` if the
         row has never been updated.
+    :param trigger_config: The event trigger, e.g. ``{"provider": "omnigent",
+        "events": ["turn.completed"]}``, or ``None`` for a scheduled task. Each
+        provider validates its own shape.
     :param kind: ``"automation"``, ``"reminder"`` for a one-time message an
         agent set for its own session, or ``"timer"`` for a wake an agent set with
         ``sys_timer_set``. Clients list both apart from automations, and only a
@@ -159,6 +192,7 @@ class ScheduledTask:
     permission_mode: str | None = None
     mcp_services: tuple[str, ...] = ()
     max_cost_usd: float | None = None
+    policies: tuple[ScheduledTaskPolicy, ...] = ()
     notifications: bool = True
     max_retries: int = 0
     overlap_mode: str = "allow"
@@ -179,6 +213,7 @@ class ScheduledTask:
     next_run_at: int | None = None
     project_id: str | None = None
     delegation_ref: str | None = None
+    trigger_config: dict[str, Any] | None = None
 
     @property
     def continues_session(self) -> bool:
@@ -213,6 +248,9 @@ class ScheduledTaskRun:
         prompt is about to leave its executor, then ``"started"``. ``None`` on a
         run that was never claimed, or was claimed by a release that doesn't
         record it.
+    :param follows_hand_back: Set by a timer's claim when its previous firing was handed
+        back to another route (``timer_host_moved``), or deferred after one; never stored.
+    :param paused_task: Set when recording this run's failure also paused its task; never stored.
     """
 
     id: str
@@ -229,3 +267,35 @@ class ScheduledTaskRun:
     host_id: str | None = None
     lease_expires_at: int | None = None
     prompt_dispatch: str | None = None
+    follows_hand_back: bool = field(default=False, compare=False)
+    paused_task: bool = field(default=False, compare=False)
+
+
+# The error codes a run gets when its agent reports it blocked or failed.
+AGENT_REPORTED_ERROR_CODES: dict[str, str] = {
+    "blocked": "agent_reported_blocked",
+    "failed": "agent_reported_failed",
+}
+# Fits a 256-character label value after the run id and outcome.
+AGENT_REPORTED_REASON_MAX_CHARS = 200
+
+
+def encode_agent_reported_outcome(run_id: str, outcome: str, reason: str) -> str:
+    """The label value for a run's reported outcome, e.g. ``"<run id> blocked <reason>"``."""
+    return f"{run_id} {outcome} {reason}"
+
+
+def agent_reported_failure(value: str | None, run_id: str) -> tuple[str, str] | None:
+    """The ``(error_code, reason)`` a label value reports for *run_id*, if any."""
+    parts = (value or "").split(" ", 2)
+    if len(parts) != 3 or parts[0] != run_id or parts[1] not in AGENT_REPORTED_ERROR_CODES:
+        return None
+    reason = parts[2]
+    if (
+        not reason.strip()
+        or len(reason) > AGENT_REPORTED_REASON_MAX_CHARS
+        or "\r" in reason
+        or "\n" in reason
+    ):
+        return None
+    return AGENT_REPORTED_ERROR_CODES[parts[1]], reason

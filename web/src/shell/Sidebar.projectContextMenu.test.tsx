@@ -1,6 +1,7 @@
 import type * as ToastModule from "@/components/ui/toast";
 import type * as ClipboardModule from "@/lib/clipboard";
 import { projectHomePath } from "@/projectHome/projectHomeNavigation";
+import { supersededWriteError } from "@/lib/supersededWrite";
 import { EXPANDED_PROJECT_SECTIONS_STORAGE_KEY } from "@/shell/sidebarNav";
 import { conversationPage, setConversationMutedMock } from "@/test/sidebarMockHelpers";
 import { renderSidebar } from "@/test/sidebarTestHelpers";
@@ -51,6 +52,7 @@ vi.mock("@/components/ui/toast", async (importOriginal) => ({
 
 vi.mock("@/hooks/useHosts", () => ({
   useHosts: () => ({ data: [] }),
+  useHostModelOptions: () => ({ data: [], isLoading: false, isPending: false }),
 }));
 
 vi.mock("@/hooks/useConversations", async () => {
@@ -83,7 +85,6 @@ vi.mock("@/components/PermissionsModal", () => ({ PermissionsModal: () => null }
 import { type Conversation, useConversations } from "@/hooks/useConversations";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { clearSessionMuteState, MUTED_LABEL_KEY, setMutedProjects } from "@/lib/sessionMute";
-import { ProjectMembersNotMovedError } from "@/lib/projectsApi";
 
 const useConversationsMock = vi.mocked(useConversations);
 
@@ -704,63 +705,6 @@ describe("project folder inline rename", () => {
     );
   });
 
-  it.each([
-    [
-      "inline",
-      () => {
-        fireEvent.doubleClick(folderHeader());
-        fireEvent.change(inlineInput(), { target: { value: "Sprint 43" } });
-        fireEvent.keyDown(inlineInput(), { key: "Enter" });
-      },
-    ],
-    [
-      "dialog",
-      () => {
-        fireEvent.contextMenu(folderHeader());
-        fireEvent.click(screen.getByTestId("rename-project"));
-        fireEvent.change(screen.getByDisplayValue(PROJECT_NAME), {
-          target: { value: "Sprint 43" },
-        });
-        fireEvent.click(screen.getByTestId("rename-project-confirm"));
-      },
-    ],
-  ])("follows the %s rename when some sessions weren't moved", async (path, rename) => {
-    const error = new ProjectMembersNotMovedError("500 Internal Server Error");
-    mocks.renameProject.mutateAsync.mockRejectedValueOnce(error);
-    localStorage.setItem(EXPANDED_PROJECT_SECTIONS_STORAGE_KEY, JSON.stringify([PROJECT_NAME]));
-    renderSidebar({
-      route: `/projects/${encodeURIComponent(PROJECT_NAME)}`,
-      features: { project_kanban: true },
-      children: <LocationProbe />,
-    });
-
-    rename();
-
-    await waitFor(() =>
-      expect(screen.getByTestId("location")).toHaveTextContent(projectHomePath("Sprint 43")),
-    );
-    expect(JSON.parse(localStorage.getItem(EXPANDED_PROJECT_SECTIONS_STORAGE_KEY)!)).toEqual([
-      "Sprint 43",
-    ]);
-    if (path === "inline") expect(mocks.showToast).toHaveBeenCalledWith(error.message);
-  });
-
-  it("lets the folder left behind by a partial rename show its name and rename again", async () => {
-    mocks.renameProject.mutateAsync.mockRejectedValueOnce(
-      new ProjectMembersNotMovedError("500 Internal Server Error"),
-    );
-    renderSidebar();
-
-    fireEvent.doubleClick(folderHeader());
-    fireEvent.change(inlineInput(), { target: { value: "Sprint 43" } });
-    fireEvent.keyDown(inlineInput(), { key: "Enter" });
-
-    await waitFor(() => expect(mocks.showToast).toHaveBeenCalled());
-    expect(screen.queryByRole("button", { name: "Sprint 43" })).toBeNull();
-    fireEvent.doubleClick(folderHeader());
-    expect(inlineInput()).toHaveValue(PROJECT_NAME);
-  });
-
   it("cancels on Escape without renaming", () => {
     renderSidebar();
 
@@ -803,6 +747,20 @@ describe("project folder inline rename", () => {
       ),
     );
     expect(folderHeader()).toBeInTheDocument();
+  });
+
+  it("says nothing when a newer rename replaced this one while it waited out a rate limit", async () => {
+    mocks.renameProject.mutateAsync.mockRejectedValueOnce(supersededWriteError());
+    renderSidebar();
+
+    fireEvent.doubleClick(folderHeader());
+    fireEvent.change(inlineInput(), { target: { value: "Sprint 43" } });
+    fireEvent.keyDown(inlineInput(), { key: "Enter" });
+
+    await waitFor(() => expect(mocks.renameProject.mutateAsync).toHaveBeenCalled());
+    // The header shows the committed name again while the newer rename owns the outcome.
+    await waitFor(() => expect(folderHeader()).toBeInTheDocument());
+    expect(mocks.showToast).not.toHaveBeenCalled();
   });
 
   it("leaves the chevron's double-click to the collapse toggle", () => {

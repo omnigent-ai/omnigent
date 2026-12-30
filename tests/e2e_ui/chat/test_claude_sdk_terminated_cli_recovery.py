@@ -24,6 +24,19 @@ _ERROR_PILL = '[data-testid="error-pill"]'
 _TERMINATED_TEXT = "Cannot write to terminated process"
 
 
+def _cli_option_value(args: list[str], flag: str) -> str | None:
+    """Return the value passed for *flag* in either ``--flag value`` or ``--flag=value`` form.
+
+    The SDK switched to ``--flag=value`` in 0.2.190, so the matcher must accept both.
+    """
+    for index, arg in enumerate(args):
+        if arg == flag:
+            return args[index + 1] if index + 1 < len(args) else None
+        if arg.startswith(f"{flag}="):
+            return arg[len(flag) + 1 :]
+    return None
+
+
 def _claude_cli_pids(agent_name: str) -> set[int]:
     """Return the test agent's Claude CLI PIDs owned by the e2e runner.
 
@@ -44,11 +57,7 @@ def _claude_cli_pids(agent_name: str) -> set[int]:
             args = proc.cmdline() or []
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
-        try:
-            model = args[args.index("--model") + 1]
-        except (ValueError, IndexError):
-            continue
-        if model != CLAUDE_SDK_TEST_MODEL:
+        if _cli_option_value(args, "--model") != CLAUDE_SDK_TEST_MODEL:
             continue
         cmd = " ".join(args)
         if "stream-json" not in cmd:

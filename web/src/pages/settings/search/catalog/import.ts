@@ -91,15 +91,13 @@ export const IMPORT_RUN_ENTRY = settingsEntry({
   parts: {
     import: "Import",
     viewSessions: "View sessions",
-    failures: "View failed sessions",
     retry: "Retry failed",
   },
-  // The failures disclosure counts them; only its static name is searchable.
-  nameTemplates: { failures: { before: "View ", after: " failed sessions" } },
+  // Retry becomes "Import again" when the whole import stopped on a retryable error.
+  nameAlternatives: { retry: { again: "Import again" } },
   presence: {
     viewSessions: { states: ["imported"] },
-    failures: { states: ["some failed"] },
-    retry: { states: ["some failed"] },
+    retry: { states: ["some failed", "stopped on a retryable error"] },
   },
   focus: "import",
 });

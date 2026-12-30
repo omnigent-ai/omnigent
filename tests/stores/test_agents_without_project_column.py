@@ -6,7 +6,8 @@ while Factory is off no statement may name it. These tests run every public agen
 store method, the conversation store paths that write agent rows, and the agent and
 bundle routes against a database migrated only to the revision before the column.
 The database would reject a statement that names the column, and a listener also
-checks that no statement on ``agents`` mentions it.
+checks that no statement on ``agents`` mentions it. The same database also lacks
+``pending_elicitation_since``; ordinary conversation paths must not name it either.
 """
 
 from __future__ import annotations
@@ -77,6 +78,11 @@ def no_column_db_uri(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
                 engine = get_or_create_engine(uri)
             columns = {column["name"] for column in sa.inspect(engine).get_columns("agents")}
             assert "project_id" not in columns
+            metadata_columns = {
+                column["name"]
+                for column in sa.inspect(engine).get_columns("omnigent_conversation_metadata")
+            }
+            assert "pending_elicitation_since" not in metadata_columns
             yield uri
         finally:
             with _engine_lock:
@@ -90,6 +96,7 @@ def statements(no_column_db_uri: str) -> Iterator[list[str]]:
     """Every statement the test runs on the database without the column."""
     with recorded_statements(no_column_db_uri) as captured:
         yield captured
+    assert not any("pending_elicitation_since" in statement for statement in captured)
 
 
 @pytest.fixture
@@ -312,6 +319,49 @@ async def test_agent_and_bundle_routes_never_name_project_id(
     agent_schemas = [schema for name, schema in schemas.items() if name.startswith("Agent")]
     assert len(agent_schemas) >= 3
     assert all("project_id" not in schema.get("properties", {}) for schema in agent_schemas)
+
+
+def test_a_dynamically_gated_personal_listing_names_no_absent_column(
+    no_column_db_uri: str, fresh_workspace: int
+) -> None:
+    """A dynamic flag provider that resolves Factory on for this owner still
+    cannot make the personal listing name the column the database lacks: the
+    filter waits for the schema, so the listing succeeds as it always did."""
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+
+    store = SqlAlchemyAgentStore(no_column_db_uri)
+    store.set_factory_available(lambda owner: True)  # a dynamic provider, on for everyone
+
+    with workspace_scope(fresh_workspace):
+        with recorded_statements(no_column_db_uri) as captured:
+            page = store.list_user_agents(f"owner-{fresh_workspace}")
+
+    assert page.data == []
+    on_agents = [statement for statement in captured if _ON_AGENTS.search(statement)]
+    assert [statement for statement in on_agents if "project_id" in statement] == []
+
+
+def test_detachment_names_the_project_column_only_where_the_schema_has_it(
+    no_column_db_uri: str, fresh_workspace: int
+) -> None:
+    """On a database without the project column, detaching a deleted project's
+    agents runs no statement that names it and detaches nothing."""
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+
+    store = SqlAlchemyAgentStore(no_column_db_uri)
+
+    def exercise() -> None:
+        # The pre-deletion drain, and the deletion sweep through it: both run
+        # one bounded batch inside their own transaction.
+        assert store.detach_project_agents(uuid4().hex, owner=f"owner-{fresh_workspace}") is True
+
+    with workspace_scope(fresh_workspace):
+        with recorded_statements(no_column_db_uri) as captured:
+            exercise()
+
+    on_agents = [statement for statement in captured if _ON_AGENTS.search(statement)]
+    assert [statement for statement in on_agents if "project_id" in statement] == []
+    assert [statement for statement in on_agents if "UPDATE" in statement] == []
 
 
 def test_factory_code_reads_and_writes_project_id_explicitly(db_uri: str) -> None:

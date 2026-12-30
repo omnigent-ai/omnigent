@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runner.chrome_browser import WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED
 from omnigent.runtime import _globals, set_runner_ws_factory
 from omnigent.runtime.agent_cache import AgentCache
@@ -154,7 +155,7 @@ def test_the_route_is_mounted_only_with_the_feature_on(
         ),
     )
 
-    paths = {getattr(route, "path", None) for route in app.routes}
+    paths = {route.path for route in iter_effective_routes(app.routes)}
     assert ("/v1/sessions/{session_id}/resources/chrome_browser/attach" in paths) is enabled
 
 

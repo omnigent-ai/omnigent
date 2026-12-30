@@ -12,6 +12,7 @@ import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
 import { useSessionActionRestrictions } from "@/hooks/useSessionActionRestrictions";
 import { SESSION_ACTIONS_LOADING } from "@/lib/sessionCapabilities";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { getOmnigentConnectHostCommand, getOmnigentResumeCommandPrefix } from "@/lib/host";
 import { quoteShellArgument } from "@/lib/shell";
 import { CliCommandBlock } from "./CliCommandBlock";
 import { ForkSessionForm } from "./ForkSessionDialog";
@@ -56,12 +57,14 @@ export type ReconnectState = "host_offline" | "local_stranded";
  * 1. `host_offline` — `omnigent host` re-registers the host
  *    machine; the server relaunches the session's runner on demand once
  *    it's back. No `--resume` and no agent YAML (the host launches
- *    whatever the session was bound to), regardless of wrapper.
+ *    whatever the session was bound to), regardless of wrapper. A
+ *    host-configured `connectHostCommand` replaces this command whole.
  * 2. `local_stranded` — the session isn't host-bound, so the user
  *    relaunches a runner directly. claude-native sessions
  *    (`wrapper === "claude-code-native-ui"`) use `omnigent claude
  *    --resume <id>`; everything else uses the generic `omnigent run
- *    path/to/agent.yaml --resume <id>`.
+ *    path/to/agent.yaml --resume <id>`. A host-configured
+ *    `resumeCommandPrefix` replaces the leading `omnigent`.
  *
  * The native wrapper is resolved from the `omnigent.wrapper` label, then
  * the canonical `harness` — a pre-native session (e.g. a legacy `devin-acp`
@@ -77,18 +80,23 @@ export function buildReconnectCommand({
   wrapper,
   harness,
   state,
+  connectHostCommand,
 }: {
   conversationId: string;
   serverUrl: string;
   wrapper?: string | null;
   harness?: string | null;
   state: ReconnectState;
+  /** The host-configured connect command, shown as is for `host_offline`. */
+  connectHostCommand?: string | null;
 }): string {
   // Backslash-continued so the command stays readable inside a narrow
   // dialog AND remains valid when pasted into a shell.
   const quotedServerUrl = quoteShellArgument(serverUrl);
   if (state === "host_offline") {
-    return ["omnigent host \\", `  --server ${quotedServerUrl}`].join("\n");
+    return (
+      connectHostCommand?.trim() || ["omnigent host \\", `  --server ${quotedServerUrl}`].join("\n")
+    );
   }
   // Every native TUI wrapper resumes through its own verb (`omnigent devin
   // --resume …`), and the verb is the registry key — the generic
@@ -96,15 +104,16 @@ export function buildReconnectCommand({
   // for every native harness except claude. Fall back to the canonical harness
   // when there's no wrapper label (a label-less pre-native session).
   const nativeAgent = nativeCodingAgentForWrapper(wrapper) ?? nativeCodingAgentForHarness(harness);
+  const commandPrefix = getOmnigentResumeCommandPrefix();
   if (nativeAgent !== undefined) {
     return [
-      `omnigent ${nativeAgent.key} \\`,
+      `${commandPrefix} ${nativeAgent.key} \\`,
       `  --resume ${conversationId} \\`,
       `  --server ${quotedServerUrl}`,
     ].join("\n");
   }
   return [
-    "omnigent run path/to/agent.yaml \\",
+    `${commandPrefix} run path/to/agent.yaml \\`,
     `  --resume ${conversationId} \\`,
     `  --server ${quotedServerUrl}`,
   ].join("\n");
@@ -211,7 +220,14 @@ export function ReconnectSessionDialog({
   const showCommand = isOwner || !isHostReconnect;
   const defaultTab = showCommand ? "reconnect" : "clone";
   const resolvedTab = forkRestriction ? "reconnect" : (selectedTab ?? defaultTab);
-  const command = buildReconnectCommand({ conversationId, serverUrl, wrapper, harness, state });
+  const command = buildReconnectCommand({
+    conversationId,
+    serverUrl,
+    wrapper,
+    harness,
+    state,
+    connectHostCommand: getOmnigentConnectHostCommand(),
+  });
   // Titles mirror the unreachable banner's wording ("Host is offline —
   // click to reconnect" / "Agent disconnected — click to reconnect").
   const title = isHostReconnect ? "Host is offline" : LOCAL_RECONNECT_TITLE;

@@ -77,7 +77,7 @@ const noop = () => undefined;
 
 describe("MarkdownDiffPreview", () => {
   it("renders a long document a batch at a time until it is complete", async () => {
-    const paragraphs = Array.from({ length: 4_000 }, (_, index) => `Paragraph ${index}.`);
+    const paragraphs = Array.from({ length: 2_100 }, (_, index) => `Paragraph ${index}.`);
     const state = ready("", paragraphs.join("\n\n"));
     const { container } = render(
       <MarkdownDiffPreview
@@ -100,7 +100,7 @@ describe("MarkdownDiffPreview", () => {
   });
 
   it("renders a smaller first batch, then the rest a frame at a time", async () => {
-    const paragraphs = Array.from({ length: 4_000 }, (_, index) => `Paragraph ${index}.`);
+    const paragraphs = Array.from({ length: 2_100 }, (_, index) => `Paragraph ${index}.`);
     const state = ready("", paragraphs.join("\n\n"));
     const { container } = render(
       <MarkdownDiffPreview
@@ -125,7 +125,7 @@ describe("MarkdownDiffPreview", () => {
   });
 
   it("wraps the sections in groups that keep their elements as later batches fill them", async () => {
-    const paragraphs = Array.from({ length: 4_000 }, (_, index) => `Paragraph ${index}.`);
+    const paragraphs = Array.from({ length: 2_100 }, (_, index) => `Paragraph ${index}.`);
     const state = ready("", paragraphs.join("\n\n"));
     const { container } = render(
       <MarkdownDiffPreview

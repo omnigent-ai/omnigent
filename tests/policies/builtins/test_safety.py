@@ -1,6 +1,4 @@
-"""
-Tests for the built-in safety policies
-(:mod:`omnigent.policies.builtins.safety`).
+"""Safety policies guard tool approval and skill access.
 
 Covers:
 
@@ -17,11 +15,17 @@ Covers:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
-from omnigent.policies.builtins.safety import ask_on_os_tools, block_skills
+from omnigent.policies.builtins.safety import (
+    ask_before_pi_bridged_changes,
+    ask_before_pi_changes,
+    ask_on_os_tools,
+    block_skills,
+)
 from omnigent.policies.schema import PolicyEvent
 from tests.policies.builtins.helpers import tool_call_event as tc
 
@@ -146,6 +150,88 @@ def test_ask_on_os_tools_asks_for_pi_native_tools(
     assert expected_preview in result["reason"]
 
 
+# ── Pi's ask-mode guards ─────────────────────────────────────────────────────
+
+# Longer than a card quotes: it shows the first and last 500 characters.
+_OVERSIZED_ARGUMENT = "a" * 600 + "b" * 5000 + "c" * 600
+_OVERSIZED_ARGUMENT_SHOWN = "a" * 500 + "..." + "c" * 500
+
+
+@pytest.mark.parametrize(
+    ("guard", "tool", "args", "reason"),
+    [
+        # Every shell command asks, a read-only one too, like Claude Code's default mode.
+        (ask_before_pi_changes, "bash", {"command": "ls"}, "Pi wants to run bash('ls'). Approve?"),
+        (ask_before_pi_changes, "web_fetch", {}, "Pi wants to run web_fetch(''). Approve?"),
+        # A huge or malformed argument is cut or named by its type before the card quotes it.
+        (
+            ask_before_pi_changes,
+            "bash",
+            {"command": _OVERSIZED_ARGUMENT},
+            f"Pi wants to run bash('{_OVERSIZED_ARGUMENT_SHOWN}'). Approve?",
+        ),
+        (
+            ask_before_pi_changes,
+            "bash",
+            {"command": {"script": ["x"] * 10_000}},
+            "Pi wants to run bash('<dict>'). Approve?",
+        ),
+        (ask_before_pi_changes, "read", {"path": "."}, None),
+        (ask_before_pi_changes, "manage_todo_list", {}, None),
+        (
+            ask_before_pi_bridged_changes,
+            "_omnigent_factory__project_ticket_file",
+            {"project_id": "p2", "title": "Fix"},
+            "Pi wants to file a ticket on another board, project 'p2'. Approve?",
+        ),
+        # Terminal commands ask like Pi's own bash, with the OS-tool card's preview.
+        (
+            ask_before_pi_bridged_changes,
+            "sys_terminal_launch",
+            {"terminal": "bash", "session": "s1"},
+            "Pi wants to run sys_terminal_launch('bash/s1'). Approve?",
+        ),
+        (
+            ask_before_pi_bridged_changes,
+            "sys_terminal_send",
+            {"terminal": "bash", "session": "s1", "text": "make"},
+            "Pi wants to run sys_terminal_send(\"bash/s1 text='make' keys='Enter'\"). Approve?",
+        ),
+        (
+            ask_before_pi_bridged_changes,
+            "sys_terminal_send",
+            {"terminal": "bash", "session": "s1", "text": _OVERSIZED_ARGUMENT},
+            "Pi wants to run sys_terminal_send("
+            f"\"bash/s1 text='{_OVERSIZED_ARGUMENT_SHOWN}' keys='Enter'\"). Approve?",
+        ),
+        # A new session doesn't take Pi's mode, so it would run unasked.
+        (
+            ask_before_pi_bridged_changes,
+            "sys_session_create",
+            {"agent_id": "pi"},
+            "Pi wants to start a session of 'pi'. Approve?",
+        ),
+        (
+            ask_before_pi_bridged_changes,
+            "sys_session_create",
+            {},
+            "Pi wants to start a session of the default agent. Approve?",
+        ),
+        # Board work, a foreign read and a terminal read follow Omnigent policy only, and
+        # a watcher gets the scheduled-task review alone.
+        (ask_before_pi_bridged_changes, "_omnigent_factory__ticket_comment", {}, None),
+        (ask_before_pi_bridged_changes, "_omnigent_factory__project_board_read", {}, None),
+        (ask_before_pi_bridged_changes, "sys_terminal_read", {}, None),
+        (ask_before_pi_bridged_changes, "sys_watch_set", {"command": "git status"}, None),
+    ],
+)
+def test_pi_ask_guards_ask_before_changes_and_let_the_rest_follow_policy(
+    guard: Callable[[PolicyEvent], object], tool: str, args: dict[str, str], reason: str | None
+) -> None:
+    expected = {"result": "ASK", "reason": reason} if reason else {"result": "ALLOW"}
+    assert guard(tc(tool, args)) == expected
+
+
 # ── ask_on_os_tools: Goose native tools (developer__ namespace) ───────────────
 
 
@@ -254,27 +340,6 @@ def test_block_skills_blocks_opencode_skill_action() -> None:
     policy = block_skills(["deploy"])
     assert policy(tc("skill", {"skill": "deploy"}))["result"] == "DENY"
     assert policy(tc("skill", {"skill": "review"}))["result"] == "ALLOW"
-
-
-# ── ask_on_os_tools: codex in-process harness observed shell tool ─────────────
-
-
-def test_ask_on_os_tools_asks_for_codex_in_process_shell_tool() -> None:
-    """Codex in-process harness's observed ``shell`` tool triggers ASK.
-
-    The codex app-server executor surfaces ``commandExecution`` items as
-    ``ToolCallRequest(name="shell")``. Without ``"shell"`` in the OS-tool set,
-    ``ask_on_os_tools`` would silently pass every codex-harness shell command
-    without prompting — the policy would appear active (it fires on ``Bash``)
-    but be inert for the separate in-process codex lane.
-
-    A correct result means the preview also carries the command string so the
-    user can see what codex is about to run.
-    """
-    result = ask_on_os_tools(tc("shell", {"command": "rm -rf /"}))
-    assert result["result"] == "ASK"
-    assert "shell" in result["reason"]
-    assert "rm -rf /" in result["reason"]
 
 
 # ── ask_on_os_tools: Omnigent sys_terminal_* tools ───────────────────────────
@@ -818,6 +883,18 @@ def test_reminder_approval_quotes_every_line_of_the_message() -> None:
     assert closing == "Approve?"
 
 
+def test_reminder_approval_shows_the_normalized_title() -> None:
+    """The approver sees the headline the reminder will carry, not the raw argument."""
+    result = _reminder_review(
+        {"message": "Check CI.", "title": "  Check   CI\non PR #12 ", "delay_seconds": 1800}
+    )
+    assert result["result"] == "ASK"
+    assert "Title: Check CI on PR #12\n" in result["reason"]
+    # No title, no line: the reason stays exactly as before.
+    plain = _reminder_review({"message": "Check CI.", "delay_seconds": 1800})
+    assert "Title:" not in plain["reason"]
+
+
 def test_reminder_approval_shows_the_resolved_time_whatever_the_raw_text() -> None:
     """Padding or a long fraction can't push the time or its offset out of view."""
     local, shown = _nine_am_pacific_two_days_out()
@@ -833,6 +910,36 @@ def test_reminder_approval_shows_the_resolved_time_whatever_the_raw_text() -> No
     assert other["result"] == "ASK", other
     assert f"set a reminder for this session {_resolved_minute(tokyo)}." in other["reason"]
     assert shown not in other["reason"]
+
+
+def test_the_native_review_runs_a_valid_reminder_and_still_asks_for_a_scheduled_task() -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change_except_reminders
+
+    policy = "ask_on_scheduled_task_change_except_reminders"
+    local, _ = _nine_am_pacific_two_days_out()
+    for timing in ({"delay_seconds": 2700}, {"at": local.isoformat()}):
+        assert _reminder_review({"message": "Check CI.", **timing}, policy) == {"result": "ALLOW"}
+    # The same validation still refuses a malformed reminder.
+    missing = _reminder_review({"message": None, "delay_seconds": 2700}, policy)
+    assert missing["result"] == "DENY" and "reminder message" in missing["reason"]
+    late = _reminder_review({"message": "ping", "at": "tomorrow"}, policy)
+    assert late["result"] == "DENY" and "not an ISO-8601" in late["reason"]
+    create = ask_on_scheduled_task_change_except_reminders(
+        {
+            "type": "tool_call",
+            "target": "sys_scheduled_task_create",
+            "data": {
+                "arguments": {
+                    "name": "nightly triage",
+                    "prompt": "Triage new issues.",
+                    "permission_mode": None,
+                    "rrule": "FREQ=DAILY;BYHOUR=9",
+                },
+            },
+        }
+    )
+    assert create["result"] == "ASK"
+    assert "nightly triage" in create["reason"]
 
 
 @pytest.mark.parametrize("policy", _REMINDER_POLICIES)
@@ -1274,13 +1381,20 @@ def test_ask_on_scheduled_task_change_asks_for_update_naming_fields() -> None:
 
 
 @pytest.mark.parametrize(
-    "tool", ["sys_scheduled_task_list", "sys_scheduled_task_delete", "web_search"]
+    "policy,tool",
+    [
+        ("ask_on_scheduled_task_change", "sys_scheduled_task_list"),
+        ("ask_on_scheduled_task_change", "sys_scheduled_task_delete"),
+        ("ask_on_scheduled_task_change", "web_search"),
+        ("check_scheduled_task_change", "sys_scheduled_task_delete"),
+        ("ask_on_scheduled_task_change_except_reminders", "sys_scheduled_task_delete"),
+    ],
 )
-def test_ask_on_scheduled_task_change_allows_other_tools(tool: str) -> None:
+def test_ask_on_scheduled_task_change_allows_other_tools(tool: str, policy: str) -> None:
     """Reads, deletes and unrelated tools pass through."""
-    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+    from omnigent.policies.builtins import safety
 
-    result = ask_on_scheduled_task_change(
+    result = getattr(safety, policy)(
         {"type": "tool_call", "target": tool, "data": {"name": tool, "arguments": {}}}
     )
     assert result["result"] == "ALLOW"
@@ -1368,7 +1482,12 @@ _OMITTED = object()
 _CALLER = "conv_caller"
 
 
-def _check_task_change(tool: str, arguments: dict[str, object]):
+def _check_task_change(
+    tool: str,
+    arguments: dict[str, object],
+    config: dict[str, str] | None = None,
+    **context: object,
+):
     from omnigent.policies.builtins.safety import check_scheduled_task_change
 
     return check_scheduled_task_change(
@@ -1376,8 +1495,9 @@ def _check_task_change(tool: str, arguments: dict[str, object]):
             "type": "tool_call",
             "target": tool,
             "data": {"arguments": arguments},
-            "context": {"conversation_id": _CALLER},
-        }
+            "context": {"conversation_id": _CALLER, **context},
+        },
+        config,
     )
 
 
@@ -1591,3 +1711,160 @@ def test_block_skills_alias_matching_does_not_over_block() -> None:
     assert policy(tc("load_skill", {"name": "deployer"}))["result"] == "ALLOW"
     assert policy(tc("load_skill", {"name": "myplugin:other"}))["result"] == "ALLOW"
     assert policy(tc("load_skill", {"name": "otherplugin:deploy"}))["result"] == "ALLOW"
+
+
+_WATCH_ARGS = {"command": "git status", "interval_seconds": 60, "ttl_seconds": 600}
+_REMINDER_ARGS = {"message": "Check the deploy.", "delay_seconds": 1800}
+
+
+@pytest.mark.parametrize(
+    ("config", "context"),
+    [
+        (None, {}),
+        ({"require_sdk_preapproval": "true"}, {"claude_sdk_preapproved": True}),
+    ],
+)
+@pytest.mark.parametrize(("running", "result"), [(None, None), (4, "ALLOW"), (5, "ASK")])
+def test_an_unattended_watch_asks_once_the_session_runs_five(
+    config: dict[str, str] | None, context: dict[str, object], running: int | None, result: str
+) -> None:
+    """Without a count, a native session keeps the runner's hard limit; Claude SDK asks."""
+    if running is not None:
+        context = {**context, "active_watch_count": running}
+    else:
+        result = "ASK" if (config or {}).get("require_sdk_preapproval") else "ALLOW"
+    verdict = _check_task_change("sys_watch_set", _WATCH_ARGS, config, **context)
+    assert verdict["result"] == result
+    if result == "ASK":
+        expected = "already runs 5 watchers" if running else "did not report"
+        assert expected in verdict["reason"]
+
+
+@pytest.mark.parametrize("tool", ["sys_watch_set", "sys_reminder_set"])
+def test_a_claude_sdk_wakeup_asks_unless_its_mode_is_preapproved(tool: str) -> None:
+    arguments = _WATCH_ARGS if tool == "sys_watch_set" else _REMINDER_ARGS
+    config = {"require_sdk_preapproval": "true"}
+    assert _check_task_change(tool, arguments, config, active_watch_count=0)["result"] == "ASK"
+    preapproved = _check_task_change(
+        tool, arguments, config, claude_sdk_preapproved=True, active_watch_count=0
+    )
+    assert preapproved["result"] == "ALLOW"
+
+
+def _worker_review(fallback, chain_qualifies: bool):
+    """A worker's review over *fallback*, and the list each chain check appends to."""
+    from omnigent.policies.builtins.safety import watcher_approval_skip
+
+    checks: list[bool] = []
+
+    def wakeups_skip() -> bool:
+        checks.append(chain_qualifies)
+        return chain_qualifies
+
+    return watcher_approval_skip(fallback, wakeups_skip), checks
+
+
+def _tool_event(tool: str, arguments: dict[str, object], **context: object) -> PolicyEvent:
+    return {
+        "type": "tool_call",
+        "target": tool,
+        "data": {"arguments": arguments},
+        "context": {"conversation_id": _CALLER, **context},
+    }
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "context", "result"),
+    [
+        ("sys_watch_set", _WATCH_ARGS, {}, "ALLOW"),
+        ("sys_watch_set", _WATCH_ARGS, {"active_watch_count": 4}, "ALLOW"),
+        ("sys_watch_set", _WATCH_ARGS, {"active_watch_count": 5}, "ASK"),
+        ("sys_reminder_set", _REMINDER_ARGS, {}, "ALLOW"),
+    ],
+)
+def test_a_qualifying_workers_wakeups_skip_the_card_up_to_five_watches(
+    tool: str, arguments: dict[str, object], context: dict[str, object], result: str
+) -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    review, checks = _worker_review(ask_on_scheduled_task_change, chain_qualifies=True)
+    verdict = review(_tool_event(tool, arguments, **context))
+    assert verdict["result"] == result
+    if result == "ASK":
+        assert "already runs 5 watchers" in verdict["reason"]
+    assert checks == [True]
+
+
+def test_a_workers_task_changes_and_unqualified_wakeups_keep_the_card() -> None:
+    """Only a watch or reminder reads the chain, and a chain that fails it keeps the card."""
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    create = {"name": "nightly triage", "prompt": "Triage new issues.", "permission_mode": None}
+    review, checks = _worker_review(ask_on_scheduled_task_change, chain_qualifies=True)
+    assert review(_tool_event("sys_scheduled_task_create", create))["result"] == "ASK"
+    assert review(_tool_event("sys_watch_set", {"command": ""}))["result"] == "DENY"
+    assert checks == []
+    review, checks = _worker_review(ask_on_scheduled_task_change, chain_qualifies=False)
+    for tool, arguments in (("sys_watch_set", _WATCH_ARGS), ("sys_reminder_set", _REMINDER_ARGS)):
+        assert review(_tool_event(tool, arguments))["result"] == "ASK", tool
+    assert checks == [False, False]
+
+
+def test_a_wakeup_the_ordinary_rule_allows_reads_no_chain() -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change_except_reminders
+
+    review, checks = _worker_review(
+        ask_on_scheduled_task_change_except_reminders, chain_qualifies=False
+    )
+    assert review(_tool_event("sys_reminder_set", _REMINDER_ARGS))["result"] == "ALLOW"
+    assert checks == []
+
+
+def _worker_task_review(fallback, chain_review: str):
+    """A worker's review over *fallback* whose chain names *chain_review* for task changes."""
+    from omnigent.policies.builtins.safety import watcher_approval_skip
+
+    checks: list[str] = []
+
+    def task_review() -> str:
+        checks.append(chain_review)
+        return chain_review
+
+    return watcher_approval_skip(fallback, lambda: False, task_review), checks
+
+
+_TASK_CREATE = {"name": "nightly triage", "prompt": "Triage new issues.", "permission_mode": None}
+_TASK_UPDATE = {"scheduled_task_id": "sched_1", "prompt": "Triage it.", "permission_mode": None}
+
+
+@pytest.mark.parametrize(
+    ("chain_review", "create", "update"),
+    [
+        ("check_updates", "ALLOW", "ALLOW"),
+        ("check", "ALLOW", "ASK"),
+        ("ask", "ASK", "ASK"),
+    ],
+)
+def test_a_workers_task_changes_get_the_review_its_chain_names(
+    chain_review: str, create: str, update: str
+) -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    review, checks = _worker_task_review(ask_on_scheduled_task_change, chain_review)
+    assert review(_tool_event("sys_scheduled_task_create", _TASK_CREATE))["result"] == create
+    guarded = _tool_event("sys_scheduled_task_update", _TASK_UPDATE, guarded_task_change=True)
+    assert review(guarded)["result"] == update
+    assert checks == [chain_review] * 2
+
+
+def test_a_workers_task_change_that_skips_approval_still_asks() -> None:
+    """Under the most lenient chain, a task that would run in an approval-skipping mode asks."""
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    review, _ = _worker_task_review(ask_on_scheduled_task_change, "check_updates")
+    widened = {**_TASK_CREATE, "permission_mode": "bypassPermissions"}
+    assert review(_tool_event("sys_scheduled_task_create", widened))["result"] == "ASK"
+    assert review(_tool_event("sys_scheduled_task_create", {"name": "x"}))["result"] == "DENY"
+    reminder, checks = _worker_task_review(ask_on_scheduled_task_change, "check_updates")
+    assert reminder(_tool_event("sys_reminder_set", _REMINDER_ARGS))["result"] == "ASK"
+    assert checks == []
