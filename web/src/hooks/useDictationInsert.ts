@@ -149,7 +149,11 @@ export function useDictationInsert(
   // would resurrect a spent region whose characters are by then the user's own
   // and slice them out of the middle of the draft.
   const producedRef = useRef<Produced | null>(null);
-  if (draftRef.current !== draft) {
+  // The draft as last rendered. React 18 can render once more with it after an insert, before the
+  // render that carries the insert, so an unchanged draft isn't an edit.
+  const renderedRef = useRef(draft);
+  if (renderedRef.current !== draft) {
+    renderedRef.current = draft;
     // The draft changed under us. Released here rather than in an effect so a
     // transcript arriving before effects flush can't act on a dead region.
     if (producedRef.current?.value !== draft) producedRef.current = null;
@@ -171,7 +175,8 @@ export function useDictationInsert(
   // exists in the DOM after the render that carries it.
   useLayoutEffect(() => {
     const position = wantCaretRef.current;
-    if (position === null) return;
+    // An insert that hasn't rendered yet leaves its caret for the render that carries it.
+    if (position === null || draftRef.current !== draft) return;
     wantCaretRef.current = null;
     const ta = textareaRef?.current;
     // A caret asked for in a draft edited since this hook's write would land inside that edit.

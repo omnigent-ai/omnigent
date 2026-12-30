@@ -380,6 +380,36 @@ describe("useDictationInsert", () => {
   });
 });
 
+describe("useDictationInsert when a render comes before its insert's", () => {
+  it("revises the partial in place and keeps the caret after it", () => {
+    let draft = "PASTED CONTEXT";
+    let written = draft;
+    let api: Api | null = null;
+    function Composer() {
+      const ref = useRef<HTMLTextAreaElement>(null);
+      api = useDictationInsert(draft, (next) => void (written = next), ref);
+      return <textarea ref={ref} value={draft} onChange={() => {}} onFocus={api.noteFocus} />;
+    }
+    const { container, rerender } = render(<Composer />);
+    const ta = container.querySelector("textarea")!;
+    act(() => {
+      ta.focus();
+      ta.setSelectionRange(0, 0);
+    });
+    const say = (insert: () => void) => {
+      act(insert);
+      rerender(<Composer />); // Still the older draft, as React 18 renders a store update first.
+      draft = written;
+      rerender(<Composer />);
+    };
+    say(() => api!.replaceInterim("server"));
+    say(() => api!.replaceInterim("server dictation"));
+    say(() => api!.appendFinal("server dictation test"));
+    expect(ta.value).toBe("server dictation test PASTED CONTEXT");
+    expect(ta.selectionStart).toBe("server dictation test".length);
+  });
+});
+
 describe("useDictationInsert with a setter that writes through its input", () => {
   it.each([
     ["adjusts", (next: string) => `${next}\n`, ["hel\n", true, "hello\n"]],
