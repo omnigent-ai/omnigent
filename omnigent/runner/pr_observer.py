@@ -462,12 +462,12 @@ def _shell_segments(command: str) -> list[ShellSegment]:
     return [step for step in steps if isinstance(step, ShellSegment)]
 
 
-def _substitution_bodies(command: str) -> list[str]:
-    """Return the commands in *command*'s top-level ``$(...)`` and backtick substitutions.
+def _substitution_bodies(command: str) -> list[str] | None:
+    """Return the bodies of *command*'s top-level ``$(...)`` and backtick substitutions.
 
-    Substitutions inside single quotes or here-document bodies are not returned,
-    so those inside an unquoted here-document are missed. A command with an unquoted
-    ``||``, or a substitution or here-document too complex to bound, has none.
+    Single-quoted and here-document text is skipped, so substitutions in an unquoted
+    here-document are missed. Returns None for ``||``, ``$'...'``, control flow or
+    function definitions, or syntax too complex to bound, since what runs is unknown.
     """
     bodies: list[str] = []
     quote: str | None = None
@@ -488,7 +488,7 @@ def _substitution_bodies(command: str) -> list[str]:
                 end = skip_command_substitution(command, index)
                 body = command[index + (1 if char == "`" else 2) : (end or 0) - 1]
             if end is None:
-                return []
+                return None
             if body is not None:
                 bodies.append(re.sub(r"\\([\\$`])", r"\1", body) if char == "`" else body)
             index = end
@@ -500,17 +500,27 @@ def _substitution_bodies(command: str) -> list[str]:
         elif char == "'":
             quote = char
             index += 1
+        elif (
+            command.startswith("$'", index)
+            or (
+                (index == 0 or command[index - 1] in " \t\r\n;&|()")
+                and (word := re.match(r"[^\s;&|()<>]+", command[index:]))
+                and word.group() in _UNMODELED_WORDS
+            )
+            or (char == "(" and re.match(r"\(\s*\)", command[index:]))
+        ):
+            return None
         elif char == "#" and (index == 0 or command[index - 1] in " \t\r\n;&|()"):
             end = command.find("\n", index)
             index = len(command) if end == -1 else end
         elif command.startswith("||", index):
-            return []
+            return None
         elif command.startswith("<<<", index):
             index += 3
         elif command.startswith("<<", index):
             heredoc = _heredoc_operator(command, index)
             if heredoc is None:
-                return []
+                return None
             heredocs.append(heredoc)
             index += 2
         elif char == "\n" and heredocs:
@@ -518,7 +528,7 @@ def _substitution_bodies(command: str) -> list[str]:
             for heredoc in heredocs:
                 end = _heredoc_body_end(command, index, heredoc)
                 if end is None:
-                    return []
+                    return None
                 index = end
             heredocs = []
         else:
@@ -531,7 +541,9 @@ def _captured_segments(command: str, depth: int = 0) -> list[ShellSegment]:
     if depth >= MAX_SHELL_NESTING:
         return []
     found: list[ShellSegment] = []
-    for body in _substitution_bodies(command):
+    for body in _substitution_bodies(command) or []:
+        if _substitution_bodies(body) is None:
+            continue
         found.extend(replace(segment, captured=True) for segment in _shell_segments(body))
         found.extend(_captured_segments(body, depth + 1))
     return found

@@ -345,6 +345,8 @@ def test_creates_inside_substitutions_record_the_printed_pr(
         "echo '$(gh pr create --fill)'",
         "cat > create.sh <<'EOF'\npr=$(gh pr create --fill)\nEOF\necho " + NEW,
         'pr=$(gh pr create --fill) || echo "$pr"',
+        "unused() { pr=$(gh pr create --fill); }\necho " + NEW,
+        "echo $'it\\'s $(gh pr create --fill)'",
     ],
 )
 def test_substitutions_without_a_create_record_nothing(
