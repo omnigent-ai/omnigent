@@ -17,7 +17,8 @@ from typing import Any
 
 @dataclass(frozen=True)
 class ConnectionProvider:
-    """One provider's server-side factories.
+    """One provider's server-side factories. Not
+    :class:`omnigent.factory.managed_tasks.ConnectionProvider`, which defines its watcher.
 
     :param name: URL/state segment and ``app.state`` prefix, e.g. ``"github"``.
     :param client_factory: ``(config) -> client`` for the OAuth/API client.

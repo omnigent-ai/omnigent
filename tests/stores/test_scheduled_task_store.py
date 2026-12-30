@@ -7,6 +7,7 @@ SQLite database.
 
 from __future__ import annotations
 
+import itertools
 import json
 import random
 import re
@@ -27,6 +28,7 @@ from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.scheduled.schedule import (
     DEFERRED_START_DEADLINE_S,
+    PAUSING_STARTUP_ERROR_CODES,
     next_scheduled_time,
     timer_rule,
 )
@@ -5504,3 +5506,262 @@ def test_a_full_page_of_stale_running_runs_is_busy_once_then_cleared(
         )
     assert store.get_in_flight_run_for_conversation(conversation_id, running_since=1000)
     assert store.get_in_flight_run_for_conversation(conversation_id, running_since=1000) is None
+
+
+# ── Automations that keep failing to start ──────────────────────────────────
+
+
+@pytest.fixture()
+def exact_times(store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Create tasks at a fixed time, so every due time is exact."""
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    store.configure_dispatch(True)
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: 1_800_000_000)
+
+
+def _recurring(
+    store: SqlAlchemyScheduledTaskStore, rrule: str = "FREQ=MINUTELY;INTERVAL=2", **kwargs: Any
+):
+    task = store.create(_uid("recurring"), "t", "p", rrule, "u", _uid("ag"), "UTC", **kwargs)
+    return store.get(task.id)
+
+
+def _claim_next(store: SqlAlchemyScheduledTaskStore, task_id: str, *, late: int = 0):
+    """Claim the task's next occurrence *late* seconds after it is due, as a poll would."""
+    task = store.get(task_id)
+    now = task.next_run_at + late
+    return store.claim_scheduled_run(
+        task,
+        now=now,
+        next_run_at=next_scheduled_time(task, now),
+        host_id=None,
+        lease_seconds=600,
+    )
+
+
+def _start(
+    store: SqlAlchemyScheduledTaskStore,
+    task_id: str,
+    status: str = "failed",
+    error_code: str | None = "launch_failed",
+    *,
+    run: Any = None,
+    after: int = 30,
+    error: str | None = None,
+):
+    """Record how a claimed *run*, by default the task's next one, started *after* seconds."""
+    run = run or _claim_next(store, task_id)
+    return store.transition_starting_run(
+        run,
+        now=lambda: run.fired_at + after,
+        status=status,
+        error=error,
+        error_code=error_code,
+        conversation_id=_uid("conv") if status == "succeeded" else None,
+        retryable=True,
+        failure_backoff=True,
+    )
+
+
+def _claim_pending(store: SqlAlchemyScheduledTaskStore, run: Any, now: int):
+    return store.claim_pending_run(run, now=now, lease_seconds=600)[1]
+
+
+def _claim_run_now(store: SqlAlchemyScheduledTaskStore, task_id: str, now: int):
+    task, key = store.get(task_id), f"manual:{now}"
+    request = store.request_manual_run(task, now=now, trigger_key=key, host_id=None)
+    return _claim_pending(store, request, now)
+
+
+def _send_prompt(store: SqlAlchemyScheduledTaskStore, run: Any):
+    """Record that the run's prompt is leaving its executor."""
+    return store.renew_starting_run(
+        run.id, now=lambda: run.fired_at + 5, lease_seconds=600, dispatching=True
+    )
+
+
+# A sandbox run saves its prompt before its sandbox starts, and has still failed to start.
+@pytest.mark.parametrize(
+    "error_code", ["launch_failed", "sandbox_registration_timeout", "runner_start_failed"]
+)
+def test_a_failing_schedule_slows_to_four_hours_and_keeps_going(
+    store, exact_times, error_code
+) -> None:
+    task = _recurring(store)
+    runs = [
+        _start(
+            store,
+            task.id,
+            error_code=error_code,
+            error="no runner",
+            run=_send_prompt(store, _claim_next(store, task.id)),
+        )
+        for _ in range(12)
+    ]
+    gaps = [later.scheduled_at - run.scheduled_at for run, later in itertools.pairwise(runs)]
+    # A wait starts when the failure is recorded, 30 s in, and ends on the two-minute grid.
+    assert gaps == [120, 120, 360, 720, 1320, 2520, 4920, 9720, 14520, 14520, 14520]
+    assert store.get(task.id).state == "active"
+    assert [run.error for run in runs[1:3]] == [
+        "no runner",
+        "no runner. The last 3 scheduled runs failed to start, so the next one waits longer. "
+        "Use Run now to try sooner.",
+    ]
+
+
+@pytest.mark.parametrize("error_code", sorted(PAUSING_STARTUP_ERROR_CODES))
+def test_a_cause_only_a_person_can_clear_pauses_after_five_failures_and_an_hour(
+    store, exact_times, error_code
+) -> None:
+    task = _recurring(store)
+    runs = [_start(store, task.id, error_code=error_code, error="it is gone.") for _ in range(7)]
+    # The fifth failure comes 20 minutes in; the seventh is the first past an hour.
+    assert [run.paused_task for run in runs] == [False] * 6 + [True]
+    assert runs[-1].error == (
+        "it is gone. Paused because the last 7 scheduled runs failed to start. "
+        "Once this is fixed, resume the automation."
+    )
+    paused = store.get(task.id)
+    assert (paused.state, paused.next_run_at) == ("paused", None)
+
+
+def test_a_first_failure_recorded_a_day_late_does_not_bring_the_pause_forward(
+    store, exact_times
+) -> None:
+    task = _recurring(store, "FREQ=MINUTELY;INTERVAL=10")
+    overdue = _claim_next(store, task.id, late=86400)
+    _start(store, task.id, error_code="host_not_found", run=overdue)
+    # The fifth failure comes 50 minutes after the first one.
+    runs = [_start(store, task.id, error_code="host_not_found") for _ in range(4)]
+    assert not any(run.paused_task for run in runs)
+
+
+def test_the_fifth_daily_failure_pauses_and_drops_the_run_queued_behind_it(
+    store, exact_times
+) -> None:
+    task = _recurring(store, "FREQ=DAILY", overlap_mode="queue")
+    for _ in range(4):
+        assert not _start(store, task.id, error_code="host_not_found").paused_task
+    fifth = _claim_next(store, task.id)
+    current = store.get(task.id)
+    due = current.next_run_at
+    queued = store.queue_overlapping_occurrence(
+        current, now=due, next_run_at=due + 86400, host_id=None
+    )
+    assert _start(store, task.id, error_code="host_not_found", run=fifth).paused_task
+    assert store.get_run(queued.id).error_code == "task_paused"
+
+
+def test_a_run_claimed_before_the_owners_edit_does_not_pause_the_task(
+    store, exact_times, monkeypatch
+) -> None:
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    task = _recurring(store, "FREQ=DAILY")
+    for _ in range(4):
+        _start(store, task.id, error_code="host_not_found")
+    run = _claim_next(store, task.id)
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: run.fired_at + 10)
+    store.update(task.id, workspace="/fixed")
+    assert not _start(store, task.id, error_code="host_not_found", run=run).paused_task
+    assert store.get(task.id).state == "active"
+
+
+@pytest.mark.parametrize("status", ["succeeded", "running", "failed"])
+def test_a_run_that_started_ends_the_count(store, exact_times, status) -> None:
+    task = _recurring(store)
+    for _ in range(2):
+        _start(store, task.id)
+    run = _send_prompt(store, _claim_next(store, task.id))
+    if status == "failed":
+        # It started, and its turn failed later.
+        _start(store, task.id, "running", None, run=run)
+        store.update_run(run.id, status="failed", finished_at=run.fired_at + 60)
+    else:
+        _start(store, task.id, status, None, run=run)
+    for _ in range(2):
+        last = _start(store, task.id)
+    assert store.get(task.id).next_run_at == last.scheduled_at + 120
+
+
+@pytest.mark.parametrize("between", ["skipped", "run_now", "retry"])
+def test_other_failed_runs_neither_count_nor_end_the_count(store, exact_times, between) -> None:
+    task = _recurring(store, max_retries=1)
+    for next_gap in (120, 120, 360):
+        run = _start(store, task.id)
+        next_run_at = store.get(task.id).next_run_at
+        assert next_run_at == run.scheduled_at + next_gap
+        if between == "skipped":
+            _start(store, task.id, "skipped", "session_awaiting_answer")
+            continue
+        if between == "run_now":
+            other = _claim_run_now(store, task.id, run.scheduled_at + 40)
+        else:
+            [retry] = _pending_retries(store, task.id)
+            other = _claim_pending(store, retry, retry.scheduled_at)
+        _start(store, task.id, run=other)
+        assert store.get(task.id).next_run_at == next_run_at
+
+
+@pytest.mark.parametrize("status", ["running", "failed"])
+def test_run_now_ends_the_wait_only_if_it_starts(store, exact_times, status) -> None:
+    task = _recurring(store)
+    for _ in range(3):
+        last = _start(store, task.id)
+    waiting = store.get(task.id).next_run_at
+    _start(store, task.id, status, run=_claim_run_now(store, task.id, last.scheduled_at + 40))
+    usual = last.scheduled_at + 120
+    assert store.get(task.id).next_run_at == (usual if status == "running" else waiting)
+
+
+def test_a_run_that_starts_leaves_an_occurrence_already_due_in_place(store, exact_times) -> None:
+    task = _recurring(store)
+    due = task.next_run_at
+    _start(store, task.id, "running", run=_claim_run_now(store, task.id, due - 60), after=150)
+    assert store.get(task.id).next_run_at == due
+
+
+def test_a_later_run_that_starts_ends_the_wait_a_slower_one_set(store, exact_times) -> None:
+    task = _recurring(store)
+    for _ in range(2):
+        _start(store, task.id)
+    slow, later = _claim_next(store, task.id), _claim_next(store, task.id)
+    _start(store, task.id, run=slow, after=150)
+    assert store.get(task.id).next_run_at == slow.scheduled_at + 480
+    _start(store, task.id, "running", run=later, after=60)
+    assert store.get(task.id).next_run_at == later.scheduled_at + 120
+
+
+# The second rule's last occurrence, 08:08, falls inside the wait.
+@pytest.mark.parametrize(
+    ("rrule", "next_gap"),
+    [("FREQ=HOURLY", 3600), ("FREQ=MINUTELY;INTERVAL=2;UNTIL=20270115T080800Z", 120)],
+)
+def test_a_wait_shorter_than_the_schedule_or_past_its_end_changes_nothing(
+    store, exact_times, rrule, next_gap
+) -> None:
+    task = _recurring(store, rrule)
+    for _ in range(3):
+        last = _start(store, task.id)
+    assert store.get(task.id).next_run_at == last.scheduled_at + next_gap
+    assert last.error is None
+
+
+def test_a_failure_is_recorded_even_if_its_wait_cannot_be_worked_out(
+    store, exact_times, monkeypatch
+) -> None:
+    from omnigent.server.scheduled.rrule import RRuleSearchError
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    task = _recurring(store)
+    for _ in range(2):
+        _start(store, task.id)
+    run = _claim_next(store, task.id)
+
+    def out_of_time(*_args: Any) -> int:
+        raise RRuleSearchError("limit")
+
+    monkeypatch.setattr(sqlalchemy_store, "next_scheduled_time", out_of_time)
+    assert _start(store, task.id, run=run).status == "failed"
+    assert store.get(task.id).next_run_at == run.scheduled_at + 120
