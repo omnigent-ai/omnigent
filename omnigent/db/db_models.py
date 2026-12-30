@@ -1141,6 +1141,10 @@ class SqlProjectTicket(OmnigentBase):
     priority: Mapped[int] = mapped_column(
         SmallInteger, nullable=False, server_default="0", deferred=True, deferred_raiseload=True
     )
+    # Unix epoch seconds when the current open needs-human ask was raised; NULL if none.
+    ask_open_at: Mapped[int | None] = mapped_column(
+        BigInteger().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
 
     __table_args__ = (
         *sqlite_value_checks(
@@ -1161,6 +1165,7 @@ class SqlProjectTicket(OmnigentBase):
                 "created_at",
                 "updated_at",
                 "priority",
+                "ask_open_at",
             ),
         ),
         # A project's tickets, newest first.
@@ -1211,6 +1216,7 @@ class SqlProjectTicket(OmnigentBase):
             "created_at",
             "id",
         ),
+        Index("ix_project_tickets_ask_open", "workspace_id", "project_id", "ask_open_at"),
         Index(
             "uq_project_tickets_number",
             "workspace_id",
