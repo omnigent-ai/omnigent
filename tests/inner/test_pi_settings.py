@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from omnigent.inner import pi_settings
 from omnigent.inner.pi_settings import prepare_managed_pi_agent_dir
 
 
@@ -150,7 +153,9 @@ def test_prepare_managed_pi_agent_dir_links_only_supported_resources(tmp_path: P
     assert not (managed / "settings.json").is_symlink()
 
 
-def test_prepare_managed_pi_agent_dir_replaces_stale_links_on_reuse(tmp_path: Path) -> None:
+def test_prepare_managed_pi_agent_dir_replaces_stale_links_on_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A resumed session drops links to a previous root or removed source but keeps its files."""
     previous_root = tmp_path / "previous-agent"
     previous_root.mkdir()
@@ -168,6 +173,13 @@ def test_prepare_managed_pi_agent_dir_replaces_stale_links_on_reuse(tmp_path: Pa
     (managed / "git").symlink_to(global_agent / "git", target_is_directory=True)
     (managed / "npm").mkdir()
     (managed / "trust.json").write_text('{"/projects/repo": true}', encoding="utf-8")
+    inspected_stores: list[Path] = []
+    can_use_trust_store = pi_settings._pi_can_use_trust_store
+    monkeypatch.setattr(
+        pi_settings,
+        "_pi_can_use_trust_store",
+        lambda path: inspected_stores.append(path) or can_use_trust_store(path),
+    )
 
     prepare_managed_pi_agent_dir(managed, global_agent_dir=global_agent)
 
@@ -177,6 +189,8 @@ def test_prepare_managed_pi_agent_dir_replaces_stale_links_on_reuse(tmp_path: Pa
     assert not (managed / "npm").is_symlink() and (managed / "npm").is_dir()
     assert not (managed / "trust.json").is_symlink()
     assert (managed / "trust.json").read_text(encoding="utf-8") == '{"/projects/repo": true}'
+    # The session's own store is kept without reading the user's.
+    assert inspected_stores == []
 
 
 def test_prepare_managed_pi_agent_dir_keeps_links_resolving_to_the_source(tmp_path: Path) -> None:
@@ -217,13 +231,17 @@ def test_prepare_managed_pi_agent_dir_links_trust_store_before_pi_creates_it(
     )
 
 
+@pytest.mark.parametrize("store_is_link", [False, True])
 def test_prepare_managed_pi_agent_dir_links_trust_store_pi_reads_with_bom_and_nulls(
-    tmp_path: Path,
+    tmp_path: Path, store_is_link: bool
 ) -> None:
-    """Pi strips a byte-order mark and accepts null decisions, so such a store is shared."""
+    """Pi strips a byte-order mark, accepts null decisions and follows a link to a file."""
     global_agent = tmp_path / "global-agent"
     global_agent.mkdir()
-    (global_agent / "trust.json").write_text('\ufeff{"/projects/repo": null}', encoding="utf-8")
+    contents = tmp_path / "dotfiles-trust.json" if store_is_link else global_agent / "trust.json"
+    contents.write_text('\ufeff{"/projects/repo": null}', encoding="utf-8")
+    if store_is_link:
+        (global_agent / "trust.json").symlink_to(contents)
     managed = tmp_path / "managed"
 
     prepare_managed_pi_agent_dir(managed, global_agent_dir=global_agent)
@@ -251,6 +269,22 @@ def _link_store_into_missing_dir(store: Path) -> None:
 
 def _link_store_to_itself(store: Path) -> None:
     store.symlink_to(store)
+
+
+def _tree_state(root: Path) -> list[tuple[str, int, int, int]]:
+    """*root* and every entry under it with its lstat, to show nothing there changed."""
+    entries: list[tuple[str, int, int, int]] = []
+    if os.path.lexists(root):
+        stat = root.lstat()
+        entries.append((".", stat.st_mode, stat.st_size, stat.st_mtime_ns))
+    for directory, dir_names, file_names in os.walk(root):
+        for name in [*dir_names, *file_names]:
+            entry = Path(directory) / name
+            stat = entry.lstat()
+            entries.append(
+                (str(entry.relative_to(root)), stat.st_mode, stat.st_size, stat.st_mtime_ns)
+            )
+    return sorted(entries)
 
 
 @pytest.mark.parametrize(
@@ -293,9 +327,56 @@ def test_prepare_managed_pi_agent_dir_keeps_trust_store_local_when_pi_cannot_use
     managed.mkdir()
     # A session resumed after the store became unusable drops its earlier link.
     (managed / "trust.json").symlink_to(store)
+    user_agent_before = _tree_state(global_agent)
 
     prepare_managed_pi_agent_dir(managed, global_agent_dir=global_agent)
+    assert not (managed / "trust.json").is_symlink()
+    # Pi then keeps this session's answer in a file of its own.
+    (managed / "trust.json").write_text('{"/projects/repo": true}', encoding="utf-8")
 
+    assert (managed / "trust.json").read_text(encoding="utf-8") == '{"/projects/repo": true}'
+    assert _tree_state(global_agent) == user_agent_before
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes are POSIX-only")
+@pytest.mark.parametrize("store_kind", ["fifo", "link-to-fifo", "fifo-holding-a-store"])
+def test_prepare_managed_pi_agent_dir_does_not_read_a_fifo_trust_store(
+    tmp_path: Path, store_kind: str
+) -> None:
+    """A FIFO at, or linked from, the trust store path would block a read and stall the runner."""
+    global_agent = tmp_path / "global-agent"
+    global_agent.mkdir()
+    store = global_agent / "trust.json"
+    pipe = tmp_path / "pipe" if store_kind == "link-to-fifo" else store
+    os.mkfifo(pipe)
+    if store_kind == "link-to-fifo":
+        store.symlink_to(pipe)
+    held_writer = None
+    if store_kind == "fifo-holding-a-store":
+        # Data a non-blocking read would get, so only the regular-file check refuses it.
+        held_writer = os.open(pipe, os.O_RDWR | os.O_NONBLOCK)
+        os.write(held_writer, b'{"/projects/repo": true}')
+    managed = tmp_path / "managed"
+    preparing = threading.Thread(
+        target=prepare_managed_pi_agent_dir,
+        args=(managed,),
+        kwargs={"global_agent_dir": global_agent},
+        daemon=True,
+    )
+
+    try:
+        preparing.start()
+        preparing.join(timeout=30)
+        stalled = preparing.is_alive()
+        if stalled:
+            # Give a reader blocked on the pipe a writer so the thread can finish.
+            with contextlib.suppress(OSError):
+                os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+    finally:
+        if held_writer is not None:
+            os.close(held_writer)
+
+    assert not stalled
     assert not (managed / "trust.json").is_symlink()
 
 

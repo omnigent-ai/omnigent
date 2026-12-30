@@ -69,7 +69,7 @@ _USER_CONFIG_FILES = (
 def _read_bytes(path: Path, limit: int, *, follow_symlinks: bool = False) -> bytes | None:
     """The bytes of the regular file at *path*, or ``None`` with a warning.
 
-    The single bounded reader for this module. The file is opened without blocking, so
+    The single bounded reader for Pi agent files. The file is opened without blocking, so
     a FIFO or device cannot stall the caller, and the opened descriptor is checked to be
     a regular file of at most *limit* bytes. Symlinks are refused unless
     *follow_symlinks* is set, which is only for the user's own Claude config.

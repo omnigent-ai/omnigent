@@ -26,6 +26,9 @@ _PI_RESOURCE_TYPES = ("extensions", "skills", "prompts", "themes")
 PI_CONTEXT_FILE_NAMES = ("AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
 # Pi's project-trust decisions, shared so they apply to and persist across sessions.
 _PI_TRUST_STORE = "trust.json"
+# Pi reads any size; this only keeps an absurd file, around a million trusted folders, from
+# filling the runner's memory at session start.
+_PI_TRUST_STORE_MAX_BYTES = 64 * 1024 * 1024
 _PI_AGENT_RESOURCES = (
     *_PI_RESOURCE_TYPES,
     *PI_CONTEXT_FILE_NAMES,
@@ -107,13 +110,19 @@ def _relocate_resource_settings(
 
 def _pi_can_use_trust_store(path: Path) -> bool:
     """Whether Pi can read and save the trust store at *path*, or create it if absent."""
+    from omnigent.inner.pi_claude_plugins import _read_bytes
+
     try:
         if not path.exists():
             # Refuse a dangling or looping link rather than check where it points.
             return (
                 not path.is_symlink() and path.parent.is_dir() and os.access(path.parent, os.W_OK)
             )
-        decisions = json.loads(path.read_text(encoding="utf-8-sig"))
+        # Non-blocking and bounded, so a FIFO, device or huge file cannot stall session start.
+        data = _read_bytes(path, _PI_TRUST_STORE_MAX_BYTES, follow_symlinks=True)
+        if data is None:
+            return False
+        decisions = json.loads(data.decode("utf-8-sig"))
     except (OSError, ValueError, RecursionError):
         return False
     return (
@@ -132,6 +141,9 @@ def _symlink_agent_resources(
         source = global_agent_dir / name
         target = managed_dir / name
         try:
+            # Keep a session's own file without inspecting the shared one.
+            if target.exists() and not target.is_symlink():
+                continue
             # Linking the trust store before Pi creates it lets the first answer persist.
             linkable = (
                 _pi_can_use_trust_store(source) if name == _PI_TRUST_STORE else source.exists()
@@ -142,8 +154,6 @@ def _symlink_agent_resources(
                 if linkable and source.exists() and target.exists() and target.samefile(source):
                     continue
                 target.unlink()
-            elif target.exists():
-                continue
             if linkable:
                 target.symlink_to(source, target_is_directory=source.is_dir())
         except OSError as exc:
