@@ -14,12 +14,16 @@ instead of after the production 4 s cadence.
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
+import math
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -43,6 +47,7 @@ from omnigent.server.auth import (
 )
 from omnigent.server.client_capabilities import ClientCapabilitiesMiddleware
 from omnigent.server.routes.sessions import SessionLiveness, create_sessions_router
+from omnigent.server.routes.sessions.routes_core import _session_updates_rescan_interval_s
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -693,6 +698,149 @@ def test_transient_store_error_does_not_kill_stream(
     assert calls["n"] >= 3, (
         f"expected the ticker to keep rescanning after a failed tick, "
         f"but get_conversations was called only {calls['n']} time(s)"
+    )
+
+
+def test_rescan_follows_the_app_state_hook_on_an_open_stream(
+    app: FastAPI, stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deployment's ``app.state.session_updates_rescan_interval_s`` sets the rescan
+    cadence, and the open stream reads it again before each rescan."""
+    conversation_store = stores[0]
+    s1 = _seed_session(stores, owner=ALICE, title="before")
+    # The default would not rescan within this test, so only the hook can push the change.
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
+    cadence = {"s": 0.05}
+    returned: list[float] = []
+
+    def hook() -> float:
+        returned.append(cadence["s"])
+        return cadence["s"]
+
+    app.state.session_updates_rescan_interval_s = hook
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
+        _recv_until(ws, {"snapshot"}, deadline=time.monotonic() + 5)
+        conversation_store.update_conversation(s1, title="after")
+        changed = _recv_until(ws, {"changed"}, deadline=time.monotonic() + 5)
+        items = {item["id"]: item for item in changed["items"]}  # type: ignore[index]
+        assert items[s1]["title"] == "after"
+        # A new value takes effect on the same connection, with no reconnect.
+        cadence["s"] = 0.07
+        deadline = time.monotonic() + 5
+        while 0.07 not in returned and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert 0.07 in returned
+
+
+def test_a_rescan_slower_than_the_heartbeat_still_sends_heartbeats_on_time(
+    app: FastAPI, stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a rescan interval longer than the heartbeat interval, an idle stream still
+    gets its heartbeats on time, and they come without a rescan: a title changed in
+    the meantime is not pushed."""
+    conversation_store = stores[0]
+    s1 = _seed_session(stores, owner=ALICE, title="before")
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_HEARTBEAT_INTERVAL_S", 0.05)
+    app.state.session_updates_rescan_interval_s = lambda: 60
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
+        _recv_until(ws, {"snapshot"}, deadline=time.monotonic() + 5)
+        conversation_store.update_conversation(s1, title="after")
+        deadline = time.monotonic() + 5
+        frames = [receive_json_before(ws, deadline) for _ in range(3)]
+    assert [frame["type"] for frame in frames] == ["heartbeat"] * 3
+
+
+def test_heartbeats_keep_their_own_deadline_across_slow_rescans(
+    app: FastAPI, stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An idle stream's heartbeat falls due a heartbeat interval after its last frame,
+    also across the rescans in between: no gap between frames grows past it."""
+    s1 = _seed_session(stores, owner=ALICE, title="static")
+    heartbeat_s = 0.3
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_HEARTBEAT_INTERVAL_S", heartbeat_s)
+    # 1.9 heartbeats per rescan: a heartbeat timer that restarted at each rescan
+    # would leave gaps of almost two heartbeat intervals.
+    app.state.session_updates_rescan_interval_s = lambda: 1.9 * heartbeat_s
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
+        _recv_until(ws, {"snapshot"}, deadline=time.monotonic() + 5)
+        arrivals = [time.monotonic()]
+        deadline = time.monotonic() + 10
+        for _ in range(6):
+            assert receive_json_before(ws, deadline)["type"] == "heartbeat"
+            arrivals.append(time.monotonic())
+    gaps = [later - earlier for earlier, later in itertools.pairwise(arrivals)]
+    assert max(gaps) < 1.5 * heartbeat_s, gaps
+
+
+def _failing_rescan_hook() -> float:
+    raise RuntimeError("rescan hook failed")
+
+
+@pytest.mark.parametrize(
+    ("hook", "expected"),
+    [(None, 7.0), (lambda: 10, 10.0), (lambda: 0.5, 0.5)],
+    ids=["unset", "slower", "faster"],
+)
+def test_rescan_interval_is_the_hook_value_or_the_default(
+    monkeypatch: pytest.MonkeyPatch, hook: Callable[[], Any] | None, expected: float
+) -> None:
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 7.0)
+    state = (
+        SimpleNamespace()
+        if hook is None
+        else SimpleNamespace(session_updates_rescan_interval_s=hook)
+    )
+    assert _session_updates_rescan_interval_s(state) == expected
+
+
+@pytest.mark.parametrize(
+    "hook",
+    [
+        lambda: 0,
+        lambda: -1.0,
+        lambda: math.nan,
+        lambda: math.inf,
+        lambda: "soon",
+        lambda: "0.5",
+        lambda: b"0.5",
+        lambda: True,
+        lambda: 10**400,
+        _failing_rescan_hook,
+    ],
+    ids=[
+        "zero",
+        "negative",
+        "nan",
+        "infinite",
+        "not-a-number",
+        "numeric-string",
+        "bytes",
+        "bool",
+        "too-large",
+        "raises",
+    ],
+)
+def test_rescan_interval_falls_back_to_the_default_on_a_broken_hook(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    hook: Callable[[], Any],
+) -> None:
+    """A broken hook logs a warning and keeps the default, so it can't stop the stream."""
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 7.0)
+    state = SimpleNamespace(session_updates_rescan_interval_s=hook)
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.routes.sessions"):
+        assert _session_updates_rescan_interval_s(state) == 7.0
+    assert any(
+        "session_updates_rescan_interval_s" in record.getMessage() for record in caplog.records
     )
 
 
