@@ -33,6 +33,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import Agent, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.factory.beta.connection_rules import connection_owner
 from omnigent.factory.beta.reply_settings import (
     TEAM_POSTS_AS_BOT,
     SlackReplySettingsBody,
@@ -167,6 +168,8 @@ def _link_json(
         "channel_name": payload.get("channel_name"),
         "linked_by": payload.get("linked_by"),
         "linked_at": payload.get("linked_at"),
+        # Whose account the link's watcher runs as, which its health is checked against.
+        "account_ref": payload.get("account_ref"),
         "desired_state": payload.get("desired_state", "active"),
         "manager_operation_pending": payload.get("manager_operation") is not None,
         "created_manager_task_id": payload.get("created_manager_task_id"),
@@ -344,12 +347,13 @@ def _claim_link(
     *,
     team_id: str | None,
     channel_name: str | None,
+    owner: str | None,
     actor: str | None,
     factory: FactoryRuntime,
     team: FactoryTeam | None,
 ) -> dict[str, Any]:
     """Link the project to *channel_id*, claiming the channel; an existing link to it is
-    returned as it is.
+    returned as it is. Its watcher runs as *owner*, and *actor* is who linked it.
 
     :raises OmnigentError: ``CONFLICT`` when another project holds the channel, or
         ``NOT_FOUND`` when Factory turned off for the project meanwhile.
@@ -363,6 +367,7 @@ def _claim_link(
         "linked_by": actor,
         "linked_at": int(time.time()),
         "desired_state": "active",
+        "account_ref": {"principal_user_id": owner},
     }
     try:
         claimed = store.put_with_claim(
@@ -877,6 +882,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             channel_id,
             team_id=team_id,
             channel_name=channel_name,
+            owner=connection_owner(caller.project),
             actor=caller.user_id,
             factory=request.app.state.factory,
             team=team,

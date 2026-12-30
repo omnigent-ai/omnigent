@@ -571,6 +571,7 @@ async def test_only_the_owner_changes_links_and_a_manager_is_refused(
         "channel_name": "ops",
         "linked_by": ALICE,
         "linked_at": linked["linked_at"],
+        "account_ref": {"principal_user_id": ALICE},
         "manager_task_id": linked["manager_task_id"],
         "created_manager_task_id": linked["manager_task_id"],
         "desired_state": "active",
@@ -784,6 +785,25 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(
     with pytest.raises(RuntimeError, match="team lookup failed"):
         await _link(client, project)
     assert stored() == before
+
+
+@pytest.mark.asyncio
+async def test_a_link_saved_before_links_named_their_account_runs_as_its_linker(
+    make: Any,
+) -> None:
+    """A link without ``account_ref`` ran as the person who linked it, and still does."""
+    app, client, project, binding, task = await _manager(make)
+    assert app.state.factory.beta.update_claim_metadata(
+        project,
+        slack_link.BINDING_KIND,
+        binding["id"],
+        {"account_ref": None},
+        claim_kind=slack_link.CLAIM_KIND,
+    )
+    [listed] = (await client.get(_links(project))).json()["data"]
+    assert (listed["account_ref"], listed["manager_state"]) == (None, "active")
+    delivered, run = await _fire(app, task)
+    assert len(delivered) == 1, run
 
 
 @pytest.mark.asyncio

@@ -1138,7 +1138,7 @@ async def test_only_the_current_private_watcher_polls(
     "fault,error",
     [
         ("stalled", "The watcher didn't finish starting."),
-        ("other-linker", "The Slack link or project is unavailable."),
+        ("other-account", "The Slack link or project is unavailable."),
         ("not-ready", "The Slack link or project is unavailable."),
         ("project-owner-off", "The Slack link or project is unavailable."),
     ],
@@ -1148,7 +1148,8 @@ async def test_firing_refuses_what_the_link_reports(manager: Any, fault: str, er
     from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD
 
     env = manager
-    changes: dict[str, Any] = {"linked_by": BOB}
+    # The link names another account than the one its watcher runs as.
+    changes: dict[str, Any] = {"account_ref": {"principal_user_id": BOB}}
     values: dict[str, Any] = {}
     if fault in ("not-ready", "project-owner-off"):
         # Another account's watcher names this project while its storage isn't ready, or
