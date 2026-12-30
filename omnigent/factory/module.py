@@ -185,7 +185,7 @@ def settings_view(
 
 
 def _connection_rows(
-    factory: FactoryRuntime, project_id: str
+    factory: FactoryRuntime, project: Project
 ) -> dict[str, tuple[list[str], bool]]:
     """Each provider's connections as their desired states, and whether more went unread.
 
@@ -197,7 +197,7 @@ def _connection_rows(
     from omnigent.factory.beta.store import BetaStoreError
 
     try:
-        rules = ConnectionRuleStore(factory.beta).list_by_project(project_id, limit=RULE_CAP).items
+        rules = ConnectionRuleStore(factory.beta).list_by_project(project.id, limit=RULE_CAP).items
     except BetaStoreError:
         rules = None
     rows: dict[str, tuple[list[str], bool]] = {
@@ -207,7 +207,8 @@ def _connection_rows(
         )
         for provider in RULE_PROVIDERS
     }
-    links = list_links(factory, project_id, limit=CONNECTION_TASK_PAGE)
+    # Only each link's desired state is read, which doesn't depend on the team.
+    links = list_links(factory, project.id, team=None, limit=CONNECTION_TASK_PAGE)
     rows[SLACK.source] = (
         [link["desired_state"] for link in links.items],
         links.next_cursor is not None,
@@ -287,7 +288,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         """Sanitized connection counts for anyone who can read the project."""
         factory = factory_for(request, caller.project.user_id)
         rows = (
-            await asyncio.to_thread(_connection_rows, factory, caller.project.id)
+            await asyncio.to_thread(_connection_rows, factory, caller.project)
             if factory.beta_ready()
             else {}
         )

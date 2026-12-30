@@ -154,7 +154,7 @@ async def check_private_manager_host(
         )
     if execution_target == "managed_sandbox":
         raise OmnigentError(
-            "The Slack manager can't run in a managed sandbox yet", code=ErrorCode.CONFLICT
+            "The watcher can't run in a managed sandbox yet", code=ErrorCode.CONFLICT
         )
     from_lead = host_id is None
     if from_lead:

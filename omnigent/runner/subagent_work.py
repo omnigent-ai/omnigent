@@ -411,6 +411,17 @@ _message_send_holds: dict[str, list[MessageSendHold]] = {}
 # with the child: a replayed start never joins a later send, nor a retry a newer dispatch.
 _ended_message_turns: dict[str, dict[int | str, str | None]] = {}
 _ENDED_MESSAGE_TURNS_KEPT = 8
+# Own children's last few reports refused for want of a dispatch, by the id their forwarder
+# gives a report and its retries, dropped with the child: a retry, however late, is told by
+# that id from any newer report.
+_refused_message_reports: dict[str, dict[str, None]] = {}
+# Once a report of a child is refused, the dispatch that took each of its last few reports, by
+# report id, and each turn recovery read from its transcript, by response id: a retry of one
+# is a repeat that dispatch answers.
+_taken_reports: dict[str, dict[tuple[str, str], str]] = {}
+# Refused turns' retries delivered on entries of their own, by work id, until their inbox
+# item leaves: wake recovery still finds them, and their drain writes no dispatch's receipt.
+_undrained_refused_retries: dict[str, _SubagentWorkEntry] = {}
 
 
 def begin_message_send_hold(child_session_id: str) -> MessageSendHold:
@@ -442,13 +453,146 @@ def note_message_turn_ended(
         del ended[next(iter(ended))]
 
 
-def stale_message_turn_ack(
-    child_session_id: str, turn: int | str | None
-) -> _SubagentDeliveryAck | None:
-    """Acknowledge, unapplied, a report of a turn that ended on a dispatch since replaced."""
-    ended = _ended_message_turns.get(child_session_id, {})
+def note_message_report_refused(
+    child_session_id: str, report_id: str, turn: int | str | None
+) -> None:
+    """Remember that an own child's report *report_id* was refused for want of a dispatch.
+
+    A turn already ended needs no refusal: its retry settles no later dispatch.
+    """
+    if child_session_id not in _child_session_parents:
+        return
+    if turn is not None and turn in _ended_message_turns.get(child_session_id, {}):
+        return
+    refused = _refused_message_reports.setdefault(child_session_id, {})
+    if report_id in refused:
+        return
+    refused[report_id] = None
+    if len(refused) > _ENDED_MESSAGE_TURNS_KEPT:
+        del refused[next(iter(refused))]
+
+
+def refused_report_pending(child_session_id: str, report_id: str) -> bool:
+    """Whether the child's report *report_id* was refused and may still be retried."""
+    return report_id in _refused_message_reports.get(child_session_id, {})
+
+
+def note_report_taken(child_session_id: str, key: tuple[str, str], work_id: str) -> None:
+    """Remember that dispatch *work_id* took a report, delivered yet or not, once a report of the
+    child is refused: ``("report", id)`` by the event route, or ``("response", id)`` for
+    the turn recovery read from the child's transcript, ``""`` when that names none."""
+    if child_session_id not in _refused_message_reports:
+        return
+    taken = _taken_reports.setdefault(child_session_id, {})
+    taken.pop(key, None)
+    taken[key] = work_id
+    if len(taken) > _ENDED_MESSAGE_TURNS_KEPT:
+        del taken[next(iter(taken))]
+
+
+def report_taken_by(child_session_id: str, report_id: str, response_id: object) -> str | None:
+    """The dispatch that took report *report_id*, or recovered the turn its *response_id*
+    names, once a report of the child is refused."""
+    if child_session_id not in _refused_message_reports:
+        return None
+    taken = _taken_reports.get(child_session_id, {})
+    named = isinstance(response_id, str) and response_id
+    by_turn = taken.get(("response", response_id)) if named else None
+    return taken.get(("report", report_id)) or by_turn
+
+
+def refused_retry_needs_own_entry(
+    child_session_id: str, report_id: str, response_id: object
+) -> bool:
+    """Whether a refused report's retry needs an entry of its own: the report found none, so
+    any entry now, or a drained one, came after it. A retry that can't be told from the turn
+    recovery read for the child's latest dispatch settles that dispatch."""
     entry = _subagent_work_by_child.get(child_session_id)
-    if turn is None or turn not in ended or entry is None or entry.work_id == ended[turn]:
+    later = entry is not None or child_session_id in _drained_delivered_subagent_children
+    report_turn = native_turn_response_id(response_id)
+    # Only codex turn ids name the same turn on a report and on its transcript items.
+    unmatched_read = any(
+        kind == "response"
+        and (entry is None or work_id == entry.work_id)
+        and (report_turn is None or native_turn_response_id(read) is None)
+        for (kind, read), work_id in _taken_reports.get(child_session_id, {}).items()
+    )
+    return later and refused_report_pending(child_session_id, report_id) and not unmatched_read
+
+
+def deliver_refused_retry(
+    child_session_id: str, status: str, output: str | None
+) -> _SubagentDeliveryAck:
+    """Deliver a refused turn's retry on an entry of its own under the child's parent, as a
+    message registers one, leaving the child's dispatch as it is."""
+    parent = _child_session_parents[child_session_id]
+    current = _subagent_work_by_child.get(child_session_id)
+    entry = _SubagentWorkEntry(
+        parent_session_id=parent.parent_id,
+        child_session_id=child_session_id,
+        work_id=new_subagent_work_id(),
+        agent=parent.tool,
+        title=parent.session_name,
+        wrapper_label=current.wrapper_label if current is not None else None,
+        status=status,
+        output=output,
+        completed_at=time.time(),
+    )
+    ack = _deliver_subagent_completion(entry)
+    if ack.delivered:
+        # Its refusal stays, so the route's take answers its repeat.
+        _undrained_refused_retries[entry.work_id] = entry
+    return ack
+
+
+def undrained_refused_retries(parent_session_id: str) -> list[_SubagentWorkEntry]:
+    """The parent's refused turns' retries delivered on entries of their own, still unread."""
+    return [
+        entry
+        for entry in _undrained_refused_retries.values()
+        if entry.parent_session_id == parent_session_id
+    ]
+
+
+def forget_refused_retry(work_id: object, status: object) -> bool:
+    """Forget a refused turn's retry whose latest inbox item, of *status*, left the inbox;
+    whether it was one. An item a correction replaced leaves the retry for the newer one."""
+    retry = _undrained_refused_retries.get(work_id) if isinstance(work_id, str) else None
+    if retry is not None and retry.status == status:
+        del _undrained_refused_retries[retry.work_id]
+    return retry is not None
+
+
+def settle_refused_retry(
+    child_session_id: str, taken_by: str | None, *, status: str, output: str | None
+) -> _SubagentDeliveryAck | None:
+    """Settle a report on the still unread entry of its own, *taken_by*, that took it, as a
+    dispatch's entry takes a later report; ``None`` when no such entry took it."""
+    retry = _undrained_refused_retries.get(taken_by) if taken_by is not None else None
+    if retry is None or retry.child_session_id != child_session_id:
+        return None
+    # It is no dispatch, so no cancellation correction re-registers it as one.
+    return _settle_terminal_entry(
+        retry,
+        status=status,
+        output=output,
+        corrects_cancellation=False,
+        confirms_cancellation=False,
+    )
+
+
+def stale_message_turn_ack(
+    child_session_id: str, turn: int | str | None, taken_by: str | None = None
+) -> _SubagentDeliveryAck | None:
+    """Acknowledge, unapplied, a report of a turn that ended on a dispatch since replaced, or a
+    report that dispatch *taken_by*, since replaced, took."""
+    ended = _ended_message_turns.get(child_session_id, {})
+    if turn is not None and turn in ended:
+        taken_by = ended[turn]
+    elif taken_by is None:
+        return None
+    entry = _subagent_work_by_child.get(child_session_id)
+    if entry is None or entry.work_id == taken_by:
         return None
     return _SubagentDeliveryAck(
         entry=None,
@@ -883,6 +1027,9 @@ def unregister_subagent_work_for_session(session_id: str) -> None:
     for child_id, provisional in list(_provisional_cancelled_subagent_work.items()):
         if provisional.parent_session_id == session_id:
             _provisional_cancelled_subagent_work.pop(child_id, None)
+    for work_id, retry in list(_undrained_refused_retries.items()):
+        if session_id in (retry.parent_session_id, retry.child_session_id):
+            del _undrained_refused_retries[work_id]
     _subagent_work_by_parent.pop(session_id, None)
 
 
@@ -1038,15 +1185,16 @@ async def _list_child_sessions(
 
 async def _fetch_latest_assistant_text(
     server_client: httpx.AsyncClient, session_id: str
-) -> str | None:
+) -> tuple[str, object] | None:
     """
     Return the newest assistant message text of a session, reading newest first.
 
     :param server_client: HTTP client connected to the Omnigent server.
     :param session_id: Session to read, e.g. ``"conv_child456"``.
     :returns: Joined text blocks of the newest assistant message (empty when
-        that message carries no text, matching live delivery), or ``None``
-        when the transcript holds no assistant message.
+        that message carries no text, matching live delivery), with that
+        message's ``response_id``; or ``None`` when the transcript holds no
+        assistant message.
     :raises _SubagentRecoveryReadError: When a page read fails.
     """
     params: dict[str, str] = {"limit": "100", "order": "desc"}
@@ -1055,11 +1203,12 @@ async def _fetch_latest_assistant_text(
         for item in page.get("data", []):
             if item.get("type") != "message" or item.get("role") != "assistant":
                 continue
-            return "\n".join(
+            text = "\n".join(
                 block["text"]
                 for block in item.get("content", [])
                 if block.get("type") in {"output_text", "text"} and block.get("text")
             )
+            return text, item.get("response_id")
         if not page.get("has_more") or not page.get("last_id"):
             return None
         params["after"] = page["last_id"]
@@ -1112,12 +1261,15 @@ async def _recover_subagent_results_from_server(
         if dispatch_id is None or (existing is not None and existing.work_id != dispatch_id):
             continue
         output: str | None = None
+        response_id: object = None
         if status == "failed":
             error = child.get("last_task_error")
             message = error.get("message") if isinstance(error, dict) else None
             output = message if isinstance(message, str) else None
-        elif not interrupted:
-            output = await _fetch_latest_assistant_text(server_client, child_id)
+        elif not interrupted and (
+            latest := await _fetch_latest_assistant_text(server_client, child_id)
+        ):
+            output, response_id = latest
         # A forwarded completion or newer dispatch may arrive during the history read.
         if (
             get_subagent_work(child_id) is not existing
@@ -1139,6 +1291,9 @@ async def _recover_subagent_results_from_server(
             entry.child_start_reported = True
             continue
         ack = mark_subagent_work_terminal(child_id, status=status, output=output)
+        # The turn read may be a refused report's, whose retry must then not deliver it again.
+        read = response_id if isinstance(response_id, str) else ""
+        note_report_taken(child_id, ("response", read), entry.work_id)
         if ack.delivered_now:
             schedule_wake(entry)
 
@@ -1233,69 +1388,83 @@ def mark_subagent_work_terminal(
             reason=_SUBAGENT_DELIVERY_SUPERSEDED_DISPATCH,
         )
     if entry.status in _SUBAGENT_TERMINAL_STATUSES:
-        if confirms_cancellation and entry.status == "cancelled":
-            # A confirmed kill makes the delivered optimistic cancellation
-            # final; a late survivor completion can no longer correct it.
-            entry.cancellation_confirmed = True
-        if (
-            corrects_cancellation
-            and entry.status == "cancelled"
-            and not entry.cancellation_confirmed
-            and entry.delivered
-        ):
-            # The child survived an optimistic cancellation and finished; its
-            # confirmed completion corrects the already-delivered record.
-            return _deliver_corrected_completion(entry, output)
-        # ``failed`` outranks ``completed``: a quiescence-derived ``completed``
-        # (the watcher's ``idle`` edge) can be recorded — and delivered — before
-        # the turn's real ``failed`` edge lands. The failure must replace it and
-        # be re-delivered, or the parent is left believing the turn succeeded
-        # and the error text is silently dropped. A parent may act on the false
-        # success before the re-delivery arrives — that window is inherent to
-        # the edge race; re-delivery is the mitigation, not a prevention.
-        if status == "failed" and entry.status == "completed":
-            entry.status = status
-            entry.output = output
-            entry.completed_at = time.time()
-            entry.delivered = False
-            return _deliver_subagent_completion(entry)
-        # A child-reported terminal state supersedes the reaper's provisional failure.
-        if entry.launch_timed_out and status in ("completed", "failed"):
-            entry.status = status
-            entry.output = output
-            entry.completed_at = time.time()
-            entry.delivered = False
-            entry.launch_timed_out = False
-            return _deliver_subagent_completion(entry)
-        if entry.delivered:
-            return _SubagentDeliveryAck(
-                entry=entry,
-                delivered=True,
-                delivered_now=False,
-                reason=_SUBAGENT_DELIVERY_ALREADY_DELIVERED,
-            )
-        # Only undelivered entries reach here. A late "cancelled" must not
-        # downgrade a recorded "completed"/"failed", a trailing "completed" must
-        # not launder a "failed", and only a confirmed kill outranks a completion.
-        keep_recorded = (
-            (status == "cancelled" and entry.status != "cancelled")
-            or (status == "completed" and entry.status == "failed")
-            or (
-                status == "completed"
-                and entry.status == "cancelled"
-                and entry.cancellation_confirmed
-            )
+        return _settle_terminal_entry(
+            entry,
+            status=status,
+            output=output,
+            corrects_cancellation=corrects_cancellation,
+            confirms_cancellation=confirms_cancellation,
         )
-        if not keep_recorded:
-            entry.status = status
-            entry.output = output
-            entry.completed_at = time.time()
-        return _deliver_subagent_completion(entry)
     entry.status = status
     entry.output = output
     entry.completed_at = time.time()
     if confirms_cancellation:
         entry.cancellation_confirmed = True
+    return _deliver_subagent_completion(entry)
+
+
+def _settle_terminal_entry(
+    entry: _SubagentWorkEntry,
+    *,
+    status: str,
+    output: str | None,
+    corrects_cancellation: bool,
+    confirms_cancellation: bool,
+) -> _SubagentDeliveryAck:
+    """Apply a later terminal report to an entry already terminal, by terminal precedence."""
+    if confirms_cancellation and entry.status == "cancelled":
+        # A confirmed kill makes the delivered optimistic cancellation
+        # final; a late survivor completion can no longer correct it.
+        entry.cancellation_confirmed = True
+    if (
+        corrects_cancellation
+        and entry.status == "cancelled"
+        and not entry.cancellation_confirmed
+        and entry.delivered
+    ):
+        # The child survived an optimistic cancellation and finished; its
+        # confirmed completion corrects the already-delivered record.
+        return _deliver_corrected_completion(entry, output)
+    # ``failed`` outranks ``completed``: a quiescence-derived ``completed``
+    # (the watcher's ``idle`` edge) can be recorded — and delivered — before
+    # the turn's real ``failed`` edge lands. The failure must replace it and
+    # be re-delivered, or the parent is left believing the turn succeeded
+    # and the error text is silently dropped. A parent may act on the false
+    # success before the re-delivery arrives — that window is inherent to
+    # the edge race; re-delivery is the mitigation, not a prevention.
+    if status == "failed" and entry.status == "completed":
+        entry.status = status
+        entry.output = output
+        entry.completed_at = time.time()
+        entry.delivered = False
+        return _deliver_subagent_completion(entry)
+    # A child-reported terminal state supersedes the reaper's provisional failure.
+    if entry.launch_timed_out and status in ("completed", "failed"):
+        entry.status = status
+        entry.output = output
+        entry.completed_at = time.time()
+        entry.delivered = False
+        entry.launch_timed_out = False
+        return _deliver_subagent_completion(entry)
+    if entry.delivered:
+        return _SubagentDeliveryAck(
+            entry=entry,
+            delivered=True,
+            delivered_now=False,
+            reason=_SUBAGENT_DELIVERY_ALREADY_DELIVERED,
+        )
+    # Only undelivered entries reach here. A late "cancelled" must not
+    # downgrade a recorded "completed"/"failed", a trailing "completed" must
+    # not launder a "failed", and only a confirmed kill outranks a completion.
+    keep_recorded = (
+        (status == "cancelled" and entry.status != "cancelled")
+        or (status == "completed" and entry.status == "failed")
+        or (status == "completed" and entry.status == "cancelled" and entry.cancellation_confirmed)
+    )
+    if not keep_recorded:
+        entry.status = status
+        entry.output = output
+        entry.completed_at = time.time()
     return _deliver_subagent_completion(entry)
 
 
@@ -1346,6 +1515,8 @@ def release_evicted_subagent_completion(item: _JsonObject) -> None:
     child_session_id = item.get("conversation_id")
     work_id = item.get("work_id")
     if not isinstance(child_session_id, str) or not isinstance(work_id, str):
+        return
+    if forget_refused_retry(work_id, item.get("status")):
         return
     entry = _subagent_work_by_child.get(child_session_id)
     if entry is None or entry.work_id != work_id or entry.launch_timed_out:
@@ -1941,6 +2112,8 @@ def unregister_child_session(child_session_id: str) -> None:
     """
     _child_session_parents.pop(child_session_id, None)
     _ended_message_turns.pop(child_session_id, None)
+    _refused_message_reports.pop(child_session_id, None)
+    _taken_reports.pop(child_session_id, None)
 
 
 def _session_status_to_task_status(status: object) -> str | None:

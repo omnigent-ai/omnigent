@@ -12,7 +12,7 @@ import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
 import { useSessionActionRestrictions } from "@/hooks/useSessionActionRestrictions";
 import { SESSION_ACTIONS_LOADING } from "@/lib/sessionCapabilities";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { getOmnigentConnectHostCommand } from "@/lib/host";
+import { getOmnigentConnectHostCommand, getOmnigentResumeCommandPrefix } from "@/lib/host";
 import { quoteShellArgument } from "@/lib/shell";
 import { CliCommandBlock } from "./CliCommandBlock";
 import { ForkSessionForm } from "./ForkSessionDialog";
@@ -63,7 +63,8 @@ export type ReconnectState = "host_offline" | "local_stranded";
  *    relaunches a runner directly. claude-native sessions
  *    (`wrapper === "claude-code-native-ui"`) use `omnigent claude
  *    --resume <id>`; everything else uses the generic `omnigent run
- *    path/to/agent.yaml --resume <id>`.
+ *    path/to/agent.yaml --resume <id>`. A host-configured
+ *    `resumeCommandPrefix` replaces the leading `omnigent`.
  *
  * The native wrapper is resolved from the `omnigent.wrapper` label, then
  * the canonical `harness` — a pre-native session (e.g. a legacy `devin-acp`
@@ -103,15 +104,16 @@ export function buildReconnectCommand({
   // for every native harness except claude. Fall back to the canonical harness
   // when there's no wrapper label (a label-less pre-native session).
   const nativeAgent = nativeCodingAgentForWrapper(wrapper) ?? nativeCodingAgentForHarness(harness);
+  const commandPrefix = getOmnigentResumeCommandPrefix();
   if (nativeAgent !== undefined) {
     return [
-      `omnigent ${nativeAgent.key} \\`,
+      `${commandPrefix} ${nativeAgent.key} \\`,
       `  --resume ${conversationId} \\`,
       `  --server ${quotedServerUrl}`,
     ].join("\n");
   }
   return [
-    "omnigent run path/to/agent.yaml \\",
+    `${commandPrefix} run path/to/agent.yaml \\`,
     `  --resume ${conversationId} \\`,
     `  --server ${quotedServerUrl}`,
   ].join("\n");
