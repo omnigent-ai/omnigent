@@ -1,6 +1,9 @@
-// Per-device choice of whether a project opens its sessions board (the default)
-// or keeps the folder rows and New session composer from before the board.
+// Per-device project board settings: whether a project opens its sessions board
+// (the default), whether nested sessions get their own cards, and the lanes
+// cards were moved to by hand.
 
+import { useMemo } from "react";
+import { STATUS_BUCKETS, type StatusBucket } from "@/shell/sidebarNav";
 import { isFeatureEnabled } from "./capabilities";
 import { useServerInfo } from "./CapabilitiesContext";
 import { createStoredPreference } from "./storedChoicePreference";
@@ -50,4 +53,74 @@ export const writeProjectKanbanNestedCards = nestedCardsPreference.write;
 /** Live value of the nested-cards switch, including changes made in other windows. */
 export function useProjectKanbanNestedCardsPreference(): boolean {
   return nestedCardsPreference.use();
+}
+
+/** A lane the viewer moved a session's card to, held while the session's state is unchanged. */
+export interface ProjectKanbanPlacement {
+  lane: StatusBucket;
+  /** The session's state fingerprint when it was placed; any change releases the placement. */
+  key: string;
+  /** When it was placed, in epoch milliseconds; only the newest are kept. */
+  placedAt: number;
+}
+
+export type ProjectKanbanPlacements = Readonly<Record<string, ProjectKanbanPlacement>>;
+
+export const PROJECT_KANBAN_PLACEMENTS_STORAGE_KEY = "omnigent:project-kanban-placements";
+
+/** Bounds the stored placements; older ones fall back to the session's live lane. */
+export const PROJECT_KANBAN_PLACEMENT_LIMIT = 500;
+
+const NO_PLACEMENTS: ProjectKanbanPlacements = {};
+
+// Per-device lanes chosen by dragging cards, as JSON keyed by session id.
+const placementsPreference = createStoredPreference<string>(
+  PROJECT_KANBAN_PLACEMENTS_STORAGE_KEY,
+  (stored) => stored,
+  "",
+);
+
+function isPlacement(value: unknown): value is ProjectKanbanPlacement {
+  if (typeof value !== "object" || value === null) return false;
+  const { lane, key, placedAt } = value as Record<string, unknown>;
+  return (
+    STATUS_BUCKETS.includes(lane as StatusBucket) &&
+    typeof key === "string" &&
+    typeof placedAt === "number"
+  );
+}
+
+/** The stored placements; unreadable storage or malformed entries are ignored. */
+export function parseProjectKanbanPlacements(stored: string): ProjectKanbanPlacements {
+  if (stored === "") return NO_PLACEMENTS;
+  try {
+    const parsed: unknown = JSON.parse(stored);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+      return NO_PLACEMENTS;
+    return Object.fromEntries(
+      Object.entries(parsed).filter((entry): entry is [string, ProjectKanbanPlacement] =>
+        isPlacement(entry[1]),
+      ),
+    );
+  } catch {
+    return NO_PLACEMENTS;
+  }
+}
+
+export function readProjectKanbanPlacements(): ProjectKanbanPlacements {
+  return parseProjectKanbanPlacements(placementsPreference.read());
+}
+
+/** Saves the newest {@link PROJECT_KANBAN_PLACEMENT_LIMIT} placements and updates open boards. */
+export function writeProjectKanbanPlacements(placements: ProjectKanbanPlacements): void {
+  const kept = Object.entries(placements)
+    .sort(([, a], [, b]) => b.placedAt - a.placedAt)
+    .slice(0, PROJECT_KANBAN_PLACEMENT_LIMIT);
+  placementsPreference.write(kept.length === 0 ? "" : JSON.stringify(Object.fromEntries(kept)));
+}
+
+/** Live placements, including changes made in other windows. */
+export function useProjectKanbanPlacements(): ProjectKanbanPlacements {
+  const stored = placementsPreference.use();
+  return useMemo(() => parseProjectKanbanPlacements(stored), [stored]);
 }

@@ -1,4 +1,8 @@
 import type { Conversation } from "@/hooks/useConversations";
+import type {
+  ProjectKanbanPlacement,
+  ProjectKanbanPlacements,
+} from "@/lib/projectKanbanPreferences";
 import { canFlagUnread } from "@/lib/sessionMute";
 import { sessionFamilyGroups } from "@/lib/sessionFamilies";
 import {
@@ -178,15 +182,95 @@ export function takeArrivals(
   return arrivals;
 }
 
-export type KanbanDropAction = "mark_read" | "mark_unread";
+/** How a drop changes the card's read state: Done marks it read, Unread marks it unread. */
+export type KanbanReadChange = "mark_read" | "mark_unread";
+
+export interface KanbanDrop {
+  readChange: KanbanReadChange | null;
+}
 
 /**
- * What dropping a card on a column does; null snaps it back. Columns follow live
- * session status, so only the read state can move a card: Unread ⇄ Done.
+ * What dropping a card on a lane does; null snaps it back. Any lane but the
+ * card's own accepts it, except Unread for a session that can't be flagged unread.
  */
-export function kanbanDropAction(card: KanbanCard, target: StatusBucket): KanbanDropAction | null {
-  if (card.column === "Unread" && target === "Done") return "mark_read";
-  if (card.column === "Done" && target === "Unread" && canFlagUnread(card.conversation))
-    return "mark_unread";
-  return null;
+export function kanbanDrop(card: KanbanCard, target: StatusBucket): KanbanDrop | null {
+  if (card.column === target) return null;
+  if (target === "Unread" && !canFlagUnread(card.conversation)) return null;
+  if (target === "Done") return { readChange: "mark_read" };
+  if (target === "Unread") return { readChange: "mark_unread" };
+  return { readChange: null };
+}
+
+/**
+ * The state a placement holds for: the inputs to the session's live lane, and
+ * its last activity unless it is running, when its end changes the status instead.
+ */
+export function kanbanPlacementKey(row: Conversation): string {
+  const running = row.status === "running" || Boolean(row.background_work_running);
+  return JSON.stringify([
+    row.status ?? null,
+    row.pending_elicitations_count ?? 0,
+    row.blocked_on ?? null,
+    Boolean(row.background_work_running),
+    row.labels?.["omnigent.last_task_error_at"] ?? null,
+    running ? null : row.updated_at,
+  ]);
+}
+
+/** The lane the viewer moved the session to while its state is unchanged, or its live lane. */
+export function placedKanbanColumn(
+  row: Conversation,
+  liveColumn: StatusBucket,
+  placements: ProjectKanbanPlacements,
+): StatusBucket {
+  const placement = placements[row.id];
+  if (placement === undefined || placement.key !== kanbanPlacementKey(row)) return liveColumn;
+  if (placement.lane === "Unread" && !canFlagUnread(row)) return liveColumn;
+  return placement.lane;
+}
+
+/**
+ * Ids of placed sessions among `rows` whose state has changed since. Dropping
+ * them keeps a later return to the same state, such as failing again, from reviving them.
+ */
+export function releasedKanbanPlacements(
+  rows: readonly Conversation[],
+  placements: ProjectKanbanPlacements,
+): string[] {
+  return rows.flatMap((row) => {
+    const placement = placements[row.id];
+    return placement !== undefined && placement.key !== kanbanPlacementKey(row) ? [row.id] : [];
+  });
+}
+
+/**
+ * The placements after moving the card to `target`, once the drop's read change
+ * has applied: each member whose live lane isn't `target` is held there, and the
+ * others drop any placement, so a card moved back to its live lane follows it again.
+ */
+export function placeKanbanCard(
+  placements: ProjectKanbanPlacements,
+  card: KanbanCard,
+  target: StatusBucket,
+  liveColumnOf: (row: Conversation) => StatusBucket,
+  placedAt: number,
+): ProjectKanbanPlacements {
+  const next: Record<string, ProjectKanbanPlacement> = withoutKanbanPlacements(
+    placements,
+    card.members.map((member) => member.id),
+  );
+  for (const member of card.members) {
+    if (liveColumnOf(member) !== target)
+      next[member.id] = { lane: target, key: kanbanPlacementKey(member), placedAt };
+  }
+  return next;
+}
+
+/** The placements without those of the sessions in `ids`. */
+export function withoutKanbanPlacements(
+  placements: ProjectKanbanPlacements,
+  ids: readonly string[],
+): Record<string, ProjectKanbanPlacement> {
+  const removed = new Set(ids);
+  return Object.fromEntries(Object.entries(placements).filter(([id]) => !removed.has(id)));
 }

@@ -1,5 +1,6 @@
 // A project's sessions as cards in the sidebar's Status columns. Columns follow
-// live status; dragging a card between Unread and Done marks it read or unread.
+// live status. Dragging a card to another lane, or choosing one from its menu,
+// holds it there until the session changes; Done marks it read and Unread unread.
 
 import {
   createContext,
@@ -23,6 +24,7 @@ import {
 } from "@dnd-kit/core";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import {
+  ArrowRightLeftIcon,
   CheckIcon,
   CircleAlertIcon,
   CornerDownRightIcon,
@@ -44,6 +46,12 @@ import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Spinner } from "@/components/ui/spinner";
@@ -70,7 +78,12 @@ import { useViewerId } from "@/hooks/useViewerId";
 import { isSingleUserMode } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { fetchPreviousAssistantMessage, leadingSentences } from "@/lib/lastAssistantText";
-import { useProjectKanbanNestedCardsPreference } from "@/lib/projectKanbanPreferences";
+import {
+  readProjectKanbanPlacements,
+  useProjectKanbanNestedCardsPreference,
+  useProjectKanbanPlacements,
+  writeProjectKanbanPlacements,
+} from "@/lib/projectKanbanPreferences";
 import { Link } from "@/lib/routing";
 import { hasSessionDraft, useSessionDraftIds } from "@/lib/sessionDrafts";
 import { isSessionStoppable } from "@/lib/sessionStop";
@@ -96,10 +109,14 @@ import {
   filterKanbanCards,
   KANBAN_COLUMNS,
   kanbanColumns,
-  kanbanDropAction,
+  kanbanDrop,
   nestedAttentionLabel,
+  placedKanbanColumn,
+  placeKanbanCard,
   projectBoardRows,
+  releasedKanbanPlacements,
   takeArrivals,
+  withoutKanbanPlacements,
   type KanbanCard,
 } from "./projectKanban";
 import { LaneTabs } from "./LaneTabs";
@@ -172,8 +189,20 @@ function markCardUnread(card: KanbanCard) {
   markConversationUnread(card.conversation.id, card.conversation.updated_at);
 }
 
-function columnOf(row: Conversation): StatusBucket {
+function liveColumnOf(row: Conversation): StatusBucket {
   return statusBucket(row, showsUnreadFor(row, isUnseen(row)), hasSessionDraft(row.id));
+}
+
+/** Moves the card to `target` for this viewer, until its sessions' state changes. */
+function moveCardToLane(card: KanbanCard, target: StatusBucket) {
+  const drop = kanbanDrop(card, target);
+  if (drop === null) return;
+  // Apply the read change first, so a card it already moves needs no placement.
+  if (drop.readChange === "mark_read") markCardRead(card);
+  else if (drop.readChange === "mark_unread") markCardUnread(card);
+  writeProjectKanbanPlacements(
+    placeKanbanCard(readProjectKanbanPlacements(), card, target, liveColumnOf, Date.now()),
+  );
 }
 
 export function ProjectKanbanBoard({
@@ -217,7 +246,17 @@ export function ProjectKanbanBoard({
     [query.data, loaded, projectId, projectName, viewerId],
   );
   const nestedCards = useProjectKanbanNestedCardsPreference();
-  const columns = kanbanColumns(rows, columnOf, { nestedCards });
+  const placements = useProjectKanbanPlacements();
+  useEffect(() => {
+    const released = releasedKanbanPlacements(rows, placements);
+    if (released.length === 0) return;
+    writeProjectKanbanPlacements(withoutKanbanPlacements(readProjectKanbanPlacements(), released));
+  }, [rows, placements]);
+  const columns = kanbanColumns(
+    rows,
+    (row) => placedKanbanColumn(row, liveColumnOf(row), placements),
+    { nestedCards },
+  );
   const arrivedIds = useArrivedIds(rows, query.isSuccess);
   const { data: hosts } = useHosts({ includeSandbox: true });
   const hostsById = useMemo(
@@ -261,7 +300,7 @@ export function ProjectKanbanBoard({
       column={column}
       cards={visibleCards.get(column)!}
       emptyLabel={searchQuery.trim() ? "No matching sessions" : "No sessions"}
-      dropAllowed={dragged !== null && kanbanDropAction(dragged, column) !== null}
+      dropAllowed={dragged !== null && kanbanDrop(dragged, column) !== null}
       suppressClick={() => Date.now() - dragEndedAt.current < DRAG_CLICK_SUPPRESS_MS}
       quickViewHref={quickViewHref}
       selectedSessionId={selectedSessionId}
@@ -283,9 +322,7 @@ export function ProjectKanbanBoard({
             dragEndedAt.current = Date.now();
             const target = over?.data.current?.column as StatusBucket | undefined;
             if (!card || !target) return;
-            const action = kanbanDropAction(card, target);
-            if (action === "mark_read") markCardRead(card);
-            else if (action === "mark_unread") markCardUnread(card);
+            moveCardToLane(card, target);
           }}
         >
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -598,6 +635,7 @@ function KanbanCardMenu({
         <DropdownMenuContent align="end" className="min-w-44">
           <ConversationMenuItems
             kanbanCard
+            leadingItems={<MoveToLaneMenuItems card={card} inline={alwaysShown} />}
             conversation={conversation}
             isArchived={false}
             isOwner={isOwnedByViewer(conversation, viewerId)}
@@ -626,6 +664,48 @@ function KanbanCardMenu({
       {renameOpen && (
         <RenameSessionDialog conversation={conversation} open onOpenChange={setRenameOpen} />
       )}
+    </>
+  );
+}
+
+/**
+ * The card menu's lanes to move it to. Phones list them inline, since they show
+ * one lane at a time and have no room for a side submenu.
+ */
+function MoveToLaneMenuItems({ card, inline }: { card: KanbanCard; inline: boolean }) {
+  const lanes = KANBAN_COLUMNS.filter((lane) => kanbanDrop(card, lane) !== null);
+  if (lanes.length === 0) return null;
+  const items = lanes.map((lane) => {
+    const LaneIcon = COLUMN_TAG_ICON[lane];
+    return (
+      <DropdownMenuItem
+        key={lane}
+        className={cn(inline && "mobile-touch-target")}
+        data-testid={`kanban-card-move-to-${lane}`}
+        onSelect={() => moveCardToLane(card, lane)}
+      >
+        <LaneIcon aria-hidden className="size-3.5" />
+        {lane}
+      </DropdownMenuItem>
+    );
+  });
+  return (
+    <>
+      {inline ? (
+        <>
+          <DropdownMenuLabel className="text-xs text-muted-foreground">Move to</DropdownMenuLabel>
+          {items}
+        </>
+      ) : (
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger data-testid="kanban-card-move-to">
+            <ArrowRightLeftIcon aria-hidden className="size-3.5" />
+            Move to
+          </DropdownMenuSubTrigger>
+          <DropdownMenuSubContent className="min-w-40">{items}</DropdownMenuSubContent>
+        </DropdownMenuSub>
+      )}
+      <DropdownMenuSeparator />
     </>
   );
 }

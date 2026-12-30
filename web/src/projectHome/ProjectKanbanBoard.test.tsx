@@ -1,11 +1,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
 import type * as LastAssistantText from "@/lib/lastAssistantText";
-import { writeProjectKanbanNestedCards } from "@/lib/projectKanbanPreferences";
+import {
+  readProjectKanbanPlacements,
+  writeProjectKanbanNestedCards,
+  writeProjectKanbanPlacements,
+} from "@/lib/projectKanbanPreferences";
 import { ProjectKanbanBoard } from "./ProjectKanbanBoard";
 
 vi.mock("@/lib/lastAssistantText", async (importOriginal) => ({
@@ -16,6 +21,7 @@ vi.mock("@/lib/lastAssistantText", async (importOriginal) => ({
 afterEach(() => {
   cleanup();
   writeProjectKanbanNestedCards(false);
+  writeProjectKanbanPlacements({});
 });
 
 const family = { id: "family", representative_id: "head", pinned: false };
@@ -81,5 +87,29 @@ describe("ProjectKanbanBoard", () => {
     act(() => writeProjectKanbanNestedCards(false));
     expect(titlesIn("Needs attention")).toEqual(["Review open PRs"]);
     expect(titlesIn("Done")).toEqual([]);
+  });
+
+  it("moves a failed session to Done from its card menu, and back", async () => {
+    const user = userEvent.setup();
+    writeProjectKanbanNestedCards(true);
+    renderBoard();
+    expect(titlesIn("Needs attention")).toEqual(["Review PR 101"]);
+
+    await user.click(screen.getByRole("button", { name: "Actions for Review PR 101" }));
+    await user.click(await screen.findByTestId("kanban-card-move-to"));
+    // A card's own lane isn't offered.
+    expect(screen.queryByTestId("kanban-card-move-to-Needs attention")).toBeNull();
+    // jsdom's pointer leaving the submenu trigger would close it before a full user click lands.
+    fireEvent.click(await screen.findByTestId("kanban-card-move-to-Done"));
+
+    expect(titlesIn("Needs attention")).toEqual([]);
+    expect(titlesIn("Done")).toEqual(["Review open PRs", "Review PR 101"]);
+    expect(readProjectKanbanPlacements().failed?.lane).toBe("Done");
+
+    await user.click(screen.getByRole("button", { name: "Actions for Review PR 101" }));
+    await user.click(await screen.findByTestId("kanban-card-move-to"));
+    fireEvent.click(await screen.findByTestId("kanban-card-move-to-Needs attention"));
+    expect(titlesIn("Needs attention")).toEqual(["Review PR 101"]);
+    expect(readProjectKanbanPlacements()).toEqual({});
   });
 });
