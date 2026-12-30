@@ -1,4 +1,15 @@
+from pathlib import Path
+
 import pytest
+
+from omnigent.inner.egress.ca import ensure_ca, ensure_ca_bundle
+
+
+@pytest.fixture
+def ca_paths(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Generate an isolated proxy CA and trusted upstream bundle."""
+    cert_path, key_path = ensure_ca(cache_dir=tmp_path)
+    return cert_path, key_path, ensure_ca_bundle(cert_path, cache_dir=tmp_path)
 
 
 @pytest.fixture(autouse=True)

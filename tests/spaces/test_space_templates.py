@@ -8,15 +8,17 @@ from pathlib import Path
 import pytest
 
 from omnigent.spaces.access import TEMPLATE_ONLY
+from omnigent.spaces.documents import ImmutableDocumentStore
 from omnigent.spaces.service import SpaceError, SpaceService
 from omnigent.stores.space_store import (
+    AccessWithheld,
     CapacityExceeded,
     Conflict,
     InvalidInput,
     NotFound,
 )
 from tests._helpers.file_access import posix_path
-from tests.spaces.conftest import ON_PRODUCTION_HANDLES, READ, Fixture, person
+from tests.spaces.conftest import EDIT, ON_PRODUCTION_HANDLES, READ, Fixture, person
 
 COLLECTIONS = {
     "courses": {"type": "object", "properties": {"title": {"type": "string"}}},
@@ -841,6 +843,68 @@ def test_a_publish_that_fails_only_in_clearing_its_pending_draft_still_succeeds(
     assert rolled["published_revision"] == older["id"]
     assert rolled["pending_revision_id"] is None
     assert owner.get(app["id"])["pending_revision_id"] is None
+
+
+def test_only_the_owners_own_read_repairs_the_owner_a_template_names(spaces: Fixture) -> None:
+    app = publish_template(spaces)
+    spaces.access.share(app, 3, EDIT)
+    state = ImmutableDocumentStore(spaces.store.space_files(app["id"]), "code/state")
+
+    def named() -> str:
+        current = state.get("settings", "current")
+        assert current is not None
+        return current.value["owner_id"]
+
+    # As a publisher could write them, or as a move to another owner leaves them.
+    current = state.get("settings", "current")
+    assert current is not None
+    state.replace(
+        "settings",
+        "current",
+        {**current.value, "owner_id": person(3)},
+        current.version,
+        "forged",
+        person(3),
+    )
+    spaces.service(3).get(app["id"])
+    assert named() == person(3)
+    assert spaces.service(1).get(app["id"])["owner_id"] == person(1)
+    assert named() == person(1)
+
+
+@pytest.mark.parametrize("reason", [(), ("Sharing is off",)])
+def test_a_withheld_template_is_hidden_but_its_link_is_kept(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, reason: tuple[str, ...]
+) -> None:
+    from tests.spaces.test_space_opened import UnlistedAccess
+
+    access = UnlistedAccess(spaces.store)
+    access.grants = spaces.access.grants
+    spaces.access = access
+    withheld, revoked = publish_template(spaces), publish_template(spaces)
+    user = spaces.service(2)
+    user.template(withheld["template_id"])
+    user.template(revoked["template_id"])
+    spaces.access.forget(revoked["id"])
+
+    def withhold(self, viewer_id, template_id, *args):  # type: ignore[no-untyped-def]
+        if template_id == withheld["template_id"]:
+            raise AccessWithheld(*reason)
+        return False
+
+    with monkeypatch.context() as policy:
+        policy.setattr(UnlistedAccess, "can_use_template", withhold)
+        assert user.templates()["items"] == []
+        for refused in (user.template, lambda found: user.use_template(found, {})):
+            # The same answer as for one no longer shared, whatever the policy's error says.
+            for found in (withheld, revoked):
+                with pytest.raises(NotFound) as error:
+                    refused(found["template_id"])
+                assert str(error.value) == "Template not found"
+
+    links = user._shelf.get("templates", "all").value["items"]
+    assert [link["template_id"] for link in links] == [withheld["template_id"]]
+    assert [item["template_id"] for item in user.templates()["items"]] == [withheld["template_id"]]
 
 
 def test_shared_templates_page_without_skipping_when_one_becomes_unavailable(

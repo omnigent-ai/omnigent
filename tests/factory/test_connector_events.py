@@ -2,15 +2,17 @@
 
 from copy import deepcopy
 from dataclasses import replace
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 
 from omnigent.factory.connectors import github, jira, linear, pagerduty
 from omnigent.factory.connectors.types import (
+    CAPABILITIES,
     CheckpointState,
     PageResult,
     ProviderResponseError,
+    RuleProvider,
     ScopeDeniedError,
     WatchSpec,
     interrupted_page,
@@ -18,6 +20,7 @@ from omnigent.factory.connectors.types import (
     timestamp,
     unseen_occurrences,
 )
+from omnigent.factory.managed_tasks import RULE_PROVIDERS
 
 TIME = "2026-01-01T00:00:00Z"
 URL = "https://example.com/items/1"
@@ -284,7 +287,7 @@ def test_linear_rename_paging_and_graphql_denial() -> None:
 
 
 def test_github_pull_overlap_rerequest_and_snapshot() -> None:
-    """Issues and pulls use different ids; re-requests need distinct event identities."""
+    """Pulls are keyed by number, not id; re-requests need distinct event identities."""
     pull = {
         "id": 20,
         "number": 2,
@@ -310,13 +313,13 @@ def test_github_pull_overlap_rerequest_and_snapshot() -> None:
         "issues": [issue],
         "pulls": [pull],
     }
-    page = github.parse_page(**kwargs, review_events={20: events}, next_cursor="next")
+    page = github.parse_page(**kwargs, review_events={2: events}, next_cursor="next")
     assert [item.event for item in page.occurrences] == [
         "pr_opened",
         "review_requested",
         "review_requested",
     ]
-    assert {item.item_id for item in page.occurrences} == {"20"}
+    assert {item.item_id for item in page.occurrences} == {"2"}
     assert len({item.identity for item in page.occurrences}) == 3
     assert page.next_cursor == "next"
     snapshot = github.parse_page(**kwargs, outstanding_only=True)
@@ -330,27 +333,26 @@ def test_github_pull_overlap_rerequest_and_snapshot() -> None:
     assert len({item.identity for item in snapshot.occurrences}) == 3
     assert page.occurrences[1].attributes["reviewer_id"] == ("user:30",)
     team_event = dict(events[0], requested_reviewer=None, requested_team={"id": 30})
-    team_page = github.parse_page(**kwargs, review_events={20: [team_event]})
+    team_page = github.parse_page(**kwargs, review_events={2: [team_event]})
     assert team_page.occurrences[-1].attributes["reviewer_id"] == ("team:30",)
     for history in (None, {}, {99: []}):
         incomplete = github.parse_page(**kwargs, review_events=history)
         assert incomplete.coverage_gap == "missing_review_history"
         assert incomplete.confirmed_cursor("previous", durably_accepted=True) == "previous"
-    assert github.parse_page(**kwargs, review_events={20: []}).coverage_gap is None
+    assert github.parse_page(**kwargs, review_events={2: []}).coverage_gap is None
     assert snapshot.coverage_gap is None
     assert (
         unseen_occurrences(
-            github.parse_page(**kwargs, review_events={20: events}).occurrences,
+            github.parse_page(**kwargs, review_events={2: events}).occurrences,
             frozenset(item.identity for item in page.occurrences),
         )
         == ()
     )
-    assert (
-        github.parse_page(
-            provider_instance="tenant-1", repository_id=1, issues=[issue]
-        ).coverage_gap
-        == "missing_pull_representation"
+    # A pull in the issues feed is skipped; the pulls feed carries its occurrences.
+    issue_feed_only = github.parse_page(
+        provider_instance="tenant-1", repository_id=1, issues=[issue]
     )
+    assert (issue_feed_only.occurrences, issue_feed_only.coverage_gap) == ((), None)
     invalid_repository_id: Any = "example/repository"
     with pytest.raises(ValueError, match="numeric repository"):
         github.parse_page(provider_instance="tenant-1", repository_id=invalid_repository_id)
@@ -488,3 +490,8 @@ def test_throttling_preserves_scope_and_checkpoint(
     else:
         with pytest.raises(ScopeDeniedError):
             parse_response()
+
+
+def test_rule_providers_match_the_provider_table() -> None:
+    # The static Literal and the capability map must stay in step with the provider table.
+    assert get_args(RuleProvider) == RULE_PROVIDERS == tuple(CAPABILITIES)

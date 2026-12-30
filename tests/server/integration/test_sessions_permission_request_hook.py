@@ -4174,6 +4174,67 @@ async def test_tool_output_resolves_only_the_matching_same_name_prompt(
     pending_elicitations.reset_for_tests()
 
 
+_QUESTION = {
+    "questions": [
+        {
+            "question": "Which bridge?",
+            "header": "Bridge",
+            "options": [{"label": "Keep overlay"}, {"label": "Try PYTHONPATH"}],
+            "multiSelect": False,
+        }
+    ]
+}
+
+
+async def test_a_terminal_answer_ends_the_question_wait_with_the_resolved_elsewhere_header(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A question answered in the terminal ends its wait with an empty body and a header.
+
+    The header tells the hook the terminal settled the question, so it steps aside
+    quietly instead of reporting that the question could not be shown.
+    """
+    agent = await create_test_agent(client, "test-terminal-answered-question")
+    session_id = await _create_session(client, agent["id"])
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)
+
+    payload = {**await _claude_permission_payload("AskUserQuestion"), "tool_input": _QUESTION}
+    hook = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    await _wait_for_event(captured, lambda e: e.get("type") == "response.elicitation_request")
+
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call",
+        {
+            "agent": "Claude",
+            "name": "AskUserQuestion",
+            "arguments": json.dumps(_QUESTION, separators=(",", ":")),
+            "call_id": "toolu_question",
+        },
+        source_id="src_fc_question",
+        response_id="resp_question",
+    )
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        {"call_id": "toolu_question", "output": "answered"},
+        source_id="src_fco_question",
+        response_id="resp_question",
+    )
+    response = await asyncio.wait_for(hook, timeout=budget(5.0))
+    assert response.status_code == 200
+    assert response.content == b""
+    assert response.headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") == "1"
+    capture_task.cancel()
+
+
 async def test_pre_permission_tool_call_does_not_deny_permission_hook(
     client: httpx.AsyncClient,
 ) -> None:
@@ -5066,8 +5127,7 @@ async def test_permission_request_hook_config_edit_deadline_spans_hook_retries(
     A config-edit card's deadline runs from the prompt's first park, so the deny
     still comes when the hook's held poll is cut and it re-POSTs the same id.
     """
-    import time
-
+    from omnigent.runtime import pending_elicitations
     from omnigent.server.routes.sessions import routes_hooks
 
     agent = await create_test_agent(client, "test-permission-config-edit-retries")
@@ -5076,27 +5136,28 @@ async def test_permission_request_hook_config_edit_deadline_spans_hook_retries(
     monkeypatch.setattr(routes_hooks, "_CLAUDE_CONFIG_EDIT_CARD_TIMEOUT_S", 3.0)
     payload = await _claude_permission_payload(tool_name="Write")
     payload["tool_input"] = {"file_path": "/tmp/cwd/.claude/settings.json", "content": "{}"}
-    payload["_omnigent_elicitation_id"] = "elicit_claude_" + "d" * 32
+    elicitation_id = "elicit_claude_" + "d" * 32
+    payload["_omnigent_elicitation_id"] = elicitation_id
     url = f"/v1/sessions/{session_id}/hooks/permission-request"
 
     # The first poll is cut before the deadline, as the hook's read cap or a gateway does.
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(2.5):
             await client.post(url, json=payload)
+    deadline = routes_hooks._config_edit_card_deadlines[session_id][elicitation_id]
 
-    started = time.monotonic()
     async with asyncio.timeout(10):
         resp = await client.post(url, json=payload)
-    # The re-POST waits out what is left of the first park's 3 s, not a fresh 3 s.
-    assert time.monotonic() - started < 2.0
+    # The re-POST waits out the first park's deadline instead of starting a fresh one.
+    assert routes_hooks._config_edit_card_deadlines[session_id][elicitation_id] == deadline
     assert resp.status_code == 200, resp.text
     assert resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "deny"
 
-    # A retry that missed the deny is denied at once.
-    started = time.monotonic()
+    # A retry that missed the deny is denied at once: it publishes no card to park on.
+    revision = pending_elicitations.revision_for(session_id)
     async with asyncio.timeout(10):
         resp = await client.post(url, json=payload)
-    assert time.monotonic() - started < 1.0
+    assert pending_elicitations.revision_for(session_id) == revision
     assert resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "deny"
 
 
