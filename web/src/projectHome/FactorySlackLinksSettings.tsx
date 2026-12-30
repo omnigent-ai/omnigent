@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ConnectionRow, ConnectionList, ConnectionListState } from "./ConnectionRow";
 import { ReplySettingsSection } from "./ReplySettingsFields";
+import { WatcherActionErrors, WatcherActions, WatcherDetails } from "./WatcherActions";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
@@ -280,53 +281,28 @@ function EnabledSlackLinksSettings({
         label="Slack connections"
         rows={currentLinks.map((current) => {
           const label = current.channel_name ? `#${current.channel_name}` : current.channel_id;
+          const status = slackConnectionStatus(current, canManage);
           return (
             <ConnectionRow
               key={current.id}
               label={label}
-              {...slackConnectionStatus(current, canManage)}
+              {...status}
               actions={
                 canManage && (
-                  <>
-                    {current.desired_state && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={desiredState.isPending || repair.isPending || unlink.isPending}
-                        onClick={() =>
-                          desiredState.mutate({
-                            id: current.id,
-                            paused: current.desired_state !== "paused",
-                          })
-                        }
-                        aria-label={`${current.desired_state === "paused" ? "Resume" : "Pause"} ${label}`}
-                      >
-                        {current.desired_state === "paused" ? "Resume" : "Pause"}
-                      </Button>
-                    )}
-                    {current.manager_state === "needs_repair" && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={repair.isPending || unlink.isPending || desiredState.isPending}
-                        onClick={() => repair.mutate(current.id)}
-                        aria-label={`Repair ${label}`}
-                      >
-                        Repair
-                      </Button>
-                    )}
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={unlink.isPending || repair.isPending || desiredState.isPending}
-                      onClick={() => unlink.mutate(current.id)}
-                      aria-label={`Disconnect ${label}`}
-                    >
-                      Disconnect
-                    </Button>
-                  </>
+                  <WatcherActions
+                    label={label}
+                    desiredState={current.desired_state}
+                    action={status.action}
+                    pending={{
+                      desiredState: desiredState.isPending,
+                      repair: repair.isPending,
+                      remove: unlink.isPending,
+                    }}
+                    onPause={() => desiredState.mutate({ id: current.id, paused: true })}
+                    onResume={() => desiredState.mutate({ id: current.id, paused: false })}
+                    onRepair={() => repair.mutate(current.id)}
+                    onRemove={() => unlink.mutate(current.id)}
+                  />
                 )
               }
             >
@@ -334,18 +310,13 @@ function EnabledSlackLinksSettings({
                 Channel: {current.channel_id}
                 {current.team_id ? ` · ${current.team_id}` : ""}
               </p>
-              {canManage && current.manager_reason && <p>{current.manager_reason}</p>}
-              {canManage && current.manager_recovery && (
-                <RepairNotice recovery={current.manager_recovery} />
-              )}
-              {canManage && current.manager_task_id && (
-                <Link
-                  to={`/tasks/${encodeURIComponent(current.manager_task_id)}`}
-                  className="underline"
-                >
-                  Open watcher
-                </Link>
-              )}
+              <WatcherDetails
+                canManage={canManage}
+                reason={current.manager_reason}
+                taskId={current.manager_task_id}
+              >
+                {current.manager_recovery && <RepairNotice recovery={current.manager_recovery} />}
+              </WatcherDetails>
               <ReplySettingsSection
                 row={current}
                 editable={canManage}
@@ -357,21 +328,10 @@ function EnabledSlackLinksSettings({
           );
         })}
       />
-      {canManage && desiredState.isError && (
-        <p role="alert" className="text-destructive text-sm">
-          {writeErrorMessage(desiredState.error)}
-        </p>
-      )}
-      {canManage && repair.isError && (
-        <p role="alert" className="text-destructive text-sm">
-          {writeErrorMessage(repair.error)}
-        </p>
-      )}
-      {canManage && unlink.isError && (
-        <p role="alert" className="text-destructive text-sm">
-          {writeErrorMessage(unlink.error)}
-        </p>
-      )}
+      <WatcherActionErrors
+        canManage={canManage}
+        writes={{ desiredState, repair, remove: unlink }}
+      />
 
       {canLink && (
         <div className="grid gap-2 sm:grid-cols-2">

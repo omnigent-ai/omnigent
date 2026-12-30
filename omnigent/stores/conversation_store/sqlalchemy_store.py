@@ -179,6 +179,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_WITHDRAWN,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
+    TIMER_WAKE_FAILURE_LABEL_PREFIX,
     BoundedSessionOwner,
     CleanupArchivedLaunchError,
     ConcurrentLabelInsert,
@@ -3760,9 +3761,17 @@ class SqlAlchemyConversationStore(ConversationStore):
         if limit <= 0:
             raise ValueError("limit must be positive")
         meta = SqlConversationMetadata
-        stmt = select(meta.id).where(
-            meta.workspace_id == current_workspace_id(),
-            meta.side_chat_parent_id == parent_id,
+        stmt = (
+            select(meta.id)
+            .with_hint(
+                meta,
+                "FORCE INDEX (ix_conversation_metadata_side_chat_parent_id)",
+                dialect_name="mysql",
+            )
+            .where(
+                meta.workspace_id == current_workspace_id(),
+                meta.side_chat_parent_id == parent_id,
+            )
         )
         if after is not None:
             stmt = stmt.where(meta.id > after)
@@ -11419,6 +11428,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and not key.startswith(FAMILY_PIN_LABEL_PREFIX)
                 # A loop's timer stays with its session; the fork has none.
                 and not key.startswith(LOOP_TIMER_LABEL_PREFIX)
+                and not key.startswith(TIMER_WAKE_FAILURE_LABEL_PREFIX)
                 and not key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX)
                 and not key.startswith(f"{_SANDBOX_REPO_LABEL_KEY}.")
                 and not (source_workspace_missing and key.startswith("omnigent.last_task_error_"))

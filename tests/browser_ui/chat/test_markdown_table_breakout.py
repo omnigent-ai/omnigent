@@ -16,7 +16,7 @@ import re
 import pytest
 from playwright.sync_api import Page, expect
 
-from tests.browser_ui.chat._geometry_helpers import PHONE, WIDE, open_live
+from tests.browser_ui.chat._geometry_helpers import PHONE, WIDE, box, open_live
 from tests.browser_ui.chat.session_contract import (
     ChatSessionContract,
     message_item,
@@ -85,7 +85,7 @@ _GEOMETRY_PROBE = """() => {
         paneRight: pane.getBoundingClientRect().right,
         scrollerOverflow: scroller.scrollWidth - scroller.clientWidth,
         innerOverflow: wrappers.map((wrapper) => {
-            const inner = wrapper.querySelector('div:last-child');
+            const inner = wrapper.querySelector('table').parentElement;
             return inner.scrollWidth - inner.clientWidth;
         }),
     };
@@ -177,7 +177,7 @@ def test_folded_tables_stay_reachable_inside_the_fold(
         message_item(
             "table-fold-narration",
             "assistant",
-            f"Progress so far:\n\n{_table_markdown(_WIDE_COLUMN_COUNT, 4)}",
+            _table_markdown(_WIDE_COLUMN_COUNT, 1),
             response_id=response_id,
         ),
         *tool_call_items(
@@ -203,14 +203,16 @@ def test_folded_tables_stay_reachable_inside_the_fold(
     geometry = fold_content.evaluate(
         """(fold) => {
             const wrapper = fold.querySelector('[data-streamdown="table-wrapper"]');
-            const inner = wrapper.querySelector('div:last-child');
-            const controls = wrapper.querySelector('.flex.items-center.justify-end');
+            const inner = wrapper.querySelector('table').parentElement;
+            const controls = wrapper.querySelector('.chat-table-actions');
             const foldRect = fold.getBoundingClientRect();
             const wrapperRect = wrapper.getBoundingClientRect();
             return {
                 foldRight: foldRect.right,
                 wrapperRight: wrapperRect.right,
                 controlsRight: controls.getBoundingClientRect().right,
+                controlsTop: controls.getBoundingClientRect().top,
+                tableBottom: inner.getBoundingClientRect().bottom,
                 innerOverflow: inner.scrollWidth - inner.clientWidth,
             };
         }"""
@@ -219,4 +221,20 @@ def test_folded_tables_stay_reachable_inside_the_fold(
     # its inner scroller, so the trailing columns stay reachable by scrolling.
     assert geometry["wrapperRight"] <= geometry["foldRight"] + 1
     assert geometry["controlsRight"] <= geometry["foldRight"] + 1
+    assert geometry["controlsTop"] >= geometry["tableBottom"] - 1
     assert geometry["innerOverflow"] > 50
+
+    toolbar = fold_content.locator(".chat-table-actions")
+    for action, formats in (
+        ("Copy table", ("Markdown", "CSV", "TSV")),
+        ("Download table", ("CSV", "Markdown")),
+    ):
+        trigger = toolbar.get_by_role("button", name=action, exact=True)
+        trigger.click()
+        for name in formats:
+            option = toolbar.get_by_role("button", name=name, exact=True)
+            expect(option).to_be_in_viewport(ratio=1)
+            bounds = box(option)
+            assert bounds["y"] + bounds["height"] <= box(trigger)["y"] + 1
+            option.click(trial=True)
+        trigger.click()

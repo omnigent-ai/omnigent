@@ -14,8 +14,10 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import (
@@ -23,6 +25,7 @@ from omnigent.factory.access import (
     FactoryCaller,
     available_factory,
     factory_for,
+    gated_project,
     not_found,
     require_project,
 )
@@ -67,6 +70,7 @@ from omnigent.server.routes._session_create_validation import (
 from omnigent.server.routes.projects import shared_project_response
 from omnigent.server.session_sharing import is_reserved_grantee
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
+from omnigent.stores.project_store.sqlalchemy_store import project_entity
 
 #: Default page of ``GET /v1/factory/shared-projects``.
 SHARED_PROJECTS_PAGE = 100
@@ -181,7 +185,7 @@ def settings_view(
 
 
 def _connection_rows(
-    factory: FactoryRuntime, project_id: str
+    factory: FactoryRuntime, project: Project
 ) -> dict[str, tuple[list[str], bool]]:
     """Each provider's connections as their desired states, and whether more went unread.
 
@@ -193,7 +197,7 @@ def _connection_rows(
     from omnigent.factory.beta.store import BetaStoreError
 
     try:
-        rules = ConnectionRuleStore(factory.beta).list_by_project(project_id, limit=RULE_CAP).items
+        rules = ConnectionRuleStore(factory.beta).list_by_project(project.id, limit=RULE_CAP).items
     except BetaStoreError:
         rules = None
     rows: dict[str, tuple[list[str], bool]] = {
@@ -203,7 +207,8 @@ def _connection_rows(
         )
         for provider in RULE_PROVIDERS
     }
-    links = list_links(factory, project_id, limit=CONNECTION_TASK_PAGE)
+    # Only each link's desired state is read, which doesn't depend on the team.
+    links = list_links(factory, project.id, team=None, limit=CONNECTION_TASK_PAGE)
     rows[SLACK.source] = (
         [link["desired_state"] for link in links.items],
         links.next_cursor is not None,
@@ -283,7 +288,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         """Sanitized connection counts for anyone who can read the project."""
         factory = factory_for(request, caller.project.user_id)
         rows = (
-            await asyncio.to_thread(_connection_rows, factory, caller.project.id)
+            await asyncio.to_thread(_connection_rows, factory, caller.project)
             if factory.beta_ready()
             else {}
         )
@@ -361,11 +366,35 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         if not changes and expected_home_space_id is None and not require_no_home_space:
             return await asyncio.to_thread(_settings_response, factory, caller.project, caller)
 
-        def check_manager(project: Project, session: Session) -> None:
-            if factory.project_level(project, caller.user_id, session=session) != LEVEL_MANAGE:
+        def check_settings_access(project: Project, session: Session) -> None:
+            if (
+                "work_rules" in changes
+                and not caller.is_owner
+                and factory.project_level(project, caller.user_id, session=session) != LEVEL_MANAGE
+            ):
                 raise OmnigentError(
                     "Manager access required to edit kinds", code=ErrorCode.FORBIDDEN
                 )
+            proposed = body.board_readers
+            if proposed:
+                readers = list(
+                    session.scalars(
+                        select(SqlProject).where(
+                            SqlProject.workspace_id == current_workspace_id(),
+                            SqlProject.id.in_(proposed),
+                        )
+                    )
+                )
+                if len(readers) != len(proposed):
+                    raise not_found()
+                for row in readers:
+                    reader = project_entity(row)
+                    if reader.user_id != caller.user_id:
+                        gated_project(factory, reader.id, project=reader)
+                    if (
+                        factory.project_level(reader, caller.user_id, session=session) or 0
+                    ) < LEVEL_READ:
+                        raise not_found()
 
         project = await asyncio.to_thread(
             factory.settings.update,
@@ -376,7 +405,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             expected_config=request.headers.get("if-match"),
             expected_home_space_id=expected_home_space_id,
             require_no_home_space=require_no_home_space,
-            authorize=check_manager if "work_rules" in changes and not caller.is_owner else None,
+            authorize=check_settings_access,
         )
         if project is None:
             raise not_found()
