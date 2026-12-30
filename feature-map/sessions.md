@@ -324,7 +324,7 @@ the header menu), and each place is a separate entry point.
   pages, while Slack remains available with its own Factory/beta gates.
   The board’s **Team** tool, on the rail beside it (`?tool=team`), lists the
   Lead and the active roles. Selecting any member with an active session opens
-  its chat beside the board; the row remains a normal full-session link for new-tab
+  its chat beside the current view; the row remains a normal full-session link for new-tab
   and modified-click actions. Pinned roles appear first under **Pinned**, with the
   remaining roles under **Other roles**. With nothing pinned, the list has no section headings.
   Each row has a **Pin** toggle overlaid at its right edge on hover or keyboard

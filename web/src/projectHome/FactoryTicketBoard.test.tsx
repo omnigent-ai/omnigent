@@ -6922,6 +6922,11 @@ describe("Factory team session panel", () => {
         };
         fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
         await screen.findByRole("complementary", { name: "Lead chat" });
+        // Clicking the view already shown keeps its chat.
+        await showView("Board", null);
+        expect(screen.getByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        expect(location()).toBe("/projects/Payments?session=lead-1");
+        expect(localStorage.getItem(storageKey)).toBe("lead-1");
 
         await showView("Config", "factory-rules-content");
         expect(screen.queryByTestId("project-session-panel")).toBeNull();
@@ -6931,6 +6936,10 @@ describe("Factory team session panel", () => {
         expect(screen.getByTestId("factory-rules-content")).toBeVisible();
         expect(location()).toBe("/projects/Payments?tab=rules&session=lead-1");
         await waitFor(() => expect(localStorage.getItem(configStorageKey)).toBe("lead-1"));
+        await showView("Config", "factory-rules-content");
+        expect(screen.getByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        expect(location()).toBe("/projects/Payments?tab=rules&session=lead-1");
+        expect(localStorage.getItem(configStorageKey)).toBe("lead-1");
 
         await showView("Home", "factory-home-space");
         expect(screen.queryByTestId("project-session-panel")).toBeNull();
@@ -6949,7 +6958,9 @@ describe("Factory team session panel", () => {
         await showView("Board", null);
         expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
         await showView("Config", "factory-rules-content");
-        await act(async () => {});
+        // Config's restore has run once it records Config as the last view.
+        await waitFor(() => expect(localStorage.getItem(viewStorageKey)).toBe("rules"));
+        expect(localStorage.getItem(configStorageKey)).toBeNull();
         expect(screen.queryByTestId("project-session-panel")).toBeNull();
         expect(location()).toBe("/projects/Payments?tab=rules");
       });
@@ -6977,8 +6988,9 @@ describe("Factory team session panel", () => {
 
       it("lets a ticket opened beside Home replace every view's remembered chat", async () => {
         const homeStorageKey = storageKey.replace("sessionPanel", "homeSessionPanel");
-        localStorage.setItem(storageKey, "lead-1");
-        localStorage.setItem(homeStorageKey, "lead-1");
+        const configStorageKey = storageKey.replace("sessionPanel", "rulesSessionPanel");
+        for (const key of [storageKey, homeStorageKey, configStorageKey])
+          localStorage.setItem(key, "lead-1");
         serveViews();
         renderHome(true, `/projects/Payments?tab=home&ticket=${TICKET_ID}`, withViews);
         const panel = await screen.findByTestId("factory-ticket-panel");
@@ -6986,6 +6998,7 @@ describe("Factory team session panel", () => {
         await waitFor(() => {
           expect(localStorage.getItem(storageKey)).toBeNull();
           expect(localStorage.getItem(homeStorageKey)).toBeNull();
+          expect(localStorage.getItem(configStorageKey)).toBeNull();
         });
         expect(screen.queryByTestId("project-session-panel")).toBeNull();
       });

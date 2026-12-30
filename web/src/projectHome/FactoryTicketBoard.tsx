@@ -624,7 +624,7 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
     }
     const next = new URLSearchParams(searchParams);
     // Home and Config take their ticket from the arrival that opened them.
-    if (!searchParams.has("tab") || unavailableView) {
+    if (panelView === "") {
       const rememberedTicketId = addRememberedTicket(next, memory.ticketPreference.read());
       if (rememberedTicketId !== null) {
         panelRestore.current.handled = true;
@@ -876,12 +876,12 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
   useLayoutEffect(() => {
     chatReturnTakesFocus.current = false;
   }, [location.key]);
-  // Each view brings back its own side chat once it shows.
+  // Leaving a view drops its chat from the link so the target view restores its own.
   function viewHref(view: "home" | "board" | "rules") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");
     else next.set("tab", view);
-    next.delete(PROJECT_PANEL_SESSION_PARAM);
+    if (projectViewTab(next.get("tab")) !== panelView) next.delete(PROJECT_PANEL_SESSION_PARAM);
     return `?${next}`;
   }
   // An old `view=files` link opens the Files tool in place, keeping its folder.
