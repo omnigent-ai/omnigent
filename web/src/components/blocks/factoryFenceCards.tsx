@@ -6,6 +6,7 @@ import { PinnedCardStub, usePinnedFence } from "./FactoryCardPins";
 import { FactoryQuestionCard } from "./FactoryQuestionCard";
 import { FactoryTeamCard } from "./FactoryTeamCard";
 import { MandateProposalCard } from "./MandateProposalCard";
+import { WorkRulesProposalCard } from "./WorkRulesProposalCard";
 
 /**
  * The card for a Factory block in an assistant's reply, or `null` to keep any other block as
@@ -26,6 +27,8 @@ function FactoryFenceCard({ fence, fallback }: { fence: FactoryFence; fallback: 
   const pinned = usePinnedFence(fence);
   if (pinned !== null) return <PinnedCardStub kind={pinned} />;
   switch (fence.kind) {
+    case "work-rules-proposal":
+      return <WorkRulesProposalCard proposalId={fence.proposalId} fallback={fallback} />;
     case "mandate-proposal":
       return <MandateProposalCard proposalId={fence.proposalId} fallback={fallback} />;
     case "team":

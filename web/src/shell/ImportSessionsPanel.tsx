@@ -245,9 +245,9 @@ function ImportErrorBanner({ error }: { error: ImportErrorInfo }) {
 
 /**
  * The command that brings a machine online so its sessions can be imported.
- * A host-configured wrapper CLI (e.g. `mycli omni`) gets an explicit
- * `--server` so the machine registers with this deployment rather than the
- * wrapper's default; absence keeps the generic `omnigent host --server <url>`.
+ * A host-configured command (e.g. `mycli omni`) is shown as is: nothing is
+ * appended, so it must itself connect the machine to this deployment. Absence
+ * keeps the generic `omnigent host --server <url>`.
  */
 export function buildImportConnectHostCommand({
   serverUrl,
@@ -256,11 +256,7 @@ export function buildImportConnectHostCommand({
   serverUrl: string;
   connectHostCommand?: string | null;
 }): string {
-  const quotedServerUrl = quoteShellArgument(serverUrl);
-  if (connectHostCommand && connectHostCommand.trim() !== "") {
-    return `${connectHostCommand.trim()} --server ${quotedServerUrl}`;
-  }
-  return `omnigent host --server ${quotedServerUrl}`;
+  return connectHostCommand?.trim() || `omnigent host --server ${quoteShellArgument(serverUrl)}`;
 }
 
 /**
