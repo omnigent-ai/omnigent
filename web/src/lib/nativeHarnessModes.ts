@@ -67,7 +67,7 @@ const NATIVE_HARNESS_ALIASES: Record<string, string> = {
 };
 
 export function canonicalNativeHarness(harness: string): string {
-  return NATIVE_HARNESS_ALIASES[harness] ?? harness;
+  return Object.hasOwn(NATIVE_HARNESS_ALIASES, harness) ? NATIVE_HARNESS_ALIASES[harness] : harness;
 }
 
 /** Canonical key used by host account metadata and login/logout routes. */
