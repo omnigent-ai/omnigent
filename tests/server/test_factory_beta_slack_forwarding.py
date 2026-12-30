@@ -535,83 +535,41 @@ async def _thread_ticket(env: Any) -> str:
     return ticket.json()["id"]
 
 
-async def test_a_slack_threads_open_ticket_refuses_another(manager: Any) -> None:
-    """A follow-up updates the thread's open ticket instead of filing a second one."""
-    from omnigent.factory.beta.kinds import DOC_KINDS
-
+async def test_a_slack_thread_gets_a_ticket_per_issue(manager: Any) -> None:
+    """Separate issues in one thread each get an open ticket, and a new detail updates only its
+    own."""
     env = manager
-    kinds: list[Any] = []
-    claim, link = (DOC_KINDS[kind].code for kind in (slack_link.CLAIM_KIND, "slack_binding"))
-
-    def read(_conn: Any, _cursor: Any, _sql: str, _params: Any, context: Any, _many: Any) -> None:
-        if current_query_name() == "omnigent.factory.beta.store.select_doc":
-            kinds.append(_values(context).get("kind_1"))
-
-    async def resolved_once(write: Any) -> Any:
-        # Recording the ticket against its thread reuses the link its validation read.
-        kinds.clear()
-        with _database_events(env, before_cursor_execute=read):
-            written = await write
-        assert [kind for kind in kinds if kind in (claim, link)] == [claim, link]
-        return written
-
-    first = await resolved_once(_thread_ticket(env))
     tickets = f"/v1/projects/{env.project}/tickets"
     thread = {
         "key": "slack-thread",
         "value": "https://slack.com/archives/C0FORWARD/p1700000000000100",
     }
-    second = await env.client.post(tickets, json={"title": "Again", "labels": [thread]})
-    assert second.status_code == 409 and first in second.text, second.text
-    # The same permalink with a reply's query names the same thread.
-    reply = {**thread, "value": thread["value"] + "?thread_ts=1700000000.000100"}
-    assert (
-        await env.client.post(tickets, json={"title": "Again", "labels": [reply]})
-    ).status_code == 409
-    # The ticket may name its own thread again, and another thread is free.
-    kept = await resolved_once(
-        env.client.patch(f"{tickets}/{first}", json={"add_labels": [thread]})
+    billing = await env.client.post(
+        tickets, json={"title": "Billing is wrong", "labels": [thread]}
     )
-    assert kept.status_code == 200, kept.text
-    other = {**thread, "value": "https://slack.com/archives/C0FORWARD/p1700000000000200"}
-    elsewhere = await env.client.post(tickets, json={"title": "Elsewhere", "labels": [other]})
-    assert elsewhere.is_success, elsewhere.text
-    # Another open ticket can't take the thread with an update either.
-    taken = await env.client.patch(
-        f"{tickets}/{elsewhere.json()['id']}", json={"add_labels": [thread]}
+    login = await env.client.post(tickets, json={"title": "Login fails", "labels": [thread]})
+    assert billing.is_success and login.is_success, (billing.text, login.text)
+    # An existing ticket links the same thread too.
+    plain = await env.client.post(tickets, json={"title": "Export is slow"})
+    linked = await env.client.patch(
+        f"{tickets}/{plain.json()['id']}", json={"add_labels": [thread]}
     )
-    assert taken.status_code == 409 and first in taken.text, taken.text
-    # Once the thread's ticket ends, a new request in it may file one; reopened, it holds the
-    # thread again.
-    for stage in ("done", "open"):
-        moved = await env.client.patch(f"{tickets}/{first}", json={"stage_id": stage})
-        assert moved.status_code == 200, moved.text
-    reopened = await env.client.post(tickets, json={"title": "Again", "labels": [thread]})
-    assert reopened.status_code == 409 and first in reopened.text, reopened.text
-    done = await env.client.patch(f"{tickets}/{first}", json={"stage_id": "done"})
-    assert done.status_code == 200, done.text
-    again = await env.client.post(tickets, json={"title": "New request", "labels": [thread]})
-    assert again.is_success, again.text
-    # Reopening the older ticket checks no thread, so two are open; the newer one holds it.
-    reopened = await env.client.patch(f"{tickets}/{first}", json={"stage_id": "open"})
-    assert reopened.status_code == 200, reopened.text
-    held = await env.client.post(tickets, json={"title": "Third", "labels": [thread]})
-    assert held.status_code == 409 and again.json()["id"] in held.text, held.text
-    # A reply's permalink without thread_ts names the reply's own timestamp as its thread.
-    alone = {**thread, "value": "https://slack.com/archives/C0FORWARD/p1700000000000150"}
-    filed = await env.client.post(tickets, json={"title": "From a reply", "labels": [alone]})
-    assert filed.is_success, filed.text
-    # Removing a ticket's thread label frees its thread.
-    dropped = await env.client.patch(
-        f"{tickets}/{filed.json()['id']}", json={"remove_labels": ["slack-thread"]}
-    )
-    assert dropped.status_code == 200, dropped.text
-    refiled = await env.client.post(tickets, json={"title": "Refiled", "labels": [alone]})
-    assert refiled.is_success, refiled.text
+    assert linked.status_code == 200 and thread in linked.json()["labels"], linked.text
+    # More about the login failure updates only its ticket, not the thread's first one.
+    other = f"{tickets}/{billing.json()['id']}"
+    before = (await env.client.get(other)).json()
+    detail = {"description": "Fails only with single sign-on.", "add_labels": [thread]}
+    updated = await env.client.patch(f"{tickets}/{login.json()['id']}", json=detail)
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["description"] == detail["description"]
+    assert (await env.client.get(other)).json() == before
+    listed = (await env.client.get(tickets)).json()["data"]
+    open_in_thread = {ticket["id"] for ticket in listed if thread in ticket["labels"]}
+    assert open_in_thread == {response.json()["id"] for response in (login, billing, plain)}
 
 
 async def test_a_thread_labelled_update_runs_a_fixed_number_of_statements(manager: Any) -> None:
-    """Checking and noting a ticket's Slack thread adds a bounded set of reads and one write."""
+    """Checking a ticket's Slack thread adds a bounded set of reads and no write."""
     env = manager
     tickets = f"/v1/projects/{env.project}/tickets"
     plain = await env.client.post(tickets, json={"title": "Plain"})
@@ -627,37 +585,9 @@ async def test_a_thread_labelled_update_runs_a_fixed_number_of_statements(manage
             f"{tickets}/{plain.json()['id']}", json={"add_labels": [thread]}
         )
     assert written.status_code == 200, written.text
-    # Project and identity reads, the thread's claim, link and entry, the ticket's edit and
-    # Lead notice, then one entry write; each session opens with SQLite's two pragmas.
-    assert len(statements) == 54, statements
-
-
-async def test_a_failed_thread_note_after_the_commit_keeps_the_ticket(
-    manager: Any, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The ticket commits before its thread is noted, so a failed note is only logged."""
-    from omnigent.factory.beta.kinds import DOC_KINDS
-
-    env = manager
-    entry = DOC_KINDS["slack_thread"].code
-
-    def fail(_conn: Any, _cursor: Any, _sql: str, _params: Any, context: Any, _many: Any) -> None:
-        if (
-            current_query_name() == "omnigent.factory.beta.store.put_doc"
-            and _values(context).get("kind_1") == entry
-        ):
-            raise sa.exc.SQLAlchemyError("Synthetic database outage")
-
-    with (
-        caplog.at_level("ERROR", logger="omnigent.factory.runtime"),
-        _database_events(env, before_cursor_execute=fail),
-    ):
-        first = await _thread_ticket(env)
-    assert f"Couldn't note ticket {first}'s Slack thread" in caplog.text
-    tickets = f"/v1/projects/{env.project}/tickets"
-    assert (await env.client.get(f"{tickets}/{first}")).is_success
-    # Without the note, a later duplicate check misses the ticket.
-    assert (await _thread_ticket(env)) != first
+    # Project and identity reads, the thread's claim and link, then the ticket's edit and Lead
+    # notice; each session opens with SQLite's two pragmas.
+    assert len(statements) == 42, statements
 
 
 @pytest.mark.parametrize("team", [False, True], ids=["personal", "team"])
@@ -1661,7 +1591,7 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
         "refused_before_send=true",
         "after_waiting",
         "in the Slack thread:",
-        "A thread has at most one open ticket",
+        "File one ticket per distinct issue",
         "Post its progress, blocker, exact\nquestion or outcome in that thread",
         "pass `top_level=true`",
     ):

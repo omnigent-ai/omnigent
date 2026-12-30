@@ -22,9 +22,7 @@ from omnigent.factory.beta.slack_link import BINDING_KIND, CLAIM_KIND
 from omnigent.factory.beta.slack_reply import record_reply_outcome, reserve_reply
 from omnigent.factory.beta.store import CLAIM_HOLDER_KEY, WORKSPACE_SCOPE, BetaStoreError
 from omnigent.factory.managed_tasks import SLACK
-from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.signoffs import label_values
-from omnigent.factory.stages import project_stages
 from omnigent.factory.team import factory_team
 from omnigent.factory.ticket_store import parse_id
 
@@ -34,8 +32,6 @@ if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
 
 THREAD_LABEL = "slack-thread"
-#: The open ticket filed for a linked channel's thread, keyed by its link and root.
-TICKET_KIND = "slack_thread"
 _PERMALINK = re.compile(
     r"https://(?:[a-z0-9-]+\.)*slack\.com"
     r"/archives/([CG][A-Z0-9]{2,30})/p([0-9]{16})(?:\?([^#\s]*))?"
@@ -104,42 +100,6 @@ def resolve_thread(factory: FactoryRuntime, project: Project, value: str) -> Sla
     ):
         raise _invalid()
     return SlackThread(binding_id, binding.payload["channel_id"], thread_ts, binding.payload)
-
-
-def _thread_key(thread: SlackThread) -> str:
-    return f"{thread.binding_id}:{thread.thread_ts}"
-
-
-def open_thread_ticket(
-    factory: FactoryRuntime, project: Project, thread: SlackThread
-) -> str | None:
-    """The open ticket filed for *thread*, from one key read and that ticket's own read.
-
-    A ticket that has ended, or whose label now names another thread, no longer counts.
-    """
-    doc = factory.beta.get_doc_after_gate(project.id, TICKET_KIND, _thread_key(thread))
-    ticket_id = doc.payload.get("ticket_id") if doc is not None else None
-    ticket = (
-        factory.tickets.get_ticket(project.id, ticket_id) if isinstance(ticket_id, str) else None
-    )
-    if ticket is None:
-        return None
-    value = label_values(ticket.labels).get(THREAD_LABEL, "")
-    try:
-        same = parse_permalink(value) == (thread.channel_id, thread.thread_ts)
-    except OmnigentError:
-        same = False
-    ended = {stage.id for stage in project_stages(factory_settings(project.config)).end_stages}
-    return ticket.id if same and ticket.stage_id not in ended else None
-
-
-def record_thread_ticket(
-    factory: FactoryRuntime, project: Project, thread: SlackThread, ticket_id: str
-) -> None:
-    """Note *ticket_id* as the ticket filed for *thread*."""
-    factory.beta.put_doc(
-        project.id, TICKET_KIND, _thread_key(thread), {"v": 1, "ticket_id": ticket_id}
-    )
 
 
 class ReplySlot(BaseModel):

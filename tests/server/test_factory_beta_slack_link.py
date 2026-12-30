@@ -2431,17 +2431,15 @@ async def test_ticket_thread_labels_validate_both_writes_against_live_links(
     path = f"/v1/projects/{project}/tickets"
     existing = await client.post(path, json={"title": "Existing Slack request"})
     assert existing.is_success, existing.text
-    filed = {"key": "slack-thread", "value": permalink}
-    # Another thread in the same channel, since a thread has at most one open ticket.
-    label = {**filed, "value": permalink.replace("p1700000000000100", "p1700000000000200")}
-    for method, url, body, written in (
-        ("POST", path, {"title": "Slack request", "labels": [filed]}, filed),
-        ("PATCH", f"{path}/{existing.json()['id']}", {"add_labels": [label]}, label),
+    label = {"key": "slack-thread", "value": permalink}
+    for method, url, body in (
+        ("POST", path, {"title": "Slack request", "labels": [label]}),
+        ("PATCH", f"{path}/{existing.json()['id']}", {"add_labels": [label]}),
     ):
         response = await client.request(method, url, json=body)
         if accepted:
             assert response.is_success, response.text
-            assert written in response.json()["labels"]
+            assert label in response.json()["labels"]
         else:
             assert response.status_code == 400, response.text
             assert response.json()["error"]["code"] == "invalid_input"
@@ -2451,32 +2449,6 @@ async def test_ticket_thread_labels_validate_both_writes_against_live_links(
             f"{path}/{existing.json()['id']}", json={"add_labels": [label]}
         )
         assert refused.status_code == 400, refused.text
-
-
-@pytest.mark.asyncio
-async def test_another_projects_open_ticket_never_holds_a_moved_channels_thread(
-    make: Any, db_uri: str
-) -> None:
-    """A thread's open ticket is looked up in the writing project only."""
-    _app, client, project, _ = await make("factory", opted_in=True, people=True)
-    binding = (await _link(client, project, "C0MOVED")).json()["id"]
-    thread = {
-        "key": "slack-thread",
-        "value": "https://slack.com/archives/C0MOVED/p1700000000000100",
-    }
-    first = await client.post(
-        f"/v1/projects/{project}/tickets", json={"title": "First", "labels": [thread]}
-    )
-    assert first.is_success, first.text
-    # The channel moves to another project, where the first project's open ticket isn't seen.
-    assert (await client.delete(f"{_links(project)}/{binding}")).is_success
-    other = await _project(client, db_uri)
-    assert (await _link(client, other, "C0MOVED")).is_success
-    path = f"/v1/projects/{other}/tickets"
-    moved = await client.post(path, json={"title": "Second", "labels": [thread]})
-    assert moved.is_success, moved.text
-    again = await client.post(path, json={"title": "Third", "labels": [thread]})
-    assert again.status_code == 409 and moved.json()["id"] in again.text, again.text
 
 
 @pytest.mark.asyncio

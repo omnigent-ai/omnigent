@@ -224,8 +224,10 @@ alone grants nothing; apply it only where the project's rules mention it.
 
 When you file or reuse a ticket for a Slack request, set its `slack-thread` label to
 the request's thread permalink only if it has no such label. Keep an existing label
-unchanged. A thread has at most one open ticket: a follow-up in a thread that has one
-updates that ticket, and a question there gets its answer in the thread, not a ticket.
+unchanged. File one ticket per distinct issue, even when one message raises several or
+the thread already has an open ticket. A message that adds detail to a filed issue updates
+only that issue's ticket; find the thread's tickets by their `slack-thread` labels in
+`omnigent_factory__ticket_list`. Answer a question in its thread without filing a ticket.
 If the new request came from a different thread, reply once in that new
 thread with a link to the ticket and its original thread, saying the request is tracked
 on that ticket and updates will appear in the original thread. This direct reply needs
