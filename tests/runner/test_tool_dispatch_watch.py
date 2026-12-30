@@ -493,7 +493,10 @@ async def test_watch_cleans_up_descendants_on_normal_exit_and_cancel(
         f'{sys.executable} -c "'
         f"import subprocess, sys; from pathlib import Path; "
         f"grand = subprocess.Popen([sys.executable, '-c', {grand_code!r}]); "
-        f'Path({str(grand_pid_file)!r}).write_text(str(grand.pid))"'
+        # Written aside, then moved, so the test never reads it empty.
+        f"next_file = Path({str(grand_pid_file.with_suffix('.next'))!r}); "
+        f"next_file.write_text(str(grand.pid)); "
+        f'next_file.replace({str(grand_pid_file)!r})"'
     )
 
     inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
