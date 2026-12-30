@@ -1103,6 +1103,48 @@ describe("NewChatLandingScreen project prefill", () => {
     );
   }
 
+  it("names the project's default custom agent ahead of its harness model", async () => {
+    setCodexAgentAndModels(["low", "medium", "high"]);
+    vi.mocked(useAvailableAgents).mockReturnValue({
+      data: [
+        agent(),
+        agent({
+          id: CODEX_AGENT_ID,
+          name: "codex-native-ui",
+          display_name: "Codex",
+          harness: "codex-native",
+        }),
+        agent({
+          id: "ag_reviewer",
+          name: "reviewer",
+          display_name: "Reviewer",
+          harness: "codex-native",
+          builtin: false,
+        }),
+      ],
+    } as ReturnType<typeof useAvailableAgents>);
+    setProjectConfig({ host_id: "host_1", agent_id: "ag_reviewer", model: "gpt-5.5" });
+    renderLanding();
+
+    const picker = screen.getByTestId("new-chat-landing-agent-select");
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-name-value")).toHaveTextContent("Reviewer"),
+    );
+    expect(screen.getByTestId("new-chat-landing-agent-model-value")).toHaveTextContent("GPT-5.5");
+    fireEvent.focus(picker);
+    const tooltip = await screen.findByTestId("new-chat-landing-agent-tooltip");
+    expect(tooltip).toHaveTextContent("Agent: Reviewer");
+    expect(tooltip).toHaveTextContent("Harness: Codex");
+    fireEvent.blur(picker);
+
+    // The bare Codex harness is still shown by its glyph and model alone.
+    selectAgent(CODEX_AGENT_ID);
+    await waitFor(() =>
+      expect(screen.queryByTestId("new-chat-landing-agent-name-value")).not.toBeInTheDocument(),
+    );
+    expect(picker).toHaveAccessibleName(/^Codex, /);
+  });
+
   async function waitForClaudeAgent(): Promise<void> {
     await waitFor(() =>
       expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(

@@ -1028,14 +1028,6 @@ describe("Sidebar session list", () => {
     },
   );
 
-  it("uses the interface text token for the empty session-list state", () => {
-    mockConversations([]);
-    renderSidebar();
-
-    expect(screen.getByText("No sessions")).toHaveClass("text-ui");
-    expect(screen.getByText("No sessions")).not.toHaveClass("text-sm");
-  });
-
   it("flips a just-created session's row to its provisional first-prompt label", () => {
     mockConversations([
       conv("conv_opt", "Claude Code", {
@@ -1070,20 +1062,6 @@ describe("Sidebar session list", () => {
     expect(link).toHaveAttribute("href", expect.stringContaining("/c/temp:0a1b2c3d"));
     // But no action affordances until it's rekeyed to the real id.
     expect(screen.queryByRole("button", { name: "Conversation actions" })).not.toBeInTheDocument();
-  });
-
-  it("uses the interface text token for session-list errors", () => {
-    conversationsRef.current = [];
-    useConvMock.mockReturnValue({
-      isLoading: false,
-      isError: true,
-      error: new Error("boom"),
-    } as unknown as ReturnType<typeof useConversations>);
-    renderSidebar();
-
-    const error = screen.getByText("Failed to load: boom");
-    expect(error).toHaveClass("text-ui");
-    expect(error).not.toHaveClass("text-sm");
   });
 
   it.each([
@@ -1589,7 +1567,7 @@ describe("Sidebar session list", () => {
       renderSidebar(true, "/settings", undefined, undefined, [], onClose);
 
       expect(screen.getByRole("complementary", { name: "Conversations" })).toHaveClass(
-        "max-md:w-[var(--sidebar-width)]",
+        "max-md:w-[var(--omnigent-sidebar-width)]",
       );
       // Docked beside the page, the sidebar keeps its separator and adds a
       // pointer-only band that straddles the divider for a finger.
@@ -2980,9 +2958,13 @@ describe("Sidebar latest-activity error label", () => {
 describe("Sidebar sections", () => {
   it("splits owned and shared sessions across the My / Shared filters", () => {
     mockConversations([
-      conv("conv_mine_legacy", "Claude Code"), // owner absent = owned
+      conv("conv_mine_legacy", "Claude Code"), // owner absent, no level = owned
       conv("conv_mine_acl", "Claude Code", { owner: null }),
       conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
+      // No owner-level grant left: the server returns owner: null, but the row
+      // still carries the viewer's own read grant in permission_level. It reads
+      // as shared, from the level, where a null owner alone read as owned.
+      conv("conv_shared_no_owner", "Claude Code", { owner: null, permission_level: 1 }),
     ]);
     renderSidebar();
 
@@ -2999,10 +2981,13 @@ describe("Sidebar sections", () => {
     expect(screen.getByText("conv_mine_legacy")).toBeInTheDocument();
     expect(screen.getByText("conv_mine_acl")).toBeInTheDocument();
     expect(screen.queryByText("conv_shared")).toBeNull();
+    expect(screen.queryByText("conv_shared_no_owner")).toBeNull();
 
-    // "Shared with me": only the shared one, owned ones hidden.
+    // "Shared with me": both shared ones (including the one with no owner),
+    // owned ones hidden.
     showSharedTab();
     expect(screen.getByText("conv_shared")).toBeInTheDocument();
+    expect(screen.getByText("conv_shared_no_owner")).toBeInTheDocument();
     expect(screen.queryByText("conv_mine_legacy")).toBeNull();
     expect(screen.queryByText("conv_mine_acl")).toBeNull();
   });

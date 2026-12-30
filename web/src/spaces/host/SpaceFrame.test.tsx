@@ -299,8 +299,7 @@ describe("buildSpaceFrameDocument", () => {
   it("sets a content security policy that lists no network sources", () => {
     expect(SPACE_CONTENT_SECURITY_POLICY).toContain("connect-src 'none'");
     expect(SPACE_CONTENT_SECURITY_POLICY).toContain("default-src 'none'");
-    // Not a directive every browser knows: it would only add a console warning on each load.
-    expect(SPACE_CONTENT_SECURITY_POLICY).not.toContain("webrtc");
+    expect(SPACE_CONTENT_SECURITY_POLICY).toContain("webrtc 'block'");
   });
 });
 
@@ -1353,6 +1352,38 @@ describe("SpaceFrame", () => {
       expect(screen.queryByText("Let this space see your sessions?")).toBeNull();
     });
 
+    it("asks again when a new revision of the viewer's own space wants more access", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ data: [], has_more: false }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+      const owned = { ...APP, owner_id: APP.viewer_id };
+      const first = connectWithSessions({
+        app: owned,
+        content: { capabilities: ["data.read", "sessions.read"] },
+      });
+      first.list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+      await waitFor(() => expect(first.responseFor("r1")).toMatchObject({ ok: true }));
+      first.view.unmount();
+
+      const second = connectWithSessions({
+        app: owned,
+        content: {
+          revision_id: "rev-2",
+          capabilities: ["data.read", "sessions.read", "tickets.read"],
+        },
+      });
+      second.list("r2");
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+    });
+
     it("does not remember Don't allow or Not now: a fresh mount asks again", async () => {
       const fetchMock = vi.fn();
       vi.stubGlobal("fetch", fetchMock);
@@ -1697,6 +1728,52 @@ describe("SpaceFrame", () => {
         ]),
       );
     });
+
+    it.each([
+      ["Escape", () => fireEvent.keyDown(document.activeElement as Element, { key: "Escape" })],
+      [
+        "Close",
+        () => {
+          const close = screen.getByRole("button", { name: "Close" });
+          fireEvent.pointerDown(close);
+          fireEvent.click(close);
+        },
+      ],
+    ])(
+      "does not count the focus that returns to the frame after %s as a new gesture",
+      async (_, close) => {
+        const { frame, call, responseFor, allow, show } = connectWithPendingInput({
+          local: { sess_1: 1 },
+          server: { sess_1: 1 },
+        });
+        await allow("p1");
+        await show("s1", "sess_1");
+        await screen.findByTestId("space-pending-input-popover");
+        // Past the one-second spacing of calls, so only the returned focus can refuse the next one.
+        await act(async () => {
+          await new Promise((resolve) => {
+            setTimeout(resolve, 1_050);
+          });
+        });
+        close();
+        await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+
+        // Closing the sheet put focus back in the frame, and the page still has the first click's
+        // activation.
+        expect(document.activeElement).toBe(frame);
+        expect(navigator.userActivation.isActive).toBe(true);
+        call("s2", "sessions.v1.showPendingInput", {
+          sessionId: "sess_1",
+          rect: { x: 10, y: 10, width: 40, height: 20 },
+        });
+
+        await waitFor(() => expect(responseFor("s2")).toBeDefined());
+        expect(responseFor("s2")).toMatchObject({
+          ok: false,
+          error: { code: "PERMISSION_DENIED" },
+        });
+      },
+    );
 
     it("doesn't ask for focus back when focus moves out of the space during the settling delay", async () => {
       const { eventsOf, allow, show } = connectWithPendingInput({
@@ -3222,6 +3299,7 @@ describe("ticket read consent", () => {
       projectId: "project-remembered",
       revisionId: CONTENT.revision_id,
       ownsSpace: false,
+      capabilities: [],
     });
     const { list, responseFor } = connectTickets({ project: null });
 
@@ -3338,6 +3416,7 @@ describe("ticket read consent", () => {
         projectId: "project-3",
         revisionId: CONTENT.revision_id,
         ownsSpace: false,
+        capabilities: [],
       }),
     ).toBe(false);
   });
@@ -3364,6 +3443,7 @@ describe("ticket read consent", () => {
       projectId: "project-2",
       revisionId: CONTENT.revision_id,
       ownsSpace: false,
+      capabilities: [],
     });
     ticketRead.mockRejectedValueOnce(new ApiError("Project not found", 404, null));
     const { list, responseFor } = connectTickets({ project: null });
@@ -3387,6 +3467,7 @@ describe("ticket read consent", () => {
       projectId: "project-3",
       revisionId: CONTENT.revision_id,
       ownsSpace: false,
+      capabilities: [],
     });
     // Its panel is closed: the space still runs, but is not on screen.
     const { list, responseFor } = connectTickets({ project: null, active: false });
