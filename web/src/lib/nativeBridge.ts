@@ -174,7 +174,7 @@ interface NativeShellApi {
    * then falls back to that shell's own selection chrome (the floating pill on
    * older iOS shells).
    */
-  getServerPicker?: () => Promise<ServerPickerInfo | null>;
+  getServerPicker?: (request?: ServerPickerRequest) => Promise<ServerPickerInfo | null>;
   /** Re-point this window/shell to a server URL returned by the picker. */
   switchServer?: (url: string) => Promise<void>;
   /** Sign the window's server out. Absent on shells that predate it. */
@@ -817,8 +817,8 @@ export interface ServerPickerInfo {
   /** Origin this window is connected to, e.g. `"http://localhost:8000"`. */
   currentOrigin: string;
   /**
-   * The server URL the user picked when sign-in moved to `currentOrigin`'s host
-   * (it may carry a workspace `?o=` selector), else null. Absent on older shells.
+   * The server URL the user picked, which may carry a workspace `?o=` selector or
+   * name another host when sign-in moved to `currentOrigin`'s. Absent on older shells.
    */
   currentServer?: string | null;
   /** Recent URL → the server URL the user picked for it, for display. Absent on older shells. */
@@ -835,6 +835,8 @@ export interface ServerPickerInfo {
    * sign-in) and can sign it out. Absent on older shells.
    */
   canSignOut?: boolean;
+  /** Whether the picker offers "Reload" (Android, which has no other reload). */
+  offersReload?: boolean;
   /**
    * Names servers gave themselves in their manifest, origin → name. Display
    * only (a server can call itself anything), so show the host alongside.
@@ -850,6 +852,12 @@ export interface ServerPickerInfo {
    * pre-manifest baseline so callers never handle `undefined`.
    */
   serverManifest?: ServerManifest;
+}
+
+/** What this page's picker renders, so a shell knows which of its own controls to keep. */
+export interface ServerPickerRequest {
+  /** The picker shows "Reload" when the shell offers it. Older pages omit it. */
+  rendersReload?: boolean;
 }
 
 /**
@@ -1701,7 +1709,7 @@ export async function getServerPicker(): Promise<ServerPickerInfo | null> {
   const native = nativeApi();
   if (!native?.getServerPicker) return null;
   try {
-    return await native.getServerPicker();
+    return await native.getServerPicker({ rendersReload: true });
   } catch (err) {
     console.warn("[nativeBridge] native getServerPicker failed:", err);
     return null;

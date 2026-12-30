@@ -6,7 +6,7 @@ import { useScheduledTasks } from "@/hooks/useScheduledTasks";
 import { automationPagePath } from "@/lib/automationFromSession";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Link } from "@/lib/routing";
-import type { ScheduledTask } from "@/lib/scheduledTasksApi";
+import { lastRunSkippedForOfflineHost, type ScheduledTask } from "@/lib/scheduledTasksApi";
 import { describeSchedule, formatNextRunAt, formatRunTimestamp } from "@/lib/scheduleText";
 import { describeOmnigentEventTrigger } from "@/lib/omnigentEventTriggers";
 import { cn } from "@/lib/utils";
@@ -54,6 +54,7 @@ function WorkflowAutomationRow({ automation, now }: { automation: ScheduledTask;
   const info = useServerInfo();
   const paused = automation.state === "paused";
   const failed = automation.lastRunStatus === "failed";
+  const hostOffline = lastRunSkippedForOfflineHost(automation);
   // As on the Automations page, a trigger runs when new items match, not on a schedule.
   const triggerMode = automation.sessionMode === "continue" && isTriggerPrompt(automation.prompt);
   const nextRun =
@@ -78,6 +79,15 @@ function WorkflowAutomationRow({ automation, now }: { automation: ScheduledTask;
             >
               {automation.name}
             </Link>
+            {hostOffline && (
+              <span
+                data-testid="workflow-automation-host-offline"
+                title="The last run was skipped because the host was offline"
+                className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+              >
+                Host offline
+              </span>
+            )}
             {paused && (
               <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
                 Paused

@@ -1,3 +1,5 @@
+// Guards space session controls and pending prompt submissions.
+
 import { type ReactElement, type ReactNode, useState } from "react";
 import {
   act,
@@ -576,7 +578,7 @@ describe("SpaceOpenSessionButton", () => {
           },
         ],
       } as never);
-      vi.mocked(sessionsApi.approve).mockResolvedValue(undefined as never);
+      vi.mocked(sessionsApi.approve).mockResolvedValue({ queued: false });
       listSession({ id: "conv_wait", status: "running", pending_elicitations_count: 1 });
       renderButton({ sessionId: "conv_wait" });
 
@@ -785,7 +787,7 @@ describe("SpaceOpenSessionButton", () => {
           },
         ],
       } as never);
-      vi.mocked(sessionsApi.approve).mockResolvedValue(undefined as never);
+      vi.mocked(sessionsApi.approve).mockResolvedValue({ queued: false });
       listSession({ id: "conv_keys", status: "running", pending_elicitations_count: 1 });
       renderButton({ sessionId: "conv_keys" });
 
