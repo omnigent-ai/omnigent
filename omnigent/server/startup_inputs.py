@@ -874,10 +874,6 @@ class ManagedStartupInputs:
         item = _build_new_item(event, PENDING_INPUT_RESPONSE_ID, created_by=user_id).model_copy(
             update={"stable_id": input_id, "status": "in_progress"}
         )
-        if isinstance(item.data, MessageData) and not (
-            user_authored or headers.get(ORCHESTRATION_SOURCE_HEADER)
-        ):
-            item.data = item.data.model_copy(update={"user_authored": False})
         scheduled_run = current_scheduled_run()
         if sender_class is None:
             if automatic is not None or scheduled_run is not None or factory_delivery:

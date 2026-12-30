@@ -54,6 +54,7 @@ from omnigent.server.startup_inputs import (
     restore_pending_inputs,
     wake_startup_worker,
 )
+from omnigent.session_recovery import RECOVERY_PROMPT, SessionRecovery
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import MAX_PENDING_INPUTS, PENDING_INPUT_RESPONSE_ID
@@ -242,10 +243,13 @@ async def test_busy_session_refuses_messages_over_sender_cap(
     )
 
 
-async def test_internal_automatic_input_does_not_use_the_peer_cap(teardown_env: _Env) -> None:
+@pytest.mark.parametrize("recovery_notice", [False, True], ids=["plain", "recovery-notice"])
+async def test_internal_automatic_input_does_not_use_the_peer_cap(
+    teardown_env: _Env, recovery_notice: bool
+) -> None:
     env = teardown_env
     env.app.state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+        {"OMNIGENT_FEATURES": "saved_message_delivery,-factory"}
     )
     session_id = env.conv_store.create_conversation(labels={STARTUP_LABEL: "pending"}).id
     seed_saved_inputs(
@@ -267,15 +271,32 @@ async def test_internal_automatic_input_does_not_use_the_peer_cap(teardown_env: 
             for _ in range(50)
         ],
     )
+    if recovery_notice:
+        state = SessionRecovery(
+            "a" * 32, "runner", 100, phase="dispatching", attempts=1, attempt_id="attempt"
+        )
+        assert env.conv_store.replace_session_recovery(session_id, None, state)
+    event = SessionEventInput(
+        type="message",
+        data={
+            **_INPUT["data"],
+            "content": [
+                {"type": "input_text", "text": RECOVERY_PROMPT if recovery_notice else _TEXT}
+            ],
+        },
+    )
     saved = await env.app.state.startup_inputs.enqueue(
         session_id,
-        SessionEventInput(**_INPUT),
+        event,
         user_id="person@example.com",
         headers=Headers(),
         first=False,
         user_authored=False,
     )
-    assert not saved.data.user_authored
+    assert (saved.data.user_authored, saved.data.is_meta) == (True, False)
+    assert env.conv_store.get_session_recovery(session_id) is None
+    assert saved.data.startup_options.sender_class == "automatic"
+    assert saved.data.startup_options.user_authored is False
     assert len(env.conv_store.list_pending_inputs(session_id)) == 51
 
 
