@@ -174,28 +174,40 @@ def test_saved_admission_keeps_main_statement_count(
 ) -> None:
     monkeypatch.setattr("time.time", lambda: 1_800_000_000.0)
     store = conversation_store
-    store.saved_message_delivery_enabled = lambda: True
-    conv = store.create_conversation(labels={STARTUP_LABEL: "pending"})
-    seed_saved_inputs(store, conv.id, [_message(sender_class, index) for index in range(count)])
-    with recorded_statements(engines=[store._conv_engine]) as statements:
-        store.append(conv.id, [_message(sender_class)])
-    data_statements = [
-        sql
-        for sql in statements
-        if sql.lstrip().upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE"))
-    ]
-    assert len(data_statements) == 11, data_statements
+    counts = []
+    for enabled in (False, True):
+        store.saved_message_delivery_enabled = lambda enabled=enabled: enabled
+        conv = store.create_conversation(labels={STARTUP_LABEL: "pending"})
+        seed_saved_inputs(
+            store, conv.id, [_message(sender_class, index) for index in range(count)]
+        )
+        with recorded_statements(engines=[store._conv_engine]) as statements:
+            store.append(conv.id, [_message(sender_class)])
+        counts.append(
+            len(
+                [
+                    sql
+                    for sql in statements
+                    if sql.lstrip().upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE"))
+                ]
+            )
+        )
+    # Admission adds one startup-label read and three bounded waiting-status reads.
+    assert counts[1] == counts[0] + 4, counts
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["snapshot", "enqueue"])
 @pytest.mark.parametrize("sender_class,cap", [("person", 20), ("agent", 50)])
-def test_saved_admission_includes_native_inputs_once(
-    conversation_store: SqlAlchemyConversationStore, sender_class: str, cap: int
+async def test_saved_admission_includes_native_inputs_once(
+    conversation_store: SqlAlchemyConversationStore, sender_class: str, cap: int, path: str
 ) -> None:
     store = conversation_store
     store.saved_message_delivery_enabled = lambda: True
     conv = store.create_conversation(labels={STARTUP_LABEL: "pending"})
     existing = [_message(sender_class) for _ in range(cap)]
     saved = seed_saved_inputs(store, conv.id, existing[: cap // 2])
+    inputs = ManagedStartupInputs(store, HostRegistry())
     try:
         for item in existing:
             pending_inputs.record(
@@ -207,14 +219,29 @@ def test_saved_admission_includes_native_inputs_once(
             )
         before = pending_inputs.snapshot_for(conv.id)
         incoming = _message(sender_class)
+        snapshot = pending_inputs.snapshot_waiting(conv.id)
+        if path == "snapshot":
+            pending_inputs.reset_for_tests()
         with pytest.raises(OmnigentError) as refusal:
-            store.append(conv.id, [incoming])
+            if path == "snapshot":
+                store.append(conv.id, [incoming], pending_native_inputs=snapshot)
+            else:
+                await inputs.enqueue(
+                    conv.id,
+                    SessionEventInput(type="message", data=incoming.data.model_dump()),
+                    user_id=incoming.created_by,
+                    headers=Headers(),
+                    first=False,
+                    user_authored=sender_class == "person",
+                    sender_class=sender_class,
+                )
         assert refusal.value.fields["queued"] == cap
         assert store.list_pending_inputs(conv.id) == saved
         assert store.get_item(conv.id, incoming.stable_id) is None
-        assert pending_inputs.snapshot_for(conv.id) == before
+        assert pending_inputs.snapshot_for(conv.id) == ([] if path == "snapshot" else before)
     finally:
         pending_inputs.reset_for_tests()
+        await inputs.shutdown()
 
 
 @pytest.mark.asyncio

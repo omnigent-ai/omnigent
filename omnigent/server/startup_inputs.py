@@ -907,6 +907,12 @@ class ManagedStartupInputs:
                 )
             }
         )
+        delivery_enabled = self.conversations.saved_message_delivery_enabled
+        native_waiting = (
+            pending_inputs.snapshot_waiting(session_id)
+            if delivery_enabled is not None and delivery_enabled()
+            else ()
+        )
         append = partial(
             self.conversations.append,
             session_id,
@@ -914,6 +920,7 @@ class ManagedStartupInputs:
             **({"label_change": LabelChange(STARTUP_LABEL, lambda _: "pending")} if first else {}),
             **({"delivery_claim": delivery_claim} if delivery_claim is not None else {}),
             **({"pending_input_busy": True} if busy else {}),
+            **({"pending_native_inputs": native_waiting} if native_waiting else {}),
         )
         if factory_level_cap is None:
             saved = await to_thread_joined(append)

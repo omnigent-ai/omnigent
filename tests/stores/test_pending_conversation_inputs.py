@@ -1227,6 +1227,8 @@ def test_retry_plan_avoids_transcript_history(db_uri):
         assert store.retry_pending_inputs(conversation.id) == 1
     finally:
         event.remove(store._conv_engine, "before_cursor_execute", capture)
+    # The final read loads the failed row; waiting counts need only IDs.
+    assert all("conversation_items.data" not in statement for statement, _ in statements[:-1])
     with store._conv_engine.connect() as connection:
         if dialect == "postgresql":
             connection.exec_driver_sql("ANALYZE conversation_items")

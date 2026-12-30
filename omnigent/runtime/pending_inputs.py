@@ -120,13 +120,13 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities.conversation import message_label
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 from omnigent.native.input_diagnostics import input_attributes, log_input_event
-from omnigent.runtime.queue_limits import InputClass, WaitingInputs
+from omnigent.runtime.queue_limits import InputClass, WaitingInput, WaitingInputs
 
 # Active pending work expires after ten minutes. Forwarded shell correlation
 # survives that lease under the per-conversation cap for delayed mirrors.
 _TTL_S: float = 600.0
 
-# Eviction ceiling for automatic/interrupted entries, and the drain's batch
+# Eviction ceiling for automatic/inactive entries, and the drain's batch
 # bound. Admitted person and agent inputs keep their slots under sender caps.
 _MAX_ENTRIES_PER_CONVERSATION = 64
 
@@ -499,8 +499,8 @@ def record(
         that was already admitted to the saved queue.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
-    Automatic and interrupted entries retain the legacy eviction ceiling;
-    admitted person and agent messages are kept until consumed or cancelled.
+    Automatic and inactive entries retain the legacy eviction ceiling;
+    admitted active person and agent messages keep their slots.
     """
     with _lock:
         _evict_stale_locked(conversation_id, _now())
@@ -546,17 +546,28 @@ def record(
     return pending_id
 
 
+def _waiting_entries_locked(conversation_id: str, now: float) -> Iterable[WaitingInput]:
+    for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now):
+        if not entry.interrupted:
+            yield WaitingInput(entry.sender_class, entry.created_by, entry.stable_id)
+
+
 def _count_waiting_locked(
     conversation_id: str, now: float, excluding: set[str] | None = None
 ) -> WaitingInputs:
     waiting = WaitingInputs()
-    for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now):
-        if entry.interrupted or (
-            entry.stable_id is not None and entry.stable_id in (excluding or ())
-        ):
-            continue
-        waiting.add(entry.sender_class, entry.created_by)
+    waiting.include_entries(
+        _waiting_entries_locked(conversation_id, now), excluding=excluding or ()
+    )
     return waiting
+
+
+def snapshot_waiting(conversation_id: str) -> tuple[WaitingInput, ...]:
+    """Capture admission metadata on the loop before offloading a saved-input write."""
+    with _lock:
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
+        return tuple(_waiting_entries_locked(conversation_id, now))
 
 
 def count_waiting(conversation_id: str, *, excluding: set[str]) -> WaitingInputs:
@@ -569,7 +580,7 @@ def count_waiting(conversation_id: str, *, excluding: set[str]) -> WaitingInputs
 
 def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> None:
     """
-    Drop eligible old automatic/interrupted entries above the eviction ceiling.
+    Drop old automatic or inactive entries above the eviction ceiling.
 
     Caller must hold :data:`_lock`. Insertion order is age order, so the first
     eligible keys go first; the new entry and entries held by a persist keep
@@ -582,12 +593,16 @@ def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> None:
     excess = len(unheld) - _MAX_ENTRIES_PER_CONVERSATION
     if excess <= 0:
         return
-    # Admitted person and agent messages keep their slots; only automatic
-    # entries retain the legacy eviction ceiling. Never evict the new entry.
+    active = {
+        pending_id
+        for pending_id, entry in _active_entries(entries, _now())
+        if not entry.interrupted
+    }
+    # Active person and agent messages keep their slots. Never evict the new entry.
     candidates = [
         pending_id
         for pending_id in unheld[:-1]
-        if entries[pending_id].sender_class == "automatic" or entries[pending_id].interrupted
+        if entries[pending_id].sender_class == "automatic" or pending_id not in active
     ][:excess]
     for pending_id in candidates:
         entries.pop(pending_id, None)

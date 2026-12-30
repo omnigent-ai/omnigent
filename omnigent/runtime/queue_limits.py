@@ -1,6 +1,6 @@
 """Admission limits shared by saved inputs and the native pending-input index."""
 
-from collections.abc import Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -35,6 +35,15 @@ def input_class(data: Mapping[str, Any]) -> InputClass:
     return "person"
 
 
+@dataclass(frozen=True)
+class WaitingInput:
+    """Immutable native admission metadata captured before a saved-input write."""
+
+    sender_class: InputClass
+    created_by: str | None
+    stable_id: str | None
+
+
 @dataclass
 class WaitingInputs:
     """A breakdown of the same bounded, visible inputs used by queue admission."""
@@ -52,6 +61,13 @@ class WaitingInputs:
             self.by_sender[sender] = self.by_sender.get(sender, 0) + 1
         elif sender_class == "agent":
             self.agents += 1
+
+    def include_entries(
+        self, entries: Iterable[WaitingInput], *, excluding: Collection[str] = ()
+    ) -> None:
+        for entry in entries:
+            if entry.stable_id is None or entry.stable_id not in excluding:
+                self.add(entry.sender_class, entry.created_by)
 
     def check_room(
         self, sender_class: InputClass, sender: str | None, *, busy: bool = False
@@ -77,11 +93,3 @@ class WaitingInputs:
                 code=ErrorCode.CONFLICT,
                 fields={"queue_limit": cap, "queued": count},
             )
-
-    def include(self, other: "WaitingInputs") -> None:
-        self.total += other.total
-        self.people += other.people
-        self.agents += other.agents
-        for sender, count in other.by_sender.items():
-            self.by_sender[sender] = self.by_sender.get(sender, 0) + count
-        self.stable_ids.update(other.stable_ids)

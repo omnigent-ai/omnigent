@@ -933,23 +933,40 @@ def test_stable_id_dedup_scoped_per_conversation() -> None:
     assert id_a != id_b
 
 
-@pytest.mark.parametrize("shell", [False, True])
-def test_record_evicts_the_oldest_entry_beyond_the_per_conversation_cap(shell: bool) -> None:
+@pytest.mark.parametrize("kind", ["automatic", "shell", "failed_shell", "expired_shell"])
+def test_record_evicts_the_oldest_entry_beyond_the_per_conversation_cap(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The queue is bounded: recording past the cap drops the oldest entry."""
+    now = 100.0
+    monkeypatch.setattr(
+        pending_inputs, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now)
+    )
+    shell = kind != "automatic"
+    inactive = kind in {"failed_shell", "expired_shell"}
     cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
     ids = []
     for i in range(cap + 2):
         pid = pending_inputs.record(
-            "conv_a", [_text_block(f"{'!' if shell else ''}m{i}")], sender_class="automatic"
+            "conv_a",
+            [_text_block(f"{'!' if shell else ''}m{i}")],
+            stable_id=f"{i:032x}",
+            sender_class="person" if inactive else "automatic",
         )
         if shell:
             pending_inputs.mark_delivery_stage("conv_a", pid, "forward_accepted")
+        if kind == "failed_shell":
+            pending_inputs.mark_lifecycle("conv_a", f"{i:032x}", stage="native_turn_failed")
+        elif kind == "expired_shell":
+            now += pending_inputs._TTL_S + 1
         ids.append(pid)
 
     snapshot = pending_inputs.snapshot_for("conv_a")
 
-    assert len(snapshot) == cap
-    assert [entry["pending_id"] for entry in snapshot] == ids[2:]
+    assert [entry["pending_id"] for entry in snapshot] == ([] if inactive else ids[2:])
+    assert [
+        pending_inputs.pending_id_for_stable_id("conv_a", f"{i:032x}") for i in range(cap + 2)
+    ] == [None, None, *ids[2:]]
 
 
 def test_held_entries_keep_their_slot_while_the_queue_refills() -> None:

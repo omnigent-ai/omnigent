@@ -124,7 +124,7 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.runtime.queue_limits import WaitingInputs, input_class
+from omnigent.runtime.queue_limits import WaitingInput, WaitingInputs, input_class
 from omnigent.server.feature_flags import bounded_store_reads_enabled
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
@@ -1726,6 +1726,23 @@ def _waiting_input_status_codes(startup_state: str | None) -> list[int]:
 
 
 _PENDING_INPUT_TRANSACTION_ROWS = 101
+
+
+def _count_waiting_input_rows(
+    session: Session, conversation_id: str, startup_state: str | None, *, limit: int
+) -> int:
+    count = 0
+    for status in _waiting_input_status_codes(startup_state):
+        count += len(
+            session.scalars(
+                _pending_input_status_query(
+                    conversation_id, status, limit - count
+                ).with_only_columns(SqlConversationItem.id)
+            ).all()
+        )
+        if count == limit:
+            break
+    return count
 
 
 def _count_waiting_inputs(
@@ -5856,13 +5873,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             label = session.get(
                 SqlConversationLabel, (current_workspace_id(), conversation_id, STARTUP_LABEL)
             )
-            waiting = _count_waiting_inputs(
+            waiting = _count_waiting_input_rows(
                 session,
                 conversation_id,
                 label.value if label is not None else None,
-                decode_data=self._decode_item_data_batch,
                 limit=_PENDING_INPUT_TRANSACTION_ROWS,
-            ).total
+            )
             room = min(MAX_PENDING_INPUTS - waiting, _PENDING_INPUT_TRANSACTION_ROWS - waiting)
             if room <= 0:
                 return 0
@@ -6513,6 +6529,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         label_change: LabelChange | None = None,
         startup_failure_claim: str | None = None,
         pending_input_busy: bool = False,
+        pending_native_inputs: tuple[WaitingInput, ...] = (),
     ) -> list[ConversationItem]:
         """
         Append items to a conversation.
@@ -6526,6 +6543,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param items: List of :class:`NewConversationItem` objects
             to persist.
         :param pending_input_busy: Already-known turn state for queue refusal advice.
+        :param pending_native_inputs: Native admission snapshot captured before offloading.
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
         """
@@ -6914,12 +6932,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         startup_state,
                         decode_data=self._decode_item_data_batch,
                     )
-                    from omnigent.runtime import pending_inputs
-
                     saved_waiting = queued.total
-                    queued.include(
-                        pending_inputs.count_waiting(conversation_id, excluding=queued.stable_ids)
-                    )
+                    queued.include_entries(pending_native_inputs, excluding=queued.stable_ids)
                     for item, values, _ in append_rows:
                         item_id = cast(str, values["id"])
                         if (

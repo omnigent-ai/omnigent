@@ -780,7 +780,9 @@ async def test_get_session_reports_input_dropped_past_the_cap(
     cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
     try:
         for i in range(cap + 3):
-            pending_inputs.record(session_id, [{"type": "input_text", "text": f"m{i}"}])
+            pending_inputs.record(
+                session_id, [{"type": "input_text", "text": f"m{i}"}], sender_class="automatic"
+            )
         resp = await client.get(f"/v1/sessions/{session_id}")
         assert resp.status_code == 200, resp.text
         body = resp.json()
