@@ -1,3 +1,4 @@
+import { memo, useMemo } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { HighlightedText } from "@/components/ui/quick-pick";
 import { Button } from "@/components/ui/button";
@@ -34,7 +35,7 @@ function SearchMatch({ text, query }: { text: string; query: string }) {
   );
 }
 
-function SearchResult({
+const SearchResult = memo(function SearchResult({
   ticket,
   query,
   stage,
@@ -75,7 +76,7 @@ function SearchResult({
       </span>
     </Link>
   );
-}
+});
 
 /** Search results replace the board lanes while a settled query is active. */
 export function FactoryTicketSearchResults({
@@ -106,11 +107,14 @@ export function FactoryTicketSearchResults({
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
   });
-  const stageById = new Map(stages.map((stage) => [stage.id, stage]));
-  const seen = new Set<string>();
-  const results = (search.data?.pages.flatMap((page) => page.data) ?? []).filter(
-    (ticket) => stageById.has(ticket.stage_id) && !seen.has(ticket.id) && seen.add(ticket.id),
-  );
+  const stageById = useMemo(() => new Map(stages.map((stage) => [stage.id, stage])), [stages]);
+  const pages = search.data?.pages;
+  const results = useMemo(() => {
+    const seen = new Set<string>();
+    return (pages?.flatMap((page) => page.data) ?? []).filter(
+      (ticket) => stageById.has(ticket.stage_id) && !seen.has(ticket.id) && seen.add(ticket.id),
+    );
+  }, [pages, stageById]);
   const initialFailure = search.isError && search.data === undefined;
   const status =
     !search.isPending && !initialFailure && serverTotals

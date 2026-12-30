@@ -78,10 +78,12 @@ describe("downloadWorkspaceFile base-path handling", () => {
 
     await downloadWorkspaceFile("sess_abc", "src/main.py");
     await downloadApiFile(content, "notes.txt");
+    await downloadWorkspaceFile("temp:project-file:project:file", "demo.webm");
 
     expect(downloads).toEqual([
       [`/proxy/6767${RAW_URL}`, "main.py"],
       [`/proxy/6767${content}?${SLICE_KEY_PARAM}=project`, "notes.txt"],
+      [`/proxy/6767${content}?${SLICE_KEY_PARAM}=project`, "demo.webm"],
     ]);
     expect(authenticatedFetch).not.toHaveBeenCalled();
   });
@@ -213,5 +215,15 @@ describe("workspaceFileMediaUrl", () => {
     setSessionHost("sess_abc", "host_1");
     markHostKeyless("host_1");
     expect(workspaceFileMediaUrl("sess_abc", "demo.mp4")).toBe(`https://ws.example${MEDIA_URL}`);
+  });
+
+  it("routes a project file's media load by its project, or fetches without a resolver", () => {
+    const id = "temp:project-file:proj_1:file_1";
+
+    expect(workspaceFileMediaUrl(id, "demo.webm")).toBe(
+      "https://ws.example/v1/projects/proj_1/files/file_1/content?omnigent_slice_key=proj_1",
+    );
+    resolveMediaUrl.mockReturnValue(null);
+    expect(workspaceFileMediaUrl(id, "demo.webm")).toBeNull();
   });
 });
