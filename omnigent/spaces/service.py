@@ -2555,11 +2555,7 @@ class SpaceService:
         page = self._comments(space).list("comments", _page_limit(limit, 200), cursor)
         items = [self._comment(app_id, document) for document in page.items]
         if for_agent:
-            names = self._names_of(item["created_by"] for item in items if not item["yours"])
-            items = [
-                {**item, "author": self._authorship(item["created_by"], names, item["yours"])}
-                for item in items
-            ]
+            items = self._with_comment_authors(items)
         answer = {
             "items": [item for item in items if status is None or item["status"] == status],
             "next_cursor": page.next_cursor,
@@ -2607,11 +2603,23 @@ class SpaceService:
         )
         return self._comment(app_id, document)
 
-    def update_comment(self, app_id: str, comment_id: str, body: dict) -> dict:
+    def _with_comment_authors(self, items: list[dict]) -> list[dict]:
+        """*items*, comments as :meth:`_comment` answers them, each with who wrote it
+        (``author``) for an agent. Names are looked up once for all of them."""
+        names = self._names_of(item["created_by"] for item in items if not item["yours"])
+        return [
+            {**item, "author": self._authorship(item["created_by"], names, item["yours"])}
+            for item in items
+        ]
+
+    def update_comment(
+        self, app_id: str, comment_id: str, body: dict, *, for_agent: bool = False
+    ) -> dict:
         """Edits a comment's text (its author only) or marks it draft or addressed;
         ``if_body`` makes the change only while the comment still reads that text (the
         replace below is conditional on the version read, so an edit between the two is
-        refused too)."""
+        refused too). *for_agent* answers the comment as :meth:`list_comments` does for
+        an agent, saying who wrote it."""
         space, permissions = self._resolve(app_id)
         self._require(permissions, "write_data")
         store = self._comments(space)
@@ -2636,12 +2644,16 @@ class SpaceService:
                 raise InvalidInput("status must be draft or addressed")
             value["status"] = body["status"]
         if value == current.value:
-            return self._comment(app_id, current)
-        operation_id = "comment-" + _digest([current.version, value])
-        document = store.replace(
-            "comments", current.id, value, current.version, operation_id, self.viewer.user_id
-        )
-        return self._comment(app_id, document)
+            document = current
+        else:
+            operation_id = "comment-" + _digest([current.version, value])
+            document = store.replace(
+                "comments", current.id, value, current.version, operation_id, self.viewer.user_id
+            )
+        answer = self._comment(app_id, document)
+        if not for_agent:
+            return answer
+        return {**self._with_comment_authors([answer])[0], "authors_note": _AUTHORED_DATA_NOTE}
 
     def delete_comment(self, app_id: str, comment_id: str) -> dict:
         """Its author, or someone who manages the space, can delete a comment."""

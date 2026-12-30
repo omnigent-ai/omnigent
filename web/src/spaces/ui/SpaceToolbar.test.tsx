@@ -1,8 +1,10 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
+import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import { copySpace, getSpaceShelf, pinSpace, renameSpace } from "@/spaces/api/spaceApi";
 import { copyText } from "@/lib/clipboard";
 import {
@@ -11,6 +13,7 @@ import {
   rememberSpaceConsent,
 } from "@/spaces/host/spaceConsentStore";
 import { SpaceActions, SpaceName, SpacePinButton } from "./SpaceToolbar";
+import { spaceKey, updateCachedSpace } from "./spaceQueries";
 import { SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
 import type * as IdentityModule from "@/lib/identity";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
@@ -197,6 +200,47 @@ describe("Share and the ⋯ menu", () => {
     fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
     details = await screen.findByRole("dialog", { name: "Space details" });
     expect(within(details).queryByText("Made from")).toBeNull();
+    expect(transport.fetch).not.toHaveBeenCalled();
+  });
+
+  it("still shows where a space was made from after it is renamed", async () => {
+    const origin = {
+      template_id: "t1",
+      revision_id: "r1",
+      template_name: "Course planner",
+      publisher_name: "Ada",
+    };
+    const appQueries = () =>
+      new QueryClient({ defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } } });
+    // A rename's answer, like a list's, has no origin; cached fresh, it is still read again.
+    const renamed = spaceFixture({ id: "made", name: "Renamed course" });
+    transport.fetch.mockImplementation(async () => Response.json({ ...renamed, origin }));
+    let queryClient = appQueries();
+    updateCachedSpace(queryClient, renamed);
+    const first = renderWithSpaces(
+      <SpaceActions space={renamed} onDeleted={vi.fn()} shareInMenu={false} />,
+      { queryClient },
+    );
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
+    let details = await screen.findByRole("dialog", { name: "Space details" });
+    expect(await within(details).findByText("Course planner, published by Ada")).toBeVisible();
+    expect(transport.fetch).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    // An origin already read survives the rename's answer, so nothing more is asked.
+    transport.fetch.mockClear();
+    queryClient = appQueries();
+    queryClient.setQueryData(spaceKey("made"), { ...renamed, name: "My course", origin });
+    updateCachedSpace(queryClient, renamed);
+    expect(queryClient.getQueryData(spaceKey("made"))).toEqual({ ...renamed, origin });
+    renderWithSpaces(<SpaceActions space={renamed} onDeleted={vi.fn()} shareInMenu={false} />, {
+      queryClient,
+    });
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
+    details = await screen.findByRole("dialog", { name: "Space details" });
+    expect(within(details).getByText("Course planner, published by Ada")).toBeVisible();
     expect(transport.fetch).not.toHaveBeenCalled();
   });
 

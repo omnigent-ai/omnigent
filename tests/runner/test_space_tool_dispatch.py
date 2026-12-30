@@ -288,6 +288,12 @@ async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
         status="addressed",
     )
     assert addressed["status"] == "addressed"
+    assert addressed["author"] == {"you": True} and addressed["authors_note"]
+    reopened = await server.patch(
+        f"/v1/spaces/{space_id}/comments/{comment.json()['id']}", json={"status": "draft"}
+    )
+    assert reopened.json()["status"] == "draft"
+    assert "author" not in reopened.json() and "authors_note" not in reopened.json()
     listed_spaces = await _call(server, "sys_space_list")
     assert [item["name"] for item in listed_spaces["items"]] == ["Launch board"]
     got = await _call(server, "sys_space_get", space_id=space_id)

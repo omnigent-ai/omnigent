@@ -2600,7 +2600,9 @@ def create_spaces_router(
         return _json(
             await run(
                 request,
-                lambda service: service.update_comment(app_id, comment_id, body),
+                lambda service: service.update_comment(
+                    app_id, comment_id, body, for_agent=request_from_agent(request)
+                ),
                 maintaining_home=True,
             )
         )

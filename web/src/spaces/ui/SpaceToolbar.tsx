@@ -335,9 +335,12 @@ function SpaceDetailsDialog({
   onOpenChange: (open: boolean) => void;
   onCloseAutoFocus?: (event: Event) => void;
 }) {
-  // Lists carry no origin, so the single space is read once the details open; until then, or if
-  // that fails, the dialog simply has no "Made from" row.
-  const fetched = useSpace(open && space.origin === undefined ? space.id : null);
+  // Lists carry no origin, so the single space is read once the details open, unless a cached
+  // copy already has it (one cached from a rename's answer doesn't); until then, or if that
+  // fails, the dialog simply has no "Made from" row.
+  const fetched = useSpace(open && space.origin === undefined ? space.id : null, {
+    withOrigin: true,
+  });
   const origin = space.origin !== undefined ? space.origin : fetched.data?.origin;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

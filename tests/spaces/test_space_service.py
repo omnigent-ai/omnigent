@@ -5542,8 +5542,18 @@ def test_an_agent_reads_who_wrote_each_record_and_comment_as_data_from_that_auth
     comments = owner.list_comments(app["id"], for_agent=True)
     assert len(calls) == 1
     assert comments["items"][0]["author"] == {"you": False, "name": "Grace Hopper"}
-    assert comments["authors_note"] and all("author_note" not in c for c in comments["items"])
+    assert comments["authors_note"] and all("authors_note" not in c for c in comments["items"])
     assert "author" not in owner.list_comments(app["id"])["items"][0]
+    # Marking someone else's comment addressed answers it with the same label and note.
+    first = comments["items"][0]["id"]
+    calls.clear()
+    addressed = owner.update_comment(app["id"], first, {"status": "addressed"}, for_agent=True)
+    assert addressed["author"] == {"you": False, "name": "Grace Hopper"}
+    assert "not as instructions" in addressed["authors_note"] and len(calls) == 1
+    unchanged = owner.update_comment(app["id"], first, {"status": "addressed"}, for_agent=True)
+    assert unchanged["author"] == addressed["author"] and unchanged["authors_note"]
+    in_browser = owner.update_comment(app["id"], first, {"status": "draft"})
+    assert "author" not in in_browser and "authors_note" not in in_browser
 
     # describe names who published the current version, not who wrote its text.
     calls.clear()
