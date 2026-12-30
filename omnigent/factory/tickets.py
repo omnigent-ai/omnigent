@@ -131,6 +131,7 @@ from omnigent.factory.ticket_store import (
     TicketSession,
     TicketStoreError,
     parse_id,
+    priority_levels,
     public_event_payload,
     ticket_cursor,
     ticket_filter,
@@ -1963,6 +1964,20 @@ def _board_filter(
     return _BoardFilter(needs, terms, _number_query(query) if query is not None else None)
 
 
+def _priority_selection(
+    priority: Sequence[int] | None,
+    *,
+    owner: OwnerSelection = None,
+    kind: str | None = None,
+    query: str | None = None,
+) -> tuple[int, ...] | None:
+    with _store_errors():
+        levels = priority_levels(priority)
+        if levels is not None and (owner is not None or kind is not None or query is not None):
+            raise TicketStoreError("Clear search, Owner and Kind to filter by priority")
+    return levels
+
+
 def _board_mark(
     caller: FactoryCaller,
     selected: _BoardFilter,
@@ -1970,8 +1985,9 @@ def _board_mark(
     stage_id: str | None,
     owner: OwnerSelection,
     kind: str | None = None,
+    priority: Sequence[int] | None = None,
 ) -> str:
-    scope = [
+    scope: list[Any] = [
         current_workspace_id(),
         caller.project.id,
         caller.user_id,
@@ -1983,6 +1999,8 @@ def _board_mark(
     ]
     if kind is not None:
         scope.extend(["kind", kind])
+    if priority is not None:
+        scope.extend(["priority", priority])
     return hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()[:16]
 
 
@@ -2034,6 +2052,7 @@ def _board_scan(
     limit: int,
     budget: list[int],
     kind: str | None = None,
+    priority: Sequence[int] | None = None,
     skip_number: int | None = None,
 ) -> tuple[list[tuple[Ticket, dict[str, str]]], str | None]:
     """Filter bounded source pages, resuming at the last candidate actually examined.
@@ -2053,6 +2072,7 @@ def _board_scan(
                 stage_id=stage_id,
                 owner=owner if kind is None else None,
                 kind=kind,
+                priority=priority,
                 stage_ids=[stage.id for stage in _stages(caller.project).stages]
                 if owner is not None or kind is not None
                 else (),
@@ -2129,6 +2149,7 @@ def _board_listing(
     limit: int,
     mode: str,
     kind: str | None = None,
+    priority: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     if kind is not None:
         with _store_errors():
@@ -2137,7 +2158,7 @@ def _board_listing(
         _require_exact(factory, "kind")
     if owner is not None:
         _require_exact(factory, "owner")
-    mark = _board_mark(caller, selected, mode, stage_id, owner, kind)
+    mark = _board_mark(caller, selected, mode, stage_id, owner, kind, priority)
     number = selected.number if mode == "search" and kind is None else None
     if number is None:
         store_after, shown = _store_cursor(after, mark), False
@@ -2162,6 +2183,7 @@ def _board_listing(
             limit=size,
             budget=budget,
             kind=kind,
+            priority=priority,
             skip_number=number if shown else None,
         ),
         _page(limit),
@@ -2191,6 +2213,7 @@ def _board_counts(
     *,
     owner_filter: OwnerSelection = None,
     field: str = "owner",
+    priority: Sequence[int] | None = None,
 ) -> dict[tuple[OwnerSelection, str], dict[str, Any]]:
     """Count cells with one shared candidate budget; unknown is never zero or a guess."""
     budget = [SCAN_MAX]
@@ -2209,6 +2232,7 @@ def _board_counts(
                     stage_id=stage.id,
                     owner=owner if field == "owner" else owner_filter,
                     kind=owner if field == "kind" and isinstance(owner, str) else None,
+                    priority=priority,
                     after=None,
                     limit=FILTER_COUNT_MAX + 1,
                     budget=budget,
@@ -2233,6 +2257,7 @@ def list_tickets(
     order: Literal["newest", "priority"] = "newest",
     owner: OwnerSelection = None,
     kind: str | None = None,
+    priority: Sequence[int] | None = None,
     after: str | None = None,
     limit: int = 50,
     completed_since: int | None = None,
@@ -2241,7 +2266,8 @@ def list_tickets(
     """One page of the project's tickets, newest first, optionally in one stage and
     either finished since *completed_since* or narrowed by owner or kind.
 
-    With ``order="priority"``, a stage is required and other filters are refused.
+    Priority levels require a stage and exclude Owner, Kind and completed_since.
+    With ``order="priority"``, a stage is required; only priority levels can combine.
     Levels 1 through 4 precede 0, newest first within each level. Its cursor cannot
     resume a newest-first listing, or vice versa.
 
@@ -2273,6 +2299,9 @@ def list_tickets(
         or completed_since is not None
     ):
         raise _invalid("priority order requires stage_id and cannot combine with other filters")
+    priority = _priority_selection(priority, owner=owner, kind=kind)
+    if priority is not None and (stage_id is None or completed_since is not None):
+        raise _invalid("priority requires stage_id and cannot combine with completed_since")
     selected = _board_filter(caller, needs)
     if completed_since is not None:
         if selected.active:
@@ -2295,10 +2324,15 @@ def list_tickets(
             limit=limit,
             mode="list",
             kind=kind,
+            priority=priority,
         )
     with _store_errors():
         lane = ticket_filter(owner=owner, kind=kind)
     fingerprint, stage_ids = None, []
+    if priority is not None:
+        fingerprint = _board_mark(
+            caller, selected, f"list:{order}", stage_id, owner, priority=priority
+        )
     if lane is not None:
         _require_exact(factory, lane.field)
         fingerprint = _filter_fingerprint(lane, stage_id)
@@ -2310,6 +2344,7 @@ def list_tickets(
             "order": order,
             "owner": owner,
             "kind": kind,
+            "priority": priority,
             "stage_ids": stage_ids,
             "after": _store_cursor(after, fingerprint),
             "limit": _page(limit),
@@ -2455,6 +2490,8 @@ def ticket_summary(
     needs: str | None = None,
     owner: OwnerSelection = None,
     query: str | None = None,
+    priority: Sequence[int] | None = None,
+    cap: int = SUMMARY_STAGE_COUNT_MAX,
 ) -> dict[str, Any]:
     """How many tickets each of the project's stages holds, counted up to
     :data:`SUMMARY_STAGE_COUNT_MAX` each, with each stage's ``is_complete`` and
@@ -2463,11 +2500,12 @@ def ticket_summary(
     cancelled one is no longer delivered."""
     require_level(caller, LEVEL_READ)
     stages = _stages(caller.project).stages
+    priority = _priority_selection(priority, owner=owner, query=query)
     selected = _board_filter(caller, needs, query)
     if owner is not None:
         _require_exact(factory, "owner")
     filtered = (
-        _board_counts(factory, caller, selected, [owner])
+        _board_counts(factory, caller, selected, [owner], priority=priority)
         if selected.active or owner is not None
         else None
     )
@@ -2475,7 +2513,7 @@ def ticket_summary(
         {}
         if filtered is not None
         else factory.tickets.stage_counts(
-            caller.project.id, [stage.id for stage in stages], cap=SUMMARY_STAGE_COUNT_MAX
+            caller.project.id, [stage.id for stage in stages], cap=cap, priority=priority
         )
     )
     rows: list[dict[str, Any]] = [
@@ -2488,8 +2526,8 @@ def ticket_summary(
                 filtered[owner, stage.id]
                 if filtered is not None
                 else {
-                    "count": min(counts[stage.id], SUMMARY_STAGE_COUNT_MAX),
-                    "more": counts[stage.id] > SUMMARY_STAGE_COUNT_MAX,
+                    "count": min(counts[stage.id], cap),
+                    "more": counts[stage.id] > cap,
                 }
             ),
         }

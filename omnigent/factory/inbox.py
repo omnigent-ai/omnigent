@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.seen import SeenState
-from omnigent.factory.ticket_store import TICKET_PAGE_MAX, Ticket
+from omnigent.factory.ticket_store import TICKET_PAGE_MAX, OwnerSelection
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
 
 
@@ -44,14 +45,13 @@ def mark_seen(
     return {"ticket_id": ticket.id, "seen_position": state.seen[ticket.id][0]}
 
 
-def _read_view(ticket: Ticket, state: SeenState) -> dict[str, Any]:
-    last = ticket.next_event_position - 1
-    marker = state.seen.get(ticket.id)
+def _read_view(ticket_id: str, last: int, updated_at: int, state: SeenState) -> dict[str, Any]:
+    marker = state.seen.get(ticket_id)
     return {
-        "ticket_id": ticket.id,
+        "ticket_id": ticket_id,
         "last_position": last,
         "seen_position": marker[0] if marker is not None else None,
-        "unread": not state.is_read(ticket.id, last, ticket.updated_at),
+        "unread": not state.is_read(ticket_id, last, updated_at),
     }
 
 
@@ -60,11 +60,37 @@ def read_state(
     caller: FactoryCaller,
     *,
     stage_id: str | None = None,
+    priority: Sequence[int] | None = None,
+    needs: str | None = None,
+    owner: OwnerSelection = None,
+    kind: str | None = None,
     after: str | None = None,
     limit: int = 50,
 ) -> dict[str, Any]:
     """What the caller has read of one page of the board's tickets, newest first."""
     _require_reader(caller)
+    if priority is not None or needs is not None or owner is not None or kind is not None:
+        from omnigent.factory import tickets
+
+        listing = tickets.list_tickets(
+            factory,
+            caller,
+            stage_id=stage_id,
+            priority=priority,
+            needs=needs,
+            owner=owner,
+            kind=kind,
+            after=after,
+            limit=limit,
+        )
+        state = factory.seen.get(_reader(caller), caller.project.id)
+        return {
+            "data": [
+                _read_view(row["id"], row["last_position"], row["updated_at"], state)
+                for row in listing["data"]
+            ],
+            "next_cursor": listing["next_cursor"],
+        }
     try:
         page = factory.tickets.list_tickets(
             caller.project.id,
@@ -76,6 +102,9 @@ def read_state(
         raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
     state = factory.seen.get(_reader(caller), caller.project.id)
     return {
-        "data": [_read_view(ticket, state) for ticket in page.items],
+        "data": [
+            _read_view(ticket.id, ticket.next_event_position - 1, ticket.updated_at, state)
+            for ticket in page.items
+        ],
         "next_cursor": page.next_cursor,
     }

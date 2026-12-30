@@ -749,3 +749,140 @@ def test_priority_pages_use_bounded_index_ranges(
     for filters in ({}, {"stage_id": "open", "owner": ""}, {"stage_id": "open", "kind": ""}):
         with pytest.raises(TicketStoreError, match="requires stage_id"):
             store.list_tickets(project, order="priority", **filters)
+
+
+@pytest.mark.parametrize("levels", [(1,), (1, 2), (0, 2, 2)])
+@pytest.mark.parametrize("order", ["newest", "priority"])
+def test_priority_filter_ranges_counts_and_cursors(
+    store: SqlAlchemyProjectTicketStore, levels: tuple[int, ...], order: str
+) -> None:
+    """Guard bounded level seeks, capped sums and gap-free merges in both cursor orders."""
+    from sqlalchemy.dialects import mysql
+
+    project = uuid.uuid4().hex
+    _ensure_project(store, project)
+    seeded = []
+    for index, level in enumerate((0, 1, 2, 3, 4, 2, 0, 1, 1, 2, 0)):
+        row = store.create_ticket(
+            project,
+            title="Selected work",
+            description="",
+            stage_id="open",
+            priority=level,
+            actor=ACTOR,
+        )
+        with store._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(
+                    SqlProjectTicket.project_id == project,
+                    SqlProjectTicket.id == row.id,
+                    SqlProjectTicket.workspace_id == 0,
+                )
+                .values(created_at=1000 + index // 3)
+            )
+        seeded.append(store.get_ticket(project, row.id))
+    store.create_ticket(
+        project,
+        title="Other stage",
+        description="",
+        stage_id="done",
+        priority=levels[0],
+        actor=ACTOR,
+    )
+    expected = sorted(
+        [row for row in seeded if row.priority in levels],
+        key=lambda row: (row.created_at, row.id),
+        reverse=True,
+    )
+    if order == "priority":
+        expected.sort(key=lambda row: row.priority or 5)
+    expressions = []
+
+    def capture(
+        _conn: Any, _cursor: Any, _sql: Any, _params: Any, context: Any, _many: Any
+    ) -> None:
+        if isinstance(context.invoked_statement, sa.sql.Select):
+            expressions.append(context.invoked_statement)
+
+    sa.event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        after, found = None, []
+        while True:
+            page = store.list_tickets(
+                project, stage_id="open", priority=levels, order=order, after=after, limit=2
+            )
+            found.extend(row.id for row in page.items)
+            if page.next_cursor is None:
+                break
+            last = page.items[-1]
+            raw = f"{last.created_at}:{last.id}"
+            assert page.next_cursor == (f"p:{last.priority}:{raw}" if order == "priority" else raw)
+            after = page.next_cursor
+        assert found == [row.id for row in expected]
+        compiled = str(
+            expressions[0].compile(
+                dialect=mysql.dialect(),
+            )
+        )
+        n = len(set(levels))
+        assert compiled.count("FORCE INDEX (ix_project_tickets_stage_priority)") == n
+        assert compiled.count("project_tickets.priority =") == n + (order == "priority")
+        assert compiled.count("project_tickets.stage_id =") == n
+        assert compiled.upper().count("LIMIT") == n + 1
+        assert "FORCE INDEX (PRIMARY)" in compiled
+        if len(expressions) > 1:
+            following = str(expressions[1].compile(dialect=mysql.dialect()))
+            ranges = following.split("FORCE INDEX (ix_project_tickets_stage_priority)")[1:]
+            assert all(" < " in part for part in (ranges if order == "newest" else ranges[:1]))
+        expressions.clear()
+        counts = store.stage_counts(project, ["open", "done", "empty"], cap=2, priority=levels)
+        assert counts == {"open": min(3, len(expected)), "done": 1, "empty": 0}
+        assert len(expressions) == 3 * n
+        for expression in expressions:
+            sql = str(
+                expression.compile(
+                    dialect=mysql.dialect(),
+                )
+            )
+            assert "FORCE INDEX (ix_project_tickets_stage_priority)" in sql
+            assert "project_tickets.priority =" in sql and "project_tickets.stage_id =" in sql
+            assert "LIMIT" in sql and "count(" in sql
+            assert 3 in expression.compile(dialect=mysql.dialect()).params.values()
+        assert store.stage_counts(project, ["open"], cap=100, priority=levels) == {
+            "open": len(expected)
+        }
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", capture)
+    if order == "priority":
+        with pytest.raises(TicketStoreError, match="cursor"):
+            store.list_tickets(
+                project,
+                stage_id="open",
+                priority=levels,
+                order=order,
+                after=f"p:4:1000:{expected[0].id}",
+            )
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        {"priority": []},
+        {"priority": [-1]},
+        {"priority": [5]},
+        {"priority": [True]},
+        {"priority": [1.5]},
+        {"priority": ["1"]},
+        {"priority": [1], "owner": ""},
+        {"priority": [1], "kind": ""},
+    ],
+)
+def test_priority_filter_refuses_invalid_intersections(
+    store: SqlAlchemyProjectTicketStore, filters: dict[str, Any]
+) -> None:
+    """Guard malformed selections and intersections before any listing can widen silently."""
+    with pytest.raises(TicketStoreError):
+        store.list_tickets(uuid.uuid4().hex, stage_id="open", **filters)
+    with pytest.raises(TicketStoreError, match="stage_id"):
+        store.list_tickets(uuid.uuid4().hex, priority=[1])

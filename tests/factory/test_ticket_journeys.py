@@ -3813,3 +3813,86 @@ async def test_expected_position_guards_ticket_writes(board: Any, db_uri: str) -
     await call("POST", path + "/comments", text="Legacy comment")
     legacy = await call("PATCH", path, title="Legacy edit")
     assert legacy["title"] == "Legacy edit"
+
+
+@pytest.mark.parametrize("needs", [False, True])
+async def test_priority_routes_keep_pages_markers_and_counts_aligned(
+    board: Any, needs: bool
+) -> None:
+    """Guard multi-level HTTP parsing, filter-bound cursors and markers over real ticket pages."""
+    call = board.request
+    rows = []
+    for index, level in enumerate((0, 2, 4, 1, 2, 0, 1)):
+        row = await call(
+            "POST",
+            title=f"Example work {index}",
+            priority=level,
+            labels=[{"key": "needs-human", "value": f"@{BOB} please answer"}] if index % 2 else [],
+        )
+        rows.append(row)
+    with board.factory.tickets._engine.begin() as connection:
+        for index, row in enumerate(rows):
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(
+                    SqlProjectTicket.project_id == board.project,
+                    SqlProjectTicket.id == row["id"],
+                )
+                .values(created_at=1000 + index)
+            )
+    query = "stage_id=open&priority=2&priority=0&priority=2&limit=2" + (
+        "&needs=input" if needs else ""
+    )
+    expected = [
+        row["id"]
+        for index, row in reversed(list(enumerate(rows)))
+        if row["priority"] in (0, 2) and (not needs or index % 2)
+    ]
+    after, found = None, []
+    while True:
+        suffix = query + ("&after=" + after if after else "")
+        page = await call("GET", "?" + suffix)
+        response = await board.client.get(
+            f"/v1/projects/{board.project}/read-state?{suffix}", headers=AS_ALICE
+        )
+        assert response.status_code == 200, response.text
+        reads = response.json()
+        assert reads["applied_priorities"] == page["applied_priorities"] == [0, 2]
+        ids = [row["id"] for row in page["data"]]
+        assert [row["ticket_id"] for row in reads["data"]] == ids
+        assert all(row["unread"] for row in reads["data"])
+        assert reads["next_cursor"] == page["next_cursor"]
+        found.extend(ids)
+        after = page["next_cursor"]
+        if after is None:
+            break
+        await call("GET", f"?stage_id=open&priority=1&after={after}", status=400)
+        await call("GET", f"?stage_id=review&priority=0&priority=2&after={after}", status=400)
+        await call("GET", f"?stage_id=open&after={after}", status=400)
+    assert found == expected
+    for endpoint in ("/summary", "/counts"):
+        counts = await call(
+            "GET", endpoint + "?priority=0&priority=2" + ("&needs=input" if needs else "")
+        )
+        assert counts["applied_priorities"] == [0, 2]
+        assert next(row for row in counts["stages"] if row["id"] == "open")["count"] == len(
+            expected
+        )
+    for endpoint, base in (
+        ("", "stage_id=open&"),
+        ("/summary", ""),
+        ("/counts", ""),
+        ("/search", "q=work&"),
+    ):
+        for extra, status in (
+            ("priority=bad", 422),
+            ("priority=5", 400),
+            ("priority=1&q=work", 400),
+            ("priority=1&owner=", 400),
+            ("priority=1&kind=bug", 400),
+        ):
+            # Summary/counts use group to express Kind; listing uses kind.
+            if endpoint in ("/summary", "/counts") and "kind=" in extra:
+                extra = "priority=1&group=kind&value=bug"
+            await call("GET", f"{endpoint}?{base}{extra}", status=status)
+    await call("GET", "?priority=1", status=400)
