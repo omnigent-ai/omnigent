@@ -10,10 +10,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -35,6 +37,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.server.test_session_read_checkout_budget import meter_engine
 
 
@@ -73,13 +76,6 @@ async def test_version_returns_source_of_truth_version(
     assert body["version"] == VERSION, (
         f"Expected version {VERSION!r} from omnigent.version.VERSION, got {body['version']!r}."
     )
-
-
-def test_server_version_reads_version_constant() -> None:
-    """The server version is the shared ``omnigent.version.VERSION`` constant."""
-    from omnigent.version import VERSION
-
-    assert server_app._server_version() == VERSION
 
 
 @pytest.mark.asyncio
@@ -376,6 +372,42 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
         "host_online": None,
         "host_version": None,
     }
+
+
+@pytest.mark.asyncio
+async def test_health_polls_share_connectivity_reads_until_the_ttl(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import health_liveness_cache
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(
+        health_liveness_cache, "time", SimpleNamespace(monotonic=lambda: clock.now)
+    )
+    wired = _build_liveness_app(db_uri, tmp_path)
+    conversation = wired.conversation_store.create_conversation(runner_id="runner_live")
+    transport = httpx.ASGITransport(app=wired.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        with recorded_statements(db_uri) as statements:
+            first = await client.get("/health", params={"session_ids": conversation.id})
+            _register_live_runner(wired.app, "runner_live")
+            clock.now += 1.9
+            second = await client.get("/health", params={"session_ids": conversation.id})
+        connectivity_reads = [
+            sql for sql in statements if "omnigent_conversation_metadata.runner_last_seen" in sql
+        ]
+        assert len(connectivity_reads) == 1
+        assert first.status_code == second.status_code == 200
+        assert first.json()["sessions"][conversation.id]["runner_online"] is False
+        assert second.json()["sessions"][conversation.id]["runner_online"] is True
+        clock.now += 0.1
+        with recorded_statements(db_uri) as statements:
+            third = await client.get("/health", params={"session_ids": conversation.id})
+        assert third.status_code == 200
+        assert (
+            sum("omnigent_conversation_metadata.runner_last_seen" in sql for sql in statements)
+            == 1
+        )
 
 
 @pytest.mark.asyncio
@@ -1594,6 +1626,88 @@ def test_ensure_extra_builtin_agents_skips_bad_path_and_seeds_good(
     assert seeded is not None, "valid extra built-in must seed even after a bad entry"
     assert seeded.session_id is None, "extra built-ins must be session-scope NULL"
     assert seed_stores.agent_store.get_by_name("does-not-exist") is None
+
+
+@pytest.mark.posix_only
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["normal", "cancelled"])
+async def test_startup_keeps_loop_responsive_during_login_shell_lookup(
+    runtime_init: None,
+    seed_stores: _SeedStores,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: bool,
+) -> None:
+    """A slow login lookup lets the loop run and cancellation still finishes ordered writes."""
+    import pwd
+    import shutil
+
+    from omnigent.spec.types import AgentSpec
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
+
+    settings = ProactiveAgentSettingsStore(db_uri)
+    settings.set_prompt_override("Use the workspace prompt.", actor=None)
+    app = server_app.create_app(
+        agent_store=seed_stores.agent_store,
+        artifact_store=seed_stores.artifact_store,
+        agent_cache=seed_stores.agent_cache,
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        proactive_agent_settings_store=settings,
+    )
+    zsh = tmp_path / "zsh"
+    zsh.touch(mode=0o755)
+    harness_root = tmp_path / "harness"
+    monkeypatch.setenv("OMNIGENT_HARNESS_TMP_PARENT", str(harness_root))
+    monkeypatch.delenv("SHELL", raising=False)
+    loop = asyncio.get_running_loop()
+    lookup_started = asyncio.Event()
+    release_lookup = threading.Event()
+
+    def slow_lookup(uid: int) -> pwd.struct_passwd:
+        loop.call_soon_threadsafe(lookup_started.set)
+        assert release_lookup.wait(timeout=budget(5)), "account lookup blocked the event loop"
+        return pwd.struct_passwd(("user", "", uid, 0, "", str(tmp_path), str(zsh)))
+
+    # Watch the real teardown on both normal exit and cancellation during startup.
+    rmtree = shutil.rmtree
+    cleanup_threads: list[int] = []
+
+    def record_cleanup(path: Any, *args: Any, **kwargs: Any) -> None:
+        if isinstance(path, Path) and path.parent == harness_root:
+            cleanup_threads.append(threading.get_ident())
+        rmtree(path, *args, **kwargs)
+
+    async def start() -> None:
+        async with app.router.lifespan_context(app):
+            assert not cancel
+
+    monkeypatch.setattr(pwd, "getpwuid", slow_lookup)
+    monkeypatch.setattr(shutil, "rmtree", record_cleanup)
+    async with asyncio.TaskGroup() as tasks:
+        startup = tasks.create_task(start())
+        try:
+            await asyncio.wait_for(lookup_started.wait(), timeout=budget(10))
+            if cancel:
+                startup.cancel()
+        finally:
+            release_lookup.set()
+
+    def seeded_spec(name: str) -> AgentSpec:
+        agent = seed_stores.agent_store.get_by_name(name)
+        assert agent is not None
+        return seed_stores.agent_cache.load_spec(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        )
+
+    assert startup.cancelled() is cancel
+    terminals = seeded_spec(QWEN_NATIVE_AGENT_NAME).terminals
+    assert terminals and next(iter(terminals)) == "zsh"
+    assert seeded_spec(PROACTIVE_AGENT_NAME).instructions == "Use the workspace prompt."
+    assert cleanup_threads and threading.get_ident() not in cleanup_threads
+    assert not list(harness_root.glob("ap-*"))
 
 
 def test_ensure_default_native_agents_seeds_qwen_card(seed_stores: _SeedStores) -> None:
@@ -3051,6 +3165,7 @@ def _attach_live_connection(
     app: FastAPI, monkeypatch: pytest.MonkeyPatch, runner_id: str
 ) -> object:
     """Make the tunnel registry report a live connection and stub relay helpers."""
+    import time
     import types
 
     import omnigent.server.routes.sessions as sessions_routes
@@ -3058,7 +3173,8 @@ def _attach_live_connection(
     async def _noop_async(*_a: object, **_k: object) -> None:
         return None
 
-    connection = types.SimpleNamespace(generation=1)
+    # Mirrors the RunnerSession fields _on_runner_connect reads.
+    connection = types.SimpleNamespace(generation=1, connected_at=time.time())
     monkeypatch.setattr(app.state.tunnel_registry, "get", lambda _rid: connection)
     monkeypatch.setattr(sessions_routes, "_ensure_runner_relay", lambda *a, **k: None)
     monkeypatch.setattr(sessions_routes, "prefetch_session_routing_catalogs", lambda *a, **k: None)

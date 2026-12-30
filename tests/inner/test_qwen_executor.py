@@ -838,6 +838,7 @@ async def test_run_turn_emits_usage_on_turn_complete(monkeypatch: pytest.MonkeyP
     )
 
     executor = QwenExecutor(model="qwen/qwen3-coder")
+    executor._active_model = "qwen/qwen3-coder"
     executor._initialized = True
     executor._session_id = "sess-usage"
     executor._proc = MagicMock()
@@ -1171,13 +1172,6 @@ def test_qwen_harness_creates_fastapi_app() -> None:
     assert hasattr(app, "routes")
     health_routes = [r for r in app.routes if hasattr(r, "path") and "/health" in r.path]
     assert len(health_routes) > 0
-
-
-def test_qwen_harness_module_importable() -> None:
-    """qwen_harness can be imported and exposes create_app."""
-    from omnigent.inner import qwen_harness
-
-    assert hasattr(qwen_harness, "create_app")
 
 
 def test_wrap_passes_gateway_env_to_executor(monkeypatch: pytest.MonkeyPatch) -> None:

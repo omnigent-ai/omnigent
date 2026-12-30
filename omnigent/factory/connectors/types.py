@@ -6,7 +6,11 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
 
-Provider = Literal["jira", "linear", "github", "pagerduty"]
+from omnigent.util.http_retry import is_rate_limited
+
+RuleProvider = Literal["jira", "linear", "github", "pagerduty"]
+#: Providers whose item numbers are unique only within their source, as GitHub's per repository.
+SOURCE_SCOPED_ITEM_IDS: frozenset[str] = frozenset({"github"})
 
 
 @dataclass(frozen=True)
@@ -18,7 +22,7 @@ class Capability:
     filters: frozenset[str] = frozenset()
 
 
-CAPABILITIES: dict[Provider, dict[str, Capability]] = {
+CAPABILITIES: dict[RuleProvider, dict[str, Capability]] = {
     "jira": {
         "issue_created": Capability(True, "Visible issue creation"),
         "assignee_changed": Capability(
@@ -42,7 +46,7 @@ CAPABILITIES: dict[Provider, dict[str, Capability]] = {
 
 @dataclass(frozen=True)
 class WatchSpec:
-    provider: Provider
+    provider: RuleProvider
     provider_instance: str
     source_ids: frozenset[str]
     events: frozenset[str]
@@ -65,7 +69,7 @@ class WatchSpec:
 
 @dataclass(frozen=True)
 class SourceOccurrence:
-    provider: Provider
+    provider: RuleProvider
     provider_instance: str
     source_id: str
     item_id: str
@@ -81,14 +85,30 @@ class SourceOccurrence:
         return (
             self.provider,
             self.provider_instance,
+            *((self.source_id,) if self.provider in SOURCE_SCOPED_ITEM_IDS else ()),
             self.item_id,
             self.event,
             self.occurrence_id,
         )
 
 
+@dataclass(frozen=True)
+class Item:
+    """One item's display fields and stable-id attributes, all untrusted provider text."""
+
+    title: str = field(repr=False)
+    url: str = field(repr=False)
+    attributes: Mapping[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
+
+
 class CheckpointState(Enum):
     COMPLETE = "complete"
+
+
+#: Why a page left a hole in the source's history that retrying can't fill.
+COVERAGE_GAP_REASONS = frozenset({"cursor_expired", "late_occurrence", "oversized_occurrence"})
+#: Why a page must be fetched again before its checkpoint can advance.
+RETRY_REASONS = frozenset({"delayed_indexing", "rate_limited", "provider_unavailable"})
 
 
 @dataclass(frozen=True)
@@ -115,39 +135,60 @@ class ProviderResponseError(RuntimeError):
     """The provider returned an error unrelated to scope denial."""
 
 
+#: How :func:`classify_response` reads a provider's answer.
+ResponseClass = Literal["ok", "rate_limited", "denied", "not_found", "unavailable", "failed"]
+
+
+def classify_response(
+    payload: Any, status: int, *, headers: Mapping[str, str] | None = None
+) -> ResponseClass:
+    """Read an HTTP status, then a 2xx GraphQL body's error codes, as one outcome."""
+    message = str(payload.get("message", "")) if isinstance(payload, Mapping) else ""
+    if is_rate_limited(status, headers or {}, message=message):
+        return "rate_limited"
+    if status in (401, 403):
+        return "denied"
+    if status == 404:
+        return "not_found"
+    if status >= 500:
+        return "unavailable"
+    if status >= 400:
+        return "failed"
+    errors = payload.get("errors") if isinstance(payload, dict) else None
+    if not errors:
+        return "ok"
+    codes = {
+        str(error.get("extensions", {}).get("code", error.get("type", ""))).upper()
+        for error in errors
+    }
+    if "FORBIDDEN" in codes:
+        return "denied"
+    if codes & {"NOT_FOUND", "NOTFOUND"}:
+        return "not_found"
+    if codes & {"RATELIMITED", "RATE_LIMITED"}:
+        return "rate_limited"
+    if codes & {"INTERNAL_SERVER_ERROR", "SERVICE_UNAVAILABLE"}:
+        return "unavailable"
+    return "failed"
+
+
 def check_response(
     payload: Any, status: int, *, headers: Mapping[str, str] | None = None
 ) -> PageResult | None:
-    normalized_headers = {key.lower(): value for key, value in (headers or {}).items()}
-    throttled = status == 403 and (
-        normalized_headers.get("x-ratelimit-remaining") == "0"
-        or "retry-after" in normalized_headers
-        or (
-            isinstance(payload, Mapping)
-            and "rate limit" in str(payload.get("message", "")).lower()
-        )
-    )
-    if status == 429 or throttled:
+    outcome = classify_response(payload, status, headers=headers)
+    graphql = "GraphQL " if status < 400 else ""
+    if outcome == "rate_limited":
         return interrupted_page("rate_limited")
-    if status in (401, 403, 404):
-        raise ScopeDeniedError("Provider scope is unavailable or denied")
-    if status >= 500:
+    if outcome in ("denied", "not_found"):
+        raise ScopeDeniedError(f"Provider {graphql}scope is unavailable or denied")
+    if outcome == "unavailable":
         return PageResult(retry_reason="provider_unavailable")
-    if status >= 400:
-        raise ProviderResponseError(f"Provider response failed: {status}")
-    errors = payload.get("errors") if isinstance(payload, dict) else None
-    if errors:
-        codes = {
-            str(error.get("extensions", {}).get("code", error.get("type", ""))).upper()
-            for error in errors
-        }
-        if codes & {"FORBIDDEN", "NOT_FOUND", "NOTFOUND"}:
-            raise ScopeDeniedError("Provider GraphQL scope is unavailable or denied")
-        if codes & {"RATELIMITED", "RATE_LIMITED"}:
-            return interrupted_page("rate_limited")
-        if codes & {"INTERNAL_SERVER_ERROR", "SERVICE_UNAVAILABLE"}:
-            return PageResult(retry_reason="provider_unavailable")
-        raise ProviderResponseError("Provider GraphQL response contains errors")
+    if outcome == "failed":
+        raise ProviderResponseError(
+            "Provider GraphQL response contains errors"
+            if graphql
+            else f"Provider response failed: {status}"
+        )
     return None
 
 
@@ -190,6 +231,6 @@ def unseen_occurrences(
 def interrupted_page(
     reason: Literal["cursor_expired", "delayed_indexing", "rate_limited"],
 ) -> PageResult:
-    if reason == "cursor_expired":
+    if reason in COVERAGE_GAP_REASONS:
         return PageResult(coverage_gap=reason)
     return PageResult(retry_reason=reason)
