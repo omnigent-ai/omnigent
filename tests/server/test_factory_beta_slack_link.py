@@ -41,7 +41,7 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.test_factory_beta import ALICE, BOB
 from tests.server.test_factory_beta import make as _beta_make
@@ -658,13 +658,19 @@ async def test_a_team_projects_link_offers_no_sender_and_keeps_posting_as_omni(
     calls: list[str] = []
 
     def team_of(found: Any) -> FactoryTeam | None:
-        calls.append(found.id)
+        # The managed hook reads its database, so it must never run on the event loop.
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            calls.append(found.id)
+        else:
+            calls.append("on the event loop")
         return FactoryTeam("team-1", "principal-1", "host-1") if found.id == project else None
 
     factory.factory_team = team_of
 
     async def once(sent: Any) -> httpx.Response:
-        # Each request reads the team once, however many views it builds.
+        # Each request reads the team once, off the loop, however many views it builds.
         calls.clear()
         response = await sent
         assert calls == [project], response.text
@@ -2470,6 +2476,25 @@ async def test_a_failing_team_hook_fails_link_reads_rather_than_read_as_personal
     # No rule provider posts as the bot, so the rule list reads no team.
     rules = await client.get(f"/v1/projects/{project}/connections/rules")
     assert rules.is_success, rules.text
+
+
+async def test_a_failing_team_hook_fails_link_writes_before_they_write(
+    make: Any, db_uri: str
+) -> None:
+    """A new link or a pause whose team can't be read fails before it writes anything."""
+    app, client, project, binding, _ = await _manager(make)
+    fresh = await _project(client, db_uri)
+
+    def unreadable(_project: Any) -> None:
+        raise RuntimeError("team directory unavailable")
+
+    app.state.factory.factory_team = unreadable
+    with recorded_statements(engines=[sa.Engine], own_work_only=True) as statements:
+        with pytest.raises(RuntimeError, match="team directory unavailable"):
+            await _link(client, fresh, "C0SECOND")
+        with pytest.raises(RuntimeError, match="team directory unavailable"):
+            await client.post(f"{_links(project)}/{binding['id']}/pause")
+    assert not [sql for sql in statements if is_write_statement(sql)]
 
 
 # ── A connected-host Repair carries the replaced manager's checkpoint ─────────

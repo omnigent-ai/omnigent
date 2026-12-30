@@ -765,13 +765,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     ) -> dict[str, Any]:
         """One page of the Slack channels the project is linked to, in link id order."""
         factory = request.app.state.factory
+        team = await asyncio.to_thread(factory_team, factory, caller.project)
         page = await asyncio.to_thread(
-            _link_page,
-            factory,
-            caller.project.id,
-            team=factory_team(factory, caller.project),
-            after=after,
-            limit=limit,
+            _link_page, factory, caller.project.id, team=team, after=after, limit=limit
         )
         await add_manager_states(request, caller, page.items)
         data = [view for view, _ in page.items]
@@ -816,7 +812,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             raise _invalid("The configured default agent is unavailable; choose another default")
 
         store = beta(request)
-        team = factory_team(request.app.state.factory, caller.project)
+        team = await asyncio.to_thread(factory_team, request.app.state.factory, caller.project)
         existing = await asyncio.to_thread(
             _link_for, request.app.state.factory, caller.project.id, channel_id, team=team
         )
@@ -962,7 +958,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         previous = await asyncio.to_thread(
             beta(request).get_doc, caller.project.id, BINDING_KIND, key
         )
-        team = factory_team(request.app.state.factory, caller.project)
+        team = await asyncio.to_thread(factory_team, request.app.state.factory, caller.project)
         # Never interpret fields of a binding version this release does not understand.
         binding = (
             _link_json(key, previous.payload, request.app.state.factory, team)
@@ -1041,14 +1037,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             raise _invalid("Give a binding id")
         factory = request.app.state.factory
         target = WatcherTarget(caller.project.id, key, BINDING_KIND)
-        found = _link_json(
-            key,
-            await asyncio.to_thread(
-                set_desired_state, factory, target, desired_state, actor=caller.user_id
-            ),
-            factory,
-            factory_team(factory, caller.project),
+        # Before the change, so a failing team lookup can't fail the request after it.
+        team = await asyncio.to_thread(factory_team, factory, caller.project)
+        changed = await asyncio.to_thread(
+            set_desired_state, factory, target, desired_state, actor=caller.user_id
         )
+        found = _link_json(key, changed, factory, team)
         if found.get("manager_task_id"):
             await sync_manager(request, found["manager_task_id"])
         found["manager_state"] = await asyncio.to_thread(
@@ -1080,7 +1074,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         if key is None:
             raise _invalid("Give a binding id")
         store, factory = beta(request), request.app.state.factory
-        team = factory_team(factory, caller.project)
+        team = await asyncio.to_thread(factory_team, factory, caller.project)
         if team is not None and not body.post_as_bot:
             raise _invalid(TEAM_POSTS_AS_BOT)
 

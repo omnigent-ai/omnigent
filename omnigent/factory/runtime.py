@@ -578,8 +578,8 @@ class FactoryRuntime:
             None
         )
         # The deployment's verified team for a project, read only through factory_team().
-        # Called on every Factory settings read, so it must be cheap. ``None`` makes every
-        # project personal; a call that raises propagates and never reads as personal.
+        # It may make bounded blocking reads, so a caller on the event loop runs it in a
+        # worker thread. ``None`` makes every project personal; a raise never reads as one.
         self.factory_team: Callable[[Project], FactoryTeam | None] | None = None
         self.agent_store = agent_store
         self.agent_cache = agent_cache
