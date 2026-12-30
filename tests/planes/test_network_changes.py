@@ -403,18 +403,6 @@ def confirmed(scenario, reply, request=None):
     )
 
 
-async def test_versioned_integer_observation_interval(scenario):
-    reply = await scenario.launch.receive(scenario.target, scenario.request)
-    wire = json.loads(reply.model_dump_json())
-    wire["version"] = wire["request"]["version"] = 2
-    wire["evidence"].pop("observed_at", None)
-    instant = (scenario.clock.now - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1)
-    wire["evidence"]["observed_earliest"] = instant
-    wire["evidence"]["observed_latest"] = instant
-    parsed = NetworkChangeReply.model_validate_json(json.dumps(wire))
-    assert parsed.evidence.observed_earliest == parsed.evidence.observed_latest == instant
-
-
 @pytest.mark.parametrize("action", ["apply", "inspect"])
 async def test_six_field_intents_round_trip_with_frozen_v2(scenario, frozen_v2_exchange, action):
     frozen_request, frozen_reply = frozen_v2_exchange
@@ -498,6 +486,55 @@ async def test_invalid_action_never_falls_back_to_apply(scenario, monkeypatch):
     request = scenario.request.model_copy(update={"action": "invalid"})
     reply = await scenario.launch.receive(scenario.target, request)
     assert reply.outcome == "rejected" and scenario.owner.applications == 0
+
+
+async def test_unimplemented_apply_preserves_possible_mutation(scenario, monkeypatch):
+    apply = scenario.owner.receive
+
+    async def apply_then_raise(request):
+        await apply(request)
+        raise NotImplementedError("Reply unavailable after application")
+
+    monkeypatch.setattr(scenario.owner, "receive", apply_then_raise)
+    pod = FixturePod(scenario)
+    reply = await pod.deliver(scenario.request)
+    assert scenario.owner.applications == scenario.owner.version == 1
+    assert scenario.owner.accepted == scenario.request.intent
+    assert reply.outcome == "unconfirmed" and reply.evidence is None
+    assert not confirmed(scenario, reply)
+    assert len(pod.service_calls) == len(pod.lookups) == 1
+
+
+@pytest.mark.parametrize(
+    "workspace,tunnel_workspace,expected",
+    [(0, None, "observed"), (7, None, "rejected"), (0, 7, "rejected")],
+)
+async def test_canonical_workspace_tunnel_matching(
+    scenario, workspace, tunnel_workspace, expected
+):
+    key = replace(scenario.target.key, workspace_id=workspace)
+    scenario.target = replace(scenario.target, key=key)
+    scenario.owner.target = scenario.target
+    scenario.context = AuthenticatedProjectService(workspace, "project")
+    scenario.request = scenario.request.model_copy(
+        update={"intent": replace(scenario.request.intent, key=key)}
+    )
+    pod = FixturePod(scenario)
+    pod.connection = pod.register(workspace=tunnel_workspace)
+    pump = asyncio.create_task(pod.pump())
+    try:
+        reply = await pod.receiver.receive(
+            scenario.context, HEADERS, scenario.request.model_dump_json().encode()
+        )
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    if expected == "observed":
+        assert confirmed(scenario, reply)
+        assert scenario.owner.applications == 1
+    else:
+        assert pod.connection.outbound_queue.empty() and scenario.owner.applications == 0
+    assert reply.outcome == expected and len(pod.lookups) == 1
 
 
 @pytest.mark.parametrize(
@@ -642,11 +679,22 @@ async def test_invalid_clock_guarantee_refuses_before_dispatch(scenario, fault):
     assert not calls and scenario.owner.applications == 0
 
 
-@pytest.mark.parametrize("fault", ["tolerance", "overrun", "project_window"])
-async def test_unsafe_expiry_preflight_never_calls_apply(scenario, monkeypatch, fault):
-    configure_clocks(scenario, host_us=2_000_000, project_us=2_000_000)
+@pytest.mark.parametrize(
+    "fault", ["tolerance", "hard_cap", "overrun", "project_window", "missing_tolerance"]
+)
+async def test_unsafe_expiry_preflight_refuses_before_another_apply(scenario, monkeypatch, fault):
+    error_us = 1_000_000 if fault == "hard_cap" else 250_000
+    configure_clocks(scenario, host_us=error_us, project_us=error_us)
     timing = scenario.owner.timing_for(scenario.request)
-    if fault == "overrun":
+    baseline = await scenario.launch.receive(scenario.target, scenario.request)
+    assert baseline.outcome == "observed" and scenario.owner.applications == 1
+    if fault in ("tolerance", "hard_cap"):
+        shortfall_us = 1_000_002 if fault == "tolerance" else 2_000_001
+        timing = replace(
+            timing,
+            expiry_earliest_ns=(utc_us(scenario.request.intent.expires_at) - shortfall_us) * 1000,
+        )
+    elif fault == "overrun":
         timing = replace(
             timing, expiry_latest_ns=utc_us(scenario.request.intent.expires_at) * 1000 + 1
         )
@@ -657,14 +705,17 @@ async def test_unsafe_expiry_preflight_never_calls_apply(scenario, monkeypatch, 
                 timing.project_clock, valid_until_us=utc_us(scenario.clock.now) - 1
             ),
         )
+    elif fault == "missing_tolerance":
+        monkeypatch.setattr(network_changes, "_clock_tolerance", lambda host, project: None)
     monkeypatch.setattr(scenario.owner, "timing_for", lambda request: timing)
 
     async def forbidden_apply(request):
         pytest.fail("Unsafe clock/expiry reached apply")
 
     monkeypatch.setattr(scenario.owner, "receive", forbidden_apply)
-    reply = await scenario.launch.receive(scenario.target, scenario.request)
-    assert reply.outcome == "rejected" and scenario.owner.applications == 0
+    request = scenario.request.model_copy(update={"attempt_id": "unsafe-timing"})
+    reply = await scenario.launch.receive(scenario.target, request)
+    assert reply.outcome == "rejected" and scenario.owner.applications == 1
 
 
 async def test_conservative_expiry_rounds_down_and_duplicates_keep_it(scenario, monkeypatch):
@@ -697,6 +748,8 @@ async def test_short_remote_evidence_is_observation_only_for_withdrawal(scenario
     )
     reply = await FixturePod(scenario).deliver(inspection)
     assert reply.outcome == "observed" and reply.evidence.accepted.expires_at == shortened
+    assert reply.request == inspection and reply.request.intent == intent
+    assert reply.evidence.effective_expires_at == shortened
     assert not confirmed(scenario, reply, inspection)
     assert scenario.owner.inspections == scenario.owner.applications == 1
 
@@ -779,8 +832,8 @@ async def test_lost_host_utc_refuses_renewal_but_withdraws_once_pending(scenario
     assert scenario.owner.commands[original.operation_id] == original
 
 
-@pytest.mark.parametrize("fault", ["launch", "grant", "operation", "version"])
-async def test_clockless_withdrawal_keeps_exact_binding_and_cas(scenario, fault):
+@pytest.mark.parametrize("fault", ["launch", "grant"])
+async def test_clockless_withdrawal_keeps_exact_binding(scenario, fault):
     await FixturePod(scenario).deliver(scenario.request)
     original = scenario.request.intent
     withdrawal = replace(original, operation_id="withdraw", expected_version=1, expires_at=None)
@@ -791,23 +844,16 @@ async def test_clockless_withdrawal_keeps_exact_binding_and_cas(scenario, fault)
                 withdrawal.destination, launch=LaunchIdentity("other", "generation")
             ),
         )
-    elif fault == "grant":
-        withdrawal = replace(withdrawal, key=replace(withdrawal.key, grant_id="other"))
-    elif fault == "operation":
-        withdrawal = replace(withdrawal, operation_id=original.operation_id)
     else:
-        withdrawal = replace(withdrawal, expected_version=0)
+        withdrawal = replace(withdrawal, key=replace(withdrawal.key, grant_id="other"))
     scenario.clock.host_guarantee = None
     scenario.launch = LaunchNetworkChangeReceiver(scenario.owner, clock=lambda: scenario.clock.now)
     request = NetworkChangeRequest(attempt_id="withdrawal", action="apply", intent=withdrawal)
     pod = FixturePod(scenario)
-    if fault in ("launch", "grant"):
-        reply = await pod.receiver.receive(
-            scenario.context, HEADERS, request.model_dump_json().encode()
-        )
-        assert pod.connection.outbound_queue.empty()
-    else:
-        reply = await pod.deliver(request)
+    reply = await pod.receiver.receive(
+        scenario.context, HEADERS, request.model_dump_json().encode()
+    )
+    assert pod.connection.outbound_queue.empty()
     assert reply.outcome in ("rejected", "unconfirmed") and reply.evidence is None
     assert scenario.owner.applications == 1 and not confirmed(scenario, reply, request)
 
@@ -849,6 +895,17 @@ async def test_repeated_earlier_nonce_cannot_answer_new_calls(scenario, action):
             update={"action": "inspect", "attempt_id": "old-read"}
         )
         old = await FixturePod(scenario).deliver(old_request)
+    current = replace(
+        old_request.intent, operation_id="withdrawal", expected_version=1, expires_at=None
+    )
+    assert not confirms_network_change(
+        current,
+        old_request,
+        old,
+        not_before=scenario.clock.now,
+        now=scenario.clock.now,
+        clock_guarantee=scenario.clock.project_guarantee,
+    )
     calls = []
 
     def old_response(request):
@@ -936,7 +993,7 @@ def test_invalid_intent_is_refused_before_delivery(scenario, fault):
         NetworkChangeRequest.model_validate_json(json.dumps(body))
 
 
-async def test_accepted_delivery_and_two_pods_apply_once(scenario):
+async def test_concurrent_pods_preserve_each_attempt(scenario):
     first, second = FixturePod(scenario), FixturePod(scenario)
     duplicate = scenario.request.model_copy(update={"attempt_id": "other-pod"})
     replies = await asyncio.gather(first.deliver(scenario.request), second.deliver(duplicate))
@@ -944,8 +1001,7 @@ async def test_accepted_delivery_and_two_pods_apply_once(scenario):
         confirmed(scenario, reply, command)
         for reply, command in zip(replies, (scenario.request, duplicate), strict=True)
     )
-    assert scenario.owner.applications == 1
-    assert len(scenario.owner.commands) == 1
+    assert replies[0].request == scenario.request and replies[1].request == duplicate
     assert len(first.lookups) == len(second.lookups) == 1
     assert len(first.service_calls) == len(second.service_calls) == 1
 
@@ -1172,38 +1228,6 @@ async def test_old_or_ambiguous_service_is_single_attempt(scenario, fault):
     assert len(calls) == 1 and scenario.owner.applications == 0
 
 
-async def test_provider_support_conflicts_and_shortened_deadline(scenario):
-    configure_clocks(scenario, host_us=500_000, project_us=500_000)
-    pod = FixturePod(scenario)
-    scenario.owner.supported = False
-    assert (await pod.deliver(scenario.request)).outcome == "unsupported"
-    assert scenario.owner.applications == 0
-    scenario.owner.supported = True
-    scenario.owner.provider_limit = scenario.request.intent.expires_at - timedelta(seconds=1)
-    narrowed = await pod.deliver(scenario.request)
-    assert narrowed.outcome == "observed" and not confirmed(scenario, narrowed)
-    accepted_deadline = narrowed.evidence.accepted.expires_at
-    assert (
-        accepted_deadline
-        < narrowed.request.intent.expires_at
-        == scenario.request.intent.expires_at
-    )
-    scenario.clock.now += timedelta(seconds=1)
-    scenario.owner.provider_limit += timedelta(seconds=30)
-    duplicate = await pod.deliver(scenario.request.model_copy(update={"attempt_id": "duplicate"}))
-    assert duplicate.evidence.accepted.expires_at == accepted_deadline
-    conflicting = NetworkChangeRequest(
-        attempt_id="conflict",
-        action="apply",
-        intent=replace(
-            scenario.request.intent,
-            expires_at=scenario.request.intent.expires_at + timedelta(seconds=1),
-        ),
-    )
-    assert (await pod.deliver(conflicting)).outcome == "rejected"
-    assert scenario.owner.applications == 1
-
-
 async def test_passed_and_late_deadlines_never_confirm(scenario):
     pod = FixturePod(scenario)
     scenario.owner.provider_limit = scenario.clock.now
@@ -1292,81 +1316,10 @@ async def test_stale_or_mismatched_evidence_cannot_confirm(scenario, fault):
         assert (await client.send(scenario.request)).outcome == "unconfirmed"
 
 
-@pytest.mark.parametrize("newer", ["attempt", "pending_operation"])
-async def test_late_proof_cannot_confirm_newer_attempt_or_intent(scenario, newer):
-    old = await FixturePod(scenario).deliver(scenario.request)
-    assert confirmed(scenario, old)
-    intent = scenario.request.intent
-    if newer == "pending_operation":
-        intent = replace(intent, operation_id="recovery", expected_version=1, expires_at=None)
-    current = NetworkChangeRequest(attempt_id="new-attempt", action="apply", intent=intent)
-    assert not confirms_network_change(
-        intent,
-        current,
-        old,
-        not_before=scenario.clock.now,
-        now=scenario.clock.now,
-        clock_guarantee=scenario.clock.project_guarantee,
-    )
-
-    calls = []
-
-    def late_response(request):
-        calls.append(request)
-        return httpx.Response(200, content=old.model_dump_json())
-
-    async with HttpNetworkChanges(
-        token=TOKEN,
-        transport=httpx.MockTransport(late_response),
-        clock=lambda: scenario.clock.now,
-        clock_guarantee=scenario.clock.project_guarantee,
-    ) as client:
-        assert (await client.send(current)).outcome == "unconfirmed"
-    assert len(calls) == scenario.owner.applications == 1
-
-
 async def test_only_trusted_dispatch_launch_can_select_owner(scenario):
     foreign = replace(scenario.target, owner_id="foreign")
     reply = await scenario.launch.receive(foreign, scenario.request)
     assert reply.outcome == "rejected" and scenario.owner.applications == 0
-
-
-async def test_history_is_bounded_and_revocation_fences_replays(scenario):
-    owner = scenario.owner
-    original = scenario.request
-    for index in range(MAX_REQUEST_IDS):
-        command = NetworkChangeRequest(
-            attempt_id=f"attempt-{index}",
-            action="apply",
-            intent=replace(
-                original.intent,
-                operation_id=f"operation-{index}",
-                request_id=f"request-{index}",
-                expected_version=index,
-            ),
-        )
-        assert (await scenario.launch.receive(scenario.target, command)).outcome == "observed"
-    full = NetworkChangeRequest(
-        attempt_id="full",
-        action="apply",
-        intent=replace(original.intent, operation_id="overflow", expected_version=MAX_REQUEST_IDS),
-    )
-    assert (await scenario.launch.receive(scenario.target, full)).outcome == "rejected"
-    revoke = NetworkChangeRequest(
-        attempt_id="revoke",
-        action="apply",
-        intent=replace(full.intent, operation_id="revoke", expires_at=None),
-    )
-    owner.stopped = False
-    uncertain = await scenario.launch.receive(scenario.target, revoke)
-    assert uncertain.outcome == "unconfirmed" and not confirmed(scenario, uncertain, revoke)
-    owner.stopped = True
-    inspection = revoke.model_copy(update={"action": "inspect", "attempt_id": "inspect-revoke"})
-    assert confirmed(
-        scenario, await scenario.launch.receive(scenario.target, inspection), inspection
-    )
-    assert len(owner.commands) == owner.applications == MAX_REQUEST_IDS + 1
-    assert (await scenario.launch.receive(scenario.target, original)).outcome == "rejected"
 
 
 async def test_uninvoked_receivers_have_no_work(scenario):

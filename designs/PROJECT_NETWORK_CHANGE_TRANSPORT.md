@@ -20,6 +20,9 @@ destination and capability. It checks the authenticated tunnel owner/workspace,
 captures the connection capability and pins its generation on dispatch. Missing
 tunnels return `no_tunnel` with no forwarding. Missing capability returns
 `unsupported`; generic TCP support does not imply network-change support.
+Tunnel matching uses the existing tenant-scope normalization: workspace zero
+and the unscoped default connection compare equal. An unscoped connection
+never matches a nondefault workspace.
 
 Version 2 carries `WireNetworkIntent`, a bounded attempt ID and `apply` or
 `inspect`. The wire intent has exactly six required fields: `key`,
@@ -85,9 +88,14 @@ Before a grant or renewal reaches apply, the earliest expiry rounds down and
 the latest up to microseconds. The earliest must remain live past the host's
 latest possible current time; the latest must not exceed the approved deadline
 or the host guarantee's validity. The shortfall from approval to conservative
-earliest expiry must be at most `min(2_000_000,
-2 * (host_error_us + project_error_us))`. Two seconds is a provisional inactive
-cap. Beyond it, reject before local dispatch. Already applied narrower remote
+earliest expiry uses the shared `grant_operations._clock_tolerance` rule. That
+helper owns the validated bound calculation and absolute two-second cap;
+invalid or unavailable tolerance, including `None`, refuses before dispatch.
+Its current main implementation returns `min(2_000_000,
+2 * (host_error_us + project_error_us))`. The approved shared refinement allows
+one microsecond of total representation loss inside that same absolute cap.
+It requires no further transport or wire change when merged at that entry point.
+Beyond the shared tolerance, reject before local dispatch. Already applied narrower remote
 evidence can still be inspected for withdrawal, without effective confirmation.
 Duplicates retain their original deadline. Return the conservative expiry in
 both `accepted.expires_at` and `effective_expires_at`, never the longer approval.
@@ -119,6 +127,9 @@ before dispatch. An owner's `rejected` result must prove refusal before mutation
 in that call. An error after possible application remains `unconfirmed`, even
 when subsequent evidence is malformed or cannot be validated. Neither result
 proves that an earlier call did not apply.
+In particular, `NotImplementedError` from apply remains unconfirmed because
+mutation may already have occurred. Positively detected capability absence,
+preflight nonimplementation and an unimplemented inspection stay unsupported.
 
 There are no automatic retries, redirects, rerouting, local-host fallbacks or
 saved callers. Cancellation propagates without an acknowledgement; tunnel
@@ -134,11 +145,13 @@ unconfirmed without an additional request or mutation.
 
 `tests/planes/test_network_changes.py` uses real frame/registry/transport code,
 an in-memory service transport and one injected launch-owner contract fixture.
-Two simulated pods share that owner and apply a duplicate only once. Coverage
-includes tenant/launch rejection, replacement, capability absence, lost response,
-cancellation, interval edges/rounding, expiry narrowing, conflicting reuse,
-bounded history, lost UTC and uncertain closure. These fixtures do not prove
-production provider enforcement or establish a production clock guarantee.
+Concurrent pod journeys check each attempt's receipt and bounded delivery work.
+Coverage includes canonical default-workspace matching, foreign-tenant refusal,
+launch rejection, replacement, capability absence, lost response, post-apply
+exception uncertainty, cancellation, interval edges/rounding, expiry narrowing,
+lost UTC and uncertain closure. Owner deduplication, history capacity and CAS
+remain injected-owner obligations; fixture counters do not prove their
+production enforcement or establish a production clock guarantee.
 Literal frozen version 2 request/reply examples independently specify every
 envelope and nested intent field. Tests compare complete encoded messages and
 decode the examples in both directions for HTTP and TCP, apply and inspect,
@@ -148,6 +161,15 @@ require no Git objects, historical code or network access. The existing in-memor
 scenario remains the transport boundary; no additional service or shared test
 helper is needed. Malformed request and reply regressions stay within the
 existing byte limit and verify phase-specific failure behavior.
+Unsafe-timing rows start with an accepted baseline, then change only the named
+guard. Shortfall refusals exceed the sub-cap tolerance by two microseconds or
+the absolute two-second ceiling by one microsecond, so they remain meaningful
+with either shared-helper merge order. Upper-deadline overruns still refuse.
+Replayed replies and changed current intent share one scenario, while
+conservative expiry and short observed evidence retain dedicated coverage.
+Schema, clock, action, capability and old-peer refusal matrices remain explicit
+because their distinct ingress and evidence boundaries must fail closed. The
+fixture's provider-policy examples are not counted as production-policy proof.
 
 Run `uv run --no-sync pytest --confcutdir=tests/planes
 tests/planes/test_network_changes.py --reruns 0 -n 0`. The configuration boundary
@@ -217,6 +239,15 @@ source. Local recovery still requires opaque binding identity and fresh local
 observations, which a portable reply cannot reconstruct. No verifier, authority
 decision, project write, route or additional lookup is implemented here. These
 fixtures do not validate a production binding adapter.
+
+Fractional monotonic deadlines also need consistent producer rounding margins.
+Flooring a deadline and its UTC center separately can consume an extra
+microsecond when shortening tolerance is already exhausted. The transport
+still rounds the retained interval outwards and refuses excess shortening or
+an expiry overrun before apply. It cannot restore discarded precision, enlarge
+clock guarantees or reset a deadline; producer admission and evidence export
+must agree before integration. Representation-loss policy lives in the shared
+helper; this module does not define a second allowance or change producer rounding.
 
 ## Managed mapping handoff
 

@@ -17,18 +17,17 @@ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.host.network_control import HttpNetworkDestination
 from omnigent.inner.egress.grants import _destination
 from omnigent.planes.grant_decisions import HttpCapability
-from omnigent.planes.grant_operations import GrantDestination, GrantKey
+from omnigent.planes.grant_operations import GrantDestination, GrantKey, _clock_tolerance
 from omnigent.planes.grant_operations import NetworkIntent as ProjectNetworkIntent
 from omnigent.planes.handlers import PlaneAuth
 from omnigent.planes.http_client import _HttpPlaneClient
-from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry, tenant_scope_workspace_id
 from omnigent.runner.transports.ws_tunnel.transport import CANCEL_ON_ABANDON, WSTunnelTransport
 
 NETWORK_CHANGE_PATH = "/internal/v1/sandbox-network-changes"
 NETWORK_CHANGE_CAPABILITY = "sandbox_network_change_v2"
 NETWORK_CHANGE_BYTES = 128 * 1024
 NETWORK_CHANGE_TIMEOUT = 5.0
-MAX_CLOCK_TOLERANCE_US = 2_000_000
 _MAX_WIRE_US = 2**63 - 1
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -484,7 +483,8 @@ class SessionNetworkChangeReceiver:
         if (
             not target.owner_id
             or connection.owner != target.owner_id
-            or connection.workspace_id != context.workspace_id
+            or tenant_scope_workspace_id(connection.workspace_id)
+            != tenant_scope_workspace_id(context.workspace_id)
         ):
             return _reply(request, "rejected")
         if NETWORK_CHANGE_CAPABILITY not in connection.hello.capabilities:
@@ -553,7 +553,9 @@ def _launch_expiry(
     except ValueError:
         return False, None
     approved = _utc_us(deadline)
-    tolerance = min(MAX_CLOCK_TOLERANCE_US, 2 * (host_clock.error_us + project_clock.error_us))
+    tolerance = _clock_tolerance(host_clock.error_us, project_clock.error_us)
+    if tolerance is None:
+        return False, None
     valid = (
         window[1] < earliest <= latest <= approved
         and latest <= host_clock.valid_until_us
@@ -668,7 +670,7 @@ class LaunchNetworkChangeReceiver:
             else:
                 return _reply(request, "rejected")
         except NotImplementedError:
-            return _reply(request, "unsupported")
+            return _reply(request, "unsupported" if request.action == "inspect" else "unconfirmed")
         except (TimeoutError, ConnectionError, ValueError, TypeError):
             return _reply(request, "unconfirmed")
         if not_before is None:
