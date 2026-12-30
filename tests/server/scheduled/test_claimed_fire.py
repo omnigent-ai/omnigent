@@ -57,6 +57,7 @@ from omnigent.server.scheduled.schedule import (
     manual_trigger_key,
     next_scheduled_time,
     occurrence_host_id,
+    retry_trigger_key,
     scheduled_trigger_key,
     timer_rule,
 )
@@ -2681,6 +2682,87 @@ async def test_a_reminder_wakes_the_sandbox_its_session_runs_in(store, monkeypat
     assert (run.status, run.conversation_id) == ("succeeded", _CONV_ID)
     assert woken == [(sandbox, True)]
     send.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("trigger", "unattended"),
+    [
+        ("scheduled", True),
+        ("persons_run_now", False),
+        ("agents_run_now", True),
+        ("retried_run_now", True),
+    ],
+)
+async def test_only_a_persons_own_run_now_wakes_its_session_as_attended(
+    store, monkeypatch, trigger, unattended
+) -> None:
+    """A person waiting on their Run now gets the wake a message of theirs would.
+
+    Nobody waits on a scheduled run, a Run now an agent's session asked for, or a
+    retry, so their wakes stay unattended and keep to the relaunch backoff.
+    """
+    from omnigent.server.routes import sessions
+
+    claimed = _claim(
+        store,
+        max_retries=1,
+        execution_target="managed_sandbox",
+        host_id=None,
+        workspace=None,
+        session_mode="continue",
+        session_id=_CONV_ID,
+    )
+    sandbox = claimed.lease.run.host_id
+    assert sandbox is not None
+    conversations = _ConversationStore()
+    conversations.existing[_CONV_ID] = _FakeConversation(
+        id=_CONV_ID, agent_id=_AGENT_ID, host_id=sandbox, workspace="/sandbox/ws"
+    )
+    woken: list[bool] = []
+
+    async def connect(*, conv: Any, unattended: bool = False, **_: Any) -> tuple[object, Any]:
+        # Stands in for the runner wake ladder; this test checks only what reaches it.
+        woken.append(unattended)
+        return object(), conv
+
+    monkeypatch.setattr(sessions, "ensure_runner_connected", connect)
+    monkeypatch.setattr(fire_mod, "_send_prompt", AsyncMock())
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            host_store=FakeHostStore(
+                {sandbox: _FakeHost(sandbox, "local", sandbox_provider="agent_sandbox")}
+            ),
+            sandbox_config=_managed_sandbox_config(),
+            managed_launches=ManagedLaunchTracker(),
+            startup_inputs=FakeStartupInputs(),
+        )
+    )
+    await executor.fire(claimed.task, claimed.lease)
+    lease = claimed.lease
+    if trigger != "scheduled":
+        key = manual_trigger_key(_CONV_ID if trigger == "agents_run_now" else None)
+        if trigger == "retried_run_now":
+            key = retry_trigger_key(key)
+        now = int(claimed.clock.now())
+        requested = store.request_manual_run(
+            claimed.task, now=now, trigger_key=key, host_id=sandbox
+        )
+        assert requested is not None
+        pending = store.claim_pending_run(requested, now=now, lease_seconds=_LEASE_SECONDS)
+        assert pending is not None
+        lease = StartupLease(
+            store, pending[1], now=claimed.clock.now, lease_seconds=_LEASE_SECONDS
+        )
+        await executor.fire(pending[0], lease)
+
+    run = store.get_run(lease.run.id)
+    assert (run.status, run.conversation_id) == ("succeeded", _CONV_ID)
+    # The scheduled run first, then the Run now when there is one.
+    assert woken == ([True] if trigger == "scheduled" else [True, unattended])
+    # Only that fire skipped the backoff.
+    assert fire_mod._PERSON_WAITING.get() is False
 
 
 async def test_recovery_fails_a_continued_run_that_never_recorded_its_session(store) -> None:

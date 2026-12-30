@@ -174,6 +174,19 @@ def manual_trigger_key(authorized_session_id: str | None = None) -> str:
     return f"{key}:session:{authorized_session_id}" if authorized_session_id else key
 
 
+# Only the exact key manual_trigger_key makes without a session, so no other key a
+# deployment starts with ``manual:`` counts as a person's.
+_PERSON_RUN_NOW_KEY = re.compile(r"manual:[0-9a-f]{32}")
+
+
+def is_person_run_now_key(trigger_key: str | None) -> bool:
+    """Whether a person is waiting on the run keyed *trigger_key*: their own Run now.
+
+    A retry of one, or a Run now an agent's session requested, has nobody waiting.
+    """
+    return trigger_key is not None and _PERSON_RUN_NOW_KEY.fullmatch(trigger_key) is not None
+
+
 _RETRY_TRIGGER_PREFIX = "retry:"
 
 

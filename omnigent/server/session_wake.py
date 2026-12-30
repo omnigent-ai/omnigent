@@ -127,6 +127,7 @@ def start_session_wake(
     failed = wake_start_failures.get(conv.id)
 
     async def start() -> SessionWakeOutcome:
+        from omnigent.server.routes._sessions.helpers import ManagedLaunchWaitTimeoutError
         from omnigent.server.routes._sessions.orchestration import WAKE_LABEL_KEYS
         from omnigent.server.routes.sessions import (
             _query_host_runner_status,
@@ -202,6 +203,9 @@ def start_session_wake(
                 outcome = SessionWakeOutcome.LAUNCHED
         except Exception as error:
             if isinstance(error, OmnigentError) and error.code == ErrorCode.WRONG_REPLICA:
+                return SessionWakeOutcome.DEFERRED
+            if isinstance(error, ManagedLaunchWaitTimeoutError):
+                # The launch keeps going past the wait, and its tracker records how it ends.
                 return SessionWakeOutcome.DEFERRED
             outcome = SessionWakeOutcome.FAILED
             _logger.info(failure_message, conv.id, exc_info=True)

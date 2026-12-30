@@ -3197,6 +3197,26 @@ async def test_run_now_skips_when_already_in_flight() -> None:
     assert len(store.runs) == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_requested", [False, True])
+async def test_only_a_persons_run_now_fires_as_attended(agent_requested: bool) -> None:
+    """The fire's task sees who asked; the caller's context is left as it was."""
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
+    conversations = _ExistingConversationStore(_continued_session())
+    waiting: list[bool] = []
+
+    async def launch(conv: Any, task: Any) -> None:
+        waiting.append(fire_mod._PERSON_WAITING.get())
+
+    run_now = build_run_now(_deps(store, conversation_store=conversations), launch_dispatch=launch)
+    session = "conv_prev" if agent_requested else None
+    assert await run_now(0, "task_1", authorized_session_id=session) is True
+    await _drain()
+
+    assert waiting == [not agent_requested]
+    assert fire_mod._PERSON_WAITING.get() is False
+
+
 # ── Cost budget policy attachment ─────────────────────────────────────────
 
 

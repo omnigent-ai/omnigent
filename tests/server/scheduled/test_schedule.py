@@ -336,3 +336,26 @@ def test_manual_requests_keep_their_authorized_session_through_retries(session_i
         assert len(key) < 256
         key = retry_trigger_key(key)
     assert manual_session_id("schedule:100") is None
+
+
+def test_only_a_persons_own_run_now_key_has_someone_waiting() -> None:
+    from omnigent.server.scheduled.schedule import (
+        event_trigger_key,
+        is_person_run_now_key,
+        manual_trigger_key,
+        retry_trigger_key,
+        scheduled_trigger_key,
+    )
+
+    assert is_person_run_now_key(manual_trigger_key())
+    for key in (
+        None,
+        manual_trigger_key("a" * 32),
+        retry_trigger_key(manual_trigger_key()),
+        scheduled_trigger_key(1_700_000_000),
+        event_trigger_key("github", "delivery-1"),
+        # Keys other callers make that also start with ``manual:``.
+        "manual:external:delivery-1",
+        f"manual:{'a' * 32}:extra",
+    ):
+        assert not is_person_run_now_key(key), key

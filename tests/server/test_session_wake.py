@@ -512,6 +512,54 @@ async def test_background_wake_reports_a_failed_resume(db_uri: str) -> None:
         assert session_wake.wake_start_failures.get(env.conv.id) is not None
 
 
+class _HeldResumeProvider(_WakeProvider):
+    """Hold the provider's resume until the test releases it, as a slow resume would."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.resume_entered, self.resume_gate = threading.Event(), threading.Event()
+
+    def resume(self, sandbox_id: str) -> None:
+        self.resume_entered.set()
+        assert self.resume_gate.wait(10), "the resume was not released"
+        super().resume(sandbox_id)
+
+
+@pytest.mark.parametrize("resume_fails", [False, True], ids=["resumes", "fails"])
+async def test_a_resume_slower_than_the_wait_is_not_a_failed_wake(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, resume_fails: bool
+) -> None:
+    """The launch outlives the wait, so only how it ends counts against the session."""
+    from omnigent.server import managed_hosts
+
+    monkeypatch.setattr(managed_hosts, "MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.2)
+    async with wake_environment(db_uri, provider_factory=_HeldResumeProvider) as env:
+        provider = env.provider
+        assert isinstance(provider, _HeldResumeProvider)
+        provider.fail_on_resume = resume_fails
+        env.stop_host()
+        try:
+            assert await _start(env, "background") == "deferred"
+            assert provider.resume_entered.is_set()
+            assert session_wake.wake_start_failures.get(env.conv.id) is None
+            launch = env.state.managed_launches.get(env.conv.id)
+            assert launch is not None and not launch.settled.is_set()
+        finally:
+            provider.resume_gate.set()
+        await asyncio.wait_for(launch.settled.wait(), 10)
+
+        if resume_fails:
+            # The launch's own failure backs the session off.
+            assert launch.error is not None
+            assert await _start(env, "background") == "failed"
+            assert provider.calls["resume"] == 1
+            assert session_wake.wake_start_failures[env.conv.id][0] == 1
+        else:
+            assert launch.error is None
+            assert env.session().runner_id is not None
+            assert env.state.managed_launches.unattended_backoff(env.conv.id) is None
+
+
 async def test_binding_is_checked_again_after_a_runner_status_round_trip(
     db_uri: str,
 ) -> None:

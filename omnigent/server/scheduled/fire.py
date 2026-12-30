@@ -184,6 +184,7 @@ from omnigent.server.scheduled.schedule import (
     continued_task_sandbox_host_id,
     deferred_start_delay_s,
     is_event_trigger_key,
+    is_person_run_now_key,
     is_scheduled_trigger_key,
     is_trigger_automation,
     joins_session_sandbox,
@@ -286,6 +287,10 @@ class _PromptSendProgress:
 _PROMPT_SEND_PROGRESS: ContextVar[_PromptSendProgress | None] = ContextVar(
     "scheduled_prompt_send_progress", default=None
 )
+
+# Set while a person's own Run now fires. Its session wake then skips the unattended
+# relaunch backoff, as a message they sent would; a failure still extends it.
+_PERSON_WAITING: ContextVar[bool] = ContextVar("scheduled_person_waiting", default=False)
 
 # How long to wait for a freshly launched runner to connect before giving up on
 # dispatching the prompt this fire. The session + grant are already persisted, so
@@ -940,14 +945,19 @@ def build_run_now(
     async def run_now(
         workspace_id: int, scheduled_task_id: str, *, authorized_session_id: str | None = None
     ) -> bool:
-        result = await _trigger_fire(
-            deps,
-            workspace_id,
-            scheduled_task_id,
-            fire_dispatch,
-            require_active=False,
-            authorized_session_id=authorized_session_id,
-        )
+        # The fire's task copies this context, so only a person's request skips the backoff.
+        waiting = _PERSON_WAITING.set(authorized_session_id is None)
+        try:
+            result = await _trigger_fire(
+                deps,
+                workspace_id,
+                scheduled_task_id,
+                fire_dispatch,
+                require_active=False,
+                authorized_session_id=authorized_session_id,
+            )
+        finally:
+            _PERSON_WAITING.reset(waiting)
         return result is _FireResult.STARTED
 
     return run_now
@@ -4121,7 +4131,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
     (live runner, relaunch on its online host, or wake its managed sandbox); a
     session whose runner cannot be woken raises so the fire records a failure.
     No user waits on the run, so a sandbox whose recent launches failed is not
-    woken again until its backoff passes.
+    woken again until its backoff passes; a person's own Run now is woken anyway.
     """
 
     async def _dispatch(conv: Conversation, task: ScheduledTask) -> None:
@@ -4180,7 +4190,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 app_state=deps.app_state,
                 conversation_store=deps.conversation_store,
                 runner_router=deps.runner_router,
-                unattended=True,
+                unattended=not _PERSON_WAITING.get(),
                 observed_host=observed_host,
             )
             if runner_client is None:
@@ -5487,6 +5497,8 @@ class ClaimedRunExecutor:
             deps = self._deps
             if original_trigger_key(lease.run.trigger_key or "").startswith("manual:"):
                 deps = replace(deps, host_reconnect_grace_s=0)
+            if is_person_run_now_key(lease.run.trigger_key):
+                stack.callback(_PERSON_WAITING.reset, _PERSON_WAITING.set(True))
             await _run_fire_for_task(
                 deps,
                 task,
