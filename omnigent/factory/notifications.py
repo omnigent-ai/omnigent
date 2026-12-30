@@ -403,7 +403,11 @@ _NO_TAKER: list[_Delivery] = []
 def _saved_notice_entries(event: TicketEvent | PendingNotification) -> Sequence[object]:
     if not isinstance(event, TicketEvent):
         return ()
-    return event.payload.get(BATCH_PAYLOAD_KEY, {}).get(NOTICE_KEY, ())
+    batch = event.payload.get(BATCH_PAYLOAD_KEY, {})
+    if not isinstance(batch, Mapping):
+        return ()
+    entries = batch.get(NOTICE_KEY, ())
+    return entries if isinstance(entries, (list, tuple)) else ()
 
 
 class _WaitingNames(NamedTuple):
@@ -1472,7 +1476,7 @@ class FactoryNotifications:
             decision = decision or Decision()
             entries = _saved_notice_entries(event)
             waiting = _waiting_names(event) if expired and isinstance(event, TicketEvent) else None
-            # Most settles have nothing to post; skip the flag read for them.
+            # Skip the flag read only with no saved entries, decision notices or waiting names.
             if not entries and not decision.notices and waiting is None:
                 return
             if not self._undelivered_notices_enabled():
