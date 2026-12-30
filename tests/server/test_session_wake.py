@@ -414,8 +414,8 @@ async def _start(env: _WakeEnv, api: str, **options: Any) -> str:
 @pytest.mark.parametrize("resumable", [True, False], ids=["stale-resume", "relaunch"])
 @pytest.mark.parametrize(
     ("keyed_wake", "label_keyed"),
-    [(True, False), (None, False), (False, True)],
-    ids=["explicit-keyed", "default-unkeyed", "explicit-unkeyed"],
+    [(True, False), (None, False), (None, True), (False, True)],
+    ids=["explicit-keyed", "default-unkeyed", "default-keyed-label", "explicit-unkeyed"],
 )
 async def test_internal_wake_preserves_host_routing(
     db_uri: str, resumable: bool, keyed_wake: bool | None, label_keyed: bool
@@ -432,9 +432,12 @@ async def test_internal_wake_preserves_host_routing(
         config_writes = [
             cmd for cmd in env.provider.commands[command_count:] if cmd.startswith("python3 -c")
         ]
-        config: dict[str, object] = {"host": {"slice_key_enabled": True}} if keyed_wake else {}
+        effective_keyed = label_keyed if keyed_wake is None else keyed_wake
+        config: dict[str, object] = (
+            {"host": {"slice_key_enabled": True}} if effective_keyed else {}
+        )
         expected_writes = (
-            [render_host_config_write_command(config)] if resumable or keyed_wake else []
+            [render_host_config_write_command(config)] if resumable or effective_keyed else []
         )
         assert config_writes == expected_writes
 
