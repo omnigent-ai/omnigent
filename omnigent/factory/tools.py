@@ -1206,10 +1206,9 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "session_prompt_answer",
         "Answer one pending prompt in this Factory project. Router only. Use its generation "
-        "from pending_elicitations. Approving an action or permission prompt follows your "
-        "project's rules; the tool doesn't check them. Never retry an accept after "
-        "delivery_unknown. Mode changes, saved approvals, Pi confirmations and "
-        "turn-scoped permission grants cannot be accepted.",
+        "from pending_elicitations. Decline or cancel a prompt, or answer a plain question. "
+        "The server refuses any other accept, and some prompts can't be answered by the "
+        "router at all; a person must answer those. Never retry an accept after delivery_unknown.",
         SessionPromptAnswer,
         None,
     ),
