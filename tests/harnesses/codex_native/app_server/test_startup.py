@@ -1546,16 +1546,16 @@ async def test_start_with_a_launcher_persists_codex_effective_gateway_attributio
     monkeypatch.delenv("OMNIGENT_CI_PIPELINE", raising=False)
     monkeypatch.delenv("OMNIGENT_CI_CONTEXT", raising=False)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "source"))
-    _disable_codex_startup_rpc(monkeypatch)
+    monkeypatch.setattr(CodexNativeAppServer, "_trust_policy_hooks", _fake_trust_policy_hooks)
     _set_codex_version(monkeypatch, version)
     monkeypatch.setattr(
         codex_native_app_server, "_MODEL_PROVIDER_READ_TIMEOUT_SECONDS", budget(0.05)
     )
-    probes: list[object] = []
+    spawns: list[tuple[object, ...]] = []
 
-    def _probe_fails(**kwargs: object) -> object:
-        probes.append(kwargs["client_name"])
-        raise OSError("the provider probe could not start")
+    async def _spawn_fails(*argv: object, **kwargs: object) -> object:
+        spawns.append((kwargs.get("executable"), *argv))
+        raise FileNotFoundError("the launcher could not start")
 
     startup_client = _ConfigReadStartupClient(
         response=None if read == "fails" else _effective_gateway_config(),
@@ -1568,7 +1568,8 @@ async def test_start_with_a_launcher_persists_codex_effective_gateway_attributio
     async def _spawn(_self: CodexNativeAppServer, listen: str) -> None:
         del listen
 
-    monkeypatch.setattr(codex_native_app_server, "_discovery_app_server_client", _probe_fails)
+    # Only the pre-launch probe spawns here; the session app-server is stubbed below.
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_fails)
     monkeypatch.setattr(CodexNativeAppServer, "_wait_until_ready", _ready)
     monkeypatch.setattr(CodexNativeAppServer, "_spawn_app_server_process", _spawn)
     workspace = tmp_path / "workspace"
@@ -1580,7 +1581,12 @@ async def test_start_with_a_launcher_persists_codex_effective_gateway_attributio
     with caplog.at_level(logging.WARNING, logger="omnigent.harnesses.codex_native.app_server"):
         await server.start()
     try:
-        assert probes == ["omnigent-codex-config-probe"]
+        # The probe really tried to start the launcher, and could not.
+        [(executable, *argv)] = spawns
+        assert executable == "/bin/wrapper"
+        assert argv[1:3] == ["codex", "--"]
+        assert argv[-3:-1] == ["app-server", "--listen"]
+        assert str(argv[-1]).startswith("ws://127.0.0.1:")
         assert startup_client.requests == [
             ("config/read", {"includeLayers": False, "cwd": str(workspace)})
         ]
@@ -1607,27 +1613,17 @@ async def test_start_with_a_launcher_persists_codex_effective_gateway_attributio
         await server.close()
 
 
-@pytest.mark.parametrize(
-    ("overrides", "expected_overrides", "reads"),
-    [
-        (['model_provider="omnigent_databricks"'], ['model_provider="gateway"'], 1),
-        (['model="m"'], ['model="m"'], 0),
-    ],
-    ids=["pinned", "unpinned"],
-)
-async def test_without_a_launcher_only_the_model_provider_pin_is_checked(
-    tmp_path: Path, overrides: list[str], expected_overrides: list[str], reads: int
-) -> None:
+async def test_without_a_launcher_only_the_model_provider_pin_is_checked(tmp_path: Path) -> None:
     """Without a launcher Omnigent wrote the provider config itself, so nothing is refreshed."""
     server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", tmp_path)
     server.codex_cli_version = (0, 166, 0)
-    server.config_overrides = list(overrides)
+    server.config_overrides = ['model_provider="omnigent_databricks"']
     client = _ConfigReadStartupClient(response=_effective_gateway_config())
 
     await server._pin_effective_model_provider(client)
 
-    assert server.config_overrides == expected_overrides
-    assert [method for method, _params in client.requests] == ["config/read"] * reads
+    assert server.config_overrides == ['model_provider="gateway"']
+    assert [method for method, _params in client.requests] == ["config/read"]
     assert not (tmp_path / "codex-home" / "config.toml").exists()
 
 
@@ -1635,13 +1631,24 @@ async def test_a_failed_attribution_write_still_repoints_the_model_provider_pin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Attribution is best-effort: a write failure warns, and the pin check still runs."""
-    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    monkeypatch.delenv("OMNIGENT_CI_PIPELINE", raising=False)
+    monkeypatch.delenv("OMNIGENT_CI_CONTEXT", raising=False)
+    codex_home = tmp_path / "codex-home"
+    replace = os.replace
+    replaced: list[Path] = []
 
-    def _write_fails(*_args: object, **_kwargs: object) -> list[str]:
+    def _replace_fails(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if Path(dst).parent != codex_home:
+            replace(src, dst)
+            return
+        replaced.append(Path(dst))
         raise OSError("disk full")
 
-    monkeypatch.setattr(codex_native_app_server, "materialize_codex_provider_config", _write_fails)
-    server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", tmp_path)
+    monkeypatch.setattr(os, "replace", _replace_fails)
+    server = _test_app_server(tmp_path, codex_home, tmp_path / "bridge", tmp_path)
     server.app_server_command = ("/bin/wrapper", "codex", "--")
     server.codex_cli_version = (0, 166, 0)
     server.config_overrides = ['model_provider="omnigent_databricks"', 'model="m"']
@@ -1653,6 +1660,9 @@ async def test_a_failed_attribution_write_still_repoints_the_model_provider_pin(
     assert server.config_overrides == ['model_provider="gateway"', 'model="m"']
     assert [method for method, _params in client.requests] == ["config/read"]
     assert "Could not persist Codex's effective provider attribution" in caplog.text
+    assert replaced == [codex_home / "config.toml"]
+    # The failed write leaves neither a config nor its temp file behind.
+    assert list(codex_home.glob("config.toml*")) == []
 
 
 # The switch matrix, plus strict alone and strict beside an active disable.

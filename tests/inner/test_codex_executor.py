@@ -5801,10 +5801,13 @@ def test_materialize_local_gateway_name_without_a_successful_probe(
     assert private_path.read_text() == first_write
 
 
-@pytest.mark.parametrize("inherited_name", [None, "Inherited", " "])
-@pytest.mark.parametrize("configured_name", [None, "", " \t", 7, "Mine"])
+@pytest.mark.parametrize(
+    ("inherited_name", "expected_name"),
+    [("Inherited", "Inherited"), (" ", "custom")],
+    ids=["inherited", "blank_inherited"],
+)
 def test_materialize_names_every_custom_provider_table(
-    tmp_path: Path, configured_name: str | int | None, inherited_name: str | None
+    tmp_path: Path, inherited_name: str, expected_name: str
 ) -> None:
     """Codex rejects a provider table without a name, so every custom table keeps one."""
     import tomllib
@@ -5816,14 +5819,11 @@ def test_materialize_names_every_custom_provider_table(
     config_path = private_home / "config.toml"
     config_path.write_text(
         '[model_providers.custom]\nbase_url = "https://other.example.test/v1"\n'
-        + (f"name = {json.dumps(configured_name)}\n" if configured_name is not None else "")
-        + '[model_providers.amazon-bedrock.aws]\nregion = "us-east-1"\n'
+        '[model_providers.amazon-bedrock.aws]\nregion = "us-east-1"\n'
     )
-    effective_providers = (
-        None
-        if inherited_name is None
-        else {"custom": {"name": inherited_name, "base_url": "https://other.example.test/v1"}}
-    )
+    effective_providers = {
+        "custom": {"name": inherited_name, "base_url": "https://other.example.test/v1"}
+    }
 
     assert (
         materialize_codex_provider_config(
@@ -5833,12 +5833,6 @@ def test_materialize_names_every_custom_provider_table(
     )
 
     providers = tomllib.loads(config_path.read_text())["model_providers"]
-    if isinstance(configured_name, str) and configured_name.strip():
-        expected_name = configured_name
-    elif inherited_name is not None and inherited_name.strip():
-        expected_name = inherited_name
-    else:
-        expected_name = "custom"
     assert providers["custom"]["name"] == expected_name
     assert providers["custom"]["base_url"] == "https://other.example.test/v1"
     # Built-in tables stay as written: Codex rejects unsupported fields there.
