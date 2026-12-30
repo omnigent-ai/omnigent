@@ -283,6 +283,7 @@ def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
     from omnigent.factory.beta.cost import add_routes as add_cost_routes
     from omnigent.factory.beta.kpi_values import add_routes as add_kpi_value_routes
     from omnigent.factory.beta.kpis import add_routes as add_kpi_routes
+    from omnigent.factory.beta.lessons import add_routes as add_lesson_routes
     from omnigent.factory.beta.mandates import add_routes as add_mandate_routes
     from omnigent.factory.beta.pr_metrics import add_routes as add_pr_metrics_routes
     from omnigent.factory.beta.slack_link import add_routes as add_slack_link_routes
@@ -290,6 +291,7 @@ def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
 
     router = APIRouter(route_class=BetaRoute, include_in_schema=False)
     gate = BetaGate(auth_provider)
+    add_lesson_routes(router, gate)
     add_work_rules_routes(router, gate)
     add_mandate_routes(router, gate)
     add_slack_link_routes(router, gate)
