@@ -1353,3 +1353,52 @@ def test_switching_back_to_a_session_with_tasks_keeps_its_own_tab(
         "document.querySelector('aside[aria-label=\"Workspace\"]')"
         "?.contains(document.activeElement) ?? false"
     )
+
+
+_WATCH = """(() => {
+  const log = (window.__log = []);
+  const at = (...rest) => log.push([Math.round(performance.now()), ...rest]);
+  let shown = false, main = null, banner = null;
+  const look = () => {
+    const now = !!document.querySelector('[data-testid="command-palette-input"]');
+    if (now !== shown) at(now ? "palette shown" : "palette gone", location.pathname);
+    shown = now;
+    const m = document.querySelector("main"), b = document.querySelector("header");
+    if (m !== main) at("main replaced", !!m);
+    if (b !== banner) at("header replaced", !!b);
+    main = m; banner = b;
+  };
+  new MutationObserver(look).observe(document, { childList: true, subtree: true });
+  const name = (e) => e && e.tagName + "." + (e.dataset?.testid ?? e.getAttribute?.("aria-label"));
+  addEventListener("keydown", (e) => at("key", e.key, e.ctrlKey, name(e.target)), true);
+  addEventListener("focusin", (e) => at("focus", name(e.target)), true);
+  for (const type of ["resize", "popstate", "blur", "pointerdown", "beforeunload"])
+    addEventListener(type, (e) => at(type, e.target === window), true);
+  const real = window.fetch;
+  window.fetch = async (input, init) => {
+    const url = input.url ?? String(input);
+    const answer = await real(input, init);
+    at("answer", answer.status, url.replace(location.origin, "").slice(0, 70));
+    return answer;
+  };
+})()"""
+
+
+@pytest.mark.parametrize("attempt", range(24))
+def test_diagnose_narrow_palette(
+    page: Page, seeded_session: tuple[str, str], attempt: int
+) -> None:
+    base_url, session_id = seeded_session
+    _stub_github(page)
+    _set_flag(page, True)
+    page.add_init_script(_WATCH)
+    _open_session(page, base_url, session_id, "narrow-desktop")
+    actions = page.get_by_role("button", name=re.compile(r"^(?:Conversation|Session) actions$"))
+    expect(actions).to_be_visible(timeout=30_000)
+    page.keyboard.press("ControlOrMeta+k")
+    palette = page.get_by_test_id("command-palette-input")
+    page.wait_for_timeout(3000)
+    lost = palette.count() == 0
+    print("PALETTE", attempt, "LOST" if lost else "ok")
+    if lost or attempt == 0:
+        print("WATCH", attempt, json.dumps(page.evaluate("window.__log")))
