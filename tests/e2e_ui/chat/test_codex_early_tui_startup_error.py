@@ -469,6 +469,9 @@ def test_codex_startup_the_runner_cannot_check_fails_with_host_cause(
     page.goto(f"{base_url}/c/{session_id}")
     _ensure_chat_view(page)
 
+    burners = [
+        subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(4 * attempt)
+    ]
     _send(page, "Run a harmless command and report the result.")
     deadline = time.monotonic() + _HEALTH_TIMEOUT_S
     while (
@@ -476,8 +479,11 @@ def test_codex_startup_the_runner_cannot_check_fails_with_host_cause(
         != "running"
     ):
         assert time.monotonic() < deadline, "the turn never started"
-        time.sleep(0.2 if attempt % 2 else 0.01)
+        time.sleep(0.01)
     refuse_runner_processes()
+    for burner in burners:
+        burner.kill()
+        burner.wait()
     expect(page.locator(_ERROR_PILL).first).to_be_visible(timeout=60_000)
     _print_refusal(base_url, session_id, attempt)
     expect(page.locator(_ERROR_PILL).first).to_contain_text(
