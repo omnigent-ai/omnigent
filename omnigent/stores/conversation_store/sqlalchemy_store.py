@@ -6530,6 +6530,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         startup_failure_claim: str | None = None,
         pending_input_busy: bool = False,
         pending_native_inputs: tuple[WaitingInput, ...] = (),
+        saved_delivery: bool | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation.
@@ -6544,6 +6545,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             to persist.
         :param pending_input_busy: Already-known turn state for queue refusal advice.
         :param pending_native_inputs: Native admission snapshot captured before offloading.
+        :param saved_delivery: Gate value for this append; None reads the live gate.
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
         """
@@ -6645,10 +6647,10 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         stored_limit = MAX_PENDING_INPUTS
         delivery_enabled = self.saved_message_delivery_enabled
-        count_waiting = (
-            any(item.response_id == PENDING_INPUT_RESPONSE_ID for item in items)
-            and delivery_enabled is not None
-            and delivery_enabled()
+        count_waiting = any(item.response_id == PENDING_INPUT_RESPONSE_ID for item in items) and (
+            saved_delivery
+            if saved_delivery is not None
+            else delivery_enabled is not None and delivery_enabled()
         )
         # Only agent output latches scheduled-run activity or ends a run interruption,
         # so other appends skip these labels; output racing a run's start predates

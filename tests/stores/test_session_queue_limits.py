@@ -194,6 +194,40 @@ def test_saved_admission_keeps_main_statement_count(
         )
     # Admission adds one startup-label read and three bounded waiting-status reads.
     assert counts[1] == counts[0] + 4, counts
+    # SQLite's flag-off baseline is seven statements; other dialects lock differently.
+    if store._conv_engine.dialect.name == "sqlite":
+        assert counts[0] == 7, counts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True], ids=["flag-off", "flag-on"])
+async def test_enqueue_reads_saved_delivery_gate_once(
+    conversation_store: SqlAlchemyConversationStore, enabled: bool
+) -> None:
+    store = conversation_store
+    gate_reads = 0
+
+    def delivery_enabled() -> bool:
+        nonlocal gate_reads
+        gate_reads += 1
+        return enabled
+
+    store.saved_message_delivery_enabled = delivery_enabled
+    conv = store.create_conversation(labels={STARTUP_LABEL: "pending"})
+    inputs = ManagedStartupInputs(store, HostRegistry())
+    try:
+        await inputs.enqueue(
+            conv.id,
+            SessionEventInput(type="message", data=_message("person").data.model_dump()),
+            user_id="person@example.com",
+            headers=Headers(),
+            first=False,
+            user_authored=True,
+        )
+        assert gate_reads == 1
+    finally:
+        pending_inputs.reset_for_tests()
+        await inputs.shutdown()
 
 
 @pytest.mark.asyncio
@@ -299,10 +333,8 @@ async def test_save_and_restore_preserve_server_sender_class(
             conv.id, saved.id, expected="in_progress", status="incomplete"
         )
         await restore_pending_inputs(store, conv.id)
-        counts = pending_inputs.count_waiting(conv.id, excluding=set())
-        assert counts.total == 1
-        assert counts.people == (expected == "person")
-        assert counts.agents == 0
+        [waiting] = pending_inputs.snapshot_waiting(conv.id)
+        assert waiting.sender_class == expected
     finally:
         pending_inputs.reset_for_tests()
         await inputs.shutdown()

@@ -23,6 +23,8 @@ uses for transient recovery state (:mod:`pending_elicitations`,
   message (via :func:`resolve_matching_text`, falling back to
   :func:`resolve_oldest`), so the now-committed item doesn't
   double-render alongside a stale pending entry.
+* bounded by sender caps for active person and agent inputs; automatic and
+  inactive entries are evictable above the unheld-entry ceiling.
 
 Unlike :mod:`pending_elicitations` / :mod:`inflight_text`, this index
 is NOT populated through the :func:`session_stream.publish` chokepoint:
@@ -80,10 +82,11 @@ Limitations (identical to :mod:`pending_elicitations`):
 * Sender caps refuse excess person and agent messages before recording them.
   Admitted entries can reach 100 from people and 50 from agents, plus entries
   held by an in-flight persist or restored after its rollback.
-  Above :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries, only automatic
-  and interrupted entries may be evicted; admitted messages and entries held
-  by a persist keep their slots. A drain still reports at most that many
-  skipped entries, keeping its append bounded after a rolled-back drain.
+  Above :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries, automatic and
+  inactive entries (interrupted, retired, or expired correlation records) may
+  be evicted; active admitted messages and entries held by a persist keep their
+  slots. A drain still reports at most that many skipped entries, keeping its
+  append bounded after a rolled-back drain.
 * An image-only message has no text to match, so it drains by position;
   behind a stale head
   entry its image can land on the wrong message. This is the positional
@@ -98,8 +101,8 @@ later message follows: stale entries are evicted lazily on the next
 same conversation.
 
 Forwarded shell commands can wait behind a native turn longer than the TTL.
-Their identities remain matchable under the sender caps, but their active pending
-lease still expires. Failure, rejection, or cancellation retires its shell input.
+Their identities remain matchable under the eviction ceiling after their active
+pending lease expires. Failure, rejection, or cancellation retires its shell input.
 """
 
 from __future__ import annotations
@@ -552,13 +555,9 @@ def _waiting_entries_locked(conversation_id: str, now: float) -> Iterable[Waitin
             yield WaitingInput(entry.sender_class, entry.created_by, entry.stable_id)
 
 
-def _count_waiting_locked(
-    conversation_id: str, now: float, excluding: set[str] | None = None
-) -> WaitingInputs:
+def _count_waiting_locked(conversation_id: str, now: float) -> WaitingInputs:
     waiting = WaitingInputs()
-    waiting.include_entries(
-        _waiting_entries_locked(conversation_id, now), excluding=excluding or ()
-    )
+    waiting.include_entries(_waiting_entries_locked(conversation_id, now))
     return waiting
 
 
@@ -568,14 +567,6 @@ def snapshot_waiting(conversation_id: str) -> tuple[WaitingInput, ...]:
         now = _now()
         _evict_stale_locked(conversation_id, now)
         return tuple(_waiting_entries_locked(conversation_id, now))
-
-
-def count_waiting(conversation_id: str, *, excluding: set[str]) -> WaitingInputs:
-    """Count visible native inputs, excluding stable IDs already counted as saved."""
-    with _lock:
-        now = _now()
-        _evict_stale_locked(conversation_id, now)
-        return _count_waiting_locked(conversation_id, now, excluding)
 
 
 def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> None:
