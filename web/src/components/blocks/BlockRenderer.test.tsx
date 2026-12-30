@@ -3108,6 +3108,42 @@ describe("BlockRenderer dispatch", () => {
       expect(container.textContent).toContain("CHARLIE");
     });
 
+    it("shows the committed stream immediately even with a pending trailing update", () => {
+      const view = (text: string, final = false) => (
+        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+          <BlockRenderer
+            items={[{ kind: "text", itemId: null, text, final, streamKey: "text#0" }]}
+            sessionStatus="running"
+          />
+        </FileViewerContext.Provider>
+      );
+      const { rerender, container } = render(view("You can "));
+      rerender(view("You can take "));
+      rerender(view("You can take the "));
+      expect(container).not.toHaveTextContent("the");
+      rerender(view("You can take the train.", true));
+      expect(container).toHaveTextContent("You can take the train.");
+      act(() => vi.advanceTimersByTime(100));
+      expect(container).toHaveTextContent("You can take the train.");
+    });
+
+    it("still throttles native previews represented as final text", () => {
+      const view = (text: string) => (
+        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+          <BlockRenderer
+            items={[{ kind: "text", itemId: "live:msg", text, final: true }]}
+            sessionStatus="running"
+          />
+        </FileViewerContext.Provider>
+      );
+      const { rerender, container } = render(view("First"));
+      rerender(view("First second"));
+      rerender(view("First second third"));
+      expect(container).not.toHaveTextContent("third");
+      act(() => vi.advanceTimersByTime(100));
+      expect(container).toHaveTextContent("third");
+    });
+
     it("keeps a Mermaid fence's source while the shown text trails the turn's end", () => {
       const open = "Flow:\n\n```mermaid\nflowchart LR\n  Alpha --> Beta\n";
       const view = (text: string, sessionStatus: "running" | "idle") => (

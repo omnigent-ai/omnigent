@@ -4,8 +4,8 @@
 // extend the matching case in blockStream.test.ts. See web/README.md
 // "Reducer parity" for the workflow.
 //
-// The state-machine logic — flush thresholds, dedup sets, pending-tool
-// sweeping, reasoning↔text closure — is the SAME as the Python reducer.
+// Default live text can flush its opening words early. Other batching,
+// dedup sets, pending-tool sweeping and section closure mirror Python.
 // If a comment looks long, that's because it's transcribed verbatim
 // from the Python source so the next maintainer sees the same context.
 
@@ -113,6 +113,7 @@ export function formatNativeLabel(toolType: string, data: Record<string, unknown
 
 interface ReducerState {
   flushThreshold: number;
+  flushOpeningWords: boolean;
 
   inReasoning: boolean;
   reasoningText: string;
@@ -133,6 +134,7 @@ interface ReducerState {
 
   inText: boolean;
   accumulated: string;
+  previewLength: number;
   fullText: string;
 
   pendingTools: Map<string, ToolExecution>;
@@ -176,9 +178,13 @@ interface ReducerState {
   responseId: string;
 }
 
-function createState(flushThreshold: number): ReducerState {
+function createState(
+  flushThreshold = DEFAULT_FLUSH_THRESHOLD,
+  flushOpeningWords = false,
+): ReducerState {
   return {
     flushThreshold,
+    flushOpeningWords,
     inReasoning: false,
     reasoningText: "",
     summaryText: "",
@@ -187,6 +193,7 @@ function createState(flushThreshold: number): ReducerState {
     reasoningStreamed: false,
     inText: false,
     accumulated: "",
+    previewLength: 0,
     fullText: "",
     pendingTools: new Map(),
     toolExecutionsByCallId: new Map(),
@@ -251,6 +258,13 @@ function* closeReasoning(state: ReducerState): Generator<AnyBlock> {
   }
 }
 
+function* flushText(state: ReducerState, end: number): Generator<TextChunk> {
+  const text = state.accumulated.slice(state.previewLength, end);
+  state.accumulated = state.accumulated.slice(end);
+  state.previewLength = 0;
+  if (text) yield { type: "text_chunk", ctx: ctx(state), text };
+}
+
 /**
  * Close any open text section, flushing the trailing accumulated text
  * and emitting `TextDone`. Mirrors the closure at Python lines
@@ -269,14 +283,7 @@ function* closeText(
   phase?: AssistantMessagePhase,
 ): Generator<AnyBlock> {
   if (!state.inText) return;
-  if (state.accumulated) {
-    yield {
-      type: "text_chunk",
-      ctx: ctx(state),
-      text: state.accumulated,
-    } satisfies TextChunk;
-    state.accumulated = "";
-  }
+  yield* flushText(state, state.accumulated.length);
   yield {
     type: "text_done",
     ctx: ctx(state, itemId),
@@ -490,26 +497,27 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
       state.fullText += event.delta;
 
       while (state.accumulated.includes("\n")) {
-        const idx = state.accumulated.indexOf("\n");
-        const line = state.accumulated.slice(0, idx);
-        state.accumulated = state.accumulated.slice(idx + 1);
-        yield {
-          type: "text_chunk",
-          ctx: ctx(state),
-          text: line + "\n",
-        } satisfies TextChunk;
+        yield* flushText(state, state.accumulated.indexOf("\n") + 1);
       }
 
       if (state.accumulated.length >= state.flushThreshold) {
         const lastSpace = state.accumulated.lastIndexOf(" ");
-        if (lastSpace > 0) {
-          yield {
-            type: "text_chunk",
-            ctx: ctx(state),
-            text: state.accumulated.slice(0, lastSpace + 1),
-          } satisfies TextChunk;
-          state.accumulated = state.accumulated.slice(lastSpace + 1);
-        }
+        if (lastSpace > 0) yield* flushText(state, lastSpace + 1);
+      } else if (
+        state.flushOpeningWords &&
+        event.messageId === undefined &&
+        state.previewLength === 0 &&
+        state.accumulated.length === state.fullText.length &&
+        // A bare ordered-list marker can render as an empty item.
+        !/^\s*[0-9]{1,9}[.)][ \t]/.test(state.accumulated) &&
+        /^\s*[\p{L}\p{N}]\S* /u.test(state.accumulated)
+      ) {
+        state.previewLength = state.accumulated.lastIndexOf(" ") + 1;
+        yield {
+          type: "text_chunk",
+          ctx: ctx(state),
+          text: state.accumulated.slice(0, state.previewLength),
+        } satisfies TextChunk;
       }
       return;
     }
@@ -1061,10 +1069,10 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
  * events.
  */
 export class BlockStream {
-  private flushThreshold: number;
+  private readonly flushThreshold?: number;
 
   constructor(opts?: { textFlushThreshold?: number }) {
-    this.flushThreshold = opts?.textFlushThreshold ?? DEFAULT_FLUSH_THRESHOLD;
+    this.flushThreshold = opts?.textFlushThreshold;
   }
 
   /**
@@ -1072,7 +1080,7 @@ export class BlockStream {
    * Use this in the streaming hook (Phase 1).
    */
   async *reduce(events: AsyncIterable<StreamEvent>): AsyncIterable<AnyBlock> {
-    const state = createState(this.flushThreshold);
+    const state = createState(this.flushThreshold, this.flushThreshold === undefined);
     for await (const event of events) {
       yield* processEvent(state, event);
     }

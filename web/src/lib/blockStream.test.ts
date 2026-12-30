@@ -329,6 +329,112 @@ describe("BlockStream — block ctx carries response_id and item_id", () => {
 });
 
 describe("BlockStream — text", () => {
+  async function streamBlocks(events: StreamEvent[], stream = new BlockStream()) {
+    async function* source() {
+      yield* events;
+    }
+    const blocks: AnyBlock[] = [];
+    for await (const block of stream.reduce(source())) blocks.push(block);
+    return blocks;
+  }
+
+  it("streams complete opening words once per section and batches the remaining text", async () => {
+    const opening: StreamEvent[] = [
+      { type: "text_delta", delta: "  " },
+      { type: "text_delta", delta: "Hel" },
+      { type: "text_delta", delta: "lo there fr" },
+    ];
+    expect(await streamBlocks(opening)).toMatchObject([
+      { type: "text_chunk", text: "  Hello there " },
+    ]);
+    const blocks = await streamBlocks([
+      ...opening,
+      { type: "text_delta", delta: "iend " },
+      { type: "text_delta", delta: "again" },
+      { type: "message_done", content: [], itemId: "", responseId: "" },
+      { type: "text_delta", delta: "Next " },
+    ]);
+    expect(blocks).toMatchObject([
+      { type: "text_chunk", text: "  Hello there " },
+      { type: "text_chunk", text: "friend again" },
+      { type: "text_done", fullText: "  Hello there friend again" },
+      { type: "text_chunk", text: "Next " },
+    ]);
+  });
+
+  it("counts previewed words toward the original 30-character flush", async () => {
+    const parts = ["You can ", "take ", "the ", "train ", "from ", "the "];
+    const events: StreamEvent[] = parts.map((delta) => ({ type: "text_delta", delta }));
+    expect(await streamBlocks(events.slice(0, 5))).toMatchObject([
+      { type: "text_chunk", text: "You can " },
+    ]);
+    expect(await streamBlocks(events)).toMatchObject([
+      { type: "text_chunk", text: "You can " },
+      { type: "text_chunk", text: "take the train from the " },
+    ]);
+  });
+
+  it("never repeats a preview on newline, threshold without a new space, or close", async () => {
+    const longWord = "x".repeat(30);
+    const blocks = await streamBlocks([
+      { type: "text_delta", delta: "First " },
+      { type: "text_delta", delta: "line\nsecond " },
+      { type: "message_done", content: [], itemId: "", responseId: "" },
+      { type: "text_delta", delta: "Next " },
+      { type: "text_delta", delta: longWord },
+      { type: "message_done", content: [], itemId: "", responseId: "" },
+      { type: "text_delta", delta: "Last " },
+      { type: "message_done", content: [], itemId: "", responseId: "" },
+    ]);
+    expect(blocks).toMatchObject([
+      { text: "First " },
+      { text: "line\n" },
+      { text: "second " },
+      { fullText: "First line\nsecond " },
+      { text: "Next " },
+      { text: longWord },
+      { fullText: `Next ${longWord}` },
+      { text: "Last " },
+      { fullText: "Last " },
+    ]);
+  });
+
+  it("keeps the original buffering outside ordinary default live text", async () => {
+    const events: StreamEvent[] = [{ type: "text_delta", delta: "Hello " }];
+    expect(new BlockStream().reduceSync(events)).toEqual([]);
+    expect(await streamBlocks(events, new BlockStream({ textFlushThreshold: 30 }))).toEqual([]);
+    expect(
+      await streamBlocks([{ type: "text_delta", delta: "Hello ", messageId: "native" }]),
+    ).toEqual([]);
+    expect(await streamBlocks([{ type: "text_delta", delta: "line\nnext " }])).toMatchObject([
+      { type: "text_chunk", text: "line\n" },
+    ]);
+  });
+
+  it.each(["1. ", "2) ", "  123. "])(
+    "keeps ordered-list openings in the normal buffer (%j)",
+    async (marker) => {
+      const opening: StreamEvent[] = [
+        { type: "text_delta", delta: marker.slice(0, -1) },
+        { type: "text_delta", delta: " " },
+        { type: "text_delta", delta: "Take the train " },
+      ];
+      expect(await streamBlocks(opening)).toEqual([]);
+      expect(
+        await streamBlocks([...opening, { type: "text_delta", delta: "from the station.\n" }]),
+      ).toMatchObject([
+        { type: "text_chunk", text: `${marker}Take the train from the station.\n` },
+      ]);
+    },
+  );
+
+  it.each(["  ", "  unfinished", "/command args ", "<command-name> ", "```js "])(
+    "does not preview incomplete or special text %j",
+    async (delta) => {
+      expect(await streamBlocks([{ type: "text_delta", delta }])).toEqual([]);
+    },
+  );
+
   it("message_done content renders without preceding text deltas", () => {
     const blocks = reduce([
       {

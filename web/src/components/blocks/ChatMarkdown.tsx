@@ -1646,6 +1646,7 @@ export function FilePathAwareMessageResponse({
   literalHtml = false,
   leadingCommand,
   isStreaming = false,
+  flushFinalText = false,
   linkPullRequestRefs = false,
   linkFactoryTicketRefs = false,
   personMentions = NO_PERSON_MENTIONS,
@@ -1661,6 +1662,7 @@ export function FilePathAwareMessageResponse({
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
   leadingCommand?: string;
+  flushFinalText?: boolean;
 }) {
   const outputPathMenu = useOutputFilePathMenu();
   const ticketScope = useFactoryTicketLinks();
@@ -1757,7 +1759,10 @@ export function FilePathAwareMessageResponse({
     () => (isString ? normalizeExplicitMathDelimiters(children as string) : ""),
     [isString, children],
   );
-  const throttledText = useThrottledValue(normalizedText, STREAM_MARKDOWN_THROTTLE_MS);
+  const throttledText = useThrottledValue(
+    normalizedText,
+    flushFinalText ? 0 : STREAM_MARKDOWN_THROTTLE_MS,
+  );
 
   // Defense-in-depth: a string child that is huge or carries a
   // giant unbroken token (e.g. a base64 data URL serialized into the text
