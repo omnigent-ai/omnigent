@@ -1162,6 +1162,9 @@ browser.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or rejected.
+  Agents can read open proposal ids and times through `project_get`, with `yours`
+  marking their own; accepting a session's proposal, with or without edits, or
+  rejecting it sends that session an automatic outcome notice.
   They also see a board notice to **Review** waiting proposals.
   When the Lead proposes one, its reply carries a `factory-mandate-proposal` block
   (`{"id": …}`, format in `web/src/lib/factoryFences.ts`) that its chat draws as a
