@@ -4471,7 +4471,7 @@ def _databricks_launch_materialization(
 
 
 def _databricks_codex_gateway(
-    host: str, profile: str
+    host: str, profile: str | None
 ) -> tuple[str, str, int | None, dict[str, object] | None]:
     """
     Return the Codex gateway URL, shell helper, cadence and structured auth for *host*.
