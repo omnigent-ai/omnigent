@@ -2938,6 +2938,84 @@ async def test_model_switch_mid_session_emits_new_model_change(
 
 
 @pytest.mark.asyncio
+async def test_planner_model_usage_reports_runtime_model_substitution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """A planner executed on another model emits the actual model after the requested one."""
+    user = _user_input_with_model("MODEL_PLACEHOLDER_M20", step_index=0)
+    planner = _planner_with_model_usage(step_index=2, model_enum="MODEL_PLACEHOLDER_M132")
+    frames = [_frame([user]), _frame([user, planner])]
+    sink = _PostSink()
+
+    await _run_with_telemetry(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=sink,
+        stream=_FrameScript(frames),
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+
+    model_change_events = [(et, d) for et, d in sink.posts if et == "external_model_change"]
+    assert [data["model"] for _, data in model_change_events] == [
+        "Gemini 2.5 Flash",
+        "Gemini 2.5 Pro",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_matching_planner_model_usage_does_not_re_emit_model_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """A planner executed on the requested model adds no duplicate model-change event."""
+    user = _user_input_with_model("MODEL_PLACEHOLDER_M20", step_index=0)
+    planner = _planner_with_model_usage(step_index=2, model_enum="MODEL_PLACEHOLDER_M20")
+    frames = [_frame([user]), _frame([user, planner])]
+    sink = _PostSink()
+
+    await _run_with_telemetry(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=sink,
+        stream=_FrameScript(frames),
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+
+    model_change_events = [(et, d) for et, d in sink.posts if et == "external_model_change"]
+    assert [data["model"] for _, data in model_change_events] == ["Gemini 2.5 Flash"]
+
+
+@pytest.mark.asyncio
+async def test_unknown_executed_model_enum_posts_raw_enum(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """An unknown runtime-substituted enum is reported raw rather than dropped."""
+    unknown_enum = "MODEL_PLACEHOLDER_M999"
+    planner = _planner_with_model_usage(model_enum=unknown_enum)
+    frames = [_frame([planner])]
+    sink = _PostSink()
+
+    await _run_with_telemetry(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=sink,
+        stream=_FrameScript(frames),
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+
+    model_change_events = [(et, d) for et, d in sink.posts if et == "external_model_change"]
+    assert [data["model"] for _, data in model_change_events] == [unknown_enum]
+
+
+@pytest.mark.asyncio
 async def test_model_change_replay_no_re_emit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
