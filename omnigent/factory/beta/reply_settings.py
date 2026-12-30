@@ -12,12 +12,12 @@ from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.managed_tasks import ConnectionProvider
-from omnigent.factory.team import FactoryTeam, factory_team
 from omnigent.server.preference_requests import read_preference_payload
 
 if TYPE_CHECKING:
-    from omnigent.entities import Conversation, Project
+    from omnigent.entities import Conversation
     from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.team import FactoryTeam
 
 #: "Allow Lead to reply" is on for a connection that never saved it.
 ALLOW_LEAD_REPLY_DEFAULT = True
@@ -69,14 +69,14 @@ def reply_settings(
 
 
 def reply_view(
-    provider: ConnectionProvider, stored: Any, factory: FactoryRuntime, project: Project
+    provider: ConnectionProvider, stored: Any, factory: FactoryRuntime, team: FactoryTeam | None
 ) -> dict[str, Any]:
     """Every connection view's reply fields, the same for every reader.
 
     Post as @omni is available only where the deployment wires up a bot sender, and is
-    never a choice for a team project, whose Lead replies only as @omni.
+    never a choice for a *team* project, whose Lead replies only as @omni. The caller
+    reads the team once for all its views.
     """
-    team = factory_team(factory, project) if provider.bot_sender else None
     available = (
         provider.bot_sender and factory.slack_reply_instructions is not None and team is None
     )
@@ -86,18 +86,18 @@ def reply_view(
 
 def bot_reply_instructions(
     factory: FactoryRuntime,
-    project: Project,
+    team: FactoryTeam | None,
     router: Conversation,
     channel_id: str,
     reply: ReplySettings,
 ) -> str | None:
     """How the Lead posts a reply to *channel_id*, as the deployment's hook says, or None
-    where it says nothing. A team project's Lead replies only as @omni: without the bot,
+    where it says nothing. A *team* project's Lead replies only as @omni: without the bot,
     this refuses, and the owner's account is never the fallback.
     """
     hook = factory.slack_reply_instructions
     instructions = hook(router, channel_id, reply.post_as_bot) if hook is not None else None
-    if not instructions and factory_team(factory, project) is not None:
+    if not instructions and team is not None:
         raise OmnigentError(TEAM_REPLIES_NEED_BOT, code=ErrorCode.FORBIDDEN)
     return instructions or None
 

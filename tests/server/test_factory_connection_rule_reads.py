@@ -846,16 +846,12 @@ def test_continuation_health_agrees_with_slack(connections: Any, db_uri: str, ca
     )
 
 
-#: A rule provider never posts as the bot, so its view reads no team for its project.
-PROJECT: Any = SimpleNamespace()
-
-
 @pytest.mark.parametrize("label", [OWNER, "https://example.test/account", "example"])
 def test_source_labels_omit_account_data(label: str) -> None:
     rule = replace(_rule(uuid4().hex, None, "jira", "missing"), source_scope={}, scope_key=label)
     factory: Any = SimpleNamespace(slack_reply_instructions=None)
     view = rule_view(
-        rule, WatcherHealth("needs_repair"), can_manage=False, factory=factory, project=PROJECT
+        rule, WatcherHealth("needs_repair"), can_manage=False, factory=factory, team=None
     )
     assert view["source_label"] == "Jira"
     assert "account_ref" not in view and "account_user_id" not in view
@@ -866,6 +862,6 @@ def test_a_wired_bot_hook_never_offers_rules_post_as_bot() -> None:
     factory: Any = SimpleNamespace(slack_reply_instructions=lambda *_: "Reply as the bot.")
     rule = _rule(uuid4().hex, None, "jira", "missing")
     view = rule_view(
-        rule, WatcherHealth("needs_repair"), can_manage=True, factory=factory, project=PROJECT
+        rule, WatcherHealth("needs_repair"), can_manage=True, factory=factory, team=None
     )
     assert view["post_as_bot"] is view["post_as_bot_available"] is False

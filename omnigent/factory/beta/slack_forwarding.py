@@ -198,12 +198,13 @@ def forwarding_destination(
         )
     # Only validated ids from the binding belong outside the untrusted fence.
     context = link_context(project.id, binding_id, binding["channel_id"])
-    reply = reply_settings(SLACK, binding, team=factory_team(factory, project))
+    team = factory_team(factory, project)
+    reply = reply_settings(SLACK, binding, team=team)
     if not reply.allow_lead_reply:
         context += "\n" + REPLIES_OFF
     # Quick answers skip the slot, so a team project without @omni refuses the forward.
     elif instructions := bot_reply_instructions(
-        factory, project, router, binding["channel_id"], reply
+        factory, team, router, binding["channel_id"], reply
     ):
         context += "\n" + instructions
     delivery = ConnectionDelivery(

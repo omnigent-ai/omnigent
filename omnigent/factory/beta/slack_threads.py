@@ -25,7 +25,7 @@ from omnigent.factory.beta.store import CLAIM_HOLDER_KEY, WORKSPACE_SCOPE, BetaS
 from omnigent.factory.managed_tasks import SLACK
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.stages import project_stages
-from omnigent.factory.team import factory_team
+from omnigent.factory.team import FactoryTeam, factory_team
 from omnigent.factory.ticket_store import parse_id
 
 if TYPE_CHECKING:
@@ -48,6 +48,8 @@ class SlackThread:
     channel_id: str
     thread_ts: str
     reply: ReplySettings
+    #: The project's verified team, read once with the link.
+    team: FactoryTeam | None
 
 
 def _invalid() -> OmnigentError:
@@ -102,11 +104,13 @@ def resolve_thread(factory: FactoryRuntime, project: Project, value: str) -> Sla
         or binding.payload.get("channel_id") != channel_id
     ):
         raise _invalid()
+    team = factory_team(factory, project)
     return SlackThread(
         binding_id,
         binding.payload["channel_id"],
         thread_ts,
-        reply_settings(SLACK, binding.payload, team=factory_team(factory, project)),
+        reply_settings(SLACK, binding.payload, team=team),
+        team,
     )
 
 
@@ -207,7 +211,11 @@ def slot_tool(call: BetaToolCall) -> str:
         raise BetaStoreError(REPLIES_OFF)
     # Before reserving, so a failing hook or a refusal can't strand the reservation.
     instructions = bot_reply_instructions(
-        call.runtime, call.project, call.conversation, destination.channel_id, destination.reply
+        call.runtime,
+        destination.team,
+        call.conversation,
+        destination.channel_id,
+        destination.reply,
     )
     # The one post outside the request's thread: the link's own channel, at its top level.
     thread_ts = None if body.top_level else destination.thread_ts

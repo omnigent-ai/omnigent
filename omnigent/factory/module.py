@@ -195,6 +195,7 @@ def _connection_rows(
     from omnigent.factory.beta.connection_rules import RULE_CAP, ConnectionRuleStore
     from omnigent.factory.beta.slack_link import list_links
     from omnigent.factory.beta.store import BetaStoreError
+    from omnigent.factory.team import factory_team
 
     try:
         rules = ConnectionRuleStore(factory.beta).list_by_project(project.id, limit=RULE_CAP).items
@@ -207,7 +208,9 @@ def _connection_rows(
         )
         for provider in RULE_PROVIDERS
     }
-    links = list_links(factory, project, limit=CONNECTION_TASK_PAGE)
+    links = list_links(
+        factory, project.id, team=factory_team(factory, project), limit=CONNECTION_TASK_PAGE
+    )
     rows[SLACK.source] = (
         [link["desired_state"] for link in links.items],
         links.next_cursor is not None,
