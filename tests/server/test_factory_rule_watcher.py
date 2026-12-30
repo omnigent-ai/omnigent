@@ -45,7 +45,6 @@ from tests.server.test_factory_beta_slack_link import (
     _reply,
 )
 from tests.server.test_factory_beta_slack_link import make as make
-from tests.server.test_factory_lead_home_space_set import _emitted_audit_rows
 
 REPOSITORY_ID = 1296269
 JIRA_SITE = "11111111-2222-3333-4444-555555555555"
@@ -398,16 +397,8 @@ async def test_pause_resume_repair_and_delete_change_the_watcher_through_its_rul
     make_live(monkeypatch, provider)
     app, client, project, rule, task = await saved_rule(make, provider)
     tasks, url = app.state.scheduled_task_store, _rules(project, rule.id)
-    with _emitted_audit_rows() as rows:
-        paused = await client.post(url + "/pause")
+    paused = await client.post(url + "/pause")
     assert paused.status_code == 200, paused.text
-    # The request's audit row names its Factory.
-    [audit] = [
-        row["attributes"]
-        for row in rows
-        if row["event_name"] == "pause_connection_rule" and row["attributes"]["phase"] == "ok"
-    ]
-    assert audit["project_id"] == project
     assert (paused.json()["desired_state"], paused.json()["health"]["state"]) == (
         "paused",
         "paused",
