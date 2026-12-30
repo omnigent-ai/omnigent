@@ -12,6 +12,7 @@ next activity digest can show the same short explanation.
   See [ticket priority](./factory-ticket-priority.md).
 - `expired-role` shows a System line when an event expires before reaching a role it named.
 - `hourly-limit` allows one line per ticket, role and reason in each UTC hour.
+- A session prompt waiting 30 minutes sends the project's router one notice per continuous wait; after all prompts are answered, a new prompt starts a new wait.
 
 ## How to get to it (user POV)
 
@@ -26,6 +27,17 @@ in the server's `OMNIGENT_FEATURES`. Enable Factory on the project, start its
 router and leave a role named QA without a session. The notices flag defaults
 off even with Factory enabled.
 
+For prompt notices, the database needs `pending_elicitation_since`.
+Include `factory,factory_prompt_periods` in `OMNIGENT_FEATURES`
+(`factory_digest_writes` follows Factory by default). Turn on `factory_prompt_periods`
+only after every server runs this build, with migration `9c27d4e8b6a1` applied.
+Older builds cannot end a period, so a new prompt could inherit its old start time
+during a mixed deploy. The setting defaults off. While off, cards never show
+"waiting on a prompt" and no prompt notices are sent.
+Enable Factory on the project and keep its router session running.
+
+`factory_undelivered_notices` isn't needed for prompt notices.
+
 1. Comment `@QA please review` on an active ticket. The router can accept the
    fallback. Check the ticket for `Not delivered to QA: no available session`.
 2. Repeat in the same hour. Reload the ticket or read its activity as an agent.
@@ -36,6 +48,11 @@ off even with Factory enabled.
 4. With no router session, comment `@QA please review` and wait out the
    24-hour pending window. The ticket shows `Not delivered to QA: notification
    expired`. See `test_expiry_names_the_mentioned_role_within_its_sql_budget`.
+5. Open a prompt, wait 30 minutes, then check the router for one prompt-wait notice.
+   Answer all prompts; a new prompt starts a fresh 30-minute wait, even across Factory toggles.
+   Clock-driven coverage:
+   `tests/factory/test_board_scan.py::test_prompt_period_notice_uses_durable_input_identity` and
+   `tests/stores/test_conversation_store.py::test_pending_period_starts_fresh_after_factory_off_zero_and_reenable`.
 
 ## Gotchas
 

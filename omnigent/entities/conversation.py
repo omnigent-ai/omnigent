@@ -333,6 +333,7 @@ class Conversation:
     # session's agent is parked on a terminal prompt (None = not parked).
     live_status: str | None = None
     pending_elicitation_count: int | None = None
+    pending_elicitation_since: int | None = None
     runner_last_seen: int | None = None
     # Store snapshot used to fence recovery against concurrently accepted input.
     next_position: int | None = None

@@ -12,7 +12,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
 import httpx
@@ -49,11 +49,12 @@ from omnigent.factory.stall import (
     untimed_wait_watched,
     without_holds,
 )
+from omnigent.factory.ticket_card_status import PROMPT_WAIT_SECONDS
 from omnigent.factory.ticket_outputs import linked_pull_requests
 from omnigent.factory.ticket_store import EventActor, PendingNotification, ScanEvent, Ticket
 from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.server import github_pr_status
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store import PENDING_PERIOD_PAGE_SIZE, PROJECT_IDENTITY_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
 SCAN_SECONDS = 60
@@ -164,6 +165,11 @@ class _ReminderBudget:
     remaining: int = REMINDERS_PER_PASS
 
 
+@dataclass(frozen=True)
+class _RouterSnapshot:
+    session: Conversation | None
+
+
 class _ScanSessions:
     """One project's routing snapshot. Local reads stay lazy without a delivery hook."""
 
@@ -174,14 +180,17 @@ class _ScanSessions:
         roles: Roles,
         router: Callable[[Project], Conversation | None],
         delivery: BoardScanDelivery | None,
+        router_snapshot: _RouterSnapshot | None = None,
     ) -> None:
         self._runtime = runtime
         self._project = project
         self._roles = roles
         self._router = router
         self._delivery = delivery
-        self._router_loaded = False
-        self._router_id: str | None = None
+        self._router_loaded = router_snapshot is not None and delivery is None
+        self._router_id = (
+            router_snapshot.session.id if router_snapshot and router_snapshot.session else None
+        )
         self._checked: set[str] = set()
         self._live: dict[str, str | None] = {}
 
@@ -225,6 +234,8 @@ class _ScanSessions:
             if session_id not in self._checked:
                 await self.resolve()
             return session_id if self._live.get(session_id) == role_id else None
+        if role_id == self._roles.router and self._router_loaded:
+            return self._router_id
         session = await asyncio.to_thread(
             self._runtime.project_session,
             self._project,
@@ -252,6 +263,10 @@ class BoardScan:
         github_transport: httpx.AsyncBaseTransport | None = None,
         github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
         scan_interval: Callable[[], float] | None = None,
+        prompt_notice: Callable[
+            [Project, Conversation, str, str], Awaitable[Literal["attempted", "retry"]]
+        ]
+        | None = None,
     ) -> None:
         self._runtime = runtime
         self._owner_scope = owner_scope
@@ -261,6 +276,7 @@ class BoardScan:
         self._enabled = enabled
         self._owned_projects = owned_projects
         self._delivery = delivery
+        self._prompt_notice = prompt_notice
         self._clock = clock
         runtime.backlog.enabled = self._open
         self._monotonic = monotonic
@@ -279,6 +295,8 @@ class BoardScan:
         )
         # Each project's own rotation through its active tickets.
         self._merge_cursor: dict[tuple[int, str], str | None] = {}
+        self._prompt_after: dict[tuple[int, str], str | None] = {}
+        self._prompt_attempted: LRUCache[tuple[int, str, str, int], bool] = LRUCache(4096)
 
     async def _seconds_between_scans(self) -> float | None:
         """The scan interval, read off the event loop: ``None`` is off, a failed read is 60 s."""
@@ -380,6 +398,81 @@ class BoardScan:
                 extra=debug_event("factory_stall_scan_unavailable"),
             )
 
+    async def _prompt_period_notice(
+        self, workspace: int, project: Project, deadline: float, budget: _ReminderBudget
+    ) -> _RouterSnapshot | None:
+        store = self._runtime.conversation_store
+        if store is None or self._prompt_notice is None or not budget.remaining:
+            return None
+        scope = (workspace, project.id)
+        page = await asyncio.to_thread(
+            store.list_project_pending_periods_page,
+            project.id,
+            after=self._prompt_after.get(scope),
+        )
+        self._prompt_after[scope] = (
+            page[-1].session_id if len(page) == PENDING_PERIOD_PAGE_SIZE else None
+        )
+        aged = [
+            row
+            for row in page
+            if (row.count or 0) > 0
+            and row.since is not None
+            and row.since <= self._clock() - PROMPT_WAIT_SECONDS
+            and not self._prompt_attempted.get(
+                (workspace, project.id, row.session_id, row.since), False
+            )
+        ]
+        period = aged[0] if aged else None
+        if period is None or period.since is None:
+            return None
+        if len(aged) > 1:
+            self._prompt_after[scope] = period.session_id
+        router = await asyncio.to_thread(self._router, project)
+        snapshot = _RouterSnapshot(router)
+        if router is None:
+            return snapshot
+        try:
+            source = await asyncio.to_thread(
+                self._runtime.project_session,
+                project,
+                period.session_id,
+                label_keys=(),
+                factory_pending_period=True,
+            )
+            if (
+                source is None
+                or source.pending_elicitation_count != period.count
+                or source.pending_elicitation_since != period.since
+                or self._monotonic() >= deadline
+                or not await asyncio.to_thread(self._open)
+            ):
+                # A stale candidate must not keep hiding later members of its page.
+                self._prompt_after[scope] = period.session_id
+                return snapshot
+            stable_id = uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"factory-prompt-wait-v1:{workspace}:{project.id}:{source.id}:{period.since}",
+            ).hex
+            started = datetime.fromtimestamp(period.since, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+            # Admission deduplicates the session period across individual prompts.
+            text = f"Session {source.id} has been waiting on a prompt since {started}."
+            budget.remaining -= 1
+            self._prompt_attempted[(workspace, project.id, source.id, period.since)] = True
+            try:
+                outcome = await self._prompt_notice(project, router, text, stable_id)
+                if outcome == "retry":
+                    self._prompt_attempted.pop((workspace, project.id, source.id, period.since))
+            except Exception as error:  # noqa: BLE001 - Other reminders must still run.
+                _logger.warning(
+                    "Prompt wait notice failed for session %s (%s)",
+                    source.id,
+                    type(error).__name__,
+                )
+        except Exception as error:  # noqa: BLE001 - Prompt notices must not suppress stalls.
+            _logger.warning("Prompt period notice unavailable (%s)", type(error).__name__)
+        return snapshot
+
     async def _project(
         self, workspace: int, project_id: str, deadline: float, budget: _ReminderBudget
     ) -> None:
@@ -387,12 +480,20 @@ class BoardScan:
         if project is None:
             self._cycles.pop((workspace, project_id), None)
             self._finished_after.pop((workspace, project_id), None)
+            self._prompt_after.pop((workspace, project_id), None)
             return
         # The owner hook if supplied, else the owner's tickets-store generation, as the outbox.
         scope = await project_owner_scope(self._runtime, project, self._owner_scope)
         with scope:
             if not await asyncio.to_thread(self._runtime.project_active, project):
                 return
+            router_snapshot = None
+            try:
+                router_snapshot = await self._prompt_period_notice(
+                    workspace, project, deadline, budget
+                )
+            except Exception as error:  # noqa: BLE001 - Prompt notices must not suppress stalls.
+                _logger.warning("Prompt period notice unavailable (%s)", type(error).__name__)
             raw = project.config.get("reliability")
             settings = raw if isinstance(raw, dict) else {}
             if settings.get("enabled") is False:
@@ -423,7 +524,9 @@ class BoardScan:
                     for key in self._runtime.backlog.stalls
                     if key[:2] == (workspace, project_id)
                 }
-            sessions = _ScanSessions(self._runtime, project, roles, self._router, self._delivery)
+            sessions = _ScanSessions(
+                self._runtime, project, roles, self._router, self._delivery, router_snapshot
+            )
             deferred = untriageable = unwritten_waits = 0
             invalid_waits = 0
             unreadable_tickets: list[int | None] = []

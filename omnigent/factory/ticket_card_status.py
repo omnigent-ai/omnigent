@@ -35,6 +35,7 @@ from omnigent.stores.conversation_store.activity_error import LATEST_ACTIVITY_ER
 
 _logger = logging.getLogger(__name__)
 CARD_CANDIDATES_MAX = 200
+PROMPT_WAIT_SECONDS = 30 * 60
 
 
 def _readable(
@@ -118,6 +119,12 @@ def _agent_state(session: Conversation, now: int) -> str:
     """The roster's state words, from persisted approval, turn and error observations."""
     if session.archived:
         return "archived"
+    if (
+        (session.pending_elicitation_count or 0) > 0
+        and session.pending_elicitation_since is not None
+        and session.pending_elicitation_since <= now - PROMPT_WAIT_SECONDS
+    ):
+        return "waiting on a prompt"
     if (session.pending_elicitation_count or 0) > 0 or (
         session.live_status == "running" and session.blocked_on
     ):
@@ -171,7 +178,8 @@ def _agent(
         "last_update": session.updated_at,
         "raised_ask": raised_ask,
         # This is a session-state hint, not the viewer's permission to submit a response.
-        "can_respond": not session.archived and (raised_ask or state == "waiting for approval"),
+        "can_respond": not session.archived
+        and (raised_ask or state in ("waiting for approval", "waiting on a prompt")),
     }
 
 
@@ -196,11 +204,18 @@ class _NamedSessions:
 
 
 def _named_sessions(
-    factory: FactoryRuntime, caller: FactoryCaller, access: FactoryAccess, session_ids: list[str]
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    access: FactoryAccess,
+    session_ids: list[str],
+    *,
+    factory_pending_period: bool = False,
 ) -> _NamedSessions:
     """Read the sessions, which of them the caller can read, and those ones' names."""
     sessions = access.conversation_store.get_conversations(
-        session_ids, label_keys=(LATEST_ACTIVITY_ERROR_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY)
+        session_ids,
+        label_keys=(LATEST_ACTIVITY_ERROR_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY),
+        factory_pending_period=factory_pending_period,
     )
     eligible = [
         session
@@ -278,7 +293,9 @@ def _stored_labels(labels: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any
 
 
 # Sessions in these states may still be working, or the card can't tell that they aren't.
-_WORKING_OR_UNKNOWN = frozenset({"running", "waiting", "waiting for approval", "unknown"})
+_WORKING_OR_UNKNOWN = frozenset(
+    {"running", "waiting", "waiting for approval", "waiting on a prompt", "unknown"}
+)
 
 
 def _stall_claimable(
@@ -390,7 +407,9 @@ def enrich_ticket_page(
     try:
         totals = factory.tickets.card_session_totals(caller.project.id, ticket_ids)
         links = factory.tickets.card_session_ids(caller.project.id, ticket_ids)
-        named = _named_sessions(factory, caller, access, _candidates(links))
+        named = _named_sessions(
+            factory, caller, access, _candidates(links), factory_pending_period=True
+        )
     except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
         _logger.warning("Could not read ticket card agent status (%s)", type(exc).__name__)
     try:

@@ -6,7 +6,7 @@ import asyncio
 import time
 import uuid
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -51,6 +51,7 @@ from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.home_space import one_shot_fault
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import FakeClock
@@ -158,6 +159,308 @@ def _lead_delivery(board: _Board, project):
         return True if accepted else accepted
 
     return lead, inputs, deliver
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reliability", [False, True])
+async def test_prompt_period_notice_uses_durable_input_identity(
+    scan_board, monkeypatch, reliability, record_property
+):
+    """Waiting periods must reach only their router once, including after a scanner restart."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    board, clock = scan_board
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    project = board.project()
+    SqlAlchemyProjectStore(board.db_uri).update(
+        project.id, user_id=OWNER, config={"reliability": {"enabled": reliability}}
+    )
+    lead, inputs, deliver = _lead_delivery(board, project)
+    board.worker = _worker(board, clock, deliver=deliver, scan_interval=lambda: 0.5)
+    source = board.session(project)
+    other = board.project(owner="other@example.test")
+    board.flag_off.add(other.user_id)
+    foreign = board.session(other)
+    board.conversations.set_pending_elicitation_count(source, 1)
+    board.conversations.set_pending_elicitation_count(foreign, 1)
+    await _flush_usage(board)
+    counts = []
+    sizes = []
+    try:
+        clock.now += 1799
+        with recorded_statements(board.db_uri, own_work_only=True) as quiet:
+            await board.worker._board_scan.maybe_scan(leased=False)
+        counts.append(len(inputs.conversations.list_pending_inputs(lead)))
+        assert not any(
+            "FROM conversations" in sql or "FROM conversation_labels" in sql for sql in quiet
+        )
+        first = []
+        for visit in range(3):
+            clock.now += 1
+            with recorded_statements(board.db_uri, own_work_only=True) as statements:
+                await board.worker._board_scan.maybe_scan(leased=False)
+            sizes.append(len(statements))
+            if visit == 0:
+                first = list(statements)
+            else:
+                assert not any(
+                    "FROM conversations" in sql or "FROM conversation_labels" in sql
+                    for sql in statements
+                )
+            counts.append(len(inputs.conversations.list_pending_inputs(lead)))
+        board.worker = _worker(board, clock, deliver=deliver, scan_interval=lambda: 0.5)
+        clock.now += 1
+        with recorded_statements(board.db_uri, own_work_only=True) as restarted:
+            await board.worker._board_scan.maybe_scan(leased=False)
+        counts.append(len(inputs.conversations.list_pending_inputs(lead)))
+        board.conversations.set_pending_elicitation_count(source, 0)
+        clock.now += 1
+        board.conversations.set_pending_elicitation_count(source, 1)
+        clock.now += 1800
+        await board.worker._board_scan.maybe_scan(leased=False)
+        counts.append(len(inputs.conversations.list_pending_inputs(lead)))
+        record_property("prompt_sql", str((reliability, len(quiet), sizes, len(restarted))))
+        record_property("prompt_quiet_statements", "\n".join(quiet))
+        record_property("prompt_first_statements", "\n".join(first))
+        record_property("prompt_restart_statements", "\n".join(restarted))
+        if get_or_create_engine(board.db_uri).dialect.name == "sqlite":
+            assert (len(quiet), sizes, len(restarted)) == (
+                (33, [79, 33, 33], 64) if reliability else (24, [70, 24, 24], 55)
+            )
+        assert counts == [0, 1, 1, 1, 1, 2]
+        pending = inputs.conversations.list_pending_inputs(lead)
+        assert all(source in str(item.data) and foreign not in str(item.data) for item in pending)
+        assert pending[0].id != pending[1].id
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_prompt_period_notice_retries_after_runner_reconnects(scan_board, monkeypatch):
+    """An offline router must receive its deferred period once after its runner reconnects."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    board, clock = scan_board
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    project = board.project()
+    lead, inputs, deliver = _lead_delivery(board, project)
+    board.worker = _worker(board, clock, deliver=deliver)
+    source = board.session(project)
+    board.conversations.set_pending_elicitation_count(source, 1)
+    stable_id = uuid.uuid5(
+        uuid.NAMESPACE_URL,
+        f"factory-prompt-wait-v1:{current_workspace_id()}:{project.id}:{source}:{int(clock())}",
+    ).hex
+    board.conversations.clear_runner_liveness("board-scan-runner")
+    clock.now += 1800
+    try:
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert inputs.conversations.list_pending_inputs(lead) == []
+        board.conversations.touch_runner_liveness(["board-scan-runner"], int(time.time()))
+        clock.now += 61
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert [item.id for item in inputs.conversations.list_pending_inputs(lead)] == [stable_id]
+        clock.now += 61
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert [item.id for item in inputs.conversations.list_pending_inputs(lead)] == [stable_id]
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_prompt_period_revalidates_a_reopened_prompt(scan_board, monkeypatch):
+    """A prompt answered and reopened during the router read must age again before delivery."""
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    board, clock = scan_board
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    project = board.project()
+    lead, inputs, deliver = _lead_delivery(board, project)
+    board.worker = _worker(board, clock, deliver=deliver, scan_interval=lambda: 0.5)
+    source = board.session(project)
+    board.conversations.set_pending_elicitation_count(source, 1)
+    clock.now += 1800
+    await _flush_usage(board)
+    engine = get_or_create_engine(board.db_uri)
+    reopened = False
+
+    def reopen_on_router_read(connection, _cursor, statement, parameters, context, _many):
+        nonlocal reopened
+        parameter_sets = context.compiled_parameters or [parameters]
+        values = (
+            value
+            for bound in parameter_sets
+            for value in (bound.values() if isinstance(bound, Mapping) else bound)
+        )
+        keys = {
+            value.hex() if isinstance(value, (bytes, memoryview)) else str(value).replace("-", "")
+            for value in values
+        }
+        if not reopened and "FROM conversations" in statement and lead in keys:
+            reopened = True
+            connection.execute(
+                sa.update(SqlConversationMetadata)
+                .where(SqlConversationMetadata.id == source)
+                .values(pending_elicitation_since=int(clock()))
+            )
+
+    sa.event.listen(engine, "before_cursor_execute", reopen_on_router_read)
+    try:
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert reopened
+        assert inputs.conversations.list_pending_inputs(lead) == []
+        assert board.conversations.get_conversation(
+            source, factory_pending_period=True
+        ).pending_elicitation_since == int(clock())
+        clock.now += 1800
+        # The stale candidate advanced the bounded cursor; finish that page before wrapping.
+        await board.worker._board_scan.maybe_scan(leased=False)
+        clock.now += 1
+        await board.worker._board_scan.maybe_scan(leased=False)
+        pending = inputs.conversations.list_pending_inputs(lead)
+        assert len(pending) == 1
+        assert source in str(pending[0].data)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", reopen_on_router_read)
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_prompt_period_scan_rotates_past_a_full_session_page(scan_board, monkeypatch):
+    """A later aged member must be found without scanning past the per-project page budget."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    board, clock = scan_board
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    project = board.project()
+    SqlAlchemyProjectStore(board.db_uri).update(
+        project.id, user_id=OWNER, config={"reliability": {"enabled": False}}
+    )
+    lead, inputs, deliver = _lead_delivery(board, project)
+    board.worker = _worker(board, clock, deliver=deliver)
+    for number in range(1, 130):
+        board.session(project, session_id=f"{number:032x}")
+    source = board.session(project, session_id="f" * 32)
+    board.conversations.set_pending_elicitation_count(source, 1)
+    clock.now += 1800
+    try:
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert inputs.conversations.list_pending_inputs(lead) == []
+        clock.now += 61
+        await board.worker._board_scan.maybe_scan(leased=False)
+        pending = inputs.conversations.list_pending_inputs(lead)
+        assert len(pending) == 1 and source in str(pending[0].data)
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_prompt_notice_and_router_stall_share_one_conversation_read(scan_board, monkeypatch):
+    """A prompt notice and a stall assigned to the router must share its conversation read."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    board, clock = scan_board
+    clock.now = time.time()
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    project = board.project()
+    lead, inputs, deliver = _lead_delivery(board, project)
+    board.worker = _worker(board, clock, deliver=deliver)
+    role = board.factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+    ticket = _ticket(board, project, role, stage_id="in_progress")
+    source = board.session(project)
+    board.conversations.set_pending_elicitation_count(source, 1)
+    clock.now += 1801
+    await _flush_usage(board)
+    read = board.conversations.get_conversation
+    router_reads = []
+
+    def observe_read(session_id, **options):
+        # Role-qualified reads exclude admission's independent recipient checks.
+        if session_id == lead and PROJECT_IDENTITY_LABEL_KEY in (options.get("label_keys") or ()):
+            with recorded_statements(board.db_uri, own_work_only=True) as statements:
+                result = read(session_id, **options)
+            router_reads.extend(sql for sql in statements if "FROM conversations" in sql)
+            return result
+        return read(session_id, **options)
+
+    monkeypatch.setattr(board.conversations, "get_conversation", observe_read)
+    try:
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert len(router_reads) == 1, router_reads
+        pending = inputs.conversations.list_pending_inputs(lead)
+        assert len(pending) == 1 and source in str(pending[0].data)
+        reminders = _reminders(board, project, ticket)
+        assert len(reminders) == 1
+        assert ticket_store.notification_singleton_recipient(reminders[0]) == lead
+        assert "has stalled" in reminders[0].payload["text"]
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_prompt_router_read_failure_preserves_same_pass_stall_reminder(scan_board):
+    """A failed prompt-router read must not suppress an unrelated ticket's stall reminder."""
+    board, clock = scan_board
+    clock.now = time.time()
+    project = board.project()
+    lead, inputs, deliver = _lead_delivery(board, project)
+    board.worker = _worker(board, clock, deliver=deliver)
+    role = board.factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+    ticket = _ticket(board, project, role, stage_id="in_progress")
+    source = board.session(project)
+    board.conversations.set_pending_elicitation_count(source, 1)
+    clock.now = time.time() + 1801
+    try:
+        # The projected prompt page reads metadata; its router lookup first reads conversations.
+        with one_shot_fault(board.db_uri, "conversations") as fault:
+            fault["armed"] = True
+            await board.worker._board_scan.maybe_scan(leased=False)
+        assert not fault["armed"]
+        reminders = _reminders(board, project, ticket)
+        assert len(reminders) == 1
+        assert ticket_store.notification_singleton_recipient(reminders[0]) == lead
+        assert "has stalled" in reminders[0].payload["text"]
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_failed_prompt_period_notice_is_not_retried_each_visit(scan_board, monkeypatch):
+    """A refused database admission must consume its period attempt until the scanner restarts."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    board, clock = scan_board
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    project = board.project()
+    lead, inputs, deliver = _lead_delivery(board, project)
+    board.worker = _worker(board, clock, deliver=deliver)
+    source = board.session(project)
+    board.conversations.set_pending_elicitation_count(source, 1)
+    clock.now += 1800
+    engine = get_or_create_engine(board.db_uri)
+
+    def refuse_input(_connection, _cursor, statement, parameters, _context, _many):
+        if statement.startswith("INSERT INTO conversation_items"):
+            raise sa.exc.OperationalError(
+                statement, parameters, RuntimeError("storage unavailable")
+            )
+
+    try:
+        sa.event.listen(engine, "before_cursor_execute", refuse_input)
+        try:
+            await board.worker._board_scan.maybe_scan(leased=False)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", refuse_input)
+        clock.now += 61
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert inputs.conversations.list_pending_inputs(lead) == []
+        board.worker = _worker(board, clock, deliver=deliver)
+        clock.now += 61
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert len(inputs.conversations.list_pending_inputs(lead)) == 1
+    finally:
+        await inputs.shutdown()
 
 
 @pytest.mark.asyncio

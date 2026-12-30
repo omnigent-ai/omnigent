@@ -751,6 +751,18 @@ class SpawnTreeUsage:
     session_usage: dict[str, Any]
 
 
+PENDING_PERIOD_PAGE_SIZE = 128
+
+
+@dataclass(frozen=True)
+class SessionPendingPeriod:
+    """A session's pending count and nonzero-count period start, in epoch seconds."""
+
+    session_id: str
+    count: int | None
+    since: int | None
+
+
 @dataclass(frozen=True)
 class SessionActivity:
     """
@@ -1176,6 +1188,8 @@ class ConversationStore(ABC):
         self.runner_binding_project: (
             Callable[[Conversation, Callable[[str], Project | None]], str | None] | None
         ) = None
+        # The app enables period reads and writes after the schema and every server are ready.
+        self.factory_pending_periods_enabled: Callable[[], bool] | None = None
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:
@@ -1336,13 +1350,19 @@ class ConversationStore(ABC):
 
     @abstractmethod
     def get_conversation(
-        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+        self,
+        conversation_id: str,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+        factory_pending_period: bool = False,
     ) -> Conversation | None:
         """
         Return the conversation, or ``None`` if it does not exist.
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
+        :param factory_pending_period: Opt into the period column only while
+            ``factory_pending_periods_enabled`` is on; otherwise the period stays ``None``.
         :param label_keys: Exact label keys to load; ``None`` loads all labels.
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
@@ -1468,7 +1488,11 @@ class ConversationStore(ABC):
 
     @abstractmethod
     def get_conversations(
-        self, conversation_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+        self,
+        conversation_ids: list[str],
+        *,
+        label_keys: tuple[str, ...] | None = None,
+        factory_pending_period: bool = False,
     ) -> dict[str, Conversation]:
         """
         Fetch a batch of conversations by id in a single round-trip.
@@ -1484,6 +1508,8 @@ class ConversationStore(ABC):
             e.g. ``["conv_abc123", "conv_def456"]``. Duplicates are
             tolerated. Empty input returns an empty map without
             touching the database.
+        :param factory_pending_period: Opt into the period column only while
+            ``factory_pending_periods_enabled`` is on; otherwise the period stays ``None``.
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: Mapping ``{conversation_id: Conversation}``. Ids that
             don't resolve to a row are omitted (the caller decides
@@ -1620,6 +1646,15 @@ class ConversationStore(ABC):
         """
         raise NotImplementedError
 
+    def list_project_pending_periods_page(
+        self, project_id: str, *, after: str | None = None
+    ) -> list[SessionPendingPeriod]:
+        """Read at most 128 members in ID order, without filtering out younger periods.
+
+        Return no rows without querying while ``factory_pending_periods_enabled`` is off.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def retire_idle_run_sandbox(
         self,
@@ -1666,6 +1701,10 @@ class ConversationStore(ABC):
         :returns: Side-chat ids, e.g. ``["conv_side1"]``.
         """
         ...
+
+    def has_item(self, conversation_id: str, item_id: str) -> bool:
+        """Whether any persisted item matches the conversation and item id."""
+        return self.get_item(conversation_id, item_id) is not None
 
     @abstractmethod
     def get_item(
@@ -2869,7 +2908,9 @@ class ConversationStore(ABC):
 
         Written on every pending-elicitation publish/resolve so any
         replica's session list shows parked approvals. Must NOT bump
-        ``updated_at``.
+        ``updated_at``. Maintain the continuous nonzero-count period's start
+        in the same write; overlapping prompts share a session period.
+        While tracking is off, attempt to clear the saved start on every write.
 
         :param conversation_id: Session/conversation identifier.
         :param count: Outstanding elicitations, ``>= 0``.

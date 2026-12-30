@@ -845,7 +845,11 @@ class FactoryRuntime:
             _SESSION_READS.reset(token)
 
     def session_conversation(
-        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+        self,
+        session_id: str,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+        factory_pending_period: bool = False,
     ) -> Conversation | None:
         """Read a session, honoring an operation's optional bounded projection."""
         if self._sessions is None:
@@ -853,6 +857,10 @@ class FactoryRuntime:
         reads = _SESSION_READS.get()
         if label_keys is None and reads is not None and reads.runtime is self:
             label_keys = reads.label_keys
+        if factory_pending_period:
+            return self._sessions.get_conversation(
+                session_id, label_keys=label_keys, factory_pending_period=True
+            )
         if label_keys is None:
             return self._sessions.get_conversation(session_id)
         return self._sessions.get_conversation(session_id, label_keys=label_keys)
@@ -1675,18 +1683,20 @@ class FactoryRuntime:
         session_id: str | None,
         *,
         label_keys: tuple[str, ...] | None = None,
+        factory_pending_period: bool = False,
     ) -> Conversation | None:
         """*session_id* when it may receive *project*'s ticket deliveries: an open session
         filed in the project and owned by the project's owner. Otherwise ``None``, and a
         session outside the project or its owner's sessions is logged."""
         if session_id is None or self._sessions is None:
             return None
-        if label_keys is None:
-            session = self.session_conversation(session_id)
-        else:
-            session = self.session_conversation(
-                session_id, label_keys=tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
-            )
+        session = self.session_conversation(
+            session_id,
+            label_keys=None
+            if label_keys is None
+            else tuple(sorted({CLOSED_LABEL_KEY, *label_keys})),
+            factory_pending_period=factory_pending_period,
+        )
         return self.eligible_project_session(project, session)
 
     def eligible_project_session(
@@ -1727,9 +1737,9 @@ class FactoryRuntime:
             return False
         if self._session_owner is not None and self._session_owner(session) != project.user_id:
             return False
-        return self._sessions.get_item(
+        return self._sessions.has_item(
             session.id, input_id
-        ) is not None or self._sessions.factory_delivery_saved(session.id, input_id)
+        ) or self._sessions.factory_delivery_saved(session.id, input_id)
 
     def finish_identity_session_start(self, session_id: str) -> None:
         """Commit readiness only while this creator still owns its reservation."""

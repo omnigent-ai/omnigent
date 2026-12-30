@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import re
+import sqlite3
 import threading
 import uuid
 from collections.abc import Callable, Iterator
@@ -17,7 +18,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from sqlalchemy import bindparam, event, text
 from sqlalchemy.dialects import mysql, postgresql, sqlite
-from sqlalchemy.exc import DBAPIError, MultipleResultsFound, OperationalError
+from sqlalchemy.exc import DBAPIError, MultipleResultsFound, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlConversationItem
@@ -11447,6 +11448,298 @@ def test_list_conversations_archived_only_returns_only_archived(
     assert active.id not in ids
 
 
+@pytest.mark.parametrize(
+    ("original", "attributes", "expected"),
+    [
+        (sqlite3.OperationalError("no such column: pending_elicitation_since"), {}, True),
+        (Exception("pending_elicitation_since"), {"sqlstate": "42703"}, True),
+        (Exception("pending_elicitation_since"), {"pgcode": "42703"}, True),
+        (Exception(1054, "Unknown column 'pending_elicitation_since'"), {}, True),
+        (sqlite3.OperationalError("no such column: other_column"), {}, False),
+    ],
+)
+def test_missing_pending_period_column_error(
+    original: Exception, attributes: dict[str, str], expected: bool
+) -> None:
+    """Only definitive missing-period-column errors allow caching column absence."""
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        _is_missing_pending_elicitation_since,
+    )
+
+    for name, value in attributes.items():
+        setattr(original, name, value)
+    assert _is_missing_pending_elicitation_since(DBAPIError(None, None, original)) is expected
+
+
+@pytest.mark.parametrize("old_count", [0, None])
+def test_pending_count_period_uses_one_update(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    old_count: int | None,
+) -> None:
+    """A reopened period must replace a stale age and preserve overlapping waits in one write."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.stores.conversation_store import sqlalchemy_store
+    from tests.factory._beta_helpers import FakeClock
+
+    clock = FakeClock()
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    store = conversation_store
+    engine = get_or_create_engine(db_uri)
+    enabled = True
+    store.factory_pending_periods_enabled = lambda: enabled
+    session_id = store.create_conversation().id
+    start = int(clock())
+    enabled = False
+    store.set_pending_elicitation_count(session_id, 0)
+    with engine.begin() as connection:
+        connection.execute(
+            update(SqlConversationMetadata)
+            .where(SqlConversationMetadata.id == session_id)
+            .values(pending_elicitation_count=old_count, pending_elicitation_since=start - 3600)
+        )
+    for enabled, count, expected in (
+        (True, 1, start),
+        (True, 2, start),
+        (True, 1, start),
+        (True, 0, None),
+        (True, 1, start + 4),
+        (False, 0, None),
+        (True, 1, start + 6),
+        (False, 0, None),
+    ):
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            store.set_pending_elicitation_count(session_id, count)
+        setup = (
+            {"PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000", "BEGIN IMMEDIATE"}
+            if engine.dialect.name in {"sqlite", "cloudflare_d1"}
+            else set()
+        )
+        queries = [sql for sql in statements if sql not in setup]
+        assert len(queries) == 1 and queries[0].lstrip().upper().startswith("UPDATE "), queries
+        saved = store.get_conversation(session_id, factory_pending_period=True)
+        assert saved is not None
+        assert saved.pending_elicitation_count == count
+        assert saved.pending_elicitation_since == expected
+        set_clause = re.split(r"\b(?:SET|WHERE)\b", queries[0], flags=re.IGNORECASE)[1]
+        columns = re.findall(r"(?:^|,)\s*([^\s=,]+)\s*=", set_clause)
+        assert [
+            engine.dialect.identifier_preparer.unformat_identifiers(column)[-1]
+            for column in columns
+        ] == (
+            ["pending_elicitation_since", "pending_elicitation_count"]
+            if enabled
+            else ["pending_elicitation_count", "pending_elicitation_since"]
+        )
+        clock.now += 1
+
+
+@pytest.mark.parametrize("known_column", [False, True])
+@pytest.mark.parametrize("failure", ["clear_dbapi", "clear_wrapper", "both"])
+@pytest.mark.parametrize("repair_count", [0, 1])
+def test_pending_count_zero_write_failure_does_not_cache_column_absence(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    known_column: bool,
+    failure: str,
+    repair_count: int,
+) -> None:
+    """Any later off-path write repairs a failed clear before a new period starts."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+    from tests.factory._beta_helpers import FakeClock
+
+    clock = FakeClock()
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    conversation_store.factory_pending_periods_enabled = lambda: True
+    session_id = conversation_store.create_conversation().id
+    conversation_store.set_pending_elicitation_count(session_id, 1)
+    store = conversation_store if known_column else SqlAlchemyConversationStore(db_uri)
+    store.factory_pending_periods_enabled = lambda: False
+    expected_cache = True if known_column else None
+    engine = get_or_create_engine(db_uri)
+
+    def refuse_update(_connection: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if not statement.lstrip().upper().startswith("UPDATE "):
+            return
+        if "pending_elicitation_since" in statement:
+            if failure == "clear_dbapi":
+                raise OperationalError(statement, {}, RuntimeError("period clear unavailable"))
+            raise SQLAlchemyError("period clear unavailable")
+        if failure == "both":
+            raise OperationalError(statement, {}, RuntimeError("count-only write unavailable"))
+
+    event.listen(engine, "before_cursor_execute", refuse_update)
+    try:
+        if failure == "both":
+            with pytest.raises(OperationalError, match="count-only write unavailable"):
+                store.set_pending_elicitation_count(session_id, 0)
+        else:
+            store.set_pending_elicitation_count(session_id, 0)
+    finally:
+        event.remove(engine, "before_cursor_execute", refuse_update)
+    assert store._pending_elicitation_since_exists is expected_cache
+    reader = SqlAlchemyConversationStore(db_uri)
+    reader.factory_pending_periods_enabled = lambda: True
+    saved = reader.get_conversation(session_id, factory_pending_period=True)
+    assert saved is not None
+    assert (saved.pending_elicitation_count, saved.pending_elicitation_since) == (
+        1 if failure == "both" else 0,
+        int(clock()),
+    )
+
+    clock.now += 3600
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        store.set_pending_elicitation_count(session_id, repair_count)
+    updates = [sql for sql in statements if sql.lstrip().upper().startswith("UPDATE ")]
+    assert len(updates) == 1, statements
+    saved = reader.get_conversation(session_id, factory_pending_period=True)
+    assert saved is not None
+    assert (saved.pending_elicitation_count, saved.pending_elicitation_since) == (
+        repair_count,
+        None,
+    )
+    assert "pending_elicitation_since" in updates[0], statements
+    store.factory_pending_periods_enabled = lambda: True
+    store.set_pending_elicitation_count(session_id, 1)
+    reopened = reader.get_conversation(session_id, factory_pending_period=True)
+    assert reopened is not None and reopened.pending_elicitation_since == int(clock())
+
+
+def test_pending_count_cold_factory_off_zero_statement_budget(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every Factory-off zero uses one UPDATE and no reads, even on a cold store over time."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+    from tests.factory._beta_helpers import FakeClock
+
+    clock = FakeClock()
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    conversation_store.factory_pending_periods_enabled = lambda: True
+    session_id = conversation_store.create_conversation().id
+    conversation_store.set_pending_elicitation_count(session_id, 1)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.factory_pending_periods_enabled = lambda: False
+    engine = get_or_create_engine(db_uri)
+    setup = (
+        {"PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000", "BEGIN IMMEDIATE"}
+        if engine.dialect.name in {"sqlite", "cloudflare_d1"}
+        else set()
+    )
+    for elapsed in (0, 61, 3600):
+        clock.now += elapsed
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            store.set_pending_elicitation_count(session_id, 0)
+        queries = [sql for sql in statements if sql not in setup]
+        assert len(queries) == 1 and queries[0].lstrip().upper().startswith("UPDATE "), queries
+        assert "pending_elicitation_count" in queries[0]
+        assert "pending_elicitation_since" in queries[0]
+        saved = store.get_conversation(session_id, factory_pending_period=True)
+        assert saved is not None
+        assert (saved.pending_elicitation_count, saved.pending_elicitation_since) == (0, None)
+
+
+def test_pending_period_starts_fresh_after_factory_off_zero_and_reenable(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Answering while Factory is off ends the old period even when schema reads fail."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+    from tests.factory._beta_helpers import FakeClock
+
+    clock = FakeClock()
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    conversation_store.factory_pending_periods_enabled = lambda: True
+    session_id = conversation_store.create_conversation().id
+    conversation_store.set_pending_elicitation_count(session_id, 1)
+    start = int(clock())
+    store = SqlAlchemyConversationStore(db_uri)
+    enabled = False
+    store.factory_pending_periods_enabled = lambda: enabled
+    engine = get_or_create_engine(db_uri)
+    setup = {"PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000", "BEGIN IMMEDIATE"}
+
+    def refuse_reads(_connection: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement not in setup and not statement.lstrip().upper().startswith("UPDATE "):
+            raise OperationalError(statement, {}, RuntimeError("schema read unavailable"))
+
+    for enabled, count, expected_since in (
+        (False, 0, None),
+        (False, 1, None),
+        (True, 2, start + 3),
+    ):
+        clock.now += 1
+        event.listen(engine, "before_cursor_execute", refuse_reads)
+        try:
+            store.set_pending_elicitation_count(session_id, count)
+        finally:
+            event.remove(engine, "before_cursor_execute", refuse_reads)
+        saved = store.get_conversation(session_id, factory_pending_period=True)
+        assert saved is not None
+        assert (saved.pending_elicitation_count, saved.pending_elicitation_since) == (
+            count,
+            expected_since,
+        )
+
+
+def test_pending_period_restarts_after_answering_while_factory_is_off(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A committed Factory write lets answers clear periods without schema inspection."""
+    from omnigent.db.query_context import current_query_name
+    from omnigent.stores.conversation_store import sqlalchemy_store
+    from tests.factory._beta_helpers import FakeClock
+
+    clock = FakeClock()
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    store = conversation_store
+    enabled = True
+    store.factory_pending_periods_enabled = lambda: enabled
+    session_id = store.create_conversation().id
+    store.set_pending_elicitation_count(session_id, 1)
+    first = store.get_conversation(session_id, factory_pending_period=True)
+    assert first is not None
+    assert (first.pending_elicitation_count, first.pending_elicitation_since) == (1, int(clock()))
+
+    engine = get_or_create_engine(db_uri)
+
+    def refuse_inspection(_connection: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if current_query_name() == "omnigent.conversation_store.inspect_pending_period_column":
+            raise AssertionError("A committed Factory write already proved the column exists")
+
+    event.listen(engine, "before_cursor_execute", refuse_inspection)
+    try:
+        enabled = False
+        clock.now += 3600
+        store.set_pending_elicitation_count(session_id, 0)
+        answered = store.get_conversation(session_id, factory_pending_period=True)
+        assert answered is not None
+        assert (answered.pending_elicitation_count, answered.pending_elicitation_since) == (
+            0,
+            None,
+        )
+        store.set_pending_elicitation_count(session_id, 1)
+        enabled = True
+        clock.now += 1
+        store.set_pending_elicitation_count(session_id, 2)
+        reopened = store.get_conversation(session_id, factory_pending_period=True)
+        assert reopened is not None
+        assert (reopened.pending_elicitation_count, reopened.pending_elicitation_since) == (
+            2,
+            int(clock()),
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", refuse_inspection)
+
+
 def test_live_state_columns_round_trip_without_bumping_updated_at(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -12703,7 +12996,7 @@ def test_get_item_returns_the_persisted_item_or_none(
     conversation_store: SqlAlchemyConversationStore,
     reject_ambiguous: bool,
 ) -> None:
-    """``get_item`` is the point lookup the native mirror path uses to spot a retry."""
+    """Item reads distinguish duplicate ids while bounded existence reads accept them."""
     from sqlalchemy.exc import MultipleResultsFound
 
     from omnigent.db.db_models import SqlConversationItem, current_workspace_id
@@ -12753,6 +13046,11 @@ def test_get_item_returns_the_persisted_item_or_none(
         values = {column.key: getattr(row, column.key) for column in row.__table__.columns}
         values["created_at"] += 1
         session.add(SqlConversationItem(**values))
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        assert conversation_store.has_item(conv.id, stable) is True
+    [item_read] = [sql for sql in statements if "FROM conversation_items" in sql]
+    assert "LIMIT" in item_read and "conversation_items.data" not in item_read
+    assert conversation_store.has_item(conv.id, "ef" * 16) is False
     if reject_ambiguous:
         assert conversation_store.get_item(conv.id, stable, reject_ambiguous=True) is None
     else:

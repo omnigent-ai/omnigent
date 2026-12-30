@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
@@ -40,7 +41,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.sqlite.base import SQLiteDialect
 from sqlalchemy.engine import CursorResult, Row
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import QueryableAttribute, Session, load_only
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -156,6 +157,7 @@ from omnigent.stores.conversation_store import (
     MAX_STORED_PENDING_INPUTS,
     MUTED_LABEL_KEY,
     PENDING_INPUT_RESPONSE_ID,
+    PENDING_PERIOD_PAGE_SIZE,
     PINNED_LABEL_KEY,
     PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
     PROJECT_CLEANUP_MEMBER_LABEL_KEY,
@@ -202,6 +204,7 @@ from omnigent.stores.conversation_store import (
     SessionActivity,
     SessionConnectivity,
     SessionListCursor,
+    SessionPendingPeriod,
     SessionTodosUpdate,
     SpawnTreeUsage,
     StartupAttemptSuperseded,
@@ -299,6 +302,20 @@ _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
 _RUNNER_BINDING_LIMIT = 200
 _RUNNER_HOST_LOOKUP_LIMIT = 10_000
 _RUNNER_HOST_PAGE_SIZE = 500
+
+
+def _is_missing_pending_elicitation_since(exc: DBAPIError) -> bool:
+    """Recognize only undefined-column errors naming the pending period column."""
+    original = exc.orig
+    message = str(original).lower()
+    if "pending_elicitation_since" not in message:
+        return False
+    return (
+        (isinstance(original, sqlite3.OperationalError) and "no such column" in message)
+        or getattr(original, "sqlstate", None) == "42703"
+        or getattr(original, "pgcode", None) == "42703"
+        or getattr(original, "args", ())[:1] == (1054,)
+    )
 
 
 def _decode_session_state(
@@ -1164,6 +1181,12 @@ _SELECT_METADATA_ROW = select(*_row_columns(SqlConversationMetadata)).where(
 _SELECT_METADATA_ROWS = select(*_row_columns(SqlConversationMetadata)).where(
     _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_METADATA.c.id.in_(bindparam("conversation_ids", expanding=True)),
+)
+_SELECT_FACTORY_METADATA_ROW = _SELECT_METADATA_ROW.add_columns(
+    SqlConversationMetadata.pending_elicitation_since
+)
+_SELECT_FACTORY_METADATA_ROWS = _SELECT_METADATA_ROWS.add_columns(
+    SqlConversationMetadata.pending_elicitation_since
 )
 
 
@@ -2142,6 +2165,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # session_permissions, comments, omnigent_conversation_metadata,
         # session_journal_entries, session_journal_heads.
         self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
+        self._pending_elicitation_since_exists: bool | None = None
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.conversation_store",
@@ -2204,7 +2228,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         ensure_fts_table(self._conv_engine, **schema_options(schema_policy))
 
-    def _get_meta(self, conversation_id: str) -> SqlConversationMetadata | None:
+    def _pending_periods_on(self) -> bool:
+        return bool(
+            self.factory_pending_periods_enabled and self.factory_pending_periods_enabled()
+        )
+
+    def _get_meta(
+        self, conversation_id: str, *, factory_pending_period: bool = False
+    ) -> SqlConversationMetadata | None:
         """
         Fetch the metadata row for a conversation from the Omnigent DB.
 
@@ -2216,7 +2247,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         with self._session("select_conversation_metadata_by_id") as meta_sess:
             row = meta_sess.execute(
-                _SELECT_METADATA_ROW,
+                _SELECT_FACTORY_METADATA_ROW if factory_pending_period else _SELECT_METADATA_ROW,
                 {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
             ).one_or_none()
         # A Core row reads by attribute like the ORM row, but has no deferred columns.
@@ -2657,7 +2688,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             pass
 
     def get_conversation(
-        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+        self,
+        conversation_id: str,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+        factory_pending_period: bool = False,
     ) -> Conversation | None:
         """
         Fetch a conversation by its unique ID.
@@ -2672,11 +2707,14 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
+        :param factory_pending_period: Opt into the period column only while
+            ``factory_pending_periods_enabled`` is on; otherwise the period stays ``None``.
         :param label_keys: Exact label keys to load; ``None`` loads all labels.
             An empty tuple skips the label query.
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
         """
+        factory_pending_period = factory_pending_period and self._pending_periods_on()
         with shared_read_scope(), self._conv_session("select_conversation_by_id") as session:
             row = session.execute(
                 _SELECT_CONVERSATION_ROW,
@@ -2684,12 +2722,15 @@ class SqlAlchemyConversationStore(ConversationStore):
             ).one_or_none()
             if row is None:
                 return None
-            meta = self._get_meta(conversation_id)
-            return _to_conversation(
+            meta = self._get_meta(conversation_id, factory_pending_period=factory_pending_period)
+            conversation = _to_conversation(
                 cast(SqlConversation, row),
                 meta,
                 _fetch_labels(session, conversation_id, keys=label_keys),
             )
+            if factory_pending_period and meta is not None:
+                conversation.pending_elicitation_since = meta.pending_elicitation_since
+            return conversation
 
     def get_session_list_cursor(self, conversation_id: str) -> SessionListCursor | None:
         with self._conv_session("resolve_session_list_cursor") as session:
@@ -3011,7 +3052,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         return activity
 
     def get_conversations(
-        self, conversation_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+        self,
+        conversation_ids: list[str],
+        *,
+        label_keys: tuple[str, ...] | None = None,
+        factory_pending_period: bool = False,
     ) -> dict[str, Conversation]:
         """
         Bulk variant of :meth:`get_conversation` — one ``SELECT ... WHERE
@@ -3022,12 +3067,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param conversation_ids: Conversation ids to fetch,
             e.g. ``["conv_abc123", "conv_def456"]``. Duplicates are
             tolerated; empty input returns ``{}`` without a query.
+        :param factory_pending_period: Opt into the period column only while
+            ``factory_pending_periods_enabled`` is on; otherwise the period stays ``None``.
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: Mapping ``{conversation_id: Conversation}`` for the
             ids that resolved to a row.
         """
         if not conversation_ids:
             return {}
+        factory_pending_period = factory_pending_period and self._pending_periods_on()
         workspace_id = current_workspace_id()
         with self._conv_session("get_conversations") as session:
             rows = session.execute(
@@ -3042,12 +3090,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         if rows:
             with self._session("get_conversations") as meta_sess:
                 meta_rows = meta_sess.execute(
-                    _SELECT_METADATA_ROWS,
+                    _SELECT_FACTORY_METADATA_ROWS
+                    if factory_pending_period
+                    else _SELECT_METADATA_ROWS,
                     {"workspace_id": workspace_id, "conversation_ids": [row.id for row in rows]},
                 ).all()
         meta_by_id = {meta.id: meta for meta in meta_rows}
         # Core rows read by attribute like ORM rows, but have no deferred columns.
-        return {
+        conversations = {
             row.id: _to_conversation(
                 cast(SqlConversation, row),
                 cast(SqlConversationMetadata | None, meta_by_id.get(row.id)),
@@ -3055,6 +3105,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             for row in rows
         }
+        if factory_pending_period:
+            for session_id, conversation in conversations.items():
+                meta = meta_by_id.get(session_id)
+                if meta is not None:
+                    conversation.pending_elicitation_since = meta.pending_elicitation_since
+        return conversations
 
     def list_child_conversation_ids_by_parent(
         self,
@@ -3442,6 +3498,29 @@ class SqlAlchemyConversationStore(ConversationStore):
             stmt = stmt.where(meta.id >= after if include_after else meta.id > after)
         with self._session("list_project_conversation_ids_page") as session:
             return list(session.scalars(stmt.order_by(meta.id).limit(limit)))
+
+    def list_project_pending_periods_page(
+        self, project_id: str, *, after: str | None = None
+    ) -> list[SessionPendingPeriod]:
+        if not self._pending_periods_on():
+            return []
+        meta = SqlConversationMetadata
+        statement = select(
+            meta.id, meta.pending_elicitation_count, meta.pending_elicitation_since
+        ).where(meta.workspace_id == current_workspace_id(), meta.project_id == project_id)
+        if after is not None:
+            statement = statement.where(
+                keyset_after(self._engine.dialect.name, (meta.id,), (after,))
+            )
+        with self._session("list_project_pending_periods_page") as session:
+            return [
+                SessionPendingPeriod(
+                    row.id, row.pending_elicitation_count, row.pending_elicitation_since
+                )
+                for row in session.execute(
+                    statement.order_by(meta.id).limit(PENDING_PERIOD_PAGE_SIZE)
+                )
+            ]
 
     def project_text_refresh_page(
         self,
@@ -6101,6 +6180,21 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationLabel.conversation_id == conversation_id,
                     SqlConversationLabel.key == EXPIRED_AUTOMATIC_LABEL,
                 )
+            )
+
+    def has_item(self, conversation_id: str, item_id: str) -> bool:
+        with self._conv_session("has_item") as session:
+            return (
+                session.scalar(
+                    select(literal(1))
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == conversation_id,
+                        SqlConversationItem.id == item_id,
+                    )
+                    .limit(1)
+                )
+                is not None
             )
 
     def get_item(
@@ -9183,17 +9277,66 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         from sqlalchemy import update
 
-        def write(session: Session) -> None:
-            session.execute(
+        conditions = (
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.id == conversation_id,
+        )
+        pending_periods_enabled = self._pending_periods_on()
+        clears_pending_period = (
+            not pending_periods_enabled and self._pending_elicitation_since_exists is not False
+        )
+        if pending_periods_enabled:
+            now = now_epoch()
+            # MySQL evaluates SET left to right, so the period must read the old count first.
+            statement = (
                 update(SqlConversationMetadata)
-                .where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.id == conversation_id,
+                .where(*conditions)
+                .ordered_values(
+                    (
+                        SqlConversationMetadata.pending_elicitation_since,
+                        case(
+                            (literal(count) <= 0, None),
+                            (
+                                func.coalesce(SqlConversationMetadata.pending_elicitation_count, 0)
+                                <= 0,
+                                now,
+                            ),
+                            else_=func.coalesce(
+                                SqlConversationMetadata.pending_elicitation_since, now
+                            ),
+                        ),
+                    ),
+                    (SqlConversationMetadata.pending_elicitation_count, count),
                 )
+            )
+        else:
+            statement = (
+                update(SqlConversationMetadata)
+                .where(*conditions)
                 .values(pending_elicitation_count=count)
             )
+            if clears_pending_period:
+                statement = statement.values(pending_elicitation_since=None)
 
-        run_write_transaction(self._session_immediate, "set_pending_elicitation_count", write)
+        def write(session: Session) -> None:
+            session.execute(statement)
+
+        try:
+            run_write_transaction(self._session_immediate, "set_pending_elicitation_count", write)
+        except SQLAlchemyError as exc:
+            if not clears_pending_period:
+                raise
+            if isinstance(exc, DBAPIError) and _is_missing_pending_elicitation_since(exc):
+                self._pending_elicitation_since_exists = False
+            # The next off-path write repairs a missed clear before an old start can be reused.
+            statement = (
+                update(SqlConversationMetadata)
+                .where(*conditions)
+                .values(pending_elicitation_count=count)
+            )
+            run_write_transaction(self._session_immediate, "set_pending_elicitation_count", write)
+        if pending_periods_enabled:
+            self._pending_elicitation_since_exists = True
 
     def set_background_work_running(
         self,

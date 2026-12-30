@@ -2434,6 +2434,9 @@ async def test_list_card_session_facts_follow_live_read_access(
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
     from tests.server.test_project_access_provider import AGENT_ID, _seed_session
 
+    board.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,factory_prompt_periods"}
+    )
     _seed_session(db_uri, ALICE)
     _share(db_uri, board.project, LEVEL_READ)
     sessions = SqlAlchemyConversationStore(db_uri)
@@ -2467,6 +2470,20 @@ async def test_list_card_session_facts_follow_live_read_access(
         # Browser freshness calculations need the server's observation time, not the session's age.
         assert listed["card_status"]["observed_at"] >= now
         assert listed["card_status"]["agents"][0]["state"] == expected
+    from omnigent.db.db_models import SqlConversationMetadata
+
+    # An aged prompt stays actionable on the board.
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversationMetadata)
+            .where(
+                SqlConversationMetadata.workspace_id == 0, SqlConversationMetadata.id == session.id
+            )
+            .values(pending_elicitation_count=1, pending_elicitation_since=now - 1800)
+        )
+    aged = (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["agents"][0]
+    assert aged["state"] == "waiting on a prompt"
+    assert aged["can_respond"] is True
     sessions.set_pending_elicitation_count(session.id, 0)
     sessions.set_session_live_status(session.id, "running")
     sessions.set_labels(session.id, {"omnigent.latest_activity_error": ""}, updated_at=now - 3600)
@@ -3690,3 +3707,92 @@ async def test_priority_listing_pages_and_filter_refusals(board: Any) -> None:
         f"&stage_id={stage}&completed_since=0",
     ):
         await call("GET", "?order=priority" + filters, status=400)
+
+
+async def test_prompt_periods_wait_for_rollout_before_cards_and_notices(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rollout gate hides old waits and starts fresh periods for cards and durable notices."""
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.factory import ticket_card_status
+    from omnigent.factory.board_scan import BoardScan
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY, sqlalchemy_store
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests.factory._beta_helpers import FakeClock
+    from tests.server.helpers import register_test_runner
+    from tests.server.test_project_access_provider import AGENT_ID, _seed_session
+
+    clock = FakeClock()
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    monkeypatch.setattr(ticket_card_status, "now_epoch", lambda: int(clock()))
+    _seed_session(db_uri, ALICE)
+    store = board.factory.conversation_store
+    register_test_runner(board.app, "prompt-runner", owner=ALICE)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    lead, source = [
+        store.create_conversation(
+            agent_id=AGENT_ID, project_id=board.project, runner_id="prompt-runner"
+        ).id
+        for _ in range(2)
+    ]
+    for session_id in (lead, source):
+        permissions.grant(ALICE, session_id, LEVEL_OWNER)
+    store.set_labels(lead, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    board.factory.identities.set_active_session(board.project, LEAD_IDENTITY_UUID, lead)
+    ticket = await board.request("POST", title="Waiting for an answer")
+    await board.request("PUT", f"/{ticket['id']}/sessions/{source}")
+    existing = board.app.state.factory_push._board_scan
+    scanner = BoardScan(
+        board.factory,
+        existing._owner_scope,
+        existing._digest_writes,
+        existing._router,
+        clock=clock,
+        monotonic=clock,
+        prompt_notice=existing._prompt_notice,
+        scan_interval=lambda: 0.5,
+    )
+    store.set_pending_elicitation_count(source, 1)
+    # A prior enabled build may have left a timestamp before the rollout was paused.
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversationMetadata)
+            .where(SqlConversationMetadata.workspace_id == 0, SqlConversationMetadata.id == source)
+            .values(pending_elicitation_since=int(clock()))
+        )
+    clock.now += 1801
+    with recorded_statements(db_uri) as reads:
+        saved = store.get_conversation(source, factory_pending_period=True)
+        batch = store.get_conversations([source], factory_pending_period=True)
+        store.touch_runner_liveness(["prompt-runner"], int(clock()))
+        card = (await board.request("GET"))["data"][0]["card_status"]["agents"][0]
+        await scanner.maybe_scan(leased=False)
+    assert saved.pending_elicitation_since is None
+    assert batch[source].pending_elicitation_since is None
+    assert card["state"] == "waiting for approval"
+    assert not any("pending_elicitation_since" in sql for sql in reads)
+    assert store.list_pending_inputs(lead) == []
+
+    store.set_pending_elicitation_count(source, 0)
+    board.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,factory_prompt_periods"}
+    )
+    start = int(clock())
+    store.set_pending_elicitation_count(source, 1)
+    for age, expected_state, notices in (
+        (1799, "waiting for approval", 0),
+        (1800, "waiting on a prompt", 1),
+    ):
+        clock.now = start + age
+        store.touch_runner_liveness(["prompt-runner"], int(clock()))
+        saved = store.get_conversation(source, factory_pending_period=True)
+        assert saved.pending_elicitation_since == start
+        card = (await board.request("GET"))["data"][0]["card_status"]["agents"][0]
+        assert card["state"] == expected_state
+        await scanner.maybe_scan(leased=False)
+        pending = store.list_pending_inputs(lead)
+        assert len(pending) == notices
+    assert source in str(pending[0].data)
