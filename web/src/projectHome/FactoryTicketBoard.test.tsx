@@ -12498,7 +12498,7 @@ describe("Factory board retained state", () => {
     expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
   });
 
-  // Guards the unread boundary after disposable lane pages leave for another board view.
+  // Guards the unread boundary after the lanes leave for another board view, keeping their pages.
   const unreadViews = ["stage", "search", "Owner", "seen", "aborted"];
   const unreadJourneys = [
     ...unreadViews.map((view) => ({ view, action: "Escape" })),
@@ -12607,6 +12607,7 @@ describe("Factory board retained state", () => {
           expect(
             client.getQueryCache().findAll({
               queryKey: [...factoryKeys.boardView(PROJECT_ID, "owner@example.com", {}), "lane"],
+              type: "active",
             }),
           ).toHaveLength(0),
         );
