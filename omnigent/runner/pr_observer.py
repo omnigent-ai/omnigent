@@ -465,6 +465,7 @@ def _shell_segments(command: str) -> list[ShellSegment]:
 _CAPTURED_CREATE_ASSIGNMENT = re.compile(
     r"\s*(?:export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=(?P<substitution>\$\(|`)"
 )
+_NON_CREATING_FLAGS = frozenset({"--help", "-h", "--dry-run", "--web", "-w"})
 
 
 def _captured_segments(command: str) -> list[ShellSegment]:
@@ -481,13 +482,15 @@ def _captured_segments(command: str) -> list[ShellSegment]:
     if end is None or re.match(r"[ \t]*(?:$|;|\n|&&)", command[end:]) is None:
         return []
     body = command[start + (1 if command[start] == "`" else 2) : end - 1]
-    if any(marker in body for marker in ("$(", "${", "`", "\\", "\n")):
+    if any(marker in body for marker in ("$(", "${", "`", "\\", "\n", "<", ">")):
         return []
     items = _shell_items(body)
     if items is None or len(items) != 1 or not isinstance(items[0], list):
         return []
     segments = _shell_segments(body)
-    if len(segments) != 1 or segments[0].invocation_tokens[:3] != ("gh", "pr", "create"):
+    if len(segments) != 1 or segments[0].raw_tokens[:3] != ("gh", "pr", "create"):
+        return []
+    if any(token in _NON_CREATING_FLAGS for token in segments[0].raw_tokens[3:]):
         return []
     return [replace(segments[0], captured=True)]
 

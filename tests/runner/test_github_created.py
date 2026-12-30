@@ -340,6 +340,12 @@ def test_creates_inside_substitutions_record_the_printed_pr(
         "x=present\necho \"${x:-'}'$(gh pr create --fill)}\"\necho " + NEW,
         'x=present\necho "${x:-${y:-fallback}$(gh pr create --fill)}"\necho ' + NEW,
         'echo hi; pr=$(gh pr create --fill); echo "$pr"',
+        "PR=$(env --help gh pr create); echo " + NEW,
+        "PR=$(command -v gh pr create); echo " + NEW,
+        "PR=$(gh pr create --help); echo " + NEW,
+        "PR=$(gh pr create --fill <&9); echo " + NEW,
+        "PR=$(gh pr create --fill --dry-run); echo " + NEW,
+        "PR=$(gh pr create --web); echo " + NEW,
     ],
 )
 def test_substitutions_without_a_create_record_nothing(
