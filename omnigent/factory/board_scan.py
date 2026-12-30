@@ -1001,7 +1001,7 @@ class BoardScan:
             # Count each newly seen merge once, in usage counts that members can see too.
             if merged_at is not None and public and pending.get(url):
                 counted = (*scope, url)
-                if counted not in self._merge_counted:
+                if counted not in self._merge_counted and self._monotonic() < deadline:
                     self._merge_counted[counted] = True
                     await asyncio.to_thread(
                         record_pr_merged,
