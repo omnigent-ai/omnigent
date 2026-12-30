@@ -457,7 +457,9 @@ the header menu), and each place is a separate entry point.
   brings back the chat that view last had open.
   When the panel moves from one team chat to another, its header gets **Back to
   {name}**, which returns to the earlier chat as the browser's Back does.
-  It's hidden without an active Lead session. On desktop, **Chat with {Lead name}**
+  It's hidden without an active Lead session. Without the rail (phones and narrow windows),
+  the header's Lead avatar button, **Open {Lead name} chat** or **Close {Lead name} chat**,
+  toggles it on every view; phones show it unboxed. On desktop, **Chat with {Lead name}**
   in the project header opens the same panel on every view for Editors and above; clicking it again
   focuses the open chat. **New ticket** stays beside it as a secondary action.
   `web/src/projectHome/FactoryProjectToolsRail.test.tsx` and

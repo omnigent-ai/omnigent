@@ -6375,16 +6375,25 @@ describe("Factory team session panel", () => {
       },
     );
 
-    it.each(["ticket", "session"])("lets an explicit %s URL win", async (surface) => {
-      localStorage.setItem(storageKey, "lead-1");
+    it.each([
+      { surface: "ticket", view: "Board" },
+      { surface: "session", view: "Board" },
+      { surface: "session", view: "Config" },
+    ])("lets an explicit $surface URL win on $view", async ({ surface, view }) => {
+      const configStorageKey = storageKey.replace("sessionPanel", "rulesSessionPanel");
+      for (const key of [storageKey, configStorageKey]) localStorage.setItem(key, "lead-1");
+      const viewKey = view === "Config" ? configStorageKey : storageKey;
+      const otherViewKey = view === "Config" ? storageKey : configStorageKey;
       serve({
         owned: true,
         level: LEVEL_EDIT,
+        betaAvailable: true,
         override: serveRoster(
           rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
         ),
       });
-      const search = surface === "ticket" ? `ticket=${TICKET_ID}` : "session=designer-1";
+      const panelSearch = surface === "ticket" ? `ticket=${TICKET_ID}` : "session=designer-1";
+      const search = view === "Config" ? `tab=rules&${panelSearch}` : panelSearch;
       renderHome(true, `/projects/Payments?${search}`);
 
       if (surface === "ticket") {
@@ -6394,7 +6403,10 @@ describe("Factory team session panel", () => {
         expect(await screen.findByRole("complementary", { name: "Designer chat" })).toBeVisible();
       }
       expect(screen.getByTestId("location")).toHaveTextContent(search);
-      expect(localStorage.getItem(storageKey)).toBe(surface === "ticket" ? null : "designer-1");
+      await waitFor(() =>
+        expect(localStorage.getItem(viewKey)).toBe(surface === "ticket" ? null : "designer-1"),
+      );
+      expect(localStorage.getItem(otherViewKey)).toBe(surface === "ticket" ? null : "lead-1");
       expect(localStorage.getItem(ticketStorageKey)).toBe(
         surface === "ticket" ? `ticket=${TICKET_ID}` : null,
       );
@@ -6553,14 +6565,18 @@ describe("Factory team session panel", () => {
     );
 
     it.each([
-      { surface: "ticket", departure: "history" },
-      { surface: "session", departure: "history" },
-      { surface: "session", departure: "host page" },
-      { surface: "session", departure: "Config" },
+      { surface: "ticket", departure: "history", view: "Board" },
+      { surface: "session", departure: "history", view: "Board" },
+      { surface: "session", departure: "history", view: "Config" },
+      { surface: "session", departure: "host page", view: "Board" },
+      { surface: "session", departure: "Config", view: "Board" },
     ])(
-      "keeps Back to a bare board from restoring a remembered $surface (departure=$departure)",
-      async ({ surface, departure }) => {
-        const key = surface === "ticket" ? ticketStorageKey : storageKey;
+      "keeps Back to a bare $view from restoring a remembered $surface (departure=$departure)",
+      async ({ surface, departure, view }) => {
+        const viewSearch = view === "Config" ? "?tab=rules" : "";
+        const sessionKey =
+          view === "Config" ? storageKey.replace("sessionPanel", "rulesSessionPanel") : storageKey;
+        const key = surface === "ticket" ? ticketStorageKey : sessionKey;
         const choice = surface === "ticket" ? `ticket=${TICKET_ID}` : "lead-1";
         localStorage.setItem(key, choice);
         const host = departure !== "history";
@@ -6584,7 +6600,7 @@ describe("Factory team session panel", () => {
           undefined,
           host
             ? { routing: constantKeyRouting }
-            : { entries: ["/projects/Payments", "/elsewhere"] },
+            : { entries: [`/projects/Payments${viewSearch}`, "/elsewhere"] },
         );
         if (host) {
           await waitFor(() => expect(releaseRoster).toBeTypeOf("function"));
@@ -6601,8 +6617,8 @@ describe("Factory team session panel", () => {
         fireEvent.click(
           within(screen.getByTestId("history-controls")).getByRole("button", { name: "Back once" }),
         );
-        await screen.findByTestId("factory-ticket-board");
-        await screen.findByRole("link", { name: /Fix the login redirect/ });
+        if (view === "Config") await screen.findByTestId("factory-rules-content");
+        else await screen.findByRole("link", { name: /Fix the login redirect/ });
         if (host)
           await act(async () => {
             rosterPending = false;
@@ -6611,7 +6627,7 @@ describe("Factory team session panel", () => {
         await screen.findByRole("button", { name: "Lead chat" });
         // Flush the board arrival effects before checking that no panel was restored.
         await act(async () => {});
-        expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+        expect(screen.getByTestId("location").textContent).toBe(`/projects/Payments${viewSearch}`);
         expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
         expect(screen.queryByTestId("project-session-panel")).toBeNull();
         expect(localStorage.getItem(key)).toBe(choice);
@@ -6622,7 +6638,9 @@ describe("Factory team session panel", () => {
         if (surface === "ticket") await screen.findByTestId("factory-ticket-panel");
         else await screen.findByRole("complementary", { name: "Lead chat" });
         expect(screen.getByTestId("location")).toHaveTextContent(
-          surface === "ticket" ? `?ticket=${TICKET_ID}` : "?session=lead-1",
+          surface === "ticket"
+            ? `?ticket=${TICKET_ID}`
+            : `${viewSearch ? `${viewSearch}&` : "?"}session=lead-1`,
         );
       },
     );
