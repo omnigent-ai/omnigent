@@ -2698,8 +2698,8 @@ async def test_only_a_persons_own_run_now_wakes_its_session_as_attended(
 ) -> None:
     """A person waiting on their Run now gets the wake a message of theirs would.
 
-    Nobody waits on a scheduled run, a Run now an agent's session asked for, or a
-    retry, so their wakes stay unattended and keep to the relaunch backoff.
+    Nobody waits on a scheduled run, a Run now made with an agent session's scoped
+    credentials, or a retry, so their wakes stay unattended and keep to the backoff.
     """
     from omnigent.server.routes import sessions
 

@@ -288,8 +288,9 @@ _PROMPT_SEND_PROGRESS: ContextVar[_PromptSendProgress | None] = ContextVar(
     "scheduled_prompt_send_progress", default=None
 )
 
-# Set while a person's own Run now fires. Its session wake then skips the unattended
-# relaunch backoff, as a message they sent would; a failure still extends it.
+# Set while a Run now its requester waits on fires (see is_person_run_now_key). Its
+# session wake then skips the unattended relaunch backoff, as a message would; a
+# failure still extends it.
 _PERSON_WAITING: ContextVar[bool] = ContextVar("scheduled_person_waiting", default=False)
 
 # How long to wait for a freshly launched runner to connect before giving up on
@@ -945,7 +946,7 @@ def build_run_now(
     async def run_now(
         workspace_id: int, scheduled_task_id: str, *, authorized_session_id: str | None = None
     ) -> bool:
-        # The fire's task copies this context, so only a person's request skips the backoff.
+        # The fire's task copies this context; a session-scoped request has nobody waiting.
         waiting = _PERSON_WAITING.set(authorized_session_id is None)
         try:
             result = await _trigger_fire(
@@ -4130,8 +4131,9 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
     Wakes the session's runner through the same ladder a user message uses
     (live runner, relaunch on its online host, or wake its managed sandbox); a
     session whose runner cannot be woken raises so the fire records a failure.
-    No user waits on the run, so a sandbox whose recent launches failed is not
-    woken again until its backoff passes; a person's own Run now is woken anyway.
+    No user waits on most runs, so a sandbox whose recent launches failed is not
+    woken again until its backoff passes; a Run now its requester waits on is
+    woken anyway.
     """
 
     async def _dispatch(conv: Conversation, task: ScheduledTask) -> None:

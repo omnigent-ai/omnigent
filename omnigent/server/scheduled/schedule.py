@@ -180,9 +180,10 @@ _PERSON_RUN_NOW_KEY = re.compile(r"manual:[0-9a-f]{32}")
 
 
 def is_person_run_now_key(trigger_key: str | None) -> bool:
-    """Whether a person is waiting on the run keyed *trigger_key*: their own Run now.
+    """Whether the run keyed *trigger_key* is a Run now its requester waits on.
 
-    A retry of one, or a Run now an agent's session requested, has nobody waiting.
+    The key records only whether it was made with an agent session's scoped
+    credentials; such a Run now, or a retry of any, has nobody waiting.
     """
     return trigger_key is not None and _PERSON_RUN_NOW_KEY.fullmatch(trigger_key) is not None
 
