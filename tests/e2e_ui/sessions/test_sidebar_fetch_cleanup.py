@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+import time
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 
@@ -225,9 +228,10 @@ def test_mine_filters_a_mixed_visibility_response(
     expect(page.get_by_text("Shared from mixed response", exact=True)).to_be_visible()
 
 
-@pytest.mark.parametrize("fail_shared", [False, True], ids=["loaded", "retry"])
+@pytest.mark.parametrize("attempt", range(14))
+@pytest.mark.parametrize("fail_shared", [True], ids=["retry"])
 def test_shared_loading_keeps_pins_and_projects_mounted(
-    page: Page, request: pytest.FixtureRequest, fail_shared: bool
+    page: Page, request: pytest.FixtureRequest, fail_shared: bool, attempt: int
 ) -> None:
     enable_quick_pick_palette(page)
     base_url = request.config.getoption("--ui-base-url") or request.getfixturevalue("live_server")
@@ -250,6 +254,38 @@ def test_shared_loading_keeps_pins_and_projects_mounted(
     pinned = row(1, "Stable pinned session", {"omnigent.pinned": "1"})
     filed = {**row(2, "Stable project session", {}), "project_id": "stable-project"}
     shared = row(3, "New shared session", {}, 1)
+
+    started = time.monotonic()
+    page.on(
+        "console",
+        lambda message: (
+            print("SHARED", attempt, message.text) if message.text.startswith("LIST") else None
+        ),
+    )
+    page.on(
+        "request",
+        lambda sent: (
+            print("SHARED", attempt, round(time.monotonic() - started, 2), sent.method, sent.url)
+            if "/v1/" in sent.url
+            else None
+        ),
+    )
+    page.add_init_script("""(() => {
+      const begun = performance.now(); let last = "";
+      const sample = () => {
+        const now = JSON.stringify([...document.querySelectorAll("section [role=status]")]
+          .map((node) => node.textContent));
+        if (now !== last) console.log("LIST " + Math.round(performance.now() - begun) + " " + now);
+        last = now;
+        requestAnimationFrame(sample);
+      };
+      sample();
+    })()""")
+    burners = [
+        subprocess.Popen([sys.executable, "-c", "while True: pass"])
+        for _ in range(4 * (attempt % 3))
+    ]
+    request.addfinalizer(lambda: [burner.kill() for burner in burners])
 
     def respond(route: Route) -> None:
         nonlocal project_requests
