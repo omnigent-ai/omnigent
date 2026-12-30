@@ -573,6 +573,8 @@ def _graphql_output_eligible(segments: Sequence[ShellSegment]) -> bool:
     """Require known output producers and preserve checkout setup before PR operations."""
     seen_pr = False
     for segment in segments:
+        if segment.captured:
+            continue
         if not segment.output_eligible:
             return False
         tokens = _gh_arguments(segment)
@@ -594,6 +596,7 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
     known stdout producers and a stream without redirects or pipes.
     """
     commands: list[tuple[list[str], str | None, str]] = []
+    captured: list[bool] = []
     for segment in segments:
         tokens = _gh_arguments(segment)
         if not tokens or tokens[0] not in {"pr", "api"}:
@@ -601,6 +604,7 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
         field = _graphql_create_field(tokens)
         projection = (_flag(tokens, "--jq", "-q", last=True) or "").strip()
         commands.append((tokens, field, projection))
+        captured.append(segment.captured)
     output_eligible = not any(field for _, field, _ in commands) or _graphql_output_eligible(
         segments
     )
@@ -621,7 +625,7 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
         field for _, field, projection in commands if field is not None and not projection
     )
     ops: list[ShellPrOp] = []
-    for tokens, field, projection in commands:
+    for (tokens, field, projection), was_captured in zip(commands, captured, strict=True):
         parse_result = None
         if field:
             expected_count = (
@@ -643,7 +647,10 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
                 tracks=_tracks_pr(tokens),
                 creates=_creates_pr(tokens),
                 target=_command_target(tokens),
-                content_only=_content_only(tokens) or (field is not None and not output_eligible),
+                # Captured stdout reaches the tool output only as the enclosing command prints it.
+                content_only=was_captured
+                or _content_only(tokens)
+                or (field is not None and not output_eligible),
                 parse_result=parse_result,
             )
         )
@@ -664,7 +671,7 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
                 ),
             )
         )
-    if push := push_operation(segments):
+    if push := push_operation([segment for segment in segments if not segment.captured]):
         ops.append(push)
     return ops
 

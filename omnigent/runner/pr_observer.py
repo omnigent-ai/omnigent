@@ -462,6 +462,80 @@ def _shell_segments(command: str) -> list[ShellSegment]:
     return [step for step in steps if isinstance(step, ShellSegment)]
 
 
+def _substitution_bodies(command: str) -> list[str]:
+    """Return the commands in *command*'s top-level ``$(...)`` and backtick substitutions.
+
+    Single-quoted text and here-document bodies are data. A command with an unquoted
+    ``||``, or a substitution or here-document too complex to bound, has none.
+    """
+    bodies: list[str] = []
+    quote: str | None = None
+    heredocs: list[_Heredoc] = []
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote == "'":
+            quote = None if char == "'" else quote
+            index += 1
+        elif char == "\\":
+            index += 2
+        elif char == "`" or command.startswith("$(", index):
+            if command.startswith("$((", index):
+                end = _arithmetic_end(command, index + 1)
+                body = None
+            else:
+                end = skip_command_substitution(command, index)
+                body = command[index + (1 if char == "`" else 2) : (end or 0) - 1]
+            if end is None:
+                return []
+            if body is not None:
+                bodies.append(body.replace("\\`", "`") if char == "`" else body)
+            index = end
+        elif char == '"':
+            quote = None if quote == '"' else '"'
+            index += 1
+        elif quote is not None:
+            index += 1
+        elif char == "'":
+            quote = char
+            index += 1
+        elif char == "#" and (index == 0 or command[index - 1] in " \t\r\n;&|()"):
+            end = command.find("\n", index)
+            index = len(command) if end == -1 else end
+        elif command.startswith("||", index):
+            return []
+        elif command.startswith("<<<", index):
+            index += 3
+        elif command.startswith("<<", index):
+            heredoc = _heredoc_operator(command, index)
+            if heredoc is None:
+                return []
+            heredocs.append(heredoc)
+            index += 2
+        elif char == "\n" and heredocs:
+            index += 1
+            for heredoc in heredocs:
+                end = _heredoc_body_end(command, index, heredoc)
+                if end is None:
+                    return []
+                index = end
+            heredocs = []
+        else:
+            index += 1
+    return bodies
+
+
+def _captured_segments(command: str, depth: int = 0) -> list[ShellSegment]:
+    """Return the simple commands *command* runs inside substitutions, marked captured."""
+    if depth >= MAX_SHELL_NESTING:
+        return []
+    found: list[ShellSegment] = []
+    for body in _substitution_bodies(command):
+        found.extend(replace(segment, captured=True) for segment in _shell_segments(body))
+        found.extend(_captured_segments(body, depth + 1))
+    return found
+
+
 def _flat_shell_segments(command: str, depth: int = 0) -> list[ShellSegment]:
     """The flat parse for commands with unmodeled shell syntax.
 
@@ -613,7 +687,7 @@ def _shell_operations(
     command = arguments.get("command", arguments.get("cmd"))
     if not isinstance(command, str) or len(command) > 100_000:
         return []
-    segments = _shell_segments(command)
+    segments = [*_shell_segments(command), *_captured_segments(command)]
     return [
         (facet.provider_id, op) for facet in facets for op in facet.shell_pr_operations(segments)
     ]

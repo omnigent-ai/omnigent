@@ -57,6 +57,19 @@ def test_create_defers_a_created_lookup(segments: list[ShellSegment], mixed: boo
     assert lookup.resolve_result.keywords["mixed"] == mixed
 
 
+def test_a_captured_create_is_verified_rather_than_read_from_stdout() -> None:
+    captured = ShellSegment(
+        raw_tokens=("gh", "pr", "create"), invocation_tokens=("gh", "pr", "create"), captured=True
+    )
+
+    ops = PULL_REQUESTS.shell_pr_operations([_segment("echo", "$pr"), captured])
+
+    assert ops[0] == ShellPrOp(tracks=True, creates=True, target=None, content_only=True)
+    [lookup] = [op for op in ops if op.creates and op.resolve_result is not None]
+    assert isinstance(lookup.resolve_result, functools.partial)
+    assert lookup.resolve_result.keywords["mixed"] is True
+
+
 def test_reads_without_a_create_defer_no_created_lookup() -> None:
     ops = PULL_REQUESTS.shell_pr_operations([_segment("gh", "pr", "diff", "42")])
 

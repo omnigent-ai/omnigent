@@ -260,6 +260,8 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
     operations = []
     pushes = []
     for segment in segments:
+        if segment.captured:
+            continue
         if PurePath(segment.invocation_tokens[0]).name == "git":
             if op := _git_push(segment.invocation_tokens):
                 pushes.append(op)

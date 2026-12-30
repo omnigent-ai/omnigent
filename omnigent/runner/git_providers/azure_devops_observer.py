@@ -115,6 +115,8 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
     """Return one op per segment that runs ``az repos pr``, in order; reads do not track."""
     operations: list[ShellPrOp] = []
     for segment in segments:
+        if segment.captured:
+            continue
         arguments = _pr_arguments(segment.invocation_tokens)
         if arguments is None:
             continue

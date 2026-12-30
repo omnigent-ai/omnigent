@@ -285,3 +285,62 @@ def test_unparsable_pr_selectors_keep_the_created_pr(
     """A selector the observer cannot read as a PR number must not hide the call's create."""
     relationships = observe_create(f"{selector}; cd /work && gh pr create --fill", NEWER)
     assert relationships == {NEWER: "created"}
+
+
+def _observe_without_metadata(monkeypatch: pytest.MonkeyPatch, command: str, stdout: str) -> dict:
+    """Report a Bash call whose response carries no creation metadata; return the registry."""
+    with _drained_lookups(monkeypatch):
+        observe_hook(
+            "conv_captured",
+            {
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": command},
+                "tool_response": {"stdout": stdout, "stderr": "", "interrupted": False},
+                "tool_use_id": "captured",
+            },
+        )
+    return {entry.url: entry.relationship for entry in SessionPrRegistry("conv_captured").list()}
+
+
+@pytest.mark.parametrize(
+    "command,stdout",
+    [
+        ('pr=$(gh pr create --fill); echo "$pr"', f"{NEW}\n"),
+        ('export PR=$(gh pr create --fill) && echo "$PR"', f"{NEW}\n"),
+        ("pr=`gh pr create --fill`; echo $pr", f"{NEW}\n"),
+        (
+            "export GH_TOKEN=$(gh auth token -u me); cd /work\n"
+            'pr=$(gh pr create -R example/one --head me:x --body-file b.md); echo "$pr"\n'
+            'gh pr comment "$pr" --body "/review"; gh pr view "$pr" --json state --jq .state',
+            f"{NEW}\n{NEW}#issuecomment-1\nOPEN\n",
+        ),
+    ],
+)
+def test_creates_inside_substitutions_record_the_printed_pr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gh: list[list[str]],
+    command: str,
+    stdout: str,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    assert _observe_without_metadata(monkeypatch, command, stdout) == {NEW: "created"}
+    assert _pr_lookups(gh) == ["repos/example/one/pulls/41"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'pr=$(gh pr view 41 -R example/one --json url --jq .url); echo "$pr"',
+        "echo '$(gh pr create --fill)'",
+        "cat > create.sh <<'EOF'\npr=$(gh pr create --fill)\nEOF\necho " + NEW,
+        'pr=$(gh pr create --fill) || echo "$pr"',
+    ],
+)
+def test_substitutions_without_a_create_record_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gh: list[list[str]], command: str
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    assert _observe_without_metadata(monkeypatch, command, f"{NEW}\n") == {}
+    assert _pr_lookups(gh) == []
