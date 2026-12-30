@@ -5,7 +5,8 @@ the sandbox, which registers, and the run creates the session. Then the sandbox
 dies: its host daemon is stopped, and every later launch of it never registers.
 The next run's wake fails, and the session records the failure streak. Runs
 after that must not launch the dead sandbox again until the backoff passes, and
-that holds after the server restarts, because the streak is saved on the session.
+that holds after the server restarts, because the streak is saved on the session
+(with ``shared_launch_failure_streaks`` on).
 
 The server, host, runner and scheduler are real; only the cloud sandbox provider
 is substituted. The provider counts each launch it starts. In ``never-register``
@@ -26,6 +27,7 @@ import httpx
 import pytest
 import yaml
 
+from omnigent.server.feature_flags import Feature
 from tests._helpers.server_runner import ServerRunner, server_runner
 from tests._helpers.session import bundle_files, post_session_bundle
 from tests.e2e.conftest import set_fallback_mock_llm
@@ -38,6 +40,7 @@ _ONLINE_TIMEOUT_S = "10"
 _RUN_TIMEOUT_S = 120.0
 _HOST_OFFLINE_TIMEOUT_S = 60.0
 _BACKOFF_REFUSAL = "won't be woken automatically"
+_SHARED_STREAKS_FEATURE = "shared_launch_failure_streaks"
 
 # The server's entry point. The sandbox provider is the only substitution: it
 # appends each launch to a file, and starts a real host daemon only in register mode.
@@ -250,10 +253,15 @@ def _drive_to_dead_sandbox(stack: ServerRunner, client: httpx.Client, mock_url: 
 
 
 def _stack_env(stack_root: Path) -> dict[str, str]:
-    return {
+    env = {
         "E2E_DEAD_SANDBOX_ROOT": str(stack_root / "sandbox"),
         "OMNIGENT_MANAGED_HOST_ONLINE_TIMEOUT_S": _ONLINE_TIMEOUT_S,
     }
+    # Saving the streak on the session ships behind this flag. A build that predates it
+    # has no flag to turn on, and a server refuses to start with an unknown feature name.
+    if _SHARED_STREAKS_FEATURE in {feature.value for feature in Feature}:
+        env["OMNIGENT_FEATURES"] = _SHARED_STREAKS_FEATURE
+    return env
 
 
 @pytest.mark.posix_only

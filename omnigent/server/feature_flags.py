@@ -134,6 +134,7 @@ class Feature(StrEnum):
     COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
+    SHARED_LAUNCH_FAILURE_STREAKS = "shared_launch_failure_streaks"
     ROTATION_MOVES_SCHEDULED_TASKS = "rotation_moves_scheduled_tasks"
     WORKER_TASK_CHAIN_REVIEW = "worker_task_chain_review"
 
@@ -1027,6 +1028,19 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=False,
     ),
     FeatureDefinition(
+        feature=Feature.SHARED_LAUNCH_FAILURE_STREAKS,
+        description=(
+            "Save each session's managed-launch failure count on the session, so every "
+            "replica, and this one after a restart, backs unattended relaunches off from "
+            "the same count. Each launch outcome reads and conditionally writes one label "
+            "of that session, and an unattended relaunch check reads it once"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
         feature=Feature.ROTATION_MOVES_SCHEDULED_TASKS,
         description=(
             "When a host reconnects under a new host id, move up to 10,000 scheduled tasks "
@@ -1286,6 +1300,16 @@ def managed_resume_single_flight_enabled() -> bool:
     neither and resumes exactly as before.
     """
     return _serving_feature_enabled(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
+
+
+def shared_launch_failure_streaks_enabled() -> bool:
+    """
+    Whether managed-launch failure streaks are saved on and read from the session, right now.
+
+    Read at each launch outcome, before each save's store call and at each unattended
+    relaunch check, so off adds no store calls or save tasks and counts as before.
+    """
+    return _serving_feature_enabled(Feature.SHARED_LAUNCH_FAILURE_STREAKS)
 
 
 def rotation_moves_scheduled_tasks_enabled() -> bool:

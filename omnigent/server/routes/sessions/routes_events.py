@@ -6051,7 +6051,13 @@ def register_events_routes(
             )
         _lift_interrupt_fence(session_id)
         _intentional_stop_sessions.pop(session_id, None)
-        deleted = await conversation_store.delete_conversation(session_id)
+        managed_launches_for_delete = getattr(request.app.state, "managed_launches", None)
+        with (
+            managed_launches_for_delete.deleting(session_id)
+            if managed_launches_for_delete is not None
+            else contextlib.nullcontext()
+        ):
+            deleted = await conversation_store.delete_conversation(session_id)
         if not deleted:
             raise _session_not_found()
         # A relay still inside an offline runner's reconnect grace must not
@@ -6079,13 +6085,12 @@ def register_events_routes(
         _prune_session_read_state(session_id)
         # Same for the tracker's entry — a deleted session's launch can
         # never be rendezvoused again (access checks 404 first), so a
-        # retained failure is dead weight. ``finish`` also settles a
+        # retained failure is dead weight. ``forget`` also settles a
         # still-in-flight entry, releasing any parked message POST into
         # its session re-read (which now correctly 404s); the background
-        # task's later ``fail`` on the popped entry is a no-op.
-        managed_launches_for_delete = getattr(request.app.state, "managed_launches", None)
+        # task's later ``fail`` or ``finish`` on the popped entry is a no-op.
         if managed_launches_for_delete is not None:
-            managed_launches_for_delete.finish(session_id)
+            managed_launches_for_delete.forget(session_id)
         # Managed-host cleanup: terminate a server-provisioned sandbox and
         # delete its host row (revoking its token) once no other session, such
         # as a /clear continuation, uses it. Best-effort: the provider's
