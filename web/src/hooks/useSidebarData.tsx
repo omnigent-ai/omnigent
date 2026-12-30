@@ -277,7 +277,10 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     comments.items.length +
     automationInbox.items.length +
     interruptedRuns.items.length +
-    proactiveInbox.unreadCount;
+    proactiveInbox.unreadCount +
+    // A question that was opened still waits for its answer.
+    proactiveInbox.items.filter((item) => item.kind === "decision" && item.status === "read")
+      .length;
   // The server stops counting unread suggestions at its limit.
   const inboxCountCapped = proactiveInbox.unreadCountCapped;
   const watchedIds = useMemo(() => loadedRows.map((row) => row.id), [loadedRows]);

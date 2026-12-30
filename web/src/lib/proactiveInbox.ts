@@ -1,14 +1,15 @@
 // Agent-posted Inbox suggestions (`/v1/inbox/items`): wire types, the API
 // calls, and pure helpers the Inbox page renders from. Kept free of React so
 // the mapping, cache updates, and link checks are unit-testable.
+import type { ClaudeQuestion } from "@/lib/askUserQuestion";
 import { authenticatedFetch } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 
-export type SuggestionKind = "followup" | "info" | "reminder";
+export type SuggestionKind = "followup" | "info" | "reminder" | "decision";
 export type SuggestionStatus = "unread" | "read" | "done" | "dismissed";
 type UserResolution =
   "none" | "action_taken" | "already_done" | "useful" | "not_relevant" | "incorrect" | "not_now";
-export type SuggestionResolution = UserResolution | "withdrawn";
+export type SuggestionResolution = UserResolution | "withdrawn" | "answered";
 
 export interface SuggestionLink {
   type: "session" | "pr" | "url";
@@ -205,6 +206,64 @@ export async function updateSuggestion(
     unreadCount: reply.unread_count,
     unreadCountCapped: reply.unread_count_capped === true,
   };
+}
+
+/** The viewer's reply to a posted item: answers by question text, their own words, or neither. */
+export type SuggestionAnswer =
+  { answers: Record<string, string> } | { note: string } | { dismissed: true };
+
+/** "saved" reaches the session once its host is back; "unsent" closed the item only. */
+export type SuggestionDelivery = "sent" | "saved" | "unsent";
+
+/** Send the viewer's reply to the session that posted *item*, which closes the item. */
+export async function answerSuggestion(
+  item: Suggestion,
+  answer: SuggestionAnswer,
+): Promise<SuggestionUpdateResult & { delivery: SuggestionDelivery }> {
+  const path = `/v1/sessions/${encodeURIComponent(item.sourceSessionId)}/inbox-items/${encodeURIComponent(item.id)}/answer`;
+  const res = await authenticatedFetch(path, {
+    method: "POST",
+    retryRateLimited: true,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(answer),
+  });
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  const reply = (await res.json()) as SuggestionWire & {
+    delivery: SuggestionDelivery;
+    unread_count: number;
+    unread_count_capped?: boolean;
+  };
+  return {
+    item: suggestionFromWire(reply),
+    unreadCount: reply.unread_count,
+    unreadCountCapped: reply.unread_count_capped === true,
+    delivery: reply.delivery,
+  };
+}
+
+/** What a decision asks, for the shared question form: the recommended option leads. */
+export function decisionQuestions(item: Suggestion): ClaudeQuestion[] {
+  const block = item.media.find(({ type }) => type === "questions");
+  const questions = Array.isArray(block?.questions) ? (block.questions as DecisionQuestion[]) : [];
+  return questions.map(({ question, header, options, recommended }) => ({
+    question,
+    header,
+    multiSelect: false,
+    options: [...options]
+      .sort((a, b) => Number(b.label === recommended) - Number(a.label === recommended))
+      .map((option) =>
+        option.label === recommended
+          ? { ...option, label: `${option.label} (recommended)` }
+          : option,
+      ),
+  }));
+}
+
+interface DecisionQuestion {
+  question: string;
+  header: string;
+  options: { label: string; description?: string }[];
+  recommended: string | null;
 }
 
 /** The server's reply to one mark-read (or batch dismiss) call. */
@@ -416,6 +475,7 @@ export function suggestionLinkTarget(link: SuggestionLink): SuggestionLinkTarget
 export function suggestionKindLabel(kind: SuggestionKind): string {
   if (kind === "followup") return "Suggested follow-up";
   if (kind === "reminder") return "Reminder";
+  if (kind === "decision") return "Question";
   return "For your information";
 }
 

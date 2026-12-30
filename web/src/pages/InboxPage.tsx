@@ -33,8 +33,8 @@
  * items sort newest first under recency headers ("Just now", "Earlier
  * today", …). Only the newest approval starts expanded; manual toggles are
  * keyed by item, so they stick as new items arrive. Tabs narrow the list
- * to "Awaiting response" (approvals) or the Omni Advisor's suggestions; the
- * pick persists per device.
+ * to "Awaiting response" (approvals and agents' waiting questions) or the Omni
+ * Advisor's suggestions; the pick persists per device.
  *
  * Deliberately NOT here: dismissing approvals and mentions — neither
  * exists as a server concept. Resolving (or the prompt timing out) is
@@ -52,6 +52,7 @@ import {
   AlertTriangleIcon,
   ArrowRightIcon,
   CheckIcon,
+  CircleHelpIcon,
   HandIcon,
   InboxIcon,
   LightbulbIcon,
@@ -68,6 +69,7 @@ import {
   useApprovalVerdicts,
   usePendingApprovalItems,
 } from "@/components/approvals/pendingApprovals";
+import { DecisionForm, ReplyForm } from "@/components/inbox/InboxAnswer";
 import { SuggestionMedia } from "@/components/inbox/SuggestionMedia";
 import {
   DropdownMenu,
@@ -262,6 +264,8 @@ const OUTLINE_ACTION =
 const PRIMARY_ACTION =
   "mobile-touch-target mobile-app:h-auto mobile-app:whitespace-normal rounded-md bg-foreground text-ui text-card hover:bg-foreground/80 [&_svg]:text-card";
 
+const isDecision = (item: Suggestion) => item.kind === "decision";
+
 export function InboxPage() {
   useDocumentTitle("Inbox");
   const queryClient = useQueryClient();
@@ -315,6 +319,9 @@ export function InboxPage() {
   // stable when new items shift positions.
   const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
   const [resumeStatuses, setResumeStatuses] = useState<Record<string, ResumeStatus>>({});
+  const decisionsEnabled = isFeatureEnabled(serverInfo, "inbox_decisions");
+  // The suggestion whose reply box is open.
+  const [replyingTo, setReplyingTo] = useState<string | null>(null);
 
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = conversationsQuery;
   // One snapshot fetch per session that reports pending prompts (see `usePendingApprovalItems`);
@@ -357,7 +364,7 @@ export function InboxPage() {
   const showApprovals = filter === "all" || filter === "awaiting";
   // File comments, automation results, and interrupted runs.
   const showUnread = filter === "all";
-  const showSuggestions = filter !== "awaiting";
+  const showSuggestions = filter !== "awaiting" || decisionsEnabled;
 
   const visibleApprovals = showApprovals ? items : [];
   const visibleComments = showUnread ? commentInbox.items : [];
@@ -368,7 +375,9 @@ export function InboxPage() {
     showSuggestions && proactiveInbox.enabled
       ? advisorOnly
         ? listedSuggestions.filter(isAdvisorItem)
-        : listedSuggestions
+        : filter === "awaiting"
+          ? listedSuggestions.filter(isDecision)
+          : listedSuggestions
       : [];
   const visibleCount =
     visibleApprovals.length +
@@ -382,8 +391,14 @@ export function InboxPage() {
     automationInbox.items.length +
     interruptedRuns.items.length +
     proactiveInbox.items.length;
+  const decisions = proactiveInbox.items.filter(isDecision);
+  const otherSuggestionCount = proactiveInbox.items.length - decisions.length;
+  const otherUnreadCount =
+    proactiveInbox.unreadCount - decisions.filter((item) => item.status === "unread").length;
   const summary = [
     items.length > 0 && (items.length === 1 ? "1 approval" : `${items.length} approvals`),
+    decisions.length > 0 &&
+      (decisions.length === 1 ? "1 question" : `${decisions.length} questions`),
     commentInbox.items.length > 0 &&
       (commentInbox.items.length === 1 ? "1 comment" : `${commentInbox.items.length} comments`),
     automationInbox.items.length > 0 &&
@@ -396,10 +411,10 @@ export function InboxPage() {
         : `${interruptedRuns.items.length} interrupted runs`),
     // Count what is listed, like the other entries; the unread total is the
     // server's and can reach past the loaded pages.
-    proactiveInbox.items.length > 0 &&
-      `${proactiveInbox.items.length === 1 ? "1 suggestion" : `${proactiveInbox.items.length} suggestions`}${
-        proactiveInbox.unreadCount > 0
-          ? ` (${unreadCountText(proactiveInbox.unreadCount, proactiveInbox.unreadCountCapped)} unread)`
+    otherSuggestionCount > 0 &&
+      `${otherSuggestionCount === 1 ? "1 suggestion" : `${otherSuggestionCount} suggestions`}${
+        otherUnreadCount > 0
+          ? ` (${unreadCountText(otherUnreadCount, proactiveInbox.unreadCountCapped)} unread)`
           : ""
       }`,
   ]
@@ -414,6 +429,8 @@ export function InboxPage() {
     (item) => resumeStatuses[interruptedRunKey(item)]?.state !== "sending",
   );
   const unreadSuggestions = visibleSuggestions.filter((item) => item.status === "unread");
+  // A question stays until it is answered, as approvals do.
+  const dismissibleCount = visibleSuggestions.filter((item) => !isDecision(item)).length;
   // The server's unread total covers the pages past the loaded ones for every
   // capability level, so the button stays up when the loaded suggestions are
   // all read but older ones are still unread.
@@ -426,7 +443,7 @@ export function InboxPage() {
     visibleAutomations.length +
     interruptedToDismiss.length +
     (proactiveInbox.canDismissAll
-      ? visibleSuggestions.length + unloadedUnreadSuggestions
+      ? dismissibleCount + unloadedUnreadSuggestions
       : unreadSuggestions.length + unloadedUnreadSuggestions);
   // The agent whose suggestions this tab lists (null on All); the bulk run's
   // scope and its saved continuation are both keyed by it.
@@ -520,7 +537,7 @@ export function InboxPage() {
     const suggestionWork =
       resumingMarkAll ||
       (proactiveInbox.canDismissAll
-        ? visibleSuggestions.length > 0 || (showSuggestions && proactiveInbox.hasNextPage)
+        ? dismissibleCount > 0 || (showSuggestions && proactiveInbox.hasNextPage)
         : unreadSuggestions.length > 0 ||
           unloadedUnreadSuggestions > 0 ||
           (showSuggestions && proactiveInbox.hasNextPage));
@@ -562,11 +579,14 @@ export function InboxPage() {
       item,
     })),
   ]);
-  // The newest approval starts expanded, else the newest interrupted run, so its
-  // Resume is one click away.
+  // The newest approval starts expanded, else the newest question, else the newest
+  // interrupted run, so its Resume is one click away.
+  const newestDecision = visibleSuggestions.find(isDecision);
   const defaultExpandedKey = visibleApprovals[0]
     ? `approval:${visibleApprovals[0].elicitation.elicitationId}`
-    : visibleInterrupted[0] && `interrupted:${interruptedRunKey(visibleInterrupted[0])}`;
+    : newestDecision
+      ? `suggestion:${newestDecision.id}`
+      : visibleInterrupted[0] && `interrupted:${interruptedRunKey(visibleInterrupted[0])}`;
 
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
   const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
@@ -723,7 +743,13 @@ export function InboxPage() {
           key={entry.key}
           testId="inbox-suggestion"
           dataKind={item.kind}
-          tile={<KindTile icon={LightbulbIcon} tone="gray" />}
+          tile={
+            isDecision(item) ? (
+              <KindTile icon={CircleHelpIcon} tone="yellow" />
+            ) : (
+              <KindTile icon={LightbulbIcon} tone="gray" />
+            )
+          }
           kindLabel={
             fromAdvisor
               ? `${PROACTIVE_AGENT_DISPLAY_NAME} · ${suggestionKindLabel(item.kind)}`
@@ -758,7 +784,18 @@ export function InboxPage() {
               {replyStatus.state === "failed" ? replyStatus.message : REPLY_SENT_NOT_CLOSED_MESSAGE}
             </p>
           )}
-          <InboxActions>
+          {isDecision(item) && (
+            <DecisionForm item={item} sessionTitle={sourceTitle} answer={proactiveInbox.answer} />
+          )}
+          {replyingTo === item.id && (
+            <ReplyForm
+              item={item}
+              sessionTitle={sourceTitle}
+              answer={proactiveInbox.answer}
+              onCancel={() => setReplyingTo(null)}
+            />
+          )}
+          <InboxActions hidden={isDecision(item) || replyingTo === item.id}>
             {/* Split button: Dismiss closes the item at once; the caret opens
                 the reason menu for a dismissal that says why. */}
             <ButtonGroup>
@@ -800,6 +837,18 @@ export function InboxPage() {
                 </DropdownMenuContent>
               </DropdownMenu>
             </ButtonGroup>
+            {decisionsEnabled && !fromAdvisor && (
+              <Button
+                variant="outline"
+                size="xs"
+                className={OUTLINE_ACTION}
+                disabled={replying}
+                onClick={() => setReplyingTo(item.id)}
+                componentId="inbox.suggestion.reply"
+              >
+                Reply
+              </Button>
+            )}
             {item.actions.map((action, index) => (
               <Button
                 // Agent actions are a fixed list per item; the label can repeat.
@@ -1507,7 +1556,8 @@ function SuggestionLinks({ item }: { item: Suggestion }) {
   );
 }
 
-function InboxActions({ children }: { children: ReactNode }) {
+function InboxActions({ children, hidden = false }: { children: ReactNode; hidden?: boolean }) {
+  if (hidden) return null;
   return (
     <div className="flex items-center justify-end gap-1 pt-0.5 mobile-app:flex-col mobile-app:items-stretch">
       {children}

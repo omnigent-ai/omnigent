@@ -108,6 +108,7 @@ export type FeatureKey =
   | "comparison_patch_diffs"
   | "github_read_budget"
   | "inbox_subagent_read_only"
+  | "inbox_decisions"
   | "main_session";
 
 /** Deployment-wide release-feature values advertised by the server. */

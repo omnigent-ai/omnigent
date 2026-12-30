@@ -12,6 +12,7 @@ import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host
 import {
   OPEN_SUGGESTION_STATUSES,
   PROACTIVE_INBOX_QUERY_ROOT,
+  answerSuggestion,
   applySuggestionUpdate,
   listSuggestions,
   locateSuggestion,
@@ -20,6 +21,9 @@ import {
   reconcileSuggestion,
   updateSuggestion,
   type MarkReadBatchResult,
+  type Suggestion,
+  type SuggestionAnswer,
+  type SuggestionDelivery,
   type SuggestionPage,
   type SuggestionStatus,
   type SuggestionUpdate,
@@ -344,6 +348,24 @@ export function useProactiveInbox(
   );
 
   /**
+   * Send the viewer's reply to the session that posted *item*. The item stays listed until
+   * the server took the reply, so a failure, which this throws, loses nothing.
+   */
+  const answer = useCallback(
+    async (item: Suggestion, reply: SuggestionAnswer): Promise<SuggestionDelivery> => {
+      const key = JSON.parse(scopeKeyText) as unknown[];
+      const saved = await answerSuggestion(item, reply);
+      await queryClient.cancelQueries({ queryKey: key });
+      queryClient.setQueriesData<Pages>({ queryKey: key }, (data) =>
+        data ? { ...data, pages: reconcileSuggestion(data.pages, saved) } : data,
+      );
+      void queryClient.invalidateQueries({ queryKey: key });
+      return saved.delivery;
+    },
+    [queryClient, scopeKeyText],
+  );
+
+  /**
    * Mark all open suggestions read — or, with *dismiss*, close them with the
    * ``not_now`` resolution — for *agentId*'s items only when set. Serializes
    * bounded batches and retains continuation per scope. Resolves to
@@ -550,6 +572,7 @@ export function useProactiveInbox(
     fetchNextPage: query.fetchNextPage,
     refetch: query.refetch,
     update,
+    answer,
     /** The item's in-place reply progress, kept across the page unmounting. */
     replyStatus: (id: string): SuggestionReplyStatus | undefined => {
       const live = state.replies.get(id);

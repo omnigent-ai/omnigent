@@ -1,6 +1,8 @@
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
+import { Toaster } from "@/components/ui/sonner";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 // Tests for the Inbox page (`/inbox`) — the cross-session list of pending
 // approval prompts, unseen file comments, failed automations and suggestions.
@@ -2131,6 +2133,104 @@ describe("agent suggestions", () => {
       type: "click",
       componentId: "inbox.suggestion.dismiss.useful",
       componentKind: "button",
+    });
+  });
+
+  describe("with questions that wait in the Inbox", () => {
+    const question = suggestion({
+      id: "ask_1",
+      kind: "decision",
+      title: "Cart storage",
+      bodyMd: "The cart service needs a store.",
+      links: [],
+      actions: [],
+      agentId: "agent_worker",
+      media: [
+        {
+          type: "questions",
+          questions: [
+            {
+              question: "Which database?",
+              header: "Database",
+              options: [{ label: "Redis" }, { label: "Postgres", description: "We run it" }],
+              recommended: "Postgres",
+            },
+          ],
+        },
+      ],
+    });
+    beforeEach(() => {
+      useRealProactiveInbox();
+      toast.dismiss();
+    });
+    const show = (records: Suggestion[], features = { inbox_decisions: true }) => {
+      const fake = fakeSuggestionServer(records, identityModule.authenticatedFetch);
+      render(<Toaster />);
+      renderPage(undefined, false, features, {
+        inbox_items_available: true,
+        inbox_mark_all_read: true,
+        inbox_dismiss_all: true,
+      });
+      return fake;
+    };
+
+    it("answers one in place, and keeps it when its session can't take the answer", async () => {
+      const fake = show([question]);
+      // Opened by default, with the agent's recommendation first and chosen.
+      const options = await screen.findAllByRole("radio");
+      expect(options[0]).toBeChecked();
+      expect(screen.getByLabelText(/Postgres \(recommended\)/)).toBe(options[0]);
+      // A bulk click can't close it.
+      expect(screen.queryByTestId("inbox-mark-all-read")).toBeNull();
+      fireEvent.click(screen.getByLabelText("Redis"));
+      fake.nextAnswer.refusal = "The session that posted this is archived";
+      fireEvent.click(screen.getByTestId("ask-user-question-submit"));
+      expect(await screen.findByRole("alert")).toHaveTextContent("archived");
+      expect(screen.getByLabelText("Redis")).toBeChecked();
+
+      fake.nextAnswer.delivery = "saved";
+      fireEvent.click(screen.getByTestId("ask-user-question-submit"));
+
+      await screen.findByText(/^Saved\. .* gets it when its host is back online\.$/);
+      expect(screen.queryByTestId("inbox-suggestion")).toBeNull();
+      expect(fake.answers.at(-1)).toEqual({
+        sessionId: "sess_src",
+        id: "ask_1",
+        body: { answers: { "Which database?": "Redis" } },
+      });
+    });
+
+    it("lists one under Awaiting response, and tells its session when dismissed", async () => {
+      const fake = show([question, suggestion()]);
+      await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
+      selectTab("Awaiting response");
+      const card = screen.getByTestId("inbox-suggestion");
+      expect(card).toHaveTextContent("Cart storage");
+      fireEvent.click(within(card).getByRole("button", { name: "Dismiss" }));
+      await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+      expect(fake.answers.map(({ body }) => body)).toEqual([{ dismissed: true }]);
+    });
+
+    it("replies to any other item in the viewer's own words", async () => {
+      const fake = show([suggestion({ agentId: "agent_worker" })]);
+      fireEvent.click(await screen.findByRole("button", { name: /Ramp up the flag/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Reply" }));
+      const box = screen.getByRole("textbox", { name: /^Reply to/ });
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+      fireEvent.change(box, { target: { value: " Wait until Monday " } });
+      fireEvent.keyDown(box, { key: "Enter", metaKey: true });
+      await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+      expect(fake.answers.map(({ body }) => body)).toEqual([{ note: "Wait until Monday" }]);
+    });
+
+    it("offers no reply without the feature or to the Omni Advisor", async () => {
+      show([suggestion()]);
+      fireEvent.click(await screen.findByRole("button", { name: /Ramp up the flag/ }));
+      expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+      cleanup();
+      show([suggestion({ agentId: "agent_worker" })], { inbox_decisions: false });
+      fireEvent.click(await screen.findByRole("button", { name: /Ramp up the flag/ }));
+      expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
     });
   });
 

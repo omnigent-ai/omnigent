@@ -24,6 +24,12 @@ export function fakeSuggestionServer(
   );
   const patches: { id: string; body: Record<string, unknown> }[] = [];
   const requests: FakeSuggestionRequest[] = [];
+  const answers: { sessionId: string; id: string; body: Record<string, unknown> }[] = [];
+  /** What the next answer meets: its session's host away, or a refusal. */
+  const nextAnswer: { delivery: string; refusal: string | null } = {
+    delivery: "sent",
+    refusal: null,
+  };
   const failures = { list: 0, patch: 0, markReadFailAfter: null as number | null };
   /** Simulate an older replica rejecting the `dismiss` field with a 422. */
   const dismissRejected = { value: false };
@@ -112,7 +118,10 @@ export function fakeSuggestionServer(
     const record = state.get(id);
     if (!record) throw new Error(`no such suggestion ${id}`);
     if (typeof body.status === "string") {
-      record.status = body.status as Suggestion["status"];
+      // A late read mark can't reopen a closed item.
+      if (["unread", "read"].includes(record.status)) {
+        record.status = body.status as Suggestion["status"];
+      }
     } else {
       const resolution = String(body.resolution);
       record.status =
@@ -129,6 +138,25 @@ export function fakeSuggestionServer(
     patches.push({ id, body });
     return respond({
       ...wireItem(record),
+      unread_count: Math.min(unreadTotal(), 100),
+      unread_count_capped: unreadTotal() >= 100,
+    });
+  };
+
+  const answerItem = (url: URL, body: Record<string, unknown>): FakeSuggestionResponse => {
+    const [sessionId, , id] = url.pathname.split("/").slice(-4);
+    answers.push({ sessionId, id, body });
+    const { delivery, refusal } = nextAnswer;
+    if (refusal !== null) {
+      nextAnswer.refusal = null;
+      return respond({ error: { code: "conflict", message: refusal } }, 409);
+    }
+    const record = state.get(id)!;
+    record.status = body.dismissed === true ? "dismissed" : "done";
+    record.resolution = body.dismissed === true ? "not_now" : "answered";
+    return respond({
+      ...wireItem(record),
+      delivery,
       unread_count: Math.min(unreadTotal(), 100),
       unread_count_capped: unreadTotal() >= 100,
     });
@@ -211,6 +239,7 @@ export function fakeSuggestionServer(
       }
       return listPage(url);
     }
+    if (url.pathname.endsWith("/answer")) return answerItem(url, body);
     if (url.pathname.endsWith("/inbox/items/mark-read")) {
       requests.push({ method, url: url.pathname, body });
       if (dismissRejected.value && body.dismiss === true) {
@@ -270,6 +299,8 @@ export function fakeSuggestionServer(
   });
 
   return {
+    answers,
+    nextAnswer,
     state,
     patches,
     requests,
