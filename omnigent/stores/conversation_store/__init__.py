@@ -20,6 +20,7 @@ from omnigent.entities import (
     ConversationItem,
     NewConversationItem,
     PagedList,
+    Project,
     SessionPermission,
 )
 from omnigent.errors import ErrorCode, OmnigentError
@@ -378,6 +379,9 @@ LOOP_TIMER_LABEL_KEY = LOOP_TIMER_LABEL_PREFIX + "current"
 # Server-owned: set once another session supersedes this one (/clear, /rewind). No loop
 # arms or fires here afterwards, so one armed as its viewers moved on can't tick unseen.
 LOOP_TIMER_SUPERSEDED_LABEL_KEY = LOOP_TIMER_LABEL_PREFIX + "superseded"
+# Server-owned: a repeating timer's wakes in a row that reached no runner, as
+# ``<count>:<first failed at>`` under the timer's ID.
+TIMER_WAKE_FAILURE_LABEL_PREFIX = "omnigent.timer_wake_failures."
 
 
 class LoopSessionSupersededError(Exception):
@@ -386,6 +390,8 @@ class LoopSessionSupersededError(Exception):
 
 # The run whose agent has appended real activity; copied history never sets it.
 SCHEDULED_TASK_ACTIVITY_LABEL_KEY = "omnigent.scheduled_task_activity"
+# The outcome the agent reported for a run, which its end saves as failed.
+SCHEDULED_TASK_OUTCOME_LABEL_KEY = "omnigent.scheduled_task_outcome"
 
 # Server-owned: marks the copy an automation starts each run from (its source
 # session). The value is the task id; runs never inherit it.
@@ -1179,7 +1185,11 @@ class ConversationStore(ABC):
         # The app supplies a query-free opt-in while the stuck-call checker is installed.
         self.stuck_tool_call_cleanup_enabled: Callable[[], bool] | None = None
         self.saved_message_delivery_enabled: Callable[[], bool] | None = None
-        self.runner_binding_project: Callable[[Conversation], str | None] | None = None
+        # Maps a launch's session to its Factory project, reading rows through the bind's own
+        # session.
+        self.runner_binding_project: (
+            Callable[[Conversation, Callable[[str], Project | None]], str | None] | None
+        ) = None
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:

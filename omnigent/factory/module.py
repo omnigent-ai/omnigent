@@ -14,8 +14,10 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import (
@@ -23,6 +25,7 @@ from omnigent.factory.access import (
     FactoryCaller,
     available_factory,
     factory_for,
+    gated_project,
     not_found,
     require_project,
 )
@@ -67,6 +70,7 @@ from omnigent.server.routes._session_create_validation import (
 from omnigent.server.routes.projects import shared_project_response
 from omnigent.server.session_sharing import is_reserved_grantee
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
+from omnigent.stores.project_store.sqlalchemy_store import project_entity
 
 #: Default page of ``GET /v1/factory/shared-projects``.
 SHARED_PROJECTS_PAGE = 100
@@ -361,11 +365,35 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         if not changes and expected_home_space_id is None and not require_no_home_space:
             return await asyncio.to_thread(_settings_response, factory, caller.project, caller)
 
-        def check_manager(project: Project, session: Session) -> None:
-            if factory.project_level(project, caller.user_id, session=session) != LEVEL_MANAGE:
+        def check_settings_access(project: Project, session: Session) -> None:
+            if (
+                "work_rules" in changes
+                and not caller.is_owner
+                and factory.project_level(project, caller.user_id, session=session) != LEVEL_MANAGE
+            ):
                 raise OmnigentError(
                     "Manager access required to edit kinds", code=ErrorCode.FORBIDDEN
                 )
+            proposed = body.board_readers
+            if proposed:
+                readers = list(
+                    session.scalars(
+                        select(SqlProject).where(
+                            SqlProject.workspace_id == current_workspace_id(),
+                            SqlProject.id.in_(proposed),
+                        )
+                    )
+                )
+                if len(readers) != len(proposed):
+                    raise not_found()
+                for row in readers:
+                    reader = project_entity(row)
+                    if reader.user_id != caller.user_id:
+                        gated_project(factory, reader.id, project=reader)
+                    if (
+                        factory.project_level(reader, caller.user_id, session=session) or 0
+                    ) < LEVEL_READ:
+                        raise not_found()
 
         project = await asyncio.to_thread(
             factory.settings.update,
@@ -376,7 +404,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             expected_config=request.headers.get("if-match"),
             expected_home_space_id=expected_home_space_id,
             require_no_home_space=require_no_home_space,
-            authorize=check_manager if "work_rules" in changes and not caller.is_owner else None,
+            authorize=check_settings_access,
         )
         if project is None:
             raise not_found()

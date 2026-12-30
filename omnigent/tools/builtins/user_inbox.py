@@ -100,9 +100,11 @@ class SysUserInboxPostTool(Tool):
                         "actions": {
                             "type": "array",
                             "description": (
-                                "Up to three buttons. Each opens a new session prefilled "
-                                "with its prompt for the user to edit and send, e.g. a "
-                                "reply to draft or a change to make."
+                                "Up to three buttons. By default each opens a new session "
+                                "prefilled with its prompt for the user to edit and send, "
+                                "e.g. a reply to draft or a change to make. Set target to "
+                                "'source_session' to make the button reply to this session "
+                                "instead."
                             ),
                             "items": {
                                 "type": "object",
@@ -113,7 +115,26 @@ class SysUserInboxPostTool(Tool):
                                     },
                                     "prompt": {
                                         "type": "string",
-                                        "description": "Prompt the new session starts with.",
+                                        "description": (
+                                            "Prompt the new session starts with, or, for "
+                                            "target 'source_session', the message sent to "
+                                            "this session."
+                                        ),
+                                    },
+                                    "target": {
+                                        "type": "string",
+                                        "enum": ["source_session", "new_session"],
+                                        "description": (
+                                            "Where the prompt goes; default 'new_session'. "
+                                            "Use 'source_session' when the button answers "
+                                            "something you asked or tells this session to "
+                                            "go on. The prompt is sent as is, as the user's "
+                                            "own message to this session, with no editing, "
+                                            "and the card shows it before the click, so "
+                                            "write it as the user's reply; shell (!) and slash "
+                                            "(/) commands are refused. Use "
+                                            "'new_session' for separate work."
+                                        ),
                                     },
                                 },
                                 "required": ["label", "prompt"],
