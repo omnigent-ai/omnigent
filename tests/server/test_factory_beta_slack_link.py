@@ -705,7 +705,7 @@ async def test_a_team_projects_link_offers_no_sender_and_keeps_posting_as_omni(
         )
     listed = (await once(client.get(_links(project)))).json()["data"]
     assert [link["post_as_bot_available"] for link in listed] == [False, False]
-    summary = await once(client.get(f"/v1/projects/{project}/factory/connections"))
+    summary = await client.get(f"/v1/projects/{project}/factory/connections")
     assert summary.json()["slack_count"] == 2
 
 
@@ -2491,12 +2491,13 @@ async def test_a_failing_team_hook_fails_link_reads_rather_than_read_as_personal
         raise RuntimeError("team directory unavailable")
 
     app.state.factory.factory_team = unreadable
-    for url in (_links(project), f"/v1/projects/{project}/factory/connections"):
-        with pytest.raises(RuntimeError, match="team directory unavailable"):
-            await client.get(url)
-    # No rule provider posts as the bot, so the rule list reads no team.
-    rules = await client.get(f"/v1/projects/{project}/connections/rules")
-    assert rules.is_success, rules.text
+    with pytest.raises(RuntimeError, match="team directory unavailable"):
+        await client.get(_links(project))
+    # The summary counts links by state, and no rule provider posts as the bot, so neither
+    # reads the team.
+    for url in ("factory/connections", "connections/rules"):
+        read = await client.get(f"/v1/projects/{project}/{url}")
+        assert read.is_success, read.text
 
 
 async def test_a_failing_team_hook_fails_link_writes_before_they_write(
