@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketSession
+from omnigent.debug_logging import current_request_audit_attrs
 from omnigent.errors import OmnigentError
 from omnigent.factory import ticket_store, tickets
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -3815,6 +3816,66 @@ async def test_expected_position_guards_ticket_writes(board: Any, db_uri: str) -
     assert legacy["title"] == "Legacy edit"
 
 
+async def test_counts_validation_preserves_lane_errors_and_priority_totals(board: Any) -> None:
+    """Guard combined validation errors and ignored filters through the real request handler."""
+    missing_group = {
+        "type": "missing",
+        "loc": ["query", "group"],
+        "msg": "Field required",
+        "input": None,
+    }
+    missing_value = {
+        "type": "missing",
+        "loc": ["query", "value"],
+        "msg": "Field required",
+        "input": None,
+    }
+    invalid_group = {
+        "type": "literal_error",
+        "loc": ["query", "group"],
+        "msg": "Input should be 'owner' or 'kind'",
+        "input": "bad",
+        "ctx": {"expected": "'owner' or 'kind'"},
+    }
+    invalid_needs = {
+        "type": "literal_error",
+        "loc": ["query", "needs"],
+        "msg": "Input should be 'you' or 'input'",
+        "input": "bad",
+        "ctx": {"expected": "'you' or 'input'"},
+    }
+    for query, detail in (
+        ("", [missing_group, missing_value]),
+        ("group=owner", [missing_value]),
+        ("value=example", [missing_group]),
+        ("needs=bad", [missing_group, missing_value, invalid_needs]),
+        ("group=bad", [invalid_group, missing_value]),
+        ("group=bad&needs=bad", [invalid_group, missing_value, invalid_needs]),
+    ):
+        assert await board.request("GET", "/counts?" + query, status=422) == {"detail": detail}
+        audit = current_request_audit_attrs()
+        assert audit["validation_error_count"] == str(len(detail))
+        assert audit["validation_errors"] == ";".join(
+            ".".join(error["loc"]) + ":" + error["type"] for error in detail
+        )
+    counts = await board.request("GET", "/counts?group=owner&value=x&kind=" + "x" * 65)
+    assert counts == {
+        "group": "owner",
+        "lanes": [
+            {
+                "value": "x",
+                "stages": [
+                    {"id": stage, "count": 0, "more": False}
+                    for stage in ("open", "in_progress", "review", "done")
+                ],
+            }
+        ],
+    }
+    priority = await board.request("GET", "/counts?priority=1")
+    assert priority["applied_priorities"] == [1]
+    assert all(stage["count"] == 0 for stage in priority["stages"])
+
+
 @pytest.mark.parametrize("needs,order", [(False, "newest"), (True, "newest"), (False, "priority")])
 async def test_priority_routes_keep_pages_markers_and_counts_aligned(
     board: Any, needs: bool, order: str
@@ -3884,17 +3945,6 @@ async def test_priority_routes_keep_pages_markers_and_counts_aligned(
         assert next(row for row in counts["stages"] if row["id"] == "open")["count"] == len(
             expected
         )
-    for suffix, missing in (
-        ("/counts", ["group", "value"]),
-        ("/counts?group=owner", ["value"]),
-        ("/counts?value=example", ["group"]),
-    ):
-        detail = (await call("GET", suffix, status=422))["detail"]
-        assert isinstance(detail, list)
-        assert detail == [
-            {"type": "missing", "loc": ["query", name], "msg": "Field required", "input": None}
-            for name in missing
-        ]
     for endpoint, base in (
         ("", "stage_id=open&"),
         ("/summary", ""),

@@ -13,11 +13,20 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self, cast
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
-from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ModelWrapValidatorHandler,
+    StrictBool,
+    ValidationError,
+    model_validator,
+)
+from pydantic_core import InitErrorDetails
 
 from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
@@ -303,6 +312,48 @@ LaneValues = Annotated[
     list[Annotated[str, Field(max_length=OWNER_ID_MAX_CHARS)]] | None,
     Query(alias="value", min_length=1, max_length=FILTER_COUNT_LANES_MAX),
 ]
+
+
+class TicketCountsQuery(BaseModel):
+    """Keep lane validation ordered while allowing priority totals without lanes."""
+
+    group: Group | None = None
+    values: LaneValues = None
+    needs: NeedsFilter | None = None
+    owner: OwnerFilter = None
+    q: str | None = Field(default=None, max_length=_QUERY_MAX_CHARS)
+    priority: PriorityFilter = None
+    kind: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def validate_lanes(
+        cls, data: dict[str, Any], handler: ModelWrapValidatorHandler[Self]
+    ) -> Self:
+        if data.get("priority") is not None:
+            return handler(data)
+        # Lane counts ignore kind, so its length must not reject a request.
+        data = {name: value for name, value in data.items() if name != "kind"}
+        errors: list[InitErrorDetails] = [
+            {"type": "missing", "loc": (name,), "input": None}
+            for name in ("group", "value")
+            if name not in data
+        ]
+        try:
+            query = handler(data)
+        except ValidationError as exc:
+            if not errors:
+                raise
+            errors.extend(cast(list[InitErrorDetails], exc.errors(include_url=False)))
+        else:
+            if not errors:
+                return query
+        order = {
+            field.alias or name: index
+            for index, (name, field) in enumerate(cls.model_fields.items())
+        }
+        errors.sort(key=lambda error: order[error["loc"][0]])
+        raise ValidationError.from_exception_data(cls.__name__, errors)
 
 
 _logger = logging.getLogger(__name__)
@@ -646,13 +697,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     async def ticket_counts(
         request: Request,
         caller: reader,
-        group: Group | None = None,
-        values: LaneValues = None,
-        needs: NeedsFilter | None = None,
-        owner: OwnerFilter = None,
-        priority: PriorityFilter = None,
-        kind: str | None = Query(default=None, max_length=64),
-        q: str | None = Query(default=None, max_length=_QUERY_MAX_CHARS),
+        filters: Annotated[TicketCountsQuery, Query()],
     ) -> dict[str, Any]:
         """How many tickets each ``value`` lane of ``group`` holds in each stage, counted
         up to a bound per cell; an empty ``value`` counts tickets without one.
@@ -664,45 +709,31 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         All requested cells share 500 candidates: counts are exact when complete,
         capped at 100 only after 101 matches, or null when the total is unknown.
         """
-        if priority is not None:
-            if group is not None or values is not None or kind is not None:
+        if filters.priority is not None:
+            if filters.group is not None or filters.values is not None or filters.kind is not None:
                 raise HTTPException(400, "Clear Group by to filter by priority")
             page = await run(
                 request,
                 caller,
                 tickets.ticket_summary,
-                needs=needs,
-                owner=_owners(owner),
-                query=q,
-                priority=priority,
+                needs=filters.needs,
+                owner=_owners(filters.owner),
+                query=filters.q,
+                priority=filters.priority,
                 cap=tickets.FILTER_COUNT_MAX,
             )
-            return {**page, **_priority_echo(priority)}
-        if group is None or values is None:
-            # Preserve FastAPI's missing-field response and validation audit attributes.
-            raise RequestValidationError(
-                [
-                    {
-                        "type": "missing",
-                        "loc": ("query", name),
-                        "msg": "Field required",
-                        "input": None,
-                    }
-                    for name, value in (("group", group), ("value", values))
-                    if value is None
-                ]
-            )
+            return {**page, **_priority_echo(filters.priority)}
         page = await run(
             request,
             caller,
             tickets.ticket_counts,
-            group,
-            values,
-            needs=needs,
-            owner=_owners(owner),
-            query=q,
+            filters.group,
+            filters.values,
+            needs=filters.needs,
+            owner=_owners(filters.owner),
+            query=filters.q,
         )
-        return {**page, **_owner_echo(owner)}
+        return {**page, **_owner_echo(filters.owner)}
 
     @router.get(tickets_path + "/owner-candidates")
     async def list_owner_candidates(
