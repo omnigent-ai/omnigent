@@ -39,6 +39,7 @@ from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_beta import ALICE, BOB
 from tests.server.test_factory_beta_slack_link import (
     BOUND_CONNECTED_POLL_STATEMENTS,
+    _connection_usage,
     _fire,
     _manager,
     _reply,
@@ -345,7 +346,7 @@ async def test_a_retried_save_starts_again_when_its_watchers_task_was_never_crea
     [task] = watchers(app)
     assert (task.state, task.session_id is not None) == ("active", True)
 
-    async def no_host(*_: Any) -> None:
+    async def no_host(*_: Any, **__: Any) -> None:
         return None
 
     # A retry whose task exists checks no host, so it answers while the Lead is away.
@@ -427,6 +428,12 @@ async def test_pause_resume_repair_and_delete_change_the_watcher_through_its_rul
     assert (watchers(app), tasks.get(current.id)) == ([], None)
     assert (await client.get(url)).status_code == 404
     assert (await client.delete(url)).status_code == 404
+    # The save and the Delete each count once, by provider; the other changes and a
+    # second Delete count nothing.
+    assert _connection_usage(app, project) == [
+        ("connection.added", {"provider": provider}),
+        ("connection.removed", {"provider": provider}),
+    ]
 
 
 @pytest.mark.asyncio
@@ -458,7 +465,7 @@ async def test_a_watcher_with_no_place_to_run_saves_nothing(
 ) -> None:
     app, client, project = await rule_project(make)
 
-    async def place(*_: Any) -> Any:
+    async def place(*_: Any, **__: Any) -> Any:
         return placement
 
     monkeypatch.setattr(app.state.factory, "slack_manager_check_host", place)
