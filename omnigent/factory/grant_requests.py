@@ -21,6 +21,9 @@ from omnigent.planes.grant_decisions import (
     GrantActor,
     GrantApproval,
     GrantRequest,
+    _authority_error,
+    _current_actor,
+    _eligible_reviewer,
     decide_grant,
 )
 from omnigent.planes.grant_operations import (
@@ -284,6 +287,7 @@ class _Attempt:
 
     def lookup(self, key: GrantKey, actor: ActorKey, operation_id: str) -> GrantLookup:
         _require(not self.used, "conditional_conflict")
+        _require(self.enabled(), "unavailable")
         self.used = True
         _require(
             key == self.checked.key and actor == self.checked.actor.key and bool(operation_id),
@@ -333,6 +337,11 @@ class FactoryGrantAdapter:
         _require(len(verified.sessions) <= MAX_REVIEWER_CANDIDATES + 2, "session_bound")
         authenticated = verified.authenticated
         supplied = _actor(authenticated.actor, verified)
+        _require(
+            type(authenticated.workspace_id) is int and authenticated.workspace_id >= 0,
+            "workspace_mismatch",
+        )
+        _require(_current_actor(supplied, supplied.caller.project), "unauthorized")
         key = GrantKey(authenticated.workspace_id, supplied.caller.project.id, grant_id)
         _require(self.visible(), "unavailable")
         original = self._store.lookup(key, supplied.key, operation_id)
@@ -448,12 +457,12 @@ class FactoryGrantAdapter:
             if isinstance(data, DecideGrant):
                 _require(verified.pending is not None, "unverified_pending_decision")
                 assert verified.pending is not None
-                self._pending(found, verified.pending, replay=original.receipt is not None)
                 _require(
                     verified.pending.recipient == authenticated.actor.key
                     and data.request_id == verified.pending.request_id,
                     "wrong_decision_session",
                 )
+                self._pending(found, verified.pending, replay=original.receipt is not None)
             command = GrantCommand(
                 found.key,
                 data.operation_id,
@@ -485,14 +494,39 @@ class FactoryGrantAdapter:
     ) -> None:
         record = found.record
         _require(
-            record is not None
-            and (replay or record.status == "requested")
-            and record.key == delivery.key
-            and (replay or record.revision == delivery.revision)
-            and record.request.request_id == delivery.request_id,
+            record is not None and record.key == delivery.key,
             "stale_pending_decision",
         )
         assert record is not None
+        if replay:
+            receipt = found.receipt
+            assert receipt is not None
+            _require(receipt.command.action in ("approve", "deny"), "conflicting_operation_id")
+            _require(
+                receipt.command.key == delivery.key
+                and receipt.command.expected_revision == delivery.revision
+                and receipt.revision == delivery.revision + 1
+                and delivery.request_id in record.request_ids,
+                "stale_pending_decision",
+            )
+            reason = _authority_error(record.request, found.current)
+            _require(reason is None, reason or "authority_lost")
+            _require(
+                any(
+                    candidate.key == delivery.recipient
+                    and _eligible_reviewer(candidate, found.current)
+                    for candidate in found.current.reviewers
+                ),
+                "no_independent_reviewer",
+            )
+            # Operations reauthorize the caller and match the exact stored command.
+            return
+        _require(
+            record.status == "requested"
+            and record.revision == delivery.revision
+            and record.request.request_id == delivery.request_id,
+            "stale_pending_decision",
+        )
         approval = decide_grant(
             record.request, _policy_context(found), reviewer_role_id=delivery.recipient.role_id
         )

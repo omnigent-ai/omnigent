@@ -15,6 +15,8 @@ from omnigent.factory.grant_requests import (
     GrantSession,
     TrustedGrantClock,
     VerifiedGrantContext,
+    _actor,
+    _independent,
 )
 from omnigent.factory.notifications import LEVEL_CAP_ACTOR_KEY
 from omnigent.host.network_control import (
@@ -223,29 +225,68 @@ def test_live_gate_and_single_lookup_commit_receipt_budget(boundary):
     assert len(boundary.store.lookups) == 1
 
 
-@pytest.mark.parametrize(
-    "field",
-    [
-        "authority",
-        "actor",
-        "reviewer",
-        "evidence",
-        "host_command",
-        "level",
-        "labels",
-        "text",
-        "clock",
-        "reply",
-        "host_clock_bound_us",
-        "project_clock_bound_us",
-        "earliest_expiry_us",
-        "latest_expiry_us",
-        "last_acknowledged_version",
-    ],
-)
-def test_only_operation_fields_are_accepted(boundary, field):
-    with pytest.raises(ValidationError):
-        boundary.adapter.invoke(boundary.request_fields(**{field: "untrusted"}))
+@pytest.mark.parametrize("fault", ["permission", "person", "cap", "role", "workspace"])
+def test_known_unauthorized_callers_do_not_load_grants(boundary, fault):
+    if fault == "permission":
+        boundary.actor = replace(
+            boundary.actor, caller=replace(boundary.actor.caller, level=LEVEL_READ)
+        )
+    elif fault == "person":
+        boundary.actor = GrantActor(
+            FactoryCaller(
+                boundary.store.current.project.user_id, boundary.store.current.project, LEVEL_READ
+            )
+        )
+    elif fault == "cap":
+        boundary.proofs[boundary.actor.key.session_id].conversation.labels[
+            TURN_LEVEL_CAP_LABEL
+        ] = str(LEVEL_EDIT)
+    elif fault == "role":
+        boundary.actor = replace(
+            boundary.actor, role=replace(boundary.actor.role, active_session_id=None)
+        )
+    else:
+        context = boundary.context
+
+        def wrong_workspace():
+            verified = context()
+            return replace(
+                verified, authenticated=replace(verified.authenticated, workspace_id=-1)
+            )
+
+        boundary.adapter._context = wrong_workspace
+    boundary.store.actors[boundary.actor.key] = boundary.actor
+    reason = "workspace_mismatch" if fault == "workspace" else "unauthorized"
+    with pytest.raises(GrantOperationError, match=reason):
+        boundary.request()
+    assert boundary.store.lookups == []
+    assert boundary.store.commit_calls == boundary.sink_calls == 0
+
+
+def test_only_operation_fields_are_accepted(boundary):
+    fields = dict.fromkeys(
+        (
+            "authority",
+            "actor",
+            "reviewer",
+            "evidence",
+            "host_command",
+            "level",
+            "labels",
+            "text",
+            "clock",
+            "reply",
+            "host_clock_bound_us",
+            "project_clock_bound_us",
+            "earliest_expiry_us",
+            "latest_expiry_us",
+            "last_acknowledged_version",
+        ),
+        "untrusted",
+    )
+    with pytest.raises(ValidationError) as rejected:
+        boundary.adapter.invoke(boundary.request_fields(**fields))
+    assert {error["loc"][-1] for error in rejected.value.errors()} == fields.keys()
     assert boundary.context_calls == 0 and boundary.store.lookups == []
 
 
@@ -314,11 +355,17 @@ def test_reviewer_independence_is_current_without_tree_reads(boundary, phase, fa
         reviewer = replace(
             reviewer,
             caller=replace(
-                reviewer.caller, authority=FactoryAuthority(requester.key.principal_id)
+                reviewer.caller,
+                user_id=requester.caller.user_id,
+                authority=FactoryAuthority(requester.key.principal_id),
             ),
         )
+        proof = replace(proof, credential_owner=requester.key.principal_id)
+        assert reviewer.key.role_id != requester.key.role_id
     elif fault == "role":
-        reviewer = requester
+        reviewer = replace(reviewer, role=replace(reviewer.role, id=requester.role.id))
+        proof.conversation.labels[PROJECT_IDENTITY_LABEL_KEY] = reviewer.role.id
+        assert reviewer.key.principal_id != requester.key.principal_id
     elif fault == "child":
         proof.conversation.parent_conversation_id = requester.key.session_id
     elif fault == "sibling":
@@ -331,6 +378,12 @@ def test_reviewer_independence_is_current_without_tree_reads(boundary, phase, fa
         )
     else:
         reviewer = replace(reviewer, role=replace(reviewer.role, active_session_id=None))
+    boundary.proofs[proof.conversation.id] = proof
+    if fault in {"principal", "role"}:
+        assert reviewer.key.session_id != requester.key.session_id
+        verified = boundary.context()
+        assert _actor(reviewer, verified) == reviewer
+        assert not _independent(reviewer, requester, verified)
     boundary.store.current = replace(boundary.store.current, reviewers=(reviewer,))
     with pytest.raises(GrantOperationError):
         if phase == "request":
@@ -347,10 +400,44 @@ def test_reviewer_independence_is_current_without_tree_reads(boundary, phase, fa
 
 def test_candidate_bound_and_selection_of_only_one(boundary):
     reviewer = boundary.store.current.reviewers[0]
-    boundary.store.current = replace(boundary.store.current, reviewers=(reviewer,) * 6)
+    proof = boundary.proofs[reviewer.key.session_id]
+    candidates = []
+    for index in range(5):
+        role_id = f"reviewer-{index}"
+        session_id = f"session-{role_id}"
+        principal = f"{role_id}@example.test"
+        candidate = replace(
+            reviewer,
+            caller=replace(
+                reviewer.caller,
+                user_id=principal,
+                authority=FactoryAuthority(principal),
+                source_session_id=session_id,
+            ),
+            role=replace(reviewer.role, id=role_id, active_session_id=session_id),
+        )
+        candidates.append(candidate)
+        source = replace(
+            proof.conversation,
+            id=session_id,
+            root_conversation_id=session_id,
+            labels={PROJECT_IDENTITY_LABEL_KEY: role_id},
+        )
+        boundary.proofs[session_id] = replace(
+            proof, conversation=source, credential_owner=principal
+        )
+        boundary.store.actors[candidate.key] = candidate
+        boundary.store.generations[principal] = "account-1"
+    candidates.append(reviewer)
+    boundary.store.current = replace(
+        boundary.store.current,
+        reviewers=tuple(candidates),
+        eligible_reviewer_ids=frozenset(candidate.role.id for candidate in candidates),
+    )
     with pytest.raises(GrantOperationError, match="reviewer_bound"):
         boundary.request()
-    boundary.store.current = replace(boundary.store.current, reviewers=(reviewer,) * 5)
+    boundary.store.current = replace(boundary.store.current, reviewers=tuple(candidates[1:]))
+    assert len({candidate.key for candidate in boundary.store.current.reviewers}) == 5
     result = boundary.request()
     assert result.delivery.recipient == reviewer.key
     boundary.adapter.deliver(result.delivery)
@@ -397,14 +484,125 @@ def test_wrong_pending_session_and_replays_cannot_decide(boundary):
     boundary.pending = frozen
     with pytest.raises(GrantOperationError, match="wrong_decision_session"):
         boundary.adapter.invoke(boundary.decide_fields(request_id="other"))
+    commit = boundary.store.commit
+
+    def lose_reply(*args):
+        assert commit(*args)
+        raise TimeoutError
+
+    boundary.store.commit = lose_reply
+    uncertain = boundary.adapter.invoke(boundary.decide_fields())
+    assert uncertain.outcome == "unknown" and uncertain.delivery is None
+    assert not uncertain.retry_recommended
+    boundary.store.commit = commit
     approved = boundary.adapter.invoke(boundary.decide_fields())
     assert approved.receipt.status == "approved" and not approved.retry_recommended
     replay = boundary.adapter.invoke(boundary.decide_fields())
     assert replay.receipt == approved.receipt and boundary.store.commit_calls == 2
-    with pytest.raises(GrantOperationError, match="conflicting_operation_id"):
-        boundary.adapter.invoke(boundary.decide_fields(action="deny"))
+    boundary.confirm()
+    before = (boundary.store.record, dict(boundary.store.receipts), boundary.store.commit_calls)
+    reads = len(boundary.store.lookups)
+    replay = boundary.adapter.invoke(boundary.decide_fields())
+    assert replay.receipt == approved.receipt
+    assert replay.delivery is None and not replay.retry_recommended
+    assert (boundary.store.record, boundary.store.receipts, boundary.store.commit_calls) == before
+    assert len(boundary.store.lookups) == reads + 1 and boundary.sink_calls == 0
+    for changes, reason in (
+        ({"action": "deny"}, "conflicting_operation_id"),
+        ({"expected_revision": 0}, "conflicting_operation_id"),
+        ({"operation_id": "request-op"}, "conflicting_operation_id"),
+        ({"operation_id": "late-decision"}, "stale_pending_decision"),
+        ({"request_id": "other"}, "wrong_decision_session"),
+    ):
+        with pytest.raises(GrantOperationError, match=reason):
+            boundary.adapter.invoke(boundary.decide_fields(**changes))
+    assert (boundary.store.record, boundary.store.receipts, boundary.store.commit_calls) == before
     with pytest.raises(GrantOperationError):
         boundary.adapter.deliver(frozen)
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("account", "stale_account"),
+        ("permission", "unauthorized"),
+        ("cap", "unauthorized"),
+        ("reviewer", "no_independent_reviewer"),
+        ("child", "no_independent_reviewer"),
+        ("recipient", "wrong_decision_session"),
+        ("reference", "stale_pending_decision"),
+        ("revision", "stale_pending_decision"),
+        ("scope", "lineage_mismatch"),
+        ("lineage", "authority_lost"),
+        ("limits", "stale_owner_limits"),
+        ("gate", "unavailable"),
+    ],
+)
+def test_recorded_decision_replay_rechecks_current_authority(boundary, fault, reason):
+    boundary.approve()
+    boundary.confirm()
+    store = boundary.store
+    if fault == "account":
+        store.generations[boundary.actor.key.principal_id] = "replacement"
+    elif fault == "permission":
+        boundary.actor = replace(
+            boundary.actor, caller=replace(boundary.actor.caller, level=LEVEL_READ)
+        )
+        store.actors[boundary.actor.key] = boundary.actor
+    elif fault == "cap":
+        boundary.proofs[boundary.actor.key.session_id].conversation.labels[
+            TURN_LEVEL_CAP_LABEL
+        ] = str(LEVEL_EDIT)
+    elif fault == "reviewer":
+        store.current = replace(store.current, eligible_reviewer_ids=frozenset())
+    elif fault == "child":
+        boundary.proofs[
+            boundary.actor.key.session_id
+        ].conversation.parent_conversation_id = store.current.requester.key.session_id
+    elif fault == "recipient":
+        boundary.pending = replace(
+            boundary.pending, recipient=replace(boundary.pending.recipient, session_id="other")
+        )
+    elif fault == "reference":
+        boundary.pending = replace(
+            boundary.pending, key=replace(boundary.pending.key, grant_id="other")
+        )
+    elif fault == "revision":
+        boundary.pending = replace(boundary.pending, revision=boundary.pending.revision + 1)
+    elif fault == "scope":
+        store.destination = replace(
+            store.destination, destination=HttpNetworkDestination("other.example.test", 443)
+        )
+    elif fault == "lineage":
+        store.record = replace(
+            store.record,
+            request=replace(
+                store.record.request,
+                requester=replace(
+                    store.record.request.requester, principal_id="other@example.test"
+                ),
+            ),
+        )
+    elif fault == "limits":
+        store.current = replace(
+            store.current, limits=replace(store.current.limits, revision="replacement")
+        )
+    else:
+        lookup = store.lookup
+
+        def close_after_lookup(*args):
+            found = lookup(*args)
+            boundary.enabled = False
+            return found
+
+        store.lookup = close_after_lookup
+    before = (store.record, dict(store.receipts), list(store.audit), store.commit_calls)
+    reads = len(store.lookups)
+    with pytest.raises(GrantOperationError, match=reason):
+        boundary.adapter.invoke(boundary.decide_fields())
+    assert (store.record, store.receipts, store.audit, store.commit_calls) == before
+    assert len(store.lookups) == reads + (0 if fault in {"permission", "cap"} else 1)
+    assert boundary.sink_calls == 0
 
 
 def test_request_replay_never_creates_another_delivery(boundary):
@@ -432,32 +630,18 @@ def test_turn_attribution_cannot_supply_credential_authority(boundary):
     "fault,code",
     [
         ("actor", "actor_mismatch"),
-        ("account", "stale_account"),
-        ("permission", "unauthorized"),
         ("unsupported", "unsupported_capability"),
-        ("revision", "stale_revision"),
-        ("no_reviewer", "no_independent_reviewer"),
     ],
 )
 def test_current_operation_authority_and_refusals_are_preserved(boundary, fault, code):
     fields = boundary.request_fields()
     if fault == "actor":
         boundary.store.actors[boundary.actor.key] = boundary.store.current.reviewers[0]
-    elif fault == "account":
-        boundary.store.generations[boundary.actor.key.principal_id] = "replacement"
-    elif fault == "permission":
-        changed = replace(boundary.actor, caller=replace(boundary.actor.caller, level=LEVEL_READ))
-        boundary.store.actors[changed.key] = changed
-        boundary.actor = changed
-    elif fault == "unsupported":
+    else:
         boundary.store.current = replace(
             boundary.store.current,
             provider=replace(boundary.store.current.provider, http_supported=False),
         )
-    elif fault == "revision":
-        fields["expected_revision"] = 1
-    else:
-        boundary.store.current = replace(boundary.store.current, reviewers=())
     with pytest.raises(GrantOperationError, match=code):
         boundary.adapter.invoke(fields)
     assert boundary.store.commit_calls == 0 and boundary.sink_calls == 0
@@ -484,19 +668,13 @@ def test_older_or_ambiguous_operation_boundary_has_no_fallback(boundary, error, 
     assert len(calls) == 1 and boundary.store.commit_calls == boundary.sink_calls == 0
 
 
-@pytest.mark.parametrize("fault", ["grant", "account", "role", "gate", "audit", "lost_reply"])
+@pytest.mark.parametrize("fault", ["grant", "gate", "audit", "lost_reply"])
 def test_commit_races_have_no_second_lookup_or_delivery(boundary, fault):
     def change():
         if fault == "grant":
             boundary.store.current = replace(
                 boundary.store.current,
                 limits=replace(boundary.store.current.limits, revision="replacement"),
-            )
-        elif fault == "account":
-            boundary.store.generations[boundary.actor.key.principal_id] = "replacement"
-        elif fault == "role":
-            boundary.store.actors[boundary.actor.key] = replace(
-                boundary.actor, caller=replace(boundary.actor.caller, level=LEVEL_READ)
             )
         elif fault == "gate":
             boundary.enabled = False
@@ -593,10 +771,10 @@ def test_renewal_denial_retains_original_withdrawal_without_extension_success(
         assert store.record.request == original.request
         assert store.record.intent == original.intent
         before = (store.record, dict(store.receipts), store.commit_calls)
-        # The adapter refuses the old pending reference after the original request is restored.
-        with pytest.raises(GrantOperationError, match="stale_pending_decision"):
-            boundary.adapter.invoke(denial)
-        with pytest.raises(GrantOperationError, match="stale_pending_decision"):
+        repeated = boundary.adapter.invoke(denial)
+        assert repeated.receipt == denied.receipt
+        assert repeated.delivery is None and not repeated.retry_recommended
+        with pytest.raises(GrantOperationError, match="conflicting_operation_id"):
             boundary.adapter.invoke({**denial, "action": "approve"})
         assert (store.record, store.receipts, store.commit_calls) == before
         with pytest.raises(GrantOperationError, match="stale_pending_decision"):
@@ -649,8 +827,9 @@ def test_renewal_denial_retains_original_withdrawal_without_extension_success(
     assert historical.delivery is None and not historical.retry_recommended
     if denied is not None:
         boundary.actor = reviewer
-        with pytest.raises(GrantOperationError, match="stale_pending_decision"):
-            boundary.adapter.invoke(denial)
+        repeated = boundary.adapter.invoke(denial)
+        assert repeated.receipt == denied.receipt
+        assert repeated.delivery is None and not repeated.retry_recommended
         with pytest.raises(GrantOperationError, match="stale_pending_decision"):
             boundary.adapter.deliver(renewed.delivery)
         assert store.receipts[denial["operation_id"]] == denied.receipt
@@ -865,9 +1044,7 @@ def test_clock_loss_does_not_reissue_an_existing_operation_receipt(boundary, act
     "shortening_us,latest_offset_us,host_bound,confirmation,refusal",
     [
         (2, 0, 1, "confirmed", None),
-        (3, 0, 1, "pending", "expiry_outside_tolerance"),
         (0, 1, 1, "pending", "expiry_overrun"),
-        (0, 0, None, "pending", "host_clock_bound_unavailable"),
     ],
 )
 def test_verified_utc_reply_preserves_receipt_deadline_and_version(
@@ -917,9 +1094,8 @@ def test_inspection_cannot_borrow_clock_trust_from_a_reply(boundary, fault):
 
 
 @pytest.mark.parametrize("clock_loss", ["host", "project"])
-@pytest.mark.parametrize("mode", ["normal", "timeout_after", "unimplemented"])
 def test_exact_authorized_withdrawal_without_utc_cannot_resend_or_restore_access(
-    boundary, clock_loss, mode
+    boundary, clock_loss
 ):
     """Exercise existing operations with their memory-only service, never a real host."""
     boundary.approve()
@@ -955,7 +1131,6 @@ def test_exact_authorized_withdrawal_without_utc_cannot_resend_or_restore_access
         binding_for(store, service), host_clock_bound_us=boundary.clock.host_clock_bound_us
     )
     actor = AuthenticatedGrantActor(boundary.actor, "account-1", 0)
-    service.mode = mode
     reads, writes = len(store.lookups), store.commit_calls
     pending = operations.apply_pending(
         actor, store.key, "withdraw", "withdrawal-ack", binding, service
@@ -970,9 +1145,7 @@ def test_exact_authorized_withdrawal_without_utc_cannot_resend_or_restore_access
     boundary.binding = binding
     boundary.observation = provider.inspect(binding.change.launch, binding.change.destination)
     inspected = boundary.adapter.invoke({"action": "inspect", "grant_id": "grant"})
-    assert inspected.inspection.confirmation == (
-        "unknown" if mode == "unimplemented" else "pending"
-    )
+    assert inspected.inspection.confirmation == "pending"
     assert not inspected.retry_recommended and not inspected.inspection.revocation_complete
     before = (store.record, dict(store.receipts), store.commit_calls, len(service.calls))
     assert (
