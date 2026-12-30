@@ -117,12 +117,20 @@ runs' sessions in their own Omnigent Automation folder.
   only where sharing applies. Delete stays on its button, which deletes without
   asking (`web/src/components/scheduled/AutomationPaletteCommands.test.tsx`,
   `tests/e2e_ui/scheduled/test_quick_pick_automation_commands.py`).
-  Factory Slack watchers are an exception: list actions for the current watcher
-  or a displaced watcher awaiting cleanup open read-only details. Editing, sharing,
-  deletion and state changes stay unavailable there; use Connections to manage
-  the link. An ordinary or unbound task keeps its usual palette actions. The stored
-  watcher ownership journey in `web/src/projectHome/FactorySmokeJourneys.test.tsx`
-  covers this distinction.
+  Factory's Jira, Linear, GitHub, PagerDuty and Slack watchers stay private,
+  including retiring watchers awaiting cleanup. Edit, share, clone, pause and delete
+  are locked. A verified watcher explains why with `factoryWatcherMessage` ("This
+  automation is run by the project's <Provider> connection. Use Connections to pause,
+  resume, repair or disconnect it."; readers get "Ask the project owner to manage it.");
+  an unverified watcher shows `MANAGED_CONNECTION_MESSAGE` to its owner. Readers get
+  "This automation is managed by a connection. Ask the project owner to manage it."
+  Verified targets offer
+  **Manage in Connections** from the detail page and row menus, opening the
+  provider page with its row selected.
+  A project reader's direct link shows permitted read-only details, never owner
+  controls or private watcher access. An ordinary or unbound task keeps its usual
+  palette actions. The stored ownership and direct-link journeys in
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` cover this distinction.
 
 ## How to get to it (user POV)
 

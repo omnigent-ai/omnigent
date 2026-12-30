@@ -3,9 +3,29 @@
 Factory projects with explicit beta availability show Config beside Board.
 Board stays the default. Config reads existing settings and bounded
 identity/share pages. Owners and Managers can edit **Ticket kinds**.
-Only project owners can edit **Approvals**.
+The project owner edits **Approvals** in Config. The Lead can change kinds and
+approvals with `work_rules_set`. Adding kinds, custom approvals without chosen
+approvers, and approval conditions applies directly, as does editing kind start
+instructions or ungated kind names. Other approval changes, new built-in approvals
+or approvals with chosen approvers, and renaming, removing or reusing the name of a
+kind an approval references become proposal cards only the owner can accept.
 
 ## Sub-features
+
+- `session-prompt-answer`: the project's live router uses `session_prompt_answer`
+  for a role or child prompt, including runners on other machines connected to the
+  same replica. The tool does not check consent; projects state any owner-approval
+  rule in their router's instructions. Answers use one-time payloads, record router
+  attribution in the session, and log only IDs, action and delivery outcome.
+  Cross-replica answering needs host-routed transport, which is not enabled by
+  the default production plane constructor. Unsupported transports fail closed.
+  Claude SDK question, MCP form and permission waiters belong to the harness scaffold;
+  router answers are refused with instructions to hand those prompts to a person.
+  Delivery uses an absolute wall-clock deadline across the source, receiver and
+  runner, with no skew correction. Keep clocks synchronized: skew plus transit
+  and authorization time must fit the remaining 10 s admission budget. An ahead
+  clock can refuse early; a behind clock can admit after the source's deadline.
+  The 15 s client timeout does not compensate for clock skew.
 
 - `navigation`: `tab=rules` selects Config. Its seven sections are Mandate (the
   default), Stages, Ticket kinds, Approvals, Agent teams, Ownership & access, and Advanced. The
@@ -14,14 +34,18 @@ Only project owners can edit **Approvals**.
   select Mandate. There is no Project tools tab. View and section links push
   normal browser history and preserve unrelated query parameters. Old
   `tab=summary` links show Board.
-  Ticket search in the board controls row leaves Config for Board, removes `tab`,
-  and keeps the other URL parameters, including an open ticket and chat.
+  Ticket search in the board controls row leaves Config for Board, removes `tab`
+  and Config's side chat (`session`), and keeps the other URL parameters, including
+  an open ticket and its chat. Board then brings back its own side chat.
 - `mounted-state`: Board stays mounted; Config contents mount on the first
   Config visit and then stay mounted. Desktop switches retain ticket/chat, unsent
   chat messages, ticket drafts and board scroll. Phone ticket overlays
   cover the main view. Config scroll is retained per project and section.
-  The last ticket/session panel is remembered per viewer and project, restored on initial
-  arrival or an in-app link (not Back or Forward), and forgotten when closed.
+  The last view (Home, Board or Config) and ticket/session panel are remembered per viewer
+  and project. Arriving on the bare project URL, initially or by an in-app link (not Back
+  or Forward), opens straight onto them, the Board never showing first. Each view keeps its
+  own side chat (such as the Lead's), which returns when the viewer switches back to that
+  view or comes back to the project on it. A closed panel is forgotten for its view only.
 - `contents`: Only the selected section is visible. Mandate shows the agent
   instructions; Stages shows the stages/review stage; Ticket kinds shows optional kinds and start guidance. Approvals shows approval rules. Agent teams shows reviewers and routing.
   Ownership & access shows the caller's access and, for Managers/owners, a bounded,
@@ -73,7 +97,11 @@ Only project owners can edit **Approvals**.
   On phones, open Team from the project tool picker, then the same Edit team or
   No session entry. See the Team entry points in [Sessions](sessions.md).
 - `access`: Own access comes from settings. Only Managers/owners request shares;
-  only owners see board readers when returned. These are not product-approver roles.
+  only owners see board readers when returned. Readers with unresolved names show
+  `Loading project name…` during Retry or while fetching without a complete successful
+  result; `<id> (name not loaded)` after a failed or truncated scan, or before any scan;
+  `Unavailable project` after a complete, successful scan, including its background
+  refreshes. Expand **Project ID** on these rows to see the full ID. These are not product-approver roles.
 - `copy-url`: Copy URL in Ownership & access copies a shareable project link with
   `tab=rules&rules_section=people`, not an open ticket or chat. A successful copy
   shows "Link copied"; a failed copy shows "Couldn't copy the link" with the URL
@@ -129,6 +157,14 @@ Only project owners can edit **Approvals**.
 
 ## How to get to it (user POV)
 
+The project router reads a role or child's `pending_elicitations` with
+`sys_session_get_info`, keeping the prompt's target session, elicitation ID and
+`generation`. It calls Factory `session_prompt_answer` with those IDs and an action.
+Question accepts include `content`. The tool does not check consent; put any
+owner-approval rule in the router's instructions. Check the returned delivery
+outcome and the session's router attribution. Structured outcome logs contain only
+IDs, action and outcome. Refresh pending prompts after a conflict.
+
 Open an enabled Factory project and select Config. Choose a section in Config's
 navigation, or use Copy URL in Ownership & access to share that section. A row of
 the Lead's team card in chat opens that role in Agent teams, read-only below Manager,
@@ -136,6 +172,8 @@ with **Back** above the content returning to that chat (its tooltip names it), i
 Under **Ticket kinds**, owners and Managers can choose **Edit** on a row or **Add kind**. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
+In the Lead's chat, ask the Lead to change kinds or approvals. A change that needs the
+owner shows its proposal card there, with **Accept** for the owner and **Dismiss** for Managers.
 
 When both `factory` and `spaces` are enabled and the server reports `home_space_id`,
 the project owner can open **⋯ → Home space** to link or remove one of their non-template
@@ -146,6 +184,17 @@ Home shows a recovery notice with **Choose another space** and **Remove Home spa
 Removal asks for confirmation first and doesn’t delete the Space. Cancel leaves Home as is;
 the prompt closes if the Home space changes meanwhile. Removal checks that Home is
 still the one shown; if it changed, it stays linked and the current Home appears instead.
+While no Home space is linked and the Lead has recorded a suggested Home Space
+(`home_space_suggestion_id`) that the owner hasn't hidden, the project owner sees it above the
+board lanes when Spaces and the Factory beta are on, once neither the mandate notice nor the team
+setup prompt shows and the roster shows setup done with none queued or sent from this page, if
+the Space still exists, is theirs and isn't a template.
+It is highlighted like the mandate notice and offers **Set as Home** (sends `require_no_home_space`, so it links only if Home is still empty;
+servers from before this check refuse it and nothing is linked) and, when the picker has another
+non-template Space, **Choose another**, which opens the same picker. **✕** saves
+`home_space_suggestion_dismissed` on the project, which can't be cleared, so no later suggestion
+shows; the ⋯ menu still links one. The board reads the suggested Space, and once the notice shows, the picker's own Space list; it
+hides the notice once the Space read finds it gone; older servers send no suggestion.
 Actions the linked Space requests from Home go to the project's router session (the Lead unless the owner chose another role), including when the project has Editor or Manager shares, when that session is the viewer's own and has no direct editor or commenter grants. Delivery registers that session as the viewer's space session, replacing its earlier registration. Later actions from the Space's other surfaces use that registration while the session remains eligible; removing the Home link or turning Factory off does not itself remove the registration.
 **Reply** on a selection in the Home Space stays on Home: the Space's session composer opens by the
 selection with the quote in its draft, and sending, Escape, a click elsewhere or its close button
@@ -171,7 +220,10 @@ Space when none is linked, declares `tickets.read` only on an unshared project i
 it, and links it itself with `home_space_set`, then tells the owner in one sentence that the
 overview is on the Home tab. The tool is the Lead's own session only (whichever role routes
 events), for the project's owner: the Space must be the owner's, published and not a template,
-and it can't unlink. If the tool refuses, the Lead points the owner to **⋯ → Home space**. Once
+and it can't unlink. The tool needs a turn the owner opened; otherwise the Lead records the
+Space with `home_space_suggest` (same Space checks, no owner turn needed; refused once Home is
+linked or the owner hid the suggestion) and tells the owner the board offers it. If that refuses
+too, the Lead points the owner to **⋯ → Home space**. Linking a Home space clears the suggestion. Once
 `home_space_id` is set, the Lead keeps that Space current with new revisions and replaces it
 with another of the owner's Spaces only when the owner asks or it rebuilds the page as a new
 Space; it never deletes it. An open board without a Home space re-reads the project's settings on
@@ -203,6 +255,16 @@ The Lead builds a Home page unique to the project's mandate, not another Board v
 
 Preconditions: A Factory-enabled server, beta availability and a project shared
 with a Viewer and Manager.
+
+Ask the Lead to change kinds or approvals; a change that needs the owner shows its
+proposal card in the Lead's chat for the owner to accept.
+
+For `session_prompt_answer`, open a prompt in a role or child session, read its
+generation as the project's router, and accept, decline or cancel it. Follow the
+project's router instructions for owner approval; the tool does not enforce consent.
+Check that the role receives the verdict, the reply reports delivery, and the
+session records router attribution. A non-router caller must fail without delivery.
+The route and transport journeys are in `tests/server/test_factory_session_prompts.py`.
 
 Open `?tab=rules` as each caller. Check their readable sections and permitted Edit
 links. Load another roles page, open Edit mandate as Manager, save in its dedicated

@@ -281,6 +281,7 @@ def test_space_answers_pending_input_and_follows_the_inbox(page: Page, spaces_se
     expect(inbox_items).to_have_count(1, timeout=_UI_MS)
 
     # The approval: approving from the space drains the Inbox and allows the hook.
+    page.wait_for_timeout(1_100)  # The 1 s limit still runs from the last Answer.
     push_card.get_by_role("button", name="Answer").click()
     approval = popover.locator(_APPROVAL_CARD).first
     expect(approval.get_by_text("git push origin release")).to_be_visible(timeout=_UI_MS)
