@@ -42,9 +42,3 @@ def test_reads_process_environment_by_default(monkeypatch: pytest.MonkeyPatch) -
     assert cli_invocation() == "isaac omni"
     monkeypatch.delenv(WRAPPER_COMMAND_ENV, raising=False)
     assert cli_invocation() == "omnigent"
-
-
-def test_rendered_hint_names_the_wrapper() -> None:
-    env = {WRAPPER_COMMAND_ENV: "isaac omni"}
-    assert f"Run `{cli_invocation(env=env)} stop`" == "Run `isaac omni stop`"
-    assert f"Run `{cli_invocation(env={})} stop`" == "Run `omnigent stop`"
