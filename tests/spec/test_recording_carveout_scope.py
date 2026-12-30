@@ -112,6 +112,10 @@ def test_caption_rules_reach_the_agent_without_treating_hidden_labels_as_visible
     assert "Quote only text the viewer can see" in lanes
     assert "quote only visibly rendered text" in instructions
     assert "hidden accessibility labels and backend logs are not screen evidence" in instructions
+    resolve_recording = _normalized(_DEV / "resolve-agent/skills/resolve-author-fix/SKILL.md")
+    assert "A page-wide text read checks no element on screen" in lanes
+    assert "open or scroll to that panel on camera" in lanes
+    assert "A page text dump such as `body.inner_text()` also contains" in resolve_recording
 
 
 def test_caption_absence_claims_stay_scoped_to_the_checked_element() -> None:

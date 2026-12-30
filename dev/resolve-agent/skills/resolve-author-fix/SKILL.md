@@ -206,6 +206,9 @@ fallback if rendering is blocked; keep any usable footage.
   Render to `recordings/<slug>/after-<facet>.mp4`, inspect it, then declare
   that final path with `kind: "after"` in the PR Demo and handoff. If captioning
   fails, use the shared guide's explicit fallback path instead.
+- Caption only what the recorded viewport shows. A page text dump such as
+  `body.inner_text()` also contains collapsed and off-screen panels; use the
+  shared guide's in-viewport check before a caption names their content.
 - Keep any recovered before-clip unchanged. A missing before-clip is not a
   reason to skip the after-clip; note the missing before-clip in your evidence.
 - For internal/API-only results with no visible user interaction, written
