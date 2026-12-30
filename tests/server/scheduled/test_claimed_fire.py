@@ -16,6 +16,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -573,19 +574,12 @@ async def test_delivery_log_failure_does_not_fail_the_run(store, monkeypatch) ->
     assert _runs(store, claimed.task)[0].status == "running"
 
 
-# A one-time task (a reminder) is already completed with no next run when its claimed
-# run continues the session; delivery and settlement must work the same.
-@pytest.mark.parametrize("one_time", [False, True])
-@pytest.mark.parametrize("missing_pinned", [False, True])
-@pytest.mark.parametrize("agent_present", [False, True])
-async def test_continued_session_fire_runs_on_the_claimed_run(
-    store, db_uri, tmp_path, one_time, missing_pinned, agent_present
-) -> None:
+def _continuation_deps(store, db_uri: str, tmp_path: Path) -> FireDeps:
+    """Real stores holding an agent and its session, for runs that continue the session."""
     from omnigent.runtime import init as init_runtime
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
     from omnigent.stores.artifact_store.local import LocalArtifactStore
-    from tests._helpers.statements import recorded_statements
     from tests.server.helpers import build_agent_bundle
 
     agents = SqlAlchemyAgentStore(db_uri)
@@ -595,10 +589,6 @@ async def test_continued_session_fire_runs_on_the_claimed_run(
     cache = AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache")
     conversations = SqlAlchemyConversationStore(db_uri)
     init_runtime(conversation_store=conversations, agent_store=agents, agent_cache=cache)
-    claimed = _claim(store, one_time=one_time, session_mode="continue", session_id=_CONV_ID)
-    if one_time:
-        settled = store.get(claimed.task.id)
-        assert (settled.state, settled.next_run_at) == ("completed", None)
     conversations.create_conversation(
         conversation_id=_CONV_ID,
         agent_id=_AGENT_ID,
@@ -606,6 +596,33 @@ async def test_continued_session_fire_runs_on_the_claimed_run(
         workspace="/repo",
         terminal_launch_args=["--append-system-prompt=--dangerously-skip-permissions"],
     )
+    return FireDeps(
+        scheduled_task_store=store,
+        agent_store=agents,
+        conversation_store=conversations,
+        permission_store=None,
+        host_store=None,
+        host_registry=None,
+        agent_cache=cache,
+    )
+
+
+# A one-time task (a reminder) is already completed with no next run when its claimed
+# run continues the session; delivery and settlement must work the same.
+@pytest.mark.parametrize("one_time", [False, True])
+@pytest.mark.parametrize("missing_pinned", [False, True])
+@pytest.mark.parametrize("agent_present", [False, True])
+async def test_continued_session_fire_runs_on_the_claimed_run(
+    store, db_uri, tmp_path, one_time, missing_pinned, agent_present
+) -> None:
+    from tests._helpers.statements import recorded_statements
+
+    deps = _continuation_deps(store, db_uri, tmp_path)
+    agents, conversations = deps.agent_store, deps.conversation_store
+    claimed = _claim(store, one_time=one_time, session_mode="continue", session_id=_CONV_ID)
+    if one_time:
+        settled = store.get(claimed.task.id)
+        assert (settled.state, settled.next_run_at) == ("completed", None)
     if not agent_present:
         agents.delete(_AGENT_ID)
     seen: list[tuple[str, ScheduledTaskRun]] = []
@@ -616,18 +633,7 @@ async def test_continued_session_fire_runs_on_the_claimed_run(
     if missing_pinned:
         await conversations.delete_conversation(_CONV_ID)
         claimed.lease.run.trigger_key = f"manual:{uuid.uuid4().hex}:session:{_CONV_ID}"
-    executor = ClaimedRunExecutor(
-        FireDeps(
-            scheduled_task_store=store,
-            agent_store=agents,
-            conversation_store=conversations,
-            permission_store=None,
-            host_store=None,
-            host_registry=None,
-            agent_cache=cache,
-        ),
-        launch_dispatch=dispatch,
-    )
+    executor = ClaimedRunExecutor(deps, launch_dispatch=dispatch)
     with recorded_statements(db_uri) as statements:
         await executor.fire(claimed.task, claimed.lease)
 
@@ -5289,3 +5295,64 @@ async def test_a_crashed_group_recovers_to_at_most_one_running_run(store, sent: 
         # Nothing went out: every event gets a retry of its own.
         assert [r.status for r in group] == ["failed"] * 3
         assert len(retries) == 3
+
+
+async def test_an_automation_of_an_archived_session_slows_pauses_and_can_be_resumed(
+    store, db_uri, tmp_path, monkeypatch
+) -> None:
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    deps = _continuation_deps(store, db_uri, tmp_path)
+    deps.conversation_store.update_conversation(_CONV_ID, archived=True)
+    task = store.create(
+        uuid.uuid4().hex,
+        "watcher",
+        "do the thing",
+        "FREQ=MINUTELY;INTERVAL=10",
+        None,
+        _AGENT_ID,
+        "UTC",
+        workspace="/repo",
+        host_id=_HOST_ID,
+        session_mode="continue",
+        session_id=_CONV_ID,
+    )
+    clock = FakeClock(store.get(task.id).next_run_at)
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock.now()))
+    dispatch = AsyncMock()
+    scheduler = PersistentTaskScheduler(
+        store,
+        ClaimedRunExecutor(deps, launch_dispatch=dispatch).fire,
+        AsyncMock(),
+        now=clock.now,
+        failure_backoff=lambda: True,
+    )
+
+    async def run_next() -> ScheduledTaskRun:
+        clock.advance(store.get(task.id).next_run_at - clock.now())
+        await scheduler.poll_once()
+        await _drain(scheduler)
+        return _runs(store, task)[0]
+
+    runs = [await run_next()]
+    [card], _ = store.list_inbox_failures(owner_user_id=None)
+    assert card.reason is None
+    runs += [await run_next() for _ in range(5)]
+    minutes = [(run.scheduled_at - runs[0].scheduled_at) // 60 for run in runs]
+    assert minutes == [0, 10, 20, 30, 50, 80]
+    assert {run.error_code for run in runs} == {"continued_session_archived"}
+    assert (store.get(task.id).state, dispatch.await_count) == ("paused", 0)
+    # The owner's last Inbox card says what is wrong and that the automation is paused.
+    [card], _ = store.list_inbox_failures(owner_user_id=None)
+    assert card.reason == runs[-1].error
+    assert card.reason.startswith("the session is archived; ")
+    assert card.reason.endswith(
+        "Paused because the last 6 scheduled runs failed to start. "
+        "Once this is fixed, resume the automation."
+    )
+
+    deps.conversation_store.update_conversation(_CONV_ID, archived=False)
+    store.update(task.id, state="active")
+    assert (await run_next()).status == "succeeded"
+    dispatch.assert_awaited_once()
+    assert store.get(task.id).next_run_at == clock.now() + 600

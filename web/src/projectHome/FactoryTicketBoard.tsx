@@ -1722,7 +1722,10 @@ export function FactoryTicketBoard({
     currentArrival.projectId === projectId &&
     currentArrival.viewerId === viewerId;
   // Until the saved state catches up with a new key, the saved choice for that key is read directly.
-  const savedChoice = saved.key === filterKey ? saved.filters : readSavedTicketFilters(filterKey);
+  const savedChoice = useMemo(
+    () => (saved.key === filterKey ? saved.filters : readSavedTicketFilters(filterKey)),
+    [saved, filterKey],
+  );
   const requested = useMemo<TicketFilters>(
     () =>
       hasUrlFilters && urlBelongsHere
