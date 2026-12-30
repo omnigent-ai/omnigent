@@ -309,7 +309,8 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
         )
         assert dispatch in " ".join(text.split())
     assert text == (expected if enabled else "")
-    assert update_text == (expected.replace(f"\n\n{index}", "", 1) if enabled else None)
+    # Without a checkpoint, both texts match, so no separate update field is needed.
+    assert update_text is None
     # claude-sdk gets the same Factory text; with Factory off the init leaves the part out.
     assert sdk_text == (expected if enabled else None)
     if server == "flag-off":

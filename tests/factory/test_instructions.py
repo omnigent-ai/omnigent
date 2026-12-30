@@ -267,6 +267,61 @@ def test_checkpoints_are_launch_only_across_role_sessions(
             runner_instructions.remember_pending_instructions(session.id, update_text)
 
 
+def test_memory_index_updates_exclude_only_the_checkpoint(
+    db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shared memory edits reach live roles even when their checkpoint is present."""
+    for state in ("_latest", "_latest_update", "_given", "_pending"):
+        monkeypatch.setattr(runner_instructions, state, {})
+    runtime.start_beta_hooks()
+    project_id = _project(db_uri)
+    provider = FactoryInstructionsProvider(runtime)
+    session = _session(project_id, LEAD_IDENTITY_UUID)
+    memory = ProjectMemory(runtime.beta, project_id)
+    path = f"/identities/{api_identity_id(LEAD_IDENTITY_UUID)}/working-state"
+    memory.write(path, "Resume the review.")
+    runner_instructions.remember_given_instructions(
+        session.id, provider.current_instruction_texts(session)[1]
+    )
+
+    memory.write("/project/glossary/terms", "Review vocabulary.\nMore detail.")
+    current, update_text = provider.current_instruction_texts(session)
+    assert current is not None and "Resume the review." in current
+    runner_instructions.remember_session_instructions(session.id, current, update_text)
+    update = runner_instructions.session_instructions_update(session.id)
+    assert update is not None
+    assert '- "/project/glossary/terms": "Review vocabulary."' in update
+    assert "ROLE_WORKING_STATE" not in update and "Resume the review." not in update
+
+    runner_instructions.remember_given_instructions(session.id, update_text)
+    memory.write(path, "Finish the review.")
+    current, update_text = provider.current_instruction_texts(session)
+    assert current is not None and "Finish the review." in current
+    runner_instructions.remember_session_instructions(session.id, current, update_text)
+    assert runner_instructions.session_instructions_update(session.id) is None
+
+
+def test_launch_text_with_checkpoint_and_index_is_unchanged(
+    db_uri: str, runtime: FactoryRuntime
+) -> None:
+    """Splitting role memory must preserve the launch's exact bytes and block order."""
+    runtime.start_beta_hooks()
+    project_id = _project(db_uri)
+    memory = ProjectMemory(runtime.beta, project_id)
+    memory.write(
+        f"/identities/{api_identity_id(LEAD_IDENTITY_UUID)}/working-state", "Resume the review."
+    )
+    memory.write("/project/glossary/terms", "Review vocabulary.\nMore detail.")
+    text = FactoryInstructionsProvider(runtime).current_instructions(
+        _session(project_id, LEAD_IDENTITY_UUID)
+    )
+    assert text is not None
+    assert (
+        hashlib.sha256(text.encode()).hexdigest()
+        == "6d9f69a1849bcdff035bf104dfa5889b11729c9c7bfec88f1688b9ee3e661067"
+    )
+
+
 def test_mandate_updates_exclude_any_checkpoint(
     db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:

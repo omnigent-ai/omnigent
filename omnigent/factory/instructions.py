@@ -477,9 +477,12 @@ class FactoryInstructionsProvider:
         )
         if identity is not None:
             blocks.append(identity_block(identity.name, identity.instructions))
-            if state := self._runtime.working_state_guidance(project, identity):
+            memory = self._runtime.role_memory_guidance(project, identity)
+            if memory.checkpoint:
                 state_index = len(blocks)
-                blocks.append(state)
+                blocks.append(memory.checkpoint)
+            if memory.index:
+                blocks.append(memory.index)
         if WORK_RULES_SETTING in settings:
             rules = project_work_rules(settings)
             guidance = "\n\n".join(

@@ -88,6 +88,64 @@ def test_registry_joins_providers_in_order_and_skips_failures(
     assert current_session_instructions(_conversation()) == "First."
 
 
+@pytest.mark.parametrize("paired_first", [True, False], ids=["paired-first", "plain-first"])
+async def test_paired_and_plain_providers_keep_both_texts_on_failure(
+    register: _Register, monkeypatch: pytest.MonkeyPatch, paired_first: bool
+) -> None:
+    """Both texts follow provider order, and a partial failure preserves both saved texts."""
+    from omnigent.runner import session_instructions as runner_instructions
+
+    class PairedProvider(_Provider):
+        update_text = "Shared index."
+
+        def current_instruction_texts(
+            self, conversation: Conversation
+        ) -> tuple[str | None, str | None]:
+            return self.current_instructions(conversation), self.update_text
+
+    paired = PairedProvider(lambda: "Checkpoint.\n\nShared index.")
+    if paired_first:
+        register_session_instructions_provider(paired)
+    plain = register(lambda: "Plain guidance.")
+    if not paired_first:
+        register_session_instructions_provider(paired)
+    for state in ("_latest", "_latest_update"):
+        monkeypatch.setattr(runner_instructions, state, {})
+    session = _conversation()
+    payload = build_runner_session_init_payload(session, server_version="1.0")
+
+    sent = await with_session_instructions(payload, session)
+    envelope = parse_runner_session_init_envelope(sent)
+    assert envelope is not None
+    launches = ["Checkpoint.\n\nShared index.", "Plain guidance."]
+    updates = ["Shared index.", "Plain guidance."]
+    if not paired_first:
+        launches.reverse()
+        updates.reverse()
+    launch_text, update_text = "\n\n".join(launches), "\n\n".join(updates)
+    assert envelope.session_instructions == launch_text
+    assert envelope.session_update_instructions == update_text
+    runner_instructions.remember_session_instructions(
+        session.id, envelope.session_instructions, envelope.session_update_instructions
+    )
+
+    plain.answer = _raise
+    paired.answer = lambda: "New checkpoint.\n\nNew index."
+    paired.update_text = "New index."
+    failed = await with_session_instructions(payload, session)
+    fields = failed[SESSION_INIT_PAYLOAD_KEY]
+    assert isinstance(fields, dict)
+    assert "session_instructions" not in fields
+    assert "session_update_instructions" not in fields
+    envelope = parse_runner_session_init_envelope(failed)
+    assert envelope is not None
+    runner_instructions.remember_session_instructions(
+        session.id, envelope.session_instructions, envelope.session_update_instructions
+    )
+    assert runner_instructions.latest_session_instructions(session.id) == launch_text
+    assert runner_instructions.latest_session_update_instructions(session.id) == update_text
+
+
 async def test_without_a_provider_the_init_message_is_unchanged(register: _Register) -> None:
     """With no provider registered, with_session_instructions returns the message as it was.
 

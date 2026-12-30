@@ -10,7 +10,7 @@ offers a session (``session_skills``) are kept the same way.
 Processes without a launch record after a runner restart wait until their next launch.
 Unknown removals are not announced, avoiding removal notices for non-Factory sessions.
 Terminal-only users receive edits on the next routed message or relaunch.
-Saved working-state checkpoints are launch-only and excluded from mid-session updates.
+Only the saved working-state checkpoint is launch-only; the shared memory index can update.
 An update read by a prompt that a policy or routing hook then blocks arrives with the
 next change, or at the session's next launch.
 """
