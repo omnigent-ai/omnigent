@@ -855,7 +855,7 @@ _STOP_POLL_INTERVAL_S = 0.1
 """Polling interval while waiting for the server process to exit."""
 
 
-def _terminate_pid(pid: int) -> bool:
+def _terminate_pid(pid: int) -> bool | None:
     """SIGTERM a pid, wait up to the grace period, then SIGKILL if needed.
 
     Shared by :func:`stop_local_omnigent_server` (the pidfile-tracked server) and
@@ -865,14 +865,20 @@ def _terminate_pid(pid: int) -> bool:
 
     :param pid: Process id to terminate, e.g. ``93359``.
     :returns: ``True`` once the process is confirmed gone (or was already
-        dead), ``False`` if it is still alive after the SIGKILL wait.
+        dead), ``False`` if it is still alive after the SIGKILL wait, and
+        ``None`` without waiting when the SIGTERM is refused because another
+        user owns the process.
     """
     import signal
 
     if not _pid_alive(pid):
         return True
-    with contextlib.suppress(ProcessLookupError, OSError):
+    try:
         os.kill(pid, signal.SIGTERM)
+    except PermissionError:
+        return None
+    except OSError:
+        pass
     deadline = time.monotonic() + _STOP_GRACE_S
     while time.monotonic() < deadline:
         if not _pid_alive(pid):
@@ -954,9 +960,10 @@ def stop_local_omnigent_server() -> bool:
     :returns: ``True`` when a live recorded server process (including a
         two-process supervisor stopped through its pair record) was terminated
         and is confirmed gone; ``False`` when the record was missing, dead,
-        named a recycled pid (left alone, record cleared), or a process
-        outlived the SIGKILL wait. A single-process server that will not exit
-        keeps its record so a later stop can find and retry it.
+        named a recycled pid (left alone, or refusing the signal as another
+        user's process; record cleared), or a process outlived the SIGKILL
+        wait. A single-process server that will not exit keeps its record so
+        a later stop can find and retry it.
     """
     existing = _read_local_server_pid_file()
     stopped = False
@@ -978,9 +985,11 @@ def stop_local_omnigent_server() -> bool:
             # The pair stop does not confirm the supervisor's own exit.
             stopped = recorded_server and not survivors and not _pid_alive(pid)
         elif recorded_server:
-            if not _terminate_pid(pid):
+            terminated = _terminate_pid(pid)
+            # ``None``: another user owns the pid, so it was recycled and only the record goes.
+            if terminated is False:
                 return False
-            stopped = not survivors
+            stopped = bool(terminated) and not survivors
     with contextlib.suppress(OSError):
         _LOCAL_SERVER_PID_PATH.unlink()
     with contextlib.suppress(OSError):

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import textwrap
 from pathlib import Path
@@ -1201,6 +1202,55 @@ def test_stop_local_omnigent_server_leaves_a_recycled_pid_alone(
 
     assert local_server.stop_local_omnigent_server() is False
     assert not pid_file.exists()
+
+
+def test_stop_local_omnigent_server_drops_a_pid_another_user_owns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unreadable recycled pid that refuses SIGTERM loses its record, uncounted and unwaited."""
+    pid_file = tmp_path / "local_server.pid"
+    pid_file.write_text("4242\n6767\n")
+    sig_file = tmp_path / "local_server.sig"
+    sig_file.write_text("sig\n")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_SIG_PATH", sig_file)
+
+    class _OtherUsersProcess:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def status(self) -> str:
+            raise psutil.AccessDenied(self.pid)
+
+        def cmdline(self) -> list[str]:
+            raise psutil.AccessDenied(self.pid)
+
+    monkeypatch.setattr(
+        local_server,
+        "psutil",
+        SimpleNamespace(
+            Process=_OtherUsersProcess,
+            AccessDenied=psutil.AccessDenied,
+            NoSuchProcess=psutil.NoSuchProcess,
+            Error=psutil.Error,
+            STATUS_ZOMBIE=psutil.STATUS_ZOMBIE,
+        ),
+    )
+    signals: list[tuple[int, int]] = []
+
+    def _refuse(pid: int, sig: int) -> None:
+        signals.append((pid, sig))
+        raise PermissionError("Operation not permitted")
+
+    monkeypatch.setattr(local_server.os, "kill", _refuse)
+    monkeypatch.setattr(
+        local_server.time, "sleep", lambda _s: pytest.fail("waited on a pid it cannot signal")
+    )
+
+    assert local_server.stop_local_omnigent_server() is False
+    assert signals == [(4242, signal.SIGTERM)]
+    assert not pid_file.exists()
+    assert not sig_file.exists()
 
 
 @pytest.mark.parametrize(

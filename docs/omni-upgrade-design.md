@@ -78,8 +78,10 @@ no registered distribution contributes an empty version and is unaffected.)
    recorded server process and/or a daemon this user owns — stale or recycled
    records never count; the server's base path is carried over), through a
    fresh `sys.executable -m omnigent.cli start`
-   (or `server --background` when no daemon was hosting) so the new code is
-   imported — this process still holds the old package. The restart also runs
+   (or `server --background` when no daemon was hosting; a supervised pair is
+   relaunched first with `server --background --two-process`) so the new code
+   is imported — this process still holds the old package. A foreground
+   `omnigent host` comes back as a background daemon. The restart also runs
    after a failed or no-op install, so the machine keeps hosting on whatever
    install it has. `--no-restart` skips it; the signature change above still
    spawns a fresh new-code server on the next `omni` command, but nothing

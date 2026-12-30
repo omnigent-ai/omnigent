@@ -5710,7 +5710,7 @@ def _stop_local_server_and_daemon(*, force: bool) -> _StoppedLocalProcesses:
         if still_running:
             click.echo(
                 f"The background server (pid {info.pid}) did not exit and is still running; "
-                "retry with --force.",
+                "its record is kept so the next stop retries it.",
                 err=True,
             )
     # Also catch an orphan on the canonical port whose pidfile was lost, so
