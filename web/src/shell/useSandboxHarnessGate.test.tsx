@@ -75,6 +75,7 @@ describe("useSandboxHarnessGate", () => {
   it.each([
     ["a host target", false, "modal"],
     ["a provider that declares nothing", true, "plain"],
+    ["an undeclared provider named like an inherited property", true, "constructor"],
   ])("gates nothing for %s", (_case, sandboxSelected, provider) => {
     expect(gate(SHIPPED, sandboxSelected, null, provider).harnesses).toBeNull();
   });

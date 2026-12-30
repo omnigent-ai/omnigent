@@ -26,6 +26,16 @@ function notInstalledOnSandboxMessage(name: string | undefined): string {
   return `${name ?? "This harness"} isn't installed on this sandbox. Choose another harness.`;
 }
 
+/** The provider's own declared list. An inherited or non-list entry declares nothing. */
+function declaredProviderHarnesses(
+  declarations: Record<string, string[]> | undefined,
+  provider: string,
+): readonly string[] | null {
+  if (!declarations || !Object.hasOwn(declarations, provider)) return null;
+  const declared: unknown = declarations[provider];
+  return Array.isArray(declared) ? declared : null;
+}
+
 /**
  * Read the harness list a new sandbox ships.
  *
@@ -44,7 +54,7 @@ export function useSandboxHarnessGate(
   const sandboxProvider = profile?.provider ?? provider;
   const providerHarnesses =
     sandboxSelected && info !== "loading" && sandboxProvider
-      ? info.sandbox_provider_harnesses?.[sandboxProvider]
+      ? declaredProviderHarnesses(info.sandbox_provider_harnesses, sandboxProvider)
       : null;
   const declared = profileHarnesses ?? providerHarnesses;
   const harnesses = useMemo(

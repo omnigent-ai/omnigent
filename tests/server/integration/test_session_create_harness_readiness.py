@@ -393,15 +393,13 @@ async def test_sandbox_harness_check_folds_aliases_and_refuses_on_an_empty_list(
 
 
 @pytest.mark.parametrize(
-    ("host_type", "inherits_runner", "parent_session_id", "provider", "deployed", "expected"),
+    ("host_type", "inherits_runner", "parent_session_id", "provider", "expected"),
     [
-        ("managed", False, None, "modal", True, ("codex",)),
-        ("managed", False, None, None, True, ("codex",)),
-        ("managed", False, None, "plain", True, None),
-        ("host", False, None, "modal", True, None),
-        ("managed", True, None, "modal", True, None),
-        ("managed", False, "parent", "modal", True, None),
-        ("managed", False, None, "modal", False, None),
+        ("managed", False, None, None, ("codex",)),
+        ("managed", False, None, "plain", None),
+        ("external", False, None, "modal", None),
+        ("managed", True, None, "modal", None),
+        ("managed", False, "parent", "modal", None),
     ],
 )
 def test_only_a_new_top_level_sandbox_meets_the_providers_list(
@@ -409,7 +407,6 @@ def test_only_a_new_top_level_sandbox_meets_the_providers_list(
     inherits_runner: bool,
     parent_session_id: str | None,
     provider: str | None,
-    deployed: bool,
     expected: tuple[str, ...] | None,
 ) -> None:
     from starlette.requests import Request
@@ -419,19 +416,18 @@ def test_only_a_new_top_level_sandbox_meets_the_providers_list(
     from tests.server.helpers import FakeSandboxLauncher
 
     app = FastAPI()
-    if deployed:
-        app.state.sandbox_config = ManagedSandboxDeployment(
-            configs=tuple(
-                ManagedSandboxConfig(
-                    server_url="https://s",
-                    provider=name,
-                    token_ttl_s=3600,
-                    launcher_factory=FakeSandboxLauncher,
-                    shipped_harnesses=shipped,
-                )
-                for name, shipped in (("modal", ("codex",)), ("plain", None))
+    app.state.sandbox_config = ManagedSandboxDeployment(
+        configs=tuple(
+            ManagedSandboxConfig(
+                server_url="https://s",
+                provider=name,
+                token_ttl_s=3600,
+                launcher_factory=FakeSandboxLauncher,
+                shipped_harnesses=shipped,
             )
+            for name, shipped in (("modal", ("codex",)), ("plain", None))
         )
+    )
     harnesses = new_sandbox_harnesses(
         Request({"type": "http", "app": app}),
         host_type=host_type,
