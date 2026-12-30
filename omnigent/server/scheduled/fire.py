@@ -117,7 +117,7 @@ from omnigent.server.auth import (
 )
 from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
-from omnigent.server.host_registry import host_owner_scope
+from omnigent.server.host_registry import _canonical_host_id, host_owner_scope
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEYS,
     is_repo_workspace,
@@ -257,6 +257,7 @@ from omnigent.stores.host_store import host_is_live
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
+    from omnigent.factory.team import FactoryTeam
     from omnigent.server.managed_hosts import ManagedLaunch, ManagedLaunchTracker
     from omnigent.server.routes._sessions.orchestration import ObservedManagedHost
     from omnigent.spec import ExecutorSpec
@@ -3646,6 +3647,7 @@ async def _authorize_pinned_host(
     host_id: str,
     *,
     allow_sandbox: bool = False,
+    team: FactoryTeam | None = None,
 ) -> Host:
     """Verify a host belongs to the task owner (local store read, no host RPC).
 
@@ -3661,7 +3663,23 @@ async def _authorize_pinned_host(
             error_code="host_registry_unavailable",
         )
     host = await asyncio.to_thread(deps.host_store.get_host, host_id)
-    return _require_pinned_host(host, owner, generation, host_id, allow_sandbox=allow_sandbox)
+    return _require_pinned_host(
+        host, owner, generation, host_id, allow_sandbox=allow_sandbox, team=team
+    )
+
+
+def _owner_may_use_host(host: Host, owner: str | None, team: FactoryTeam | None) -> bool:
+    """Whether *owner*'s work may run on *host*: their own, or their project's *team* host.
+
+    A team host must match the team's host id and be registered to the team's principal.
+    """
+    if owner is None or host.user_id == owner:
+        return True
+    return (
+        team is not None
+        and _canonical_host_id(host.host_id) == _canonical_host_id(team.host_id)
+        and host.user_id == team.principal_id
+    )
 
 
 def _require_pinned_host(
@@ -3671,14 +3689,18 @@ def _require_pinned_host(
     host_id: str,
     *,
     allow_sandbox: bool = False,
+    team: FactoryTeam | None = None,
 ) -> Host:
-    """Apply the same authorization to a host already read by its primary key."""
+    """Apply the same authorization to a host already read by its primary key.
+
+    Only a caller that resolved a project's verified *team* passes it.
+    """
     if host is None:
         raise _CannotLaunchScheduledFire(
             f"connected host {host_id!r} was not found",
             error_code="host_not_found",
         )
-    if owner is not None and host.user_id != owner:
+    if not _owner_may_use_host(host, owner, team):
         raise _CannotLaunchScheduledFire(
             f"connected host {host_id!r} is not owned by the scheduled task owner",
             error_code="host_not_owned",

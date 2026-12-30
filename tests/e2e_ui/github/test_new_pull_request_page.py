@@ -653,8 +653,14 @@ def test_a_conversation_comments_time_links_to_the_comment(
         expect(card).to_have_count(1, timeout=60_000)
         link = card.get_by_role("link", name="2h ago")
         expect(link).to_have_attribute("href", _COMMENT_URL)
-        link.hover()
-        expect(link).to_have_css("text-decoration-line", "underline")
+
+        # Late content can move the link from under the pointer, so point at it again.
+        def underlined_on_hover() -> bool:
+            link.hover()
+            decoration = link.evaluate("element => getComputedStyle(element).textDecorationLine")
+            return decoration == "underline"
+
+        poll_until(underlined_on_hover, timeout_s=15)
         card.screenshot(path=str(tmp_path / "comment-time-link.png"))
 
         with page.expect_popup() as popup:

@@ -197,7 +197,8 @@ def _settled_startup(conv: Conversation) -> str | None:
 
 
 # A new automatic kind is kept until it is added here.
-EXPIRABLE_AUTOMATIC_KINDS = frozenset({"ticket_update", "stuck_tool_call"})
+# Outcome notices can expire like other automatic inputs; project_get has the current mandate.
+EXPIRABLE_AUTOMATIC_KINDS = frozenset({"ticket_update", "stuck_tool_call", "mandate_outcome"})
 
 
 def automatic_kind(item: ConversationItem, session_id: str | None = None) -> str | None:
