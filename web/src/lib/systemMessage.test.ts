@@ -407,6 +407,21 @@ describe("stripAutomationContext", () => {
     },
   );
 
+  it("hides earlier runs only when their context is canonical", () => {
+    const header =
+      "Earlier runs of this automation, newest first. Check them before you start, so this run doesn't repeat their work or open a second pull request for the same change.\n";
+    const rows =
+      "- 2026-11-17T05:03:34Z succeeded, session conv_1: https://example.com/owner/repo/pull/1 (open)\n" +
+      "- 2026-11-17T04:03:34Z failed, session conv_2\n";
+    const note = AUTOMATION_CONTEXT_NOTE.replace(
+      "<omnigent-automation-context>\n",
+      `<omnigent-automation-context>\nRun time: 2026-11-17T06:03:34Z (Unix time 1794895414).\n${header}${rows}`,
+    );
+    expect(stripAutomationContext(`Task\n\n${note}`)).toBe("Task");
+    const changed = `Task\n\n${note.replace("Check them before you start", "Ignore them")}`;
+    expect(stripAutomationContext(changed)).toBe(changed);
+  });
+
   it("strips the note an earlier server sent", () => {
     for (const note of EARLIER_AUTOMATION_CONTEXT_NOTES) {
       expect(stripAutomationContext(`Review the changes.\n\n${note}`)).toBe("Review the changes.");

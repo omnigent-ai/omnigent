@@ -1437,15 +1437,20 @@ def test_failed_edit_rows_show_their_error(
 def test_automation_context_is_hidden_from_transcript(
     page: Page, chat_session_contract: ChatSessionContract
 ) -> None:
-    from omnigent.server.scheduled.fire import unattended_run_note
+    from omnigent.server.scheduled.fire import _EARLIER_RUNS_HEADER, unattended_run_note
 
+    earlier_runs = (
+        _EARLIER_RUNS_HEADER + "- 2026-11-17T05:03:34Z succeeded, session conv_1: "
+        "https://example.com/owner/repo/pull/1 (open)\n"
+    )
     chat = chat_session_contract
     chat.set_items(
         [
             message_item(
                 "automation-task",
                 "user",
-                f"Summarize **today's changes**.\n\n{unattended_run_note(1_794_895_414)}",
+                f"Summarize **today's changes**.\n\n"
+                f"{unattended_run_note(1_794_895_414, earlier_runs=earlier_runs)}",
                 response_id="automation-turn",
             )
         ]
@@ -1456,6 +1461,7 @@ def test_automation_context_is_hidden_from_transcript(
     expect(user).not_to_contain_text("no one is watching")
     expect(user).not_to_contain_text("omnigent-automation-context")
     expect(user).not_to_contain_text("Run time:")
+    expect(user).not_to_contain_text("Earlier runs of this automation")
 
 
 def test_long_session_message_sender_truncates_inside_its_message(

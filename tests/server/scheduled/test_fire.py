@@ -6065,6 +6065,100 @@ def test_unattended_run_note_opens_with_the_run_time_in_utc(scheduled: bool, lab
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["connected", "managed", "off", "first", "continued", "shared", "failure", "share_failure"],
+)
+async def test_earlier_runs_in_the_dispatched_prompt(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    import omnigent.server.routes.sessions as sessions_routes
+    from omnigent.server import session_pull_requests
+
+    monkeypatch.setattr(fire_mod.time, "time", lambda: 1_794_895_414.0)
+    runs = [
+        ScheduledTaskRun("current", "task_1", "running", 1_794_895_414, "conv_current"),
+        ScheduledTaskRun("latest", "task_1", "failed", 1_794_891_814, "conv_latest"),
+        ScheduledTaskRun("busy", "task_1", "running", 1_794_890_014, "conv_busy"),
+        ScheduledTaskRun("older", "task_1", "succeeded", 1_794_888_214, "conv_older"),
+    ]
+    store = Mock()
+    store.list_runs.return_value = (runs[:1] if case == "first" else runs, None)
+    if case == "failure":
+        store.list_runs.side_effect = RuntimeError("store failed")
+    pr = SimpleNamespace(url="https://example.com/owner/repo/pull/1", state="OPEN", is_draft=False)
+    pr.run_id, pr.run_recorded, pr.relationship = "older", True, "created"
+    pr.first_seen_at, pr.title = 0, "never send this title"
+    prs = SimpleNamespace(
+        read_many=Mock(return_value={"conv_older": SimpleNamespace(entries=[pr])})
+    )
+    monkeypatch.setattr(session_pull_requests, "open_store", lambda _: prs)
+    send = AsyncMock(
+        return_value=sessions_routes._SessionEventDispatchResult(item_id="item", pending_id=None)
+    )
+    monkeypatch.setattr(sessions_routes, "_dispatch_session_event_to_runner", send)
+    monkeypatch.setattr(sessions_routes, "_ensure_runner_session_initialized", AsyncMock())
+    startup = FakeStartupInputs()
+    permissions = Mock()
+    permissions.list_for_scheduled_task.return_value = (
+        [object()] if case == "shared" else [],
+        None,
+    )
+    if case == "share_failure":
+        permissions.list_for_scheduled_task.side_effect = RuntimeError("share lookup failed")
+    deps = _deps(
+        store,
+        startup_inputs=startup,
+        permission_store=permissions,
+        app_state=_scheduler_state("" if case == "off" else "automation_earlier_runs", True),
+    )
+    conv = _FakeConversation(
+        id="conv_current",
+        agent_id="ag_1",
+        labels={
+            fire_mod.SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "current",
+            SCHEDULED_TASK_RUN_LABEL_KEY: "next" if case == "continued" else "current",
+        },
+    )
+    task = _task()
+    if case == "managed":
+        await fire_mod._make_managed_sandbox_dispatch(deps)(conv, task)
+        event = startup.enqueued[0]["event"]
+    else:
+        await fire_mod._send_prompt(deps, conv, object(), task)
+        event = send.await_args.args[2]
+    text = event.data["content"][0]["text"]
+    baseline = "do the thing\n\n" + fire_mod.unattended_run_note(1_794_895_414)
+    block = (
+        "Earlier runs of this automation, newest first. Check them before you start, so this "
+        "run doesn't repeat their work or open a second pull request for the same change.\n"
+        "- 2026-11-17T05:03:34Z failed, session conv_latest\n"
+        "- 2026-11-17T04:33:34Z running, session conv_busy\n"
+        "- 2026-11-17T04:03:34Z succeeded, session conv_older: "
+        "https://example.com/owner/repo/pull/1 (open)\n"
+    )
+    if case == "connected":
+        assert text == baseline.replace(
+            "(Unix time 1794895414).\n", "(Unix time 1794895414).\n" + block
+        )
+        store.list_runs.assert_called_once_with("task_1", limit=20)
+        permissions.list_for_scheduled_task.assert_called_once_with("task_1", limit=1)
+        prs.read_many.assert_called_once_with(["conv_latest", "conv_busy", "conv_older"])
+    elif case == "managed":
+        assert block in text
+    else:
+        assert text == baseline
+        if case in {"off", "continued", "shared", "share_failure"}:
+            store.list_runs.assert_not_called()
+        if case in {"off", "continued"}:
+            permissions.list_for_scheduled_task.assert_not_called()
+        if case == "shared":
+            permissions.list_for_scheduled_task.assert_called_once_with("task_1", limit=1)
+        if case in {"failure", "share_failure"}:
+            assert "could not read earlier runs" in caplog.text
+
+
 def test_new_session_run_titles_carry_the_fire_time_in_the_task_timezone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -342,7 +342,7 @@ const AUTOMATION_CONTEXT_OPEN = "<omnigent-automation-context>\n";
 
 // The opening of a note that starts with its run time, as unattended_run_note sends it.
 const AUTOMATION_CONTEXT_OPENING =
-  /\n\n<omnigent-automation-context>\n(?:(?:Run time|Scheduled occurrence time): \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \(Unix time \d+\)\.\n)?$/;
+  /\n\n<omnigent-automation-context>\n(?:(?:Run time|Scheduled occurrence time): \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \(Unix time \d+\)\.\n(?:Earlier runs of this automation, newest first\. Check them before you start, so this run doesn't repeat their work or open a second pull request for the same change\.\n(?:- \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z (?:scheduled|starting|running|succeeded|failed|skipped), session [\w.-]+(?:: https?:\/\/[^\s<>]+(?: \((?:open|draft|closed|merged)\))?(?:, https?:\/\/[^\s<>]+(?: \((?:open|draft|closed|merged)\))?){0,2})?\n){1,5})?)?$/;
 
 /** Hide only a canonical suffix; arbitrary text inside matching tags stays visible. */
 export function stripAutomationContext(text: string): string {
