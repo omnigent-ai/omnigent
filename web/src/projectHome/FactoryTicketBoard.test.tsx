@@ -4840,6 +4840,8 @@ describe("Factory board cursor and draft handling", () => {
     await screen.findByTestId("factory-ticket-board");
     act(() => useProjectBoardSearchStore.getState().setQuery("login redirect"));
     await screen.findByText("Searching…");
+    // "Searching…" shows before the request reaches the server.
+    await waitFor(() => expect(complete).toBeDefined());
     expect(screen.queryByText("No matching tickets")).toBeNull();
     await act(async () => {
       complete([500, {}]);
