@@ -466,14 +466,15 @@ def _shell_segments(command: str) -> list[ShellSegment]:
 def _substitution_bodies(command: str) -> list[str] | None:
     """Return bodies before unquoted ``&&`` or terminating words; require one simple command.
 
-    Single-quoted and here-document text is skipped, so substitutions in an unquoted
-    here-document are missed. Returns None for ``||``, ``$'...'``, control flow or
-    function definitions, or syntax too complex to bound, since what runs is unknown.
+    Single quotes and here-docs are skipped, so substitutions in an unquoted here-document
+    are missed. Returns None for ``||``, ``$'...'``, line continuations, quotes or nesting
+    in ``${...}``, control flow, function definitions or other unbounded syntax.
     """
+    if "\\\n" in command:
+        return None
     bodies: list[str] = []
     seen_and = False
     quote: str | None = None
-    parameter_depth = 0
     heredocs: list[_Heredoc] = []
     index = 0
     while index < len(command):
@@ -484,14 +485,13 @@ def _substitution_bodies(command: str) -> list[str] | None:
         elif char == "\\":
             index += 2
         elif command.startswith("${", index):
-            parameter_depth += 1
-            index += 2
-        elif char == "}" and parameter_depth:
-            parameter_depth -= 1
-            index += 1
-        elif char == "`" or command.startswith("$(", index):
-            if parameter_depth:
+            end = command.find("}", index + 2)
+            if end == -1 or any(
+                marker in command[index + 2 : end] for marker in ("'", '"', "$(", "`")
+            ):
                 return None
+            index = end + 1
+        elif char == "`" or command.startswith("$(", index):
             if command.startswith("$((", index):
                 end = _arithmetic_end(command, index + 1)
                 body = None
@@ -718,9 +718,15 @@ def _shell_operations(
     command = arguments.get("command", arguments.get("cmd"))
     if not isinstance(command, str) or len(command) > 100_000:
         return []
-    segments = [*_shell_segments(command), *_captured_segments(command)]
+    outer = _shell_segments(command)
+    with_captured = [*outer, *_captured_segments(command)]
+    # Only the GitHub observer knows captured output is not the tool's stdout.
     return [
-        (facet.provider_id, op) for facet in facets for op in facet.shell_pr_operations(segments)
+        (facet.provider_id, op)
+        for facet in facets
+        for op in facet.shell_pr_operations(
+            with_captured if facet.provider_id == "github" else outer
+        )
     ]
 
 

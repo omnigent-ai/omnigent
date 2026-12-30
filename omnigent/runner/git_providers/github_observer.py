@@ -667,6 +667,7 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
             created_lookup(
                 mixed=any(create_capture_flags)
                 or any(not op.tracks or op.content_only for op in ops),
+                metadata_recorded=not all(create_capture_flags),
                 excluded=explicit_targets,
                 excluded_numbers=frozenset(
                     number

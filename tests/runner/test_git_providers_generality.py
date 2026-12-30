@@ -367,7 +367,11 @@ def test_a_shell_create_records_the_mr_that_its_json_output_names(
 
 @pytest.mark.parametrize(
     "command,created",
-    [("glab mr view 8", False), ("glab mr view 8; glab mr create --fill", True)],
+    [
+        ("glab mr view 8", False),
+        ("glab mr view 8; glab mr create --fill", True),
+        ('mr=$(glab mr create --fill); echo "$mr"', False),
+    ],
 )
 def test_a_read_keeps_shared_output_from_naming_the_mr(
     facet: FakeGitLabFacet, command: str, created: bool
