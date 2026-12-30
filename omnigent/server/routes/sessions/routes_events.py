@@ -582,11 +582,26 @@ def _event_body_too_large() -> HTTPException:
 class _SessionStreamResponse(StreamingResponse):
     """Close the session generator even when streaming ends during a send."""
 
+    def __init__(
+        self,
+        content: Any,
+        *,
+        session_id: str,
+        stream_subscription: session_stream.ReplaySubscription,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(content, **kwargs)
+        self._session_id = session_id
+        self._stream_subscription = stream_subscription
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await cast(AsyncGenerator[str, None], self.body_iterator).aclose()
+            try:
+                await cast(AsyncGenerator[str, None], self.body_iterator).aclose()
+            finally:
+                session_stream.unregister_subscription(self._session_id, self._stream_subscription)
 
 
 class _SessionEventBodyLimitRoute(APIRoute):
@@ -5726,9 +5741,7 @@ def register_events_routes(
 
         return access, recheck
 
-    # Live-tail only. Clients reconnect via GET /v1/sessions/{id}
-    # for snapshot, then open a new stream; events that fire
-    # between are deduped client-side by item id (see API.md).
+    # Cursor misses fall back to the session snapshot plus the live tail.
     @router.get(
         "/sessions/{session_id}/stream",
         # response_model=None: returns StreamingResponse, not a model.
@@ -5755,14 +5768,15 @@ def register_events_routes(
         request: Request,
         session_id: str,
         idle: bool = False,
+        last_event_id: str | None = None,
     ) -> StreamingResponse:
         """
         Subscribe to the session's live SSE event stream.
 
-        Does NOT replay history; clients reconcile via the snapshot
-        endpoint. The generator emits ``[DONE]`` on normal completion
-        and uses ``finally`` only for presence cleanup — see
-        :func:`_stream_live_events`.
+        Replays events after a valid ``Last-Event-ID`` cursor when they
+        remain in the bounded buffer. Other connections use the existing
+        snapshot-on-connect behavior. The generator emits ``[DONE]`` on
+        normal completion and uses ``finally`` only for presence cleanup.
 
         Holding this stream open registers the caller as a session
         *viewer* (presence): co-viewers' streams receive
@@ -5781,6 +5795,8 @@ def register_events_routes(
             at connect time (tab backgrounded ≥ its debounce). An
             idle *flip* mid-view arrives as a reconnect carrying the
             new value — there is no separate update endpoint.
+        :param last_event_id: Optional cursor fallback for clients that cannot
+            send the ``Last-Event-ID`` header.
         :returns: An SSE :class:`StreamingResponse`.
         :raises OmnigentError: 404 if no session exists.
         """
@@ -5890,6 +5906,43 @@ def register_events_routes(
             events.append(presence.snapshot(conv.root_conversation_id, session_id))
             return events
 
+        raw_cursor = request.headers.get("last-event-id")
+        if raw_cursor is None:
+            raw_cursor = last_event_id
+        cursor_requested = raw_cursor is not None
+        cursor_epoch: str | None = None
+        cursor_generation: int | None = None
+        cursor_seq: int | None = None
+        if raw_cursor is not None:
+            cursor_prefix, sequence_separator, seq_text = raw_cursor.rpartition(":")
+            cursor_epoch, generation_separator, generation_text = cursor_prefix.rpartition(":")
+            if (
+                not sequence_separator
+                or not generation_separator
+                or not cursor_epoch
+                or not generation_text.isascii()
+                or not generation_text.isdigit()
+                or len(generation_text) > 64
+                or not seq_text.isascii()
+                or not seq_text.isdigit()
+                or len(seq_text) > 64
+            ):
+                cursor_epoch = None
+            else:
+                try:
+                    cursor_generation = int(generation_text)
+                    cursor_seq = int(seq_text)
+                except ValueError:
+                    cursor_epoch = None
+        stream_subscription = session_stream.subscribe_with_replay(
+            session_id,
+            requested=cursor_requested,
+            cursor_epoch=cursor_epoch,
+            cursor_generation=cursor_generation,
+            after_seq=cursor_seq,
+            pre_ready_snapshot=lambda: inflight_text.snapshot_for(session_id),
+        )
+
         return _SessionStreamResponse(
             _stream_live_events(
                 request,
@@ -5912,10 +5965,14 @@ def register_events_routes(
                     permission_store=permission_store,
                 ),
                 still_readable=still_readable,
+                stream_subscription=stream_subscription,
             ),
+            session_id=session_id,
+            stream_subscription=stream_subscription,
             media_type="text/event-stream",
             headers={
                 "X-Omnigent-Stream-Epoch": inflight_text.stream_epoch(),
+                "X-Omnigent-Stream-Resume": stream_subscription.replay_status,
                 # Keep intermediaries from buffering the SSE stream:
                 # ``X-Accel-Buffering: no`` disables nginx-style response
                 # buffering so heartbeats and deltas reach the client as

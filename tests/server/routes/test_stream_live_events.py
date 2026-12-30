@@ -11,8 +11,10 @@ import asyncio
 from typing import Any
 
 import pytest
+from starlette.requests import ClientDisconnect
+from starlette.types import Message
 
-from omnigent.runtime import session_stream
+from omnigent.runtime import inflight_text, session_stream
 from omnigent.server import presence, shutdown_state
 from omnigent.server.routes.sessions import _stream_live_events
 
@@ -35,10 +37,16 @@ def _reset_presence_and_subscribers() -> Any:
     presence.reset_for_tests()
     shutdown_state.reset_for_tests()
     session_stream._subscribers.clear()
+    session_stream._replay_buffers.clear()
+    session_stream._next_buffer_generation = 0
+    inflight_text.reset_for_tests()
     yield
     presence.reset_for_tests()
     shutdown_state.reset_for_tests()
     session_stream._subscribers.clear()
+    session_stream._replay_buffers.clear()
+    session_stream._next_buffer_generation = 0
+    inflight_text.reset_for_tests()
 
 
 async def test_aclose_cleans_presence_and_subscribers_without_runtime_error(
@@ -81,6 +89,52 @@ async def test_aclose_cleans_presence_and_subscribers_without_runtime_error(
     assert presence.snapshot(SESSION_ID, SESSION_ID)["viewers"] == [], (
         "presence.disconnect in finally must clear the viewer after grace"
     )
+
+
+async def test_response_unregisters_subscription_if_body_generator_never_starts() -> None:
+    from omnigent.server.routes.sessions.routes_events import _SessionStreamResponse
+
+    subscription = session_stream.subscribe_with_replay(SESSION_ID, requested=False)
+
+    body_started = False
+
+    async def body():
+        nonlocal body_started
+        body_started = True
+        yield "data: unused\n\n"
+
+    response = _SessionStreamResponse(
+        body(),
+        session_id=SESSION_ID,
+        stream_subscription=subscription,
+        media_type="text/event-stream",
+    )
+
+    async def receive() -> Message:
+        return {"type": "http.disconnect"}
+
+    async def fail_before_body(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            raise OSError("connection closed before body")
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/stream",
+        "raw_path": b"/stream",
+        "query_string": b"",
+        "headers": [],
+        "server": ("test", 80),
+        "client": ("test", 1),
+    }
+    with pytest.raises(ClientDisconnect):
+        await response(scope, receive, fail_before_body)
+
+    assert not body_started
+    assert not session_stream.has_subscribers(SESSION_ID)
 
 
 async def test_server_shutdown_ends_stream_without_done_for_browser_reconnect() -> None:
@@ -202,6 +256,118 @@ async def test_a_browser_actions_view_without_its_device_is_encoded_once(
     assert "device-1" not in viewer and '"bound_device": null' in viewer
     assert cache.encode(event, "browser.action_request") is owner
     assert len(encoded) == 1
+
+
+async def test_format_sse_adds_standard_id_line_only_when_present() -> None:
+    from omnigent.server.routes._sessions.helpers import _format_sse
+
+    payload = {"type": "session.heartbeat"}
+    assert _format_sse("session.heartbeat", payload) == (
+        'event: session.heartbeat\ndata: {"type": "session.heartbeat"}\n\n'
+    )
+    assert _format_sse("session.heartbeat", payload, "epoch-1:4:9") == (
+        'id: epoch-1:4:9\nevent: session.heartbeat\ndata: {"type": "session.heartbeat"}\n\n'
+    )
+
+
+async def test_live_published_events_include_epoch_qualified_ids() -> None:
+    subscription = session_stream.subscribe_with_replay(SESSION_ID, requested=False)
+    gen = _stream_live_events(
+        _ConnectedRequest(),  # type: ignore[arg-type]
+        SESSION_ID,
+        stream_subscription=subscription,
+    )
+    try:
+        await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+        session_stream.publish(SESSION_ID, {"type": "session.heartbeat"})
+        generation = session_stream._replay_buffers[SESSION_ID].generation
+        frame = await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+    finally:
+        await gen.aclose()
+
+    assert frame.startswith(
+        f"id: {subscription.stream_epoch}:{generation}:1\nevent: session.heartbeat\n"
+    )
+
+
+async def test_replay_hit_sends_missed_events_without_inflight_snapshot_duplication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes._sessions import helpers
+
+    session_stream.publish(
+        SESSION_ID,
+        {"type": "response.output_text.delta", "delta": "missed"},
+    )
+    epoch = session_stream.stream_epoch()
+    generation = session_stream._replay_buffers[SESSION_ID].generation
+    subscription = session_stream.subscribe_with_replay(
+        SESSION_ID,
+        requested=True,
+        cursor_epoch=epoch,
+        cursor_generation=generation,
+        after_seq=0,
+    )
+    snapshots: list[str] = []
+    monkeypatch.setattr(
+        helpers.inflight_text,
+        "snapshot_for",
+        lambda _session_id: snapshots.append("called") or [],
+    )
+    gen = _stream_live_events(
+        _ConnectedRequest(),  # type: ignore[arg-type]
+        SESSION_ID,
+        stream_subscription=subscription,
+    )
+    try:
+        await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+        replay_frame = await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+        session_stream.publish(
+            SESSION_ID,
+            {"type": "response.output_text.delta", "delta": "live"},
+        )
+        live_frame = await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+    finally:
+        await gen.aclose()
+
+    assert subscription.replay_status == "hit"
+    assert replay_frame.startswith(
+        f"id: {epoch}:{generation}:1\nevent: response.output_text.delta\n"
+    )
+    assert '"delta": "missed"' in replay_frame
+    assert live_frame.startswith(
+        f"id: {epoch}:{generation}:2\nevent: response.output_text.delta\n"
+    )
+    assert '"delta": "live"' in live_frame
+    assert snapshots == []
+
+
+async def test_fresh_subscription_snapshots_before_queued_text_delta() -> None:
+    subscription = session_stream.subscribe_with_replay(
+        SESSION_ID,
+        requested=False,
+        pre_ready_snapshot=lambda: inflight_text.snapshot_for(SESSION_ID),
+    )
+    session_stream.publish(
+        SESSION_ID,
+        {"type": "response.output_text.delta", "delta": "one copy"},
+    )
+    gen = _stream_live_events(
+        _ConnectedRequest(),  # type: ignore[arg-type]
+        SESSION_ID,
+        stream_subscription=subscription,
+    )
+    try:
+        await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+        frame = await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+    finally:
+        await gen.aclose()
+
+    generation = session_stream._replay_buffers[SESSION_ID].generation
+    assert frame.startswith(
+        f"id: {subscription.stream_epoch}:{generation}:1\nevent: response.output_text.delta\n"
+    )
+    assert '"delta": "one copy"' in frame
 
 
 async def test_shared_sse_encodings_stay_within_their_bounds() -> None:
