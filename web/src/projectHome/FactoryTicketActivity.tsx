@@ -294,6 +294,7 @@ export function FactoryTicketActivity({
     recordAdjustment,
     query.isFetching,
     newestFirst,
+    "[data-ticket-event-position]",
   );
   const { fetchNextPage } = query;
   const loadEarlier = useCallback(() => {

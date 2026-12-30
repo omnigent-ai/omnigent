@@ -216,6 +216,20 @@ describe("useKeepPlaceWhenEarlierLoads", () => {
       expect(scroller().scrollTop).toBe(290);
     });
 
+    it("finds the reader's place in a long list without measuring every item", () => {
+      const long = Array.from({ length: 400 }, (_, index) => `item ${400 - index}`);
+      const view = render(<List follow items={long} />);
+      const measure = vi.mocked(HTMLElement.prototype.getBoundingClientRect);
+      measure.mockClear();
+      readerScrollsTo(10_000);
+      const itemsMeasured = measure.mock.contexts.filter(
+        (element) => (element as HTMLElement).tagName === "LI",
+      ).length;
+      expect(itemsMeasured).toBeLessThan(20);
+      view.rerender(<List follow items={["item 401", ...long]} />);
+      expect(scroller().scrollTop).toBe(10_050);
+    });
+
     it("forgets the place when the list stops following", () => {
       const view = render(<List follow items={newest} />);
       readerScrollsTo(400);

@@ -3158,11 +3158,13 @@ it("opens a linked event newest first with later activity loading above it", asy
   );
   server.ticket.last_position = 240;
   mount(
-    <FactoryTicketActivity
-      projectId={PROJECT_ID}
-      ticketId={TICKET_ID}
-      firstUnreadPosition={null}
-    />,
+    <div data-testid="activity-scroller" style={{ overflowY: "auto", height: 200 }}>
+      <FactoryTicketActivity
+        projectId={PROJECT_ID}
+        ticketId={TICKET_ID}
+        firstUnreadPosition={null}
+      />
+    </div>,
     "?event=100",
   );
   const items = () => screen.getAllByTestId("factory-ticket-event");
@@ -3182,8 +3184,20 @@ it("opens a linked event newest first with later activity loading above it", asy
   expect(
     follows(screen.getByRole("button", { name: "Load earlier activity" }), items().at(-1)!),
   ).toBe(true);
-  fireEvent.click(later);
-  await waitFor(() => expect(positions()[0]).toBeGreaterThan(windowed[0]));
+  // The reader is on the third entry when later activity loads above it.
+  const restoreLayout = mockActivityLayout();
+  try {
+    const scroller = screen.getByTestId("activity-scroller");
+    scroller.scrollTop = 200;
+    fireEvent.scroll(scroller);
+    const reading = items()[2];
+    expect(reading.getBoundingClientRect().top).toBe(-30);
+    fireEvent.click(later);
+    await waitFor(() => expect(positions()[0]).toBeGreaterThan(windowed[0]));
+    expect(reading.getBoundingClientRect().top).toBe(-30);
+  } finally {
+    restoreLayout();
+  }
   const extended = positions();
   expect(extended).toEqual([...extended].sort((a, b) => b - a));
   expect(extended.slice(-windowed.length)).toEqual(windowed);
@@ -3212,23 +3226,30 @@ it("opens a linked event newest first with later activity loading above it", asy
   ).toBe(true);
 });
 
-it("keeps a newest-first reader's place in earlier activity when new activity arrives", async () => {
-  localStorage.setItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY, "newest");
-  // jsdom has no layout: the list starts 50px into a 200px scroller and rows are 60px tall.
+/**
+ * jsdom has no layout: the list starts 50px into a 200px scroller and each entry is 60px tall,
+ * with a fold's nested entries below its own row.
+ */
+function mockActivityLayout(): () => void {
   const box = (top: number, height: number) =>
     ({ top, bottom: top + height, height, left: 0, right: 0, width: 0, x: 0, y: top }) as DOMRect;
   const scrollerOf = () =>
     document.querySelector<HTMLElement>('[data-testid="activity-scroller"]')!;
+  const listOf = () => scrollerOf().querySelector('section[aria-label="Ticket activity"] > ol')!;
   const boxes = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
     this: Element,
   ) {
     const scrolled = scrollerOf().scrollTop;
     if (this === scrollerOf()) return box(0, 200);
     if (this.getAttribute("aria-label") === "Ticket activity") return box(-scrolled, 1000);
-    if (this.tagName === "OL") return box(50 - scrolled, 60 * this.children.length);
-    if (this.parentElement?.tagName === "OL") {
-      const index = [...this.parentElement.children].indexOf(this);
-      return box(50 + index * 60 - scrolled, 60);
+    let top = 50 - scrolled;
+    if (this === listOf()) return box(top, 60 * listOf().querySelectorAll("li").length);
+    for (const item of listOf().children) {
+      const nested = item.querySelectorAll("[data-ticket-event-position]");
+      if (this === item) return box(top, 60 * (nested.length + 1));
+      const index = [...nested].indexOf(this);
+      if (index >= 0) return box(top + 60 * (index + 1), 60);
+      top += 60 * (nested.length + 1);
     }
     return box(0, 0);
   });
@@ -3237,6 +3258,15 @@ it("keeps a newest-first reader's place in earlier activity when new activity ar
   ) {
     return this.getAttribute("data-testid") === "activity-scroller" ? 200 : 0;
   });
+  return () => {
+    boxes.mockRestore();
+    heights.mockRestore();
+  };
+}
+
+it("keeps a newest-first reader's place in earlier activity when new activity arrives", async () => {
+  localStorage.setItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY, "newest");
+  const restoreLayout = mockActivityLayout();
   try {
     const server = serve();
     server.events.push(
@@ -3258,7 +3288,7 @@ it("keeps a newest-first reader's place in earlier activity when new activity ar
     const row = (position: string) =>
       document.querySelector(`[data-ticket-event-position="${position}"]`)!;
     // The reader has scrolled down to Update 4, the third row.
-    const scroller = scrollerOf();
+    const scroller = screen.getByTestId("activity-scroller");
     scroller.scrollTop = 200;
     fireEvent.scroll(scroller);
     expect(row("4").getBoundingClientRect().top).toBe(-30);
@@ -3272,32 +3302,54 @@ it("keeps a newest-first reader's place in earlier activity when new activity ar
     expect(scroller.scrollTop).toBe(260);
     expect(row("4").getBoundingClientRect().top).toBe(-30);
   } finally {
-    boxes.mockRestore();
-    heights.mockRestore();
+    restoreLayout();
   }
 });
 
-it("keeps oldest-first activity without a sort when the server can't page newest first", async () => {
+it("keeps a newest-first reader's place inside an open edit fold when it grows", async () => {
   localStorage.setItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY, "newest");
-  const server = serve();
-  server.events.push(comment(1, "Latest update"));
-  server.ticket.last_position = 1;
-  await resolveIdentity();
-  mount(
-    <FactoryTicketActivity
-      projectId={PROJECT_ID}
-      ticketId={TICKET_ID}
-      firstUnreadPosition={null}
-      viewerId={OWNER}
-    />,
-    undefined,
-    { ...INFO, factory_ticket_events_newest_first: false },
-  );
-  await screen.findByText("Latest update");
-  expect(
-    screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
-  ).toEqual(["0", "1"]);
-  expect(screen.queryByRole("button", { name: /^Sort activity/ })).toBeNull();
+  const restoreLayout = mockActivityLayout();
+  const edit = (position: number): TicketEvent => ({
+    ...comment(position, ""),
+    kind: "updated",
+    payload: { changes: { description: `Progress ${position}` } },
+  });
+  try {
+    const server = serve();
+    server.events.push(edit(1), edit(2), edit(3));
+    server.ticket.last_position = 3;
+    await resolveIdentity();
+    const { client } = mount(
+      <div data-testid="activity-scroller" style={{ overflowY: "auto", height: 200 }}>
+        <FactoryTicketActivity
+          projectId={PROJECT_ID}
+          ticketId={TICKET_ID}
+          firstUnreadPosition={null}
+          viewerId={OWNER}
+        />
+      </div>,
+    );
+    await screen.findByText(/edited the description 3 times/);
+    fireEvent.click(screen.getByRole("button", { name: "Show description edits" }));
+    const row = (position: string) =>
+      document.querySelector(`[data-ticket-event-position="${position}"]`)!;
+    // The fold's heading is above the view and the reader is on edit 2, nested in it.
+    const scroller = screen.getByTestId("activity-scroller");
+    scroller.scrollTop = 140;
+    fireEvent.scroll(scroller);
+    expect(row("2").getBoundingClientRect().top).toBe(-30);
+    server.events.push(edit(4));
+    server.ticket.last_position = 4;
+    await act(() =>
+      client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) }),
+    );
+    await screen.findByText(/edited the description 4 times/);
+    expect(screen.getByRole("button", { name: "Hide description edits" })).toBeInTheDocument();
+    expect(scroller.scrollTop).toBe(200);
+    expect(row("2").getBoundingClientRect().top).toBe(-30);
+  } finally {
+    restoreLayout();
+  }
 });
 
 it.each(["missing", "cached", "refused"])(
@@ -4044,6 +4096,8 @@ it.each(["oldest", "newest"])(
 );
 
 it("loads older entries on a forward-only server without reverse paging", async () => {
+  // Without newest-first paging there is no sort, and a stored newest-first choice is ignored.
+  localStorage.setItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY, "newest");
   const server = serve();
   server.events = Array.from({ length: 241 }, (_, position) =>
     comment(position, `Update ${position}`),
@@ -4079,6 +4133,7 @@ it("loads older entries on a forward-only server without reverse paging", async 
     { limit: "50", since_position: "96" },
     { limit: "50", since_position: "46", before_position: "97" },
   ]);
+  expect(screen.queryByRole("button", { name: /^Sort activity/ })).toBeNull();
 });
 
 it.each([false, true])(
