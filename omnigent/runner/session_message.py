@@ -2,6 +2,7 @@
 
 import json
 from typing import Any, Literal
+from uuid import uuid4
 
 import httpx
 
@@ -11,10 +12,12 @@ from omnigent.session_host import normalize_session_id
 from omnigent.tools.builtins.session_message import (
     INVALID_SESSION_MESSAGE_TARGET,
     LAUNCH_FAILED_MESSAGE_PREFIX,
+    PEER_MESSAGE_IDEMPOTENCY_CAPABILITY,
     PEER_SEND_WAKE_WAIT_S,
     PEER_WAKE_RETRY_HEADER,
     SESSION_MESSAGE_MAX_CHARS,
     SESSION_MESSAGE_ROUTER_ALIASES,
+    PeerMessageOptions,
     peer_session_messaging_enabled,
 )
 from omnigent.util.http_retry import clearly_unaccepted, retry_unaccepted
@@ -116,11 +119,44 @@ async def execute_message_tool(
     if not peer_session_messaging_enabled():
         return _failed_send("Messaging other sessions is disabled on this runner", "refused")
 
+    try:
+        options = PeerMessageOptions.model_validate(args).model_dump(exclude_none=True)
+    except ValueError as exc:
+        return _failed_send(str(exc), "refused")
+    options.setdefault("idempotency_key", uuid4().hex)
+    idempotent = False
+    capability_checked = False
+
+    async def discover_idempotency(timeout: float) -> None:
+        nonlocal idempotent, capability_checked
+        if capability_checked:
+            return
+        capability_checked = True
+        from omnigent.runner.journal_tools import read_server_info_response
+
+        try:
+            assert client is not None
+            info = await read_server_info_response(client, timeout=min(timeout, 5.0))
+            if info.is_success:
+                server_info = info.json()
+                idempotent = (
+                    isinstance(server_info, dict)
+                    and server_info.get(PEER_MESSAGE_IDEMPOTENCY_CAPABILITY) is True
+                )
+        except (httpx.HTTPError, ValueError, TimeoutError):
+            pass
+
     last_refusal: list[httpx.HTTPStatusError] = []
     refusal_is_final = False
 
     def retryable(error: httpx.HTTPError) -> bool:
-        return not refusal_is_final and _retryable_send_failure(error)
+        ambiguous = idempotent and (
+            isinstance(error, httpx.TransportError)
+            or (isinstance(error, httpx.HTTPStatusError) and error.response.status_code >= 500)
+        )
+        if _send_was_not_accepted(error):
+            return not refusal_is_final and _retryable_send_failure(error)
+        return not refusal_is_final and ambiguous
 
     async def send(timeout: float) -> httpx.Response:
         nonlocal refusal_is_final
@@ -129,20 +165,35 @@ async def execute_message_tool(
             refusal_is_final = True
             raise last_refusal[-1]
         path = f"/v1/sessions/{target}/events"
-        payload = {"type": "session_message", "data": {"message": message}}
+        payload = {"type": "session_message", "data": {"message": message, **options}}
         headers = {
             ORCHESTRATION_SOURCE_HEADER: source_id,
             "x-omnigent-hold-when-host-offline": "on",
             PEER_WAKE_RETRY_HEADER: "on",
         }
         assert client is not None
-        response = await client.post(path, headers=headers, json=payload, timeout=timeout)
-        if response.status_code in (429, 503):
-            try:
+        try:
+            response = await client.post(
+                path, headers=headers, json=payload, timeout=min(timeout, 60.0)
+            )
+            if response.status_code == 429 or response.status_code >= 500:
                 response.raise_for_status()
-            except httpx.HTTPStatusError as refusal:
-                last_refusal[:] = [refusal]
-                raise
+        except httpx.HTTPError as error:
+            if isinstance(error, httpx.HTTPStatusError):
+                last_refusal[:] = [error]
+            detail = (
+                _server_error(error.response) if isinstance(error, httpx.HTTPStatusError) else {}
+            )
+            reason = detail.get("message")
+            known_outcome = (
+                detail.get("code") == ErrorCode.RUNNER_UNAVAILABLE
+                and isinstance(reason, str)
+                and reason.startswith((_PERSISTED_MESSAGE, LAUNCH_FAILED_MESSAGE_PREFIX))
+            )
+            if not known_outcome and not _send_was_not_accepted(error):
+                # Discover only on ambiguity; successful sends need no extra request.
+                await discover_idempotency(timeout)
+            raise
         return response
 
     try:

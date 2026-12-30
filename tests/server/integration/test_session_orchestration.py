@@ -1,5 +1,6 @@
 """Guard runner dispatch, project messaging and private orchestration through real stores."""
 
+import asyncio
 import json
 from contextvars import ContextVar
 from unittest.mock import AsyncMock, Mock
@@ -6032,3 +6033,270 @@ async def test_child_spec_that_declares_its_mode_remembers_it(auth_client, peers
     child = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
     assert child.terminal_launch_args == ["--permission-mode", "auto"]
     assert child.labels[_CLAUDE_LAUNCH_MEMORY_LABEL] == "auto"
+
+
+@pytest.mark.parametrize("harness", ["claude-sdk", "claude-native", "codex-native"])
+@pytest.mark.parametrize("concurrent", [False, True])
+@pytest.mark.parametrize("startup_state", [None, "ready"])
+async def test_keyed_peer_message_is_accepted_once(
+    auth_client, auth_app, peers, db_uri, monkeypatch, harness, concurrent, startup_state
+):
+    from omnigent.entities.conversation import MessageData, peer_message_id
+    from omnigent.server.routes import sessions
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.startup_inputs import session_inputs
+
+    source, target, captured = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    native = harness != "claude-sdk"
+    store.update_conversation(target["id"], harness_override=harness)
+    if startup_state is not None:
+        store.set_labels(target["id"], {"omnigent.startup": startup_state})
+    inputs = session_inputs(auth_app)
+    assert inputs is not None
+    receipt_probe = Mock(wraps=inputs.conversations.factory_delivery_saved)
+    monkeypatch.setattr(inputs.conversations, "factory_delivery_saved", receipt_probe)
+    source_row = store.get_conversation(source["id"])
+    assert source_row is not None and source_row.runner_id is not None
+    store.set_runner_id(target["id"], source_row.runner_id)
+    monkeypatch.setattr(
+        sessions, "_ensure_runner_session_initialized", AsyncMock(return_value=True)
+    )
+    native_forward = AsyncMock(return_value=None)
+    monkeypatch.setattr(orchestration, "_forward_native_terminal_message", native_forward)
+    monkeypatch.setattr(
+        orchestration,
+        "_ensure_native_terminal_ready",
+        AsyncMock(return_value=orchestration._NativeTerminalEnsureOutcome(error=None)),
+    )
+    event = {
+        "type": "session_message",
+        "data": {
+            "message": "Work",
+            "idempotency_key": " same-send ",
+            "correlation_id": "job",
+            "reply_to": source["id"],
+            "hop_count": 3,
+        },
+    }
+    headers = {ORCHESTRATION_SOURCE_HEADER: source["id"]}
+    path = f"/v1/sessions/{target['id']}/events"
+    if concurrent:
+        responses = await asyncio.gather(
+            *(auth_client.post(path, headers=headers, json=event) for _ in range(2))
+        )
+        assert all(response.status_code == 202 for response in responses)
+        assert sum(response.json().get("deduplicated", False) for response in responses) == 1
+    else:
+        first = await auth_client.post(path, headers=headers, json=event)
+        assert first.status_code == 202, first.text
+    if native:
+        inputs = session_inputs(auth_app)
+        assert inputs is not None
+        saved = store.get_item(
+            target["id"], peer_message_id(target["id"], source["id"], "same-send")
+        )
+        assert saved is not None
+        await inputs.deliver_item(auth_app, target["id"], saved)
+    retry = await auth_client.post(path, headers=headers, json=event)
+    assert retry.status_code == 202, retry.text
+    assert retry.json()["deduplicated"] is True
+    stable_id = peer_message_id(target["id"], source["id"], "same-send")
+    saved = store.get_item(target["id"], stable_id)
+    assert saved is not None and isinstance(saved.data, MessageData)
+    assert saved.data.peer_message is not None
+    assert saved.data.peer_message.correlation_id == "job"
+    assert saved.data.peer_message.reply_to == source["id"]
+    assert saved.data.peer_message.hop_count == 3
+    if native:
+        assert len(store.list_pending_inputs(target["id"])) == 1
+        assert native_forward.await_count == 1
+        from tests.server.integration.test_managed_startup_inputs import _forwarder_echo
+
+        await _forwarder_echo(auth_client, target["id"], saved.data.content[0]["text"], "echo-1")
+        echoed = store.list_items(target["id"], type="message").data
+        assert len(echoed) == 1 and isinstance(echoed[0].data, MessageData)
+        assert echoed[0].data.peer_message == saved.data.peer_message
+        assert store.get_item(target["id"], stable_id) is None
+        settled_retry = await auth_client.post(path, headers=headers, json=event)
+        assert settled_retry.status_code == 202, settled_retry.text
+        assert settled_retry.json()["deduplicated"] is True
+        assert native_forward.await_count == 1
+    else:
+        assert len(store.list_items(target["id"], type="message").data) == 1
+        assert len(captured["posts"]) == 1
+    info = await auth_client.get("/v1/info")
+    assert info.json()["peer_message_idempotency"] is True
+    assert not receipt_probe.called
+    if startup_state is None:
+        assert "omnigent.startup" not in store.get_labels(target["id"], ("omnigent.startup",))
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("idempotency_key", 123),
+        ("idempotency_key", " "),
+        ("idempotency_key", "a" * 129),
+        ("correlation_id", []),
+        ("correlation_id", "a" * 129),
+        ("reply_to", "a" * 129),
+        ("reply_to", "not-a-session"),
+        ("hop_count", -1),
+        ("hop_count", 9),
+        ("hop_count", True),
+        ("hop_count", "1"),
+    ],
+)
+async def test_peer_envelope_validation_precedes_delivery(auth_client, peers, field, value):
+    source, target, captured = peers
+    response = await auth_client.post(
+        f"/v1/sessions/{target['id']}/events",
+        headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        json={"type": "session_message", "data": {"message": "Work", field: value}},
+    )
+    assert response.status_code == 400, response.text
+    assert "invalid_input" in response.text
+    assert not captured.get("posts")
+
+
+async def test_peer_envelope_preserves_plain_prefix_and_scopes_keys():
+    from omnigent.entities.conversation import peer_message_id
+    from omnigent.server.session_orchestration import orchestration_message
+
+    plain = orchestration_message("sender", "Work")
+    assert plain.data["content"] == [
+        {"type": "input_text", "text": "[Message from session sender]\nWork"}
+    ]
+    assert "stable_id" not in plain.data
+    enriched = orchestration_message("sender", "Work", options={"correlation_id": " job "})
+    assert enriched.data["peer_message"]["correlation_id"] == "job"
+    assert enriched.data["content"][0]["text"] == (
+        '[Message from session sender correlation_id="job"]\nWork'
+    )
+    assert (
+        len(
+            {
+                peer_message_id("receiver", "sender", "key"),
+                peer_message_id("other", "sender", "key"),
+                peer_message_id("receiver", "other", "key"),
+                peer_message_id("receiver", "sender", "other"),
+            }
+        )
+        == 4
+    )
+
+
+async def test_peer_retry_capability_requires_a_durable_native_queue(client):
+    response = await client.get("/v1/info")
+    assert response.status_code == 200
+    assert response.json()["peer_message_idempotency"] is False
+
+
+async def test_peer_envelope_accepts_explicit_null_fields(auth_client, peers):
+    from omnigent.tools.builtins.session_message import PeerMessageOptions
+
+    fields = {"idempotency_key": None, "correlation_id": None, "reply_to": None}
+    assert PeerMessageOptions.model_validate(fields).model_dump(exclude_none=True) == {
+        "hop_count": 0
+    }
+    source, target, captured = peers
+    response = await auth_client.post(
+        f"/v1/sessions/{target['id']}/events",
+        headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        json={"type": "session_message", "data": {"message": "Work", **fields}},
+    )
+    assert response.status_code == 202, response.text
+    assert captured["body"]["content"][0]["text"] == f"[Message from session {source['id']}]\nWork"
+
+
+@pytest.mark.parametrize("code", ["host_offline", "sandbox_starting", "runner_unavailable"])
+async def test_saved_peer_retry_is_acknowledged_only_on_unavailable_fallback(
+    auth_client, peers, db_uri, monkeypatch, code
+):
+    from omnigent.errors import OmnigentError
+    from omnigent.server.routes import sessions
+
+    source, target, captured = peers
+    path = f"/v1/sessions/{target['id']}/events"
+    headers = {ORCHESTRATION_SOURCE_HEADER: source["id"]}
+    event = {"type": "session_message", "data": {"message": "Work", "idempotency_key": "saved"}}
+    first = await auth_client.post(path, headers=headers, json=event)
+    assert first.status_code == 202, first.text
+    monkeypatch.setattr(
+        sessions,
+        "_get_runner_client",
+        AsyncMock(
+            side_effect=OmnigentError(
+                "Runner unavailable",
+                code=code,
+            )
+        ),
+    )
+    retry = await auth_client.post(path, headers=headers, json=event)
+    assert retry.status_code == 202, retry.text
+    assert retry.json()["deduplicated"] is True
+    fresh = await auth_client.post(
+        path,
+        headers=headers,
+        json={
+            "type": "session_message",
+            "data": {"message": "Work", "idempotency_key": "fresh"},
+        },
+    )
+    assert fresh.status_code == 503, fresh.text
+    assert (
+        len(SqlAlchemyConversationStore(db_uri).list_items(target["id"], type="message").data) == 1
+    )
+    assert len(captured["posts"]) == 1
+
+
+async def test_held_peer_retry_stays_queued_on_an_offline_host(
+    auth_client, auth_app, peers, db_uri
+):
+    source, target, captured = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(target["id"], {"omnigent.startup": "pending"})
+    event = {"type": "session_message", "data": {"message": "Work", "idempotency_key": "held"}}
+    path = f"/v1/sessions/{target['id']}/events"
+    headers = {ORCHESTRATION_SOURCE_HEADER: source["id"]}
+    first = await auth_client.post(path, headers=headers, json=event)
+    assert first.status_code == 202, first.text
+    host_id = uuid4().hex
+    auth_app.state.host_store.upsert_on_connect(host_id, "offline-peer", "alice")
+    auth_app.state.host_store.set_offline(host_id)
+    store.set_host_id(target["id"], host_id, workspace="/workspace")
+    retry = await auth_client.post(path, headers=headers, json=event)
+    assert retry.status_code == 202, retry.text
+    assert retry.json()["deduplicated"] is True
+    assert len(store.list_pending_inputs(target["id"])) == 1
+    assert not captured.get("posts")
+
+
+async def test_normal_peer_enqueue_skips_startup_bookkeeping(auth_app, peers, db_uri, monkeypatch):
+    from starlette.datastructures import Headers
+
+    from omnigent.server.session_orchestration import orchestration_message
+    from omnigent.server.startup_inputs import session_inputs
+
+    source, target, _ = peers
+    inputs = session_inputs(auth_app)
+    assert inputs is not None
+    get_conversation = Mock(wraps=inputs.conversations.get_conversation)
+    set_labels = Mock(wraps=inputs.conversations.set_labels)
+    monkeypatch.setattr(inputs.conversations, "get_conversation", get_conversation)
+    monkeypatch.setattr(inputs.conversations, "set_labels", set_labels)
+    await inputs.enqueue(
+        target["id"],
+        orchestration_message(source["id"], "Work"),
+        user_id="alice",
+        headers=Headers(),
+        first=False,
+        track_startup_state=False,
+    )
+    get_conversation.assert_not_called()
+    set_labels.assert_not_called()
+    assert "omnigent.startup" not in SqlAlchemyConversationStore(db_uri).get_labels(
+        target["id"],
+        ("omnigent.startup",),
+    )

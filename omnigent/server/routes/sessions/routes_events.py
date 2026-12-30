@@ -399,6 +399,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    STARTUP_LABEL,
     runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
@@ -1976,7 +1977,38 @@ def register_events_routes(
             request=request,
             body=body,
         ) as activity:
-            return await _submit_event(request, session_id, body, activity=activity, **options)
+            peer_retry_ids: list[str] = []
+            try:
+                return await _submit_event(
+                    request,
+                    session_id,
+                    body,
+                    activity=activity,
+                    peer_retry_ids=peer_retry_ids,
+                    **options,
+                )
+            except OmnigentError as error:
+                if not peer_retry_ids or error.code not in {
+                    ErrorCode.HOST_OFFLINE,
+                    ErrorCode.SANDBOX_STARTING,
+                    ErrorCode.RUNNER_UNAVAILABLE,
+                }:
+                    raise
+                # An unavailable runner can refuse a retry before transactional deduplication.
+                stable_id = peer_retry_ids[0]
+                saved = await asyncio.to_thread(conversation_store.get_item, session_id, stable_id)
+                if saved is None and not await asyncio.to_thread(
+                    conversation_store.factory_delivery_saved, session_id, stable_id
+                ):
+                    raise
+                activity.attributes["outcome"] = "deduplicated"
+                pending_id = pending_inputs.pending_id_for_stable_id(session_id, stable_id)
+                return {
+                    "queued": True,
+                    "deduplicated": True,
+                    "item_id": stable_id,
+                    **({"pending_id": pending_id} if pending_id is not None else {}),
+                }
 
     async def _submit_event(
         request: Request | _RunnerEventContext | StartupInputContext,
@@ -1992,6 +2024,7 @@ def register_events_routes(
         interrupt_target: Conversation | None = None,
         before_stop: Callable[[], Awaitable[None]] | None = None,
         activity: ActivityLog,
+        peer_retry_ids: list[str] | None = None,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -2290,7 +2323,15 @@ def register_events_routes(
                     )
                 if forwarding_cap is not None and not caps_enabled:
                     raise cap_not_preserved()
-            body = orchestration_message(source.id, body.data.get("message"), context=context)
+            body = orchestration_message(
+                source.id,
+                body.data.get("message"),
+                context=context,
+                options=body.data,
+                target_id=session_id,
+            )
+            if peer_retry_ids is not None and (stable_id := body.data.get("stable_id")):
+                peer_retry_ids.append(stable_id)
         native_shell_authorized = False
         if (
             body.type == "message"
@@ -2764,6 +2805,8 @@ def register_events_routes(
                 )
             # Identity is needed for deferred authorization; a saved task stays
             # accepted after later sharing.
+            if peer_retry_ids is not None:
+                peer_retry_ids.clear()
             saved = await startup.enqueue(
                 session_id,
                 body,
@@ -2775,6 +2818,13 @@ def register_events_routes(
                 factory_source_session_id=factory_source_session_id,
                 factory_connection_delivery=connection_delivery,
             )
+            if peer_message and saved.deduplicated:
+                return {
+                    "queued": True,
+                    "deduplicated": True,
+                    "item_id": saved.id,
+                    "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
+                }
             await startup.deliver_pending(request.app, session_id, current)
             return {
                 "queued": True,
@@ -5471,11 +5521,15 @@ def register_events_routes(
                 pending_background_title.schedule(expected_seed_title=conv.title)
             activity.attributes["outcome"] = "accepted"
             return {"queued": True, "item_id": item_id}
-        if forwarding_cap is not None:
+        if forwarding_cap is not None or (
+            peer_message and startup is not None and await native_terminal(conv)
+        ):
             if startup is None:
                 raise OmnigentError(
                     "The forwarded input's cap cannot be saved", code=ErrorCode.FORBIDDEN
                 )
+            if peer_retry_ids is not None:
+                peer_retry_ids.clear()
             saved = await startup.enqueue(
                 session_id,
                 body,
@@ -5486,14 +5540,22 @@ def register_events_routes(
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
                 factory_connection_delivery=connection_delivery,
+                track_startup_state=STARTUP_LABEL in conv.labels
+                or not await native_terminal(conv),
             )
             if noted_forward is not None:
                 from omnigent.factory.session_messaging import note_forward
 
                 await asyncio.to_thread(note_forward, request.app.state.factory, noted_forward)
-            await startup.deliver_pending(request.app, session_id, conv)
+            if not saved.deduplicated:
+                if peer_message and await native_terminal(conv):
+                    # Keep immediate native dispatch while saving its retry identity first.
+                    await startup.deliver_item(request.app, session_id, saved)
+                else:
+                    await startup.deliver_pending(request.app, session_id, conv)
             return {
                 "queued": True,
+                **({"deduplicated": True} if saved.deduplicated else {}),
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
         runner_created_by = _has_runner_created_by_authority(request, conv)
@@ -5511,6 +5573,8 @@ def register_events_routes(
             from omnigent.server.child_questions import require_child_question_wake
 
             require_child_question_wake(session_id, body.question_wake)
+        if peer_retry_ids is not None:
+            peer_retry_ids.clear()
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
@@ -5553,6 +5617,8 @@ def register_events_routes(
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)
         response: dict[str, Any] = {"queued": True}
+        if dispatch.deduplicated:
+            response["deduplicated"] = True
         if dispatch.item_id is not None:
             response["item_id"] = dispatch.item_id
         # Native-terminal web message: hand back the pending-input id. It

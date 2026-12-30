@@ -1,5 +1,6 @@
 """Owner-authorized orchestration with same-project Factory peer messaging."""
 
+import json
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -433,7 +434,12 @@ def require_orchestration_source(
 
 
 def orchestration_message(
-    source_id: str, message: object, *, context: str | None = None
+    source_id: str,
+    message: object,
+    *,
+    context: str | None = None,
+    options: dict[str, Any] | None = None,
+    target_id: str | None = None,
 ) -> SessionStartupInput:
     """Build a text-only task with a display label, not proof of message origin."""
     if (
@@ -445,6 +451,32 @@ def orchestration_message(
             f"Provide a message of 1–{SESSION_MESSAGE_MAX_CHARS} characters",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.entities.conversation import PeerMessageMetadata, peer_message_id
+    from omnigent.tools.builtins.session_message import PeerMessageOptions
+
+    try:
+        envelope = PeerMessageOptions.model_validate(options or {})
+    except ValueError as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+    metadata = PeerMessageMetadata(
+        source_session_id=source_id,
+        correlation_id=envelope.correlation_id,
+        reply_to=envelope.reply_to,
+        hop_count=envelope.hop_count,
+    ).model_dump(exclude_none=True)
+    tags = "".join(
+        f" {name}={json.dumps(value)}"
+        for name, value in (
+            ("correlation_id", envelope.correlation_id),
+            ("reply_to", envelope.reply_to),
+        )
+        if value is not None
+    )
+    stable = (
+        {"stable_id": peer_message_id(target_id, source_id, envelope.idempotency_key)}
+        if target_id is not None and envelope.idempotency_key is not None
+        else {}
+    )
     if context is not None:
         from omnigent.factory.session_messaging import forwarded_message
 
@@ -453,8 +485,13 @@ def orchestration_message(
         type="message",
         data={
             "role": "user",
+            **stable,
+            "peer_message": metadata,
             "content": [
-                {"type": "input_text", "text": f"[Message from session {source_id}]\n{message}"}
+                {
+                    "type": "input_text",
+                    "text": f"[Message from session {source_id}{tags}]\n{message}",
+                }
             ],
         },
     )

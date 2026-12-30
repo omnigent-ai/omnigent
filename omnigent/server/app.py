@@ -503,6 +503,7 @@ class ServerInfoResponse(BaseModel):
     # Longest session message this server delivers; older servers omit it and
     # deliver at most 8,000 characters.
     session_message_max_chars: int = SESSION_MESSAGE_MAX_CHARS
+    peer_message_idempotency: bool = False
     # Scheduled permissions use the selected native harness's vocabulary.
     scheduled_task_harness_settings: bool = True
     # Session creates accept ``permission_mode``; older servers ignore it.
@@ -5786,6 +5787,7 @@ def create_app(
                 "factory_ticket_events_newest_first": app.state.factory is not None
                 and app.state.feature_flags.may_be_enabled(Feature.FACTORY),
                 "durable_initial_input": startup_inputs is not None,
+                "peer_message_idempotency": factory_inputs is not None,
                 "user_directory_available": app.state.user_directory_available,
                 "sharing_settings_editable": sharing_settings_editable(app.state),
                 "ticket_activity_push": (
