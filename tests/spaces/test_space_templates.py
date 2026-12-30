@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -954,26 +955,23 @@ def test_listing_templates_repairs_one_whose_settings_name_someone_else(spaces: 
     assert named() == person(1)
 
 
-@pytest.mark.parametrize("failure", ["write fails", "lock busy"])
-def test_a_template_list_whose_owner_repair_fails_is_retried_not_short(
-    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, failure: str
-) -> None:
+@contextlib.contextmanager
+def _failing_repairs(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, space_id: str, failure: str
+) -> Iterator[None]:
+    """Inside, a repair of the space's settings can't be made: with ``"write fails"`` the
+    filesystem refuses every commit of settings, with ``"lock busy"`` another thread holds
+    the space's lifecycle lock, as another request would."""
     import threading
 
-    from omnigent.stores.space_store import Busy
-
-    app = publish_template(spaces)
-    named = _name_another_owner(spaces, app)
     held, release = threading.Event(), threading.Event()
 
     def hold() -> None:
-        # Another request holds the space while the list runs.
-        with spaces.store.space_files(app["id"]).exclusive("lifecycle"):
+        with spaces.store.space_files(space_id).exclusive("lifecycle"):
             held.set()
             release.wait(timeout=10)
 
     def refuse_settings_commit(real):  # type: ignore[no-untyped-def]
-        # The filesystem refuses the repair's commit of the settings.
         def commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
             if "/settings/current/" in posix_path(target):
                 raise OSError(5, "Input/output error")
@@ -990,13 +988,25 @@ def test_a_template_list_whose_owner_repair_fails_is_retried_not_short(
             holder.start()
             assert held.wait(timeout=10)
         try:
-            # A failed page to retry, not one that leaves the owner's template out.
-            with pytest.raises(Busy):
-                spaces.service(1).templates()
+            yield
         finally:
             release.set()
             if holder.is_alive():
                 holder.join()
+
+
+@pytest.mark.parametrize("failure", ["write fails", "lock busy"])
+def test_a_template_list_whose_owner_repair_fails_is_retried_not_short(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from omnigent.stores.space_store import Busy
+
+    app = publish_template(spaces)
+    named = _name_another_owner(spaces, app)
+    with _failing_repairs(spaces, monkeypatch, app["id"], failure):
+        # A failed page to retry, not one that leaves the owner's template out.
+        with pytest.raises(Busy):
+            spaces.service(1).templates()
     assert named() == person(3)
     items = spaces.service(1).templates()["items"]
     assert [item["template_id"] for item in items] == [app["template_id"]]
@@ -1004,48 +1014,22 @@ def test_a_template_list_whose_owner_repair_fails_is_retried_not_short(
 
 
 @pytest.mark.parametrize("failure", ["write fails", "lock busy"])
-@pytest.mark.parametrize("other", ["ordinary space", "unpublished template"])
+@pytest.mark.parametrize("other", ["published ordinary space", "unpublished template"])
 def test_a_failed_repair_of_a_space_not_on_the_list_leaves_the_template_list(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch, failure: str, other: str
 ) -> None:
-    import threading
-
     app = publish_template(spaces)
-    ordinary = spaces.service(1).create(
-        "Synthetic notes", as_template=other == "unpublished template"
-    )
-    named = _name_another_owner(spaces, ordinary)
-    held, release = threading.Event(), threading.Event()
-
-    def hold() -> None:
-        with spaces.store.space_files(ordinary["id"]).exclusive("lifecycle"):
-            held.set()
-            release.wait(timeout=10)
-
-    def refuse_settings_commit(real):  # type: ignore[no-untyped-def]
-        def commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
-            if "/settings/current/" in posix_path(target):
-                raise OSError(5, "Input/output error")
-            return real(source, target, *args, **kwargs)
-
-        return commit
-
-    holder = threading.Thread(target=hold)
-    with monkeypatch.context() as broken:
-        if failure == "write fails":
-            broken.setattr(os, "replace", refuse_settings_commit(os.replace))
-            broken.setattr(os, "link", refuse_settings_commit(os.link))
-        else:
-            holder.start()
-            assert held.wait(timeout=10)
-        try:
-            # The other space's repair can wait: it isn't on the list, so the list doesn't
-            # fail for it.
-            items = spaces.service(1).templates()["items"]
-        finally:
-            release.set()
-            if holder.is_alive():
-                holder.join()
+    owner = spaces.service(1)
+    space = owner.create("Synthetic notes", as_template=other == "unpublished template")
+    if other == "published ordinary space":
+        # Published, so only its mode keeps it off the list.
+        owner.publish(
+            space["id"], {"revision_id": revision(owner, space)["id"], "if_version": None}
+        )
+    named = _name_another_owner(spaces, space)
+    with _failing_repairs(spaces, monkeypatch, space["id"], failure):
+        # It isn't on the list, so its repair can wait and the list doesn't fail for it.
+        items = spaces.service(1).templates()["items"]
     assert [item["template_id"] for item in items] == [app["template_id"]]
     assert named() == person(3)
 
