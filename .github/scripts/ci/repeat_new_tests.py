@@ -70,7 +70,7 @@ def run_once(tests: list[str], log: Path, deadline: float) -> int:
     with log.open("w") as output, contextlib.suppress(subprocess.TimeoutExpired):
         return subprocess.run(
             command,
-            env={**os.environ, "COLUMNS": "400"},
+            env={**os.environ, "COLUMNS": "400", "PYTEST_XDIST_WORKER": log.stem},
             stdout=output,
             stderr=output,
             timeout=remaining,
@@ -87,7 +87,7 @@ def main() -> None:
     deadline = time.monotonic() + BUDGET_SECONDS
     ran, failed, reasons = Counter(), Counter(), {}
     with tempfile.TemporaryDirectory() as directory:
-        logs = [Path(directory, f"{run}.log") for run in range(RUNS)]
+        logs = [Path(directory, f"gw{run}.log") for run in range(RUNS)]
         with ThreadPoolExecutor(PARALLEL_RUNS) as pool:
             runs = []
             for run, log in enumerate(logs):

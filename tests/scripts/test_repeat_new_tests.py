@@ -43,6 +43,7 @@ class TestAdded:
         marker.unlink()
 
     def test_crash(self):
+        Path(os.environ["PYTEST_XDIST_WORKER"]).touch()
         crash = Path("crash")
         if crash.exists():
             os._exit(3)
@@ -71,9 +72,11 @@ def test_warns_about_new_tests_that_fail_when_repeated(
 
     script.main()
 
-    output = [line for line in capsys.readouterr().out.splitlines() if "::warning" in line]
+    assert sorted(path.name for path in tmp_path.glob("gw*")) == ["gw0", "gw1", "gw2"]
+    output = capsys.readouterr().out.splitlines()
+    assert "Repeated 4 tests 1-3 times." in output
     path = "tests/unit/test_sample.py"
-    assert output == [
+    assert [line for line in output if "::warning" in line] == [
         "::warning title=Repeat stopped early::pytest exited with code 3",
         "::warning title=Repeat stopped early::pytest exited with code 3",
         f"::warning file={path},line=22,title=Possibly flaky test::"
