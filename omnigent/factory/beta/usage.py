@@ -10,6 +10,7 @@ import contextvars
 import hashlib
 import logging
 import queue
+import re
 import threading
 import time
 from collections import Counter
@@ -41,6 +42,7 @@ EVENT_PROPERTIES: dict[str, frozenset[str]] = {
     "role.updated": frozenset({"fields"}),
     "role.deleted": frozenset(),
     "turn.ended": frozenset({"status"}),
+    "pr.merged": frozenset({"pr_key", "merged_at"}),
 }
 ROLE_FIELDS = frozenset({"name", "instructions", "agent_id", "model", "effort", "scope"})
 TICKET_CHANGES = frozenset({"stage", "labels", "title", "description", "related", "priority"})
@@ -141,8 +143,13 @@ def clean_properties(name: str, props: dict[str, Any] | None) -> dict[str, Any]:
             allowed = ROLE_FIELDS if key == "fields" else TICKET_CHANGES
             fields = sorted({item for item in value if isinstance(item, str) and item in allowed})
             result[key] = fields
-        elif (isinstance(value, str) and value in PROPERTY_VALUES.get(key, ())) or (
-            key == "status" and isinstance(value, str) and value in TURN_STATUSES
+        elif (
+            (isinstance(value, str) and value in PROPERTY_VALUES.get(key, ()))
+            or (key == "status" and isinstance(value, str) and value in TURN_STATUSES)
+            or (
+                key == "pr_key" and isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value)
+            )
+            or (key == "merged_at" and type(value) is int and value >= 0)
         ):
             result[key] = value
     return result
@@ -228,6 +235,27 @@ def record_turn_end(runtime: FactoryRuntime, event: SessionTurnEnd) -> None:
         props={"status": event.status},
         event_id=event_id,
         created_at=created_at,
+    )
+
+
+def record_pr_merged(
+    runtime: FactoryRuntime, *, project_id: str, ticket_id: str, url: str, merged_at: int
+) -> None:
+    """Record a ticket's merged PR once per project, keyed by the PR and its merge time."""
+    from omnigent.factory.beta.pr_metrics import pr_key
+
+    try:
+        key = pr_key(url)
+    except (BetaStoreError, UnicodeError):
+        return
+    digest = hashlib.sha256(f"pr.merged:{key}".encode()).hexdigest()[:20]
+    runtime.record_usage(
+        "pr.merged",
+        project_id=project_id,
+        subject_id=ticket_id,
+        props={"pr_key": key, "merged_at": merged_at},
+        event_id=f"{merged_at * 1000:012x}{digest}",
+        created_at=merged_at,
     )
 
 

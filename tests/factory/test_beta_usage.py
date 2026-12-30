@@ -339,6 +339,8 @@ def test_role_writes_count_once_and_keep_only_field_names(
         ("ticket.approved", {"action": "private action", "kind": "private kind"}, {}),
         ("ticket.commented", {"audience": "private comment"}, {}),
         ("ticket.updated", {"outcome": "private outcome"}, {}),
+        ("pr.merged", {"pr_key": "b" * 32, "merged_at": 1}, {"pr_key": "b" * 32, "merged_at": 1}),
+        ("pr.merged", {"pr_key": "private branch", "merged_at": True}, {}),
     ],
 )
 def test_usage_and_debug_mirror_share_the_text_allowlist(

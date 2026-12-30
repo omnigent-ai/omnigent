@@ -27,6 +27,8 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import background, board_scan, ticket_store, tickets
 from omnigent.factory.assignees import Roles
+from omnigent.factory.beta.pr_metrics import pr_key
+from omnigent.factory.beta.store import day_of
 from omnigent.factory.board_scan import (
     MERGE_CHECKS_PER_TICK,
     SYSTEM_ACTOR,
@@ -1774,6 +1776,8 @@ class _GitHub:
         self.clock = clock or FakeClock()
         self.pull_reads: Counter[int] = Counter()
         self.anonymous_reads = 0
+        # Like GitHub, a PR's merge time doesn't change once it's first read.
+        self.merged_at: dict[int, float] = {}
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         parts = request.url.path.strip("/").split("/")
@@ -1796,7 +1800,9 @@ class _GitHub:
             )
         age = 3 * 86400 if state == "merged-long-ago" else 60 if "merged" in state else None
         merged_at = (
-            datetime.fromtimestamp(self.clock() - age, UTC).isoformat()
+            datetime.fromtimestamp(
+                self.merged_at.setdefault(number, self.clock() - age), UTC
+            ).isoformat()
             if age is not None
             else None
         )
@@ -1812,6 +1818,17 @@ class _GitHub:
                 **_VISIBILITY.get(state, {"base": {"repo": {"private": False}}}),
             },
         )
+
+
+def _counted_merges(board: _Board, project) -> list[tuple[str | None, str]]:
+    """The ``pr.merged`` usage events: each one's ticket and PR key."""
+    today = day_of(time.time())
+    page = board.factory.beta.read_events(project.id, "usage", first_day=today - 7, last_day=today)
+    return sorted(
+        (event.payload["subject_id"], event.payload["props"]["pr_key"])
+        for event in page.items
+        if event.payload["name"] == "pr.merged"
+    )
 
 
 @pytest.fixture
@@ -1868,6 +1885,7 @@ async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(
 ):
     """External merges settle only their merge asks, atomically with a durable, deduped wake."""
     board, clock = scan_board
+    clock.now = time.time()  # Usage keeps only recent days.
     project = board.project()
     if sign_off:
         project = board.factory.settings.update(
@@ -1941,6 +1959,8 @@ async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(
     events = board.factory.tickets.list_events(project.id, ticket["id"]).items
     assert sum(event.kind == "ask" for event in events) == 1
     assert fake.pull_reads == {number: 2}  # One existing read per scanner instance.
+    # The restarted scanner reads the merge again; its stable event id keeps one event.
+    assert _counted_merges(board, project) == [(ticket["id"], pr_key(url))]
 
 
 @pytest.mark.asyncio
@@ -1973,6 +1993,7 @@ async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(
 )
 async def test_only_a_merged_link_sends_a_reminder(scan_board, github, states, reminded):
     board, clock = scan_board
+    clock.now = time.time()  # Usage keeps only recent days.
     project = board.project()
     role = board.role(project, "Engineer")
     ticket = _in_review(board, project, role, list(states))
@@ -1981,6 +2002,11 @@ async def test_only_a_merged_link_sends_a_reminder(scan_board, github, states, r
     await board.worker._board_scan.maybe_scan(leased=False)
     texts = [event.payload["text"] for event in _reminders(board, project, ticket)]
     assert [n for n in states if any(_PR.format(n) in text for text in texts)] == reminded
+    # Usage counts every public merge, even one too old to remind about.
+    public_merges = [n for n, state in states.items() if state in ("merged", "merged-long-ago")]
+    assert _counted_merges(board, project) == sorted(
+        (ticket["id"], pr_key(_PR.format(n))) for n in public_merges
+    )
     assert fake.anonymous_reads == 0  # A PR the owner can't see isn't retried publicly.
     stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
     assert stored is not None and stored.stage_id == "review"
