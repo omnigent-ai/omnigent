@@ -123,7 +123,7 @@ class AutomationFailure:
     scheduled_at: int
     finished_at: int | None
     error_code: str | None
-    # The agent's one-line reason, only for a failure the agent reported.
+    # The run's own text, only for a failure its agent reported or that paused the automation.
     reason: str | None = None
 
 
