@@ -45,12 +45,18 @@ from omnigent.inner._subprocess_lifecycle import (
 from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.runner.policy_proxy import _ASK_GATE_DELIVERY_TIMEOUT
+from omnigent.runner.subagent_work import (
+    _WAKE_POST_TRANSIENT_4XX,
+    DEFERRED_WAKE_ORIGIN,
+    WakeOutcome,
+    wake_response_not_run,
+)
 from omnigent.tools.builtins.watch import (
     MAX_WATCH_OUTPUT_CHARS,
     WatchConfig,
     validate_watch_set_args,
 )
-from omnigent.util.http_retry import wait_out_rate_limits
+from omnigent.util.http_retry import retry_unaccepted, wait_out_rate_limits
 
 _logger = logging.getLogger(__name__)
 
@@ -482,29 +488,48 @@ async def _post_watch_wake(
     event: str,
     note: str | None,
     metadata_lines: list[str] | None = None,
-) -> None:
-    """Post a metadata-only hidden wake notice into the watched session (best-effort)."""
-    lines = [f"[System: watch {watch_id} {event}]"]
+    label: str = "watch",
+    stable_id: str | None = None,
+    created_by: str | None = None,
+) -> WakeOutcome:
+    """Post a hidden notice. A typed wait supplies a stable ID so it can retry."""
+    lines = [f"[System: {label} {watch_id} {event}]"]
     if note:
         lines.append(f"note: {note!r}")
     if metadata_lines:
         lines.extend(metadata_lines)
-    wake = {
+    wake: dict[str, Any] = {
         "type": "message",
+        **({"created_by": created_by} if created_by else {}),
         "data": {
+            **({"origin": DEFERRED_WAKE_ORIGIN} if created_by else {}),
+            **({"stable_id": stable_id} if stable_id else {}),
             "role": "user",
             "is_meta": True,
             "content": [{"type": "input_text", "text": "\n".join(lines)}],
         },
     }
     url = f"/v1/sessions/{conversation_id}/events"
-    try:
-        resp = await wait_out_rate_limits(
-            lambda wake=wake: server_client.post(
-                url, json=wake, timeout=_ASK_GATE_DELIVERY_TIMEOUT
-            ),
-            budget_s=_WATCH_WAKE_RATE_LIMIT_BUDGET_S,
+
+    async def send() -> httpx.Response:
+        return await server_client.post(url, json=wake, timeout=_ASK_GATE_DELIVERY_TIMEOUT)
+
+    def retryable(exc: httpx.HTTPError) -> bool:
+        return (
+            not isinstance(exc, httpx.HTTPStatusError)
+            or not exc.response.is_client_error
+            or exc.response.status_code in _WAKE_POST_TRANSIENT_4XX
         )
+
+    async def accepted(_remaining: float) -> httpx.Response:
+        response = await send()
+        return response.raise_for_status()
+
+    try:
+        if stable_id:
+            resp = await retry_unaccepted(accepted, budget=600, retryable=retryable)
+            return WakeOutcome.NOT_RUN if wake_response_not_run(resp) else WakeOutcome.DELIVERED
+        resp = await wait_out_rate_limits(send, budget_s=_WATCH_WAKE_RATE_LIMIT_BUDGET_S)
         if resp.status_code == 429:
             _logger.error(
                 "Watch %s %s, but %s stayed rate limited past the retry budget",
@@ -513,9 +538,10 @@ async def _post_watch_wake(
                 conversation_id,
                 extra={"session_id": conversation_id, "watch_id": watch_id},
             )
-            return
+            return WakeOutcome.FAILED
         resp.raise_for_status()
-    except (TimeoutError, httpx.HTTPError, ValueError):
+        return WakeOutcome.DELIVERED
+    except (TimeoutError, httpx.HTTPError, ValueError) as exc:
         _logger.warning(
             "Watch %s wake persist failed for %s",
             watch_id,
@@ -523,6 +549,9 @@ async def _post_watch_wake(
             exc_info=True,
             extra={"session_id": conversation_id, "watch_id": watch_id},
         )
+        if isinstance(exc, httpx.HTTPStatusError) and not retryable(exc):
+            return WakeOutcome.NOT_RUN
+        return WakeOutcome.FAILED
 
 
 async def _notify_expired(

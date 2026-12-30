@@ -60,6 +60,7 @@ from omnigent.tools.builtins import (
     SysTriggerSubscriptionUpdateTool,
     SysUserInboxListTool,
     SysUserInboxPostTool,
+    SysWaitSetTool,
     SysWatchCancelTool,
     SysWatchSetTool,
     UpdateCommentTool,
@@ -363,9 +364,14 @@ class ToolManager:
         """
         if not self._spec.timers:
             return
-        tools: list[Tool] = [SysTimerSetTool(), SysTimerCancelTool()]
+        tools: list[Tool] = [
+            SysTimerSetTool(),
+            SysTimerCancelTool(),
+            SysWaitSetTool(),
+            SysWatchCancelTool(),
+        ]
         if self._spec.async_enabled:
-            tools.extend((SysWatchSetTool(), SysWatchCancelTool()))
+            tools.append(SysWatchSetTool())
         for tool in tools:
             if tool.name() in self._tools:
                 raise ValueError(

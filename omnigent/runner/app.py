@@ -146,6 +146,7 @@ from omnigent.runner.journal_tools import (
     cancel_session_questions,
     invalidate_server_features,
     server_orchestrator_skills_enabled,
+    server_waits_enabled,
     server_workflows_enabled,
 )
 from omnigent.runner.launch_failure import (
@@ -7351,6 +7352,7 @@ def create_runner_app(
         )
 
         workflows_enabled = await server_workflows_enabled(server_client)
+        waits_enabled = await server_waits_enabled(server_client)
 
         try:
             spec_entry = (
@@ -7369,6 +7371,7 @@ def create_runner_app(
             if (
                 binding is not None
                 and binding.workflows_enabled == workflows_enabled
+                and binding.waits_enabled == waits_enabled
                 and binding.child_questions_available == child_questions_stamp()
                 and (memory_suppressed is None or binding.memory_suppressed == memory_suppressed)
             ):
@@ -7415,6 +7418,7 @@ def create_runner_app(
             current is not None
             and current.spec_entry is spec_entry
             and current.workflows_enabled == workflows_enabled
+            and current.waits_enabled == waits_enabled
             and current.routing_available == routing_stamp()
             and current.child_questions_available == child_questions_stamp()
             and current.host_chrome == host_chrome
@@ -7441,6 +7445,7 @@ def create_runner_app(
             current is not None
             and current.spec_entry is spec_entry
             and current.workflows_enabled == workflows_enabled
+            and current.waits_enabled == waits_enabled
             and current.routing_available == routing_stamp()
             and current.child_questions_available == child_questions_stamp()
             and current.host_chrome == host_chrome
@@ -7451,7 +7456,7 @@ def create_runner_app(
 
         from omnigent.runner.tool_dispatch import (
             build_native_relay_tool_schemas,
-            filter_workflow_tool_schemas,
+            filter_session_tool_schemas,
         )
         from omnigent.spec.types import MEMORY_TOOL_NAMES
 
@@ -7468,9 +7473,10 @@ def create_runner_app(
                 relay_spec = with_authored_memory_tools(relay_spec)
         relay_routing = routing_stamp()
         relay_child_questions = child_questions_stamp()
-        relay_schemas: list[_JsonObject] = filter_workflow_tool_schemas(
+        relay_schemas: list[_JsonObject] = filter_session_tool_schemas(
             build_native_relay_tool_schemas(relay_spec),
-            enabled=workflows_enabled,
+            workflows=workflows_enabled,
+            waits=waits_enabled,
         )
         from omnigent.tools.browser_agent_tools import filter_native_relay_browser_tools
 
@@ -7500,6 +7506,7 @@ def create_runner_app(
                 current is not None
                 and current.spec_entry is spec_entry
                 and current.workflows_enabled == workflows_enabled
+                and current.waits_enabled == waits_enabled
                 and current.routing_available == routing_stamp()
                 and current.child_questions_available == child_questions_stamp()
                 and current.host_chrome == host_chrome
@@ -7682,6 +7689,7 @@ def create_runner_app(
             spec_entry=spec_entry,
             bridge_dir=bridge_dir,
             workflows_enabled=workflows_enabled,
+            waits_enabled=waits_enabled,
             memory_suppressed=memory_suppressed,
             routing_available=relay_routing,
             child_questions_available=relay_child_questions,
@@ -8215,11 +8223,12 @@ def create_runner_app(
                         extra={"session_id": conv},
                     )
 
-        from omnigent.runner.tool_dispatch import filter_workflow_tool_schemas
+        from omnigent.runner.tool_dispatch import filter_session_tool_schemas
 
-        _spec_tools = filter_workflow_tool_schemas(
+        _spec_tools = filter_session_tool_schemas(
             _session_tool_schemas.get(conv) or [],
-            enabled=await server_workflows_enabled(server_client),
+            workflows=await server_workflows_enabled(server_client),
+            waits=await server_waits_enabled(server_client),
         )
         from omnigent.runner.tool_dispatch import shape_turn_browser_tools
 

@@ -171,6 +171,7 @@ class _CommentRelayBinding:
     relay: ClaudeNativeToolRelay
     spec_entry: _SpecEntry | None
     bridge_dir: Path
+    waits_enabled: bool = False
     workflows_enabled: bool = False
     routing_available: bool = False
     child_questions_available: bool = False

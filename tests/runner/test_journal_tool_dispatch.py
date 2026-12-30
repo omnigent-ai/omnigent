@@ -25,13 +25,14 @@ from omnigent.runner.journal_tools import (
     record_server_features,
     server_features_all_on,
     server_session_triggers_enabled,
+    server_waits_enabled,
     server_workflows_enabled,
 )
 from omnigent.runner.tool_dispatch import (
     _ALL_LOCAL_TOOLS,
     _NATIVE_RELAY_BUILTIN_TOOLS,
     build_native_relay_tool_schemas,
-    filter_workflow_tool_schemas,
+    filter_session_tool_schemas,
 )
 from omnigent.runtime import pending_elicitations
 from omnigent.spec.parser import parse_tool_groups
@@ -93,7 +94,7 @@ def _client(handler) -> httpx.AsyncClient:
         ({"workflows": True}, False),
         ({"features": {"workflows": False}}, False),
         ({"features": {"workflows": "true"}}, False),
-        ({"features": {"workflows": True}}, True),
+        ({"features": {"workflows": True, "session_waits": True}}, True),
     ],
 )
 @pytest.mark.parametrize("native", [False, True])
@@ -112,12 +113,15 @@ async def test_workflow_tool_advertisement_follows_the_server_not_the_host(
         return httpx.Response(200, json=info)
 
     async with _client(respond) as client:
-        visible = filter_workflow_tool_schemas(
-            schemas, enabled=await server_workflows_enabled(client)
+        visible = filter_session_tool_schemas(
+            schemas,
+            workflows=await server_workflows_enabled(client),
+            waits=await server_waits_enabled(client),
         )
         assert await server_workflows_enabled(client) is enabled
         assert len(requests) == 1
     names = {schema["name"] if native else schema["function"]["name"] for schema in visible}
+    assert ("sys_wait_set" in names) is enabled
     assert names & JOURNAL_TOOL_NAMES == (JOURNAL_TOOL_NAMES if enabled else set())
     assert "sys_scheduled_task_create" in names
     assert "sys_session_list" in names

@@ -378,7 +378,7 @@ class SysWatchCancelTool(Tool):
                         "watch_id": {
                             "type": "string",
                             "description": (
-                                "The watch_id returned by sys_watch_set, e.g. 'watch_a1b2c3d4...'."
+                                "The watch_id returned by sys_watch_set or sys_wait_set."
                             ),
                         },
                     },

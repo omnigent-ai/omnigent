@@ -462,7 +462,7 @@ def _workspace_info(root: str, resolution: ProviderResolution | None = None) -> 
     return with_offered_capabilities(info, facet, resolution.remote_host)
 
 
-def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
+def read_pull_request(root: str, reference: PullRequestRef) -> dict[str, Any]:
     """Info for one tracked PR, or the unsupported payload when its provider has no facet."""
     try:
         facet = _facet(reference.provider)
@@ -759,12 +759,12 @@ def pr_info(
     discovered: list[dict[str, Any]] = []
     if not resolutions:
         assert reference is not None
-        info = _reference_info(root, reference)
+        info = read_pull_request(root, reference)
     elif reference is not None:
         pending = [
             (value, _background_discovery(root, session_id, value)) for value in resolutions
         ]
-        info = _reference_info(root, reference)
+        info = read_pull_request(root, reference)
         # Collect quick results; slow forges will appear on a subsequent poll.
         deadline = time.monotonic() + 0.1
         for resolution, future in pending:

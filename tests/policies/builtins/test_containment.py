@@ -40,6 +40,11 @@ _OTHER_SESSION = "9a8b7c6d5e4f40302010a0b0c0d0e0f0"
         ("sys_scheduled_task_update", {"scheduled_task_id": "t1"}, "allow_scheduled_task_changes"),
         ("sys_scheduled_task_delete", {"scheduled_task_id": "t1"}, "allow_scheduled_task_changes"),
         ("sys_reminder_set", {"message": "later"}, "allow_scheduled_task_changes"),
+        (
+            "sys_wait_set",
+            {"pull_request": "https://github.com/acme/app/pull/7"},
+            "allow_scheduled_task_changes",
+        ),
         ("sys_timer_set", {"seconds": 60, "repeat": True}, "allow_scheduled_task_changes"),
         ("mcp__omnigent__sys_timer_set", {"seconds": 60}, "allow_scheduled_task_changes"),
         (
