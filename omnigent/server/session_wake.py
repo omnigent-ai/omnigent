@@ -64,16 +64,19 @@ def start_held_turn_wake(
     runner_router: Any,
     *,
     failure_message: str,
+    person_authored: bool = False,
 ) -> asyncio.Task[SessionWakeOutcome] | None:
     """Space held-turn wake starts without changing ordinary wakes or failure backoff.
 
     Only a scheduled task records a start; skipped attempts never extend the gap.
+    A turn a person wrote starts like an ordinary wake but still records its start.
     """
     from omnigent.server.managed_hosts import UNATTENDED_RELAUNCH_BACKOFF_BASE_S
 
     now = wake_clock()
     previous = _held_turn_wake_started_at.get(conv.id)
-    if previous is not None and now - previous < UNATTENDED_RELAUNCH_BACKOFF_BASE_S:
+    gapped = previous is not None and now - previous < UNATTENDED_RELAUNCH_BACKOFF_BASE_S
+    if gapped and not person_authored:
         return None
     task = start_session_wake(
         conv, app_state, conversation_store, runner_router, failure_message=failure_message

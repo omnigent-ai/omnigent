@@ -521,6 +521,7 @@ class InProcessTurnDelivery:
                 label_keys=label_keys,
                 delivery_claim=request.delivery_claim,
                 factory_delivery=True,
+                person_authored=request.person_authored,
             )
         except FactoryDeliveryCollision:
             return True

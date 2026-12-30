@@ -216,6 +216,7 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                     label_keys=label_keys,
                     delivery_claim=body.delivery_claim,
                     factory_delivery=True,
+                    person_authored=body.person_authored,
                 )
             except FactoryDeliveryDeferred as exc:
                 return _error(

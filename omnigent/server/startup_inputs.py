@@ -515,6 +515,7 @@ async def deliver_turn(
     label_keys: tuple[str, ...] | None = None,
     delivery_claim: DeliveryClaim | None = None,
     factory_delivery: bool = False,
+    person_authored: bool = False,
 ) -> bool | None:
     """Accept a turn, preserving the delivered/saved, drop and retry results."""
     result = await deliver_turn_result(
@@ -528,11 +529,14 @@ async def deliver_turn(
         label_keys=label_keys,
         delivery_claim=delivery_claim,
         factory_delivery=factory_delivery,
+        person_authored=person_authored,
     )
     return True if isinstance(result, str) else result
 
 
-def _wake_held_turn(app: Any, inputs: ManagedStartupInputs, conv: Conversation) -> None:
+def _wake_held_turn(
+    app: Any, inputs: ManagedStartupInputs, conv: Conversation, *, person_authored: bool = False
+) -> None:
     """Start a held turn's wake with a minimum gap between attempts for its session."""
     start_held_turn_wake(
         conv,
@@ -540,6 +544,7 @@ def _wake_held_turn(app: Any, inputs: ManagedStartupInputs, conv: Conversation) 
         inputs.conversations,
         getattr(app.state, "runner_router", None),
         failure_message="Could not start session %s on a wake",
+        person_authored=person_authored,
     )
 
 
@@ -562,6 +567,7 @@ async def deliver_turn_result(
     label_keys: tuple[str, ...] | None = None,
     delivery_claim: DeliveryClaim | None = None,
     factory_delivery: bool = False,
+    person_authored: bool = False,
 ) -> Literal["delivering", "saved", False] | None:
     """Save *text* as the session's next user turn and start delivering it.
 
@@ -569,6 +575,8 @@ async def deliver_turn_result(
     sharding are enabled. A retry with the same *stable_id*, 32 lowercase hex
     characters, finds the saved turn instead of adding another.
 
+    :param person_authored: Whether a person wrote *text*; its first held save then
+        wakes the host without waiting out the held-turn gap, while its retries wait.
     :returns: The accepted state, False to drop, or None to retry later.
     """
     factory_delivery = factory_delivery and _feature_enabled(app, Feature.FACTORY_DIGEST_WRITES)
@@ -675,9 +683,11 @@ async def deliver_turn_result(
         # Legacy callers retry by id, including after their text or author changed.
         if await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id) is None:
             return None
+        # Another delivery saved this turn, so its wake keeps the held-turn gap.
+        person_authored = False
     if held:
         # Pending until the saved turn is delivered: the retry returns "delivering" then.
-        _wake_held_turn(app, inputs, conv)
+        _wake_held_turn(app, inputs, conv, person_authored=person_authored)
         return None
     if not local:
         return "saved"

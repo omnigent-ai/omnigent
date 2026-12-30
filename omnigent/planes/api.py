@@ -162,6 +162,7 @@ class TurnDeliveryRequest(BaseModel):
     automatic: str | None = None
     label_keys: tuple[str, ...] | None = None
     delivery_claim: DeliveryClaim | None = None
+    person_authored: bool = Field(default=False, exclude_if=lambda value: value is False)
 
 
 class TurnDeliveryReply(BaseModel):
