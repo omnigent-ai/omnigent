@@ -1,4 +1,12 @@
-import { type KeyboardEvent, type ReactNode, useLayoutEffect, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  type ReactNode,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import * as Slider from "radix-ui/slider";
 import { ChevronRightIcon } from "lucide-react";
 import {
   DropdownMenuCheckboxItem,
@@ -42,6 +50,10 @@ export interface ComposerConfigSection {
   // Rendered between the header and the choices, e.g. a provider label or a
   // loading/empty note. Page-local because it varies per surface.
   leading?: ReactNode;
+  unselectedLabel?: string;
+  control?: "effort-slider";
+  // Independent switches below the choices, such as Fusion's Fast mode.
+  toggles?: ComposerConfigChoice[];
   choices: ComposerConfigChoice[];
 }
 
@@ -63,6 +75,116 @@ function ConfigChoices({ choices }: { choices: readonly ComposerConfigChoice[] }
           {choice.label}
         </DropdownMenuCheckboxItem>
       ))}
+    </>
+  );
+}
+
+/** Preview a drag locally; a session effort change is sent once, on release. */
+function EffortSlider({ section }: { section: ComposerConfigSection }) {
+  const { choices, header, unselectedLabel = "Default" } = section;
+  const labelId = useId();
+  const [preview, setPreview] = useState<number | null>(null);
+  const drag = useRef<number | null>(null);
+  const selected = choices.findIndex((choice) => choice.checked);
+  const index = preview ?? selected;
+  const value = choices[index]?.label ?? unselectedLabel;
+  const rangeDisabled = choices.length < 2 || choices.every((choice) => choice.disabled);
+  const select = (next: number) => {
+    const choice = choices[next];
+    if (choice && !choice.disabled && !choice.checked) choice.onSelect?.();
+  };
+  const endDrag = () => {
+    drag.current = null;
+    setPreview(null);
+  };
+  return (
+    <>
+      <PickerSectionHeader className="flex items-baseline justify-between gap-2">
+        <span id={labelId}>{header}</span>
+        <span className="truncate font-medium text-foreground">{value}</span>
+      </PickerSectionHeader>
+      {section.leading}
+      {choices.length > 0 && (
+        <Slider.Root
+          className="composer-effort-slider mobile-touch-target relative mx-2 flex h-8 touch-none items-center select-none"
+          min={0}
+          max={Math.max(1, choices.length - 1)}
+          step={1}
+          disabled={rangeDisabled}
+          value={[Math.max(0, index)]}
+          onPointerDown={() => {
+            if (!rangeDisabled) drag.current = Math.max(0, index);
+          }}
+          onValueChange={([next]) => {
+            if (drag.current === null) select(next);
+            else {
+              drag.current = next;
+              setPreview(next);
+            }
+          }}
+          onPointerUp={() => {
+            if (drag.current !== null) select(drag.current);
+            endDrag();
+          }}
+          onPointerCancel={endDrag}
+          onLostPointerCapture={endDrag}
+        >
+          <Slider.Track className="relative h-4 w-full overflow-hidden rounded-full bg-muted inset-ring inset-ring-border">
+            {index >= 0 && (
+              // Radix keeps the thumb inside the track, so its center travels between half-thumb insets.
+              <span className="absolute inset-x-2.5 inset-y-0">
+                <Slider.Range
+                  data-slot="effort-fill"
+                  className="absolute inset-y-0 -ms-2.5 bg-foreground"
+                />
+              </span>
+            )}
+          </Slider.Track>
+          <div className="absolute inset-x-0 flex items-center justify-between">
+            {choices.map((choice, stop) => (
+              <DropdownMenuCheckboxItem
+                key={choice.key}
+                className="composer-effort-stop mobile-touch-target"
+                checked={choice.checked}
+                disabled={choice.disabled}
+                data-testid={choice.testId}
+                {...choice.data}
+                onSelect={(event) => event.preventDefault()}
+                onCheckedChange={() => select(stop)}
+                onClick={(event) => {
+                  // The slider handles pointer gestures. Menu activation also supports Enter.
+                  if (event.detail > 0 && !rangeDisabled) event.preventDefault();
+                }}
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "size-1 rounded-full",
+                    stop <= index ? "bg-background/60" : "bg-muted-foreground/55",
+                  )}
+                />
+                <span className="sr-only">{choice.label}</span>
+              </DropdownMenuCheckboxItem>
+            ))}
+          </div>
+          <Slider.Thumb
+            aria-labelledby={labelId}
+            aria-disabled={rangeDisabled || undefined}
+            aria-valuetext={typeof value === "string" ? value : undefined}
+            onKeyDown={(event) => {
+              // An unset thumb already sits at zero, so Radix won't emit a change for Home.
+              if (event.key === "Home" && selected < 0 && !rangeDisabled) {
+                event.preventDefault();
+                select(0);
+              }
+            }}
+            className={cn(
+              "block size-5 rounded-full bg-background ring-1 ring-foreground/60 shadow-xs outline-none",
+              index < 0 && "opacity-0 focus-visible:opacity-100",
+            )}
+          />
+        </Slider.Root>
+      )}
     </>
   );
 }
@@ -148,7 +270,13 @@ function ModelCatalogChoices({
   }, [query]);
   const displayed = withHostsForSharedLabels(choices);
   const rows = displayed.filter((choice): choice is ModelChoice => !!choice.modelOption);
-  if (rows.length < MODEL_CATALOG_BROWSE_MIN) return <ConfigChoices choices={displayed} />;
+  if (rows.length < MODEL_CATALOG_BROWSE_MIN) {
+    return (
+      <div ref={listRef} data-model-list="" className="min-h-0 overflow-y-auto overscroll-contain">
+        <ConfigChoices choices={displayed} />
+      </div>
+    );
+  }
   const firstModel = displayed.findIndex((choice) => choice.modelOption);
   const leadingRows = displayed.slice(0, firstModel);
   const trailingRows = displayed.slice(firstModel).filter((choice) => !choice.modelOption);
@@ -175,8 +303,7 @@ function ModelCatalogChoices({
   };
   return (
     <>
-      {/* Pinned over the menu's top padding; rows keep a matching scroll margin. */}
-      <div className="sticky -top-2 z-10 bg-popover py-1">
+      <div className="shrink-0 py-1">
         <Input
           ref={searchRef}
           className="mobile-touch-target"
@@ -190,7 +317,8 @@ function ModelCatalogChoices({
       </div>
       <div
         ref={listRef}
-        className="[&_*]:scroll-mt-10"
+        data-model-list=""
+        className="min-h-0 overflow-y-auto overscroll-contain"
         onKeyDownCapture={(event) => {
           if (event.key !== "ArrowUp" || event.target !== enabledMenuItems(listRef.current)[0])
             return;
@@ -291,15 +419,27 @@ export function ComposerConfigSections({
   return (
     <>
       {sections.map((section, index) => (
-        <div key={section.testId} data-testid={section.testId}>
+        <div
+          key={section.testId}
+          data-testid={section.testId}
+          data-model-section={section === models && browseModels ? "" : undefined}
+          className={section === models && browseModels ? "flex min-h-0 flex-col" : "shrink-0"}
+        >
           {index > 0 && <DropdownMenuSeparator />}
-          <PickerSectionHeader>{section.header}</PickerSectionHeader>
-          {section.leading}
-          {section === models && browseModels ? (
-            <ModelCatalogChoices testId={section.testId} choices={section.choices} />
+          {section === efforts || (browseModels && section.control === "effort-slider") ? (
+            <EffortSlider section={section} />
           ) : (
-            <ConfigChoices choices={section.choices} />
+            <>
+              <PickerSectionHeader className="shrink-0">{section.header}</PickerSectionHeader>
+              {section.leading}
+              {section === models && browseModels ? (
+                <ModelCatalogChoices testId={section.testId} choices={section.choices} />
+              ) : (
+                <ConfigChoices choices={section.choices} />
+              )}
+            </>
           )}
+          {section.toggles && <ConfigChoices choices={section.toggles} />}
         </div>
       ))}
     </>

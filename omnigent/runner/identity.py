@@ -69,6 +69,10 @@ RUNNER_TUNNEL_TOKEN_HEADER = "X-Omnigent-Runner-Tunnel-Token"
 GUARDED_TASK_CHANGE_HEADER = "X-Omnigent-Guarded-Task-Change"
 GUARDED_TASK_CHANGE_V1 = "1"
 GUARDED_TASK_CHANGE_SDK_V1 = "1;claude-sdk-preapproved"
+# On a session's own watch or reminder, the bound runner reports whether the live Claude
+# SDK worker runs with Omnigent tools preapproved, and how many watches it has running.
+CLAUDE_SDK_PREAPPROVED_HEADER = "X-Omnigent-Claude-Sdk-Preapproved"
+ACTIVE_WATCHES_HEADER = "X-Omnigent-Active-Watches"
 # Sentinel ``Origin`` header that the project's own non-browser WebSocket
 # clients (runner -> server tunnel, host/daemon -> server tunnel,
 # terminal-attach) set on their handshakes so the server's CSWSH origin

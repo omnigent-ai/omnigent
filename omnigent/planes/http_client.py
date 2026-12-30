@@ -17,11 +17,16 @@ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.planes.api import (
     DELEGATED_ROLE_SESSION_PATH,
+    GUARDED_COMMENT_OPERATION,
+    GUARDED_UPDATE_OPERATION,
     PLANE_API_HEADER,
     PLANE_API_VERSION,
     PLANE_TOKEN_HEADER,
+    PRIORITY_CREATE_OPERATION,
+    PRIORITY_UPDATE_OPERATION,
     ROLE_DELEGATION_HEADER,
     ROLE_SESSION_PATH,
+    SESSION_PROMPT_ANSWER_PATH,
     TICKET_WRITE_HEADER,
     TICKET_WRITE_PATH,
     CommentReceipt,
@@ -32,6 +37,8 @@ from omnigent.planes.api import (
     RoleSessionRequest,
     SessionEventsRequest,
     SessionEventsUnsupported,
+    SessionPromptAnswerReply,
+    SessionPromptAnswerRequest,
     TicketActivityProjectUnavailable,
     TicketActivityRequest,
     TicketActivityUnsupported,
@@ -111,6 +118,8 @@ def _record_ticket_write_fallback(operation: str, code_class: str) -> None:
 class HttpTicketWrites(_HttpPlaneClient):
     """Send once; signal proven refusals so callers can run their original local action."""
 
+    supports_expected_last_position = True
+
     # The plane runs the write's push before it responds. The push is capped at
     # factory.notifications.PUSH_TIMEOUT_SECONDS (5 s); the rest is headroom for the write.
     _timeout = 15.0
@@ -159,13 +168,24 @@ class HttpTicketWrites(_HttpPlaneClient):
             await super().aclose()
 
     async def create(self, request: TicketCreateRequest) -> TicketReceipt | TicketWriteError:
-        return await self._write("create", request, TicketReceipt)
+        operation = "create" if request.priority == 0 else PRIORITY_CREATE_OPERATION
+        return await self._write(operation, request, TicketReceipt)
 
     async def update(self, request: TicketUpdateRequest) -> TicketUpdateReceipt | TicketWriteError:
-        return await self._write("update", request, TicketUpdateReceipt)
+        # Older receivers ignore unknown fields; a separate route prevents a lost guard.
+        if request.expected_last_position is not None:
+            operation = GUARDED_UPDATE_OPERATION
+        elif request.priority is not None:
+            operation = PRIORITY_UPDATE_OPERATION
+        else:
+            operation = "update"
+        return await self._write(operation, request, TicketUpdateReceipt)
 
     async def comment(self, request: TicketCommentRequest) -> CommentReceipt | TicketWriteError:
-        return await self._write("comment", request, CommentReceipt)
+        operation = (
+            GUARDED_COMMENT_OPERATION if request.expected_last_position is not None else "comment"
+        )
+        return await self._write(operation, request, CommentReceipt)
 
     async def intake(self, request: TicketIntakeRequest) -> IntakeReceipt | TicketWriteError:
         return await self._write("intake", request, IntakeReceipt)
@@ -240,6 +260,50 @@ class HttpTicketWrites(_HttpPlaneClient):
 
 class HttpTurnDelivery(_HttpPlaneClient):
     """Accept a turn through the private API, keeping ambiguous outcomes pending."""
+
+    def __init__(
+        self,
+        *,
+        token: str,
+        base_url: str = "http://session-plane",
+        transport: httpx.AsyncBaseTransport | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        host_routed: bool = False,
+    ) -> None:
+        super().__init__(token=token, base_url=base_url, transport=transport, clock=clock)
+        self.prompt_answers_reach_other_replicas = host_routed
+
+    async def answer_prompt(self, request: SessionPromptAnswerRequest) -> SessionPromptAnswerReply:
+        """Never retry an answer: only an old route's refusal is definitively unsupported."""
+        if not self.prompt_answers_reach_other_replicas:
+            return SessionPromptAnswerReply(outcome="unsupported")
+        headers = {OMNIGENT_SLICE_KEY_HEADER: request.host_id} if request.host_id else {}
+        try:
+            response = await self._client.post(
+                SESSION_PROMPT_ANSWER_PATH,
+                json=request.model_dump(),
+                headers=headers,
+                timeout=15.0,
+            )
+            if response.status_code in (404, 405, 501):
+                return SessionPromptAnswerReply(outcome="unsupported")
+            if response.status_code in (401, 422):
+                return SessionPromptAnswerReply(outcome="not_delivered")
+            if response.status_code == 503:
+                refusal = response.json()
+                if isinstance(refusal, dict) and refusal.get("delivery_refused") is True:
+                    return SessionPromptAnswerReply(outcome="not_delivered")
+            if response.status_code == 200:
+                return SessionPromptAnswerReply.model_validate(response.json())
+            if response.status_code == 403:
+                raise OmnigentError(
+                    "The target server refused this prompt answer", code=ErrorCode.FORBIDDEN
+                )
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return SessionPromptAnswerReply(outcome="not_delivered")
+        except (httpx.RequestError, ValueError):
+            pass
+        return SessionPromptAnswerReply(outcome="delivery_unknown")
 
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         if self._clock() < self._auth_retry_at:

@@ -38,6 +38,7 @@ from omnigent.tools.builtins import (
     SysProjectUpdateTool,
     SysReadInboxTool,
     SysReminderSetTool,
+    SysScheduledRunReportTool,
     SysScheduledTaskCreateTool,
     SysScheduledTaskDeleteTool,
     SysScheduledTaskListTool,
@@ -594,6 +595,7 @@ class ToolManager:
 
         self._tools[SysSessionCompactTool.name()] = SysSessionCompactTool()
         self._tools[SysSessionRenameTool.name()] = SysSessionRenameTool()
+        self._tools[SysScheduledRunReportTool.name()] = SysScheduledRunReportTool()
         self._tools[UiOpenFileTool.name()] = UiOpenFileTool()
 
     def _register_agent_mgmt_tools(self) -> None:

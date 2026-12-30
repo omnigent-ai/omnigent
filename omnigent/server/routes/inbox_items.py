@@ -36,6 +36,7 @@ from omnigent.server.inbox_dedupe import (
     normalize_topic,
 )
 from omnigent.server.inbox_media import MAX_MEDIA_BLOCKS, InboxMediaBlock, stored_media
+from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore
@@ -47,6 +48,7 @@ from omnigent.stores.inbox_item_store import (
     InboxSessionCapError,
     NewInboxItem,
 )
+from omnigent.util.uuid import normalize_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -96,13 +98,42 @@ class InboxItemLink(BaseModel):
     label: str | None = Field(default=None, max_length=200)
 
 
+# C0 controls Claude Code's terminal drops, which would otherwise hide a leading "!".
+_DROPPED_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_HARNESS_EXIT_WORDS = frozenset({"exit", "quit", ":q", ":q!", ":wq", ":wq!"})
+
+
+def _is_harness_command(prompt: str) -> bool:
+    """Whether some harness would run *prompt* itself instead of giving it to the model."""
+    text = _DROPPED_CONTROLS.sub("", prompt).strip()
+    return text.startswith(("!", "/")) or text in _HARNESS_EXIT_WORDS
+
+
 class InboxItemAction(BaseModel):
-    """An agent-defined action: a button that opens a session prefilled with ``prompt``."""
+    """
+    An agent-defined action: a button carrying ``prompt``.
+
+    ``target`` says where the prompt goes. ``"new_session"`` (the default when
+    omitted) opens a new session prefilled with it; ``"source_session"`` sends
+    it as the user's message to the session that posted the item.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     label: str = Field(min_length=1, max_length=60)
     prompt: str = Field(min_length=1, max_length=4000)
+    target: Literal["source_session", "new_session"] | None = None
+
+    @model_validator(mode="after")
+    def _reply_is_plain_text(self) -> InboxItemAction:
+        # The agent writes the prompt but it runs as the user's own input, where a
+        # direct shell command bypasses the session's tool policies.
+        if self.target == "source_session" and _is_harness_command(self.prompt):
+            raise ValueError(
+                "a source_session prompt must be a plain message, not a shell (!) or slash (/) "
+                "command"
+            )
+        return self
 
 
 class CreateInboxItemRequest(BaseModel):
@@ -255,6 +286,14 @@ def create_inbox_items_router(
         )
         assert source_session_id is not None
         agent_id = await asyncio.to_thread(_posting_agent, source_session_id)
+        # Its session is hidden from the viewer, so a reply into it would be unseen.
+        if normalize_uuid(agent_id) in PROACTIVE_AGENT_IDS and any(
+            action.target == "source_session" for action in body.actions
+        ):
+            raise OmnigentError(
+                "Omni Advisor items cannot use target 'source_session'; omit target",
+                code=ErrorCode.INVALID_INPUT,
+            )
 
         links = [link.model_dump(exclude_none=True) for link in body.links]
         try:
@@ -290,7 +329,7 @@ def create_inbox_items_router(
             title=body.title,
             body_md=body.body_md,
             links=links,
-            actions=[action.model_dump() for action in body.actions],
+            actions=[action.model_dump(exclude_none=True) for action in body.actions],
             media=media,
             primary_link=inputs.primary_link,
             topic=inputs.topic,
