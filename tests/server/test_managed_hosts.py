@@ -2600,38 +2600,6 @@ def test_provider_automation_notices_list_only_launchable_providers_that_set_one
     }
 
 
-def test_info_reports_each_providers_shipped_harnesses() -> None:
-    """A launchable provider's ``shipped_harnesses`` reach /v1/info keyed by its name;
-    a provider declaring none, or one that can't launch, is absent."""
-    deployment = ManagedSandboxDeployment(
-        configs=(
-            ManagedSandboxConfig(
-                server_url="https://s",
-                provider="shipped",
-                token_ttl_s=3600,
-                launcher_factory=FakeSandboxLauncher,
-                shipped_harnesses=("claude-sdk", "codex-native"),
-            ),
-            ManagedSandboxConfig(
-                server_url="https://s",
-                provider="plain",
-                token_ttl_s=3600,
-                launcher_factory=FakeSandboxLauncher,
-            ),
-            ManagedSandboxConfig(
-                server_url="https://s",
-                provider="unlaunchable",
-                token_ttl_s=3600,
-                launcher_factory=FakeSandboxLauncher,
-                managed_launch_supported=False,
-                shipped_harnesses=("pi",),
-            ),
-        )
-    )
-
-    assert deployment.provider_harnesses() == {"shipped": ["claude-sdk", "codex-native"]}
-
-
 def test_shipped_harnesses_need_a_named_provider() -> None:
     """The web app looks the list up by provider name, so an unnamed one can't be found."""
     with pytest.raises(ValueError, match="shipped_harnesses needs a named provider"):
@@ -2933,14 +2901,23 @@ async def test_info_reports_shipped_harnesses_in_their_own_map(
     db_uri: str,
     tmp_path: Path,
 ) -> None:
-    """``GET /v1/info`` maps a provider to the harnesses its image ships."""
-    config = ManagedSandboxDeployment.single(
-        ManagedSandboxConfig(
-            server_url="https://s.example.com",
-            provider="shipped",
-            launcher_factory=FakeSandboxLauncher,
-            token_ttl_s=3600,
-            shipped_harnesses=("claude-sdk",),
+    """``GET /v1/info`` maps a launchable provider to the harnesses its image ships;
+    a provider declaring none, or one that can't launch, is absent."""
+    config = ManagedSandboxDeployment(
+        configs=tuple(
+            ManagedSandboxConfig(
+                server_url="https://s.example.com",
+                provider=provider,
+                launcher_factory=FakeSandboxLauncher,
+                token_ttl_s=3600,
+                managed_launch_supported=provider != "unlaunchable",
+                shipped_harnesses=shipped,
+            )
+            for provider, shipped in (
+                ("shipped", ("claude-sdk",)),
+                ("plain", None),
+                ("unlaunchable", ("pi",)),
+            )
         )
     )
     app = _capability_probe_app(db_uri, tmp_path, config)
@@ -8188,6 +8165,7 @@ def test_parse_default_profile_id(
         (["claude-sdk", "codex-native"], None),
         ([], None),
         (None, None),
+        (["x" * 100, *(f"h{index}" for index in range(63))], None),
         ("claude-sdk", "must list at most 64 harness ids"),
         ([""], "must list at most 64 harness ids"),
         ([7], "must list at most 64 harness ids"),

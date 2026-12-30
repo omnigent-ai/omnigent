@@ -1047,7 +1047,9 @@ class ManagedSandboxConfig:
         ``("claude-sdk", "codex-native")``, from ``sandbox.harnesses``. Needs a named
         ``provider``. Session create refuses other harnesses on a new sandbox, and New
         Chat marks them "Not installed", unless the sandbox's profile declares its own
-        ``harnesses``. ``None`` declares nothing, so nothing is gated.
+        ``harnesses``. ``None`` declares nothing, so nothing is gated. Parsing the server
+        config limits the list to 64 ids of at most 100 characters each; a directly built
+        config is trusted, as with the other fields.
     """
 
     server_url: str

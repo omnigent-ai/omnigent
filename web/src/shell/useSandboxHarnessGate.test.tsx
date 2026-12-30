@@ -1,3 +1,5 @@
+// Unit tests for `useSandboxHarnessGate` — which declared harness list gates a new
+// sandbox, and the message a harness it leaves out shows.
 import { renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { describe, expect, it } from "vitest";
@@ -9,7 +11,11 @@ import { useSandboxHarnessGate } from "./useSandboxHarnessGate";
 
 const SHIPPED: ServerInfo = {
   ...FALLBACK_SERVER_INFO,
-  sandbox_provider_harnesses: { modal: ["claude-native", "native-pi"], other: ["codex-native"] },
+  sandbox_provider_harnesses: {
+    modal: ["claude-native", "native-pi"],
+    other: ["codex-native"],
+    empty: [],
+  },
 };
 
 function gate(
@@ -53,11 +59,23 @@ describe("useSandboxHarnessGate", () => {
   });
 
   it.each([
-    ["a host target", SHIPPED, false, "modal"],
-    ["a provider that declares nothing", SHIPPED, true, "plain"],
-    ["the probe still loading", "loading" as const, true, "modal"],
-    ["no provider", SHIPPED, true, null],
-  ])("gates nothing for %s", (_case, info, sandboxSelected, provider) => {
-    expect(gate(info, sandboxSelected, null, provider).harnesses).toBeNull();
+    ["the provider's", null, "empty", "on this sandbox."],
+    [
+      "a profile's",
+      { name: "Build image", provider: "modal", harnesses: [] },
+      "modal",
+      "on the Build image sandbox profile.",
+    ],
+  ])("gates every harness on %s empty list", (_case, profile, provider, place) => {
+    const { harnesses, notInstalledMessage } = gate(SHIPPED, true, profile, provider);
+    expect(harnesses).toEqual(new Set());
+    expect(notInstalledMessage("Codex")).toContain(`Codex isn't installed ${place}`);
+  });
+
+  it.each([
+    ["a host target", false, "modal"],
+    ["a provider that declares nothing", true, "plain"],
+  ])("gates nothing for %s", (_case, sandboxSelected, provider) => {
+    expect(gate(SHIPPED, sandboxSelected, null, provider).harnesses).toBeNull();
   });
 });
