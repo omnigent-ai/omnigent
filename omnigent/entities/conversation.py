@@ -374,6 +374,7 @@ _MAX_MESSAGE_LABEL_LENGTH = 64
 # Origin the server stamps on user messages a runner posts (e.g. sub-agent wake
 # notices). Only runner posts may carry it; the events route refuses it otherwise.
 RUNTIME_MESSAGE_ORIGIN = "runtime"
+AUTOMATION_MESSAGE_ORIGIN_PREFIX = "automation:"
 
 
 def without_runtime_origin(data: Any) -> Any:

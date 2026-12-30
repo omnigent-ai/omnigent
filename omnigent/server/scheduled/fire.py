@@ -86,6 +86,7 @@ from omnigent.db.account_authority import account_authority_scope, account_check
 from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import set_current_session_id
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
+from omnigent.entities.conversation import AUTOMATION_MESSAGE_ORIGIN_PREFIX
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.managed_tasks import start_failed_reason, target_provider, watcher_target
@@ -695,7 +696,7 @@ def _task_event(task: ScheduledTask) -> SessionEventInput:
     if task.kind != "timer":
         event = _prompt_event(run_prompt_text(task), trigger_check=is_trigger_automation(task))
         if task.kind == "automation":
-            event.data["origin"] = f"automation:{task.id}"
+            event.data["origin"] = f"{AUTOMATION_MESSAGE_ORIGIN_PREFIX}{task.id}"
         return event
     if timer_origin(task.name) == "loop":
         # A /loop tick is the prompt itself, shown in the transcript and tagged so
@@ -1743,7 +1744,7 @@ async def _continue_session(
         return
 
     if task.kind == "automation" and any(
-        item.get("origin") == f"automation:{task.id}"
+        item.get("origin") == f"{AUTOMATION_MESSAGE_ORIGIN_PREFIX}{task.id}"
         for item in pending_inputs.snapshot_for(session_id)
     ):
         await recorder.finish(

@@ -64,6 +64,7 @@ from omnigent.entities import (
     synthesize_conversation_title,
 )
 from omnigent.entities.conversation import (
+    AUTOMATION_MESSAGE_ORIGIN_PREFIX,
     ITEM_TYPE_TO_DATA_CLS,
     RUNTIME_MESSAGE_ORIGIN,
     humanize_mention_markers,
@@ -10099,12 +10100,16 @@ def _stable_id_reuse_is_exact_retry(
     for payload in (persisted_payload, request_payload):
         if isinstance(options := payload.get("startup_options"), dict):
             options.pop("user_authored", None)
-    # A server stamps the runtime origin and an older or newer one may not, so a
-    # retry must not read as a different body over that stamp alone.
-    if {persisted_payload.get("origin"), request_payload.get("origin")} <= {
-        None,
-        RUNTIME_MESSAGE_ORIGIN,
-    }:
+    # Server origin stamps can appear or disappear across versions. Distinct
+    # origins still identify different bodies.
+    origins = {persisted_payload.get("origin"), request_payload.get("origin")}
+    if origins <= {None, RUNTIME_MESSAGE_ORIGIN} or (
+        None in origins
+        and any(
+            isinstance(origin, str) and origin.startswith(AUTOMATION_MESSAGE_ORIGIN_PREFIX)
+            for origin in origins
+        )
+    ):
         persisted_payload.pop("origin", None)
         request_payload.pop("origin", None)
     return persisted.type == item.type and persisted_payload == request_payload

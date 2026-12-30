@@ -244,6 +244,9 @@ run is still going. The routes save a mode other than `allow` only with the
 `automation_overlap_mode` release feature; the scheduler follows whatever is
 saved.
 
+Even under `allow`, an automation's run is skipped with `previous_run_active`
+while its own previous prompt still waits in the session queue.
+
 - **The check.** Before claiming a due occurrence of an automation whose mode
   is `skip` or `queue`, the scheduler asks the store's `has_unfinished_run`. The
   previous run is still going when it finds a `starting` or `running` run (a

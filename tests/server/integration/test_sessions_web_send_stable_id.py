@@ -255,11 +255,33 @@ async def test_runner_rejected_send_stays_persisted_without_delivery_acknowledge
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("previous_turn", ["running", "completed"])
-async def test_web_send_of_an_edited_body_under_a_persisted_stable_id_gets_a_fresh_id(
-    app: FastAPI, db_uri: str, previous_turn: str
+@pytest.mark.parametrize(
+    ("previous_turn", "first_origin", "retry_origin", "edited", "deduplicated"),
+    [
+        pytest.param("running", None, None, True, False, id="edited-while-running"),
+        pytest.param("completed", None, None, True, False, id="edited-after-completion"),
+        pytest.param("completed", None, "automation:x", False, True, id="automation-tag-added"),
+        pytest.param("completed", "automation:x", None, False, True, id="automation-tag-removed"),
+        pytest.param(
+            "completed", "automation:x", "automation:x", False, True, id="same-automation"
+        ),
+        pytest.param(
+            "completed", "automation:x", "automation:y", False, False, id="different-automation"
+        ),
+        pytest.param("completed", "loop", "automation:x", False, False, id="loop-to-automation"),
+        pytest.param("completed", "automation:x", "loop", False, False, id="automation-to-loop"),
+    ],
+)
+async def test_web_send_reusing_a_stable_id_deduplicates_only_matching_bodies(
+    app: FastAPI,
+    db_uri: str,
+    previous_turn: str,
+    first_origin: str | None,
+    retry_origin: str | None,
+    edited: bool,
+    deduplicated: bool,
 ) -> None:
-    """Real intake must execute edited sends despite an alias shared with an earlier turn."""
+    """Real intake dedupes optional stamps but executes changed bodies under a fresh id."""
     from omnigent.runner import create_runner_app
     from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
     from omnigent.server.routes import sessions
@@ -289,7 +311,8 @@ async def test_web_send_of_an_edited_body_under_a_persisted_stable_id_gets_a_fre
         gate,
     )
     forwarded: list[dict[str, Any]] = []
-    edited_text = f"{_TEXT}, but edited"
+    retry_text = f"{_TEXT}, but edited" if edited else _TEXT
+    expected_texts = [_TEXT] if deduplicated else [_TEXT, retry_text]
     async with AsyncExitStack() as clients:
         client = await clients.enter_async_context(
             httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
@@ -336,15 +359,19 @@ async def test_web_send_of_an_edited_body_under_a_persisted_stable_id_gets_a_fre
             session_id = create.json()["id"]
             assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, "test-runner")
             events = f"/v1/sessions/{session_id}/events"
-            first = await client.post(events, json={"type": "message", "data": _user_message()})
+            first_data = {**_user_message(), "origin": first_origin}
+            first = await client.post(events, json={"type": "message", "data": first_data})
             assert first.status_code == 202, first.text
             await asyncio.wait_for(harness.post_seen.wait(), timeout=10)
             if previous_turn == "completed":
                 gate.set()
                 await poll_until_async(lambda: session_id not in receiver.state.active_turns)
-            edited = _user_message()
-            edited["content"] = [{"type": "input_text", "text": edited_text}]
-            resend = await client.post(events, json={"type": "message", "data": edited})
+            retry_data = {
+                **_user_message(),
+                "origin": retry_origin,
+                "content": [{"type": "input_text", "text": retry_text}],
+            }
+            resend = await client.post(events, json={"type": "message", "data": retry_data})
             assert resend.status_code == 202, resend.text
             gate.set()
             await poll_until_async(
@@ -353,17 +380,20 @@ async def test_web_send_of_an_edited_body_under_a_persisted_stable_id_gets_a_fre
                     and not receiver.state.session_message_buffers.get(session_id)
                 )
             )
-            assert [_ordered_user_texts(body)[-1] for body in harness.posted_bodies] == [
-                _TEXT,
-                edited_text,
-            ]
+            assert [
+                _ordered_user_texts(body)[-1] for body in harness.posted_bodies
+            ] == expected_texts
             items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
             messages = [it for it in items if it["type"] == "message" and it["role"] == "user"]
-            assert [m["content"][0]["text"] for m in messages] == [_TEXT, edited_text]
+            assert [m["content"][0]["text"] for m in messages] == expected_texts
             assert messages[0]["id"] == _STABLE_ID
-            assert messages[1]["id"] != _STABLE_ID
+            if not deduplicated:
+                assert messages[1]["id"] != _STABLE_ID
             turns = [turn for turn in forwarded if turn.get("type") == "message"]
-            assert [turn["persisted_item_id"] for turn in turns] == [m["id"] for m in messages]
+            assert [turn["persisted_item_id"] for turn in turns] == [
+                messages[0]["id"],
+                messages[-1]["id"],
+            ]
             for alias_only in (False, True):
                 retry_body = dict(turns[-1])
                 if alias_only:
@@ -371,7 +401,7 @@ async def test_web_send_of_an_edited_body_under_a_persisted_stable_id_gets_a_fre
                 retry = await runner.post(events, json=retry_body)
                 assert retry.status_code == 202, retry.text
                 assert retry.json()["status"] == "duplicate"
-            assert len(harness.posted_bodies) == 2
+            assert len(harness.posted_bodies) == len(expected_texts)
         finally:
             gate.set()
             tasks = [
