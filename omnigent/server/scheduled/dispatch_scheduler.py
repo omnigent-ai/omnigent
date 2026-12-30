@@ -123,14 +123,17 @@ def _log_late_recovery_failure(
 
 
 def _claimed_event(
-    task: ScheduledTask, run: ScheduledTaskRun, *, claimed_at: int
+    task: ScheduledTask, run: ScheduledTaskRun, *, claimed_at: int, stagger_offset: int = 0
 ) -> dict[str, object]:
+    # The planned stagger wait is part of claim_delay_seconds; recording it lets a delay
+    # metric count only the lateness past the occurrence's staggered start.
     return _run_event(
         "scheduled_run_claimed",
         run,
         target=task.execution_target,
         host_id=run.host_id,
         claim_delay_seconds=_seconds(claimed_at - run.scheduled_at),
+        stagger_offset_seconds=stagger_offset,
     )
 
 
@@ -1698,6 +1701,7 @@ class PersistentTaskScheduler:
                     ready_at = self._stagger_ready_at(
                         task, next_run=next_run, stagger_seconds=stagger_seconds
                     )
+                    stagger_offset = ready_at - task.next_run_at
                     if now < ready_at:
                         # Its stagger offset has not elapsed; a later poll claims it.
                         self._stagger_deferred[(task.workspace_id, task.id)] = (
@@ -1776,7 +1780,12 @@ class PersistentTaskScheduler:
                             "Claimed scheduled run %s for task %s",
                             run.id,
                             task.id,
-                            extra=_claimed_event(task, run, claimed_at=now),
+                            extra=_claimed_event(
+                                task,
+                                run,
+                                claimed_at=now,
+                                stagger_offset=stagger_offset,
+                            ),
                         )
                 except Exception:
                     _logger.exception(
