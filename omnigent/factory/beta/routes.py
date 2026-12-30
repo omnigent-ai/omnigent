@@ -27,7 +27,9 @@ from omnigent.entities import Project
 from omnigent.entities.project import is_project_owner
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.memory import (
+    MemoryEdit,
     MemoryList,
+    MemoryNotFoundError,
     MemorySearch,
     MemorySizeError,
     MemoryWrite,
@@ -218,6 +220,20 @@ def memory_routes(router: APIRouter, gate: BetaGate) -> None:
             return await asyncio.to_thread(memory.write, body.path, body.text)
         except MemorySizeError as exc:
             # The router's message for a cap is about document counts, so report the size limit.
+            raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
+
+    @router.patch(f"{base}/entry")
+    async def memory_edit(
+        request: Request,
+        body: MemoryEdit,
+        caller: editor,
+    ) -> dict[str, str | int]:
+        memory = ProjectMemory(request.app.state.factory.beta, caller.project.id)
+        try:
+            return await asyncio.to_thread(memory.edit, body.path, body.edits, body.append_text)
+        except MemoryNotFoundError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.NOT_FOUND) from exc
+        except MemorySizeError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
 
     @router.get(f"{base}/entry")
