@@ -103,6 +103,7 @@ if TYPE_CHECKING:
 
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.file_lifecycle import FactoryFileLifecycle
+    from omnigent.factory.team import FactoryTeam
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.server.auth import AuthProvider
     from omnigent.stores import AgentStore
@@ -571,9 +572,14 @@ class FactoryRuntime:
         self.slack_manager_first_start: Callable[..., bool] | None = None
         # Stops naming a replaced manager's checkpoint once its replacement's prompt went in.
         self.slack_manager_clear_checkpoint: Callable[[tuple[str, str], str], None] | None = None
+        # The Lead's steps to post to (router, channel, as @omni); empty means none there.
         self.slack_reply_instructions: Callable[[Conversation, str, bool], str | None] | None = (
             None
         )
+        # The deployment's verified team for a project, read only through factory_team().
+        # It may make bounded blocking reads, so a caller on the event loop runs it in a
+        # worker thread. ``None`` makes every project personal; a raise never reads as one.
+        self.factory_team: Callable[[Project], FactoryTeam | None] | None = None
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.scheduled_task_store = scheduled_task_store

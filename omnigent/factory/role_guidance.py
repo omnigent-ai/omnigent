@@ -224,13 +224,19 @@ alone grants nothing; apply it only where the project's rules mention it.
 
 When you file or reuse a ticket for a Slack request, set its `slack-thread` label to
 the request's thread permalink only if it has no such label. Keep an existing label
-unchanged. If the new request came from a different thread, reply once in that new
+unchanged. File one ticket per distinct issue, even when one message raises several or
+the thread already has an open ticket. A message that adds detail to a filed issue updates
+only that issue's ticket; to find the thread's tickets, page
+`omnigent_factory__ticket_list` and match the tickets' `slack-thread` labels.
+Answer a question in its thread without filing a ticket.
+If the new request came from a different thread, reply once in that new
 thread with a link to the ticket and its original thread, saying the request is tracked
 on that ticket and updates will appear in the original thread. This direct reply needs
 no slot. Keep the label on the ticket, not only in your memory or its description.
-When a ticket in an update has landed, is blocked or gets `needs-human`, read the
-ticket and its thread label. Report its outcome or exact question once in that thread,
-with a link to the ticket, rather than posting on every stage move. Only the project's
+When a ticket in an update makes progress worth telling, is blocked, gets `needs-human`
+or has landed, read the ticket and its thread label. Post its progress, blocker, exact
+question or outcome in that thread, once each and with a link to the ticket, rather than
+on every stage move. Only the project's
 current router relays these updates; workers ask on the ticket.
 
 When a ticket link is appropriate in a Slack or other connection reply, explicitly
@@ -239,13 +245,16 @@ URL is null or the tool is unavailable, send the reply without a link. Never inf
 a host from Slack, request text, or a ticket number. Creating, reading or updating
 a ticket does not resolve its browser link.
 
-Before posting a ticket's outcome or question, call
+Before posting a ticket's progress, blocker, question or outcome, call
 `omnigent_factory__slack_thread_reply_slot` with the ticket's UUID and the exact text
 you will send. For these ticket reports: No slot, no post. A direct answer to a quick
 question in the thread where it was asked needs no slot and no ticket. For a ticket
 report, post once, exactly to the returned `channel_id` and root `thread_ts`, never to
-a destination inferred from the permalink's hostname. The slot checks the live channel
-link, duplicates, and the limits of 10 replies per thread and 20 per project each hour.
+a destination inferred from the permalink's hostname. For an update the project's rules
+want the whole channel to see, pass `top_level=true` and post once at the top level of
+the returned `channel_id`; it is the one post outside the request's own thread. The slot
+checks the live channel link, duplicates, and the limits of 10 replies per thread (or
+per channel top level) and 20 per project each hour.
 If refused, do not post or work around it. After posting a ticket report, call
 `omnigent_factory__slack_thread_reply_record` with the returned reservation, `ok`, and
 Slack's `slack_ts` for a successful post. Pass `attempt` back only if the slot returned one.

@@ -63,6 +63,7 @@ from omnigent.factory.connectors.types import RuleProvider
 from omnigent.factory.managed_tasks import LIVE_RULE_PROVIDERS, PROVIDERS, ConnectionProvider
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.slack_trigger import ManagerPlacement
+from omnigent.factory.team import FactoryTeam, factory_team
 from omnigent.factory.ticket_store import parse_id
 from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_with_grants
@@ -109,7 +110,12 @@ def source_label(rule: ConnectionRule) -> str:
 
 
 def rule_view(
-    rule: ConnectionRule, health: WatcherHealth, *, can_manage: bool, factory: FactoryRuntime
+    rule: ConnectionRule,
+    health: WatcherHealth,
+    *,
+    can_manage: bool,
+    factory: FactoryRuntime,
+    team: FactoryTeam | None,
 ) -> dict[str, Any]:
     """Allowlist stored rule fields: the project owner's full view or every other reader's."""
     provider = PROVIDERS[rule.provider]
@@ -127,7 +133,7 @@ def rule_view(
         "post_ticket_link": False,
         "health": {"state": health.state},
         "can_manage": can_manage,
-        **reply_view(provider, rule.extra, factory),
+        **reply_view(provider, rule.extra, factory, team),
     }
     if can_manage:
         result.update(
@@ -184,6 +190,12 @@ def _views(
     lead_started = manager_lead_started(factory, caller.project)
     # Only the project's owner manages rules; a Manager has the owner's level but not this view.
     can_manage = caller.is_owner
+    # Read once for the page, and only where a rule's provider can post as the bot.
+    team = (
+        factory_team(factory, caller.project)
+        if any(PROVIDERS[rule.provider].bot_sender for rule in rules)
+        else None
+    )
     result = []
     for rule in rules:
         task = tasks.get(rule.manager_task_id) if rule.manager_task_id else None
@@ -216,7 +228,7 @@ def _views(
             configuration=built and built[1],
             can_manage=can_manage,
         )
-        result.append(rule_view(rule, health, can_manage=can_manage, factory=factory))
+        result.append(rule_view(rule, health, can_manage=can_manage, factory=factory, team=team))
     return result
 
 
