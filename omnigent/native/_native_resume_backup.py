@@ -26,7 +26,7 @@ def resume_backup_path(target: Path) -> Path:
     return target.with_name(target.name + RESUME_BACKUP_SUFFIX)
 
 
-def keep_original_resume_transcript(target: Path) -> Path | None:
+def keep_original_resume_transcript(target: Path, *, directory: int | None = None) -> Path | None:
     """
     Keep *target* under its backup name before a resume replaces it.
 
@@ -38,6 +38,8 @@ def keep_original_resume_transcript(target: Path) -> Path | None:
 
     :param target: Live transcript path, e.g.
         ``Path("~/.claude/projects/-repo/<sid>.jsonl")``.
+    :param directory: Open descriptor of *target*'s folder. When given, the link is
+        made by name within it and never follows a symbolic link.
     :returns: The backup just created, or ``None`` when there was no file to
         keep, a backup already existed, or the link failed.
     """
@@ -46,7 +48,16 @@ def keep_original_resume_transcript(target: Path) -> Path | None:
     # every point and a large transcript is never copied. link() refuses to
     # overwrite a backup, so a later resume cannot replace the first original.
     try:
-        os.link(target, backup)
+        if directory is None:
+            os.link(target, backup)
+        else:
+            os.link(
+                target.name,
+                backup.name,
+                src_dir_fd=directory,
+                dst_dir_fd=directory,
+                follow_symlinks=False,
+            )
     except (FileNotFoundError, FileExistsError):
         return None
     except OSError as exc:

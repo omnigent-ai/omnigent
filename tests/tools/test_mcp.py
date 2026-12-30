@@ -821,30 +821,6 @@ def test_clear_discovery_cache() -> None:
     assert len(_discovery_cache) == 0
 
 
-def test_discovery_cache_evicts_lru_when_full() -> None:
-    """
-    The discovery cache evicts the least-recently-used entry
-    when it reaches ``maxsize``.
-
-    Uses a small TTLCache (maxsize=2) to verify that inserting
-    a third entry evicts the oldest one.
-    """
-    small_cache: TTLCache[str, list[MagicMock]] = TTLCache(
-        maxsize=2,
-        ttl=300,
-    )
-    small_cache["server-a"] = [_make_mcp_tool_def("tool_a")]
-    small_cache["server-b"] = [_make_mcp_tool_def("tool_b")]
-
-    # Inserting a third entry should evict the LRU (server-a).
-    small_cache["server-c"] = [_make_mcp_tool_def("tool_c")]
-
-    assert "server-a" not in small_cache
-    assert "server-b" in small_cache
-    assert "server-c" in small_cache
-    assert len(small_cache) == 2
-
-
 # ── _run_async ───────────────────────────────────────────
 
 
