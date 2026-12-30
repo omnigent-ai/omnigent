@@ -4062,7 +4062,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             same transaction, so a priced usage report costs one commit.
         :param growth_keys: Integer *usage* keys whose growth over the stored row to return.
         :returns: Each growth key's increase over the stored value, read under the
-            write lock, so overlapping reports never share one increase. Empty without keys.
+            write lock, so overlapping reports never share one increase; zeros if the
+            session is gone. Empty without keys.
         """
         import json
 
@@ -4076,16 +4077,21 @@ class SqlAlchemyConversationStore(ConversationStore):
                 require_active_account(session, daily_cost.user_id)
             growth: dict[str, int] = {}
             if growth_keys:
-                query = select(SqlConversationMetadata.session_usage).where(
+                query = select(
+                    SqlConversationMetadata.id, SqlConversationMetadata.session_usage
+                ).where(
                     SqlConversationMetadata.workspace_id == current_workspace_id(),
                     SqlConversationMetadata.id == conversation_id,
                 )
                 if self._meta_supports_for_update:
                     query = query.with_for_update()
-                stored_json = session.scalars(query).first()
-                stored = json.loads(stored_json) if stored_json else {}
+                row = session.execute(query).first()
+                # A deleted session stores nothing, so nothing grew.
+                stored = json.loads(row.session_usage) if row and row.session_usage else {}
                 growth = {
                     key: max(0, int(usage.get(key, 0) or 0) - int(stored.get(key, 0) or 0))
+                    if row
+                    else 0
                     for key in growth_keys
                 }
             session.execute(

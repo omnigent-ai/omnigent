@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from threading import Barrier
 from typing import Any, Literal
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import event
@@ -52,6 +53,27 @@ def test_usage_and_daily_cost_land_together_in_one_commit(
     saved = conversation_store.get_conversation(session_id)
     assert saved is not None and saved.session_usage == {"total_cost_usd": 0.5}
     assert conversation_store.get_daily_cost(USER, DAY) == pytest.approx(0.5)
+
+
+def test_usage_growth_is_measured_against_the_stored_row(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    session_id = conversation_store.create_conversation().id
+    keys = ("input_tokens", "output_tokens")
+    # No usage stored yet: the whole report is growth.
+    first = conversation_store.set_session_usage(
+        session_id, {"input_tokens": 100}, growth_keys=keys
+    )
+    assert first == {"input_tokens": 100, "output_tokens": 0}
+    later = {"input_tokens": 150, "output_tokens": 20}
+    assert conversation_store.set_session_usage(session_id, later, growth_keys=keys) == {
+        "input_tokens": 50,
+        "output_tokens": 20,
+    }
+    # A session deleted before the write stores nothing, so nothing grew.
+    assert conversation_store.set_session_usage(
+        uuid4().hex, {"input_tokens": 500}, growth_keys=keys
+    ) == {"input_tokens": 0, "output_tokens": 0}
 
 
 def test_failed_daily_cost_write_keeps_the_previous_usage(

@@ -204,6 +204,7 @@ def test_accounting_uses_saved_inference_provider_and_harness(
     conv = SimpleNamespace(
         id="pricing-session",
         root_conversation_id="pricing-session",
+        project_id=None,
         agent_id="updated-agent",
         sub_agent_name=None,
         session_usage={},
@@ -213,7 +214,7 @@ def test_accounting_uses_saved_inference_provider_and_harness(
     store = SimpleNamespace(
         get_conversation=lambda _: conv,
         increment_session_usage=lambda _, delta: captured.update(delta) or captured,
-        set_session_usage=lambda _, usage: captured.update(usage),
+        set_session_usage=lambda _, usage, **_options: captured.update(usage) or {},
         # No owner grant: the native path writes usage without a daily-cost row.
         get_session_owner_authority=lambda _: None,
     )
