@@ -490,7 +490,8 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
     real_asyncio = asyncio
     fire_expiry = asyncio.Event()
     registered_delays: list[float] = []
-    receipt_time = [pending_inputs._now()]
+    # Whole seconds: a rounded sum can sit just short of the deadline and never move again.
+    receipt_time = [float(round(pending_inputs._now()))]
     monkeypatch.setattr(pending_inputs, "_now", lambda: receipt_time[0])
 
     class ReceiptClock:
