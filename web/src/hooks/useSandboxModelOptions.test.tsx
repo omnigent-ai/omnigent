@@ -99,6 +99,29 @@ describe("useSandboxModelOptions", () => {
     expect(result.current.data).toBeUndefined();
   });
 
+  it.each([
+    { poll: true, afterReady: 3 },
+    { poll: false, afterReady: 2 },
+  ])("retries a failed preview, then refreshes it only when polling ($poll)", async (row) => {
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockResolvedValueOnce(new Response("{}", { status: 503 }));
+      fetchMock.mockImplementation(async () => new Response(JSON.stringify(catalog)));
+      const { result } = renderHook(
+        () => useSandboxModelOptions("modal", "claude-native", "ag_1", "alice", true, row.poll),
+        { wrapper: wrapper() },
+      );
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      expect(result.current.isError).toBe(true);
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+      expect(result.current.data).toEqual(catalog);
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+      expect(fetchMock).toHaveBeenCalledTimes(row.afterReady);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not query for connected-host targets", async () => {
     renderHook(
       () => useSandboxModelOptions("kubernetes", "claude-native", "ag_1", "alice", false),

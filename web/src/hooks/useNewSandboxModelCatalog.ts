@@ -22,6 +22,7 @@ const CLAUDE_BUILT_IN_MODEL_OPTIONS: NativeModelOption[] = CLAUDE_NATIVE_MODELS.
  * @param agentId - Agent the session binds, which scopes the catalog.
  * @param user - Viewer the preview is cached for.
  * @param sandboxSelected - Whether the session targets a new sandbox; nothing is read otherwise.
+ * @param poll - Whether to keep refreshing a preview that loaded.
  */
 export function useNewSandboxModelCatalog(
   provider: string | null,
@@ -29,6 +30,7 @@ export function useNewSandboxModelCatalog(
   agentId: string | null,
   user: string | null,
   sandboxSelected: boolean,
+  poll = true,
 ) {
   const info = useServerInfo();
   const capabilities =
@@ -45,7 +47,7 @@ export function useNewSandboxModelCatalog(
     info !== "loading" &&
     (capabilities?.inference_models === true || defaultModelsOffered);
   const previewEnabled = previewsOffered && harness !== null;
-  const preview = useSandboxModelOptions(provider, harness, agentId, user, previewEnabled);
+  const preview = useSandboxModelOptions(provider, harness, agentId, user, previewEnabled, poll);
   // A harness the default catalog cannot serve keeps its ordinary picker.
   const defaultModelsEnabled = defaultModelsOffered && preview.data?.status !== "unconfigured";
   // The agent's last sandbox session catalog is more accurate than the gateway preview.

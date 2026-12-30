@@ -14421,6 +14421,7 @@ describe("managed sandbox inference models", () => {
         "a1",
         null,
         false,
+        true,
       );
       expect(screen.queryByTestId("sandbox-model-provider")).toBeNull();
       expect(screen.queryByRole("alert")).toBeNull();
@@ -14507,6 +14508,7 @@ describe("managed sandbox inference models", () => {
       "codex-native",
       "a2",
       null,
+      true,
       true,
     );
     const menu = sandboxModelMenu();
@@ -14607,6 +14609,7 @@ describe("managed sandbox inference models", () => {
       "a1",
       null,
       true,
+      true,
     );
   });
 
@@ -14667,6 +14670,7 @@ describe("managed sandbox inference models", () => {
       "acp:private",
       "a_acp",
       null,
+      true,
       true,
     );
   });
@@ -14867,6 +14871,7 @@ describe("managed sandbox gateway preview", () => {
       "codex-native",
       "a2",
       null,
+      true,
       true,
     );
   });
@@ -15126,6 +15131,7 @@ describe("managed sandbox gateway preview", () => {
       "a_polly",
       null,
       true,
+      true,
     );
   });
 
@@ -15245,6 +15251,7 @@ describe("managed sandbox gateway preview", () => {
       "a1",
       null,
       true,
+      true,
     );
     expect(screen.queryByTestId("sandbox-model-provider")).toBeNull();
     const menu = screen
@@ -15301,6 +15308,7 @@ describe("managed sandbox gateway preview", () => {
       "a2",
       null,
       false,
+      true,
     );
     expect(
       screen.getByTestId(`new-chat-landing-agent-model-${CODEX_MODEL_OPTIONS_RESULT.data[0].id}`),

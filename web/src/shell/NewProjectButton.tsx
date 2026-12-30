@@ -639,7 +639,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                   harness,
                   model:
                     modelChoices.harnessTakesModel && model !== NO_RUN_ON_TARGET
-                      ? model
+                      ? modelChoices.resolveModelId(model)
                       : undefined,
                   effort:
                     shownEffort.options !== null ? (shownEffort.value ?? undefined) : undefined,
