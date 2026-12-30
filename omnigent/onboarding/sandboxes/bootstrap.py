@@ -688,6 +688,7 @@ def connect_sandbox_host(
         f"▸ Registering sandbox '{sandbox_id}' as a host with {display_server_url(server_url)}"
     )
     # The executed command keeps the wire URL — it must work verbatim in-sandbox.
+    launcher.prepare_connect(sandbox_id)
     if host_name is not None:
         set_sandbox_host_name(launcher, sandbox_id, host_name)
     click.echo(f"  → running `{cli_invocation()} host` in the sandbox (Ctrl-C to detach)")

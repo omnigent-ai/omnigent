@@ -368,6 +368,61 @@ describe("ProjectSettingsDialog", () => {
     expect(onOpenChange).not.toHaveBeenCalled();
   });
 
+  it("saves the selected provider before enabling Factory and starting the Lead", async () => {
+    factoryEnabledMock.real = true;
+    factoryEnabledMock.value = null;
+    serverInfoMock.value = {
+      ...serverInfoMock.value,
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "daytona",
+      sandbox_providers: ["daytona", "modal"],
+    };
+    const requests: string[] = [];
+    const fallback = globalThis.fetch;
+    let optedIn = false;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "PATCH") requests.push("PATCH");
+      if (path === "/v1/sessions/projects") return Response.json([{ id: "p_1", name: "Work" }]);
+      if (path === "/v1/harnesses") return Response.json({ data: [], factory_role_modes: {} });
+      if (path === "/v1/projects/p_1/factory") {
+        if (method === "PUT") {
+          requests.push("PUT");
+          optedIn = true;
+        }
+        return Response.json({ enabled: optedIn });
+      }
+      if (path.endsWith("/identities/orchestrator/session")) {
+        requests.push("POST");
+        return Response.json({ session_id: "lead-session" });
+      }
+      return fallback(input, init);
+    });
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { host_id: "h1", workspace: "/old", agent_id: "ag_1" },
+    });
+    projectPatch.mockImplementation(async (_id, config) => {
+      const project = { id: "p_1", name: "Work", config };
+      projectGet.mockResolvedValue(project);
+      return project;
+    });
+    renderDialog();
+    await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
+    chooseHost("Modal Sandbox");
+    const toggle = await screen.findByRole("switch", { name: "Factory" });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+    await waitFor(() => expect(requests).toEqual(["PATCH", "PUT", "POST"]));
+    expect(projectPatch).toHaveBeenCalledWith("p_1", {
+      host_id: "__sandbox__",
+      sandbox_provider: "modal",
+      agent_id: "ag_1",
+    });
+  });
+
   it("validates a cleared draft host when Factory enables against a saved host", async () => {
     projectGet.mockResolvedValue({
       id: "p_1",
@@ -1637,6 +1692,190 @@ describe("ProjectSettingsDialog", () => {
       return view;
     }
 
+    function offerProviders() {
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        managed_sandboxes_enabled: true,
+        sandbox_provider: "daytona",
+        sandbox_providers: ["daytona", "modal"],
+        sandbox_provider_capabilities: { daytona: { repo_catalog: catalog } },
+      };
+    }
+
+    it("switches the selected provider and repository catalog, and reopens with the saved choice", async () => {
+      factoryEnabledMock.value = true;
+      offerProviders();
+      const { unmount } = await openSettings({
+        host_id: "__sandbox__",
+        sandbox_provider: "modal",
+        repository: { url: repoUrl, branch: "dev" },
+      });
+      expect(screen.getByTestId("project-settings-host")).toHaveTextContent("Modal Sandbox");
+      expect(screen.getByLabelText("Branch for example-repo")).toHaveValue("dev");
+      chooseHost("Daytona Sandbox");
+      expect(screen.getByTestId("project-settings-host")).toHaveTextContent("Daytona Sandbox");
+      expect(screen.queryByLabelText("Repository URL")).toBeNull();
+      expect(screen.getByTestId("project-settings-repo-note")).toHaveTextContent(
+        "Daytona Sandbox can't open this repository",
+      );
+      expect(screen.getByText(/roles won't start while dev is saved/)).toBeVisible();
+      expect(screen.getByRole("button", { name: "Clear branch" })).toBeVisible();
+      fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+      fireEvent.click(screen.getByRole("option", { name: catalog[1].name }));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      const saved = {
+        host_id: "__sandbox__",
+        sandbox_provider: "daytona",
+        repository: { url: catalog[1].url },
+      };
+      await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", saved));
+      unmount();
+      await openSettings(saved);
+      expect(screen.getByTestId("project-settings-host")).toHaveTextContent("Daytona Sandbox");
+      expect(screen.getByRole("combobox", { name: "Repository" })).toHaveTextContent(
+        catalog[1].name,
+      );
+    });
+
+    it("clears a saved branch after switching to a catalog provider", async () => {
+      factoryEnabledMock.value = true;
+      offerProviders();
+      await openSettings({
+        host_id: "__sandbox__",
+        sandbox_provider: "modal",
+        repository: { url: catalog[0].url, branch: "dev" },
+      });
+      chooseHost("Daytona Sandbox");
+      expect(screen.getByRole("combobox", { name: "Repository" })).toHaveTextContent(
+        catalog[0].name,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Clear branch" }));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+          sandbox_provider: "daytona",
+          repository: { url: catalog[0].url },
+        }),
+      );
+    });
+
+    it("switches from a catalog provider to a free-form provider", async () => {
+      factoryEnabledMock.value = true;
+      offerProviders();
+      await openSettings({
+        host_id: "__sandbox__",
+        sandbox_provider: "daytona",
+        repository: { url: catalog[0].url },
+      });
+      expect(screen.getByRole("combobox", { name: "Repository" })).toBeVisible();
+      chooseHost("Modal Sandbox");
+      expect(screen.queryByRole("combobox", { name: "Repository" })).toBeNull();
+      expect(screen.getByRole("button", { name: `Remove ${catalog[0].name}` })).toBeVisible();
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+          sandbox_provider: "modal",
+          repository: { url: catalog[0].url },
+        }),
+      );
+    });
+
+    it("preserves a provider-less default until explicitly switching providers", async () => {
+      factoryEnabledMock.value = true;
+      offerProviders();
+      const config = { host_id: "__sandbox__" };
+      const { unmount } = await openSettings(config);
+      expect(screen.getByTestId("project-settings-host")).toHaveTextContent("Daytona Sandbox");
+      fireEvent.click(screen.getByTestId("project-settings-worktree"));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", { ...config, use_worktree: true }),
+      );
+      unmount();
+      await openSettings(config);
+      chooseHost("Modal Sandbox");
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          ...config,
+          sandbox_provider: "modal",
+        }),
+      );
+    });
+
+    it("preserves an unavailable provider until another provider is selected", async () => {
+      factoryEnabledMock.value = true;
+      offerProviders();
+      const config = { host_id: "__sandbox__", sandbox_provider: "retired" };
+      const { unmount } = await openSettings(config);
+      expect(screen.getByTestId("project-settings-host")).toHaveTextContent(
+        "Retired Sandbox (unavailable)",
+      );
+      fireEvent.click(screen.getByTestId("project-settings-worktree"));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", { ...config, use_worktree: true }),
+      );
+      unmount();
+      await openSettings(config);
+      chooseHost("Daytona Sandbox");
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+          sandbox_provider: "daytona",
+        }),
+      );
+    });
+
+    it("switches between a local host and a non-default provider without stale placement", async () => {
+      factoryEnabledMock.value = true;
+      offerProviders();
+      const { unmount } = await openSettings({ host_id: "h1", workspace: "/old" });
+      chooseHost("Modal Sandbox");
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      const sandbox = { host_id: "__sandbox__", sandbox_provider: "modal" };
+      await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", sandbox));
+      unmount();
+      await openSettings(sandbox);
+      chooseHost("Laptop");
+      fireEvent.click(screen.getByText("Browse…"));
+      fireEvent.click(screen.getByText("pick dir"));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "h1",
+          workspace: "/picked/dir",
+        }),
+      );
+    });
+
+    it("clears a sandbox provider when choosing no host outside Factory", async () => {
+      offerProviders();
+      await openSettings({ host_id: "__sandbox__", sandbox_provider: "modal" });
+      chooseHost("None, choose for each session");
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", {}));
+    });
+
+    it("offers the provider-less sandbox and removes a stale provider when selected", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        managed_sandboxes_enabled: true,
+        sandbox_provider: null,
+        sandbox_providers: [],
+      };
+      await openSettings({ host_id: "__sandbox__", sandbox_provider: "retired" });
+      chooseHost("New Sandbox");
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", { host_id: "__sandbox__" }),
+      );
+    });
+
     // An owner replaces a Factory project's repository and keeps the rest of its config.
     it("saves an edited repository and branch with the stored config", async () => {
       factoryEnabledMock.value = true;
@@ -2042,6 +2281,7 @@ describe("ProjectSettingsDialog", () => {
       await waitFor(() =>
         expect(projectPatch).toHaveBeenCalledWith("p_1", {
           host_id: "__sandbox__",
+          sandbox_provider: "modal",
           repository: { url: catalog[0].url },
         }),
       );
@@ -2070,6 +2310,7 @@ describe("ProjectSettingsDialog", () => {
       await waitFor(() =>
         expect(projectPatch).toHaveBeenCalledWith("p_1", {
           host_id: "__sandbox__",
+          sandbox_provider: "modal",
           repository: { url: catalog[0].url },
         }),
       );
