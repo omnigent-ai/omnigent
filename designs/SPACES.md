@@ -199,7 +199,11 @@ space records it on the viewer's shelf (`shelf/opened/all`, `{"items": [{"space_
 "opened_at"}]}`, newest first, at most 50; reopening one within an hour doesn't rewrite it).
 Where shares can't be listed, "Shared with you" is that list: each entry is checked for
 access like a pin, and ones revoked, deleted or now the viewer's own drop out and are
-forgotten. The web UI then says shared spaces show up after you open their link.
+forgotten. A space the deployment's policy withholds for now (`SpacePermissions.withheld`, or
+`AccessWithheld` for a template) is refused and hidden the same way, but its pin and its entries
+in these lists are kept, so they return when the policy allows it. Withheld pins don't count
+toward the 50 a viewer can have; at most 100 are stored in all, and past that the oldest
+withheld ones are dropped. The web UI then says shared spaces show up after you open their link.
 
 ## Permissions
 
