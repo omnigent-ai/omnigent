@@ -80,10 +80,13 @@ def _drained_lookups(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 def observe_create(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gh: list[list[str]]
 ) -> Callable[..., dict[str, str]]:
-    """Report a Claude Bash call with creation metadata; return the registry."""
+    """Report a Claude Bash call with optional creation metadata; return the registry."""
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
 
-    def observe(command: str, stdout: str, *, metadata_url: str = NEWER) -> dict[str, str]:
+    def observe(command: str, stdout: str, *, metadata_url: str | None = NEWER) -> dict[str, str]:
+        response: dict[str, object] = {"stdout": stdout, "stderr": "", "interrupted": False}
+        if metadata_url is not None:
+            response["gitOperation"] = {"pr": {"url": metadata_url, "action": "created"}}
         with _drained_lookups(monkeypatch):
             observe_hook(
                 "conv_create",
@@ -91,12 +94,7 @@ def observe_create(
                     "hook_event_name": "PostToolUse",
                     "tool_name": "Bash",
                     "tool_input": {"command": command},
-                    "tool_response": {
-                        "stdout": stdout,
-                        "stderr": "",
-                        "interrupted": False,
-                        "gitOperation": {"pr": {"url": metadata_url, "action": "created"}},
-                    },
+                    "tool_response": response,
                     "tool_use_id": "create",
                 },
             )
@@ -295,34 +293,16 @@ def test_unparsable_pr_selectors_keep_the_created_pr(
     assert relationships == {NEWER: "created"}
 
 
-def _observe_without_metadata(monkeypatch: pytest.MonkeyPatch, command: str, stdout: str) -> dict:
-    """Report a Bash call whose response carries no creation metadata; return the registry."""
-    with _drained_lookups(monkeypatch):
-        observe_hook(
-            "conv_captured",
-            {
-                "hook_event_name": "PostToolUse",
-                "tool_name": "Bash",
-                "tool_input": {"command": command},
-                "tool_response": {"stdout": stdout, "stderr": "", "interrupted": False},
-                "tool_use_id": "captured",
-            },
-        )
-    return {entry.url: entry.relationship for entry in SessionPrRegistry("conv_captured").list()}
-
-
 @pytest.mark.parametrize(
     "command,url",
     [
         ('PR=$(gh pr view --json url -q .url); gh pr edit "$PR" --add-label x', NEW),
-        ("pr=$(gh pr create --fill); gh pr edit --add-label x", OLD),
     ],
 )
 def test_a_captured_command_keeps_the_outer_commands_link(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gh: list[list[str]], command: str, url: str
+    observe_create: Callable[..., dict[str, str]], command: str, url: str
 ) -> None:
-    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
-    assert _observe_without_metadata(monkeypatch, command, f"{url}\n") == {url: "worked_on"}
+    assert observe_create(command, f"{url}\n", metadata_url=None) == {url: "worked_on"}
 
 
 @pytest.mark.parametrize(
@@ -332,30 +312,21 @@ def test_a_captured_command_keeps_the_outer_commands_link(
         ('pr=$(gh pr create --fill); echo "${pr}"', f"{NEW}\n"),
         ('export PR=$(gh pr create --fill) && echo "$PR"', f"{NEW}\n"),
         ("pr=`gh pr create --fill`; echo $pr", f"{NEW}\n"),
-        (
-            "export GH_TOKEN=$(gh auth token -u me); cd /work\n"
-            'pr=$(gh pr create -R example/one --head me:x --body-file b.md); echo "$pr"\n'
-            'gh pr comment "$pr" --body "/review"; gh pr view "$pr" --json state --jq .state',
-            f"{NEW}\n{NEW}#issuecomment-1\nOPEN\n",
-        ),
     ],
 )
 def test_creates_inside_substitutions_record_the_printed_pr(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    observe_create: Callable[..., dict[str, str]],
     gh: list[list[str]],
     command: str,
     stdout: str,
 ) -> None:
-    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
-    assert _observe_without_metadata(monkeypatch, command, stdout) == {NEW: "created"}
+    assert observe_create(command, stdout, metadata_url=None) == {NEW: "created"}
     assert _pr_lookups(gh) == ["repos/example/one/pulls/41"]
 
 
 @pytest.mark.parametrize(
     "command",
     [
-        'pr=$(gh pr view 41 -R example/one --json url --jq .url); echo "$pr"',
         "echo '$(gh pr create --fill)'",
         "cat > create.sh <<'EOF'\npr=$(gh pr create --fill)\nEOF\necho " + NEW,
         'pr=$(gh pr create --fill) || echo "$pr"',
@@ -364,15 +335,15 @@ def test_creates_inside_substitutions_record_the_printed_pr(
         'echo "${x:-$(gh pr create --fill)}"',
         'pr=$(false && gh pr create --fill); echo "$pr"',
         'false && pr=$(gh pr create --fill); echo "$pr"',
-        "echo " + NEW + "\npr=$(exit 0; gh pr create --fill)",
         "echo " + NEW + "\nexit 0\npr=$(gh pr create --fill)",
         "false &\\\n& pr=$(gh pr create --fill)\necho " + NEW,
         "x=present\necho \"${x:-'}'$(gh pr create --fill)}\"\necho " + NEW,
+        'x=present\necho "${x:-${y:-fallback}$(gh pr create --fill)}"\necho ' + NEW,
+        'echo hi; pr=$(gh pr create --fill); echo "$pr"',
     ],
 )
 def test_substitutions_without_a_create_record_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gh: list[list[str]], command: str
+    observe_create: Callable[..., dict[str, str]], gh: list[list[str]], command: str
 ) -> None:
-    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
-    assert _observe_without_metadata(monkeypatch, command, f"{NEW}\n") == {}
+    assert observe_create(command, f"{NEW}\n", metadata_url=None) == {}
     assert _pr_lookups(gh) == []

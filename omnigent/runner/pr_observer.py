@@ -316,7 +316,6 @@ _UNMODELED_WORDS = frozenset(
         "!",
     }
 )
-_TERMINATING_WORDS = frozenset({"exit", "return", "exec"})
 # Operators, longest first. Quoted and backslash-escaped characters are never operators.
 _SHELL_OPERATORS = ("&&", "||", "(", ")", ";", "&", "|", "\n")
 
@@ -463,108 +462,34 @@ def _shell_segments(command: str) -> list[ShellSegment]:
     return [step for step in steps if isinstance(step, ShellSegment)]
 
 
-def _substitution_bodies(command: str) -> list[str] | None:
-    """Return bodies before unquoted ``&&`` or terminating words; require one simple command.
-
-    Single quotes and here-docs are skipped, so substitutions in an unquoted here-document
-    are missed. Returns None for ``||``, ``$'...'``, line continuations, quotes or nesting
-    in ``${...}``, control flow, function definitions or other unbounded syntax.
-    """
-    if "\\\n" in command:
-        return None
-    bodies: list[str] = []
-    seen_and = False
-    quote: str | None = None
-    heredocs: list[_Heredoc] = []
-    index = 0
-    while index < len(command):
-        char = command[index]
-        if quote == "'":
-            quote = None if char == "'" else quote
-            index += 1
-        elif char == "\\":
-            index += 2
-        elif command.startswith("${", index):
-            end = command.find("}", index + 2)
-            if end == -1 or any(
-                marker in command[index + 2 : end] for marker in ("'", '"', "$(", "`")
-            ):
-                return None
-            index = end + 1
-        elif char == "`" or command.startswith("$(", index):
-            if command.startswith("$((", index):
-                end = _arithmetic_end(command, index + 1)
-                body = None
-            else:
-                end = skip_command_substitution(command, index)
-                body = command[index + (1 if char == "`" else 2) : (end or 0) - 1]
-            if end is None:
-                return None
-            if body is not None and not seen_and:
-                bodies.append(re.sub(r"\\([\\$`])", r"\1", body) if char == "`" else body)
-            index = end
-        elif char == '"':
-            quote = None if quote == '"' else '"'
-            index += 1
-        elif quote is not None:
-            index += 1
-        elif char == "'":
-            quote = char
-            index += 1
-        elif command.startswith("$'", index) or (
-            char == "(" and re.match(r"\(\s*\)", command[index:])
-        ):
-            return None
-        elif char == "#" and (index == 0 or command[index - 1] in " \t\r\n;&|()"):
-            end = command.find("\n", index)
-            index = len(command) if end == -1 else end
-        elif (index == 0 or command[index - 1] in " \t\r\n;&|()") and (
-            word := re.match(r"[^\s;&|()<>]+", command[index:])
-        ):
-            if word.group() in _UNMODELED_WORDS:
-                return None
-            if word.group() in _TERMINATING_WORDS:
-                return bodies
-            index += 1
-        elif command.startswith("||", index):
-            return None
-        elif command.startswith("&&", index):
-            seen_and = True
-            index += 2
-        elif command.startswith("<<<", index):
-            index += 3
-        elif command.startswith("<<", index):
-            heredoc = _heredoc_operator(command, index)
-            if heredoc is None:
-                return None
-            heredocs.append(heredoc)
-            index += 2
-        elif char == "\n" and heredocs:
-            index += 1
-            for heredoc in heredocs:
-                end = _heredoc_body_end(command, index, heredoc)
-                if end is None:
-                    return None
-                index = end
-            heredocs = []
-        else:
-            index += 1
-    return bodies
+_CAPTURED_CREATE_ASSIGNMENT = re.compile(
+    r"\s*(?:export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=(?P<substitution>\$\(|`)"
+)
 
 
 def _captured_segments(command: str) -> list[ShellSegment]:
-    """Return captured segments only when a substitution body is one simple command."""
-    found: list[ShellSegment] = []
-    for body in _substitution_bodies(command) or []:
-        if "$(" in body or "`" in body:
-            continue
-        items = _shell_items(body)
-        if items is None or len(items) != 1 or not isinstance(items[0], list):
-            continue
-        segments = _shell_segments(body)
-        if len(segments) == 1:
-            found.append(replace(segments[0], captured=True))
-    return found
+    """Capture only a first-statement create assignment; nothing before it can skip it
+    or wrap it in quotes, expansions, here-docs, functions or control flow.
+    """
+    match = _CAPTURED_CREATE_ASSIGNMENT.match(command)
+    if match is None:
+        return []
+    start = match.start("substitution")
+    if command.startswith("$((", start):
+        return []
+    end = skip_command_substitution(command, start)
+    if end is None or re.match(r"[ \t]*(?:$|;|\n|&&)", command[end:]) is None:
+        return []
+    body = command[start + (1 if command[start] == "`" else 2) : end - 1]
+    if any(marker in body for marker in ("$(", "${", "`", "\\", "\n")):
+        return []
+    items = _shell_items(body)
+    if items is None or len(items) != 1 or not isinstance(items[0], list):
+        return []
+    segments = _shell_segments(body)
+    if len(segments) != 1 or segments[0].invocation_tokens[:3] != ("gh", "pr", "create"):
+        return []
+    return [replace(segments[0], captured=True)]
 
 
 def _flat_shell_segments(command: str, depth: int = 0) -> list[ShellSegment]:
