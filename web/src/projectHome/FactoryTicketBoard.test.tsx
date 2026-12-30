@@ -2347,11 +2347,13 @@ describe("Factory project navigation", () => {
     expect(screen.queryByRole("link", { name: "Summary" })).toBeNull();
     expect(await screen.findByTestId("factory-ticket-board")).toBeVisible();
     expect(await screen.findByRole("button", { name: "Lead chat" })).toBeVisible();
-    const boardLocation = new URL(
-      screen.getByTestId("location").textContent!,
-      "https://example.test",
-    );
-    expect(Object.fromEntries(boardLocation.searchParams)).toEqual({ folder: "notes" });
+    await waitFor(() => {
+      const boardLocation = new URL(
+        screen.getByTestId("location").textContent!,
+        "https://example.test",
+      );
+      expect(Object.fromEntries(boardLocation.searchParams)).toEqual({ folder: "notes" });
+    });
     expect(
       recorded.some(({ path }) =>
         /\/(telemetry|merged-prs|line-stats|attribution)(?:\?|$)/.test(path),
@@ -6905,6 +6907,87 @@ describe("Factory team session panel", () => {
         expect(await screen.findByTestId("project-session-panel")).toBeVisible();
         await waitFor(() => expect(location()).toBe("/projects/Payments?session=lead-1"));
         expect(localStorage.getItem(viewStorageKey)).toBeNull();
+      });
+
+      it("keeps each view's Lead chat open or closed as the viewer switches views", async () => {
+        const configStorageKey = storageKey.replace("sessionPanel", "rulesSessionPanel");
+        serveViews();
+        renderHome(true, undefined, withViews);
+        const views = within(await screen.findByRole("navigation", { name: "Project views" }));
+        const showView = async (view: string, content: string | null) => {
+          fireEvent.click(views.getByRole("link", { name: view }));
+          if (content) expect(await screen.findByTestId(content)).toBeVisible();
+          else await screen.findByRole("link", { name: /Fix the login redirect/ });
+          expect(currentView()).toBe(view);
+        };
+        fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+        await screen.findByRole("complementary", { name: "Lead chat" });
+
+        await showView("Config", "factory-rules-content");
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
+        expect(location()).toBe("/projects/Payments?tab=rules");
+        fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
+        expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        expect(screen.getByTestId("factory-rules-content")).toBeVisible();
+        expect(location()).toBe("/projects/Payments?tab=rules&session=lead-1");
+        await waitFor(() => expect(localStorage.getItem(configStorageKey)).toBe("lead-1"));
+
+        await showView("Home", "factory-home-space");
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
+        await showView("Board", null);
+        expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        await waitFor(() => expect(location()).toBe("/projects/Payments?session=lead-1"));
+        await showView("Config", "factory-rules-content");
+        expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        await waitFor(() => expect(location()).toBe("/projects/Payments?tab=rules&session=lead-1"));
+
+        // Closing Config's chat leaves the Board's open.
+        fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
+        await waitFor(() => expect(screen.queryByTestId("project-session-panel")).toBeNull());
+        expect(localStorage.getItem(configStorageKey)).toBeNull();
+        expect(localStorage.getItem(storageKey)).toBe("lead-1");
+        await showView("Board", null);
+        expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        await showView("Config", "factory-rules-content");
+        await act(async () => {});
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
+        expect(location()).toBe("/projects/Payments?tab=rules");
+      });
+
+      it("comes back to Home with the Lead chat left open beside it", async () => {
+        const homeStorageKey = storageKey.replace("sessionPanel", "homeSessionPanel");
+        serveViews();
+        renderHome(true, "/projects/Payments?tab=home", withViews);
+        expect(await screen.findByTestId("factory-home-space")).toBeVisible();
+        fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+        expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        expect(screen.getByTestId("factory-home-space")).toBeVisible();
+        await waitFor(() => expect(localStorage.getItem(homeStorageKey)).toBe("lead-1"));
+        expect(localStorage.getItem(storageKey)).toBeNull();
+
+        fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+        await screen.findByText("Elsewhere");
+        fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+
+        expect(await screen.findByTestId("factory-home-space")).toBeVisible();
+        expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        await waitFor(() => expect(location()).toBe("/projects/Payments?tab=home&session=lead-1"));
+        expect(currentView()).toBe("Home");
+      });
+
+      it("lets a ticket opened beside Home replace every view's remembered chat", async () => {
+        const homeStorageKey = storageKey.replace("sessionPanel", "homeSessionPanel");
+        localStorage.setItem(storageKey, "lead-1");
+        localStorage.setItem(homeStorageKey, "lead-1");
+        serveViews();
+        renderHome(true, `/projects/Payments?tab=home&ticket=${TICKET_ID}`, withViews);
+        const panel = await screen.findByTestId("factory-ticket-panel");
+        await within(panel).findByText("It loops after sign-in.");
+        await waitFor(() => {
+          expect(localStorage.getItem(storageKey)).toBeNull();
+          expect(localStorage.getItem(homeStorageKey)).toBeNull();
+        });
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
       });
 
       it.each(

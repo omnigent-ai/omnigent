@@ -1511,6 +1511,21 @@ describe("ProjectHomeTitle", () => {
     expect(screen.queryByRole("button", { name: /^Chat with / })).toBeNull();
   });
 
+  it.each(["home", "rules"])("opens the Lead chat beside the %s view", async (tab) => {
+    serveProject({ leadSession: "session-lead", betaAvailable: true });
+    mocks.factoryFeature = true;
+    mocks.realFactoryProject = true;
+    renderTitle({
+      factoryAvailable: true,
+      showActions: true,
+      initialEntry: `/projects/Payments?tab=${tab}`,
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Chat with Coordinator" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(`?tab=${tab}&session=session-lead`),
+    );
+  });
+
   it.each([false, true])("opens owner settings and actions (Factory: %s)", (factoryFeature) => {
     mocks.factoryFeature = factoryFeature;
     renderTitle();

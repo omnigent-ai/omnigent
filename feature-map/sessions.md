@@ -449,13 +449,16 @@ the header menu), and each place is a separate entry point.
   and revoking Editor access. The server refuses levels its sharing mode
   disallows (`tests/server/routes/test_factory_routes.py`).
   **Lead chat**, above Files on the board's rail, toggles the Lead's existing
-  in-page chat panel and shows its pressed state, reusing the panel's URL state.
+  in-page chat panel beside the current view (Home, Board or Config) and shows its
+  pressed state, reusing the panel's URL state.
   The last ticket/session panel is remembered per viewer and project, restored on initial
-  arrival or an in-app link (not Back or Forward), and forgotten when closed.
+  arrival or an in-app link (not Back or Forward), and forgotten when closed. The ticket
+  shows beside every view; each view remembers its own side chat, so switching views
+  brings back the chat that view last had open.
   When the panel moves from one team chat to another, its header gets **Back to
   {name}**, which returns to the earlier chat as the browser's Back does.
   It's hidden without an active Lead session. On desktop, **Chat with {Lead name}**
-  in the board header opens the same panel for Editors and above; clicking it again
+  in the project header opens the same panel on every view for Editors and above; clicking it again
   focuses the open chat. **New ticket** stays beside it as a secondary action.
   `web/src/projectHome/FactoryProjectToolsRail.test.tsx` and
   `web/src/projectHome/ProjectHomeHeader.test.tsx` cover these actions.
