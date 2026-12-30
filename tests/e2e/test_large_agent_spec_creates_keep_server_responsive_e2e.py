@@ -10,8 +10,10 @@ and socket message on the server waits with it.
 The server is real and nothing is slowed. The bundle is an agent with three
 sub-agents, each with a prompt of about 200 KB. Eight clients create a session
 from it at once while a separate process probes ``/health`` every 25 ms. Every
-create must succeed, and every probe call that overlaps the burst must answer
-within the limit. Failures correlate probe stages with server loop lag and GC pauses.
+create must succeed, the server may use little CPU while its loop is late, and
+every probe call must answer within a looser wall-clock limit. A busy CI machine
+delays calls too, but the server uses little CPU then. Failures correlate probe
+stages with server loop lag and GC pauses.
 
 Run:
     uv run --no-sync pytest \\
@@ -45,9 +47,11 @@ _REPO = Path(__file__).resolve().parents[2]
 _CREATES = 8
 _SUB_AGENTS = 3
 _PROMPT_BYTES = 200 * 1024
-# A healthy call answers in a few milliseconds during the burst. Parsing these
-# specs with the pure-Python parser held calls for several hundred.
-_MAX_PROBE_LATENCY_S = 0.1
+# Server CPU time, on any thread, while the loop is late, over the whole burst. Healthy is
+# 0.1 to 0.2 s, also on a busy machine; the pure-Python parser takes 2.8 s.
+_MAX_LOOP_LATE_CPU_S = 1.0
+# Catches a loop blocked without using CPU. A busy machine has delayed calls by 0.36 s.
+_MAX_PROBE_LATENCY_S = 1.0
 _MIN_PROBE_CALLS = 5
 _INTERNAL = {"Origin": OMNIGENT_INTERNAL_WS_ORIGIN}
 
@@ -152,8 +156,20 @@ def test_a_burst_of_large_spec_session_creates_keeps_other_requests_fast(
         assert_responsive(window, max_latency_s=_MAX_PROBE_LATENCY_S, min_samples=_MIN_PROBE_CALLS)
     except AssertionError as stalled:
         problems.append(str(stalled))
+    timings = json.loads(server_timings.read_text()) if server_timings.exists() else None
+    if timings is None:
+        problems.append("the server wrote no loop timings")
+    else:
+        late_cpu_s = sum(
+            cpu for cpu, due, now in timings["loop_holds"] if due <= ended and now >= started
+        )
+        print(f"server CPU while its loop was late: {late_cpu_s * 1000:.0f} ms")
+        if late_cpu_s > _MAX_LOOP_LATE_CPU_S:
+            problems.append(
+                f"the server used {late_cpu_s:.2f} s of CPU while its loop was late "
+                f"(limit {_MAX_LOOP_LATE_CPU_S:.2f} s)"
+            )
     if problems:
-        timings = json.loads(server_timings.read_text()) if server_timings.exists() else None
         problems.append(
             format_stall_diagnostics(
                 window,
