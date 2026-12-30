@@ -578,15 +578,19 @@ async def test_a_thread_labelled_update_runs_a_fixed_number_of_statements(manage
         "key": "slack-thread",
         "value": "https://slack.com/archives/C0FORWARD/p1700000000000100",
     }
+    # Usage is written on its own thread; drain it on both sides so its session is counted whole.
+    usage_delivery = env.factory._stores["usage_delivery"]
+    assert await asyncio.to_thread(usage_delivery.flush)
     with recorded_statements(
         env.db_uri, engines=[env.beta._engine], own_work_only=True
     ) as statements:
         written = await env.client.patch(
             f"{tickets}/{plain.json()['id']}", json={"add_labels": [thread]}
         )
+        assert await asyncio.to_thread(usage_delivery.flush)
     assert written.status_code == 200, written.text
-    # Project and identity reads, the thread's claim and link, then the ticket's edit and Lead
-    # notice; each session opens with SQLite's two pragmas.
+    # Project and identity reads, the thread's claim and link, the ticket's edit and Lead notice,
+    # then the usage event; each session opens with SQLite's two pragmas.
     assert len(statements) == 42, statements
 
 
