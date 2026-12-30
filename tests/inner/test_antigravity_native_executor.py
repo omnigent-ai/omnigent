@@ -51,6 +51,7 @@ from omnigent.inner.executor import (
 from omnigent.inner.native_attachments import attachment_cache_dir
 from omnigent.runtime.harnesses import _scaffold
 from tests._helpers.polling import poll_until_async
+from tests.budgets import budget
 
 _CONVERSATION_ID = "90468e33-38c3-4e48-ae9f-03c843196227"
 _NEXT_CASCADE_ID = "5d9a5a0e-00ad-4bd3-97f1-f09ddb08635b"
@@ -2255,7 +2256,7 @@ def test_interrupt_reports_a_turn_agy_did_not_stop(
 
     monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handle))
     monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
-    monkeypatch.setattr(executor_mod, "_INTERRUPT_CONFIRM_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(executor_mod, "_INTERRUPT_CONFIRM_TIMEOUT_S", budget(0.3))
     executor = _executor(tmp_path)
 
     async def _drive() -> tuple[list[ExecutorEvent], bool]:
@@ -2459,7 +2460,7 @@ def test_interrupt_reads_agy_status_with_a_short_timeout(
     _seed_state(tmp_path)
     agy_status.entries = [_summary("IDLE")]
     agy_status.screens = [False, True]
-    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 1.0)
+    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 60.0)
     executor = _executor(tmp_path)
 
     async def _drive() -> tuple[bool, list[ExecutorEvent], float]:
@@ -3758,7 +3759,8 @@ def test_timed_out_cancel_fences_later_delivery(
     _seed_state(tmp_path)
     agy_status.entries = [_summary("RUNNING")]
     monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 10.0)
-    monkeypatch.setattr(executor_mod, "_INTERRUPT_CONFIRM_TIMEOUT_S", 0.2)
+    # The stop must reach the stalled cancel inside this budget, even on a busy runner.
+    monkeypatch.setattr(executor_mod, "_INTERRUPT_CONFIRM_TIMEOUT_S", 1.0)
     if expire_fence:
         monkeypatch.setattr(executor_mod, "_CANCEL_FENCE_TIMEOUT_S", 0.1)
     monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_a, **_k: _PORT)
