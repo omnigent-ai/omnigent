@@ -7,6 +7,7 @@ import {
   reconcileSuggestion,
   statusAfterUpdate,
   suggestionLinkTarget,
+  suggestionOutcome,
   suggestionPreview,
   unreadCountText,
   updateSuggestion,
@@ -239,6 +240,17 @@ describe("suggestionLinkTarget", () => {
     expect(suggestionLinkTarget({ type: "url", ref: "https://[" })).toBeNull();
     expect(suggestionLinkTarget({ type: "url", ref: " " })).toBeNull();
   });
+});
+
+it.each([
+  ["not_now", "Dismissed", true],
+  ["already_done", "Already done", true],
+  ["answered", "Answered", false],
+  ["withdrawn", "Withdrawn by the session", false],
+  ["added_later", "Closed", false],
+])("says how a %s item ended and whether it can reopen", (resolution, label, reopenable) => {
+  const closed = item({ resolution: resolution as Suggestion["resolution"] });
+  expect(suggestionOutcome(closed)).toEqual({ label, reopenable });
 });
 
 describe("suggestionPreview", () => {
