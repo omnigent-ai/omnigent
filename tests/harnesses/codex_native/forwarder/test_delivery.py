@@ -1056,3 +1056,35 @@ async def test_post_status_does_not_retry_permanent_400_on_terminal_edge(
 
     assert posted is False
     assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["idle", "failed"])
+async def test_post_status_propagates_auth_error_on_terminal_edge(
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+) -> None:
+    """Credential-lookup failures propagate immediately on terminal status edges."""
+    monkeypatch.setattr(fwd, "_sleep", AsyncMock())
+    failure = DatabricksAuthError("credentials unavailable")
+    calls = 0
+
+    class _AuthFailingClient:
+        async def post(self, url: str, json: dict[str, object]) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            raise failure
+
+    try:
+        with pytest.raises(DatabricksAuthError) as caught:
+            await fwd._post_status(
+                _AuthFailingClient(),  # type: ignore[arg-type]
+                "conv_codex1",
+                status,
+                response_id="codex_turn_1",
+            )
+    finally:
+        fwd._reset_forward_health()
+
+    assert caught.value is failure
+    assert calls == 1
