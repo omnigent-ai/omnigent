@@ -493,7 +493,10 @@ async def _refresh_claude_permission_hook_auth(
     :param refresh_interval_s: Delay between snapshot refreshes.
     """
     from omnigent.cli_auth import databricks_request_headers
-    from omnigent.harnesses.claude_native.bridge import update_permission_hook_auth_headers
+    from omnigent.harnesses.claude_native.bridge import (
+        permission_hook_generation,
+        update_permission_hook_auth_headers,
+    )
 
     last_token: str | None = None
     while True:
@@ -502,7 +505,15 @@ async def _refresh_claude_permission_hook_auth(
             token = await asyncio.to_thread(auth_token_factory)
             if token and token != last_token:
                 headers = databricks_request_headers(server_url, bearer_token=token)
-                if update_permission_hook_auth_headers(bridge_dir, headers):
+                # Read on the loop before the worker starts: if this refresh is cancelled
+                # and its worker resumes after a relaunch, the newer write wins.
+                generation = permission_hook_generation(bridge_dir)
+                if await asyncio.to_thread(
+                    update_permission_hook_auth_headers,
+                    bridge_dir,
+                    headers,
+                    expected_generation=generation,
+                ):
                     last_token = token
         except asyncio.CancelledError:
             raise

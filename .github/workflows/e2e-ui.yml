@@ -213,7 +213,7 @@ jobs:
             ${{ runner.os }}-playwright-
 
       - name: Install Playwright Chromium
-        run: uv run playwright install --with-deps chromium
+        run: uv run playwright install chromium
 
       - name: Build web SPA
         env:
@@ -348,7 +348,7 @@ jobs:
 
       - name: Install Playwright Chromium
         run: |
-          uv run playwright install --with-deps chromium
+          uv run playwright install chromium
 
       - name: Build web SPA
         # Build BEFORE pytest: Vite's emptyOutDir clobbers the static dir,
