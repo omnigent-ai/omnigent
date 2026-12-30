@@ -150,9 +150,7 @@ SHARE_MODES = ("space", "template")
 # Spaces one listing reads at once: enough to flatten a page, few enough for a store's limits.
 _LIST_CONCURRENCY = 8
 MAX_PINNED_SPACES = 50
-# Pins kept in all, with those withheld from the viewer for now, which don't count above. A
-# storage bound, not a limit a request meets: past it the oldest withheld pins make room, and no
-# pin is refused because of it.
+# Pins kept in all, with those withheld from the viewer for now, which don't count above.
 MAX_STORED_PINS = 2 * MAX_PINNED_SPACES
 # Other people's spaces the viewer opened, newest first: "Shared with you" where the store
 # can't list shares. Reopening one within the interval doesn't rewrite the list.
@@ -1210,7 +1208,8 @@ class SpaceService:
         rename writes first) when a rename stopped between the two, and, when the owner reads
         them, the owner they name with the space's own. Best effort, unless *required*: then an
         owner repair that is due but can't be made now (its lock is busy, or the write failed)
-        raises :class:`Busy`, retryable, rather than answer with settings naming someone else."""
+        raises :class:`Busy`, retryable, rather than answer with settings naming someone else;
+        under a fence admitted for another space it is skipped, as without *required*."""
         # One read of the head serves the settings and both checks.
         stored = self._state(space).get("settings", "current")
         settings = self._settings_from(space, stored)

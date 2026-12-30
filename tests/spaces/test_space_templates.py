@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from omnigent.spaces.access import FULL_ACCESS, TEMPLATE_ONLY, SpacePermissions
+from omnigent.spaces.access import FULL_ACCESS, TEMPLATE_ONLY
 from omnigent.spaces.documents import ImmutableDocumentStore
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer
 from omnigent.stores.space_store import (
@@ -18,7 +18,6 @@ from omnigent.stores.space_store import (
     CorruptData,
     InvalidInput,
     NotFound,
-    Space,
 )
 from tests._helpers.file_access import posix_path
 from tests.spaces.conftest import (
@@ -934,11 +933,6 @@ class CaseBlindAccess(GrantedAccess):
     def same_user(self, left: str, right: str) -> bool:
         return left.casefold() == right.casefold()
 
-    def permissions(self, viewer_id: str, space: Space) -> SpacePermissions:
-        if self.same_user(viewer_id, space.owner_id):
-            return FULL_ACCESS
-        return super().permissions(viewer_id, space)
-
 
 def test_listing_templates_repairs_one_whose_settings_name_someone_else(spaces: Fixture) -> None:
     from omnigent.stores.space_store.deadline import write_fence
@@ -1015,6 +1009,9 @@ def test_where_usernames_ignore_case_the_owner_under_another_case_repairs_and_us
     app = publish_template(spaces)
     named = _name_another_owner(spaces, app)
     access = CaseBlindAccess(spaces.store)
+    access.grants = spaces.access.grants
+    # The deployment's grants give the owner their space under any case.
+    spaces.access.grants[person(1).upper(), app["id"]] = FULL_ACCESS
     owner = SpaceService(spaces.store, access, SpaceViewer(person(1).upper()))
 
     owner.get(app["id"])
