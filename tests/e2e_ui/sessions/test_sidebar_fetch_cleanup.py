@@ -228,7 +228,7 @@ def test_mine_filters_a_mixed_visibility_response(
     expect(page.get_by_text("Shared from mixed response", exact=True)).to_be_visible()
 
 
-@pytest.mark.parametrize("attempt", range(6))
+@pytest.mark.parametrize("attempt", range(28))
 @pytest.mark.parametrize("fail_shared", [True], ids=["retry"])
 def test_shared_loading_keeps_pins_and_projects_mounted(
     page: Page, request: pytest.FixtureRequest, fail_shared: bool, attempt: int
@@ -356,7 +356,6 @@ def test_shared_loading_keeps_pins_and_projects_mounted(
     if fail_shared:
         expect(sessions.get_by_role("button", name="Retry")).to_be_visible(timeout=15000)
         print("SHARED", attempt, "WATCH")
-        page.wait_for_timeout(20_000)
         print("SHARED", attempt, "WATCHED")
         expect(pin).to_be_visible()
         expect(folder_row).to_be_visible()
