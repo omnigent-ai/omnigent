@@ -70,7 +70,12 @@ from omnigent.harnesses.opencode_native.client import (
     OpenCodeClient,
     opencode_version_check_skipped,
 )
+from omnigent.harnesses.opencode_native.process_registry import (
+    OpenCodeNativeServerRegistration,
+    register_opencode_native_server,
+)
 from omnigent.harnesses.opencode_native.provider import build_opencode_config_gate_content
+from omnigent.inner import _proc
 from omnigent.inner._proc import process_create_time
 from omnigent.inner.agent_env import forwarded_session_env_names
 from omnigent.process_logging import harness_stderr_capture_enabled
@@ -573,6 +578,7 @@ class OpenCodeNativeServer:
         self.port: int | None = port
         self.process: subprocess.Popen[bytes] | None = None
         self.process_start_id: str | None = None
+        self.process_registration: OpenCodeNativeServerRegistration | None = None
         self.version: str | None = None
         # Raw recent stderr lines; only redacted excerpts ever leave the process.
         self.recent_stderr: deque[str] = deque(maxlen=_STDERR_RECENT_LINES)
@@ -654,6 +660,7 @@ class OpenCodeNativeServer:
             self.xdg_data_home,
         )
         self.recent_stderr.clear()
+        # Own process group, recorded so host maintenance can reap it if this runner dies.
         self.process = subprocess.Popen(
             argv,
             cwd=str(self.workspace),
@@ -662,11 +669,13 @@ class OpenCodeNativeServer:
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE if self._stderr_capture else subprocess.DEVNULL,
+            **_proc.spawn_kwargs(),
         )
         self.process_start_id = _process_start_id(self.process.pid)
         if self._stderr_capture and self.process.stderr is not None:
             self._start_stderr_capture(self.process.stderr, pid=self.process.pid)
         try:
+            self.process_registration = register_opencode_native_server(self.process.pid)
             await self._wait_until_ready()
         except BaseException:
             # No caller owns the child until startup succeeds.
@@ -872,12 +881,15 @@ class OpenCodeNativeServer:
             try:
                 await asyncio.to_thread(process.wait, _STDIN_CLOSE_GRACE_S)
             except subprocess.TimeoutExpired:
-                process.terminate()
+                _proc.terminate_tree(process)
                 try:
                     await asyncio.to_thread(process.wait, 10)
                 except subprocess.TimeoutExpired:
-                    process.kill()
+                    _proc.kill_tree(process)
                     await asyncio.to_thread(process.wait)
+        if self.process_registration is not None:
+            self.process_registration.release()
+            self.process_registration = None
         self.process = None
         self.process_start_id = None
         await self._stop_stderr_capture()

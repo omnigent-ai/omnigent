@@ -648,7 +648,7 @@ function ProjectDocumentBody({
   const [readRefused, setReadRefused] = useState(false);
   const mime = mimeEssence(file.content_type);
   const text = isProjectTextFile(mime, file.filename);
-  // Only explicit preview types select a renderer. Extension fallbacks stay plain text.
+  // Unrelated MIME types keep their own renderer even with a Markdown filename.
   const textExtension: Record<string, string> = {
     "text/html": "html",
     "text/markdown": "md",
@@ -659,7 +659,13 @@ function ProjectDocumentBody({
     "application/xml": "xml",
   };
   const extension =
-    mime === "text/plain" && /\.(md|markdown)$/i.test(file.filename)
+    [
+      "text/plain",
+      "application/octet-stream",
+      "text/md",
+      "text/x-web-markdown",
+      "application/markdown",
+    ].includes(mime) && /\.(md|markdown)$/i.test(file.filename)
       ? "md"
       : (textExtension[mime] ?? "txt");
   const renderPath = text ? `${file.id}.${extension}` : file.filename;

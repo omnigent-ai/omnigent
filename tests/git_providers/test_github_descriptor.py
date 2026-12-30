@@ -173,6 +173,21 @@ def test_github_remotes_parse(url: str) -> None:
 @pytest.mark.parametrize(
     "url",
     [
+        "https://github.com/o/r.git/",
+        "https://github.com/o/r/",
+        "git@github.com:o/r.git/",
+        "ssh://git@github.com/o/r.git/",
+    ],
+)
+def test_github_remotes_with_a_trailing_slash_parse(url: str) -> None:
+    # git accepts a trailing slash; the repository must not keep ``.git``.
+    assert PROVIDER.parse_remote_url(url, EnvInstances()) == GITHUB_REMOTE
+    assert resolve_remote(url) == GITHUB_REMOTE
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
         "ssh://git@github.com:22/o/r.git",
         "https://github.com:443/o/r.git",
         "http://github.com:80/o/r",
