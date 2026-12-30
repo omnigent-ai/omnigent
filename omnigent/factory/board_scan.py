@@ -31,7 +31,6 @@ from omnigent.factory.background import (
     background_scope,
     project_owner_scope,
 )
-from omnigent.factory.beta.usage import record_pr_merged
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages
@@ -1002,6 +1001,9 @@ class BoardScan:
             if merged_at is not None and public and pending.get(url):
                 counted = (*scope, url)
                 if counted not in self._merge_counted and self._monotonic() < deadline:
+                    # Imported here so loading the server doesn't load the beta package.
+                    from omnigent.factory.beta.usage import record_pr_merged
+
                     self._merge_counted[counted] = True
                     await asyncio.to_thread(
                         record_pr_merged,
