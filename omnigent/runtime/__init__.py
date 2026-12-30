@@ -416,6 +416,21 @@ def child_questions_stamp() -> bool:
     return getattr(get_caps(), "remote_child_questions_available", False) is True
 
 
+def set_remote_pull_request_watch_available(available: object) -> None:
+    """Record the server's pull-request watch stamp; absent values disable it."""
+    get_caps().remote_pull_request_watch_available = available is True
+
+
+def pull_request_watch_stamp() -> bool:
+    """Read the live server answer in process, or its latest runner stamp."""
+    from omnigent.server.feature_flags import pull_request_watch_stamp as live_stamp
+
+    stamp = live_stamp()
+    if stamp is not None:
+        return stamp
+    return getattr(get_caps(), "remote_pull_request_watch_available", False) is True
+
+
 def routing_stamp() -> bool:
     """Whether this process can route, read the same way by every tool surface.
 

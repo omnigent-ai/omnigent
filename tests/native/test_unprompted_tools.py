@@ -12,6 +12,7 @@ from omnigent.spec.types import AgentSpec, ToolGroupsConfig
 from omnigent.tools.builtins.advise_models import SysAdviseModelsTool
 from omnigent.tools.builtins.journal import JOURNAL_TOOLS
 from omnigent.tools.builtins.sys_terminal import SysTerminalListTool, SysTerminalReadTool
+from omnigent.tools.builtins.watch import SysWatchPullRequestTool
 from omnigent.tools.manager import ToolManager
 
 
@@ -26,8 +27,14 @@ def test_every_registered_journal_timer_and_reminder_tool_runs_unprompted() -> N
 def test_each_unprompted_tool_is_a_registered_omnigent_tool_named_once() -> None:
     """A renamed or removed tool can't leave a stale approval behind."""
     spec = AgentSpec(spec_version=1, spawn=True, tool_groups=ToolGroupsConfig(files=True))
-    # Registered only when the server can route, and with the session's terminals.
-    conditional = (SysAdviseModelsTool, SysTerminalListTool, SysTerminalReadTool)
+    # Registered only when the server can route, with the session's terminals, or while the
+    # server's pull_request_watch flag is on.
+    conditional = (
+        SysAdviseModelsTool,
+        SysTerminalListTool,
+        SysTerminalReadTool,
+        SysWatchPullRequestTool,
+    )
     registered = set(ToolManager(spec).get_tool_names()) | {tool.name() for tool in conditional}
     assert set(UNPROMPTED_OMNIGENT_TOOLS) <= registered
     assert registered >= UNPROMPTED_MEMORY_TOOLS

@@ -491,7 +491,7 @@ _LIST_MODELS_TOOLS = frozenset({"sys_list_models"})
 # Priority 5g: Timer tools — saved and fired by the server as scheduled tasks.
 _TIMER_TOOLS = frozenset({"sys_timer_set", "sys_timer_cancel"})
 # Priority 5g.2: Session watcher tools — runner-local zero-LLM condition checks.
-_WATCH_TOOLS = frozenset({"sys_watch_set", "sys_watch_cancel"})
+_WATCH_TOOLS = frozenset({"sys_watch_set", "sys_watch_cancel", "sys_watch_pull_request"})
 
 # Priority 5f.3: sys_advise_models — server-side via MCP intercept;
 # included in the tool surface only when smart routing is enabled.
@@ -1302,10 +1302,10 @@ def should_dispatch_locally(tool_name: str, agent_spec: object = None) -> bool:
 # Granted tool names per live AgentSpec, effective harness, and server tool stamps,
 # keyed by ``id(spec)`` because AgentSpec is an unhashable dataclass. The weakref
 # guards against id reuse after the spec is garbage-collected. The routing answer
-# and child-question answers are part of the key, so a flip is seen
+# and the child-question and pull-request watch answers are part of the key, so a flip is seen
 # on the next call without clearing the cache.
 _granted_tool_names_cache: dict[
-    tuple[int, str | None, bool, bool], tuple[weakref.ref[AgentSpec], frozenset[str]]
+    tuple[int, str | None, bool, bool, bool], tuple[weakref.ref[AgentSpec], frozenset[str]]
 ] = {}
 _GRANTED_TOOL_NAMES_CACHE_MAX = 256
 
@@ -1347,9 +1347,15 @@ def _granted_tool_names(agent_spec: AgentSpec, harness: str | None = None) -> fr
     :raises Exception: Propagates ``ToolManager`` construction failures so
         callers can fail closed instead of guessing at the surface.
     """
-    from omnigent.runtime import child_questions_stamp, routing_stamp
+    from omnigent.runtime import child_questions_stamp, pull_request_watch_stamp, routing_stamp
 
-    cache_key = (id(agent_spec), harness, routing_stamp(), child_questions_stamp())
+    cache_key = (
+        id(agent_spec),
+        harness,
+        routing_stamp(),
+        child_questions_stamp(),
+        pull_request_watch_stamp(),
+    )
     cached = _granted_tool_names_cache.get(cache_key)
     if cached is not None and cached[0]() is agent_spec:
         return cached[1]
@@ -1395,6 +1401,11 @@ def _ungranted_tool_reason(
 
         if not child_questions_stamp():
             return "Child question answers are not enabled by the server"
+    if tool_name == "sys_watch_pull_request":
+        from omnigent.runtime import pull_request_watch_stamp
+
+        if not pull_request_watch_stamp():
+            return "Pull request watches are not enabled by the server"
     if agent_spec is None and tool_name in _FILE_TOOLS:
         return (
             f"tool {tool_name!r} is not enabled: the agent spec is unavailable, "
@@ -9927,6 +9938,18 @@ async def execute_tool(
                     session_inbox=session_inbox,
                     session_inboxes=session_inboxes,
                     watch_approval_checked=watch_approval_checked,
+                )
+            elif tool_name == "sys_watch_pull_request":
+                from omnigent.runner.pr_watch import execute_pr_watch_set
+
+                output = await execute_pr_watch_set(
+                    args,
+                    server_client=server_client,
+                    conversation_id=conversation_id,
+                    runner_workspace=runner_workspace,
+                    agent_spec=agent_spec,
+                    session_inbox=session_inbox,
+                    session_inboxes=session_inboxes,
                 )
             else:
                 output = await execute_watch_cancel(

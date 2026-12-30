@@ -61,6 +61,7 @@ from omnigent.tools.builtins import (
     SysUserInboxListTool,
     SysUserInboxPostTool,
     SysWatchCancelTool,
+    SysWatchPullRequestTool,
     SysWatchSetTool,
     UpdateCommentTool,
     any_skill_has_resources,
@@ -365,7 +366,7 @@ class ToolManager:
             return
         tools: list[Tool] = [SysTimerSetTool(), SysTimerCancelTool()]
         if self._spec.async_enabled:
-            tools.extend((SysWatchSetTool(), SysWatchCancelTool()))
+            tools.extend((SysWatchSetTool(), SysWatchCancelTool(), SysWatchPullRequestTool()))
         for tool in tools:
             if tool.name() in self._tools:
                 raise ValueError(
@@ -1104,6 +1105,11 @@ class ToolManager:
             from omnigent.runtime import child_questions_stamp
 
             if not child_questions_stamp():
+                return None
+        if name == SysWatchPullRequestTool.name():
+            from omnigent.runtime import pull_request_watch_stamp
+
+            if not pull_request_watch_stamp():
                 return None
         return self._tools.get(name)
 

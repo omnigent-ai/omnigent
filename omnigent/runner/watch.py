@@ -439,6 +439,7 @@ def _deliver_untrusted_output_to_inbox(
     untrusted_stdout: str | None = None,
     untrusted_stderr: str | None = None,
     error: str | None = None,
+    tool_name: str = "sys_watch_set",
 ) -> bool:
     """Enqueue captured command output via ``sys_read_inbox`` marked as untrusted data."""
     if session_inbox is None:
@@ -461,7 +462,7 @@ def _deliver_untrusted_output_to_inbox(
         session_inbox,
         {
             "handle_id": watch_id,
-            "tool_name": "sys_watch_set",
+            "tool_name": tool_name,
             "status": event,
             "untrusted_command_output": True,
             "output": json.dumps(payload, ensure_ascii=False),
@@ -482,8 +483,8 @@ async def _post_watch_wake(
     event: str,
     note: str | None,
     metadata_lines: list[str] | None = None,
-) -> None:
-    """Post a metadata-only hidden wake notice into the watched session (best-effort)."""
+) -> bool:
+    """Post a metadata-only hidden wake notice; return whether the server accepted it."""
     lines = [f"[System: watch {watch_id} {event}]"]
     if note:
         lines.append(f"note: {note!r}")
@@ -513,8 +514,9 @@ async def _post_watch_wake(
                 conversation_id,
                 extra={"session_id": conversation_id, "watch_id": watch_id},
             )
-            return
+            return False
         resp.raise_for_status()
+        return True
     except (TimeoutError, httpx.HTTPError, ValueError):
         _logger.warning(
             "Watch %s wake persist failed for %s",
@@ -523,6 +525,7 @@ async def _post_watch_wake(
             exc_info=True,
             extra={"session_id": conversation_id, "watch_id": watch_id},
         )
+        return False
 
 
 async def _notify_expired(

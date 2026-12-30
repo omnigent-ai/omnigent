@@ -99,6 +99,7 @@ from omnigent.tools.builtins.update_comment import UpdateCommentTool
 from omnigent.tools.builtins.user_inbox import SysUserInboxListTool, SysUserInboxPostTool
 from omnigent.tools.builtins.watch import (
     SysWatchCancelTool,
+    SysWatchPullRequestTool,
     SysWatchSetTool,
 )
 from omnigent.tools.builtins.web_read import WebReadTool
@@ -156,6 +157,7 @@ __all__ = [
     "SysUserInboxListTool",
     "SysUserInboxPostTool",
     "SysWatchCancelTool",
+    "SysWatchPullRequestTool",
     "SysWatchSetTool",
     "UpdateCommentTool",
     "WebReadTool",

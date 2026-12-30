@@ -130,3 +130,4 @@ class RuntimeCaps:
     remote_routing_available: bool = False
     # Updated by optional server stamps, read whenever a tool surface is used.
     remote_child_questions_available: bool = False
+    remote_pull_request_watch_available: bool = False

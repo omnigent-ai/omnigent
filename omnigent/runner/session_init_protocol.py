@@ -106,6 +106,8 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     chrome_browser: bool | None = None
     # The server's informational child-question gate; absence means off.
     child_questions_to_parent: bool | None = None
+    # The server's pull-request watch gate; absence means off.
+    pull_request_watch: bool | None = None
     # Extra instructions from registered features, for native launches. The server sends
     # the text, or "" to clear it. It leaves the field out when a provider read fails, and
     # older servers never send it; either way, the runner keeps the text it already has.
@@ -222,6 +224,7 @@ def build_runner_session_init_payload(
     chrome_browser_agent_tools: bool | None = None,
     chrome_browser: bool | None = None,
     child_questions_to_parent: bool | None = None,
+    pull_request_watch: bool | None = None,
 ) -> dict[str, object]:
     """Build the versioned initialization fields appended to the legacy body.
 
@@ -256,6 +259,10 @@ def build_runner_session_init_payload(
         from omnigent.server.feature_flags import child_questions_to_parent_stamp
 
         child_questions_to_parent = child_questions_to_parent_stamp()
+    if pull_request_watch is None:
+        from omnigent.server.feature_flags import pull_request_watch_stamp
+
+        pull_request_watch = pull_request_watch_stamp()
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
         server_version=server_version,
@@ -274,6 +281,7 @@ def build_runner_session_init_payload(
         chrome_browser_agent_tools=chrome_browser_agent_tools,
         chrome_browser=chrome_browser,
         child_questions_to_parent=child_questions_to_parent,
+        pull_request_watch=pull_request_watch,
         snapshot=RunnerSessionInitSnapshot(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,

@@ -1539,6 +1539,23 @@ def test_timer_tools_registered_when_enabled() -> None:
     assert "sys_watch_cancel" not in no_async_names
 
 
+def test_pull_request_watch_tool_is_offered_only_while_the_flag_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runtime import get_caps
+    from omnigent.server import feature_flags
+
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", None)
+    spec = AgentSpec(spec_version=1, timers=True, async_enabled=True)
+    for enabled in (False, True):
+        monkeypatch.setattr(get_caps(), "remote_pull_request_watch_available", enabled)
+        manager = ToolManager(spec)
+        names = {schema["function"]["name"] for schema in manager.get_tool_schemas()}
+        assert ("sys_watch_pull_request" in names) is enabled
+        assert (manager.get_tool("sys_watch_pull_request") is not None) is enabled
+        manager.shutdown()
+
+
 def test_unknown_builtin_logs_warning_and_skips(caplog: pytest.LogCaptureFixture) -> None:
     spec = AgentSpec(
         spec_version=1,
