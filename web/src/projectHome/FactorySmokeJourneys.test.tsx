@@ -9,6 +9,7 @@ import {
   onlineManager,
   QueryClient,
   QueryClientProvider,
+  type DefaultOptions,
 } from "@tanstack/react-query";
 import {
   Link,
@@ -42,12 +43,15 @@ import {
   type ProjectIdentity,
   type SlackLink,
   type Ticket,
+  type TicketAttachment,
   type TicketEdit,
   type TicketEvent,
   type TicketPullRequestRead,
   type TicketSignOffs,
+  type TicketSession,
 } from "@/lib/factoryApi";
 import { setOmnigentHostConfig } from "@/lib/host";
+import { basenamedRouting, RoutingProvider } from "@/lib/routing";
 import { resolveIdentity } from "@/lib/identity";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { writeAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
@@ -58,6 +62,7 @@ import {
 import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ApiError } from "@/lib/sessionsApi";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
+import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import {
   decodeTriggerPrompt,
   triggerServiceName,
@@ -230,6 +235,14 @@ function serve({
     claimedChannel: false,
     repairFails,
     ticket: newTicket(),
+    ticketReadGate: null as Promise<void> | null,
+    ticketStatus: null as number | null,
+    sectionStatus: null as number | null,
+    sectionStatuses: {} as Record<string, number>,
+    attachmentFailureGate: null as Promise<void> | null,
+    ticketResponseRequestCount: 0,
+    attachments: [] as TicketAttachment[],
+    sessions: [] as TicketSession[],
     signOffs: null as TicketSignOffs | null,
     stages: structuredClone(STAGES),
     roles: structuredClone(ROLES),
@@ -263,6 +276,8 @@ function serve({
     refuseEdit: false,
     editGate: null as Promise<void> | null,
     commentGate: null as Promise<void> | null,
+    commentResponseGate: null as Promise<void> | null,
+    commentLabels: null as Ticket["labels"] | null,
     refuseComment: false,
     shareGate: null as Promise<void> | null,
     refuseShare: false,
@@ -476,6 +491,18 @@ function serve({
         ]),
       );
     if (path === TICKET) {
+      if (method === "GET") {
+        const ticket = state.ticketReadGate ? structuredClone(state.ticket) : state.ticket;
+        if (state.ticketReadGate) {
+          const gate = state.ticketReadGate;
+          state.ticketReadGate = null;
+          await gate;
+        }
+        state.ticketResponseRequestCount = state.requests.length;
+        if (state.ticketStatus !== null)
+          return json({ detail: "Ticket unavailable" }, state.ticketStatus);
+        return json(ticket);
+      }
       if (method === "PATCH") {
         if (state.refuseEdit)
           return json({ error: { code: "forbidden", message: "Edit refused" } }, 403);
@@ -489,6 +516,21 @@ function serve({
         if (outputs) state.outputs.push(...outputs.map(({ url }) => ({ url })));
       }
       return json(state.ticket);
+    }
+    if (state.sectionStatuses[path] !== undefined)
+      return json({ detail: "Section unavailable" }, state.sectionStatuses[path]);
+    if (
+      state.sectionStatus !== null &&
+      ["events", "sessions", "attachments", "pull-requests"].some(
+        (section) => path === `${TICKET}/${section}`,
+      )
+    )
+      return json({ detail: "Section unavailable" }, state.sectionStatus);
+    if (path === `${TICKET}/attachments` && state.attachmentFailureGate) {
+      const gate = state.attachmentFailureGate;
+      state.attachmentFailureGate = null;
+      await gate;
+      return json({ detail: "Attachments unavailable" }, 503);
     }
     if (path === `${TICKET}/sign-offs` && method === "POST" && state.signOffs) {
       state.ticket.ask = null;
@@ -555,7 +597,21 @@ function serve({
       state.events.push(entry);
       state.ticket.last_position = entry.position;
       state.ticket.comment_count += 1;
-      return json({ ticket: state.ticket, comment: entry });
+      state.ticket.latest_update = body.text;
+      state.ticket.updated_at += 1;
+      if (state.commentLabels) {
+        state.ticket.labels = state.commentLabels;
+        const position = state.events.length;
+        state.events.push({
+          ...comment(position, ""),
+          kind: "updated",
+          payload: { changes: { labels: state.commentLabels } },
+        });
+        state.ticket.last_position = position;
+      }
+      const response = json({ ticket: state.ticket, comment: entry });
+      if (state.commentResponseGate) await state.commentResponseGate;
+      return response;
     }
     if (path === `${TICKET}/seen`) {
       state.seen = body.position;
@@ -576,15 +632,9 @@ function serve({
             })),
         ),
       );
-    if (
-      [
-        `${TICKET}/sessions`,
-        `${TICKET}/attachments`,
-        `${PROJECT}/files`,
-        `${PROJECT}/files/folders`,
-      ].includes(path)
-    )
-      return json(page([]));
+    if (path === `${TICKET}/sessions`) return json(page(state.sessions));
+    if (path === `${TICKET}/attachments`) return json(page(state.attachments));
+    if ([`${PROJECT}/files`, `${PROJECT}/files/folders`].includes(path)) return json(page([]));
     if (path === `${PROJECT}/factory/shares`)
       return json({ ...page(state.shares), grantable_levels: state.grantableLevels });
     if (path.startsWith(`${PROJECT}/factory/shares/`)) {
@@ -677,7 +727,7 @@ function mount(
   children: ReactNode,
   entry = `/projects/Payments?ticket=${TICKET_ID}`,
   info: ServerInfo = INFO,
-  queryOptions: { retry?: number; retryDelay?: number } = {},
+  queryOptions: DefaultOptions["queries"] = {},
 ) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, ...queryOptions }, mutations: { retry: false } },
@@ -697,13 +747,20 @@ function mount(
   };
 }
 
-function TicketView() {
+function TicketView({
+  canEdit = true,
+  activityPaused = false,
+}: {
+  canEdit?: boolean;
+  activityPaused?: boolean;
+}) {
   return (
     <FactoryTicketPanel
       projectId={PROJECT_ID}
       ticketId={TICKET_ID}
       stages={STAGES}
-      canEdit
+      canEdit={canEdit}
+      activityPaused={activityPaused}
       boardHref="/projects/Payments"
       expanded={false}
       onExpandedChange={() => undefined}
@@ -1756,6 +1813,734 @@ it.each([
   },
 );
 
+describe("Ticket priority", () => {
+  it.each([
+    "selected card",
+    "panel content",
+    "page body",
+    "expanded panel",
+    "narrow layout",
+  ] as const)("opens priority from %s inside the real board", async (origin) => {
+    const server = serve();
+    server.ticket.priority = 0;
+    const user = userEvent.setup();
+    if (origin === "narrow layout") {
+      vi.stubGlobal("matchMedia", (query: string) => ({
+        matches: query.startsWith("(max-width:"),
+        addEventListener() {},
+        removeEventListener() {},
+      }));
+    }
+    mountBoard();
+    const card = await screen.findByRole("link", { name: server.ticket.title });
+    if (origin === "narrow layout") {
+      for (let tabs = 0; tabs < 100 && document.activeElement !== card; tabs++) {
+        // eslint-disable-next-line no-await-in-loop -- Each Tab waits for the preceding focus change.
+        await user.tab();
+      }
+      expect(card).toHaveFocus();
+      await user.keyboard("{Enter}");
+    } else {
+      await user.click(card);
+    }
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    await within(panel).findByRole("combobox", { name: "Priority" });
+    expect(panel.closest("[data-escape-owner]")).not.toBeNull();
+    expect(card).toHaveAttribute("aria-current", "true");
+    if (origin === "narrow layout") {
+      const aside = screen.getByRole("complementary", { name: "Ticket" });
+      expect(aside).toContainElement(panel);
+      expect(aside).toHaveAttribute("tabindex", "-1");
+      expect(aside).toHaveFocus();
+    } else {
+      expect(card).toHaveFocus();
+    }
+
+    if (origin === "panel content") {
+      await user.click(within(panel).getByText("Updated", { exact: true }));
+      expect(panel).toHaveFocus();
+    } else if (origin === "page body") {
+      card.blur();
+      expect(document.body).toHaveFocus();
+    } else if (origin === "expanded panel") {
+      await user.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+      expect(within(panel).getByRole("button", { name: "Restore ticket panel" })).toHaveFocus();
+    }
+
+    if (origin === "selected card") {
+      card.setAttribute("data-ticket-id", "another-ticket");
+      await user.keyboard("p");
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(
+        server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET),
+      ).toEqual([]);
+      card.setAttribute("data-ticket-id", TICKET_ID);
+    }
+    await user.keyboard("p");
+    const listbox = await screen.findByRole("listbox");
+    expect(document.activeElement?.closest('[role="listbox"]')).toBe(listbox);
+    if (origin === "selected card") {
+      expect(card).not.toHaveAccessibleDescription(/Priority:/);
+      await user.click(screen.getByRole("option", { name: "High" }));
+      await waitFor(() =>
+        expect(within(panel).getByRole("combobox", { name: "Priority" })).toHaveTextContent("High"),
+      );
+      await waitFor(() => expect(card).toHaveAccessibleDescription(/Priority: High/));
+      expect(
+        server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET),
+      ).toEqual([expect.objectContaining({ body: { priority: 2 } })]);
+    }
+  });
+
+  it.each(["ticket popover", "board menu"] as const)(
+    "leaves P to an open %s even when focus returns to the page body",
+    async (surface) => {
+      const server = serve({ headerControls: true });
+      server.ticket.priority = 0;
+      const user = userEvent.setup();
+      mountBoard();
+      await user.click(await screen.findByRole("link", { name: server.ticket.title }));
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      await within(panel).findByRole("combobox", { name: "Priority" });
+      await user.click(
+        screen.getByRole("button", {
+          name: surface === "ticket popover" ? "Add or remove labels" : "Group tickets into lanes",
+        }),
+      );
+      const content =
+        surface === "ticket popover"
+          ? await screen.findByRole("textbox", { name: "Key" })
+          : await screen.findByRole("menu");
+      (document.activeElement as HTMLElement).blur();
+      expect(document.body).toHaveFocus();
+      await user.keyboard("p");
+      expect(content).toBeVisible();
+      expect(screen.queryByRole("listbox")).toBeNull();
+    },
+  );
+
+  it.each(["Stage", "Assignee"] as const)(
+    "leaves P to the open %s Select, including from the page body",
+    async (name) => {
+      const server = serve();
+      server.ticket.priority = 0;
+      mount(<TicketView />);
+      const priority = await screen.findByRole("combobox", { name: "Priority" });
+      await userEvent.click(screen.getByRole("combobox", { name }));
+      const listbox = await screen.findByRole("listbox");
+      expect(document.activeElement?.closest('[role="listbox"]')).toBe(listbox);
+      await userEvent.keyboard("p");
+      expect(listbox).toBeVisible();
+      (document.activeElement as HTMLElement).blur();
+      expect(document.body).toHaveFocus();
+      await userEvent.keyboard("p");
+      expect(listbox).toBeVisible();
+      expect(priority).toHaveAttribute("aria-expanded", "false");
+      expect(screen.getAllByRole("listbox")).toEqual([listbox]);
+      expect(
+        server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET),
+      ).toEqual([]);
+    },
+  );
+
+  it("leaves P to a generic sibling Escape owner beside the ticket", async () => {
+    const server = serve();
+    server.ticket.priority = 0;
+    const user = userEvent.setup();
+    mountBoard();
+    const card = await screen.findByRole("link", { name: server.ticket.title });
+    await user.click(card);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    await within(panel).findByRole("combobox", { name: "Priority" });
+    const ticketAside = panel.closest("[data-escape-owner]")!;
+    // A synthetic sibling pins the defensive Escape-owner boundary.
+    const siblingAside = document.createElement("aside");
+    siblingAside.setAttribute("aria-label", "Sibling surface");
+    siblingAside.setAttribute("data-escape-owner", "");
+    ticketAside.parentElement!.appendChild(siblingAside);
+    expect(ticketAside).not.toContainElement(siblingAside);
+    expect(card).toHaveFocus();
+    await user.keyboard("p");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+    siblingAside.remove();
+  });
+
+  it.each(["input", "textarea"] as const)(
+    "types P in a focused panel %s without opening priority",
+    async (kind) => {
+      const server = serve();
+      server.ticket.priority = 0;
+      const user = userEvent.setup();
+      mountBoard();
+      await user.click(await screen.findByRole("link", { name: server.ticket.title }));
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      await within(panel).findByRole("combobox", { name: "Priority" });
+      if (kind === "input")
+        await user.click(within(panel).getByRole("button", { name: "Edit title" }));
+      const field = within(panel).getByRole<HTMLInputElement | HTMLTextAreaElement>("textbox", {
+        name: kind === "input" ? "Title" : "Comment",
+      });
+      expect(field.tagName.toLowerCase()).toBe(kind);
+      const before = field.value;
+      await user.click(field);
+      await user.keyboard("{End}p");
+      expect(field).toHaveFocus();
+      expect(field).toHaveValue(`${before}p`);
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(
+        server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET),
+      ).toEqual([]);
+    },
+  );
+
+  it("returns focus to the trigger after Escape closes the picker without writing", async () => {
+    const server = serve();
+    server.ticket.priority = 2;
+    mount(<TicketView />);
+    const trigger = await screen.findByRole("combobox", { name: "Priority" });
+    await userEvent.click(trigger);
+    const listbox = await screen.findByRole("listbox");
+    const focusedOption = document.activeElement;
+    expect(focusedOption?.closest('[role="listbox"]')).toBe(listbox);
+    await userEvent.keyboard("5");
+    expect(listbox).toBeVisible();
+    expect(focusedOption).toHaveFocus();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("listbox")).toBeNull());
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAccessibleName("Priority");
+    expect(trigger).toHaveTextContent("High");
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+  });
+
+  it.each([
+    [0, "No priority"],
+    [1, "Urgent"],
+    [2, "High"],
+    [3, "Medium"],
+    [4, "Low"],
+  ] as const)("saves numeric priority %s from the focused option once", async (priority, name) => {
+    const server = serve();
+    server.ticket.priority = priority === 0 ? 2 : 0;
+    const view = mount(<TicketView />);
+    const currentName = priority === 0 ? "High" : "No priority";
+    fireEvent.click(await screen.findByRole("combobox", { name: "Priority" }));
+    const listbox = await screen.findByRole("listbox");
+    expect(document.activeElement?.closest('[role="listbox"]')).toBe(listbox);
+    const rows = within(listbox).getAllByRole("option");
+    const names = ["No priority", "Urgent", "High", "Medium", "Low"];
+    expect(rows).toHaveLength(names.length);
+    for (const [index, label] of names.entries()) {
+      expect(rows[index]).toHaveAccessibleName(label);
+      expect(rows[index]).toHaveAttribute("aria-selected", String(label === currentName));
+      expect(rows[index]).toHaveAttribute("aria-keyshortcuts", String(index));
+    }
+    await userEvent.keyboard(String(priority));
+    const trigger = screen.getByRole("combobox", { name: "Priority" });
+    await waitFor(() => expect(trigger).toHaveTextContent(name));
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(server.ticket.priority).toBe(priority);
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual([
+      expect.objectContaining({ body: { priority } }),
+    ]);
+    expect(
+      view.client.getQueryData<Ticket>(factoryKeys.ticket(PROJECT_ID, TICKET_ID))?.priority,
+    ).toBe(priority);
+  });
+
+  it("keeps Select typeahead and arrow navigation without writing when the current level is re-picked", async () => {
+    const server = serve();
+    server.ticket.priority = 2;
+    mount(<TicketView />);
+    const trigger = await screen.findByRole("combobox", { name: "Priority" });
+    await userEvent.click(trigger);
+    const high = await screen.findByRole("option", { name: "High" });
+    expect(high).toHaveFocus();
+    await userEvent.keyboard("l");
+    await waitFor(() => expect(screen.getByRole("option", { name: "Low" })).toHaveFocus());
+    await userEvent.keyboard("{ArrowUp}");
+    await waitFor(() => expect(screen.getByRole("option", { name: "Medium" })).toHaveFocus());
+    await userEvent.keyboard("2");
+    await waitFor(() => expect(screen.queryByRole("listbox")).toBeNull());
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveTextContent("High");
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+    await userEvent.click(trigger);
+    await userEvent.click(await screen.findByRole("option", { name: "High" }));
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+  });
+
+  it("disables pending writes and keeps the saved value through refusals and refreshes", async () => {
+    const server = serve();
+    server.ticket.priority = 0;
+    const view = mount(<TicketView />);
+    await screen.findByRole("combobox", { name: "Priority" });
+    fireEvent.keyDown(document.body, { key: "p" });
+    const urgent = await screen.findByRole("option", { name: "Urgent" });
+    server.refuseEdit = true;
+    fireEvent.click(urgent);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Edit refused");
+    expect(screen.getByRole("combobox", { name: "Priority" })).toBeVisible();
+    server.refuseEdit = false;
+    let release!: () => void;
+    server.editGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const trigger = screen.getByRole("combobox", { name: "Priority" });
+    fireEvent.click(trigger);
+    await screen.findByRole("listbox");
+    await userEvent.keyboard("1");
+    await waitFor(() => expect(trigger).toBeDisabled());
+    fireEvent.keyDown(document.body, { key: "p" });
+    await userEvent.keyboard("{Enter}");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(server.ticket.priority).toBe(0);
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual([
+      expect.objectContaining({ body: { priority: 1 } }),
+      expect.objectContaining({ body: { priority: 1 } }),
+    ]);
+    let releaseRefresh!: () => void;
+    server.ticketReadGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    release();
+    await waitFor(() => expect(server.ticketReadGate).toBeNull());
+    await waitFor(() => expect(trigger).not.toBeDisabled());
+    expect(server.ticket.priority).toBe(1);
+    expect(trigger).toHaveAccessibleName("Priority");
+    expect(trigger).toHaveTextContent("No priority");
+    await userEvent.click(trigger);
+    await screen.findByRole("listbox");
+    await userEvent.keyboard("2");
+    await waitFor(() => expect(server.ticket.priority).toBe(2));
+    releaseRefresh();
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(screen.getByRole("combobox", { name: "Priority" })).toHaveTextContent("High");
+    expect(
+      view.client.getQueryData<Ticket>(factoryKeys.ticket(PROJECT_ID, TICKET_ID))?.priority,
+    ).toBe(2);
+  });
+
+  it("hides an unknown priority in the panel and ignores its shortcut", async () => {
+    const priority = 5;
+    const server = serve();
+    server.ticket.priority = priority;
+    mount(<TicketView />);
+    const panel = await screen.findByRole("region", { name: server.ticket.title });
+    expect(within(panel).queryByText("Priority")).toBeNull();
+    expect(within(panel).queryByRole("combobox", { name: "Priority" })).toBeNull();
+    fireEvent.keyDown(document.body, { key: "p" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(server.ticket.priority).toBe(priority);
+  });
+
+  it("announces priority once for readers", async () => {
+    const server = serve();
+    server.ticket.priority = 2;
+    server.permissionLevel = LEVEL_READ;
+    const user = userEvent.setup();
+    mountBoard();
+    const card = await screen.findByRole("link", { name: server.ticket.title });
+    await user.click(card);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    const chip = await within(panel).findByText("High");
+    expect(chip).toBeVisible();
+    expect(chip.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+    expect(within(chip).queryByRole("img")).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Priority" })).toBeNull();
+    expect(card).toHaveAttribute("aria-current", "true");
+    expect(card).toHaveFocus();
+    await user.keyboard("p");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+  });
+
+  it("hides the priority chip and shortcut for older servers", async () => {
+    const server = serve();
+    delete server.ticket.priority;
+    mount(<TicketView />);
+    const panel = await screen.findByRole("region", { name: server.ticket.title });
+    expect(within(panel).queryByText("Priority")).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Priority" })).toBeNull();
+    fireEvent.keyDown(document.body, { key: "p" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("keeps the picker closed when ticket activity resumes", async () => {
+    const server = serve();
+    server.ticket.priority = 2;
+    let setPaused!: (paused: boolean) => void;
+    function PausableTicket() {
+      const [paused, updatePaused] = useState(false);
+      setPaused = updatePaused;
+      return <TicketView activityPaused={paused} />;
+    }
+    mount(<PausableTicket />);
+    fireEvent.click(await screen.findByRole("combobox", { name: "Priority" }));
+    await screen.findByRole("listbox");
+    act(() => setPaused(true));
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(screen.getByRole("combobox", { name: "Priority" })).toBeDisabled();
+    act(() => setPaused(false));
+    expect(screen.queryByRole("listbox")).toBeNull();
+    fireEvent.click(screen.getByRole("combobox", { name: "Priority" }));
+    expect(await screen.findByRole("listbox")).toBeVisible();
+    expect(server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET)).toEqual(
+      [],
+    );
+  });
+
+  it("ignores modifiers, repeats and composition and removes the shortcut on unmount", async () => {
+    const server = serve();
+    server.ticket.priority = 0;
+    const view = mount(<TicketView />);
+    await screen.findByRole("combobox", { name: "Priority" });
+    const panel = screen.getByTestId("factory-ticket-panel");
+    for (const props of [
+      { ctrlKey: true },
+      { metaKey: true },
+      { altKey: true },
+      { shiftKey: true },
+      { repeat: true },
+      { isComposing: true },
+      { keyCode: 229 },
+    ]) {
+      fireEvent.keyDown(panel, { key: "p", ...props });
+      expect(screen.queryByRole("listbox")).toBeNull();
+    }
+    view.unmount();
+    expect(fireEvent.keyDown(document.body, { key: "p" })).toBe(true);
+  });
+});
+
+/** Independent section requests start while the ticket response is still pending. */
+it.each([true, false])(
+  "loads ticket sections in parallel (newest first: %s)",
+  async (newestFirst) => {
+    const server = serve();
+    let finishTicket!: () => void;
+    server.ticketReadGate = new Promise<void>((resolve) => {
+      finishTicket = resolve;
+    });
+    const view = mount(
+      <TicketView />,
+      undefined,
+      {
+        ...INFO,
+        factory_ticket_events_newest_first: newestFirst,
+      },
+      APP_QUERY_DEFAULTS,
+    );
+    try {
+      await waitFor(() => {
+        for (const section of ["events", "attachments", "pull-requests"])
+          expect(
+            server.requests.filter((request) => request === `GET ${TICKET}/${section}`),
+          ).toHaveLength(1);
+        expect(view.client.isFetching()).toBe(1);
+      });
+      expect(screen.getByLabelText("Loading ticket")).toBeVisible();
+      expect(screen.queryByRole("region", { name: "Activity" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
+      expect(server.ticketResponseRequestCount).toBe(0);
+      expect(
+        server.requests.filter((request) => request === `GET ${TICKET}/sessions`),
+      ).toHaveLength(0);
+      expect(server.eventQueries).toHaveLength(1);
+      expect(server.eventQueries[0].get("newest_first")).toBe(newestFirst ? "true" : null);
+      expect(server.eventQueries[0].get("after")).toBeNull();
+    } finally {
+      await act(async () => finishTicket());
+    }
+  },
+);
+
+/** Activity waits while paused or deep-linked, then prefetches once that condition clears. */
+it.each(["paused", "deep link"])("starts Activity only after clearing %s", async (mode) => {
+  const server = serve();
+  let finishTicket!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    finishTicket = resolve;
+  });
+  function ActivityView() {
+    const [paused, setPaused] = useState(mode === "paused");
+    return (
+      <>
+        {mode === "paused" ? (
+          <button type="button" onClick={() => setPaused(false)}>
+            Resume activity
+          </button>
+        ) : (
+          <Link to={`?ticket=${TICKET_ID}`}>Latest activity</Link>
+        )}
+        <TicketView activityPaused={paused} />
+      </>
+    );
+  }
+  mount(
+    <ActivityView />,
+    `/projects/Payments?ticket=${TICKET_ID}${mode === "deep link" ? "&event=0" : ""}`,
+    INFO,
+    APP_QUERY_DEFAULTS,
+  );
+  try {
+    await waitFor(() => expect(server.requests).toContain(`GET ${TICKET}`));
+    expect(server.eventQueries).toHaveLength(0);
+    expect(screen.getByLabelText("Loading ticket")).toBeVisible();
+    fireEvent.click(
+      screen.getByRole(mode === "paused" ? "button" : "link", {
+        name: mode === "paused" ? "Resume activity" : "Latest activity",
+      }),
+    );
+    await waitFor(() => expect(server.eventQueries).toHaveLength(1));
+    expect(server.ticketResponseRequestCount).toBe(0);
+  } finally {
+    await act(async () => finishTicket());
+  }
+});
+
+/** Prefetched sections reuse their reads while the roster still waits for the ticket. */
+it("renders ticket sections from cache with one request per resource", async () => {
+  const server = serve();
+  server.outputs.push({ url: PR });
+  server.sessions.push({ session_id: "linked-session", involvement: "Investigates the redirect" });
+  server.attachments.push({
+    event_id: "attachment-event",
+    position: 0,
+    user_id: OWNER,
+    session_id: null,
+    created_at: 1_700_000_000,
+    output: { file_id: "removed-file", filename: "redirect-notes.txt" },
+    file: null,
+  });
+  await resolveIdentity();
+  server.requests.length = 0;
+  let finishTicket!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    finishTicket = resolve;
+  });
+  const view = mount(<TicketView />, undefined, INFO, APP_QUERY_DEFAULTS);
+  try {
+    await waitFor(() => expect(view.client.isFetching()).toBe(1));
+  } finally {
+    await act(async () => finishTicket());
+  }
+  expect(await screen.findByText("Initial report")).toBeVisible();
+  expect(await screen.findByText(/redirect-notes.txt — File no longer available/)).toBeVisible();
+  expect(await screen.findByText("Investigates the redirect")).toBeVisible();
+  expect(await screen.findByRole("link", { name: /#7/ })).toHaveAttribute("href", PR);
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  for (const section of ["events", "attachments", "sessions", "pull-requests", "sign-offs"])
+    expect(
+      server.requests.filter((request) => request === `GET ${TICKET}/${section}`),
+    ).toHaveLength(1);
+  const activityIndex = server.requests.indexOf(`GET ${TICKET}/events`);
+  const waves = activityIndex < server.ticketResponseRequestCount ? 1 : 2;
+  const secondWave = server.requests.slice(server.ticketResponseRequestCount);
+  expect(server.requests).toHaveLength(9);
+  expect(waves).toBe(1);
+  expect(secondWave).toEqual([
+    `GET ${TICKET}/sessions`,
+    `GET ${TICKET}/pull-requests/status`,
+    `GET ${TICKET}/sign-offs`,
+    `POST ${TICKET}/seen`,
+  ]);
+});
+
+/** A settled prefetch serves the first mount even when stale, but reopening refreshes it. */
+it("reuses settled section reads with zero stale time and refreshes them on reopen", async () => {
+  const server = serve();
+  server.outputs.push({ url: PR });
+  let finishTicket!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    finishTicket = resolve;
+  });
+  function ToggleTicket() {
+    const [open, setOpen] = useState(true);
+    return (
+      <>
+        <button type="button" onClick={() => setOpen(!open)}>
+          {open ? "Hide ticket" : "Show ticket"}
+        </button>
+        {open && <TicketView />}
+      </>
+    );
+  }
+  const view = mount(<ToggleTicket />, undefined, INFO, {
+    ...APP_QUERY_DEFAULTS,
+    staleTime: 0,
+  });
+  const sectionKeys = [
+    factoryKeys.ticketAttachments(PROJECT_ID, TICKET_ID),
+    factoryKeys.ticketPullRequests(PROJECT_ID, TICKET_ID),
+    [...factoryKeys.ticket(PROJECT_ID, TICKET_ID), "events", true],
+  ];
+  try {
+    await waitFor(() => {
+      for (const queryKey of sectionKeys)
+        expect(view.client.getQueryState(queryKey)?.status).toBe("success");
+    });
+    expect(screen.getByLabelText("Loading ticket")).toBeVisible();
+  } finally {
+    await act(async () => finishTicket());
+  }
+  expect(await screen.findByText("Initial report")).toBeVisible();
+  expect(await screen.findByRole("link", { name: /#7/ })).toHaveAttribute("href", PR);
+  expect(await screen.findByText("No attachments loaded.")).toBeVisible();
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  for (const section of ["attachments", "pull-requests", "events"])
+    expect
+      .soft(server.requests.filter((request) => request === `GET ${TICKET}/${section}`))
+      .toHaveLength(1);
+
+  fireEvent.click(screen.getByRole("button", { name: "Hide ticket" }));
+  // Age the cache explicitly so reopening cannot accidentally reuse a fresh result.
+  for (const queryKey of sectionKeys)
+    view.client.setQueryData(queryKey, view.client.getQueryData(queryKey), {
+      updatedAt: Date.now() - 60_000,
+    });
+  server.events.push(comment(1, "Updated report"));
+  server.ticket.last_position = 1;
+  fireEvent.click(screen.getByRole("button", { name: "Show ticket" }));
+  expect(await screen.findByText("Updated report")).toBeVisible();
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  for (const section of ["attachments", "pull-requests", "events"])
+    expect
+      .soft(server.requests.filter((request) => request === `GET ${TICKET}/${section}`))
+      .toHaveLength(2);
+});
+
+/** A fast refusal is already the opening's attempt, even without cached data. */
+it("does not repeat settled attachment and pull request refusals on mount", async () => {
+  const server = serve();
+  server.sectionStatuses[`${TICKET}/attachments`] = 404;
+  server.sectionStatuses[`${TICKET}/pull-requests`] = 403;
+  server.eventStatus = 403;
+  let finishTicket!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    finishTicket = resolve;
+  });
+  const view = mount(<TicketView />, undefined, INFO, APP_QUERY_DEFAULTS);
+  try {
+    await waitFor(() => {
+      for (const queryKey of [
+        factoryKeys.ticketAttachments(PROJECT_ID, TICKET_ID),
+        factoryKeys.ticketPullRequests(PROJECT_ID, TICKET_ID),
+        [...factoryKeys.ticket(PROJECT_ID, TICKET_ID), "events", true],
+      ])
+        expect(view.client.getQueryState(queryKey)?.status).toBe("error");
+    });
+    expect(screen.getByLabelText("Loading ticket")).toBeVisible();
+  } finally {
+    await act(async () => finishTicket());
+  }
+  expect(await screen.findByText("Couldn’t load pull requests.")).toBeVisible();
+  expect(await screen.findByText("Couldn’t load activity.")).toBeVisible();
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  const attachments = screen.getByRole("region", { name: "Attachments" });
+  expect(within(attachments).getByRole("alert")).toHaveTextContent("Section unavailable");
+  expect(within(attachments).getByRole("button", { name: "Retry attachments" })).toBeEnabled();
+  for (const section of ["attachments", "pull-requests", "events"])
+    expect
+      .soft(server.requests.filter((request) => request === `GET ${TICKET}/${section}`))
+      .toHaveLength(1);
+});
+
+/** Refused section reads are not retried and stay hidden behind the ticket's error layout. */
+it.each([401, 403, 404])(
+  "keeps section errors hidden for a refused ticket (%s)",
+  async (status) => {
+    const server = serve();
+    server.ticketStatus = status;
+    server.sectionStatus = status;
+    const view = mount(<TicketView />, undefined, INFO, {
+      ...APP_QUERY_DEFAULTS,
+      retryDelay: 0,
+    });
+    expect(await screen.findByText("Couldn’t load this ticket.")).toBeVisible();
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+    expect(screen.queryByLabelText("Loading ticket")).toBeNull();
+    expect(screen.queryByText("Section unavailable")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Roles and sessions" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Activity" })).toBeNull();
+    for (const section of ["events", "attachments", "pull-requests"])
+      expect(
+        server.requests.filter((request) => request === `GET ${TICKET}/${section}`),
+      ).toHaveLength(1);
+    expect(server.requests.filter((request) => request === `GET ${TICKET}/sessions`)).toHaveLength(
+      0,
+    );
+    expect(server.requests.filter((request) => request === `GET ${TICKET}/sign-offs`)).toHaveLength(
+      0,
+    );
+  },
+);
+
+/** A mounted section retries its prefetched request's transient failure without refreshing the ticket. */
+it("recovers a joined attachment prefetch after one transient failure", async () => {
+  const server = serve();
+  server.attachments.push({
+    event_id: "recovered-attachment",
+    position: 0,
+    user_id: OWNER,
+    session_id: null,
+    created_at: 1_700_000_000,
+    output: { file_id: "removed-file", filename: "recovered-notes.txt" },
+    file: null,
+  });
+  let finishTicket!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    finishTicket = resolve;
+  });
+  let failAttachment!: () => void;
+  server.attachmentFailureGate = new Promise<void>((resolve) => {
+    failAttachment = resolve;
+  });
+  mount(<TicketView />, undefined, INFO, { ...APP_QUERY_DEFAULTS, retryDelay: 0 });
+  try {
+    await waitFor(() =>
+      expect(
+        server.requests.filter((request) => request === `GET ${TICKET}/attachments`),
+      ).toHaveLength(1),
+    );
+    expect(screen.getByLabelText("Loading ticket")).toBeVisible();
+    await act(async () => finishTicket());
+    expect(await screen.findByRole("region", { name: "Attachments" })).toBeVisible();
+    expect(
+      server.requests.filter((request) => request === `GET ${TICKET}/attachments`),
+    ).toHaveLength(1);
+    await act(async () => failAttachment());
+    expect(await screen.findByText(/recovered-notes.txt — File no longer available/)).toBeVisible();
+    expect(
+      server.requests.filter((request) => request === `GET ${TICKET}/attachments`),
+    ).toHaveLength(2);
+    expect(server.requests.filter((request) => request === `GET ${TICKET}`)).toHaveLength(1);
+  } finally {
+    await act(async () => {
+      finishTicket();
+      failAttachment();
+    });
+  }
+});
+
 it("opens a ticket, edits it, mentions a role and attaches a pull request", async () => {
   const server = serve();
   const linkedPullRequest = "https://github.com/example/repo/pull/18551";
@@ -1871,6 +2656,357 @@ it("opens a ticket, edits it, mentions a role and attaches a pull request", asyn
   mount(<TicketView />);
   expect(await screen.findByRole("heading", { name: "Fix the redirect loop" })).toBeVisible();
   expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("");
+});
+
+/** A posted comment refreshes activity and enriched board cards without rereading unchanged sections. */
+it("applies the comment response while keeping activity and the open board current", async () => {
+  const server = serve();
+  await resolveIdentity();
+  const view = mount(
+    <Routes>
+      <Route path="/projects/:projectName" element={<BoardView />} />
+    </Routes>,
+  );
+  await screen.findByText("Initial report");
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  await waitFor(() => expect(server.seen).toBe(0));
+  server.requests.length = 0;
+
+  fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+    target: { value: "Checked the redirect" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+  await waitFor(() =>
+    expect(document.querySelector('[data-ticket-event-position="1"]')).toHaveTextContent(
+      "Checked the redirect",
+    ),
+  );
+  await waitFor(() => expect(server.seen).toBe(1));
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("");
+  expect(screen.getByTestId("factory-card-comments")).toHaveTextContent("1 comment");
+  expect(screen.getByTestId("factory-card-comments")).not.toHaveAttribute("data-unread");
+  expect(view.client.getQueryData(factoryKeys.ticket(PROJECT_ID, TICKET_ID))).toMatchObject({
+    comment_count: 1,
+    last_position: 1,
+    latest_update: "Checked the redirect",
+    updated_at: 1_700_000_101,
+  });
+  expect(server.requests.toSorted()).toEqual(
+    [
+      `POST ${TICKET}/comments`,
+      `POST ${TICKET}/seen`,
+      `GET ${TICKET}/events`,
+      `GET ${TICKET}/sign-offs`,
+      `GET ${PROJECT}/tickets/summary`,
+      ...STAGES.flatMap(() => [`GET ${PROJECT}/tickets`, `GET ${PROJECT}/read-state`]),
+    ].toSorted(),
+  );
+});
+
+/** Cancelling an older detail read preserves the comment's labels without a redundant re-read. */
+it("keeps the comment response when an older ticket read is cancelled", async () => {
+  const server = serve();
+  server.ticket.labels = [{ key: "review", value: "pending" }];
+  server.commentLabels = [{ key: "review", value: "settled" }];
+  await resolveIdentity();
+  const view = mount(<TicketView />);
+  await screen.findByText("Initial report");
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  expect(screen.getByTestId("factory-ticket-labels")).toHaveTextContent("review: pending");
+  let release!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const pending = view.client.refetchQueries({
+    queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID),
+    exact: true,
+  });
+  try {
+    await waitFor(() => expect(server.ticketReadGate).toBeNull());
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+      target: { value: "The new update wins" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await screen.findByText("The new update wins");
+    await waitFor(() =>
+      expect(screen.getByTestId("factory-ticket-labels")).toHaveTextContent("review: settled"),
+    );
+  } finally {
+    await act(async () => {
+      release();
+      await pending;
+    });
+  }
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  expect(view.client.getQueryData(factoryKeys.ticket(PROJECT_ID, TICKET_ID))).toMatchObject({
+    last_position: 2,
+    comment_count: 1,
+    latest_update: "The new update wins",
+  });
+  expect(document.querySelector('[data-ticket-event-position="1"]')).toHaveTextContent(
+    "The new update wins",
+  );
+  expect(screen.getByTestId("factory-ticket-labels")).toHaveTextContent("review: settled");
+  expect(screen.getByTestId("factory-ticket-labels")).not.toHaveTextContent("review: pending");
+  expect(server.requests.filter((request) => request === `GET ${TICKET}`)).toHaveLength(2);
+});
+
+/** A comment landing before a reopened reader's first detail must restart its cancelled read. */
+it("leaves loading when the comment response arrives before any detail is cached", async () => {
+  const server = serve();
+  await resolveIdentity();
+  function ToggleTicket() {
+    const [open, setOpen] = useState(true);
+    return (
+      <>
+        <button type="button" onClick={() => setOpen(!open)}>
+          {open ? "Hide ticket" : "Show ticket"}
+        </button>
+        {open && <TicketView />}
+      </>
+    );
+  }
+  const view = mount(<ToggleTicket />);
+  const queryKey = factoryKeys.ticket(PROJECT_ID, TICKET_ID);
+  await screen.findByText("Initial report");
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  let releaseComment!: () => void;
+  server.commentResponseGate = new Promise<void>((resolve) => {
+    releaseComment = resolve;
+  });
+  let releaseDetail!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    releaseDetail = resolve;
+  });
+  try {
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+      target: { value: "Checked while reconnecting" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(server.ticket.last_position).toBe(1));
+    fireEvent.click(screen.getByRole("button", { name: "Hide ticket" }));
+    // Model detail garbage collection while the pending comment survives closing the panel.
+    view.client.removeQueries({ queryKey, exact: true });
+    fireEvent.click(screen.getByRole("button", { name: "Show ticket" }));
+    await waitFor(() => expect(server.ticketReadGate).toBeNull());
+    expect(view.client.getQueryData(queryKey)).toBeUndefined();
+    expect(screen.getByLabelText("Loading ticket")).toBeVisible();
+    await act(async () => releaseComment());
+    await waitFor(() => expect(view.client.isMutating()).toBe(0));
+    await act(async () => releaseDetail());
+    expect(await screen.findByRole("region", { name: server.ticket.title })).toBeVisible();
+    expect(await screen.findByText("Checked while reconnecting")).toBeVisible();
+    expect(screen.queryByLabelText("Loading ticket")).toBeNull();
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(server.requests.filter((request) => request === `GET ${TICKET}`)).toHaveLength(3);
+  } finally {
+    await act(async () => {
+      releaseComment();
+      releaseDetail();
+    });
+  }
+});
+
+/** A delayed comment response must not strand detail behind activity that already saw a newer edit. */
+it("rereads a newer label change when the comment response cancels its detail read", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const server = serve();
+  // Detail freshness must not depend on an independent section being available.
+  server.sectionStatuses[`${TICKET}/sign-offs`] = 403;
+  await resolveIdentity();
+  const view = mount(<TicketView />);
+  await screen.findByText("Initial report");
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  let releaseComment!: () => void;
+  server.commentResponseGate = new Promise<void>((resolve) => {
+    releaseComment = resolve;
+  });
+  let releaseDetail!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    releaseDetail = resolve;
+  });
+  try {
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+      target: { value: "Checking the redirect" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(server.ticket.last_position).toBe(1));
+    server.ticket.labels = [{ key: "review", value: "ready" }];
+    server.ticket.last_position = 2;
+    server.events.push({
+      ...comment(2, ""),
+      kind: "updated",
+      session_id: "lead-session",
+      payload: { changes: { labels: server.ticket.labels } },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[data-ticket-event-position="2"]')).toHaveTextContent(
+        "review: ready",
+      ),
+    );
+    await waitFor(() => expect(server.ticketReadGate).toBeNull());
+    expect(
+      view.client.isFetching({
+        queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID),
+        exact: true,
+      }),
+    ).toBe(1);
+    expect(screen.getByTestId("factory-ticket-labels")).not.toHaveTextContent("review: ready");
+    releaseComment();
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue(""));
+    await waitFor(() =>
+      expect(screen.getByTestId("factory-ticket-labels")).toHaveTextContent("review: ready"),
+    );
+  } finally {
+    await act(async () => {
+      releaseComment();
+      releaseDetail();
+    });
+  }
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  expect(screen.getByTestId("factory-ticket-labels")).toHaveTextContent("review: ready");
+  expect(server.requests.filter((request) => request === `GET ${TICKET}`)).toHaveLength(3);
+});
+
+/** Cancelling a detail retry paused in a hidden tab must still recover the newer labels. */
+it("rereads a newer label change when the comment response cancels a paused detail retry", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const server = serve();
+  server.sectionStatuses[`${TICKET}/sign-offs`] = 403;
+  await resolveIdentity();
+  const view = mount(<TicketView />, undefined, undefined, {
+    retry: 1,
+    retryDelay: 0,
+    refetchOnWindowFocus: false,
+  });
+  const queryKey = factoryKeys.ticket(PROJECT_ID, TICKET_ID);
+  await screen.findByText("Initial report");
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  let releaseComment!: () => void;
+  server.commentResponseGate = new Promise<void>((resolve) => {
+    releaseComment = resolve;
+  });
+  let releaseDetail!: () => void;
+  server.ticketReadGate = new Promise<void>((resolve) => {
+    releaseDetail = resolve;
+  });
+  try {
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+      target: { value: "Checking the redirect" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(server.ticket.last_position).toBe(1));
+    server.ticket.labels = [{ key: "review", value: "ready" }];
+    server.ticket.last_position = 2;
+    server.events.push({
+      ...comment(2, ""),
+      kind: "updated",
+      session_id: "lead-session",
+      payload: { changes: { labels: server.ticket.labels } },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[data-ticket-event-position="2"]')).toHaveTextContent(
+        "review: ready",
+      ),
+    );
+    await waitFor(() => expect(server.ticketReadGate).toBeNull());
+    await act(async () => {
+      focusManager.setFocused(false);
+      server.ticketStatus = 503;
+      releaseDetail();
+    });
+    await waitFor(() => expect(view.client.getQueryState(queryKey)?.fetchStatus).toBe("paused"));
+    expect(screen.getByTestId("factory-ticket-labels")).not.toHaveTextContent("review: ready");
+    server.ticketStatus = null;
+    releaseComment();
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue(""));
+    await waitFor(() =>
+      expect(screen.getByTestId("factory-ticket-labels")).toHaveTextContent("review: ready"),
+    );
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(server.requests.filter((request) => request === `GET ${TICKET}`)).toHaveLength(3);
+  } finally {
+    await act(async () => {
+      releaseComment();
+      releaseDetail();
+      focusManager.setFocused(undefined);
+    });
+  }
+});
+
+/** A failed catch-up must recover newer labels when the delayed comment response arrives. */
+it("rereads a newer label change after the detail read exhausts its retries", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const server = serve();
+  server.sectionStatuses[`${TICKET}/sign-offs`] = 403;
+  await resolveIdentity();
+  const view = mount(<TicketView />, undefined, undefined, {
+    retry: 3,
+    refetchOnWindowFocus: false,
+  });
+  const queryKey = factoryKeys.ticket(PROJECT_ID, TICKET_ID);
+  await screen.findByText("Initial report");
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  let releaseComment!: () => void;
+  server.commentResponseGate = new Promise<void>((resolve) => {
+    releaseComment = resolve;
+  });
+  try {
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+      target: { value: "Checking the redirect" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(server.ticket.last_position).toBe(1));
+    server.ticket.labels = [{ key: "review", value: "ready" }];
+    server.ticket.last_position = 2;
+    server.events.push({
+      ...comment(2, ""),
+      kind: "updated",
+      session_id: "lead-session",
+      payload: { changes: { labels: server.ticket.labels } },
+    });
+    server.ticketStatus = 503;
+    await waitFor(
+      async () => {
+        await act(() => vi.advanceTimersByTimeAsync(100));
+        expect(document.querySelector('[data-ticket-event-position="2"]')).toHaveTextContent(
+          "review: ready",
+        );
+      },
+      { timeout: 10_000 },
+    );
+    await waitFor(
+      async () => {
+        await act(() => vi.advanceTimersByTimeAsync(100));
+        expect(view.client.getQueryState(queryKey)).toMatchObject({
+          fetchStatus: "idle",
+          status: "error",
+          error: expect.objectContaining({ status: 503 }),
+          data: expect.objectContaining({ last_position: 0 }),
+        });
+      },
+      { timeout: 10_000 },
+    );
+    expect(server.requests.filter((request) => request === `GET ${TICKET}`)).toHaveLength(5);
+    expect(screen.getByTestId("factory-ticket-labels")).not.toHaveTextContent("review: ready");
+    server.ticketStatus = null;
+    releaseComment();
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue(""));
+    await waitFor(() =>
+      expect(screen.getByTestId("factory-ticket-labels")).toHaveTextContent("review: ready"),
+    );
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(server.requests.filter((request) => request === `GET ${TICKET}`)).toHaveLength(6);
+  } finally {
+    await act(async () => releaseComment());
+  }
 });
 
 it.each([
@@ -3469,6 +4605,54 @@ it.each<{ levels?: FactoryShareLevel[]; owner: boolean; checkLayout?: boolean }>
     expect(server.shares).toEqual(otherShares);
   },
 );
+
+// The board link is rebased, and an embedding host's transform builds the URL.
+it.each([
+  {
+    host: "standalone",
+    transform: undefined,
+    expected: `${window.location.origin}/workspace/omni/projects/Payments?projectId=${PROJECT_ID}`,
+  },
+  {
+    host: "an embedding host",
+    transform: (path: string) => `https://host.example.com/embed#${path}`,
+    expected: `https://host.example.com/embed#/workspace/omni/projects/Payments?projectId=${PROJECT_ID}`,
+  },
+])("copies the board link from the share dialog ($host)", async ({ transform, expected }) => {
+  serve();
+  setOmnigentHostConfig({ transformShareLink: transform });
+  await resolveIdentity();
+  mount(
+    <RoutingProvider value={basenamedRouting("/workspace/omni")}>
+      <ShareOpener />
+    </RoutingProvider>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Share" }));
+  const dialog = await screen.findByRole("dialog", { name: "Share Payments" });
+  const copy = within(dialog).getByRole("button", { name: "Copy link" });
+  expect(copy.closest('[data-slot="dialog-footer"]')).toHaveClass("sm:justify-start");
+
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const setClipboard = (value: unknown) =>
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  try {
+    setClipboard(undefined);
+    Object.defineProperty(document, "execCommand", { configurable: true, value: () => false });
+    fireEvent.click(copy);
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Couldn’t copy the link.");
+
+    setClipboard({ writeText });
+    fireEvent.click(copy);
+    expect(await within(dialog).findByRole("button", { name: "Copied" })).toBeInTheDocument();
+  } finally {
+    delete (document as { execCommand?: unknown }).execCommand;
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+    else delete (navigator as { clipboard?: unknown }).clipboard;
+  }
+  expect(writeText).toHaveBeenCalledWith(expected);
+  expect(within(dialog).queryByRole("alert")).toBeNull();
+});
 
 // A delayed refusal must remain visible when a user attempts to dismiss Share mid-write.
 it("keeps pending sharing open until its error is visible", async () => {

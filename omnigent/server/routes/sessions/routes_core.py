@@ -13,6 +13,7 @@ import numbers
 import re
 import secrets
 import time
+import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
@@ -39,6 +40,7 @@ from starlette.websockets import WebSocketState
 from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
 )
+from omnigent.db.db_models import LABEL_KEY_MAX_LEN
 from omnigent.db.utils import (
     generate_agent_id,
     generate_conversation_id,
@@ -373,6 +375,7 @@ from omnigent.server.session_sharing import (
     factory_session_policy_enabled,
     factory_session_policy_enabled_for,
     project_policy_read_scope,
+    project_uses_factory,
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
@@ -467,6 +470,58 @@ _SESSION_GRANT_BATCH_SIZE = 500
 _CURSOR_FILTER_CHUNK_CHARS = 4 * 1024
 # How many exact label keys one labels read may ask for.
 _MAX_LABEL_KEYS = 16
+
+
+def _fold_label_key(key: str) -> str:
+    """Fold a label key the way the MySQL key column compares: case, accents, trailing spaces."""
+    if key.isascii():
+        return key.lower().rstrip(" ")
+    unaccented = "".join(
+        char for char in unicodedata.normalize("NFKD", key) if not unicodedata.combining(char)
+    )
+    return unaccented.casefold().rstrip(" ")
+
+
+# Labels one session update may set, well above real use, so per-key checks stay bounded.
+_MAX_UPDATE_LABEL_KEYS = 1000
+
+
+# Labels only the session's owner may write, as lowercase keys: each sets how the
+# session's host runs it.
+_OWNER_ONLY_PERMISSION_LABEL_KEYS: frozenset[str] = frozenset(
+    key.lower()
+    for key in (
+        _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+        _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+        _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
+    )
+)
+
+
+def _is_printable_ascii(key: str) -> bool:
+    """Whether every character of a label key is printable ASCII, checked in C."""
+    return key.isascii() and key.isprintable()
+
+
+def _label_key_needs_owner(key: str) -> bool:
+    """Whether a request's label key needs owner access, checked before any Unicode work.
+    A non-ASCII key may fold onto an owner-only key in the database, so it always needs owner."""
+    if not _is_printable_ascii(key):
+        return True
+    return key.lower().rstrip(" ") in _OWNER_ONLY_PERMISSION_LABEL_KEYS
+
+
+def _owner_only_label_values(labels: Mapping[str, str], canonical_key: str) -> list[str]:
+    """Values of every body key that may be one owner-only key once the database folds it.
+    Any non-ASCII key counts too, since some fold onto the canonical key under the collation."""
+    canonical = _fold_label_key(canonical_key)
+    return [
+        value
+        for key, value in labels.items()
+        if not _is_printable_ascii(key) or _fold_label_key(key) == canonical
+    ]
+
+
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
@@ -667,13 +722,16 @@ def _update_skips_approval(body: UpdateSessionRequest, *, harness: str | None = 
     on Codex's sandbox bypass."""
     from omnigent.server.scheduled.fire import launch_args_skip_approval
 
+    labels = body.labels or {}
     return (
         body.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
         or body.approval_mode in APPROVAL_SKIPPING_PERMISSION_MODES
         or launch_args_skip_approval(body.terminal_launch_args or [], harness=harness)
-        or (body.labels or {}).get(_CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
-        or (body.labels or {}).get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
-        in APPROVAL_SKIPPING_PERMISSION_MODES
+        or "1" in _owner_only_label_values(labels, _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY)
+        or any(
+            value in APPROVAL_SKIPPING_PERMISSION_MODES
+            for value in _owner_only_label_values(labels, _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+        )
     )
 
 
@@ -705,9 +763,10 @@ def _validate_factory_role_edit(
             )
         if body.permission_mode is not None or body.approval_mode is not None:
             role_permission_args(harness, body.permission_mode or body.approval_mode)
-        labels = body.labels or {}
-        if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels:
-            role_permission_args("claude-native", labels[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY])
+        for value in _owner_only_label_values(
+            body.labels or {}, _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+        ):
+            role_permission_args("claude-native", value)
         if body.terminal_launch_args is not None:
             body.terminal_launch_args = role_permission_args(harness, None)
 
@@ -3833,6 +3892,7 @@ def register_core_routes(
                             icon=icon if isinstance(icon, str) else None,
                             muted=proj.config.get("muted") is True,
                             factory_enabled=factory_config_enabled(proj.config),
+                            sessions_follow_project_acl=project_uses_factory(proj),
                         )
                     )
             from omnigent.stores.project_store import apply_project_order
@@ -5795,12 +5855,22 @@ def register_core_routes(
             raise OmnigentError(
                 "Move a session separately from other updates", code=ErrorCode.INVALID_INPUT
             )
+        # Bound the label input before any per-key check runs: a key count, then the key column.
+        if body.labels and len(body.labels) > _MAX_UPDATE_LABEL_KEYS:
+            raise OmnigentError(
+                f"one update sets at most {_MAX_UPDATE_LABEL_KEYS} labels",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if body.labels and any(len(key) > LABEL_KEY_MAX_LEN for key in body.labels):
+            raise OmnigentError(
+                f"label keys are at most {LABEL_KEY_MAX_LEN} characters",
+                code=ErrorCode.INVALID_INPUT,
+            )
         set_launch_args = (
             body.terminal_launch_args is not None
             or body.permission_mode is not None
             or body.approval_mode is not None
-            or _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY in (body.labels or {})
-            or _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in (body.labels or {})
+            or any(_label_key_needs_owner(key) for key in (body.labels or {}))
         )
         set_share_workspace = "share_workspace_files" in body.model_fields_set
         # Mute is a per-viewer preference like a pin, so it needs only READ too.
@@ -5899,6 +5969,19 @@ def register_core_routes(
                 conversation_store.get_labels, session_id, tuple(body.labels)
             )
             _reject_server_reserved_label_seed(stored_labels)
+            # Backstop for stored spellings the fold misses; stored keys are column spellings.
+            if (
+                permission_store is not None
+                and required_level < LEVEL_OWNER
+                and any(
+                    _fold_label_key(key) in _OWNER_ONLY_PERMISSION_LABEL_KEYS
+                    for key in stored_labels
+                )
+            ):
+                raise OmnigentError(
+                    f"{user_id!r} needs owner permission on session {session_id!r}",
+                    code=ErrorCode.FORBIDDEN,
+                )
             # Advisor-owned cost_control.* labels are written only by the
             # session's bound runner; gate them on runner proof BEFORE any
             # store mutation so a rejected request leaves the session untouched.
@@ -6925,13 +7008,21 @@ def register_core_routes(
             )
         if requested_permission_mode is not None and live_forward:
             if await _session_change_runner_resolvable(session_id, runner_router):
+                mode_event: dict[str, object] = {
+                    "type": "permission_mode_change",
+                    "permission_mode": requested_permission_mode,
+                }
+                mode_forward_options: dict[str, float] = {}
+                if (
+                    updated.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+                    == _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE
+                ):
+                    # Claude's paste hint can hide the mode for longer than the
+                    # default forward timeout. Tell the runner it has time to wait.
+                    mode_event["extended_tui_timeout"] = True
+                    mode_forward_options["timeout_s"] = _TUI_INJECT_FORWARD_TIMEOUT_S
                 _mode_result = await _forward_session_change_to_runner(
-                    session_id,
-                    runner_router,
-                    {
-                        "type": "permission_mode_change",
-                        "permission_mode": requested_permission_mode,
-                    },
+                    session_id, runner_router, mode_event, **mode_forward_options
                 )
                 # Raises unless the runner confirms the switch, so the label can
                 # never claim a mode Claude isn't in. Stores the mode it reached.

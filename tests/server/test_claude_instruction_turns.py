@@ -35,6 +35,7 @@ from omnigent.runtime.project_instructions_notice import (
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.terminals import TerminalRegistry
 from tests._helpers.native_bridge import isolate_native_bridge_roots
+from tests._helpers.polling import poll_until_async
 from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient, _sse
 from tests.runner.helpers import make_test_terminal_instance
 
@@ -358,9 +359,11 @@ async def test_hidden_update_lifecycle(
                     task = asyncio.create_task(turn())
                     if mode == "cancel-delivery":
                         # The cancelled turn keeps its slot while its writer is still running.
-                        if not await asyncio.to_thread(cancel_sent.wait, 10):
+                        try:
+                            await poll_until_async(cancel_sent.is_set, timeout_s=10)
+                        except AssertionError:
                             # Shows whether a turn await or another thread held the write back.
-                            raise AssertionError(_where_work_waits())
+                            raise AssertionError(_where_work_waits()) from None
                         for _ in range(20):
                             await asyncio.sleep(0)
                         assert not task.done()
@@ -369,7 +372,7 @@ async def test_hidden_update_lifecycle(
                         await task
                     assert task.cancelled() == (mode == "cancel-delivery")
                     if mode == "cancel-delivery":
-                        assert await asyncio.to_thread(written.wait, 10)
+                        await poll_until_async(written.is_set, timeout_s=10)
                         assert not terminal.posted_bodies
                 assert session_id not in runner.state.active_turns
             if mode in {"restart", "relaunch"}:

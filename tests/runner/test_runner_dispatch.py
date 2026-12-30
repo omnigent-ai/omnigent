@@ -7876,12 +7876,17 @@ async def test_sys_cancel_task_returns_cached_finished_claude_native_status(
 
 
 @pytest.mark.asyncio
-async def test_sys_cancel_task_stops_evicted_claude_native_entry() -> None:
-    """Server metadata restores the cleanup path after local eviction."""
-    from omnigent.runner.tool_dispatch import _cancel_subagent_task
+@pytest.mark.parametrize("continued", [False, True])
+async def test_sys_cancel_task_stops_evicted_claude_native_entry(continued: bool) -> None:
+    """Server metadata restores the cleanup path after local eviction.
 
-    parent_id = "conv_parent_evicted"
-    child_id = "conv_child_evicted"
+    It does too once the parent continues a child whose result it drained with
+    ``sys_session_message``, which registers a dispatch with no local wrapper.
+    """
+    from omnigent.runner.tool_dispatch import _cancel_subagent_task, execute_tool
+
+    parent_id = "9f3c2a1b4d5e6f708192a3b4c5d6e7f8"
+    child_id = "0a1b2c3d4e5f60718293a4b5c6d7e8f9"
     posts: list[dict[str, Any]] = []
 
     async def _server_handler(request: httpx.Request) -> httpx.Response:
@@ -7894,22 +7899,50 @@ async def test_sys_cancel_task_stops_evicted_claude_native_entry() -> None:
                     "labels": {"omnigent.wrapper": "claude-code-native-ui"},
                 },
             )
+        if request.method == "PATCH":
+            return httpx.Response(200, json={})
         posts.append(json.loads(request.content))
+        if posts[-1]["type"] == "session_message":
+            return httpx.Response(202, json={"queued": True})
+        entry = subagent_work.get_subagent_work(child_id)
+        if entry is not None:
+            entry.status = "cancelled"  # as the child's runner records the stop
         return httpx.Response(204)
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(_server_handler),
-        base_url="http://server",
-    ) as server_client:
-        output = json.loads(
-            await _cancel_subagent_task(
-                {"task_id": child_id},
-                conversation_id=parent_id,
-                server_client=server_client,
-            )
+    if continued:
+        # A drained child keeps its parentage, not its work entry.
+        subagent_work.register_child_session(
+            child_id,
+            parent_session_id=parent_id,
+            title="worker:implementation",
+            tool="worker",
+            session_name="implementation",
         )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_server_handler),
+            base_url="http://server",
+        ) as server_client:
+            if continued:
+                await execute_tool(
+                    tool_name="sys_session_message",
+                    arguments=json.dumps({"session_id": child_id, "message": "Continue."}),
+                    server_client=server_client,
+                    conversation_id=parent_id,
+                )
+            output = json.loads(
+                await _cancel_subagent_task(
+                    {"task_id": child_id},
+                    conversation_id=parent_id,
+                    server_client=server_client,
+                )
+            )
+    finally:
+        subagent_work.unregister_subagent_work(child_id)
+        subagent_work.unregister_child_session(child_id)
 
-    assert posts == [{"type": "stop_session", "data": {}}]
+    assert posts[-1] == {"type": "stop_session", "data": {}}
+    assert len(posts) == (2 if continued else 1)
     assert output == {"cancelled": True, "task_id": child_id, "status": "cancelled"}
 
 
@@ -10732,6 +10765,8 @@ async def test_sys_session_get_info_defaults_to_caller_session() -> None:
     # never queried (a stray /v1/runners call would mean the None-runner
     # short-circuit regressed).
     assert info["runner_online"] is None
+    assert info["lifecycle"]["runner_state"] == "unbound"
+    assert info["lifecycle"]["turn_state"] == "idle"
     assert info["last_activity_at"] == 42
     assert info["pending_elicitations"] == []
     assert info["pending_elicitation_count"] == 0
@@ -10778,9 +10813,7 @@ async def test_sys_session_get_info_maps_error_statuses(
             conversation_id="conv_caller",
         )
 
-    info = json.loads(output)
-    assert info["error"] == expected_error
-    assert info["session_id"] == "conv_missing"
+    assert json.loads(output) == {"error": expected_error, "session_id": "conv_missing"}
 
 
 @pytest.mark.asyncio
@@ -11238,6 +11271,7 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
             return httpx.Response(200, json={"id": "proj_1", "name": "Auth work"})
         return httpx.Response(404, json={"error": str(request.url)})
 
+    started_at = int(time.time())
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(_server_handler),
         base_url="http://server",
@@ -11278,6 +11312,10 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     # blocked session is waiting on.
     assert info["pending_elicitation_count"] == 2
     assert info["pending_elicitations"] == [{"id": "el_1"}, {"id": "el_2"}]
+    # Those prompts are why the running turn isn't moving.
+    lifecycle = info["lifecycle"]
+    assert started_at <= lifecycle.pop("observed_at") <= time.time()
+    assert lifecycle == {"turn_state": "waiting_on_input", "runner_state": "connected"}
     # A running session can still have an unconsumed handoff. Expose its receipt,
     # without copying pending or failed message content into metadata.
     assert info["pending_input_ids"] == ["pending_handoff"]
@@ -11344,8 +11382,63 @@ async def test_sys_session_get_info_reports_snapshot_runner_liveness(
             conversation_id="conv_lead",
         )
 
-    assert json.loads(output)["runner_online"] is expected
+    info = json.loads(output)
+    assert info["runner_online"] is expected
+    assert info["lifecycle"]["runner_state"] == ("connected" if expected else "disconnected")
     assert len(status_calls) == (1 if snapshot_liveness is None else 0)
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "prompts", "expected"),
+    [
+        pytest.param({"status": "idle"}, 0, "idle", id="idle"),
+        pytest.param({"status": "idle"}, 1, "waiting_on_input", id="idle-with-prompt"),
+        pytest.param({"status": "running"}, 0, "running", id="running"),
+        pytest.param({"status": "running"}, 1, "waiting_on_input", id="running-with-prompt"),
+        pytest.param(
+            {"status": "running", "waiting": True}, 0, "waiting_on_background", id="background"
+        ),
+        pytest.param(
+            {"status": "running", "waiting": True},
+            1,
+            "waiting_on_input",
+            id="prompt-outranks-background",
+        ),
+        pytest.param({"status": "waiting"}, 0, "waiting_on_background", id="raw-waiting"),
+        pytest.param({"status": "waiting"}, 1, "waiting_on_input", id="raw-waiting-with-prompt"),
+        pytest.param({"status": "failed"}, 1, "failed", id="failure-outranks-prompt"),
+        pytest.param({}, 0, "unknown", id="missing-status"),
+        pytest.param({"status": None}, 0, "unknown", id="null-status"),
+        pytest.param({"status": "launching"}, 0, "unknown", id="unrecognized-status"),
+        pytest.param({"status": 7}, 1, "unknown", id="malformed-status"),
+    ],
+)
+def test_session_lifecycle_turn_state(
+    snapshot: dict[str, object], prompts: int, expected: str
+) -> None:
+    """A parked turn says what it waits on, and unclear evidence never reads as idle."""
+    from omnigent.runner.tool_dispatch import _session_lifecycle_projection
+
+    pending: list[object] = [{"id": "el_1"}] * prompts
+    assert _session_lifecycle_projection(snapshot, pending, True)["turn_state"] == expected
+
+
+@pytest.mark.parametrize(
+    ("runner_id", "runner_online", "expected"),
+    [
+        pytest.param("", True, "unbound", id="empty-id"),
+        pytest.param("runner_1", None, "unknown", id="lookup-inconclusive"),
+    ],
+)
+def test_session_lifecycle_runner_state_without_a_known_connection(
+    runner_id: str, runner_online: bool | None, expected: str
+) -> None:
+    """A runner whose connectivity can't be told is not reported as disconnected."""
+    from omnigent.runner.tool_dispatch import _session_lifecycle_projection
+
+    snapshot: dict[str, object] = {"status": "idle", "runner_id": runner_id}
+    lifecycle = _session_lifecycle_projection(snapshot, [], runner_online)
+    assert lifecycle["runner_state"] == expected
 
 
 @pytest.mark.parametrize(

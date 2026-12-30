@@ -4900,7 +4900,10 @@ async def test_resume_without_a_classifier_leaves_the_woken_runner_unstamped(
     assert fake.agent_names == [None, None]
 
 
-async def test_resume_managed_host_force_wakes_fresh_online_row(db_uri: str) -> None:
+@pytest.mark.parametrize("single_flight", [False, True], ids=["default", "lease-enabled"])
+async def test_resume_managed_host_force_wakes_fresh_online_row(
+    db_uri: str, single_flight: bool
+) -> None:
     """A local missing-tunnel wake can bypass stale cross-replica DB freshness."""
     host_store = HostStore(db_uri)
 
@@ -4929,9 +4932,11 @@ async def test_resume_managed_host_force_wakes_fresh_online_row(db_uri: str) -> 
     assert host_store.is_online("62d4405ba38711fe34bebfeb5a7adaf2") is True
     fake = _IsloFakeLauncher(on_host_start=_register, can_resume=True)
 
-    await resume_managed_host(
-        "62d4405ba38711fe34bebfeb5a7adaf2", host_store, _injected_config(fake), force=True
-    )
+    features = {Feature.MANAGED_RESUME_SINGLE_FLIGHT} if single_flight else set()
+    with serving_features(features):
+        await resume_managed_host(
+            "62d4405ba38711fe34bebfeb5a7adaf2", host_store, _injected_config(fake), force=True
+        )
 
     assert fake.resumed == ["sb-resume-force"]
     assert len(fake.host_starts) == 1
@@ -5125,7 +5130,7 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
 
     from omnigent.errors import ErrorCode, OmnigentError
     from omnigent.host.frames import HostHelloFrame
-    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.host_registry import HostConnection, HostRegistry
     from omnigent.server.routes import sessions as sessions_module
     from omnigent.server.routes._sessions import orchestration
     from omnigent.stores.conversation_store import (
@@ -5140,9 +5145,11 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
     conv_store = SqlAlchemyConversationStore(db_uri)
     host = _register_sleeping_host(host_store, "6d8f0a2c4e1b4d3f5a7c9e1b3d5f7a9c", online=True)
     registry = HostRegistry()
+    connected_tunnel: HostConnection | None = None
 
     def _connect_tunnel() -> None:
-        registry.register(
+        nonlocal connected_tunnel
+        connected_tunnel = registry.register(
             host.host_id,
             SimpleNamespace(),  # type: ignore[arg-type]
             HostHelloFrame(version="0.1.0", frame_protocol_version=1, name=host.name),
@@ -5240,23 +5247,32 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
         # The request reads the host in its stale-tunnel check, then again as it joins the wake.
         await poll_until_async(lambda: len(host_reads) >= 2, timeout_s=5)
         release.set()
-    with pytest.raises(OmnigentError) as exc:
-        await asyncio.wait_for(recovery, 10)
+    if caller == "timer-after-host-reconnects":
+        # A host reconnecting here during the check keeps its tunnel, so the caller is served here.
+        runner_client, recovered = await asyncio.wait_for(recovery, 10)
+        assert runner_client is None
+        assert recovered.id == source.id
+    else:
+        # Without a local tunnel, the caller is sent elsewhere with the flag on or off.
+        with pytest.raises(OmnigentError) as exc:
+            await asyncio.wait_for(recovery, 10)
+        assert exc.value.code == ErrorCode.WRONG_REPLICA
     if requestless is not None:
         await asyncio.gather(requestless, return_exceptions=True)
     await asyncio.gather(*list(orchestration._managed_launch_tasks))
 
-    # Flag on or off, the host is then live on no tunnel here: the caller is sent elsewhere.
-    assert exc.value.code == ErrorCode.WRONG_REPLICA
     assert host_store.is_online(host.host_id) is True
-    # Each wake, the joined one too, ran in a task the conversation store started.
-    assert {task.get_coro().__name__ for task in started} == {"_run_managed_wake"}
     original = "tok-" + host.host_id[:6]
     if caller == "timer-after-host-reconnects":
-        # The wake no request started leaves the running, live host alone.
+        assert started == []
+        assert connected_tunnel is not None
+        assert registry.get(host.host_id) is connected_tunnel
         assert fake.resumed == []
+        assert fake.host_starts == []
         assert host_store.resolve_launch_token(host.host_id, original) is not None
     else:
+        # Each wake, the joined one too, ran in a task the conversation store started.
+        assert {task.get_coro().__name__ for task in started} == {"_run_managed_wake"}
         assert fake.resumed == [host.sandbox_id]
         (started,) = fake.host_starts
         assert host_store.resolve_launch_token(host.host_id, original) is None
@@ -5596,6 +5612,7 @@ async def test_wake_that_loses_the_claim_settles_by_whether_the_winners_host_reg
     assert launch.settled.is_set() and fake.resumed == []
     assert (launch.error is None) is (gives_up is None)
     if gives_up == "claims":
+        # One read per claim, including the forced wake's baseline under the lock.
         assert len(host_reads) == managed._RESUME_CLAIM_ATTEMPTS
 
 
@@ -5632,6 +5649,30 @@ async def test_wake_that_loses_the_claim_leaves_a_host_that_registers_after_its_
     await resume_managed_host(host.host_id, host_store, _injected_config(fake), force=True)
 
     assert (reads, fake.resumed) == (2, [])
+
+
+@pytest.mark.usefixtures("resume_single_flight")
+async def test_forced_wake_that_claims_after_another_replica_recovered_leaves_the_host(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host another replica recovers between this wake's read and its claim is not restarted."""
+    host_store = HostStore(db_uri)
+    host = _register_sleeping_host(host_store, "6e8a0c2e4b1d4f3a5c7e9a1c3e5b7d9f")
+    other_replica = HostStore(db_uri)
+    original_claim = host_store.claim_managed_recovery
+
+    def claim(claimed: Host, token: str, *, lease: str) -> bool:
+        # The other replica's wake registers the host and finishes before this claim lands.
+        other_replica.upsert_on_connect(host_id=claimed.host_id, name=host.name, user_id=_OWNER)
+        return original_claim(claimed, token, lease=lease)
+
+    monkeypatch.setattr(host_store, "claim_managed_recovery", claim)
+    fake = _StatusIsloFake(running=False, can_resume=True)
+
+    await resume_managed_host(host.host_id, host_store, _injected_config(fake), force=True)
+
+    assert fake.resumed == []
+    assert host_store.resolve_launch_token(host.host_id, "tok-" + host.host_id[:6]) is not None
 
 
 async def test_single_flight_is_read_at_each_resume_and_off_resumes_as_before(
