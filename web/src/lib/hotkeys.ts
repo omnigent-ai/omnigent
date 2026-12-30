@@ -72,11 +72,13 @@ const ESCAPE_OWNERS =
  * Whether something that closes on Escape itself is open: one marked `data-escape-owner`
  * (the Files, Execution Logs or Terminals panel, a table of contents, or dictation), or a
  * popover or hover card. It takes Escape first, wherever focus is.
+ * @param owner An element whose enclosing escape owners do not count.
  */
-export function isEscapeOwnerOpen(): boolean {
+export function isEscapeOwnerOpen(owner?: Element | null): boolean {
   // A collapsed workspace rail keeps its panels mounted but inert; those don't count.
   return Array.from(document.querySelectorAll(ESCAPE_OWNERS)).some(
-    (owner) => owner.closest("[inert]") === null,
+    (escapeOwner) =>
+      escapeOwner.closest("[inert]") === null && (!owner || !escapeOwner.contains(owner)),
   );
 }
 

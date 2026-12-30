@@ -12,7 +12,7 @@ from urllib.parse import parse_qs
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, model_validator
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta.reply_settings import reply_settings
+from omnigent.factory.beta.reply_settings import REPLIES_OFF, ReplySettings, reply_settings
 from omnigent.factory.beta.slack_forwarding import project_router
 from omnigent.factory.beta.slack_link import BINDING_KIND, CLAIM_KIND
 from omnigent.factory.beta.slack_reply import record_reply_outcome, reserve_reply
@@ -37,7 +37,7 @@ class SlackThread:
     binding_id: str
     channel_id: str
     thread_ts: str
-    reply_as_bot: bool
+    reply: ReplySettings
 
 
 def _invalid() -> OmnigentError:
@@ -96,7 +96,7 @@ def resolve_thread(factory: FactoryRuntime, project: Project, value: str) -> Sla
         binding_id,
         binding.payload["channel_id"],
         thread_ts,
-        reply_settings(SLACK, binding.payload).post_as_bot,
+        reply_settings(SLACK, binding.payload),
     )
 
 
@@ -155,10 +155,12 @@ def slot_tool(call: BetaToolCall) -> str:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
     value = next((label["value"] for label in ticket.labels if label["key"] == THREAD_LABEL), "")
     destination = resolve_thread(call.runtime, call.project, value)
+    if not destination.reply.allow_lead_reply:
+        raise BetaStoreError(REPLIES_OFF)
     # Before reserving, so a failing hook can't strand the reservation for this text.
     instructions = (
         call.runtime.slack_reply_instructions(
-            call.conversation, destination.channel_id, destination.reply_as_bot
+            call.conversation, destination.channel_id, destination.reply.post_as_bot
         )
         if call.runtime.slack_reply_instructions is not None
         else None

@@ -32,7 +32,11 @@ class SessionProvenance:
 def session_provenance(
     conversations: ConversationStore, session: Conversation
 ) -> SessionProvenance:
-    """Follow both ancestry edges; missing ancestry is not proof of interactive use."""
+    """Follow both ancestry edges; a missing parent is not proof of interactive use.
+
+    A missing creator is ignored: a worker keeps its creator's automation labels,
+    copied when it was created, so its own labels already show automated work.
+    """
     pending = [(session, False)]
     seen: set[str] = set()
     active: set[str] = set()
@@ -55,11 +59,9 @@ def session_provenance(
         ):
             return SessionProvenance("automation", current)
         pending.append((current, True))
+        parent_id = current.parent_conversation_id
         for ancestor_id in dict.fromkeys(
-            (
-                current.parent_conversation_id,
-                current.labels.get(CREATED_BY_SESSION_LABEL_KEY),
-            )
+            (parent_id, current.labels.get(CREATED_BY_SESSION_LABEL_KEY))
         ):
             if ancestor_id in active:
                 missing = True
@@ -71,7 +73,8 @@ def session_provenance(
             lookups += 1
             ancestor = conversations.get_conversation(ancestor_id)
             if ancestor is None:
-                missing = True
+                # Deleting a creator leaves its workers; deleting a parent deletes its children.
+                missing = missing or ancestor_id == parent_id
             else:
                 pending.append((ancestor, False))
     return SessionProvenance("unknown" if missing else "interactive")

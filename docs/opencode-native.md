@@ -45,11 +45,23 @@ stops with a message asking you to remove it first.
 Omnigent stores no OpenCode credential. At launch, the runner writes a
 per-conversation `auth.json` merged from your legacy `auth.json` and your
 OpenCode 2.x credential store (`~/.local/share/opencode/opencode.db`; the store
-wins on conflicts), and OpenCode imports it once into the conversation's
-private database. Provider keys that exist only in the runner's environment
-(for example `ANTHROPIC_API_KEY`) are then connected through OpenCode's
-integration API at launch. With none of these, OpenCode runs on its free
-models.
+wins on conflicts). A fresh conversation database does not run OpenCode's own
+import of that file, so once the server is up the runner also stores each of
+your API keys that the conversation's private database lacks through OpenCode's
+integration API (`POST /api/integration/{id}/connect/key`). OAuth logins are not
+stored this way, because a conversation's copy of a rotating refresh token can
+invalidate your own login; connect them inside the conversation instead. Provider
+keys that exist only in the runner's environment (for example
+`ANTHROPIC_API_KEY`) are then connected through the same API at launch. With
+none of these, OpenCode runs on its free models.
+
+The runner reads your saved credentials once per launch. If the database or its
+`credential` table is absent, the runner can still use the legacy `auth.json` file.
+
+An incomplete history can hide a newer credential. The runner skips both saved
+sources if it cannot read the database or determine which credential takes
+precedence. The same rule applies if the table contains more than 10,000 rows.
+The runner still checks environment variables.
 
 ## Agent YAML
 
