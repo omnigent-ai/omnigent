@@ -382,6 +382,135 @@ def in_flight_send_lock(child_session_id: str) -> asyncio.Lock:
     return lock
 
 
+@dataclasses.dataclass(eq=False)
+class MessageSendHold:
+    """
+    A ``sys_session_message`` send to an own child whose answer is pending.
+
+    :param start_work_id: The child's dispatch when the send began, if any.
+    :param turns: Turns of the child begun since the send began: a runner turn's epoch,
+        or a native edge's response id.
+    :param status: Terminal status of the held report, if one arrived.
+    :param replay: Re-delivers the held report once a dispatch can take it.
+    :param kept_turn: The turn whose report is held, if any.
+    :param unkept_report: Whether a report of the child arrived that this send didn't keep,
+        delivered or dropped, which may have been the message's own turn ending.
+    """
+
+    start_work_id: str | None
+    turns: set[int | str] = dataclasses.field(default_factory=set)
+    status: str | None = None
+    replay: Callable[[], object] | None = None
+    kept_turn: int | str | None = None
+    unkept_report: bool = False
+
+
+# In memory only, and ended by the send that began it, so it needs no teardown.
+_message_send_holds: dict[str, list[MessageSendHold]] = {}
+# The last few turns each own child reported ended, with the dispatch each settled, dropped
+# with the child: a replayed start never joins a later send, nor a retry a newer dispatch.
+_ended_message_turns: dict[str, dict[int | str, str | None]] = {}
+_ENDED_MESSAGE_TURNS_KEPT = 8
+
+
+def begin_message_send_hold(child_session_id: str) -> MessageSendHold:
+    """Start holding the child's dropped turn reports for a message send in flight."""
+    entry = _subagent_work_by_child.get(child_session_id)
+    hold = MessageSendHold(start_work_id=entry.work_id if entry is not None else None)
+    _message_send_holds.setdefault(child_session_id, []).append(hold)
+    return hold
+
+
+def note_message_turn_started(child_session_id: str, turn: int | str | None) -> None:
+    """Record a turn of the child that began while its message sends are in flight."""
+    if turn is None or turn in _ended_message_turns.get(child_session_id, ()):
+        return
+    for hold in _message_send_holds.get(child_session_id, ()):
+        hold.turns.add(turn)
+
+
+def note_message_turn_ended(
+    child_session_id: str, turn: int | str | None, work_id: str | None
+) -> None:
+    """Remember that an own child's turn reported its end, to dispatch ``work_id``."""
+    if turn is None or child_session_id not in _child_session_parents:
+        return
+    ended = _ended_message_turns.setdefault(child_session_id, {})
+    ended.pop(turn, None)
+    ended[turn] = work_id
+    if len(ended) > _ENDED_MESSAGE_TURNS_KEPT:
+        del ended[next(iter(ended))]
+
+
+def stale_message_turn_ack(
+    child_session_id: str, turn: int | str | None
+) -> _SubagentDeliveryAck | None:
+    """Acknowledge, unapplied, a report of a turn that ended on a dispatch since replaced."""
+    ended = _ended_message_turns.get(child_session_id, {})
+    entry = _subagent_work_by_child.get(child_session_id)
+    if turn is None or turn not in ended or entry is None or entry.work_id == ended[turn]:
+        return None
+    return _SubagentDeliveryAck(
+        entry=None,
+        delivered=True,
+        delivered_now=False,
+        reason=_SUBAGENT_DELIVERY_ALREADY_DELIVERED,
+    )
+
+
+def end_message_send_hold(child_session_id: str, hold: MessageSendHold) -> None:
+    """Stop holding reports for one send; a report still held stays dropped."""
+    holds = _message_send_holds.get(child_session_id, [])
+    if hold in holds:
+        holds.remove(hold)
+    if not holds:
+        _message_send_holds.pop(child_session_id, None)
+
+
+def hold_turn_report(
+    child_session_id: str,
+    ack: _SubagentDeliveryAck,
+    *,
+    status: str,
+    turn: int | str | None,
+    replay: Callable[[], object],
+) -> None:
+    """
+    Keep a report the registry dropped for the first message send that saw its turn begin.
+
+    A report of any other turn stays dropped, as a repeat of one already delivered is, and
+    a delivered one stays delivered. Each send that doesn't keep the report is marked, and
+    a turn kept or delivered leaves every other send, so its repeat stays dropped. A turn
+    delivered after a send kept its report drops that report: the parent already has it.
+    """
+    holds = _message_send_holds.get(child_session_id, ())
+    dropped = not ack.delivered_now and ack.reason in (
+        _SUBAGENT_DELIVERY_UNTRACKED,
+        _SUBAGENT_DELIVERY_ALREADY_DELIVERED,
+    )
+    # ``failed`` outranks a held ``completed``, as on a live entry.
+    keeper = next(
+        (
+            hold
+            for hold in holds
+            if dropped
+            and turn in hold.turns
+            and (hold.replay is None or (hold.status == "completed" and status == "failed"))
+        ),
+        None,
+    )
+    if keeper is not None:
+        keeper.status, keeper.replay = status, replay
+        keeper.kept_turn = turn
+    for hold in holds:
+        if hold is not keeper:
+            hold.unkept_report = True
+            if turn is not None and (keeper is not None or ack.delivered_now):
+                hold.turns.discard(turn)
+            if turn is not None and ack.delivered_now and hold.kept_turn == turn:
+                hold.status = hold.replay = hold.kept_turn = None
+
+
 def register_subagent_work(
     *,
     parent_session_id: str,
@@ -495,12 +624,18 @@ def finish_subagent_child_acceptance(request: _ChildAcceptanceRequest) -> None:
     request.unidentified_settlement_work_ids.clear()
 
 
+def native_turn_response_id(response_id: object) -> str | None:
+    """Return a native status edge's response id when it names one turn, else ``None``."""
+    if not isinstance(response_id, str) or not response_id.startswith("codex_"):
+        return None
+    return response_id if response_id != "codex_" else None
+
+
 def note_subagent_child_start_reported(
     child_session_id: str, *, response_id: str | None = None
 ) -> None:
     """Record real native start evidence, retaining its existing response identity."""
-    if not response_id or not response_id.startswith("codex_") or response_id == "codex_":
-        response_id = None
+    response_id = native_turn_response_id(response_id)
     _children_reporting_start[child_session_id] = response_id
     for request in _pending_child_acceptances.get(child_session_id, ()):
         if response_id is not None:
@@ -528,8 +663,7 @@ def note_subagent_child_turn_settled(
     child_session_id: str, *, response_id: str | None = None
 ) -> None:
     """Settle only matching evidence; stale receipts live no longer than pending requests."""
-    if not response_id or not response_id.startswith("codex_") or response_id == "codex_":
-        response_id = None
+    response_id = native_turn_response_id(response_id)
     entry = _subagent_work_by_child.get(child_session_id)
     for request in _pending_child_acceptances.get(child_session_id, ()):
         if response_id is None:
@@ -1806,6 +1940,7 @@ def unregister_child_session(child_session_id: str) -> None:
     :param child_session_id: Child session id to forget.
     """
     _child_session_parents.pop(child_session_id, None)
+    _ended_message_turns.pop(child_session_id, None)
 
 
 def _session_status_to_task_status(status: object) -> str | None:

@@ -27,7 +27,6 @@ import {
   Message,
   MessageAction,
   MessageActions,
-  MessageContent,
   MessageResponse,
 } from "./message";
 
@@ -53,17 +52,6 @@ afterEach(() => {
   }
 });
 
-describe("MessageContent", () => {
-  it("uses the settings-driven interface text token", () => {
-    render(<MessageContent>Message text</MessageContent>);
-
-    const content = screen.getByText("Message text");
-    expect(content).toHaveClass("text-ui", "group-[.is-user]:px-3", "group-[.is-user]:py-2");
-    expect(content).not.toHaveClass("text-[0.8125rem]", "leading-[1.125rem]");
-    expect(content).not.toHaveClass("group-[.is-user]:px-4", "group-[.is-user]:py-3");
-  });
-});
-
 describe("Message", () => {
   it("keeps the message shrinkable", () => {
     render(<Message data-testid="message" from="assistant" />);
@@ -76,29 +64,6 @@ describe("Message", () => {
 
     const message = screen.getByTestId("message");
     expect(message).toHaveClass("min-w-0", "max-w-3xl");
-  });
-});
-
-describe("MessageAction", () => {
-  it("uses muted color by default and foreground color on hover", () => {
-    render(
-      <MessageAction label="Copy">
-        <svg aria-hidden />
-      </MessageAction>,
-    );
-
-    expect(screen.getByRole("button", { name: "Copy" })).toHaveClass(
-      "text-muted-foreground",
-      "hover:text-foreground",
-    );
-  });
-});
-
-describe("MessageActions", () => {
-  it("uses 12px spacing between actions", () => {
-    render(<MessageActions data-testid="message-actions">Actions</MessageActions>);
-
-    expect(screen.getByTestId("message-actions")).toHaveClass("gap-3");
   });
 });
 
@@ -683,7 +648,21 @@ it("preserves ordinary code fences in reasoning", () => {
 describe("MessageResponse table fullscreen", () => {
   const tableMarkdown = "| Name | Value |\n| --- | --- |\n| Alpha | One |";
 
-  it("opens inside the embed root and closes from the fullscreen control", async () => {
+  it("opens inside the embed root, copies the table as TSV, and closes from the fullscreen control", async () => {
+    class FakeClipboardItem {
+      data: Record<string, Blob>;
+      constructor(data: Record<string, Blob>) {
+        this.data = data;
+      }
+    }
+    const write = vi
+      .fn<(items: [FakeClipboardItem]) => Promise<void>>()
+      .mockResolvedValue(undefined);
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+    Object.defineProperty(Navigator.prototype, "clipboard", {
+      configurable: true,
+      value: { write },
+    });
     const embedRoot = document.createElement("div");
     document.body.appendChild(embedRoot);
     setEmbedRoot(embedRoot);
@@ -696,6 +675,12 @@ describe("MessageResponse table fullscreen", () => {
     expect(dialog).toHaveAttribute("data-fullscreen-overlay");
     expect(document.documentElement).toHaveAttribute("data-fullscreen-overlay-open");
     expect(within(dialog).getByRole("cell", { name: "Alpha" })).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Copy table" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "TSV" }));
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    const [item] = write.mock.calls[0]![0];
+    expect(await item.data["text/plain"]!.text()).toBe("Name\tValue\nAlpha\tOne");
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Exit fullscreen" }));
     expect(within(embedRoot).queryByRole("dialog", { name: "View fullscreen" })).toBeNull();

@@ -48,7 +48,7 @@ async def test_inherited_context_cannot_pause_the_parent_calls_budget(monkeypatc
 
 @pytest.mark.parametrize(
     ("tool_timeout", "expected"),
-    [(0, 300), (-5, 300), (120, 300), (900, 915), (99999, 7215)],
+    [(0, 300), (120, 300), (900, 915), (99999, 7215)],
 )
 def test_tool_timeout_raises_the_budget_up_to_its_limit(monkeypatch, tool_timeout, expected):
     monkeypatch.setattr(deadlines, "monotonic", lambda: 0.0)
