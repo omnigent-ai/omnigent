@@ -89,18 +89,44 @@ async def test_the_lead_marks_the_reviewer_it_created_and_the_call_is_audited(
     assert chosen["identity_id"] == created["id"] and chosen["identity_ids"] == [created["id"]]
     assert api_identity_id(str(_reviewer(client, project))) == created["id"]
     assert audited == [
+        {"factory_tool": "reviewer_set", "project_id": project},
         {
             "factory_tool": "reviewer_set",
             "source_session_id": lead[ORCHESTRATION_SOURCE_HEADER],
             "asker_user_id": ALICE,
             "reviewer_identity_ids": created["id"],
-        }
+        },
     ]
     # Chosen once, it's the owner's to change: a second call is refused.
     failed, message = await _call(
         client, lead, "reviewer_set", identity_ids=[created["id"]], parse_json=False
     )
     assert failed and "are the owner's to choose" in message
+
+
+async def test_tool_audit_tags_dispatched_calls_and_unknown_names(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calls that reach the provider record bounded tool and project context; schema-rejected
+    calls are refused before dispatch."""
+    client, project, _, lead = await _team(client_for, db_uri)
+    audited: list[dict[str, object]] = []
+    monkeypatch.setattr(factory_tools, "add_audit_attrs", lambda **attrs: audited.append(attrs))
+    failed, page = await _call(client, lead, "ticket_list")
+    assert not failed, page
+    assert audited == [{"factory_tool": "ticket_list", "project_id": project}]
+    audited.clear()
+    # Unknown names bypass provider dispatch at the gateway; exercise the provider directly.
+    factory = client._transport.app.state.factory
+    conversation = factory.conversation_store.get_conversation(lead[ORCHESTRATION_SOURCE_HEADER])
+    assert conversation is not None
+    result = await factory_tools.FactoryTools(factory).call(
+        conversation, "unrecognized_tool", {}, None
+    )
+    assert result["isError"]
+    assert audited == [{"factory_tool": "unknown", "project_id": project}]
 
 
 @pytest.mark.parametrize("choice", [[], "the role"], ids=["cleared", "set, then cleared"])
