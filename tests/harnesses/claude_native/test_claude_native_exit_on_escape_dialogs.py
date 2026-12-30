@@ -6,8 +6,9 @@ with status 1 and on the folder-trust question with status 0, although both
 advertise "Esc to cancel". Claude Code 2.1.326 adds an added-directory trust
 question for ``--add-dir`` whose Escape also exits with status 1. A web message
 that arrived while one was up used to send that Escape and kill the session's
-Claude Code. The panes below are those dialogs as Claude Code draws them, with
-a generic path.
+Claude Code. Claude Code 2.1.358 draws that question for about half a second
+before it marks an option with the selector. The panes below are those dialogs
+as Claude Code draws them, with a generic path.
 """
 
 from __future__ import annotations
@@ -62,6 +63,21 @@ _ADDED_DIRECTORY_TRUST = f"""\
  ❯ No, exit
    Yes, add it
  Enter to confirm · Esc to cancel
+"""
+# Claude Code 2.1.358 renders this for about half a second before the ``❯`` selector appears.
+_ADDED_DIRECTORY_TRUST_UNFOCUSED = f"""\
+{_RULE}
+ Adding a new directory:
+ /tmp
+ This session hasn't worked here before. Is this a directory you created or one you trust?
+ Claude Code'll be able to read, edit, and execute files here. Its skills, commands, and agents
+ load and can run commands, and so can the git settings of its repository. Your answer holds for
+ this session. Starting Claude Code in this directory and trusting it there lasts, and covers its
+ whole repository or everything below it.
+ Learn more
+   No, start without it
+   Yes, add it
+ enter to confirm · esc to exit
 """
 _SETTINGS_WARNING = f"""\
 {_RULE}
@@ -127,8 +143,8 @@ def _show(monkeypatch: pytest.MonkeyPatch, pane: str) -> list[tuple[str, ...]]:
 
 @pytest.mark.parametrize(
     "pane",
-    [_SETTINGS_ERROR, _FOLDER_TRUST, _ADDED_DIRECTORY_TRUST],
-    ids=["settings-error", "folder-trust", "added-directory-trust"],
+    [_SETTINGS_ERROR, _FOLDER_TRUST, _ADDED_DIRECTORY_TRUST, _ADDED_DIRECTORY_TRUST_UNFOCUSED],
+    ids=["settings-error", "folder-trust", "added-directory-trust", "unfocused-added-directory"],
 )
 def test_the_reclaim_leaves_a_dialog_escape_would_quit(
     bridge_dir: Path, monkeypatch: pytest.MonkeyPatch, pane: str
@@ -163,6 +179,7 @@ def test_a_settings_warning_is_still_dismissed(
         pytest.param(_SETTINGS_ERROR, id="settings-error"),
         pytest.param(_FOLDER_TRUST, id="folder-trust"),
         pytest.param(_ADDED_DIRECTORY_TRUST, id="added-directory-trust"),
+        pytest.param(_ADDED_DIRECTORY_TRUST_UNFOCUSED, id="unfocused-added-directory"),
         pytest.param(_short_trust_prompt("folder"), id="short-folder-trust"),
         pytest.param(_short_trust_prompt("repository"), id="repository-trust"),
     ],
@@ -204,10 +221,18 @@ def test_a_settings_command_behind_such_a_dialog_is_refused_without_a_key(
         (_SETTINGS_ERROR, True),
         (_FOLDER_TRUST, True),
         (_ADDED_DIRECTORY_TRUST, True),
+        (_ADDED_DIRECTORY_TRUST_UNFOCUSED, True),
         (_SETTINGS_WARNING, False),
         ("", False),
     ],
-    ids=["settings-error", "folder-trust", "added-directory-trust", "settings-warning", "empty"],
+    ids=[
+        "settings-error",
+        "folder-trust",
+        "added-directory-trust",
+        "unfocused-added-directory",
+        "settings-warning",
+        "empty",
+    ],
 )
 def test_escape_quits_claude(pane: str, expected: bool) -> None:
     assert claude_native_bridge._escape_quits_claude(pane) is expected

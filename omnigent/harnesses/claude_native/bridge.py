@@ -11393,12 +11393,19 @@ def _terminal_dialog_headline(pane: str) -> str | None:
     footer = next((line for line in reversed(region) if _DIALOG_FOOTER_RE.search(line)), None)
     if footer is None:
         return None
+    headline = " ".join(region[0].strip().strip("│").split())[:120]
     has_selector = any(
         line.strip().lstrip("│ ").startswith(_CLAUDE_PROMPT_GLYPH) for line in region
     )
-    if not has_selector and "press enter" not in footer.lower():
+    # Claude Code 2.1.358 draws the startup trust dialogs for about half a
+    # second before it puts the selector on an option.
+    if (
+        not has_selector
+        and "press enter" not in footer.lower()
+        and not headline.startswith(_ESCAPE_QUITS_DIALOG_HEADLINES)
+    ):
         return None
-    return " ".join(region[0].strip().strip("│").split())[:120]
+    return headline
 
 
 def _wait_for_claude_prompt_ready(
