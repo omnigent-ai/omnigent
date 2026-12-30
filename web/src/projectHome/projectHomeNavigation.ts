@@ -43,7 +43,7 @@ export function projectSessionPanelSearch(sessionId: string): string {
   return `?${new URLSearchParams({ [PROJECT_PANEL_SESSION_PARAM]: sessionId })}`;
 }
 
-/** The board search with a team session open and conflicting side surfaces closed. */
+/** The search with a team session open beside the current view and conflicting side surfaces closed. */
 export function projectBoardSessionPanelSearch(search: URLSearchParams, sessionId: string): string {
   const next = new URLSearchParams(search);
   next.set(PROJECT_PANEL_SESSION_PARAM, sessionId);
@@ -153,7 +153,6 @@ const SESSION_PANEL_CLOSES = [
   PROJECT_PANEL_CHAT_PARAM,
   "event",
   PROJECT_TOOL_PARAM,
-  "tab",
 ];
 
 /** Whether side-panel state changed while a project session was resolving. */
@@ -161,7 +160,7 @@ export function sessionPanelSurfaceChanged(
   before: URLSearchParams,
   after: URLSearchParams,
 ): boolean {
-  return [PROJECT_PANEL_SESSION_PARAM, ...SESSION_PANEL_CLOSES].some(
+  return [PROJECT_PANEL_SESSION_PARAM, ...SESSION_PANEL_CLOSES, "tab"].some(
     (key) => before.get(key) !== after.get(key),
   );
 }

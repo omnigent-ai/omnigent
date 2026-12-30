@@ -155,7 +155,9 @@ def test_retries_keep_backing_off_under_a_platform_limit(
     stream_path = f"/v1/sessions/{session_id}/stream"
 
     def backed_off(times: list[float]) -> bool:
-        return max(_gaps(times), default=0.0) >= 7.5
+        # Without the rate limit's backoff a reconnect waits at most 5 s. Asking for much more can
+        # miss a wait just short of it, and the next one can outlast the test.
+        return max(_gaps(times), default=0.0) >= 6.0
 
     _wait_until(
         page,

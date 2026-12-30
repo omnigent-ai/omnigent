@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +20,7 @@ from omnigent.errors import OmnigentError
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import Feature
 from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY
 from omnigent.server.scheduled.harness_settings import (
     MAX_WATCH_APPROVAL_CHAIN_SESSIONS,
@@ -33,6 +34,7 @@ from omnigent.server.scheduled.harness_settings import (
     validate_scheduled_permission_mode,
     validate_scheduled_permission_support,
     watcher_approval_skip_allowed,
+    worker_scheduled_task_review,
 )
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
@@ -42,6 +44,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.import_host_harness import serving_features
 from tests._helpers.session import bundle_files
 
 _NULL_HINT = "JSON null (not the string 'null') for the agent default"
@@ -1013,6 +1016,151 @@ def test_watcher_skip_asks_when_a_created_by_label_cannot_be_traced(
         store.set_labels(other, {CREATED_BY_SESSION_LABEL_KEY: worker_id})
     expected = broken_label == "intact"
     assert watcher_approval_skip_allowed(worker_id, "claude-native", store) is expected
+
+
+_CURSOR_YOLO = _Member("yolo", harness="cursor-native")
+_CURSOR_YOLO_WITH_EXTRA_ARGS = _Member(
+    "yolo",
+    harness="cursor-native",
+    launch_args=[*PERMISSION_LAUNCH_ARGS["cursor-native"]["yolo"], "--verbose"],
+)
+
+
+@pytest.fixture
+def worker_task_chain_review_on() -> Iterator[None]:
+    """Serve ``worker_task_chain_review`` as on for the test."""
+    with serving_features({Feature.WORKER_TASK_CHAIN_REVIEW}):
+        yield
+
+
+@pytest.mark.usefixtures("worker_task_chain_review_on")
+@pytest.mark.parametrize(
+    ("members", "links", "worker_harness", "expected"),
+    [
+        pytest.param(
+            [_CODEX_FULL_ACCESS] * 2, ["label"], "codex-native", "check_updates", id="codex-worker"
+        ),
+        pytest.param(
+            [_Member("auto")] * 3,
+            ["parent", "label"],
+            "claude-native",
+            "check_updates",
+            id="worker-of-a-child",
+        ),
+        pytest.param(
+            [_CURSOR_YOLO, _CURSOR_YOLO_WITH_EXTRA_ARGS],
+            ["label"],
+            "cursor-native",
+            "check",
+            id="stricter-worker",
+        ),
+        pytest.param(
+            [_CURSOR_YOLO_WITH_EXTRA_ARGS, _CURSOR_YOLO],
+            ["label"],
+            "cursor-native",
+            "check",
+            id="stricter-root",
+        ),
+        # Its watch skips the card, but a session a person started in that mode asks.
+        pytest.param(
+            [_Member("auto"), _Member("default")],
+            ["label"],
+            "claude-native",
+            "ask",
+            id="manual-worker",
+        ),
+        pytest.param(
+            [_Member("bypassPermissions"), _Member("default"), _Member("bypassPermissions")],
+            ["parent", "label"],
+            "claude-native",
+            "ask",
+            id="manual-middle-session",
+        ),
+        pytest.param(
+            [_Member("auto"), _Member("auto", owner="ben")],
+            ["label"],
+            "claude-native",
+            "ask",
+            id="different-owner",
+        ),
+        pytest.param(
+            [_Member("auto"), _Member("auto")],
+            ["label"],
+            "claude-sdk",
+            "ask",
+            id="claude-sdk-worker",
+        ),
+        pytest.param(
+            [
+                _Member("auto"),
+                _Member("auto", labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: "sched_1"}),
+            ],
+            ["label"],
+            "claude-native",
+            "ask",
+            id="scheduled-worker",
+        ),
+    ],
+)
+def test_worker_task_review_is_the_strictest_in_its_chain(
+    db_uri: str,
+    members: list[_Member],
+    links: list[str],
+    worker_harness: str,
+    expected: str,
+) -> None:
+    """A worker's task changes get the review of the strictest session in a qualifying chain."""
+    ids = _persist_chain(db_uri, members, links=links)
+    store = SqlAlchemyConversationStore(db_uri)
+    assert worker_scheduled_task_review(ids[-1], worker_harness, store) == expected
+
+
+def test_worker_task_review_asks_without_reading_while_its_flag_is_off(db_uri: str) -> None:
+    """Off, a worker that would qualify still asks, and its chain isn't read."""
+    ids = _persist_chain(db_uri, [_Member("auto"), _Member("auto")], links=["label"])
+    store = SqlAlchemyConversationStore(db_uri)
+    statements: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        statements.append(statement)
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        with serving_features(set()):
+            assert worker_scheduled_task_review(ids[-1], "claude-native", store) == "ask"
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    assert statements == []
+    with serving_features({Feature.WORKER_TASK_CHAIN_REVIEW}):
+        assert worker_scheduled_task_review(ids[-1], "claude-native", store) == "check_updates"
+
+
+@pytest.mark.usefixtures("worker_task_chain_review_on")
+def test_worker_task_review_asks_when_its_chain_cannot_be_traced(
+    db_uri: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A label naming another session than the parent, or a read error, keeps the card."""
+    other, root_id, worker_id = _persist_chain(
+        db_uri, [_Member("auto"), _Member("auto"), _Member("auto")], links=["label", "parent"]
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(worker_id, {CREATED_BY_SESSION_LABEL_KEY: other})
+    assert worker_scheduled_task_review(worker_id, "claude-native", store) == "ask"
+    store.set_labels(worker_id, {CREATED_BY_SESSION_LABEL_KEY: root_id})
+    assert worker_scheduled_task_review(worker_id, "claude-native", store) == "check_updates"
+    engine = get_or_create_engine(db_uri)
+
+    def refuse(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if "FROM conversations " in statement:
+            raise RuntimeError("database unavailable")
+
+    sa.event.listen(engine, "before_cursor_execute", refuse)
+    try:
+        assert worker_scheduled_task_review(worker_id, "claude-native", store) == "ask"
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", refuse)
+    assert "Could not check the session chain" in caplog.text
 
 
 def test_watcher_skip_reads_a_middle_session_at_the_check(db_uri: str) -> None:

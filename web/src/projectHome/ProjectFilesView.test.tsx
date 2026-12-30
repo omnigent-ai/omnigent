@@ -585,9 +585,10 @@ describe("Factory files", () => {
         fireEvent.click(open);
       }
       await screen.findByRole("heading", { name: "Design notes" });
-      if (source === "video")
+      if (source === "video") {
+        fireEvent.click(await screen.findByRole("button", { name: /^Play video:/ }));
         await waitFor(() => expect(document.querySelector("video")).not.toBeNull());
-      else await screen.findByText(state.content as string);
+      } else await screen.findByText(state.content as string);
       if (source === "factory-off") {
         fill("File comment", "Draft before Factory turns off");
         await waitFor(() => expect(client.isFetching()).toBe(0));
@@ -698,6 +699,9 @@ describe("Factory files", () => {
     const state = await serve();
     Object.assign(state.file, { content_type: mime, bytes: limit * 1024 * 1024 });
     mount();
+    // A video's bytes load on Play, not with the preview.
+    if (mime.startsWith("video/"))
+      fireEvent.click(await screen.findByRole("button", { name: /^Play video:/ }));
     await waitFor(() =>
       expect(state.requests.some((r) => r.url.pathname.endsWith("/content"))).toBe(true),
     );

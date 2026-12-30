@@ -23,6 +23,7 @@ from omnigent.native.permission_modes import (
     created_session_launch_args,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import worker_task_chain_review_enabled
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
@@ -531,13 +532,13 @@ def _session_creator(session: Conversation) -> str | None:
     return parent or created_by
 
 
-def _chain_allows_watcher_skip(
+def _qualifying_chain(
     worker_id: str,
     worker_harness: str | None,
     conversation_store: ConversationStore,
     loaded_rows: Mapping[str, Conversation] | None = None,
-) -> bool:
-    """Walk up the worker's creators and report whether its wakeups may skip the card.
+) -> list[tuple[Conversation, str]] | None:
+    """Walk up the worker's creators; return the chain, worker first, if it may skip the card.
 
     A session in *loaded_rows*, which the policy build read for this request with the watch
     labels, is used as loaded. Any other session is read by primary key here.
@@ -552,42 +553,44 @@ def _chain_allows_watcher_skip(
 
     worker = chain_row(worker_id)
     if worker is None:
-        return False
+        return None
     chain: list[tuple[Conversation, str | None]] = [(worker, canonicalize_harness(worker_harness))]
     while (creator := _session_creator(chain[-1][0])) is not None:
         # The cap also stops a cycle of creator links.
         if not creator or len(chain) >= MAX_WATCH_APPROVAL_CHAIN_SESSIONS:
-            return False
+            return None
         parent = chain_row(creator)
         if parent is None:
-            return False
+            return None
         chain.append((parent, _chain_member_harness(parent)))
     root, root_harness = chain[-1]
     if started_by_an_agent(root) or root_harness is None:
-        return False
+        return None
     if scheduled_task_review(root, root_harness) == "ask":
-        return False
+        return None
     root_concept = _chain_mode_concept(root, root_harness)
     if root_concept is None:
-        return False
+        return None
     owners: set[str] = set()
     for member, harness in chain:
         if harness is None or any(key in member.labels for key in _AUTOMATION_MARKER_LABEL_KEYS):
-            return False
+            return None
         # A bounded scan that is cut short cannot prove who owns the session.
         bounded = conversation_store.get_session_owner_bounded(member.id)
         if not bounded.complete or bounded.user_id is None:
-            return False
+            return None
         owners.add(bounded.user_id)
         concept = _chain_mode_concept(member, harness)
         # Approval-skipping modes are full-access, so they pass only under a full-access root.
         if concept not in ("read-only", "manual", root_concept):
-            return False
+            return None
         # Genie's automatic reviewer never sees Omnigent's tools, so only its full-access
         # sessions can run in a chain.
         if harness == "genie" and concept != "full-access":
-            return False
-    return len(owners) == 1
+            return None
+    if len(owners) != 1:
+        return None
+    return [(member, harness) for member, harness in chain if harness is not None]
 
 
 def watcher_approval_skip_allowed(
@@ -609,12 +612,47 @@ def watcher_approval_skip_allowed(
     :returns: Whether the watch or reminder skips the card.
     """
     try:
-        return _chain_allows_watcher_skip(
-            worker_id, worker_harness, conversation_store, loaded_rows
-        )
+        chain = _qualifying_chain(worker_id, worker_harness, conversation_store, loaded_rows)
     except Exception:
         _logger.warning("Could not check the session chain for a watcher; asking", exc_info=True)
         return False
+    return chain is not None
+
+
+def worker_scheduled_task_review(
+    worker_id: str,
+    worker_harness: str | None,
+    conversation_store: ConversationStore,
+    loaded_rows: Mapping[str, Conversation] | None = None,
+) -> Literal["ask", "check", "check_updates"]:
+    """The review of a worker's scheduled-task creates and updates: the strictest in its chain.
+
+    Each session's own launch settings choose its review, as for a session a person
+    started. The worker gets ``"ask"`` unless its chain lets its watches skip the card and
+    no session in it asks or runs Claude SDK, whose mode the server cannot confirm. While
+    ``worker_task_chain_review`` is off it always gets ``"ask"``, without reading the chain.
+
+    :param worker_id: The worker session, started by an agent.
+    :param worker_harness: The harness the worker runs, from its spec, or ``None``.
+    :param conversation_store: The store the chain is read from.
+    :param loaded_rows: Sessions the policy build already read for this request, by id.
+    :returns: The review to apply, as :func:`scheduled_task_review` names them.
+    """
+    if not worker_task_chain_review_enabled():
+        return "ask"
+    try:
+        chain = _qualifying_chain(worker_id, worker_harness, conversation_store, loaded_rows)
+    except Exception:
+        _logger.warning(
+            "Could not check the session chain for a task change; asking", exc_info=True
+        )
+        return "ask"
+    if chain is None:
+        return "ask"
+    reviews = {_launch_review(member, harness) for member, harness in chain}
+    if not reviews <= {"check", "check_updates"}:
+        return "ask"
+    return "check" if "check" in reviews else "check_updates"
 
 
 def scheduled_task_review(
@@ -630,6 +668,13 @@ def scheduled_task_review(
     harness = canonicalize_harness(harness)
     if started_by_an_agent(session) or harness is None:
         return "ask"
+    return _launch_review(session, harness)
+
+
+def _launch_review(
+    session: Conversation, harness: str
+) -> Literal["ask", "check", "check_updates", "check_sdk_mode"]:
+    """The review *session*'s own launch settings choose, whoever started it."""
     if harness == "claude-sdk":
         return "check_sdk_mode"
     mode = _launch_permission_mode(session, harness)
