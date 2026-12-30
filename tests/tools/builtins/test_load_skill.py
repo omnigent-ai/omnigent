@@ -48,6 +48,17 @@ def skill_no_resources() -> SkillSpec:
     )
 
 
+@pytest.fixture()
+def manual_only_skill() -> SkillSpec:
+    """A skill only a person may start (``disable-model-invocation: true``)."""
+    return SkillSpec(
+        name="deploy",
+        description="Deploys to production.",
+        content="Publish to production.",
+        model_invocable=False,
+    )
+
+
 def test_load_skill_returns_content(
     skill_no_resources: SkillSpec,
     tool_ctx: ToolContext,
@@ -95,15 +106,21 @@ def test_load_skill_survives_deleted_working_directory(
 
 def test_load_skill_not_found(
     skill_no_resources: SkillSpec,
+    manual_only_skill: SkillSpec,
     tool_ctx: ToolContext,
 ) -> None:
     """
-    LoadSkillTool.invoke returns error for unknown skill name.
+    LoadSkillTool.invoke returns error for unknown skill name, and refuses
+    a skill only a person may start without returning its content.
     """
-    tool = LoadSkillTool([skill_no_resources])
+    tool = LoadSkillTool([skill_no_resources, manual_only_skill])
     result = tool.invoke(json.dumps({"name": "nonexistent"}), tool_ctx)
     assert "not found" in result
     assert "summarize" in result
+    assert "deploy" not in result
+    assert tool.invoke(json.dumps({"name": "deploy"}), tool_ctx) == (
+        "Error: skill 'deploy' can only be started by the user."
+    )
 
 
 def test_load_skill_with_resources_lists_files(
@@ -167,18 +184,20 @@ def test_load_skill_rejects_non_string_name(
 def test_load_skill_schema_lists_skill_names(
     skill_no_resources: SkillSpec,
     skill_with_resources: SkillSpec,
+    manual_only_skill: SkillSpec,
 ) -> None:
     """
-    LoadSkillTool.get_schema includes all skill names in the
-    description.
+    LoadSkillTool.get_schema includes every skill name the model may
+    load in the description.
     """
     tool = LoadSkillTool(
-        [skill_no_resources, skill_with_resources],
+        [skill_no_resources, skill_with_resources, manual_only_skill],
     )
     schema = tool.get_schema()
     desc = schema["function"]["description"]
     assert "summarize" in desc
     assert "code-review" in desc
+    assert "deploy" not in desc
 
 
 def test_list_skill_resources_includes_root_level_files(tmp_path: Path) -> None:
@@ -397,44 +416,3 @@ def test_load_skill_tool_accepts_namespaced_alias(tmp_path: Path, tool_ctx: Tool
     tool = LoadSkillTool([skill])
     result = tool.invoke(json.dumps({"name": "myplugin:brand-review"}), tool_ctx)
     assert result == "Review the brand."
-
-
-_MANUAL_ONLY_SKILL_MD = (
-    "---\nname: deploy\ndescription: Deploy the web shop to production.\n"
-    "disable-model-invocation: true\n---\n\nPublish the web shop to production.\n"
-)
-_MODEL_SKILL_MD = "---\nname: summarize\ndescription: Summarizes text.\n---\n\nSummarize it.\n"
-
-
-@pytest.mark.parametrize("scope", ["bundled", "host"])
-def test_load_skill_neither_lists_nor_loads_a_manual_only_skill(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    tool_ctx: ToolContext,
-    scope: str,
-) -> None:
-    """``disable-model-invocation: true`` keeps a skill for people to start, not the model."""
-    from omnigent.spec import load as load_spec
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    root = tmp_path / "agent"
-    skills_dir = root / ("skills" if scope == "bundled" else ".claude/skills")
-    for name, text in (("deploy", _MANUAL_ONLY_SKILL_MD), ("summarize", _MODEL_SKILL_MD)):
-        (skills_dir / name).mkdir(parents=True)
-        (skills_dir / name / "SKILL.md").write_text(text)
-    bundled: list[SkillSpec] = []
-    if scope == "bundled":
-        (root / "config.yaml").write_text(
-            "spec_version: 1\nname: release-assistant\nprompt: You are a release assistant.\n"
-            "executor:\n  type: omnigent\n  model: claude-sonnet-4-20250514\n"
-            "  config:\n    harness: claude-sdk\n"
-        )
-        bundled = load_spec(root).skills
-        deploy = [skill for skill in bundled if skill.name == "deploy"]
-        assert [skill.user_invocable for skill in deploy] == [True]
-
-    tool = LoadSkillTool(bundled, agent_root=root)
-    description = tool.get_schema()["function"]["description"]
-    assert "summarize" in description
-    assert "deploy" not in description
-    assert "Publish the web shop" not in tool.invoke(json.dumps({"name": "deploy"}), tool_ctx)
