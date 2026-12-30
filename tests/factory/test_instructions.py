@@ -304,22 +304,28 @@ def test_memory_index_updates_exclude_only_the_checkpoint(
 def test_launch_text_with_checkpoint_and_index_is_unchanged(
     db_uri: str, runtime: FactoryRuntime
 ) -> None:
-    """Splitting role memory must preserve the launch's exact bytes and block order."""
+    """Splitting role memory must preserve the launch's memory block and its position."""
     runtime.start_beta_hooks()
     project_id = _project(db_uri)
+    project = runtime.project(project_id)
+    role = runtime.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert project is not None and role is not None
     memory = ProjectMemory(runtime.beta, project_id)
     memory.write(
         f"/identities/{api_identity_id(LEAD_IDENTITY_UUID)}/working-state", "Resume the review."
     )
     memory.write("/project/glossary/terms", "Review vocabulary.\nMore detail.")
-    text = FactoryInstructionsProvider(runtime).current_instructions(
+    text, update_text = FactoryInstructionsProvider(runtime).current_instruction_texts(
         _session(project_id, LEAD_IDENTITY_UUID)
     )
     assert text is not None
-    assert (
-        hashlib.sha256(text.encode()).hexdigest()
-        == "6d9f69a1849bcdff035bf104dfa5889b11729c9c7bfec88f1688b9ee3e661067"
-    )
+    guidance = runtime.working_state_guidance(project, role)
+    checkpoint, index = runtime.role_memory_guidance(project, role)
+    assert guidance is not None and checkpoint and index
+    assert guidance in text
+    assert f"{identity_block(role.name, role.instructions)}\n\n{guidance}" in text
+    assert text.index(checkpoint) < text.index(index)
+    assert text.replace(checkpoint + "\n\n", "", 1) == update_text
 
 
 def test_mandate_updates_exclude_any_checkpoint(

@@ -201,7 +201,7 @@ async def test_reconnect_init_clears_only_on_a_successful_read(
     from omnigent.runner import session_instructions as runner_instructions
 
     monkeypatch.setattr(runner_instructions, "_latest", {"conv_instr": "Earlier text."})
-    monkeypatch.setattr(runner_instructions, "_latest_update", {})
+    monkeypatch.setattr(runner_instructions, "_latest_update", {"conv_instr": "Earlier text."})
     earlier_skills = frozenset({"setup-project"})
     monkeypatch.setattr(runner_instructions, "_latest_skills", {"conv_instr": earlier_skills})
     for answer in answers:
@@ -218,6 +218,8 @@ async def test_reconnect_init_clears_only_on_a_successful_read(
     runner_instructions.remember_session_skills("conv_instr", envelope.session_skills)
     kept = runner_instructions.latest_session_instructions("conv_instr")
     assert kept == ("Earlier text." if sent is None else None)
+    kept_update = runner_instructions.latest_session_update_instructions("conv_instr")
+    assert kept_update == ("Earlier text." if sent is None else None)
     kept_skills = runner_instructions.latest_session_skills("conv_instr")
     assert kept_skills == (earlier_skills if sent is None else frozenset())
 
