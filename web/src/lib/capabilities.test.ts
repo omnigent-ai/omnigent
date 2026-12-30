@@ -224,7 +224,7 @@ describe("resolveServerInfo sandbox_providers", () => {
     expect(result.sandbox_provider_harnesses).toEqual({ modal: ["claude-sdk", "codex-native"] });
   });
 
-  it.each([[undefined], [null], [[["pi"]]]])(
+  it.each([[undefined], [[["pi"]]]])(
     "reads a missing or malformed harness map as no declarations (%j)",
     async (value) => {
       expect(

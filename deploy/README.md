@@ -492,10 +492,10 @@ sandbox:
 ```
 
 New Chat then marks other harnesses "Not installed" and blocks submit, and
-session create refuses them with `harness_not_configured` (HTTP 412) before any
-sandbox launches. A sandbox profile that declares its own `harnesses` takes
-precedence. Only new top-level sessions are checked: a sub-agent runs under its
-parent's sandbox setup. Leave the key unset to gate nothing.
+`POST /v1/sessions` refuses them for a new top-level session with
+`harness_not_configured` (HTTP 412) before any sandbox launches. A sandbox
+profile that declares its own `harnesses` takes precedence. Sub-agents, forks,
+moves and scheduled-task fires aren't checked. Leave the key unset to gate nothing.
 
 **LLM credentials for managed sessions.** A fresh sandbox has no API keys.
 Park your provider credentials in a [Modal secret](https://modal.com/secrets)

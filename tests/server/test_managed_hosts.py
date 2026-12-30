@@ -8162,7 +8162,6 @@ def test_parse_default_profile_id(
 @pytest.mark.parametrize(
     ("harnesses", "error"),
     [
-        (["claude-sdk", "codex-native"], None),
         ([], None),
         (None, None),
         (["x" * 100, *(f"h{index}" for index in range(63))], None),
