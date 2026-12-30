@@ -736,7 +736,7 @@ def _scheduled_task_policy_fallback(
     return None
 
 
-# The ask specs a worker session's watchers may skip when its chain qualifies.
+# The ask specs a worker's chain may relax for its watches, reminders and task changes.
 _WATCHER_SKIP_ELIGIBLE_SPECS: tuple[FunctionPolicySpec, ...] = (
     _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC,
     _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC,
@@ -751,11 +751,11 @@ def _worker_watch_skip_review(
     conversation_store: ConversationStore,
     loaded_rows: Mapping[str, Conversation],
 ) -> Callable[[PolicyEvent], PolicyResponse] | None:
-    """The scheduled-task review for a worker's ask spec, letting its watchers skip the card.
+    """The scheduled-task review for a worker's ask spec, relaxed when its chain qualifies.
 
     Returns ``None`` unless *policy_spec* is an ask spec and *conversation* was started by
-    an agent, so no other session reads its chain. The chain is read only when a
-    ``sys_watch_set`` call reaches the check.
+    an agent, so no other session reads its chain. The chain is read only when a watch,
+    reminder or task change the ask spec would ask about reaches the check.
 
     :param policy_spec: The guard spec being instantiated.
     :param conversation: The session the policy build loaded, or ``None``.
@@ -767,6 +767,7 @@ def _worker_watch_skip_review(
     from omnigent.server.scheduled.harness_settings import (
         started_by_an_agent,
         watcher_approval_skip_allowed,
+        worker_scheduled_task_review,
     )
 
     if conversation is None or not any(
@@ -781,6 +782,13 @@ def _worker_watch_skip_review(
         fallback,
         partial(
             watcher_approval_skip_allowed,
+            conversation.id,
+            harness,
+            conversation_store,
+            loaded_rows,
+        ),
+        partial(
+            worker_scheduled_task_review,
             conversation.id,
             harness,
             conversation_store,

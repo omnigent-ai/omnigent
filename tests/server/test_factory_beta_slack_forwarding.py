@@ -34,6 +34,7 @@ from omnigent.factory.connection_deliveries import (
     ConnectionDelivery,
 )
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.managed_tasks import WatcherTarget
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL as TARGET_LABEL
 from omnigent.factory.slack_trigger import ManagerPlacement
@@ -178,7 +179,7 @@ async def _ensure(env: Any) -> Any:
         ensure_manager,
         env.factory,
         env.factory.project(env.project),
-        env.binding,
+        WatcherTarget(env.project, env.binding, "slack_binding"),
         env.agent_id,
         placement=env.placement,
     )
@@ -805,7 +806,10 @@ async def test_only_the_current_private_watcher_polls(
     assert env.tasks.get(previous.id) is None
     # A scheduler can retain an old row after its binding has moved to a replacement.
     assert env.factory.slack_manager_preflight(
-        env.tasks, previous, (env.project, env.binding), binding=_binding(env).payload
+        env.tasks,
+        previous,
+        WatcherTarget(env.project, env.binding, "slack_binding"),
+        binding=_binding(env).payload,
     )
     current = env.tasks.get(repaired.json()["manager_task_id"])
     await _private(env, current.session_id)

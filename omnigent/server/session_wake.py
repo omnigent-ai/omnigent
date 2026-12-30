@@ -90,6 +90,7 @@ def start_session_wake(
     runner_router: Any,
     *,
     request: Any = None,
+    keyed_wake: bool | None = None,
     failure_message: str,
     runner_only: bool = False,
     expected_host_id: str | None = None,
@@ -104,6 +105,8 @@ def start_session_wake(
     is checked before starting and at runner bind. LAUNCHED also covers riding another
     flight's runner.
     The task reports its outcome; ``None`` means deduplication or backoff prevented scheduling.
+
+    :param keyed_wake: Route by the host's own id; ``None`` decides from labels and request.
     """
     if not wake_due(conv.id):
         return None
@@ -170,6 +173,7 @@ def start_session_wake(
                 conversation_store=conversation_store,
                 runner_router=runner_router,
                 request=request,
+                keyed_wake=keyed_wake,
                 unattended=True,
                 runner_only=runner_only,
                 expected_host_id=expected_host_id,
