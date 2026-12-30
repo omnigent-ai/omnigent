@@ -2014,13 +2014,15 @@ async def _resolve_opencode_session(
     server_client: httpx.AsyncClient | None,
     fork_source_session_id: str | None,
     fresh: bool = False,
+    bridge_session_id: str | None = None,
 ) -> str:
     """
     Resume, fork, or create the conversation's OpenCode session.
 
-    Order: resume the persisted session; else fork the staged source session;
-    else create a session that asks for every permission and, for a lost
-    session or a forked clone, seed the Omnigent transcript as context.
+    Order: resume the session the previous launch's bridge targeted, then the
+    persisted session; else fork the staged source session; else create a
+    session that asks for every permission and, for a lost session or a forked
+    clone, seed the Omnigent transcript as context.
 
     :param client: Client bound to the conversation's ``opencode serve``.
     :param launch_config: The conversation's launch config.
@@ -2030,11 +2032,22 @@ async def _resolve_opencode_session(
     :param fork_source_session_id: Source session staged by
         :func:`_prepare_opencode_native_fork`, or ``None``.
     :param fresh: ``True`` for ``/clear``: always create an unseeded session.
+    :param bridge_session_id: Session id from the previous launch's bridge
+        state, e.g. ``"ses_abc123"``. It follows TUI session switches, which
+        the write-once ``external_session_id`` cannot record.
     :returns: The OpenCode session id to attach.
     """
     from omnigent.harnesses.opencode_native.client import OpenCodeClientError
     from omnigent.harnesses.opencode_native.provider import ASK_ALL_PERMISSIONS
 
+    if (
+        not fresh
+        and bridge_session_id is not None
+        and bridge_session_id != launch_config.external_session_id
+    ):
+        existing = await client.get_session(bridge_session_id)
+        if existing is not None:
+            return existing.id
     resume_lost_history = False
     if not fresh and launch_config.external_session_id is not None:
         existing = await client.get_session(launch_config.external_session_id)
@@ -2139,6 +2152,7 @@ async def _auto_create_opencode_terminal(
         clear_bridge_state,
         connect_env_provider_keys,
         prepare_bridge_dir,
+        read_bridge_state,
         restore_user_api_keys,
         seed_opencode_auth,
         seeded_provider_ids,
@@ -2169,6 +2183,7 @@ async def _auto_create_opencode_terminal(
     if leftover is not None:
         with contextlib.suppress(Exception):
             await leftover.close()
+    previous_bridge_state = await to_thread_joined(read_bridge_state, bridge_dir)
     await to_thread_joined(clear_bridge_state, bridge_dir)
 
     model_override = launch_config.model_override or _opencode_native_model_from_spec(agent_spec)
@@ -2425,6 +2440,11 @@ async def _auto_create_opencode_terminal(
                 server_client=server_client,
                 fork_source_session_id=fork_source_session_id,
                 fresh=fresh,
+                bridge_session_id=(
+                    previous_bridge_state.opencode_session_id
+                    if previous_bridge_state is not None
+                    else None
+                ),
             )
             # Persist a newly created or forked session id so a relaunch resumes it.
             if (

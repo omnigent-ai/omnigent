@@ -526,16 +526,22 @@ def test_web_message_during_a_busy_tui_turn_keeps_the_session_running(
         if status == "idle" and "esc interrupt" in before:
             idle_while_busy.append(after)
         time.sleep(0.25)
+    else:
+        raise AssertionError(f"the TUI turn never finished:\n{_tui_screen(pane)}")
     assert not idle_while_busy, (
         f"the web went idle {len(idle_while_busy)} times while the TUI was busy:\n"
         f"{idle_while_busy[0]}"
+    )
+    poll_until(
+        lambda: f"WEB-{web_marker}" in oc.assistant_texts(oc.session_items(client, session_id)),
+        timeout_s=60.0,
     )
 
 
 def test_tui_turns_after_new_session_reach_the_web(
     opencode_host: oc.OpenCodeHost, mock_url: str
 ) -> None:
-    """After ``/new`` in the TUI, its turns reach the web and web prompts reach its new session."""
+    """After ``/new`` in the TUI, the web and a relaunched TUI both follow its new session."""
     client = opencode_host.client
     session_id = opencode_host.create_session(opencode_host.workspace("tui-new"))
     pane = _tui_pane(client, session_id)
@@ -566,6 +572,18 @@ def test_tui_turns_after_new_session_reach_the_web(
     _script(mock_url, web, [{"text": f"WEB-{web}"}])
     oc.send(client, session_id, f"Hello from the web. {web}")
     _tui_wait(pane, f"WEB-{web}")
+
+    oc.wait_for_idle_after(client, session_id, min_assistant=3)
+    terminal_id = terminal_resource_id("opencode", "main")
+    client.delete(
+        f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}", timeout=60.0
+    ).raise_for_status()
+    client.post(
+        f"/v1/sessions/{session_id}/resources/terminals",
+        json={"terminal": "opencode", "session_key": "main", "ensure_native_terminal": True},
+        timeout=120.0,
+    ).raise_for_status()
+    _tui_wait(_tui_pane(client, session_id), f"Say hello again. {second}")
 
 
 def test_server_death_during_a_tui_turn_reports_why_it_failed(
