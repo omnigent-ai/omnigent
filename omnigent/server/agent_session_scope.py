@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from itertools import batched
 from typing import Any, Literal
 
+from sqlalchemy.engine import make_url
 from starlette.requests import HTTPConnection, Request
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
@@ -43,6 +44,10 @@ from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+)
+from omnigent.stores.conversation_store.sqlalchemy_store import (
+    _D1_MAX_BOUND_PARAMETERS,
+    _LABEL_KEY_BATCH_SIZE,
 )
 from omnigent.stores.project_store import factory_config_enabled
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
@@ -132,17 +137,66 @@ class AgentSessionScope:
             chain.append(parent)
         return chain
 
-    def filed_project(self, session_id: str, *, loaded: Any = None) -> tuple[bool, str | None]:
+    def filed_project(
+        self, session_id: str, *, loaded: Any = None, cache: dict[str, Any] | None = None
+    ) -> tuple[bool, str | None]:
         """Return whether *session_id*'s parents resolve, and the nearest project filing it.
 
-        *loaded* is the session already read with its lineage labels, to skip a reread.
+        *loaded* and *cache* reuse rows already read with the lineage labels.
         """
-        cache: dict[str, Any] = {}
+        cache = {} if cache is None else cache
         session = loaded if loaded is not None else self._get(session_id, cache)
         lineage = self._lineage(session, cache) if session is not None else None
         if lineage is None:
             return False, None
         return True, next((item.project_id for item in lineage if item.project_id), None)
+
+    def filed_projects(
+        self, session_ids: set[str], *, cache: dict[str, Any]
+    ) -> dict[str, tuple[bool, str | None]]:
+        """Resolve a candidate page's filings in at most 32 bounded ancestry levels."""
+        batch_size = _LABEL_KEY_BATCH_SIZE // len(SESSION_SCOPE_LABEL_KEYS)
+        locations = (
+            self._conversations.storage_location,
+            self._conversations.conversation_storage_location,
+        )
+        if any(
+            location and make_url(location).get_backend_name() == "cloudflare_d1"
+            for location in locations
+        ):
+            # Label reads also bind the workspace and each requested label key.
+            batch_size = min(
+                batch_size, _D1_MAX_BOUND_PARAMETERS - 1 - len(SESSION_SCOPE_LABEL_KEYS)
+            )
+        normalized = {session_id: normalize_uuid(session_id) for session_id in session_ids}
+        frontier = {session_id for session_id in normalized.values() if session_id is not None}
+        for _ in range(_MAX_LINEAGE):
+            if not frontier:
+                break
+            for chunk in batched(sorted(frontier - cache.keys()), batch_size):
+                missing = [session_id for session_id in chunk if session_id not in cache]
+                if not missing:
+                    continue
+                loaded = self._conversations.get_conversations(
+                    missing, label_keys=SESSION_SCOPE_LABEL_KEYS
+                )
+                cache.update((session_id, loaded.get(session_id)) for session_id in missing)
+            frontier = {
+                parent
+                for session_id in frontier
+                if (session := cache.get(session_id)) is not None
+                if (
+                    parent := (
+                        session.parent_conversation_id
+                        or getattr(session, "side_chat_parent_id", None)
+                        or (session.labels or {}).get(SIDE_CHAT_SOURCE_LABEL_KEY)
+                    )
+                )
+            }
+        return {
+            session_id: self.filed_project(key, cache=cache) if key else (False, None)
+            for session_id, key in normalized.items()
+        }
 
     def _calling_sessions(
         self, connection: HTTPConnection, cache: dict[str, Any], *, fresh: bool = False
