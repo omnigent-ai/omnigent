@@ -11432,7 +11432,21 @@ def test_session_lifecycle_turn_state(
         ({"status": "idle", "pending_elicitations_count": 1}, {"turn_state": "waiting_on_input"}),
         (
             {"status": "running", "blocked_on": "permission prompt"},
-            {"turn_state": "running", "blocked_on": "permission prompt"},
+            {"turn_state": "waiting_on_input", "blocked_on": "permission prompt"},
+        ),
+        # The web shows this prompt too, so ``waiting_for`` says what it asks.
+        (
+            {
+                "status": "running",
+                "blocked_on": "permission prompt",
+                "pending_elicitations_count": 1,
+            },
+            {"turn_state": "waiting_on_input"},
+        ),
+        # A provider retry sets blocked_on too, but its turn works on.
+        (
+            {"status": "running", "blocked_on": "Retrying (attempt 2): 429 slow down"},
+            {"turn_state": "running", "blocked_on": "Retrying (attempt 2): 429 slow down"},
         ),
         ({"status": "idle", "blocked_on": "permission prompt"}, {"turn_state": "idle"}),
         (

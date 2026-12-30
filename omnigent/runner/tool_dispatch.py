@@ -182,6 +182,7 @@ from omnigent.util.reasoning_effort import validate_effort_for_harness
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
+    blocked_on_asks_person,
     is_session_closed,
     title_without_closed_marker,
 )
@@ -8559,7 +8560,7 @@ def _session_list_filters(
 
 def _row_needs_user(row: _JsonObject, failed_since: float) -> bool:
     """Whether a listed session waits on the user, or failed after *failed_since*."""
-    if row["turn_state"] == "waiting_on_input" or "blocked_on" in row:
+    if row["turn_state"] == "waiting_on_input":
         return True
     last_activity = row.get("last_activity_at")
     return row["turn_state"] == "failed" and (
@@ -8705,7 +8706,9 @@ async def _fill_waiting_for(rows: list[_JsonObject], server_client: httpx.AsyncC
             for event in meta.pending_elicitations[:_NEEDS_USER_PROMPTS_PER_SESSION]
         ]
 
-    waiting = [row for row in rows if row["turn_state"] == "waiting_on_input"]
+    waiting = [
+        row for row in rows if row["turn_state"] == "waiting_on_input" and "blocked_on" not in row
+    ]
     await asyncio.gather(*(_fill(row) for row in waiting[:_NEEDS_USER_PROMPT_READS]))
 
 
@@ -9113,14 +9116,17 @@ async def _resolve_runner_online_map(
 def _session_row_signals(row: _JsonObject) -> _JsonObject:
     """What a ``GET /v1/sessions`` row says its session is doing or waiting for."""
     prompts = row.get("pending_elicitations_count")
+    on_web = isinstance(prompts, int) and prompts > 0
+    # Why a running session with no web prompt is parked: a prompt only its terminal shows,
+    # or a provider retry, which asks nobody.
+    parked = not on_web and row.get("status") == "running"
+    reason = _optional_string(row.get("blocked_on")) if parked else None
     signals: _JsonObject = {
         "turn_state": _session_turn_state(
-            row.get("status"), prompt_waiting=isinstance(prompts, int) and prompts > 0
+            row.get("status"), prompt_waiting=on_web or blocked_on_asks_person(reason)
         )
     }
-    # A prompt only the terminal shows, by the rule the web session list uses.
-    reason = _optional_string(row.get("blocked_on"))
-    if reason and row.get("status") == "running":
+    if reason:
         signals["blocked_on"] = reason
     if row.get("background_work_running") is True:
         signals["background_work_running"] = True

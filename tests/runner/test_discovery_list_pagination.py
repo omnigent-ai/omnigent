@@ -1717,6 +1717,8 @@ async def test_sys_session_list_needs_user_finds_who_waits_on_the_user_and_for_w
         3: {"status": "failed", "updated_at": now - 60},
         4: {"status": "failed", "updated_at": now - 8 * 86_400},
         5: {"status": "running"},
+        # Its turn works on, so nobody is asked anything.
+        6: {"status": "running", "blocked_on": "Retrying (attempt 2)"},
         # The longest wait is the oldest session; its age must not hide it.
         1_199: {"status": "idle", "pending_elicitations_count": 1, "updated_at": 1},
     }.items():
@@ -1758,6 +1760,7 @@ async def test_sys_session_list_needs_user_finds_who_waits_on_the_user_and_for_w
         }
     ]
     assert listed[ids[1]]["waiting_for"] == [], "an unreadable prompt keeps the session listed"
+    assert listed[ids[2]]["blocked_on"] == "permission prompt"
     assert "waiting_for" not in listed[ids[2]] and "waiting_for" not in listed[ids[3]]
     assert [row["session_id"] for row in mine["sessions"]] == [ids[1]]
     assert mismatched == {"error": "sys_session_list: cursor uses different filter arguments"}

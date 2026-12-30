@@ -79,9 +79,11 @@ MCP independent creation.
   `sys_session_get_info` uses. With `needs_user`, the runner searches all of the
   caller's sessions the same way and keeps those with an unanswered prompt, a
   prompt only the terminal shows (`blocked_on`), or a turn that failed in the last
-  7 days. `waiting_for` on the first 25 waiting rows holds up to three prompts, with
-  a question's options or a preview of the call to approve. `page.has_more` means
-  the search stopped at its limit or a read failed, never that nothing waits.
+  7 days. A session retrying its model provider also has a `blocked_on` but asks
+  nobody, so it stays `running` and is left out. `waiting_for` on the first 25
+  waiting rows holds up to three prompts, with a question's options or a preview of
+  the call to approve. `page.has_more` means the search stopped at its limit or a
+  read failed, never that nothing waits.
 - `list-scope`: `sys_session_list`'s global `sessions` view lists only the
   caller's own sessions by default, like the sidebar's My view. Sessions other
   users shared with the caller appear only with `visibility: "shared"` (or
