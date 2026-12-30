@@ -447,6 +447,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
         "project_telemetry",
         "memory_read",
         "memory_write",
+        "memory_edit",
         "memory_delete",
         "memory_list",
         "memory_search",

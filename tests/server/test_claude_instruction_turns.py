@@ -71,8 +71,12 @@ def _where_work_waits() -> str:
 
 @pytest.mark.parametrize(
     "notice",
-    [PROJECT_INSTRUCTIONS_UPDATED_NOTICE, PROJECT_INSTRUCTIONS_REMOVED_NOTICE],
-    ids=["update", "removal"],
+    [
+        PROJECT_INSTRUCTIONS_UPDATED_NOTICE,
+        PROJECT_INSTRUCTIONS_REMOVED_NOTICE,
+        PROJECT_INSTRUCTIONS_SESSION_START_NOTICE,
+    ],
+    ids=["update", "removal", "session-start"],
 )
 def test_instruction_notices_preserve_the_rest_of_the_context(notice: str) -> None:
     assert "still applies" in notice
@@ -92,13 +96,11 @@ def test_instruction_notices_only_change_previously_supplied_guidance() -> None:
     )
 
 
-def test_session_start_notice_keeps_its_exact_text() -> None:
-    assert PROJECT_INSTRUCTIONS_SESSION_START_NOTICE == (
-        "Omnigent: this session's project instructions changed after it launched. The current "
-        "versions below replace the matching mandate, role charter or persona, and related "
-        "guidance in your system prompt and launch context; the rest still applies. Follow "
-        "them from now on. If this is a saved-output preview, read the whole saved file now.\n\n"
-    )
+def test_session_start_notice_only_replaces_previously_supplied_guidance() -> None:
+    notice = PROJECT_INSTRUCTIONS_SESSION_START_NOTICE.lower()
+    assert "replaces only the matching guidance omnigent supplied earlier" in notice
+    for term in ("mandate", "charter", "persona"):
+        assert term not in notice
 
 
 @pytest.mark.parametrize("text", [None, ""], ids=["missing", "empty"])

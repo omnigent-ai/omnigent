@@ -7,14 +7,13 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from omnigent.entities import Project
-from omnigent.entities.project import is_project_owner
 from omnigent.factory.beta.acceptance import (
     OPEN_DELIVERY_STATES,
     DeliveryReason,
     PendingDelivery,
     authority_lost,
 )
-from omnigent.factory.beta.connection_rules import ConnectionRule
+from omnigent.factory.beta.connection_rules import ConnectionRule, connection_owner
 from omnigent.factory.beta.source_access import NotVisible, Revoked, SourceGrant, Unknown
 from omnigent.factory.beta.source_access import Reason as SourceReason
 from omnigent.factory.connectors.types import Item
@@ -80,7 +79,7 @@ def _rule_authority(
     lost = authority_lost(rule, record)
     if lost is not None:
         return lost
-    if not is_project_owner(projects.get(rule.project_id), rule.account_ref.principal_user_id):
+    if connection_owner(projects.get(rule.project_id)) != rule.account_ref.principal_user_id:
         return DeliveryReason.ACCESS_UNAVAILABLE
     return rule
 
