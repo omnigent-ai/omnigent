@@ -78,6 +78,8 @@ export interface ProjectConfig {
    * model's ladder. Unset = the harness's own configured effort.
    */
   effort?: string;
+  /** Factory opt-in flag returned by the server. */
+  factory?: { enabled?: boolean };
 }
 
 /** A first-class project. Mirrors the `ProjectObject` response shape. */

@@ -250,6 +250,7 @@ class ScheduledTaskRun:
         record it.
     :param follows_hand_back: Set by a timer's claim when its previous firing was handed
         back to another route (``timer_host_moved``), or deferred after one; never stored.
+    :param paused_task: Set when recording this run's failure also paused its task; never stored.
     """
 
     id: str
@@ -267,6 +268,7 @@ class ScheduledTaskRun:
     lease_expires_at: int | None = None
     prompt_dispatch: str | None = None
     follows_hand_back: bool = field(default=False, compare=False)
+    paused_task: bool = field(default=False, compare=False)
 
 
 # The error codes a run gets when its agent reports it blocked or failed.

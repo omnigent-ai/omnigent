@@ -160,6 +160,13 @@ export interface ServerInfo {
    */
   user_directory_available?: boolean;
   /**
+   * Whether an admin can change any setting on the Sharing page. False when the
+   * deployment sets every one of them itself, so the page could only show them.
+   * Unset when the server predates the field; only an explicit false hides
+   * Sharing (see {@link sharingSettingsAvailable}).
+   */
+  sharing_settings_editable?: boolean;
+  /**
    * True when accounts mode is on but no admin has been claimed yet —
    * the SPA shows the first-run "Create admin" form instead of login.
    * Flips to false the moment /auth/setup (or any login) creates the
@@ -960,6 +967,10 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
           typeof data.user_directory_available === "boolean"
             ? data.user_directory_available
             : undefined,
+        sharing_settings_editable:
+          typeof data.sharing_settings_editable === "boolean"
+            ? data.sharing_settings_editable
+            : undefined,
         needs_setup: data.needs_setup === true,
         databricks_features: data.databricks_features === true,
         managed_sandboxes_enabled: data.managed_sandboxes_enabled === true,
@@ -1148,12 +1159,22 @@ export function getCachedServerInfo(): ServerInfo | null {
 
 /**
  * Whether Members can load here. Only a server that reports false, because it
- * mounts no user directory, rules it out. While the probe loads, and on a
- * server that predates the field, Members follows the usual admin and
- * single-user rules.
+ * mounts no user directory, rules it out. On a server that predates the field,
+ * Members follows the usual admin and single-user rules. While the probe loads
+ * this is true, so a direct /settings/members link keeps Members, but the
+ * Settings nav waits for the answer before it lists Members.
  */
 export function userDirectoryAvailable(info: ServerInfo | "loading"): boolean {
   return info === "loading" || info.user_directory_available !== false;
+}
+
+/**
+ * Whether the Sharing page can change anything here. Only an explicit false, from
+ * a server whose deployment sets every sharing setting itself, rules it out; a
+ * server that predates the field doesn't. Returns true while the probe loads.
+ */
+export function sharingSettingsAvailable(info: ServerInfo | "loading"): boolean {
+  return info === "loading" || info.sharing_settings_editable !== false;
 }
 
 /**
