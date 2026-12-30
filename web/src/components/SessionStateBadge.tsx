@@ -24,12 +24,22 @@ interface Visual {
   render: () => ReactElement;
 }
 
-function awaitingTooltip(count: number, terminalReason: string | undefined): string {
+function awaitingTooltip({
+  count,
+  terminalReason,
+  questions = 0,
+}: Extract<SessionState, { kind: "awaiting" }>): string {
   if (terminalReason === TERMINAL_PROMPT_BLOCKED_ON) {
     return "May need your input in the agent's terminal";
   }
   if (terminalReason) return `Waiting for you in the agent's terminal (${terminalReason})`;
-  return count === 1 ? "1 approval prompt waiting" : `${count} approval prompts waiting`;
+  if (questions === 0) {
+    return count === 1 ? "1 approval prompt waiting" : `${count} approval prompts waiting`;
+  }
+  if (questions < count) return `${count} prompts and questions waiting`;
+  return count === 1
+    ? "1 question waiting for your answer"
+    : `${count} questions waiting for your answer`;
 }
 
 export function awaitingStateCopy(state: Extract<SessionState, { kind: "awaiting" }>): {
@@ -38,7 +48,7 @@ export function awaitingStateCopy(state: Extract<SessionState, { kind: "awaiting
 } {
   const label =
     state.terminalReason === TERMINAL_PROMPT_BLOCKED_ON ? "May need input" : "Needs response";
-  const tooltip = awaitingTooltip(state.count, state.terminalReason);
+  const tooltip = awaitingTooltip(state);
   return { label, tooltip };
 }
 

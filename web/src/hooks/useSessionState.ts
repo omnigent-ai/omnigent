@@ -15,7 +15,8 @@ import { latestErrorFromLabels, type LatestSessionError } from "@/lib/sessionErr
 
 export type SessionState =
   // `terminalReason`: no web card; the agent is parked on a prompt in its terminal.
-  | { kind: "awaiting"; count: number; terminalReason?: string }
+  // `questions`: how many of `count` wait in the Inbox, holding no turn open.
+  | { kind: "awaiting"; count: number; terminalReason?: string; questions?: number }
   // `background`: the turn ended but work outlives it (a background shell or a Codex goal).
   | { kind: "running"; background?: true }
   | { kind: "error" }
@@ -31,14 +32,21 @@ export function getSessionState(
   conversation:
     | Pick<
         Conversation,
-        "status" | "pending_elicitations_count" | "background_work_running" | "blocked_on"
+        | "status"
+        | "pending_elicitations_count"
+        | "background_work_running"
+        | "blocked_on"
+        | "open_question_count"
       >
     | undefined
     | null,
   latestError: LatestSessionError | null = null,
 ): SessionState | null {
-  const pending = conversation?.pending_elicitations_count ?? 0;
-  if (pending > 0) return { kind: "awaiting", count: pending };
+  const questions = conversation?.open_question_count ?? 0;
+  const pending = (conversation?.pending_elicitations_count ?? 0) + questions;
+  if (pending > 0) {
+    return { kind: "awaiting", count: pending, ...(questions > 0 ? { questions } : {}) };
+  }
   if (conversation?.status === "running" && conversation.blocked_on) {
     return { kind: "awaiting", count: 0, terminalReason: conversation.blocked_on };
   }

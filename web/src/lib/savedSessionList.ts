@@ -108,6 +108,7 @@ const SAVED_ROW_FIELDS: { [Field in keyof Conversation]-?: FieldCheck } = {
   pending_elicitations_revision: optional(isNumber),
   background_work_running: optional(isBoolean),
   blocked_on: nullable(isString),
+  open_question_count: optional(isNumber),
   // Servers also report statuses this client doesn't name, such as "waiting".
   status: optional(isString),
   runner_online: nullable(isBoolean),

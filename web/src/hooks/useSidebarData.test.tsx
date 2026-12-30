@@ -16,11 +16,14 @@ import {
   resetLocalElicitationResolutionsForTests,
   useLocalElicitationResolutions,
 } from "@/lib/localElicitationResolutions";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { Conversation, ConversationsPage } from "./useConversations";
 import {
   SidebarDataProvider,
   useLoadedConversation,
   useLoadedConversations,
+  useRowOverlay,
   useSidebarData,
 } from "./useSidebarData";
 import { useArchivedSessions } from "./useScopeCache";
@@ -144,6 +147,25 @@ it("excludes cached shared rows when disabled and keeps inbox policy separate", 
   rerender();
   expect(result.current.watchedIds).not.toContain("shared");
   expect(result.current.all.data?.pages[0]?.data.map((r) => r.id)).not.toContain("shared");
+});
+
+it("marks a session whose question waits in the Inbox, in its own rows and a board's", async () => {
+  const serveSessions = fetchMock.getMockImplementation()!;
+  const question = { id: "q", kind: "decision", source_session_id: "mine", status: "read" };
+  fetchMock.mockImplementation((url: string) =>
+    url.startsWith("/v1/inbox/items")
+      ? Promise.resolve(Response.json({ data: [question], next_cursor: null, unread_count: 0 }))
+      : serveSessions(url),
+  );
+  const info = { ...FALLBACK_SERVER_INFO, inbox_items_available: true };
+  const { result } = renderHook(() => ({ data: useSidebarData(), overlay: useRowOverlay() }), {
+    wrapper: ({ children }) => (
+      <CapabilitiesProvider info={info}>{wrapper({ children })}</CapabilitiesProvider>
+    ),
+  });
+  const asked = (rows: Conversation[] = []) => rows.map((r) => r.open_question_count);
+  await waitFor(() => expect(asked(result.current.data.mine.data?.pages[0]?.data)).toEqual([1]));
+  expect(asked(result.current.overlay([row("mine"), row("other")]))).toEqual([1, undefined]);
 });
 
 it("keeps the archived snapshot out of polling and invalidation refetches", async () => {

@@ -93,6 +93,7 @@ import { openFactoryQuestionOf, useFactoryQuestionComposer } from "@/lib/factory
 import { cn } from "@/lib/utils";
 import { isInlineRenameFocused } from "@/lib/inlineRename";
 import { QueuedMessagesStrip } from "@/pages/QueuedMessagesStrip";
+import { SessionQuestions } from "@/components/inbox/SessionQuestions";
 import { DesignOutboxStrip } from "@/components/BrowserPane/designTools/LazyDesignOutboxStrip";
 import {
   serverSwitcherHiddenForSurface,
@@ -2095,6 +2096,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             />
           )}
 
+          <SessionQuestions sessionId={conversationId} />
           <Composer
             key={sessionUiKey}
             ref={composerRef}

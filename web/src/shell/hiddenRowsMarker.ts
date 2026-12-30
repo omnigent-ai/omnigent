@@ -16,6 +16,7 @@ export function hiddenRowsMarkerState(
     showsUnreadFor(c, isConversationUnseen(c.id, c.updated_at, c.status)),
 ): SessionState | null {
   let awaiting = 0;
+  let questions = 0;
   let terminalReason: string | undefined;
   let running = false;
   let starting = false;
@@ -27,6 +28,7 @@ export function hiddenRowsMarkerState(
     const state = withUnreadState(states[i], showsUnread(c, i));
     if (state?.kind === "awaiting") {
       awaiting += state.count;
+      questions += state.questions ?? 0;
       terminalReason ??= state.terminalReason;
     } else if (state?.kind === "running" && !state.background) {
       running = true;
@@ -42,7 +44,9 @@ export function hiddenRowsMarkerState(
       unseen = true;
     }
   }
-  if (awaiting > 0) return { kind: "awaiting", count: awaiting };
+  if (awaiting > 0) {
+    return { kind: "awaiting", count: awaiting, ...(questions > 0 ? { questions } : {}) };
+  }
   if (terminalReason) return { kind: "awaiting", count: 0, terminalReason };
   if (running) return { kind: "running" };
   if (starting) return { kind: "starting" };

@@ -306,6 +306,8 @@ export interface Conversation {
    * when no web card exists for the prompt.
    */
   blocked_on?: string | null;
+  /** Questions the session left in the viewer's Inbox. Counted in the browser, not sent. */
+  open_question_count?: number;
   status?: "idle" | "running" | "failed";
   /**
    * Whether the session's runner is reachable, matching `GET /health`.
