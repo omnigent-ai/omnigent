@@ -14,7 +14,6 @@ import {
 import { Tabs, TabsList } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
-import { HIDDEN_LAYER } from "../hiddenLayer";
 import { TabStripScroller } from "../TabStripScroller";
 import type { TabStripWidth } from "../workspaceTabs/useTabStripWidth";
 import type { TabId } from "../workspaceTabs/workspacePlace";
@@ -234,11 +233,17 @@ export function WorkspaceSidebarTabPanel({
   return (
     <div
       data-workspace-tab-panel={tabId}
+      // Hidden by an attribute, not a class: the typography plugin's `[class~="not-prose"] *` rules
+      // make any class change here restyle the whole tab.
+      data-tab-hidden={!selected || undefined}
       className={cn(
         "flex min-h-0 flex-1 flex-col",
-        // Not display:none: hidden rows would measure 0px and collapse
-        // a virtualized tree's height, losing its scroll position.
-        !selected && `${HIDDEN_LAYER} absolute inset-0`,
+        // Not display:none: hidden rows would measure 0px and collapse a virtualized tree's
+        // height, losing its scroll position. Not visibility either: it's inherited, so each
+        // switch would restyle every row.
+        "data-tab-hidden:absolute data-tab-hidden:inset-0 data-tab-hidden:-z-1 data-tab-hidden:[content-visibility:hidden]",
+        "data-tab-hidden:not-supports-[content-visibility:hidden]:invisible",
+        "data-tab-hidden:not-supports-[content-visibility:hidden]:[&_*]:transition-none",
       )}
     >
       {children}
