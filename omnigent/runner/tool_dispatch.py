@@ -7003,10 +7003,12 @@ async def _execute_memory_tool(
             )
         elif tool_name == "memory_list":
             params: dict[str, str] = {}
-            for arg, param in (("path_prefix", "prefix"), ("page_token", "page_token")):
-                value = args.get(arg)
-                if isinstance(value, str):
-                    params[param] = value
+            prefix = args.get("path_prefix")
+            if isinstance(prefix, str):
+                params["prefix"] = prefix
+            page_token = args.get("page_token")
+            if isinstance(page_token, str) and page_token:
+                params["page_token"] = page_token
             resp = await server_client.get(
                 "/v1/memory/entries", params=params or None, headers=headers, timeout=30.0
             )
