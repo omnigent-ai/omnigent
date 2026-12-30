@@ -5421,8 +5421,9 @@ async def _server_saves_timers(server_client: httpx.AsyncClient) -> bool:
     try:
         info = await server_client.get("/v1/info", timeout=30.0)
         info.raise_for_status()
-        return info.json().get("session_timers") is True
-    except (httpx.HTTPError, ValueError):
+        payload = info.json()
+        return isinstance(payload, dict) and payload.get("session_timers") is True
+    except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError):
         return False
 
 
@@ -5523,7 +5524,7 @@ async def _save_server_timer(
         )
         if resp.status_code < 400:
             return resp.json()
-    except (httpx.HTTPError, ValueError) as exc:
+    except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError) as exc:
         # The server may have saved the timer before its reply was lost.
         return {"error": f"sys_timer_set failed ({exc}); the timer may still have been set"}
     # A server without the created_by field refuses it before saving anything; it can't say
@@ -5724,19 +5725,23 @@ async def _execute_timer_cancel(
         return json.dumps({"timer_id": timer_id, "status": "cancelled"})
     if server_client is None or canonical_scheduled_task_id(timer_id) is None:
         return json.dumps({"timer_id": timer_id, "status": "not_found"})
+    return json.dumps(await _delete_server_timer(server_client, conversation_id, timer_id))
+
+
+async def _delete_server_timer(
+    server_client: httpx.AsyncClient, conversation_id: str, timer_id: str
+) -> _JsonObject:
     try:
         resp = await server_client.delete(
             f"{_session_url(conversation_id)}/timers/{timer_id}", timeout=30.0
         )
-    except httpx.HTTPError as exc:
-        return json.dumps({"error": f"sys_timer_cancel failed: {exc}"})
-    if resp.status_code == 404:
-        return json.dumps({"timer_id": timer_id, "status": "not_found"})
-    if resp.status_code >= 400:
-        return json.dumps(
-            {"error": f"server returned {resp.status_code}", "details": resp.text[:1000]}
-        )
-    return json.dumps(resp.json())
+        if resp.status_code == 404:
+            return {"timer_id": timer_id, "status": "not_found"}
+        if not resp.is_success:
+            return {"error": f"server returned {resp.status_code}", "details": resp.text[:1000]}
+        return resp.json()
+    except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError) as exc:
+        return {"error": f"sys_timer_cancel failed: {exc}"}
 
 
 async def _execute_comment_tool(

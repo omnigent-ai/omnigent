@@ -24,8 +24,9 @@ from omnigent.runner.journal_tools import server_waits_enabled
 from omnigent.runner.pr_resource import read_pull_request
 from omnigent.runner.session_prs import PullRequestRef
 from omnigent.runner.subagent_work import WakeOutcome
+from omnigent.tools.builtins.scheduled_tasks import canonical_scheduled_task_id
 from omnigent.tools.builtins.wait import TERMINAL_EVENTS, WaitConfig, validate_wait_set_args
-from omnigent.tools.builtins.watch import DEFAULT_MAX_CONSECUTIVE_ERRORS
+from omnigent.tools.builtins.watch import DEFAULT_MAX_CONSECUTIVE_ERRORS, MAX_WATCH_NOTE_CHARS
 
 _logger = logging.getLogger(__name__)
 _sleep = asyncio.sleep
@@ -149,7 +150,8 @@ async def _follow(
     deadline: float,
     read: Callable[[Observation | None], Awaitable[Observation | str]],
     wake: Callable[[str, list[str], Observation, str], Awaitable[WakeOutcome]],
-) -> None:
+) -> bool:
+    """Follow the pull request; return whether the wait ended without an undelivered wake."""
     latest = current
     delay, errors = config.interval_seconds, 0
     pending: tuple[str, list[str], Observation, str] | None = None
@@ -201,10 +203,12 @@ async def _follow(
                 or not config.repeat
                 or set(events).intersection(TERMINAL_EVENTS)
             ):
-                return
+                return True
             pending = None
-    if await wake("expired", [], latest, uuid.uuid4().hex) == WakeOutcome.FAILED:
-        _logger.error("Could not deliver expiry for wait on %s", config.pull_request.url)
+    if await wake("expired", [], latest, uuid.uuid4().hex) != WakeOutcome.FAILED:
+        return True
+    _logger.error("Could not deliver expiry for wait on %s", config.pull_request.url)
+    return False
 
 
 async def execute_wait_set(
@@ -220,6 +224,9 @@ async def execute_wait_set(
     from omnigent.runner.tool_dispatch import (
         DeferredWakeActorUnavailable,
         _deferred_wake_actor,
+        _delete_server_timer,
+        _save_server_timer,
+        _server_saves_timers,
         deferred_wake_actor_enabled,
     )
 
@@ -240,7 +247,18 @@ async def execute_wait_set(
 
     read = partial(_read, server_client, cwd, reference)
 
+    saved_timer_id: str | None = None
+
+    async def clear_deadline() -> None:
+        if saved_timer_id is not None:
+            deleted = await _delete_server_timer(server_client, conversation_id, saved_timer_id)
+            if not isinstance(deleted, dict) or "error" in deleted:
+                _logger.warning(
+                    "Could not cancel saved deadline %s for wait %s", saved_timer_id, watch_id
+                )
+
     async def prepare():
+        nonlocal saved_timer_id
         current = await read(None)
         if isinstance(current, str):
             return {"error": current}, None
@@ -269,6 +287,7 @@ async def execute_wait_set(
                 "not_reported": missing,
             }, None
 
+        attribute_wake = deferred_wake_actor_enabled()
         actor = (
             await _deferred_wake_actor(
                 caller_user_id=caller_user_id,
@@ -276,7 +295,7 @@ async def execute_wait_set(
                 conversation_id=conversation_id,
                 label_only=True,
             )
-            if deferred_wake_actor_enabled()
+            if attribute_wake
             else None
         )
 
@@ -312,14 +331,45 @@ async def execute_wait_set(
                 created_by=actor,
             )
 
+        # Never persist a timer as the owner if the runner opted out of identifying the actor.
+        if attribute_wake and await _server_saves_timers(server_client):
+            note = (
+                f"This is the backstop for the wait on {reference.url}, which ended without "
+                "telling you, most likely because the runner restarted. Read the pull request "
+                "and set a new wait if you still need one."
+            )
+            if config.note:
+                note += ("\n" + config.note)[: max(0, MAX_WATCH_NOTE_CHARS - len(note))]
+            saved = await _save_server_timer(
+                server_client,
+                conversation_id,
+                max(1, deadline - _monotonic() + 300),
+                False,
+                note,
+                created_by=actor,
+            )
+            if isinstance(saved, dict) and saved.get("durable") is True:
+                saved_timer_id = canonical_scheduled_task_id(saved.get("timer_id"))
+
+        async def follow() -> None:
+            # An undelivered expiry leaves the saved deadline to wake the session.
+            if await _follow(config, current, deadline, read, wake):
+                await clear_deadline()
+
         result.update(
             config.model_dump(include={"interval_seconds", "deadline_seconds", "repeat"}),
             watch_id=watch_id,
             status="waiting",
             durable=False,
-            warning="This wait runs in memory and is lost if the runner restarts.",
+            deadline_saved=saved_timer_id is not None,
+            warning=(
+                "This wait runs in the runner. If the runner restarts it is lost, and the "
+                "server wakes you soon after the deadline instead."
+                if saved_timer_id
+                else "This wait runs in memory and is lost if the runner restarts."
+            ),
         )
-        return result, partial(_follow, config, current, deadline, read, wake)
+        return result, follow
 
     # Reserve before awaiting either the provider or the turn actor. Session close owns both.
     initial = asyncio.create_task(prepare())
@@ -334,6 +384,8 @@ async def execute_wait_set(
         if follow is not None:
             task = asyncio.create_task(follow(), name=f"wait-{watch_id}")
             app.register_timer(conversation_id, watch_id, task)
+            if saved_timer_id is not None:
+                watch._explicit_cancel_cleanup[task] = clear_deadline
             task.add_done_callback(
                 lambda done: watch._unregister_if_owned(conversation_id, watch_id, done)
             )

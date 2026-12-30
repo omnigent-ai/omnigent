@@ -45,6 +45,9 @@ class Scenario:
         self.now = 0.0
         self.delays, self.posts, self.responses = [], [], deque()
         self.enabled = True
+        self.timer_save, self.timer_delete = None, 200
+        self.timer_requests = []
+        self.wakes_at_delete = None
         self.reader = Mock()
         patch.setattr(waits, "read_pull_request", self.reader)
         patch.setattr(waits, "_monotonic", lambda: self.now)
@@ -62,7 +65,26 @@ class Scenario:
 
     def request(self, req):
         if req.method == "GET" and req.url.path == "/v1/info":
-            return httpx.Response(200, json={"features": {"session_waits": self.enabled}})
+            return httpx.Response(
+                200,
+                json={
+                    "features": {"session_waits": self.enabled},
+                    "session_timers": self.timer_save is not None,
+                },
+            )
+        timers = f"/v1/sessions/{SESSION}/timers"
+        if req.url.path == timers and req.method == "POST":
+            self.timer_requests.append(("POST", json.loads(req.content)))
+            if self.timer_save == "dropped":
+                raise httpx.ConnectError("unavailable", request=req)
+            return httpx.Response(
+                503 if self.timer_save == "error" else 200,
+                json={"durable": self.timer_save == "saved", "timer_id": "t1"},
+            )
+        if req.url.path == f"{timers}/t1" and req.method == "DELETE":
+            self.timer_requests.append(("DELETE", "t1"))
+            self.wakes_at_delete = len(self.posts)
+            return httpx.Response(self.timer_delete, json={"status": "cancelled"})
         assert req.method == "POST" and req.url.path == f"/v1/sessions/{SESSION}/events"
         self.posts.append(json.loads(req.content))
         code = self.responses.popleft() if self.responses else 202
@@ -340,3 +362,79 @@ async def test_cap_is_shared_before_baseline(run, monkeypatch):
     assert "limit" in (await run.start())["error"]
     assert run.reader.call_count == 1 and watch.active_watch_count(SESSION) == 1
     assert app.cancel_timer(SESSION, result["watch_id"])
+
+
+@pytest.mark.parametrize(
+    "ending",
+    ["trigger", "merge", "failed", "expired", "undelivered", "refused", "cancel", "teardown"],
+)
+async def test_saved_deadline_lifecycle(run, monkeypatch, ending):
+    run.timer_save = "saved"
+    duration = 60 if ending in ("expired", "undelivered") else 600
+    if ending in ("refused", "undelivered"):
+        run.responses.append(403 if ending == "refused" else "unreached")
+    paused = asyncio.Event()
+    if ending == "teardown":
+
+        async def pause(_seconds):
+            paused.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(waits, "_sleep", pause)
+    reads = {"merge": [FAIL, MERGED], "failed": []}.get(ending, [FAIL])
+    result = await run.start(
+        pr(), *reads, deadline_seconds=duration, note="check the build", repeat=ending == "merge"
+    )
+    assert result["deadline_saved"] is True and not result["durable"]
+    assert "server wakes you" in result["warning"]
+    [(method, body)] = run.timer_requests
+    assert method == "POST" and body["seconds"] == duration + 300
+    assert body["created_by"] == "alice" and body["repeat"] is False
+    assert URL in body["note"] and body["note"].endswith("check the build")
+    task = app._session_timers[SESSION][result["watch_id"]]
+    if ending == "cancel":
+        reply = await execute_tool(
+            tool_name="sys_watch_cancel",
+            arguments=json.dumps({"watch_id": result["watch_id"]}),
+            conversation_id=SESSION,
+        )
+        assert json.loads(reply)["status"] == "cancelled"
+    elif ending == "teardown":
+        await asyncio.wait_for(paused.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(run.timer_requests) == 1
+        return
+    else:
+        await run.finish(result)
+    assert run.timer_requests[1:] == ([] if ending == "undelivered" else [("DELETE", "t1")])
+    if ending == "merge":
+        assert run.wakes_at_delete == 2
+
+
+@pytest.mark.parametrize("saving", [None, "refused", "error", "dropped"])
+async def test_optional_deadline_never_prevents_wait(run, saving):
+    run.timer_save = saving
+    result = await run.start(pr(), FAIL, note="x" * 1024)
+    assert result["deadline_saved"] is False and "lost if the runner restarts" in result["warning"]
+    assert "events=checks_failed" in (await run.finish(result))[0]
+    assert [method for method, _ in run.timer_requests] == (["POST"] if saving else [])
+    if saving:
+        assert len(run.timer_requests[0][1]["note"]) == 1024
+
+
+@pytest.mark.parametrize("code", [404, 503])
+async def test_saved_deadline_cleanup_is_best_effort(run, caplog, code):
+    run.timer_save, run.timer_delete = "saved", code
+    assert "events=checks_failed" in (await run.finish(await run.start(pr(), FAIL)))[0]
+    assert run.timer_requests[-1] == ("DELETE", "t1")
+    assert ("Could not cancel saved deadline" in caplog.text) is (code != 404)
+
+
+async def test_unattributed_wait_does_not_create_an_owner_timer(run, monkeypatch):
+    run.timer_save = "saved"
+    monkeypatch.setenv("OMNIGENT_DEFERRED_WAKE_ACTOR", "0")
+    result = await run.start(pr(), FAIL)
+    await run.finish(result)
+    assert not result["deadline_saved"] and run.timer_requests == []

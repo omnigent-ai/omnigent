@@ -29,10 +29,11 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import httpx
 import psutil  # type: ignore[import-untyped]
@@ -67,6 +68,10 @@ _WATCH_WAKE_RATE_LIMIT_BUDGET_S = 120.0
 _REAP_SIGTERM_GRACE_S = 0.2
 _REAP_WAIT_TIMEOUT_S = 2.0
 _WATCH_ID_PREFIX = "watch_"
+# Explicit cancellation withdraws a saved deadline; session teardown leaves it on the server.
+_explicit_cancel_cleanup: WeakKeyDictionary[asyncio.Task[Any], Callable[[], Awaitable[None]]] = (
+    WeakKeyDictionary()
+)
 
 # Module-level time/sleep hooks so tests can drive external clocks without
 # mutating global ``asyncio`` or ``time`` modules or lowering production bounds.
@@ -1076,7 +1081,10 @@ async def execute_watch_cancel(
     if not watch_id.startswith(_WATCH_ID_PREFIX):
         return json.dumps({"watch_id": watch_id, "status": "not_found"})
 
+    task = _app._session_timers.get(conversation_id, {}).get(watch_id)
     cancelled = _app.cancel_timer(conversation_id, watch_id)
+    if cancelled and task is not None and (cleanup := _explicit_cancel_cleanup.pop(task, None)):
+        await cleanup()
     return json.dumps(
         {
             "watch_id": watch_id,

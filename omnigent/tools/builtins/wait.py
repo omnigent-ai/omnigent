@@ -99,8 +99,9 @@ class SysWaitSetTool(Tool):
             "or closes. Use it after you open or update a pull request you are responsible "
             "for. Returns at once with the current state; when status is 'waiting', end your "
             "turn. repeat=true keeps following it until it merges or closes. Cancel with "
-            "sys_watch_cancel. The wait is lost if the runner restarts, so for one you can't "
-            "afford to lose also set a sys_timer_set timer."
+            "sys_watch_cancel. The wait is lost if the runner restarts; when deadline_saved "
+            "is true the server still wakes you soon after the deadline, otherwise also set "
+            "a sys_timer_set timer for one you can't afford to lose."
         )
 
     def get_schema(self) -> dict[str, Any]:
