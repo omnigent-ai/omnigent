@@ -18,6 +18,7 @@ from pathlib import Path
 RUNS = 40
 PARALLEL_RUNS = 8
 BUDGET_SECONDS = 300
+PYTEST = (sys.executable, "-m", "pytest", "-m", "not databricks")
 OTHER_SUITES = ("e2e", "e2e_ui", "browser_ui", "e2e_live", "integration", "codex_parity")
 
 
@@ -31,10 +32,10 @@ def find_tests(scope: ast.Module | ast.ClassDef, prefix: str) -> dict[str, tuple
     for node in scope.body:
         name = getattr(node, "name", "")
         if isinstance(node, ast.ClassDef):
-            if name.startswith("Test") or "TestCase" in " ".join(map(ast.unparse, node.bases)):
-                tests |= find_tests(node, f"{prefix}::{name}")
+            tests |= find_tests(node, f"{prefix}::{name}")
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and name.startswith("test"):
-            tests[f"{prefix}::{name}"] = (node.lineno, ast.unparse(node))
+            decorators = [ast.unparse(item) for item in getattr(scope, "decorator_list", [])]
+            tests[f"{prefix}::{name}"] = (node.lineno, f"{decorators}{ast.unparse(node)}")
     return tests
 
 
@@ -50,23 +51,23 @@ def changed_tests(base: str) -> dict[str, int]:
         for test, (line, body) in find_tests(ast.parse(Path(path).read_text()), path).items():
             if test not in before or before[test][1] != body:
                 tests[test] = line
-    return tests
+    if not tests:
+        return {}
+    command = [*PYTEST, "--collect-only", "-q", *{test.split("::")[0] for test in tests}]
+    output = subprocess.run(command, check=False, capture_output=True, text=True).stdout
+    collected = {line.split("[")[0] for line in output.splitlines()}
+    if not collected & tests.keys():
+        print(output[-3000:])
+    return {test: line for test, line in tests.items() if test in collected}
 
 
-def run_once(tests: list[str], log: Path, deadline: float) -> int:
-    """Return pytest's exit code, or 0 when the time limit stopped it."""
+def run_once(tests: list[str], log: Path, deadline: float) -> int | None:
+    """Return pytest's exit code, or None when the time limit stopped it."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        return 0
-    command = [sys.executable, "-m", "pytest", *tests, "-v", "--tb=no", "-rfE"]
-    command += [
-        "-m",
-        "not databricks",
-        "-p",
-        "no:rerunfailures",
-        "--timeout=120",
-        "--timeout-method=signal",
-    ]
+        return None
+    command = [*PYTEST, *tests, "-v", "--tb=no", "-rfE", "-p", "no:rerunfailures"]
+    command += ["--timeout=120", "--timeout-method=signal"]
     with log.open("w") as output, contextlib.suppress(subprocess.TimeoutExpired):
         return subprocess.run(
             command,
@@ -75,7 +76,7 @@ def run_once(tests: list[str], log: Path, deadline: float) -> int:
             stderr=output,
             timeout=remaining,
         ).returncode
-    return 0
+    return None
 
 
 def main() -> None:
@@ -101,8 +102,8 @@ def main() -> None:
             results = re.findall(r"^(tests/.+?::.+) (PASSED|FAILED|ERROR)\b", text, re.M)
             ran.update({case for case, _ in results})
             failed.update({case for case, result in results if result != "PASSED"})
-            crashed = exit_code == 1 and all(result == "PASSED" for _, result in results)
-            if crashed or exit_code not in (0, 1, 5):
+            finished = exit_code in (0, 1, 5) and re.search(r"^=+ .+ in [\d.]+s", text, re.M)
+            if exit_code is not None and not finished:
                 print(text[-3000:])
                 print(f"::warning title=Repeat stopped early::pytest exited with code {exit_code}")
             reasons.update(re.findall(r"^(?:FAILED|ERROR) (tests/.+?) - (.+)$", text, re.M))
