@@ -24,6 +24,7 @@ import {
   useSessionRowQuickActions,
 } from "./sessionRowQuickActionsPreferences";
 import { applyImportedSettings, collectSettings } from "./settingsPortability";
+import { SOURCEGRAPH_URL_STORAGE_KEY, useSourcegraphUrl } from "./sourcegraphPreferences";
 import {
   NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
   useNestedAgentsPlacement,
@@ -241,6 +242,14 @@ it.each([
     useNestedAgentsPlacement,
     "title",
     "sidebar",
+  ],
+  [
+    "Sourcegraph URL",
+    SOURCEGRAPH_URL_STORAGE_KEY,
+    "https://sourcegraph.example.com/",
+    useSourcegraphUrl,
+    "https://sourcegraph.example.com",
+    null,
   ],
 ] as const)(
   "carries %s through export and import to a mounted reader",

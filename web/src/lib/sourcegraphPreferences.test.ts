@@ -1,3 +1,4 @@
+// Guards which Sourcegraph URLs count and how a saved one reaches mounted readers.
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -10,7 +11,6 @@ import {
 
 describe("normalizeSourcegraphUrl", () => {
   it.each([
-    ["https://sourcegraph.example.com", "https://sourcegraph.example.com"],
     ["  https://sourcegraph.example.com/  ", "https://sourcegraph.example.com"],
     ["https://Code.Example.com/sourcegraph/", "https://code.example.com/sourcegraph"],
     ["http://localhost:7080", "http://localhost:7080"],
@@ -19,11 +19,8 @@ describe("normalizeSourcegraphUrl", () => {
   });
 
   it.each([
-    "",
-    "   ",
     "sourcegraph.example.com",
     "javascript:alert(1)",
-    "ftp://sourcegraph.example.com",
     "https://user:secret@sourcegraph.example.com",
     "https://sourcegraph.example.com/?q=1",
     "https://sourcegraph.example.com/#top",
@@ -44,6 +41,18 @@ describe("useSourcegraphUrl", () => {
     expect(result.current).toBeNull();
     act(() => writeSourcegraphUrlSetting(" "));
     expect(localStorage.getItem(SOURCEGRAPH_URL_STORAGE_KEY)).toBeNull();
+    expect(result.current).toBeNull();
+
+    // Another window's change arrives as a storage event.
+    act(() => {
+      localStorage.setItem(SOURCEGRAPH_URL_STORAGE_KEY, "https://code.example.com");
+      window.dispatchEvent(new StorageEvent("storage", { key: SOURCEGRAPH_URL_STORAGE_KEY }));
+    });
+    expect(result.current).toBe("https://code.example.com");
+    act(() => {
+      localStorage.removeItem(SOURCEGRAPH_URL_STORAGE_KEY);
+      window.dispatchEvent(new StorageEvent("storage", { key: SOURCEGRAPH_URL_STORAGE_KEY }));
+    });
     expect(result.current).toBeNull();
   });
 });

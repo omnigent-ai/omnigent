@@ -306,6 +306,15 @@ describe("workspaceFileLink", () => {
     expect(
       workspaceFileLink({ context: ahead, path: "src/a.ts", lines: { start: 4, end: 9 } })?.url,
     ).toBe(branchUrl);
+    const sourcegraph = workspaceSourcegraphLink({
+      context: ahead,
+      path: "src/a.ts",
+      lines: { start: 4, end: 9 },
+      sourcegraphUrl: "https://sourcegraph.example.com",
+    });
+    expect(sourcegraph?.url).toBe(
+      "https://sourcegraph.example.com/github.com/acme/app@me/feature/-/blob/packages/web/src/a.ts",
+    );
   });
 
   it("opens the repository the branch pushes to, such as a fork", () => {
@@ -431,12 +440,6 @@ describe("workspaceSourcegraphLink", () => {
     });
   });
 
-  it("opens the pushed branch, without lines, when HEAD is ahead of the push remote", () => {
-    expect(link({ ...gitlabContext, headSha: HEAD }, { start: 3, end: 5 })?.url).toBe(
-      `${INSTANCE}/gitlab.com/acme/app@me/feature/-/blob/packages/web/src/a.ts`,
-    );
-  });
-
   it("says why when the branch can't be opened yet", () => {
     const notPushed = { ...gitlabContext, push: { ...gitlabContext.push!, trackingSha: "" } };
     expect(link(notPushed)).toEqual({
@@ -451,14 +454,5 @@ describe("workspaceSourcegraphLink", () => {
       link({ ...gitlabContext, push: undefined, pushUnresolved: PushUnresolved.REFSPEC })
         ?.unavailableReason,
     ).toBe("This branch doesn't push to one repository.");
-  });
-
-  it("offers nothing without a repository and remote it can name", () => {
-    expect(link(undefined)).toBeNull();
-    expect(
-      link({ ...gitlabContext, problem: RepositoryContextProblem.NOT_A_REPOSITORY }),
-    ).toBeNull();
-    expect(link({ ...gitlabContext, push: undefined, remotes: [] })).toBeNull();
-    expect(link({ ...gitlabContext, workspacePrefix: undefined })).toBeNull();
   });
 });

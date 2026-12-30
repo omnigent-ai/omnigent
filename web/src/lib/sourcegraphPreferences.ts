@@ -37,7 +37,7 @@ export function writeSourcegraphUrlSetting(value: string): void {
     if (value.trim() === "") localStorage.removeItem(SOURCEGRAPH_URL_STORAGE_KEY);
     else localStorage.setItem(SOURCEGRAPH_URL_STORAGE_KEY, value);
   } catch {
-    // A browser that can't save preferences keeps the item hidden.
+    // Storage is unavailable; whatever was saved before stays in effect.
   }
   notifySourcegraphUrlChanged();
 }

@@ -2733,9 +2733,12 @@ function DefaultBaseBranchControl() {
 }
 
 /** The Sourcegraph instance the file viewer's Open in Sourcegraph links to; blank hides it. */
+const SOURCEGRAPH_URL_ERROR_ID = "settings-sourcegraph-url-error";
+
 function SourcegraphUrlControl() {
   const [value, setValue] = useState(readSourcegraphUrlSetting);
   const invalid = value.trim() !== "" && normalizeSourcegraphUrl(value) === null;
+  const controlProps = settingsControlProps(SOURCEGRAPH_URL_ENTRY);
 
   const update = useCallback((next: string) => {
     setValue(next);
@@ -2747,7 +2750,12 @@ function SourcegraphUrlControl() {
       <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
         <SettingsEntryLabel entry={SOURCEGRAPH_URL_ENTRY} className="flex-1" />
         <Input
-          {...settingsControlProps(SOURCEGRAPH_URL_ENTRY)}
+          {...controlProps}
+          aria-describedby={
+            invalid
+              ? `${controlProps["aria-describedby"]} ${SOURCEGRAPH_URL_ERROR_ID}`
+              : controlProps["aria-describedby"]
+          }
           type="url"
           data-testid="settings-sourcegraph-url-input"
           placeholder="https://sourcegraph.example.com"
@@ -2762,8 +2770,13 @@ function SourcegraphUrlControl() {
         />
       </div>
       {invalid && (
-        <p className="text-xs text-destructive" data-testid="settings-sourcegraph-url-error">
-          Enter an http or https URL without a query, such as https://sourcegraph.example.com.
+        <p
+          id={SOURCEGRAPH_URL_ERROR_ID}
+          className="text-xs text-destructive"
+          data-testid="settings-sourcegraph-url-error"
+        >
+          Enter an http or https URL without a username, query or fragment, such as
+          https://sourcegraph.example.com.
         </p>
       )}
     </SettingsItem>

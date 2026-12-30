@@ -2367,8 +2367,12 @@ describe("SettingsPage", () => {
     );
 
     fireEvent.change(input, { target: { value: "sourcegraph.example.com" } });
-    expect(screen.getByTestId("settings-sourcegraph-url-error")).toBeInTheDocument();
     expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(input).toHaveAccessibleDescription(
+      "Add Open in Sourcegraph to the file viewer's menu for files in a pushed repository. " +
+        "Leave blank to hide it. Enter an http or https URL without a username, query or " +
+        "fragment, such as https://sourcegraph.example.com.",
+    );
 
     fireEvent.change(input, { target: { value: "https://sourcegraph.example.com" } });
     expect(screen.queryByTestId("settings-sourcegraph-url-error")).toBeNull();
