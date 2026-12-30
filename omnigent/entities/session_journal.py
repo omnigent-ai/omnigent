@@ -19,11 +19,17 @@ The journal store runs them on every append, so every write path applies them.
 
 from __future__ import annotations
 
+import functools
 import json
+import logging
+import os
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+_logger = logging.getLogger(__name__)
 
 JOURNAL_KINDS: tuple[str, ...] = (
     "status",
@@ -41,7 +47,11 @@ STEP_STATUSES: tuple[str, ...] = ("started", "done", "needs_input", "failed")
 STEP_ID_MAX_CHARS = 64
 _STEP_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 NOTE_BODY_MAX_BYTES = 4096
+# A plan's default step limit; a server operator can change it with PLAN_MAX_STEPS_ENV.
 PLAN_MAX_STEPS = 100
+PLAN_MAX_STEPS_ENV = "OMNIGENT_WORKFLOW_MAX_STEPS"
+# The highest PLAN_MAX_STEPS_ENV value. Runners pre-check against it; the server applies its own.
+PLAN_MAX_STEPS_CEILING = 500
 PLAN_MAX_RAW_BYTES = 32 * 1024
 # A plan's name says its goal in a few words, e.g. "Cut GET /orders p95 by 20%". A
 # saved workflow's name, which a run's plan takes, is stored in a VARCHAR(80) column.
@@ -59,6 +69,36 @@ JOURNAL_MAX_ENTRIES = 10_000
 
 class InvalidJournalEntryError(ValueError):
     """An entry's fields fail validation; the message says which and why."""
+
+
+def plan_max_steps() -> int:
+    """The most steps a plan or saved workflow may have on this server.
+
+    :returns: :data:`PLAN_MAX_STEPS_ENV` when it is a whole number from 1 to
+        :data:`PLAN_MAX_STEPS_CEILING`, otherwise :data:`PLAN_MAX_STEPS`.
+    """
+    return _parse_plan_max_steps(os.environ.get(PLAN_MAX_STEPS_ENV, "").strip())
+
+
+@functools.cache
+def _parse_plan_max_steps(raw: str) -> int:
+    """Parse the setting, warning once per invalid value."""
+    if not raw:
+        return PLAN_MAX_STEPS
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if 1 <= value <= PLAN_MAX_STEPS_CEILING:
+        return value
+    _logger.warning(
+        "%s=%r must be a whole number from 1 to %d; using the default of %d steps",
+        PLAN_MAX_STEPS_ENV,
+        raw,
+        PLAN_MAX_STEPS_CEILING,
+        PLAN_MAX_STEPS,
+    )
+    return PLAN_MAX_STEPS
 
 
 class JournalEntryTooLargeError(InvalidJournalEntryError):
@@ -308,19 +348,26 @@ def _check_acyclic(steps: list[dict[str, Any]]) -> None:
 
 
 def normalize_plan(
-    steps: object, *, name: object, source: str = "agent", description: object = None
+    steps: object,
+    *,
+    name: object,
+    source: str = "agent",
+    description: object = None,
+    max_steps: int | None = None,
 ) -> dict[str, Any]:
     """Check a plan's name and graph and return its content, without its version.
 
     :param steps: The whole graph: a list of ``{"id", "name", "goal",
         "depends_on"}`` objects with unique IDs, dependencies on steps in the
-        plan, and no cycles; at most :data:`PLAN_MAX_STEPS` steps and
+        plan, and no cycles; at most *max_steps* steps and
         :data:`PLAN_MAX_RAW_BYTES` of JSON.
     :param name: The plan's goal in a few words, e.g. ``"Cut GET /orders p95
         by 20%"``: one line of at most :data:`PLAN_NAME_MAX_CHARS`.
     :param source: Who drew it, one of :data:`PLAN_SOURCES`.
     :param description: A workflow planning chat's proposed workflow description,
         checked by :func:`normalize_description`; ``None`` for none.
+    :param max_steps: The step limit, e.g. :data:`PLAN_MAX_STEPS_CEILING`;
+        ``None`` uses this server's :func:`plan_max_steps`.
     :returns: ``{"name", "source", "steps"}``, plus ``description`` when given;
         the store adds ``version``.
     :raises InvalidJournalEntryError: If the name, the graph, a step or the
@@ -335,11 +382,12 @@ def normalize_plan(
         raise InvalidJournalEntryError("steps must be a list")
     if not steps:
         raise InvalidJournalEntryError("a plan needs at least one step")
-    if len(steps) > PLAN_MAX_STEPS:
-        raise InvalidJournalEntryError(f"a plan has at most {PLAN_MAX_STEPS} steps")
+    limit = plan_max_steps() if max_steps is None else max_steps
+    if len(steps) > limit:
+        raise InvalidJournalEntryError(too_many_steps_message(limit))
     normalized = [_plan_step(raw, index) for index, raw in enumerate(steps)]
     ids = [step["id"] for step in normalized]
-    duplicates = sorted({step_id for step_id in ids if ids.count(step_id) > 1})
+    duplicates = sorted(step_id for step_id, count in Counter(ids).items() if count > 1)
     if duplicates:
         raise InvalidJournalEntryError(f"step IDs must be unique: {', '.join(duplicates)}")
     known = set(ids)
@@ -359,11 +407,25 @@ def normalize_plan(
     return content
 
 
-def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
+def too_many_steps_message(limit: int) -> str:
+    """The refusal for a plan over *limit* steps, naming how to raise a lower limit."""
+    message = f"a plan has at most {limit} steps"
+    if limit < PLAN_MAX_STEPS_CEILING:
+        message += (
+            f"; the server's {PLAN_MAX_STEPS_ENV} setting raises the limit "
+            f"(up to {PLAN_MAX_STEPS_CEILING})"
+        )
+    return message
+
+
+def normalize_content(
+    kind: str, content: Mapping[str, Any], *, max_steps: int | None = None
+) -> dict[str, Any]:
     """Check an entry's content for its kind and return the content to store.
 
     :param kind: One of :data:`JOURNAL_KINDS`.
     :param content: The kind's fields; for a plan, without ``version``.
+    :param max_steps: A plan's step limit; ``None`` uses :func:`plan_max_steps`.
     :raises InvalidJournalEntryError: If the kind is unknown, has no writer yet,
         or a field is invalid.
     """
@@ -385,6 +447,7 @@ def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
             name=content.get("name"),
             source=content.get("source", "agent"),
             description=content.get("description"),
+            max_steps=max_steps,
         )
     if kind in JOURNAL_KINDS:
         raise InvalidJournalEntryError(f"{kind} entries can't be written yet")

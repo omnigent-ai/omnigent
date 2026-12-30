@@ -15,6 +15,7 @@ import httpx
 import jsonschema
 import pytest
 
+from omnigent.entities.session_journal import PLAN_MAX_STEPS_CEILING, PLAN_MAX_STEPS_ENV
 from omnigent.entities.workflow_questions import workflow_elicitation_id
 from omnigent.runner import journal_tools, pending_approvals
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -926,6 +927,43 @@ _PLAN = {
     },
     "workflow_id": None,
 }
+
+
+@pytest.mark.parametrize("tool", ["sys_journal_write_plan", "sys_workflow_save"])
+async def test_the_server_not_the_runner_applies_the_configured_step_limit(
+    tool: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A runner host's own setting must not refuse what the server's allows.
+    monkeypatch.setenv(PLAN_MAX_STEPS_ENV, "5")
+    steps = [{"id": f"s{index}", "name": f"Step {index}"} for index in range(150)]
+    args = {"name": "Long", "description": "Many steps.", "steps": steps}
+    refusal = "invalid_request: a plan has at most 120 steps"
+    posted: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posted.append(json.loads(request.content))
+        return httpx.Response(400, json={"error": {"code": "invalid_request", "message": refusal}})
+
+    async with _client(handler) as client:
+        result = await _run(client, tool, args)
+        too_many = {**args, "steps": [*steps, *steps, *steps, *steps]}
+        over_ceiling = await _run(client, tool, too_many)
+    body = posted[0].get("content", posted[0])
+    assert len(body["steps"]) == 150
+    assert result == {"error": refusal}
+    assert len(posted) == 1
+    assert f"at most {PLAN_MAX_STEPS_CEILING} steps" in over_ceiling["error"]
+
+
+def test_the_step_schema_advertises_the_ceiling_and_the_default() -> None:
+    schemas = [tool_type().get_schema()["function"]["parameters"] for tool_type in JOURNAL_TOOLS]
+    steps = [
+        schema["properties"]["steps"] for schema in schemas if "steps" in schema["properties"]
+    ]
+    assert len(steps) == 2  # sys_journal_write_plan and sys_workflow_save
+    for schema in steps:
+        assert schema["maxItems"] == PLAN_MAX_STEPS_CEILING
+        assert "100 steps by default" in schema["description"]
 
 
 def _save_handler(seen: list[httpx.Request], plans: list[dict[str, object]]):

@@ -39,6 +39,7 @@ import httpx
 from omnigent.entities.session_journal import (
     IDEMPOTENCY_KEY_MAX_CHARS,
     JOURNAL_KINDS,
+    PLAN_MAX_STEPS_CEILING,
     InvalidJournalEntryError,
     JournalEntryTooLargeError,
     normalize_note,
@@ -401,8 +402,12 @@ def _write_request(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
     if tool_name == "sys_journal_write_status":
         content = normalize_status(args.get("status"), text=args.get("text"))
         return {"kind": "status", "content": content, "step": step}
+    # The server applies its configured step limit, which this runner can't know.
     plan = normalize_plan(
-        args.get("steps"), name=args.get("name"), description=args.get("description")
+        args.get("steps"),
+        name=args.get("name"),
+        description=args.get("description"),
+        max_steps=PLAN_MAX_STEPS_CEILING,
     )
     content = {"name": plan["name"], "steps": plan["steps"]}
     if "description" in plan:
@@ -968,7 +973,10 @@ async def _save_workflow(
     """
     try:
         name, description, steps = normalize_workflow(
-            name=args.get("name"), description=args.get("description"), steps=args.get("steps")
+            name=args.get("name"),
+            description=args.get("description"),
+            steps=args.get("steps"),
+            max_steps=PLAN_MAX_STEPS_CEILING,
         )
     except InvalidWorkflowError as exc:
         return _error(f"invalid_workflow: {exc}")
