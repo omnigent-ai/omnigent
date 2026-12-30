@@ -217,6 +217,22 @@ describe("resolveServerInfo sandbox_providers", () => {
     });
   });
 
+  it("keeps each provider's shipped harnesses", async () => {
+    const result = await probe({
+      sandbox_provider_harnesses: { modal: ["claude-sdk", 7, "codex-native"], plain: "pi" },
+    });
+    expect(result.sandbox_provider_harnesses).toEqual({ modal: ["claude-sdk", "codex-native"] });
+  });
+
+  it.each([[undefined], [[["pi"]]]])(
+    "reads a missing or malformed harness map as no declarations (%j)",
+    async (value) => {
+      expect(
+        (await probe({ sandbox_provider_harnesses: value })).sandbox_provider_harnesses,
+      ).toEqual({});
+    },
+  );
+
   it.each([undefined, false, true, "true", null])(
     "requires explicit Factory ticket-service availability (%s)",
     async (value) => {

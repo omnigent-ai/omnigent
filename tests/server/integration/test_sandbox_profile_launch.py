@@ -261,6 +261,103 @@ async def test_create_refuses_a_harness_the_profile_does_not_ship(env, transport
     assert response.status_code == 201, response.text
 
 
+def _with_shipped_harnesses(
+    env: _Env, shipped: tuple[str, ...] | None, *, profiles: bool = True
+) -> None:
+    from omnigent.server.feature_flags import FeatureFlags
+    from omnigent.server.managed_hosts import ManagedSandboxDeployment
+
+    class PlainLauncher(_Launcher):
+        provider = env.provider
+
+    config = dataclasses.replace(env.app.state.sandbox_config.default, shipped_harnesses=shipped)
+    if not profiles:
+        config = dataclasses.replace(
+            config,
+            manages_profiles=False,
+            launcher_factory=lambda: PlainLauncher(env.recording, env.hosts, owner=_OWNER),
+        )
+        env.app.state.feature_flags = FeatureFlags(frozenset())
+    deployment = ManagedSandboxDeployment.single(config)
+    env.app.state.sandbox_config = deployment
+    env.app.state.sandbox_profiles = (
+        SandboxProfileCatalog(env.conversations, deployment, env.hosts) if profiles else None
+    )
+
+
+@pytest.mark.parametrize("transport", ["json", "multipart"])
+async def test_create_refuses_a_harness_the_provider_does_not_ship(env, transport):
+    _with_shipped_harnesses(env, ("claude-native", "pi-native"), profiles=False)
+    before = env.persisted()
+    response = await env.create(transport)
+    assert response.status_code == 412, response.text
+    error = response.json()["error"]
+    assert error["code"] == "harness_not_configured"
+    assert error["message"] == (
+        "Harness 'codex' isn't installed on this sandbox. Choose another harness."
+    )
+    assert env.persisted() == before
+    assert env.recording.allocations == []
+
+    # A shipped harness passes the check; the launch itself is covered elsewhere.
+    _with_shipped_harnesses(env, ("codex",), profiles=False)
+    response = await env.create(transport)
+    assert response.status_code == 201, response.text
+
+
+@pytest.mark.parametrize("transport", ["json", "multipart"])
+async def test_a_profiles_own_harness_list_wins_over_the_providers(env, transport):
+    selection = {
+        "sandbox_profile_id": "build",
+        "sandbox_profile_revision": _PROVIDER_PROFILE.revision,
+    }
+    _with_shipped_harnesses(env, ("claude-native",))
+    # A profile that declares nothing leaves the provider's list in charge.
+    response = await env.create(transport, **selection)
+    assert response.status_code == 412, response.text
+    assert "isn't installed on this sandbox" in response.json()["error"]["message"]
+    assert env.recording.allocations == []
+
+    env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(update={"harnesses": ("codex",)})
+    response = await env.create(transport, **selection)
+    assert response.status_code == 201, response.text
+
+    _with_shipped_harnesses(env, ("codex",))
+    env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(
+        update={"harnesses": ("claude-native",)}
+    )
+    response = await env.create(transport, **selection)
+    assert response.status_code == 412, response.text
+    assert "Provider build sandbox" in response.json()["error"]["message"]
+
+
+@pytest.mark.parametrize("transport", ["json", "multipart"])
+async def test_children_skip_the_provider_harness_check(env, transport, monkeypatch):
+    parent_id = await env.settled(await env.create("json", sandbox_profile_id="build"))
+    _with_shipped_harnesses(env, ("claude-native",))
+
+    # Without the parent's runner the child gets a sandbox of its own, but under the
+    # parent's saved profile reference, which keeps no harness list: not the provider's
+    # default image.
+    response = await env.create(transport, parent_session_id=parent_id)
+    assert response.status_code == 201, response.text
+
+    env.app.state.tunnel_registry = env.app.state.profile_test_tunnels
+    register_test_runner(env.app, "parent-runner", harnesses=["codex"], owner=_OWNER)
+    env.conversations.replace_runner_id(parent_id, "parent-runner")
+    monkeypatch.setattr(sessions_routes, "_get_runner_client", AsyncMock(return_value=None))
+
+    # On the parent's runner it runs where the parent does.
+    response = await env.create(transport, parent_session_id=parent_id)
+    assert response.status_code == 201, response.text
+    child = env.conversations.get_conversation(
+        response.json().get("id", response.json().get("session_id"))
+    )
+    assert child.runner_id == "parent-runner"
+    response = await env.create(transport, sandbox_profile_id="build")
+    assert response.status_code == 412, response.text
+
+
 def _executor_type_bundle(executor_type: str) -> bytes:
     # build_agent_bundle always writes config.harness; this agent names its
     # harness only through executor.type, as SDK agent bundles do.

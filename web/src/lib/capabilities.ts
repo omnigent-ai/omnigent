@@ -230,6 +230,13 @@ export interface ServerInfo {
    */
   sandbox_provider_automation_notices?: Record<string, string>;
   /**
+   * Harness ids each launchable provider's sandbox image ships, e.g.
+   * ``{ modal: ["claude-sdk"] }``. New Chat marks other harnesses "Not installed"
+   * when no sandbox profile declares its own list; a provider absent from the map
+   * declares nothing, so nothing is gated.
+   */
+  sandbox_provider_harnesses?: Record<string, string[]>;
+  /**
    * Connection providers this deploy has wired (config + store present),
    * e.g. ``["github"]`` or ``["github", "databricks"]``. Non-empty shows the
    * Sandbox Integrations nav; the SPA renders one panel per provider via
@@ -705,6 +712,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   sandbox_providers: [],
   sandbox_provider_capabilities: {},
   sandbox_provider_automation_notices: {},
+  sandbox_provider_harnesses: {},
   enabled_connections: [],
   // Sharing fails OPEN (opposite of the other caps): a failed probe must
   // not silently disable sharing, so the sentinel is the permissive "on".
@@ -916,6 +924,18 @@ function parseProviderAutomationNotices(value: unknown): Record<string, string> 
   );
 }
 
+function parseProviderHarnesses(value: unknown): Record<string, string[]> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter((entry): entry is [string, unknown[]] => Array.isArray(entry[1]))
+      .map(([provider, harnesses]) => [
+        provider,
+        harnesses.filter((harness): harness is string => typeof harness === "string"),
+      ]),
+  );
+}
+
 /**
  * Fetch ``/v1/info`` at boot, or refresh a copy older than five minutes when asked.
  *
@@ -993,6 +1013,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         sandbox_provider_automation_notices: parseProviderAutomationNotices(
           data.sandbox_provider_automation_notices,
         ),
+        sandbox_provider_harnesses: parseProviderHarnesses(data.sandbox_provider_harnesses),
         enabled_connections: Array.isArray(data.enabled_connections)
           ? data.enabled_connections.filter((p): p is string => typeof p === "string")
           : [],

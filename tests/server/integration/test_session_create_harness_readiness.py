@@ -360,17 +360,79 @@ async def test_nested_parent_readiness_has_bounded_reads(
 
 
 @pytest.mark.parametrize(
-    ("harness", "shipped"),
-    [("native-pi", ("pi-native",)), ("pi-native", ("native-pi",))],
+    ("harness", "profile_harnesses", "provider_harnesses", "refusal"),
+    [
+        ("native-pi", ["pi-native"], None, None),
+        ("pi-native", ["native-pi"], None, None),
+        ("native-pi", None, ("pi-native",), None),
+        ("pi-native", None, ("native-pi",), None),
+        ("codex", None, (), "isn't installed on this sandbox"),
+        ("codex", [], ("codex",), "isn't installed on the 'Build image' sandbox profile"),
+    ],
 )
-async def test_sandbox_profile_harness_check_folds_aliases(
-    harness: str, shipped: tuple[str, ...]
+async def test_sandbox_harness_check_folds_aliases_and_refuses_on_an_empty_list(
+    harness: str,
+    profile_harnesses: list[str] | None,
+    provider_harnesses: tuple[str, ...] | None,
+    refusal: str | None,
 ) -> None:
+    from contextlib import nullcontext
+
+    from omnigent.errors import OmnigentError
     from omnigent.server.routes._session_harness_readiness import (
         validate_sandbox_profile_harness,
     )
 
-    validate_sandbox_profile_harness(
-        harness=harness,
-        sandbox_profile={"id": "build", "name": "Build image", "harnesses": shipped},
+    profile = {"name": "Build image", "harnesses": profile_harnesses}
+    with pytest.raises(OmnigentError, match=refusal) if refusal else nullcontext():
+        validate_sandbox_profile_harness(
+            harness=harness,
+            sandbox_profile=profile if profile_harnesses is not None else None,
+            provider_harnesses=provider_harnesses,
+        )
+
+
+@pytest.mark.parametrize(
+    ("host_type", "inherits_runner", "parent_session_id", "provider", "expected"),
+    [
+        ("managed", False, None, None, ("codex",)),
+        ("managed", False, None, "plain", None),
+        ("external", False, None, "modal", None),
+        ("managed", True, None, "modal", None),
+        ("managed", False, "parent", "modal", None),
+    ],
+)
+def test_only_a_new_top_level_sandbox_meets_the_providers_list(
+    host_type: str,
+    inherits_runner: bool,
+    parent_session_id: str | None,
+    provider: str | None,
+    expected: tuple[str, ...] | None,
+) -> None:
+    from starlette.requests import Request
+
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from omnigent.server.routes._session_harness_readiness import new_sandbox_harnesses
+    from tests.server.helpers import FakeSandboxLauncher
+
+    app = FastAPI()
+    app.state.sandbox_config = ManagedSandboxDeployment(
+        configs=tuple(
+            ManagedSandboxConfig(
+                server_url="https://s",
+                provider=name,
+                token_ttl_s=3600,
+                launcher_factory=FakeSandboxLauncher,
+                shipped_harnesses=shipped,
+            )
+            for name, shipped in (("modal", ("codex",)), ("plain", None))
+        )
     )
+    harnesses = new_sandbox_harnesses(
+        Request({"type": "http", "app": app}),
+        host_type=host_type,
+        sandbox_provider=provider,
+        inherits_runner=inherits_runner,
+        parent_session_id=parent_session_id,
+    )
+    assert harnesses == expected

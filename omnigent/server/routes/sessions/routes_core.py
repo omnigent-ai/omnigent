@@ -3576,13 +3576,22 @@ def register_core_routes(
         )
         from omnigent.models.model_catalog import spec_harness
         from omnigent.server.routes._session_harness_readiness import (
+            new_sandbox_harnesses,
             require_codex_plan_launch_support,
             validate_create_harness_readiness,
             validate_sandbox_profile_harness,
         )
 
         validate_sandbox_profile_harness(
-            harness=spec_harness(spec), sandbox_profile=sandbox_profile
+            harness=spec_harness(spec),
+            sandbox_profile=sandbox_profile,
+            provider_harnesses=new_sandbox_harnesses(
+                request,
+                host_type=parsed_metadata.host_type,
+                sandbox_provider=parsed_metadata.sandbox_provider,
+                inherits_runner=inherited_runner_id is not None,
+                parent_session_id=parsed_metadata.parent_session_id,
+            ),
         )
         await validate_create_harness_readiness(
             harness=spec_harness(spec),

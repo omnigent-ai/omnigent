@@ -9418,6 +9418,17 @@
             "title": "Sandbox Provider Capabilities",
             "type": "object"
           },
+          "sandbox_provider_harnesses": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "default": {},
+            "title": "Sandbox Provider Harnesses",
+            "type": "object"
+          },
           "sandbox_providers": {
             "items": {
               "type": "string"

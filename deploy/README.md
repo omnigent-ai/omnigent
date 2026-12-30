@@ -480,6 +480,24 @@ sandbox:
 
 For private registries, set `OMNIGENT_MODAL_REGISTRY_SECRET` on the server to the name of a Modal secret holding `REGISTRY_USERNAME` and `REGISTRY_PASSWORD`. For CLI-launched sandboxes, `OMNIGENT_MODAL_HOST_IMAGE`, `OMNIGENT_DAYTONA_HOST_IMAGE`, `OMNIGENT_BLAXEL_HOST_IMAGE`, or `OMNIGENT_ISLO_HOST_IMAGE` overrides the image.
 
+**Harnesses a custom image ships.** When your image ships only some harnesses,
+list them in `sandbox.harnesses`. In a `providers:` list, a value next to
+`providers` is every entry's default, and an entry can override it.
+
+```yaml
+sandbox:
+  provider: modal
+  server_url: https://your-host
+  harnesses: [claude-native, claude-sdk]
+```
+
+New Chat then marks other harnesses "Not installed" and blocks submit, and
+`POST /v1/sessions` refuses them for a new top-level session with
+`harness_not_configured` (HTTP 412) before any sandbox launches. A sandbox
+profile that declares its own `harnesses` takes precedence. Sub-agents, forks,
+moves and scheduled-task fires aren't checked. Leave the key unset to gate nothing.
+An empty list blocks every harness.
+
 **LLM credentials for managed sessions.** A fresh sandbox has no API keys.
 Park your provider credentials in a [Modal secret](https://modal.com/secrets)
 and list it in the config. Its env vars are injected into every managed

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from omnigent.entities import Conversation
@@ -18,6 +18,8 @@ from omnigent.stores.host_store import HostStore
 from omnigent.util.tmux_compat import MIN_TMUX_VERSION_HINT
 
 if TYPE_CHECKING:
+    from fastapi import Request
+
     from omnigent.server.host_registry import HostRegistry
 
 
@@ -91,21 +93,57 @@ def _profile_harness_id(harness: str) -> str:
     return _EXECUTOR_TYPE_HARNESS_ALIASES.get(canonical, canonical)
 
 
-def validate_sandbox_profile_harness(
-    *, harness: str | None, sandbox_profile: Mapping[str, Any] | None
-) -> None:
-    """Refuse a harness the selected sandbox profile says its image doesn't ship.
+def new_sandbox_harnesses(
+    request: Request,
+    *,
+    host_type: str,
+    sandbox_provider: str | None,
+    inherits_runner: bool,
+    parent_session_id: str | None,
+) -> tuple[str, ...] | None:
+    """The harnesses a create's new sandbox provider ships, or ``None`` when ungated.
 
-    A new sandbox has no host readiness report yet, so the profile's declaration is
-    the only signal before launch. Profiles that declare nothing are not gated.
+    Only a new top-level session that provisions a sandbox is gated. A child, or a
+    continuation on its source's runner, runs under that session's setup: its runner, or
+    a saved profile reference that keeps no harness list.
     """
-    if not harness or harness == "auto" or sandbox_profile is None:
+    deployment = getattr(request.app.state, "sandbox_config", None)
+    if (
+        host_type != "managed"
+        or inherits_runner
+        or parent_session_id is not None
+        or deployment is None
+    ):
+        return None
+    config = deployment.for_provider(sandbox_provider)
+    return config.shipped_harnesses if config is not None else None
+
+
+def validate_sandbox_profile_harness(
+    *,
+    harness: str | None,
+    sandbox_profile: Mapping[str, Any] | None,
+    provider_harnesses: Sequence[str] | None = None,
+) -> None:
+    """Refuse a harness the new sandbox's image doesn't ship.
+
+    A new sandbox has no host readiness report yet, so a declaration is the only
+    signal before launch. The selected profile's list wins; without one, the provider's
+    ``shipped_harnesses`` decide. Nothing declared means nothing is gated.
+    """
+    if not harness or harness == "auto":
         return
-    shipped = sandbox_profile.get("harnesses")
+    profile_harnesses = sandbox_profile.get("harnesses") if sandbox_profile is not None else None
+    shipped = profile_harnesses if profile_harnesses is not None else provider_harnesses
     if shipped is None:
         return
     if _profile_harness_id(harness) in {_profile_harness_id(item) for item in shipped}:
         return
+    if sandbox_profile is None or profile_harnesses is None:
+        raise OmnigentError(
+            f"Harness {harness!r} isn't installed on this sandbox. Choose another harness.",
+            code=ErrorCode.HARNESS_NOT_CONFIGURED,
+        )
     raise OmnigentError(
         f"Harness {harness!r} isn't installed on the "
         f"{sandbox_profile.get('name') or sandbox_profile.get('id')!r} sandbox profile. "

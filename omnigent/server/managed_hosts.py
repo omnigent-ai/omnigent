@@ -1043,6 +1043,13 @@ class ManagedSandboxConfig:
         configures MCP servers inside the sandbox rather than through the
         server's registry. ``None`` uses the registry, as on a connected host.
         See :mod:`omnigent.server.session_mcp_selection`.
+    :param shipped_harnesses: Harness ids this provider's sandbox image ships, e.g.
+        ``("claude-sdk", "codex-native")``, from ``sandbox.harnesses``. Needs a named
+        ``provider``. Session create refuses other harnesses on a new sandbox, and New
+        Chat marks them "Not installed", unless the sandbox's profile declares its own
+        ``harnesses``. ``None`` declares nothing, so nothing is gated. Parsing the server
+        config limits the list to 64 ids of at most 100 characters each; a directly built
+        config is trusted, as with the other fields.
     """
 
     server_url: str
@@ -1064,6 +1071,7 @@ class ManagedSandboxConfig:
     default_profile_id: str | None = None
     stop_on_archive: bool = False
     mcp_selection: SessionMcpSelection | None = None
+    shipped_harnesses: tuple[str, ...] | None = None
 
 
 class NoReachableModels(Exception):
@@ -1249,6 +1257,9 @@ class ManagedSandboxDeployment:
         # Embedders construct this directly, bypassing the YAML parser.
         if not math.isfinite(self.shutdown_drain_s) or self.shutdown_drain_s < 0:
             raise ValueError(_SHUTDOWN_DRAIN_ERROR)
+        # The web app looks a provider's harnesses up by its name.
+        if any(c.shipped_harnesses is not None and c.provider is None for c in self.configs):
+            raise ValueError("shipped_harnesses needs a named provider")
 
     @classmethod
     def single(
@@ -1405,6 +1416,20 @@ class ManagedSandboxDeployment:
                 if notice:
                     notices[config.provider] = notice
         return notices
+
+    def provider_harnesses(self) -> dict[str, list[str]]:
+        """
+        Each launchable provider's ``shipped_harnesses``, for ``/v1/info``.
+
+        :returns: Harness ids keyed by provider name; a provider declaring none is absent.
+        """
+        return {
+            config.provider: list(config.shipped_harnesses)
+            for config in self.configs
+            if config.managed_launch_supported
+            and config.provider is not None
+            and config.shipped_harnesses is not None
+        }
 
 
 @dataclass
@@ -2553,6 +2578,13 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
                 "server config 'sandbox.default_profile_id' must be a profile id: "
                 "lowercase letters, digits, '_' or '-', at most 64 characters"
             )
+    harnesses = raw.get("harnesses")
+    if harnesses is not None and not (
+        isinstance(harnesses, list)
+        and len(harnesses) <= 64
+        and all(isinstance(item, str) and 0 < len(item) <= 100 for item in harnesses)
+    ):
+        raise ValueError("server config 'sandbox.harnesses' must list at most 64 harness ids")
     return ManagedSandboxConfig(
         server_url=server_url.strip().rstrip("/"),
         launcher_factory=launcher_factory,
@@ -2567,6 +2599,7 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
         manages_profiles=manages_profiles,
         default_profile_id=default_profile_id,
         stop_on_archive=stop_on_archive,
+        shipped_harnesses=tuple(harnesses) if harnesses is not None else None,
     )
 
 
