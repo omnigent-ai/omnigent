@@ -13384,7 +13384,7 @@ describe("Pinned final result", () => {
 
   function renderRetryError(retryAfter: string) {
     const path = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/final-result`;
-    serve({
+    const recorded = serve({
       owned: true,
       level: LEVEL_EDIT,
       override: (method, url) =>
@@ -13409,51 +13409,60 @@ describe("Pinned final result", () => {
         />
       </QueryClientProvider>,
     );
-    return client;
+    return { client, recorded };
   }
 
-  it("keeps retry disabled until the window ends when its timer wakes early", async () => {
-    const client = renderRetryError("1");
+  it("keeps retry disabled after an early wake and enables it at the deadline", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { client, recorded } = renderRetryError("1");
     const retry = await screen.findByRole("button", { name: "Try final update again" });
-    expect(retry).toBeDisabled();
-    const retryAt =
-      client.getQueryCache().find({
-        queryKey: [
-          ...factoryKeys.ticket(PROJECT_ID, TICKET_ID),
-          "final-result",
-          "done",
-          1,
-          retryFingerprint,
-        ],
-        predicate: (query) => query.state.status === "error",
-      })!.state.errorUpdatedAt + 1000;
-    const realNow = Date.now.bind(Date);
-    const timers = vi.spyOn(globalThis, "setTimeout");
-    // Model one timer wake-up two milliseconds before the wall-clock deadline.
-    vi.spyOn(Date, "now")
-      .mockImplementation(realNow)
-      .mockReturnValueOnce(retryAt - 2);
-    await waitFor(() => expect(timers).toHaveBeenCalledWith(expect.any(Function), 5), {
-      timeout: 2500,
+    const now = Date.now();
+    const query = client
+      .getQueryCache()
+      .findAll({ predicate: (entry) => entry.state.status === "error" })[0]!;
+    const remaining = query.state.errorUpdatedAt + 1000 - now;
+    // Moving the wall clock back lets the existing timer wake before its deadline.
+    vi.setSystemTime(now - 2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(remaining);
     });
-    await waitFor(() => expect(retry).toBeEnabled(), { timeout: 2500 });
+    expect(retry).toBeDisabled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5);
+    });
+    expect(retry).toBeEnabled();
+    const reads = recorded.length;
+    fireEvent.click(retry);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(recorded).toHaveLength(reads + 1);
+    expect(retry).toBeDisabled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_100);
+    });
+    expect(retry).toBeEnabled();
+    expect(vi.getTimerCount()).toBeLessThanOrEqual(1);
+    client.clear();
   });
 
-  it("bounds retry timers after a long Retry-After and a backward clock jump", async () => {
+  it("keeps a long retry window through a backward clock jump", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    renderRetryError("4000000");
+    const { client } = renderRetryError("4000000");
     const retry = await screen.findByRole("button", { name: "Try final update again" });
     expect(retry).toBeDisabled();
-    const timers = vi.spyOn(globalThis, "setTimeout");
-    // A clock rollback can put even a capped retry deadline beyond the timer's range.
     vi.setSystemTime(Date.now() - 40 * 24 * 60 * 60 * 1000);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(60_100);
     });
     expect(retry).toBeDisabled();
-    expect(timers).toHaveBeenCalledWith(expect.any(Function), 2_147_483_647);
-    expect(timers.mock.calls.length).toBeLessThan(5);
-    expect(timers.mock.calls.every(([, delay]) => (delay ?? 0) <= 2_147_483_647)).toBe(true);
+    expect(vi.getTimerCount()).toBeLessThanOrEqual(2);
+    vi.setSystemTime(Date.now() + 40 * 24 * 60 * 60 * 1000);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_147_483_647);
+    });
+    expect(retry).toBeEnabled();
+    client.clear();
   });
 
   // Guards stale authorized text, lifecycle races and draft preservation through real query hooks.
@@ -14435,6 +14444,7 @@ async function renderCardStatuses() {
     ["Older server", undefined, null],
   ] as const;
   let unavailable = false;
+  let refreshed = false;
   let releasePage: (() => void) | undefined;
   let holdPage = true;
   const recorded = serve({
@@ -14478,7 +14488,7 @@ async function renderCardStatuses() {
               ? cases.map(([title, card_status], index) =>
                   ticket({
                     id: `status-${index}`,
-                    title,
+                    title: refreshed && title === "Running" ? "Refreshed running" : title,
                     card_status,
                     ...(["Question", "Other person", "Unrouted"].includes(title)
                       ? {
@@ -14548,6 +14558,9 @@ async function renderCardStatuses() {
     lists,
     perList,
     loadNextPage,
+    setRefreshed() {
+      refreshed = true;
+    },
     setUnavailable(value: boolean) {
       unavailable = value;
     },
@@ -14660,7 +14673,8 @@ it("shows card status waits and session activity only with beta enabled", async 
 });
 
 it("batches card status refreshes after paging and pauses while hidden", async () => {
-  const { client, activity, lists, perList, loadNextPage, recorded } = await renderCardStatuses();
+  const { client, activity, lists, perList, loadNextPage, recorded, setRefreshed } =
+    await renderCardStatuses();
   const navigation = screen.getByRole("navigation", { name: "Project views" });
   const projectViews = within(navigation);
   await loadNextPage();
@@ -14672,11 +14686,14 @@ it("batches card status refreshes after paging and pauses while hidden", async (
     await vi.advanceTimersByTimeAsync(10);
   });
   expect(lists()).toBe(initial);
+  setRefreshed();
   visibility.mockReturnValue("visible");
   await act(async () => {
     fireEvent(document, new Event("visibilitychange"));
   });
   await waitFor(() => expect(lists()).toBeGreaterThan(initial));
+  expect(await screen.findByRole("link", { name: "Refreshed running" })).toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "Running" })).not.toBeInTheDocument();
   await waitFor(() => expect(client.isFetching()).toBe(0));
   const beforeBatch = perList();
   expect(Object.keys(beforeBatch).length).toBeGreaterThan(1);
@@ -14703,7 +14720,7 @@ it("batches card status refreshes after paging and pauses while hidden", async (
   expect(lists()).toBe(beforeCovered);
   fireEvent.click(projectViews.getByRole("link", { name: "Board" }));
   await waitFor(() => expect(lists()).toBeGreaterThan(beforeCovered));
-  expect(activity("Running")).toHaveAttribute("data-activity", "running");
+  expect(activity("Refreshed running")).toHaveAttribute("data-activity", "running");
   expect(recorded.some(({ path }) => path.includes("/sessions/linked"))).toBe(false);
   client.clear();
 });
@@ -16305,7 +16322,25 @@ describe("Config contents", () => {
 it("keeps eight raw search characters outside board rendering until the existing debounce", async () => {
   const commits = vi.fn();
   boardProfiler.onRender = commits;
-  const recorded = serve({ owned: true, level: LEVEL_MANAGE });
+  const recorded = serve({
+    owned: true,
+    level: LEVEL_MANAGE,
+    override: (_method, path) =>
+      path.endsWith("/tickets/search")
+        ? [
+            200,
+            {
+              data: [
+                {
+                  ...ticket({ title: "Workflow search match" }),
+                  match: { field: "title", snippet: "" },
+                },
+              ],
+              next_cursor: null,
+            },
+          ]
+        : undefined,
+  });
   const client = renderHome(true);
   await screen.findByRole("link", { name: "Fix the login redirect" });
   await waitFor(() => expect(client.isFetching()).toBe(0));
@@ -16332,11 +16367,17 @@ it("keeps eight raw search characters outside board rendering until the existing
   expect(recorded.filter(({ path }) => path.includes("/tickets/search?"))).toEqual([
     expect.objectContaining({ path: `/v1/projects/${PROJECT_ID}/tickets/search?q=workflow` }),
   ]);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(screen.getByTestId("factory-ticket-search-result")).toHaveTextContent(
+    "Workflow search match",
+  );
   client.clear();
 });
 
 it.each([false, true])(
-  "guards request timing for search, lanes and hidden refreshes (Kind: %s)",
+  "guards exact refresh requests and hidden-tab catch-up (Kind: %s)",
   async (kind) => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2030-01-01T00:00:00Z"));
@@ -16401,36 +16442,8 @@ it.each([false, true])(
     expect(screen.getByRole("link", { name: "Fix the login redirect" })).toBeInTheDocument();
     const refreshAt = log.find(({ endpoint }) => endpoint.startsWith("/tickets?"))!.at + 30_000;
     log.length = 0;
-    const search = screen.getByTestId("project-board-search") as HTMLInputElement;
-    for (const character of "workflow") {
-      fireEvent.change(search, { target: { value: search.value + character } });
-      // eslint-disable-next-line no-await-in-loop -- Each keystroke starts its own debounce window.
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(25);
-      });
-    }
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(224);
-    });
-    expect(log).toEqual([]);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1);
-    });
-    expect(
-      log
-        .map(({ at, endpoint }) => ({ at, endpoint }))
-        .sort((a, b) => a.endpoint.localeCompare(b.endpoint)),
-    ).toEqual([
-      { at: 1425, endpoint: "/tickets/search?q=workflow" },
-      { at: 1425, endpoint: "/tickets/summary?q=workflow" },
-    ]);
-    fireEvent.change(search, { target: { value: "" } });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    log.length = 0;
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(refreshAt - 1426);
+      await vi.advanceTimersByTimeAsync(refreshAt - (Date.now() - started) - 1);
     });
     expect(log).toEqual([]);
     await act(async () => {
@@ -16460,3 +16473,141 @@ it.each([false, true])(
     client.clear();
   },
 );
+
+it("guards filtered search outcomes and lane refresh timing", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2030-01-01T00:00:00Z"));
+  const started = Date.now();
+  identity.owner = "owner@example.com";
+  let refreshed = false;
+  const log: { at: number; endpoint: string }[] = [];
+  serve({
+    owned: true,
+    level: LEVEL_MANAGE,
+    betaAvailable: true,
+    extraSettings: () => ({
+      ticket_filters: true,
+      ticket_filter_groups: ["owner", "kind"],
+      ticket_action_filters: { needs: ["input", "you"], unknown_counts: true },
+      work_rules: { format: 3, approvals: [], kinds: [{ id: "bug", name: "Defect" }] },
+    }),
+    override: (method, path, _body, url) => {
+      if (method === "GET" && (path.includes("/tickets") || path.endsWith("/read-state")))
+        log.push({ at: Date.now() - started, endpoint: path.split(PROJECT_ID)[1] + url.search });
+      if (path.endsWith("/tickets/search"))
+        return [
+          200,
+          {
+            data: [
+              {
+                ...ticket({ title: "Filtered workflow match" }),
+                match: { field: "title", snippet: "" },
+              },
+            ],
+            next_cursor: null,
+          },
+        ];
+      if (path.endsWith("/tickets/counts"))
+        return [
+          200,
+          {
+            group: "kind",
+            lanes: [
+              {
+                value: "bug",
+                stages: [
+                  { id: "open", count: 1, more: false },
+                  { id: "done", count: 0, more: false },
+                ],
+              },
+            ],
+          },
+        ];
+      if (path.endsWith("/tickets") && url.searchParams.has("kind"))
+        return [
+          200,
+          {
+            group: "kind",
+            value: "bug",
+            data:
+              url.searchParams.get("stage_id") === "open"
+                ? [
+                    ticket({
+                      title: refreshed ? "Refreshed defect" : "Fix the login redirect",
+                      labels: [{ key: "kind", value: "bug" }],
+                    }),
+                  ]
+                : [],
+            next_cursor: null,
+          },
+        ];
+      return undefined;
+    },
+  });
+  const client = renderHome(true, "/projects/Payments?kind=bug");
+  // Let query notifications commit between steps on both supported React versions.
+  for (let elapsed = 0; elapsed < 1000; elapsed += 100) {
+    // eslint-disable-next-line no-await-in-loop -- Each step lets React commit the next query.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+  }
+  expect(screen.getByRole("link", { name: "Fix the login redirect" })).toBeInTheDocument();
+  const refreshAt = log.find(({ endpoint }) => endpoint.startsWith("/tickets?"))!.at + 30_000;
+  log.length = 0;
+  const search = screen.getByTestId("project-board-search") as HTMLInputElement;
+  for (const character of "workflow") {
+    fireEvent.change(search, { target: { value: search.value + character } });
+    // eslint-disable-next-line no-await-in-loop -- Each keystroke starts its own debounce window.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(25);
+    });
+  }
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(224);
+  });
+  expect(log).toEqual([]);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(
+    log
+      .map(({ at, endpoint }) => ({ at, endpoint }))
+      .sort((a, b) => a.endpoint.localeCompare(b.endpoint)),
+  ).toEqual([
+    { at: 1425, endpoint: "/tickets/search?q=workflow" },
+    { at: 1425, endpoint: "/tickets/summary?q=workflow" },
+  ]);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(screen.getByTestId("factory-ticket-search-result")).toHaveTextContent(
+    "Filtered workflow match",
+  );
+  fireEvent.change(search, { target: { value: "" } });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  log.length = 0;
+  refreshed = true;
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(refreshAt - 1427);
+  });
+  expect(log).toEqual([]);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  const tick = [
+    "/tickets?stage_id=done&limit=50&kind=bug",
+    "/tickets?stage_id=open&limit=50&kind=bug",
+    "/tickets/counts?group=kind&value=bug",
+  ].sort();
+  expect(log.map(({ endpoint }) => endpoint).sort()).toEqual(tick);
+  expect(log.every(({ at }) => at === refreshAt)).toBe(true);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(screen.getByRole("link", { name: "Refreshed defect" })).toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "Fix the login redirect" })).not.toBeInTheDocument();
+  client.clear();
+});

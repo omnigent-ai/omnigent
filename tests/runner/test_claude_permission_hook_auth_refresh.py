@@ -88,7 +88,10 @@ class _HungHookFile:
 
 async def _wait_for_bearer(bridge_dir: Path, bearer: str) -> None:
     deadline = time.monotonic() + _PERSIST_TIMEOUT_S
-    while _stored_bearer(bridge_dir) != bearer:
+    # Opening a FIFO that has lost its writer would block this thread for good.
+    while (bridge_dir / bridge._PERMISSION_HOOK_FILE).is_fifo() or (
+        _stored_bearer(bridge_dir) != bearer
+    ):
         assert time.monotonic() < deadline, f"{bearer!r} never reached the hook file"
         await asyncio.sleep(0.01)
 

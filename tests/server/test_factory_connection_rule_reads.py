@@ -92,7 +92,7 @@ OWNER_KEYS = READER_KEYS | {
     "revision",
     "account_user_id",
 }
-REPAIR = {"state": "needs_repair", "action": None, "reason": None}
+REPAIR = {"state": "needs_repair", "action": "repair_watcher", "reason": None}
 # Each chunk of sessions after the first reads its rows, labels and metadata again.
 LABEL_CHUNK_STATEMENTS = 3
 
@@ -206,7 +206,7 @@ def _seed(server: Any, provider: str = "github", *, state: str = "missing") -> C
         if state == "shared":
             permissions.grant(VIEWER, conv.id, LEVEL_READ)
     app.state.rule_read_clock.now += 1
-    assert ConnectionRuleStore(app.state.factory.beta).put(rule, expected_revision=None)
+    assert ConnectionRuleStore(app.state.factory.beta).put(rule)
     return rule
 
 
@@ -276,7 +276,9 @@ async def test_each_role_gets_its_exact_view(rule_server: Any, user: str) -> Non
     response = await _get(rule_server, _url(project), user)
     assert response.status_code == 200, response.text
     page = response.json()
-    assert set(page) == {"object", "data", "next_cursor"}
+    assert set(page) == {"object", "data", "next_cursor", "live_providers"}
+    # The web offers new rules only for the providers this server starts.
+    assert page["live_providers"] == ["github"]
     assert page["object"] == "list" and page["next_cursor"] is None
     assert [item["id"] for item in page["data"]] == sorted(rule.id for rule in rules)
     for item in page["data"]:
@@ -344,7 +346,9 @@ async def test_only_the_owner_saves_reply_settings(rule_server: Any, db_uri: str
     # Saving never touches the watcher, and one conflict reads the rule again before a 409.
     assert _snapshot(db_uri)[1] == tasks
     conflict = BetaRevisionConflictError("The connection rule changed; read it again")
-    with patch.object(ConnectionRuleStore, "put", side_effect=conflict) as conflicted:
+    with patch.object(
+        ConnectionRuleStore, "put_reply_settings", side_effect=conflict
+    ) as conflicted:
         assert (await put(off)).status_code == 409
     assert conflicted.call_count == 2
 
@@ -466,17 +470,17 @@ def test_rule_codec_keeps_unknown_keys(connections: Any) -> None:
     }
     rule = replace(_rule(project, _task(tasks), "github", "current"), extra=unknown)
     store = ConnectionRuleStore(beta)
-    assert store.put(rule, expected_revision=None)
+    assert store.put(rule)
     stored = beta.get_doc_after_gate(project, "connection_rule", rule.id).payload
     assert {key: stored[key] for key in unknown} == unknown
     read = store.get(project, rule.id)
     assert read is not None and read == rule and read.extra == unknown
-    # A valid next revision, so only the size limit refuses it.
-    oversized = replace(rule, revision=2, filters={"padding": "x" * CONNECTION_RULE_MAX_BYTES})
+    # A new rule, so only the size limit refuses it.
+    oversized = replace(rule, id=uuid4().hex, filters={"padding": "x" * CONNECTION_RULE_MAX_BYTES})
     with pytest.raises(BetaStoreError, match="at most"):
-        store.put(oversized, expected_revision=1)
+        store.put(oversized)
     with pytest.raises(ValueError, match="unexpected type"):
-        store.put(replace(rule, revision=2, filters=_nested(300)), expected_revision=1)
+        store.put(replace(rule, id=uuid4().hex, filters=_nested(300)))
     assert store.get(project, rule.id) == rule
 
 
@@ -485,7 +489,7 @@ def test_rule_put_drops_a_field_named_extra(connections: Any) -> None:
     rule = _rule(project, _task(tasks), "github", "current")
     unknown = {"future": 1, "extra": "dropped"}
     rule = replace(rule, extra=unknown, account_ref=replace(rule.account_ref, extra=unknown))
-    assert ConnectionRuleStore(beta).put(rule, expected_revision=None)
+    assert ConnectionRuleStore(beta).put(rule)
     stored = beta.get_doc_after_gate(project, "connection_rule", rule.id).payload
     assert stored["future"] == stored["account_ref"]["future"] == 1
     assert "extra" not in stored and "extra" not in stored["account_ref"]
@@ -628,7 +632,11 @@ def test_bounded_session_grants(connections: Any, db_uri: str) -> None:
             "usable",
             {"state": "lead_not_started", "action": "delivery_recovery", "reason": None},
         ),
-        ("jira", "usable", {**REPAIR, "reason": "This server can't run this Jira watcher."}),
+        (
+            "jira",
+            "usable",
+            {**REPAIR, "action": None, "reason": "This server can't run this Jira watcher."},
+        ),
     ],
 )
 async def test_route_health_states(
