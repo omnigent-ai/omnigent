@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from pydantic import ValidationError
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import workspace_scope
@@ -93,6 +94,7 @@ def test_memory_edit_sequence_append_and_noop(
             "Status: approved!",
         ),
         ([], "\nSaved.", "Status: approved!\nSaved."),
+        ([{"old_text": " approved!", "new_text": ""}], None, "Status:\nSaved."),
     ):
         assert memory.edit(path, edits, append) == {
             "path": path,
@@ -147,27 +149,65 @@ def test_memory_edit_validates_before_spending_write_tokens(
     replacement = {"old_text": "a", "new_text": "b"}
     mutated = MemoryReplacement(**replacement)
     mutated.old_text = ""
-    invalid: list[tuple[str, Any, Any]] = [
-        ("/project/../limit", [replacement], None),
-        (path, [replacement] * 21, None),
-        (path, [], None),
-        (path, [{"old_text": "", "new_text": "x"}], None),
-        (path, [{"old_text": "é" * 8193, "new_text": "x"}], None),
-        (path, [{"old_text": "a", "new_text": "é" * 8193}], None),
-        (path, [], "é" * 8193),
-        (path, [{**replacement, "extra": True}], None),
-        (path, [{"old_text": 1, "new_text": "x"}], None),
-        (path, [replacement], "\ud800"),
-        (path, [mutated], None),
+    invalid: list[tuple[str, Any, Any, type[ValueError], str]] = [
+        (
+            "/project/../limit",
+            [replacement],
+            None,
+            BetaStoreError,
+            "Memory paths must be normalized absolute paths",
+        ),
+        (path, [replacement] * 21, None, ValidationError, "at most 20 items"),
+        (path, [], None, ValidationError, "Supply at least one edit or append_text"),
+        (
+            path,
+            [{"old_text": "", "new_text": "x"}],
+            None,
+            ValidationError,
+            "at least 1 character",
+        ),
+        (
+            path,
+            [{"old_text": "é" * 8193, "new_text": "x"}],
+            None,
+            ValidationError,
+            "Memory edit text is at most 16,384 bytes",
+        ),
+        (
+            path,
+            [{"old_text": "a", "new_text": "é" * 8193}],
+            None,
+            ValidationError,
+            "Memory edit text is at most 16,384 bytes",
+        ),
+        (path, [], "é" * 8193, ValidationError, "Memory edit text is at most 16,384 bytes"),
+        (path, [{**replacement, "extra": True}], None, ValidationError, "Extra inputs"),
+        (
+            path,
+            [{"old_text": 1, "new_text": "x"}],
+            None,
+            ValidationError,
+            "Input should be a valid string",
+        ),
+        (
+            path,
+            [replacement],
+            "\ud800",
+            ValidationError,
+            "unable to parse raw data as a unicode string",
+        ),
+        (path, [mutated], None, ValidationError, "at least 1 character"),
         (
             path,
             [{"old_text": "a" * MAX_TEXT_BYTES, "new_text": "b" * MAX_TEXT_BYTES}],
             "x",
+            ValidationError,
+            "Memory edit request is at most 32,768 bytes",
         ),
     ]
     with recorded_statements(engines=[store._engine]) as statements:
-        for target, edits, append in invalid:
-            with pytest.raises(ValueError):
+        for target, edits, append, exception, message in invalid:
+            with pytest.raises(exception, match=message):
                 memory.edit(target, edits, append)
     assert statements == []
     # Frozen time prevents a spent token from refilling during the invalid requests.
@@ -189,7 +229,7 @@ def test_memory_edit_oversize_result_keeps_entry(
     memory = ProjectMemory(store, project)
     path, text = "/project/limit", "é" * (MAX_TEXT_BYTES // 2)
     memory.write(path, text)
-    with pytest.raises(MemorySizeError):
+    with pytest.raises(MemorySizeError, match=r"^Memory text is at most 16,384 bytes$"):
         memory.edit(path, [], "x")
     assert memory.read(path) == {"path": path, "text": text}
 

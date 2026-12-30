@@ -402,6 +402,8 @@ _PATH_HELP = (
     "Each role's notes are under /identities/<role>/. "
     "A path under neither is taken to be in your role's own area."
     " Save a checkpoint at working-state to restore it in your role's next session."
+    " Keep working-state under about 7 KB because launch shows only the first part;"
+    " put stable notes in other entries."
     f" {PROJECT_MEMORY_LAYOUT_HELP} {PROJECT_MEMORY_ENTRY_CONVENTIONS}"
 )
 _PAGING_HELP = (

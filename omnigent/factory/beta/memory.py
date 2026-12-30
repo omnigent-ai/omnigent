@@ -94,7 +94,7 @@ def working_state_guidance(
         "## Saved role working state\n"
         "The following checkpoint was saved in project memory by an earlier session or "
         "a person with Editor access. Check it against the current ticket board before "
-        "resuming. Keep working state under 8 KB because launch shows only the first 8 KB; "
+        "resuming. Keep working state under about 7 KB because launch shows only the first part; "
         "put stable notes in other entries. Save progress with Factory's memory_edit for "
         "small changes, or memory_write for a rewrite, at "
         f"{path}.\n\n"
