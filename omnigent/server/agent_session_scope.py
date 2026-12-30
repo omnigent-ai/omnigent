@@ -31,6 +31,7 @@ from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._agent_origin import (
+    AgentOrigin,
     is_agent_connection,
     resolve_agent_origin,
     runner_hosts_session,
@@ -82,6 +83,13 @@ def agent_scope_enabled(connection: HTTPConnection) -> bool:
     """Whether this call needs agent scope, without querying session storage."""
     return is_agent_connection(connection) and factory_may_be_enabled(
         connection.app.state.feature_flags
+    )
+
+
+def cached_agent_origin(connection: HTTPConnection) -> AgentOrigin | None:
+    """Read verification already performed for this request, without resolving it."""
+    return connection.scope.get(_ORIGIN_SCOPE_KEY) or getattr(
+        connection.state, "verified_agent_origin", None
     )
 
 
@@ -149,9 +157,7 @@ class AgentSessionScope:
     ) -> list[Any]:
         # An HTTP request verifies its origin once, as it resolves its projects once.
         keep = connection.scope.get("type") == "http" and not fresh
-        origin = connection.scope.get(_ORIGIN_SCOPE_KEY) if keep else None
-        if origin is None and keep:
-            origin = getattr(connection.state, "verified_agent_origin", None)
+        origin = cached_agent_origin(connection) if keep else None
         if origin is None:
             origin = resolve_agent_origin(
                 connection,

@@ -34,7 +34,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.notification_outcomes import no_host_retry
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.queue_limits import InputClass, input_class
 from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
@@ -880,17 +880,12 @@ class ManagedStartupInputs:
             item.data = item.data.model_copy(update={"user_authored": False})
         scheduled_run = current_scheduled_run()
         if sender_class is None:
-            if (
-                automatic is not None
-                or scheduled_run is not None
-                or factory_delivery
-                or event.workflow_run_id is not None
-            ):
+            if automatic is not None or scheduled_run is not None or factory_delivery:
                 sender_class = "automatic"
+            elif user_authored:
+                sender_class = "person"
             elif headers.get(ORCHESTRATION_SOURCE_HEADER):
                 sender_class = "agent"
-            elif user_authored and not headers.get(RUNNER_TUNNEL_TOKEN_HEADER):
-                sender_class = "person"
             else:
                 sender_class = "automatic"
         item.data = item.data.model_copy(
@@ -902,13 +897,7 @@ class ManagedStartupInputs:
                     scheduled_run=scheduled_run,
                     automatic=automatic,
                     sender_class=sender_class,
-                    user_authored=user_authored
-                    and not (
-                        factory_delivery
-                        or headers.get(ORCHESTRATION_SOURCE_HEADER)
-                        or headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
-                        or event.workflow_run_id is not None
-                    ),
+                    user_authored=sender_class == "person",
                     factory_level_cap=factory_level_cap,
                     factory_source_session_id=factory_source_session_id,
                     factory_delivery=factory_delivery,

@@ -262,6 +262,7 @@ async def test_save_and_restore_preserve_server_sender_class(
             headers=headers,
             first=False,
             user_authored=True,
+            sender_class=expected,
         )
         assert saved.data.startup_options.sender_class == expected
         if source != "person":

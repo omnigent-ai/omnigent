@@ -1019,6 +1019,115 @@ async def _send(client, source, target, message="Please inspect the PR"):
     )
 
 
+@pytest.mark.parametrize("over", [False, True], ids=["cap", "cap-plus-one"])
+@pytest.mark.parametrize(
+    "authority", ["current_run", "bogus_tunnel", "bare_source", "runner", "orchestration"]
+)
+async def test_queue_sender_class_uses_verified_authority(
+    auth_client, auth_app, peers, db_uri, monkeypatch, authority, over
+):
+    from omnigent.entities.conversation import (
+        MessageData,
+        NewConversationItem,
+        StartupInputOptions,
+    )
+    from omnigent.runner.identity import token_bound_runner_id
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.session_journal import open_store
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID, STARTUP_LABEL
+    from tests._helpers.saved_inputs import seed_saved_inputs
+
+    source, target, captured = peers
+    if authority == "orchestration":
+        target = source
+    expected = (
+        "agent"
+        if authority == "orchestration"
+        else "automatic"
+        if authority == "runner"
+        else "person"
+    )
+    store = auth_app.state.startup_inputs.conversations
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {
+            FEATURES_ENV_VAR: "saved_message_delivery,factory"
+            if authority == "orchestration"
+            else "saved_message_delivery,-factory"
+        }
+    )
+    store.set_labels(target["id"], {STARTUP_LABEL: "pending"})
+    monkeypatch.setattr(auth_app.state.startup_inputs, "deliver_pending", AsyncMock())
+    actor = auth_client.headers["X-Forwarded-Email"]
+    classes = ["person"] * (19 + over if expected == "person" else 20)
+    if expected != "person":
+        classes += ["agent"] * (49 + over)
+    seed_saved_inputs(
+        store,
+        target["id"],
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                stable_id=uuid4().hex,
+                created_by=actor,
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "Already waiting"}],
+                    user_authored=True,
+                    startup_options=StartupInputOptions(
+                        sender_class=sender, user_authored=sender == "person"
+                    ),
+                ),
+            )
+            for sender in classes
+        ],
+    )
+    body = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "Keep this draft"}]},
+    }
+    headers = {RUNNER_TUNNEL_TOKEN_HEADER: "", ORCHESTRATION_SOURCE_HEADER: ""}
+    if authority == "current_run":
+        journal = open_store(store)
+        assert journal is not None
+        body["workflow_run_id"] = journal.append(
+            target["id"],
+            "plan",
+            {"name": "Review", "steps": [{"id": "review", "name": "Review"}]},
+            idempotency_key="queue-authority-plan",
+        ).entry.id
+    elif authority == "bogus_tunnel":
+        headers[RUNNER_TUNNEL_TOKEN_HEADER] = "bogus-queue-token"
+    elif authority == "bare_source":
+        headers[ORCHESTRATION_SOURCE_HEADER] = source["id"]
+    elif authority == "runner":
+        token = "queue-runner-authority"
+        assert store.set_runner_id(target["id"], token_bound_runner_id(token))
+        headers[RUNNER_TUNNEL_TOKEN_HEADER] = token
+    else:
+        headers = {
+            RUNNER_TUNNEL_TOKEN_HEADER: auth_client.headers[RUNNER_TUNNEL_TOKEN_HEADER],
+            ORCHESTRATION_SOURCE_HEADER: source["id"],
+        }
+    before = store.list_pending_inputs(target["id"])
+    response = await auth_client.post(
+        f"/v1/sessions/{target['id']}/events", headers=headers, json=body
+    )
+    after = store.list_pending_inputs(target["id"])
+    refused = over and expected != "automatic"
+    assert response.status_code == (409 if refused else 202), response.text
+    if refused:
+        assert after == before
+        assert f"{20 if expected == 'person' else 50} messages from" in response.text
+    else:
+        assert len(after) == len(before) + 1
+        assert after[-1].data.startup_options.sender_class == expected
+        assert after[-1].data.startup_options.user_authored == (expected == "person")
+    assert pending_inputs.snapshot_for(target["id"]) == []
+    assert not captured.get("posts")
+
+
 @pytest.mark.parametrize("busy", [False, True], ids=["idle", "busy"])
 @pytest.mark.parametrize("workflow_label", [False, True], ids=["plain", "workflow-label"])
 async def test_saved_peer_backlog_refuses_the_fifty_first_message(
@@ -1041,6 +1150,7 @@ async def test_saved_peer_backlog_refuses_the_fifty_first_message(
     monkeypatch.setattr(auth_app.state.startup_inputs, "deliver_pending", AsyncMock())
     assert (await _send(auth_client, source, target))["queued"] is True
     [first] = store.list_pending_inputs(target["id"])
+    assert first.data.startup_options.sender_class == "agent"
     seed_saved_inputs(
         store,
         target["id"],

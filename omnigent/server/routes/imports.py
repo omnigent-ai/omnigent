@@ -54,6 +54,7 @@ from omnigent.server.routes._host_launch import (
     resolve_host_owner,
 )
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
+from omnigent.server.routes._sessions.helpers import _without_client_sender_class
 from omnigent.server.routes.host_tunnel import LazyImportSessionPayload, host_ping_interval_s
 from omnigent.server.schemas import SessionCreateRequest
 from omnigent.session_import import (
@@ -169,7 +170,7 @@ class ImportItemInput(BaseModel):
     def to_item(self) -> NewConversationItem:
         """Validate the type-specific payload and return a new item entity."""
         try:
-            data = parse_item_data(self.type, self.data)
+            data = parse_item_data(self.type, _without_client_sender_class(self.data))
             return NewConversationItem(type=self.type, response_id=self.response_id, data=data)
         except (TypeError, ValueError) as exc:
             raise OmnigentError(
