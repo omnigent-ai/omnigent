@@ -2016,7 +2016,8 @@ export function FactoryTicketBoard({
     queryFn: ({ signal }) =>
       getTicketCounts(projectId, "kind", [actions.kind ?? ""], signal, actions),
     enabled: actions.kind !== undefined,
-    gcTime: 0,
+    // Kept counts show at once when the board comes back, then refresh.
+    staleTime: 0,
     retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   useReportRefusal(kindCounts.error, onKindRefused, "kind");
@@ -2030,7 +2031,7 @@ export function FactoryTicketBoard({
         actionFiltersSupported && searchTerm ? searchTerm : undefined,
         signal,
       ),
-    gcTime: 0,
+    staleTime: 0,
   });
   const stageCounts =
     actions.kind === undefined
@@ -2518,7 +2519,6 @@ const TicketLane = memo(function TicketLane({
     [projectId, viewerId, stage.id],
   );
   // Keep the small marker snapshots through view switches, with normal inactive retention.
-  // Ticket pages still expire immediately so their cursors and cards always restart.
   useQuery<TicketReadPages>({ queryKey: readKey, queryFn: skipToken });
   const seenKey = useMemo(
     () => factoryKeys.boardSeenAcknowledgements(projectId, viewerId),
@@ -2636,9 +2636,27 @@ const TicketLane = memo(function TicketLane({
       unregister();
     };
   }, [queryClient, projectId, stage.id, readKey, seenKey, laneKey, laneKeyText]);
+  // A lane shown or opened again keeps only its cached first page, which refreshes at once;
+  // later pages load again on scroll, with cursors from that fresh page.
+  const restored = useRef<{ key: string | null; updatedAt?: number }>({ key: null });
+  const restoreKey = collapsed ? null : laneKeyText;
+  if (restored.current.key !== restoreKey) {
+    const cached = queryClient.getQueryState<InfiniteData<LanePage>>(laneKey);
+    restored.current = {
+      key: restoreKey,
+      updatedAt: cached?.data ? cached.dataUpdatedAt : undefined,
+    };
+    if (restoreKey !== null && cached?.data && cached.data.pages.length > 1) {
+      queryClient.setQueryData<InfiniteData<LanePage>>(
+        laneKey,
+        { pages: cached.data.pages.slice(0, 1), pageParams: cached.data.pageParams.slice(0, 1) },
+        { updatedAt: cached.dataUpdatedAt },
+      );
+    }
+  }
   const lane = useInfiniteQuery({
     queryKey: laneKey,
-    gcTime: 0,
+    staleTime: 0,
     queryFn: async ({ pageParam, signal }): Promise<LanePage> => {
       // Both read the same page of the stage, so each card gets its read marker.
       const cursorKey = JSON.stringify(pageParam);
@@ -2681,6 +2699,8 @@ const TicketLane = memo(function TicketLane({
         }),
   });
   useReportRefusal(actions.kind !== undefined ? lane.error : null, onKindRefused, "kind");
+  // Cards can sit in their old lanes until the first refresh after a restore lands.
+  const refreshing = lane.isRefetching && lane.dataUpdatedAt === restored.current.updatedAt;
   const pages = lane.data?.pages;
   const tickets = useMemo(() => pages?.flatMap((page) => page.tickets) ?? [], [pages]);
   const unread = useMemo(() => pages?.flatMap((page) => page.unread) ?? [], [pages]);
@@ -2728,6 +2748,7 @@ const TicketLane = memo(function TicketLane({
       inTab={inTab}
       scrollKey={scrollPaused ? null : JSON.stringify(["factory-lane", projectId, stage.id])}
       scrollReady={lane.data !== undefined}
+      refreshing={refreshing}
       overlayClearance={overlayClearance}
     >
       {(scrollRoot) => (
@@ -2948,6 +2969,7 @@ function LaneShell({
   inTab = false,
   scrollKey = null,
   scrollReady = false,
+  refreshing = false,
   children,
   overlayClearance,
 }: {
@@ -2961,6 +2983,8 @@ function LaneShell({
   inTab?: boolean;
   scrollKey?: string | null;
   scrollReady?: boolean;
+  /** Its cards, shown from the cache, are refreshing. */
+  refreshing?: boolean;
   children: ReactNode | ((scrollRoot: RefObject<HTMLDivElement | null>) => ReactNode);
   overlayClearance?: string;
 }) {
@@ -3035,7 +3059,10 @@ function LaneShell({
         <div className="flex h-6 shrink-0 items-center gap-1 mb-3">
           <h2 className="flex min-w-0 flex-1 items-center justify-between gap-2 text-sm font-medium text-muted-foreground">
             <StageBadge stage={stage} showInstructions className="h-6 rounded-md px-2.5" />
-            {countLabel !== undefined && <span className="tabular-nums">{countLabel}</span>}
+            <span className="flex items-center gap-1.5 tabular-nums">
+              {refreshing && <Spinner className="size-3" aria-label={`Refreshing ${stage.name}`} />}
+              {countLabel}
+            </span>
           </h2>
           {onFold && (
             <Button
@@ -3071,6 +3098,12 @@ function LaneShell({
         className="-mx-2 flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-2"
         style={{ paddingBottom: overlayClearance }}
       >
+        {inTab && refreshing && (
+          <Spinner
+            className="mx-auto mb-2 size-3 shrink-0 text-muted-foreground"
+            aria-label={`Refreshing ${stage.name}`}
+          />
+        )}
         {typeof children === "function" ? children(scrollRef) : children}
       </div>
     </section>
