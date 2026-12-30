@@ -155,8 +155,15 @@ async def _create(client: httpx.AsyncClient, project_id: str, name: str, **body:
     return created.json()["id"]
 
 
-@pytest.mark.parametrize("lead", [False, True], ids=["role", "lead"])
-@pytest.mark.parametrize("ended", ["archived", "closed", "legacy-closed", "deleted"])
+@pytest.mark.parametrize(
+    "ended,lead",
+    [
+        pytest.param(ended, lead, id=f"{ended}-{'lead' if lead else 'role'}")
+        for ended in ("archived", "closed", "legacy-closed", "deleted")
+        for lead in (False, True)
+    ]
+    + [pytest.param("unarchived", False, id="unarchived-role")],
+)
 async def test_listing_clears_stale_role_sessions_and_keeps_router_events(
     board: Any, db_uri: str, ended: str, lead: bool
 ) -> None:
@@ -183,7 +190,9 @@ async def test_listing_clears_stale_role_sessions_and_keeps_router_events(
         old_id
     )
 
-    if ended == "archived":
+    if lead and ended != "deleted":
+        conversations.set_labels(old_id, {FACTORY_STOPPED_BY_LABEL_KEY: ALICE})
+    if ended in ("archived", "unarchived"):
         conversations.update_conversation(old_id, archived=True)
     elif ended == "closed":
         conversations.set_labels(old_id, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
@@ -192,10 +201,16 @@ async def test_listing_clears_stale_role_sessions_and_keeps_router_events(
     else:
         assert await conversations.delete_conversation(old_id)
     assert factory.identities.get_identity(project_id, role.id).active_session_id == old_id
-    listed = await client.get(_url(project_id), headers=AS_ALICE)
+    with recorded_statements(db_uri) as statements:
+        listed = await client.get(_url(project_id), headers=AS_ALICE)
     assert listed.status_code == 200, listed.text
-    assert {row["id"]: row for row in listed.json()["data"]}[role_id]["active_session_id"] is None
-    assert factory.identities.get_identity(project_id, role.id).active_session_id is None
+    row = {row["id"]: row for row in listed.json()["data"]}[role_id]
+    assert row["active_session_id"] is None
+    if lead and ended != "deleted":
+        assert row["session_stopped_by"] == ALICE
+    expected_id = None if ended == "deleted" else old_id
+    assert factory.identities.get_identity(project_id, role.id).active_session_id == expected_id
+    assert sum(is_write_statement(sql) for sql in statements) == int(ended == "deleted")
 
     delivered: list[str] = []
 
@@ -220,11 +235,21 @@ async def test_listing_clears_stale_role_sessions_and_keeps_router_events(
     assert factory.tickets.latest_event(project_id, ticket_id, "created").notification_state == (
         NOTIFICATION_DIGEST_PENDING
     )
-    assert factory.identities.get_identity(project_id, role.id).active_session_id is None
+    assert factory.identities.get_identity(project_id, role.id).active_session_id == expected_id
 
-    new_id = _agent_in(db_uri, project_id)[ORCHESTRATION_SOURCE_HEADER]
-    conversations.set_labels(new_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
-    assert factory.identities.set_active_session(project_id, role.id, new_id, expected=None)
+    if ended == "unarchived":
+        restored = await client.patch(
+            f"/v1/sessions/{old_id}", json={"archived": False}, headers=AS_ALICE
+        )
+        assert restored.status_code == 200, restored.text
+        assert factory.identities.get_identity(project_id, role.id).active_session_id == old_id
+        new_id = old_id
+    else:
+        new_id = _agent_in(db_uri, project_id)[ORCHESTRATION_SOURCE_HEADER]
+        conversations.set_labels(new_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+        assert factory.identities.set_active_session(
+            project_id, role.id, new_id, expected=expected_id
+        )
     now += notifications.RETRY_SECONDS
     await worker.run_pass()
     assert delivered == [new_id]
@@ -244,13 +269,13 @@ async def test_listing_cannot_clear_a_concurrent_role_relaunch(
         if lead
         else factory.identities.create_identity(project_id, actor_user_id=ALICE, name="Builder")
     )
-    conversations = factory.conversation_store
+    conversations = SqlAlchemyConversationStore(db_uri)
     old_id, new_id = [_agent_in(db_uri, project_id)[ORCHESTRATION_SOURCE_HEADER] for _ in range(2)]
     for session_id in (old_id, new_id):
         conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
-    conversations.set_labels(old_id, {FACTORY_STOPPED_BY_LABEL_KEY: ALICE})
-    conversations.update_conversation(old_id, archived=True)
     assert factory.identities.set_active_session(project_id, role.id, old_id)
+    assert await conversations.delete_conversation(old_id)
+    assert factory.identities.get_identity(project_id, role.id).active_session_id == old_id
     release = factory.identities.release_active_session
     released = []
 
@@ -266,9 +291,6 @@ async def test_listing_cannot_clear_a_concurrent_role_relaunch(
     assert listed.status_code == 200, listed.text
     assert released == [False]
     assert factory.identities.get_identity(project_id, role.id).active_session_id == new_id
-    if lead:
-        row = next(row for row in listed.json()["data"] if row["is_lead"])
-        assert row["session_stopped_by"] == ALICE
 
 
 async def test_roster_sessions_are_opt_in_readable_and_batched(
@@ -332,9 +354,6 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
     starting_session = bind(starting.id)
     conversations.set_labels(starting_session, {PROJECT_IDENTITY_PENDING_LABEL_KEY: "1"})
 
-    # Reconcile the closed row before measuring clean board polls.
-    assert (await client.get(url, headers=AS_ALICE)).status_code == 200
-    assert identities.get_identity(project_id, closed.id).active_session_id is None
     extra_counts = []
     poll_counts = []
     for roster_size in (0, 4):
@@ -390,6 +409,9 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
             assert rows[LEAD]["active_session"]["blocked_on"] is None
             assert rows[foreign.id]["active_session"] is None
             assert rows[closed.id]["active_session"] is None
+            assert (
+                identities.get_identity(project_id, closed.id).active_session_id == closed_session
+            )
             for identity, session_id in ((idle, idle_session), (busy, busy_session)):
                 assert rows[identity.id]["active_session_id"] == session_id
                 assert identities.get_identity(project_id, identity.id).active_session_id == (
@@ -1597,6 +1619,30 @@ async def test_identity_start_inherits_project_launch_defaults(
     assert inherited.git.branch_name.startswith("worktree-")
     assert len(bytes.fromhex(inherited.git.branch_name.removeprefix("worktree-"))) == 6
     assert (inherited.model_override, inherited.reasoning_effort) == ("identity-model", "high")
+
+    conversations = app.state.factory.conversation_store
+    for ended in ("archived", "closed"):
+        previous_id = app.state.factory.identities.get_identity(
+            project_id, identity_id
+        ).active_session_id
+        if ended == "archived":
+            conversations.update_conversation(previous_id, archived=True)
+        else:
+            conversations.set_labels(previous_id, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+        assert (
+            app.state.factory.identities.get_identity(project_id, identity_id).active_session_id
+            == previous_id
+        )
+        relaunched = await client.post(
+            _url(project_id, f"/{identity_id}/session"), headers=AS_ALICE
+        )
+        assert relaunched.status_code == 200, relaunched.text
+        replacement_id = relaunched.json()["session_id"]
+        assert relaunched.json()["created"] is True and replacement_id != previous_id
+        assert (
+            app.state.factory.identities.get_identity(project_id, identity_id).active_session_id
+            == replacement_id
+        )
 
     # The create fake persists a different id, so release its claim before checking defaults.
     assert app.state.factory.identities.set_active_session(project_id, identity_id, None)

@@ -325,13 +325,14 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                     or session.archived
                     or is_session_closed(session.labels, session.title, conversation_id=session.id)
                 )
-                if stopped:
+                if session is None:
                     await asyncio.to_thread(
                         factory.identities.release_active_session,
                         caller.project.id,
                         item["id"],
                         active_id,
                     )
+                if stopped:
                     item["active_session_id"] = None
                 if (
                     item["is_lead"]
