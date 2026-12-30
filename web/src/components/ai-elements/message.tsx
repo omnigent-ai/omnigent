@@ -1,6 +1,6 @@
 "use client";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { ButtonGroup, ButtonGroupText } from "@/components/ui/button-group";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { copyText } from "@/lib/clipboard";
@@ -13,7 +13,16 @@ import type { Comment } from "@/hooks/useComments";
 import { useMarkFullscreenOverlayOpen } from "@/hooks/useMarkFullscreenOverlayOpen";
 import { LOCAL_REVIEW_COMMENT_LANGUAGE, parseLocalReviewComment } from "@/lib/localReviewComments";
 import type { UIMessage } from "ai";
-import { ChevronLeftIcon, ChevronRightIcon, PlayIcon, XIcon } from "lucide-react";
+import {
+  CheckIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  CopyIcon,
+  DownloadIcon,
+  MaximizeIcon,
+  PlayIcon,
+  WrapTextIcon,
+} from "lucide-react";
 import type { ComponentProps, HTMLAttributes, ReactElement, ReactNode } from "react";
 import {
   cloneElement,
@@ -54,14 +63,14 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { MarkdownErrorBoundary } from "./MarkdownErrorBoundary";
 import { mermaidOptionsForTheme } from "./MermaidError";
-import { FullscreenIcon, isMermaidPre, MermaidBlock, MERMAID_NO_FULLSCREEN } from "./MermaidBlock";
+import { isMermaidPre, MermaidBlock, MERMAID_NO_FULLSCREEN } from "./MermaidBlock";
 
 import {
   CHAT_LINK_SAFETY,
   FILE_LINK_STREAMDOWN_REHYPE_PLUGINS,
   GITHUB_ATTACHMENT_STREAMDOWN_REHYPE_PLUGINS,
   SECURE_STREAMDOWN_REHYPE_PLUGINS,
-  STREAMDOWN_PLUGINS,
+  useStreamdownPlugins,
   WORKSPACE_IMAGE_STREAMDOWN_REHYPE_PLUGINS,
 } from "./streamdown-security";
 
@@ -455,38 +464,14 @@ function extractCodeText(children: ReactNode): string {
   return "";
 }
 
-// Streamdown ships its own 16px icon set (filled, even-odd fill rule) rather
-// than lucide, so the copy/wrap buttons we overlay on a code block header use
-// the same glyphs as Streamdown's native buttons (e.g. copy/download in a
-// table) instead of lucide look-alikes that render at a different weight. The
-// copy and check paths are reproduced from Streamdown 2.5; Streamdown has no
-// wrap-text icon of its own, so that glyph is drawn to match its style (a
-// 16-viewBox stroke, as Streamdown uses for its own stroked icons). They render
-// through our shared Button, whose `button-standard-icons` rule normalizes them
-// to the standard icon box — the size of Streamdown's own table copy button.
-type CodeHeaderIconProps = ComponentProps<"svg">;
-
-const CodeCopyIcon = (props: CodeHeaderIconProps) => (
-  <svg fill="none" height={16} viewBox="0 0 16 16" width={16} {...props}>
-    <path
-      clipRule="evenodd"
-      d="M2.75 0.5C1.7835 0.5 1 1.2835 1 2.25V9.75C1 10.7165 1.7835 11.5 2.75 11.5H3.75H4.5V10H3.75H2.75C2.61193 10 2.5 9.88807 2.5 9.75V2.25C2.5 2.11193 2.61193 2 2.75 2H8.25C8.38807 2 8.5 2.11193 8.5 2.25V3H10V2.25C10 1.2835 9.2165 0.5 8.25 0.5H2.75ZM7.75 4.5C6.7835 4.5 6 5.2835 6 6.25V13.75C6 14.7165 6.7835 15.5 7.75 15.5H13.25C14.2165 15.5 15 14.7165 15 13.75V6.25C15 5.2835 14.2165 4.5 13.25 4.5H7.75ZM7.5 6.25C7.5 6.11193 7.61193 6 7.75 6H13.25C13.3881 6 13.5 6.11193 13.5 6.25V13.75C13.5 13.8881 13.3881 14 13.25 14H7.75C7.61193 14 7.5 13.8881 7.5 13.75V6.25Z"
-      fill="currentColor"
-      fillRule="evenodd"
-    />
-  </svg>
-);
-
-const CodeCheckIcon = (props: CodeHeaderIconProps) => (
-  <svg fill="none" height={16} viewBox="0 0 16 16" width={16} {...props}>
-    <path
-      clipRule="evenodd"
-      d="M15.5607 3.99999L15.0303 4.53032L6.23744 13.3232C5.55403 14.0066 4.44599 14.0066 3.76257 13.3232L4.2929 12.7929L3.76257 13.3232L0.969676 10.5303L0.439346 9.99999L1.50001 8.93933L2.03034 9.46966L4.82323 12.2626C4.92086 12.3602 5.07915 12.3602 5.17678 12.2626L13.9697 3.46966L14.5 2.93933L15.5607 3.99999Z"
-      fill="currentColor"
-      fillRule="evenodd"
-    />
-  </svg>
-);
+// Streamdown owns the export buttons and their menus. Its className prop styles the trigger.
+const markdownAction = {
+  variant: "ghost",
+  size: "icon-xs",
+  className: "text-muted-foreground",
+} as const;
+const exportButtonClass = buttonVariants(markdownAction);
+const markdownIcons = { CheckIcon, CopyIcon, DownloadIcon };
 
 function tableControlEnabled(
   controls: ControlsConfig,
@@ -519,6 +504,13 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [closeFullscreen, fullscreen]);
 
+  const exportButtons = (
+    <>
+      {showCopy && <TableCopyDropdown className={exportButtonClass} />}
+      {showDownload && <TableDownloadDropdown className={exportButtonClass} />}
+    </>
+  );
+
   const fullscreenOverlay = fullscreen
     ? createPortal(
         <div
@@ -537,16 +529,16 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
             role="presentation"
           >
             <div className="flex items-center justify-end gap-1 p-4">
-              {showCopy && <TableCopyDropdown />}
-              {showDownload && <TableDownloadDropdown />}
-              <button
-                className="cursor-pointer rounded-md p-1 text-muted-foreground transition-all hover:bg-muted hover:text-foreground"
+              {exportButtons}
+              <Button
+                {...markdownAction}
+                aria-label="Exit fullscreen"
                 onClick={closeFullscreen}
                 title="Exit fullscreen"
                 type="button"
               >
-                <XIcon size={20} />
-              </button>
+                <MaximizeIcon aria-hidden="true" />
+              </Button>
             </div>
             <div className="flex-1 overflow-auto p-4 pt-0 [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10">
               <table
@@ -563,28 +555,8 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
     : null;
 
   return (
-    <div
-      className="my-4 flex flex-col gap-2 rounded-lg border border-border bg-sidebar p-2"
-      data-streamdown="table-wrapper"
-    >
-      {showControls && (
-        <div className="flex items-center justify-end gap-1">
-          {showCopy && <TableCopyDropdown />}
-          {showDownload && <TableDownloadDropdown />}
-          {showFullscreen && (
-            <button
-              className="cursor-pointer p-1 text-muted-foreground transition-all hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-              disabled={isAnimating}
-              onClick={() => setFullscreen(true)}
-              title="View fullscreen"
-              type="button"
-            >
-              <FullscreenIcon />
-            </button>
-          )}
-        </div>
-      )}
-      <div className="border-collapse overflow-x-auto overflow-y-auto rounded-md border border-border bg-background">
+    <div className="my-4 flex flex-col" data-streamdown="table-wrapper">
+      <div className="overflow-auto rounded-xl border border-border bg-background">
         <table
           className={cn("w-full divide-y divide-border", className)}
           data-streamdown="table"
@@ -593,30 +565,27 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
           {children}
         </table>
       </div>
+      {showControls && (
+        <div className="chat-table-actions flex min-h-10 items-center justify-end gap-1 px-2 py-1">
+          {exportButtons}
+          {showFullscreen && (
+            <Button
+              {...markdownAction}
+              aria-label="View fullscreen"
+              disabled={isAnimating}
+              onClick={() => setFullscreen(true)}
+              title="View fullscreen"
+              type="button"
+            >
+              <MaximizeIcon aria-hidden="true" />
+            </Button>
+          )}
+        </div>
+      )}
       {fullscreenOverlay}
     </div>
   );
 }
-
-const CodeWrapTextIcon = (props: CodeHeaderIconProps) => (
-  <svg fill="none" height={16} viewBox="0 0 16 16" width={16} {...props}>
-    <g stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.75}>
-      <path d="M2 4H14" />
-      <path d="M2 8H11A2 2 0 1 1 11 12H8.5" />
-      <path d="M10 10.5 8.5 12 10 13.5" />
-      <path d="M2 12H5.5" />
-    </g>
-  </svg>
-);
-
-// Shared visual style for the buttons in a chat code block header (copy, wrap
-// toggle). Keeps the frosted resting look that matches Streamdown's own button
-// pill, but pins the hover background to that same frosted fill so the ghost
-// variant's grey hover box never appears — on hover only the icon brightens,
-// exactly like Streamdown's built-in buttons (e.g. download). Positioning lives
-// on the container in ChatCodeBlockPre, so the buttons stay layout-agnostic.
-const CODE_BLOCK_OVERLAY_BUTTON_CLASS =
-  "size-6 bg-sidebar/80 text-muted-foreground hover:bg-sidebar/80 hover:text-foreground dark:hover:bg-sidebar/80 supports-[backdrop-filter]:bg-sidebar/70 supports-[backdrop-filter]:backdrop-blur";
 
 function ChatCodeBlockCopyButton({ getCode }: { getCode: () => string }) {
   const [isCopied, setIsCopied] = useState(false);
@@ -648,19 +617,17 @@ function ChatCodeBlockCopyButton({ getCode }: { getCode: () => string }) {
     [],
   );
 
-  const Icon = isCopied ? CodeCheckIcon : CodeCopyIcon;
+  const Icon = isCopied ? CheckIcon : CopyIcon;
 
   return (
     <Button
       aria-label="Copy Code"
-      className={CODE_BLOCK_OVERLAY_BUTTON_CLASS}
+      {...markdownAction}
       onClick={handleClick}
-      size="icon-sm"
       title="Copy Code"
       type="button"
-      variant="ghost"
     >
-      <Icon />
+      <Icon aria-hidden="true" />
     </Button>
   );
 }
@@ -672,14 +639,12 @@ function ChatCodeBlockWrapToggle({ wrap, onToggle }: { wrap: boolean; onToggle: 
       // aria-pressed carries the on/off state; the icon stays muted like the
       // sibling buttons rather than brightening to foreground when active.
       aria-pressed={wrap}
-      className={CODE_BLOCK_OVERLAY_BUTTON_CLASS}
+      {...markdownAction}
       onClick={onToggle}
-      size="icon-sm"
       title={wrap ? "Disable word wrap" : "Enable word wrap"}
       type="button"
-      variant="ghost"
     >
-      <CodeWrapTextIcon />
+      <WrapTextIcon aria-hidden="true" />
     </Button>
   );
 }
@@ -721,7 +686,19 @@ export function ChatCodeBlockPre({
     setShowsSource(true);
   }
   const hideSource = useCallback(() => setShowsSource(false), []);
-  const { lineNumbers } = useContext(StreamdownContext);
+  const streamdown = useContext(StreamdownContext);
+  const { lineNumbers } = streamdown;
+  // The chat toolbar supplies download. Keep the renderer and fence metadata intact.
+  const bodyContext = useMemo(
+    () => ({
+      ...streamdown,
+      controls: {
+        ...(typeof streamdown.controls === "object" ? streamdown.controls : {}),
+        code: false,
+      },
+    }),
+    [streamdown],
+  );
   const block = isValidElement(children)
     ? cloneElement(children, { "data-block": "true" } as Record<string, unknown>)
     : children;
@@ -731,29 +708,28 @@ export function ChatCodeBlockPre({
       className={cn(
         "chat-code-block relative",
         wrap && "chat-code-wrap",
-        showShellAction && "[&_[data-streamdown=code-block-header]]:pr-32",
+        showShellAction
+          ? "[&_[data-streamdown=code-block-header]]:pr-32"
+          : "[&_[data-streamdown=code-block-header]]:pr-24",
       )}
     >
-      {body}
-      {/* Match Streamdown's action-pill height and reserve its rightmost slot
-          for download. All controls stay anchored to the header. */}
-      <div className="absolute top-2 right-12 z-10 -mr-1.5 flex items-center gap-0.5 border-y border-transparent py-1">
+      <StreamdownContext.Provider value={bodyContext}>{body}</StreamdownContext.Provider>
+      <div className="absolute top-px right-2 z-10 flex h-10 items-center gap-1">
         <ChatCodeBlockWrapToggle onToggle={toggleCodeBlockWordWrap} wrap={wrap} />
         {showShellAction && (
           <Button
             aria-label="Run in a new shell"
-            className={CODE_BLOCK_OVERLAY_BUTTON_CLASS}
+            {...markdownAction}
             disabled={shellCommands.disabled || isStreaming || fenceOpen || !code.trim()}
             onClick={() => shellCommands.open(code, language)}
-            size="icon-sm"
             title="Run in a new shell"
             type="button"
-            variant="ghost"
           >
             <PlayIcon aria-hidden="true" />
           </Button>
         )}
         <ChatCodeBlockCopyButton getCode={getCode} />
+        <CodeBlockDownloadButton className={exportButtonClass} code={code} language={language} />
       </div>
     </div>
   );
@@ -796,9 +772,7 @@ export function ChatCodeBlockPre({
             language="mermaid"
             isIncomplete={fenceOpen}
             lineNumbers={lineNumbers}
-          >
-            <CodeBlockDownloadButton code={code} language="mermaid" />
-          </CodeBlock>,
+          />,
         )}
       {!fenceOpen && (
         <MermaidBlock
@@ -828,6 +802,7 @@ export const MessageResponse = memo(
     ...props
   }: MessageResponseProps) => {
     const themeMode = useResolvedThemeMode();
+    const streamdownPlugins = useStreamdownPlugins(props.children);
     const serverInfo = useServerInfo();
     const renderCharts = allowCharts && isFeatureEnabled(serverInfo, "vega_lite_charts");
     const shellCommands = useContext(ShellCommandContext);
@@ -897,12 +872,13 @@ export const MessageResponse = memo(
                     isStreaming && "message-markdown-streaming",
                     className,
                   )}
-                  plugins={STREAMDOWN_PLUGINS}
+                  plugins={streamdownPlugins}
                   // Let links open on a plain click (and cmd/ctrl-click in a new tab)
                   // instead of Streamdown's default "Open external link?" modal.
                   linkSafety={CHAT_LINK_SAFETY}
                   // Close unfinished emphasis only while text grows; a lone "__" in finished text stays as written.
                   parseIncompleteMarkdown={isStreaming}
+                  icons={markdownIcons}
                   {...props}
                   BlockComponent={StreamingTextBlock}
                   components={messageComponents}

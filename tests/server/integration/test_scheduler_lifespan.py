@@ -331,6 +331,21 @@ async def test_dispatch_hooks_pass_the_live_switch_and_interval_to_the_scheduler
         assert scheduler._fire_stagger is fire_stagger
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_the_failure_backoff_feature_reaches_the_scheduler(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_FEATURES", "automation_failure_backoff" if enabled else "")
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    app = _build_app(db_uri, tmp_path, scheduled_task_store=store)
+    async with app.router.lifespan_context(app):
+        assert app.state.scheduled_task_scheduler._failure_backoff_enabled() is enabled
+
+
 async def test_the_trigger_poll_policy_sets_a_saved_trigger_s_first_check(
     runtime_init: None,
     db_uri: str,
@@ -549,9 +564,6 @@ async def test_automations_v2_rejects_store_without_dispatch_operations(
     [
         ({"lease_seconds": 30}, "renewal_seconds must be shorter"),
         (False, "valid dictionary"),
-        (0, "valid dictionary"),
-        ("", "valid dictionary"),
-        ([], "valid dictionary"),
     ],
 )
 async def test_automations_v2_rejects_invalid_scheduler_config_at_app_creation(

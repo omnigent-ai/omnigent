@@ -10,12 +10,14 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { setOmnigentHostConfig } from "@/lib/host";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
 import type { SessionFilter } from "@/lib/sessionFilterPreferences";
 import {
   clearRecentlyCreated,
   markRecentlyCreated,
   PINNED_LABEL_KEY,
+  recentlyCreatedSessions,
 } from "@/lib/sessionListCache";
 import { sessionRowsPage, type ScopeCacheData } from "@/lib/sidebarData";
 import type { Session } from "@/lib/types";
@@ -126,6 +128,7 @@ beforeEach(() => {
 afterEach(() => {
   localStorage.clear();
   clearRecentlyCreated();
+  setOmnigentHostConfig({});
   vi.restoreAllMocks();
   cleanup();
   client.clear();
@@ -695,6 +698,56 @@ it("keeps Custom on its base's caches and saves cutoff-second arrivals through s
     "arrival",
     "mine",
   ]);
+});
+
+it("saves a cutoff-second arrival at the top with the keep-alive window off", async () => {
+  setOmnigentHostConfig({ sidebarCacheTtlSeconds: 0 });
+  groupingUi = true;
+  const { result } = renderHook(useSidebarData, { wrapper });
+  await waitFor(() => expect(result.current.mine.isSuccess).toBe(true));
+  const custom = { base: "updated", since: 100, ids: ["mine"] } as const;
+  act(() => result.current.updateView({ ordering: "custom", custom }));
+
+  // The row isn't kept in list fetches, but this tab still knows it is new.
+  const arrival = { ...row("arrival"), created_at: 100 };
+  markRecentlyCreated(arrival);
+  expect(recentlyCreatedSessions.has("arrival")).toBe(false);
+  act(() =>
+    client.setQueryData<ScopeCacheData>(["conversations", "", false, null, "mine"], (data) => ({
+      ...data!,
+      pages: [sessionRowsPage([arrival, { ...row("history"), created_at: 100 }, row("mine")])],
+    })),
+  );
+  await waitFor(() => expect(result.current.view.custom?.ids).toEqual(["arrival", "mine"]));
+  expect(result.current.loadedRows.map((r) => r.id)).toContain("history");
+});
+
+it("saves an arrival marked again at a longer window, after its first mark's deadline", async () => {
+  setOmnigentHostConfig({ sidebarCacheTtlSeconds: 0 });
+  groupingUi = true;
+  const { result } = renderHook(useSidebarData, { wrapper });
+  await waitFor(() => expect(result.current.mine.isSuccess).toBe(true));
+  const custom = { base: "updated", since: 100, ids: ["mine"] } as const;
+  act(() => result.current.updateView({ ordering: "custom", custom }));
+  act(() => result.current.updateView({ ordering: "updated" }));
+
+  // With Custom off, the arrival is marked at 0, then again once the window is 300.
+  const arrival = { ...row("arrival"), created_at: 100 };
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  markRecentlyCreated(arrival);
+  vi.advanceTimersByTime(30_000);
+  setOmnigentHostConfig({ sidebarCacheTtlSeconds: 300 });
+  markRecentlyCreated(arrival);
+  vi.advanceTimersByTime(31_000);
+  vi.useRealTimers();
+  act(() =>
+    client.setQueryData<ScopeCacheData>(["conversations", "", false, null, "mine"], (data) => ({
+      ...data!,
+      pages: [sessionRowsPage([arrival, row("mine")])],
+    })),
+  );
+  act(() => result.current.updateView({ ordering: "custom" }));
+  await waitFor(() => expect(result.current.view.custom?.ids).toEqual(["arrival", "mine"]));
 });
 
 it("lists every loaded Shared row on All only while Shared with me is its own section", async () => {

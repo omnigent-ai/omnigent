@@ -14,6 +14,7 @@ from typing import Any
 
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation, ResolvedAccess
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryCaller
 from omnigent.factory.asks import needs_human, open_ask
 from omnigent.factory.assignees import identity_assignee
@@ -374,8 +375,14 @@ def enrich_ticket_page(
     caller: FactoryCaller,
     access: FactoryAccess,
     page: dict[str, Any],
+    *,
+    stalled_only: bool = False,
 ) -> dict[str, Any]:
-    """Add recorded waits and independent agent rows without inferring progress."""
+    """Enrich one candidate page, optionally keeping only unheld cards past their deadline.
+
+    A regular listing can omit status on a read failure. A stall scan must distinguish
+    that failure from a successful page with no matches.
+    """
     rows = page["data"]
     if not rows:
         return page
@@ -393,10 +400,18 @@ def enrich_ticket_page(
         named = _named_sessions(factory, caller, access, _candidates(links))
     except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
         _logger.warning("Could not read ticket card agent status (%s)", type(exc).__name__)
+        if stalled_only:
+            raise OmnigentError(
+                "Ticket session status unavailable", code=ErrorCode.STORAGE_UNAVAILABLE
+            ) from None
     try:
         stalls = _stall_clocks(factory, caller, rows, totals)
     except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
         _logger.warning("Could not read ticket card stall clocks (%s)", type(exc).__name__)
+        if stalled_only:
+            raise OmnigentError(
+                "Ticket activity unavailable", code=ErrorCode.STORAGE_UNAVAILABLE
+            ) from None
         stalls = {}
     settings = factory_settings(caller.project.config)
     for row in rows:
@@ -439,4 +454,17 @@ def enrich_ticket_page(
             if _stall_claimable(row["id"], agents, totals, links, named.sessions)
             else None,
         }
+    if stalled_only:
+        # Keep the cursor of the scanned page even when none of its cards match.
+        page["data"] = [row for row in rows if _stalled(row["card_status"])]
     return page
+
+
+def _stalled(status: Mapping[str, Any]) -> bool:
+    """A prose wait can have an elapsed clock for reminders but still holds the work."""
+    clock = status["stall"]
+    return (
+        clock is not None
+        and status["wait"] is None
+        and status["observed_at"] - clock["idle_since"] >= clock["after_s"]
+    )
