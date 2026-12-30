@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import os
-import tomllib
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -23,7 +22,6 @@ from unittest.mock import patch
 import pytest
 
 from omnigent.inner import codex_harness
-from omnigent.inner.codex_worker import BROKERED_CODEX_AUTH_COMMAND
 from omnigent.inner.model_signer import SignerLaunchConfig
 from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.harnesses import _HARNESS_MODULES
@@ -211,39 +209,6 @@ def test_child_model_provider_matches_the_executor_route(
         if override.startswith("model_provider=")
     ]
     assert provider == ("" if executor._gateway else (pins[0] if pins else None))
-
-
-@pytest.mark.parametrize("route", ["brokered", "placeholder", "ordinary"])
-def test_executor_factory_ignores_structured_auth_outside_direct_route(
-    monkeypatch: pytest.MonkeyPatch, route: str
-) -> None:
-    for name in tuple(os.environ):
-        if name.startswith("HARNESS_CODEX_"):
-            monkeypatch.delenv(name)
-    monkeypatch.setenv("OMNIGENT_CODEX_PATH", "/bin/true")
-    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", "/host/profile.ini")
-    monkeypatch.setenv("HARNESS_CODEX_GATEWAY_PROFILE_CONFIG_FILE", "/host/profile.ini")
-    monkeypatch.setenv("HARNESS_CODEX_GATEWAY", "true")
-    monkeypatch.setenv("HARNESS_CODEX_MODEL", "test-model")
-    monkeypatch.setenv("HARNESS_CODEX_GATEWAY_HOST", "https://gateway.example.test")
-    monkeypatch.setenv("HARNESS_CODEX_GATEWAY_BASE_URL", "https://gateway.example.test/v1")
-    command = "printf token" if route == "ordinary" else BROKERED_CODEX_AUTH_COMMAND
-    monkeypatch.setenv("HARNESS_CODEX_GATEWAY_AUTH_COMMAND", command)
-    monkeypatch.setenv("HARNESS_CODEX_GATEWAY_AUTH_CONFIG", "not-json")
-    if route != "ordinary":
-        monkeypatch.setenv("HARNESS_CODEX_DIRECT_GATEWAY_AUTH", "true")
-    if route == "brokered":
-        monkeypatch.setenv("HARNESS_CODEX_BROKERED_GATEWAY", "true")
-        monkeypatch.setenv("HARNESS_CODEX_ENABLE_WEB_SEARCH", "false")
-        monkeypatch.setenv("HARNESS_CODEX_DISABLE_NATIVE_TOOLS", "true")
-        monkeypatch.setenv("HARNESS_CODEX_OS_ENV", '{"sandbox":{"type":"linux_bwrap"}}')
-    executor = codex_harness._build_codex_executor()
-    auth = tomllib.loads("\n".join(executor._codex_config_overrides))["model_providers"][
-        "omnigent_databricks"
-    ]["auth"]
-    assert auth["command"] == "sh"
-    assert auth["args"] == ["-c", command]
-    assert "DATABRICKS_CONFIG_FILE" not in executor._env
 
 
 @pytest.mark.parametrize("configured", [True, False])

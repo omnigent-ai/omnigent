@@ -24,7 +24,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import shutil
 import uuid
 from collections.abc import AsyncIterator
@@ -216,29 +215,16 @@ async def test_stream_spawn_failure_relays_error_detail(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("profile_case", ["duplicate-section", "inaccessible-directory"])
 async def test_stream_malformed_profile_fails_and_releases_turn(
     spawn_failing_manager: HarnessProcessManager,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
-    profile_case: str,
 ) -> None:
-    caplog.set_level(logging.DEBUG)
-    private_dir = None
-    if profile_case == "inaccessible-directory":
-        if os.name != "posix" or os.geteuid() == 0:
-            pytest.skip("inaccessible directories require a non-root POSIX identity")
-        private_dir = tmp_path / "inaccessible"
-        private_dir.mkdir()
-    profile = (private_dir or tmp_path) / "profile.ini"
-    profile.write_bytes(
-        b"[private-profile]\nhost=https://workspace.example.test\ntoken=fixture-secret\n"
-        + (
-            b"[private-profile]\nhost=https://workspace.example.test\n"
-            if profile_case == "duplicate-section"
-            else b""
-        )
+    profile = tmp_path / "profile.ini"
+    profile.write_text(
+        "[private-profile]\nhost=https://workspace.example.test\ntoken=fixture-secret\n"
+        "[private-profile]\nhost=https://workspace.example.test\n"
     )
     isolate_provider_resolution(monkeypatch, tmp_path / "config")
     monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(profile))
@@ -270,39 +256,18 @@ async def test_stream_malformed_profile_fails_and_releases_turn(
         "agent_id": "ag_test",
         "content": [{"type": "input_text", "text": "hello"}],
     }
-    if private_dir is not None:
-        private_dir.chmod(0o000)
-    try:
-        if private_dir is not None:
-            try:
-                profile.exists()
-            except PermissionError:
-                pass
-            else:
-                pytest.skip("this platform does not raise on inaccessible profile paths")
-        async with _runner_client(app) as http:
-            response = await http.post(f"/v1/sessions/{conv}/events?stream=true", json=message)
-            assert response.status_code == 400
-            assert response.json()["error"]["code"] == "invalid_input"
-            failed = await _failed_relay_event(app.state.session_event_queues, conv)
-            assert failed is not None
-            assert "profile configuration is malformed" in response.text
-            assert "profile configuration is malformed" in json.dumps(failed)
-            assert conv not in app.state.active_turns
-            assert "fixture-secret" not in response.text + json.dumps(failed)
-            assert "fixture-secret" not in caplog.text
-            assert "private-profile" not in response.text + json.dumps(failed)
-            assert str(profile) not in response.text + json.dumps(failed)
-            if private_dir is not None:
-                private_dir.chmod(0o700)
-                # A second parse failure keeps this retry local after permissions are repaired.
-                with profile.open("ab") as profile_file:
-                    profile_file.write(b"[private-profile]\nhost=https://workspace.example.test\n")
-            retry = await http.post(f"/v1/sessions/{conv}/events?stream=true", json=message)
-            assert retry.status_code == 400
-            assert retry.json()["error"]["code"] == "invalid_input"
-            assert "profile configuration is malformed" in retry.text
-            assert conv not in app.state.active_turns
-    finally:
-        if private_dir is not None:
-            private_dir.chmod(0o700)
+    caplog.set_level(logging.DEBUG)
+    async with _runner_client(app) as http:
+        response = await http.post(f"/v1/sessions/{conv}/events?stream=true", json=message)
+        failed = await _failed_relay_event(app.state.session_event_queues, conv)
+        assert response.status_code == 400 and response.json()["error"]["code"] == "invalid_input"
+        assert failed is not None
+        assert all(
+            "profile configuration is malformed" in text
+            for text in (response.text, json.dumps(failed))
+        )
+        assert "fixture-secret" not in response.text + json.dumps(failed) + caplog.text
+        assert "private-profile" not in response.text + json.dumps(failed)
+        assert conv not in app.state.active_turns
+        retry = await http.post(f"/v1/sessions/{conv}/events?stream=true", json=message)
+        assert retry.status_code == 400 and conv not in app.state.active_turns

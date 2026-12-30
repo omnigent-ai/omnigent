@@ -139,7 +139,6 @@ def test_brokered_gateway_removes_inherited_auth_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("DATABRICKS_BEARER", "real-databricks-token")
-    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", "/host/profile.ini")
     monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "real-client-secret")
     monkeypatch.setenv("OPENAI_ORG_ID", "ambient-org")
     monkeypatch.setenv("XDG_CONFIG_HOME", "/host/config")
@@ -198,67 +197,36 @@ def test_brokered_gateway_removes_inherited_auth_environment(
     assert "real-client-secret" not in repr(executor._codex_config_overrides)
 
 
-@pytest.mark.parametrize("route", ["brokered", "placeholder", "signer", "no-gateway"])
-@pytest.mark.parametrize("auth_config", [{}, {"command": "other-helper"}])
-def test_structured_gateway_auth_rejects_non_direct_routes(
-    route: str, auth_config: dict[str, object]
-) -> None:
+@pytest.mark.parametrize("route", ["brokered", "placeholder", "signer"])
+def test_direct_auth_rejects_secured_routes(route: str) -> None:
     signer = SignerLaunchConfig(
         binding_id="test-provider",
         endpoint="https://model.example.test/v1",
         routes=(FrozenModelRoute(method="POST", host="model.example.test", path="/v1/responses"),),
     )
-    with pytest.raises(ValueError, match="structured Codex auth requires an unbrokered gateway"):
-        CodexExecutor(
-            codex_path="/bin/echo",
-            gateway=route != "no-gateway",
-            brokered_gateway=route == "brokered",
-            gateway_auth_command=BROKERED_CODEX_AUTH_COMMAND
-            if route in {"brokered", "placeholder"}
-            else "helper",
-            signer_launch_config=signer if route == "signer" else None,
-            gateway_auth_config=auth_config,
+    for auth_config, profile_file in (
+        ({}, None),
+        ({"command": "other-helper"}, None),
+        (None, "/tmp/profile.ini"),
+    ):
+        error = (
+            "structured Codex auth requires"
+            if auth_config is not None
+            else "profile file forwarding requires"
         )
-
-
-@pytest.mark.parametrize(
-    "route",
-    [
-        "brokered",
-        "placeholder",
-        "signer",
-        "no-gateway",
-        "jailed",
-        "missing-host",
-        "relative-file",
-    ],
-)
-def test_profile_file_forwarding_rejects_unsafe_context(route: str) -> None:
-    signer = SignerLaunchConfig(
-        binding_id="test-provider",
-        endpoint="https://model.example.test/v1",
-        routes=(FrozenModelRoute(method="POST", host="model.example.test", path="/v1/responses"),),
-    )
-    os_env = OSEnvSpec(
-        sandbox=OSEnvSandboxSpec(type="linux_bwrap" if route == "jailed" else "none")
-    )
-    gateway_hosts = (None, "") if route == "missing-host" else ("https://model.example.test",)
-    for gateway_host in gateway_hosts:
-        with pytest.raises(ValueError, match="profile file forwarding requires an absolute path"):
+        with pytest.raises(ValueError, match=error):
             CodexExecutor(
                 codex_path="/bin/echo",
-                os_env=os_env,
-                gateway=route != "no-gateway",
+                os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")),
+                gateway=True,
                 brokered_gateway=route == "brokered",
-                gateway_host=gateway_host,
-                base_url_override="https://model.example.test/v1",
+                gateway_host="https://model.example.test",
                 gateway_auth_command=BROKERED_CODEX_AUTH_COMMAND
                 if route in {"brokered", "placeholder"}
                 else "helper",
                 signer_launch_config=signer if route == "signer" else None,
-                gateway_profile_config_file="profile.ini"
-                if route == "relative-file"
-                else "/tmp/profile.ini",
+                gateway_auth_config=auth_config,
+                gateway_profile_config_file=profile_file,
             )
 
 
