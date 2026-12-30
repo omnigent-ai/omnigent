@@ -1,8 +1,9 @@
 """Guard Home linking permissions and Space eligibility against real stores, without a server."""
 
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -270,3 +271,168 @@ def test_a_failed_grant_read_refuses(
     finally:
         sa.event.remove(engine, "before_cursor_execute", fail_grant_reads)
     assert _linked(runtime, project_id) is None
+
+
+def test_home_space_link_unlink_and_replace_record_metrics_and_audit(
+    db_uri: str,
+    runtime: FactoryRuntime,
+    spaces: LocalSpaceStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent import debug_logging as dl
+    from tests._helpers.otlp import capture_otel_counters
+
+    def run_with_bag(fn: Callable[[], Any]) -> dict[str, str]:
+        bag: dict[str, str] = {}
+        token = dl._audit_attrs_var.set(bag)
+        try:
+            fn()
+            return dict(bag)
+        finally:
+            dl._audit_attrs_var.reset(token)
+
+    with capture_otel_counters(monkeypatch) as counts:
+
+        def link_counts() -> dict[tuple[tuple[str, str], ...], int]:
+            return counts("omnigent.spaces.link.changes")
+
+        project_id = _project(db_uri, OWNER)
+        first, second, third = (
+            published_space(spaces, name, owner=OWNER) for name in ("one", "two", "three")
+        )
+        settings = SqlAlchemyFactorySettingsStore(db_uri)
+
+        # Suggestion is not a link and emits neither link audit attrs nor counter increments.
+        project = runtime.project(project_id)
+        assert project is not None
+        suggest_caller = FactoryCaller(
+            user_id=OWNER, project=project, level=LEVEL_MANAGE, source_session_id=uuid.uuid4().hex
+        )
+        bag = run_with_bag(
+            lambda: suggest_home_space(
+                runtime,
+                suggest_caller,
+                project,
+                space_id=first,
+                space_store=spaces,
+                spaces_on=True,
+                registration=None,
+            )
+        )
+        assert "space_link_action" not in bag
+        assert link_counts() == {}
+
+        # No-op unlink (None -> None) audits changed=false and increments no counter.
+        bag = run_with_bag(
+            lambda: settings.update(
+                project_id, actor_user_id=OWNER, changes={"home_space_id": None}
+            )
+        )
+        assert bag == {
+            "space_caller": "viewer",
+            "space_link_target": "factory_project",
+            "space_link_action": "unlink",
+            "space_link_changed": "false",
+        }
+        assert link_counts() == {}
+
+        # Viewer link (None -> first), no-op link (first -> first), replace (first -> second),
+        # and unlink (second -> None).
+        bag = run_with_bag(
+            lambda: settings.update(
+                project_id, actor_user_id=OWNER, changes={"home_space_id": first}
+            )
+        )
+        assert bag == {
+            "space_id": first,
+            "space_caller": "viewer",
+            "space_link_target": "factory_project",
+            "space_link_action": "link",
+            "space_link_changed": "true",
+        }
+        bag = run_with_bag(
+            lambda: settings.update(
+                project_id, actor_user_id=OWNER, changes={"home_space_id": first}
+            )
+        )
+        assert bag["space_link_action"] == "link" and bag["space_link_changed"] == "false"
+
+        bag = run_with_bag(
+            lambda: settings.update(
+                project_id, actor_user_id=OWNER, changes={"home_space_id": second}
+            )
+        )
+        assert bag["space_link_action"] == "replace" and bag["space_link_changed"] == "true"
+
+        # Conflicted unlink emits nothing.
+        with pytest.raises(OmnigentError):
+            run_with_bag(
+                lambda: settings.update(
+                    project_id,
+                    actor_user_id=OWNER,
+                    changes={"home_space_id": None},
+                    expected_home_space_id=first,
+                )
+            )
+
+        # Real DB-boundary retryable commit failure replays the transaction and emits only once.
+        class SerializationFailure(Exception):
+            sqlstate = "40001"
+
+        commits = 0
+
+        def interrupted(_connection: Any) -> None:
+            nonlocal commits
+            commits += 1
+            if commits == 1:
+                raise sa.exc.DBAPIError(
+                    "COMMIT", {}, SerializationFailure(1213, "concurrency conflict"), False
+                )
+
+        engine = get_or_create_engine(db_uri)
+        with monkeypatch.context() as driver:
+            if engine.dialect.name != "mysql":
+                driver.setattr(engine.dialect, "name", "cockroachdb")
+            sa.event.listen(engine, "commit", interrupted)
+            try:
+                bag = run_with_bag(
+                    lambda: settings.update(
+                        project_id, actor_user_id=OWNER, changes={"home_space_id": None}
+                    )
+                )
+            finally:
+                sa.event.remove(engine, "commit", interrupted)
+        assert commits == 2
+        assert bag == {
+            "space_id": second,
+            "space_caller": "viewer",
+            "space_link_target": "factory_project",
+            "space_link_action": "unlink",
+            "space_link_changed": "true",
+        }
+
+        # Lead tool links (None -> second) then replaces (second -> third).
+        bag = run_with_bag(lambda: _link(runtime, project_id, OWNER, spaces, second, None))
+        assert bag == {
+            "space_id": second,
+            "space_caller": "agent",
+            "space_link_target": "factory_project",
+            "space_link_action": "link",
+            "space_link_changed": "true",
+        }
+        bag = run_with_bag(lambda: _link(runtime, project_id, OWNER, spaces, third, None))
+        assert bag == {
+            "space_id": third,
+            "space_caller": "agent",
+            "space_link_target": "factory_project",
+            "space_link_action": "replace",
+            "space_link_changed": "true",
+        }
+
+        assert link_counts() == {
+            (("action", "link"), ("caller", "viewer"), ("target", "factory_project")): 1,
+            (("action", "replace"), ("caller", "viewer"), ("target", "factory_project")): 1,
+            (("action", "unlink"), ("caller", "viewer"), ("target", "factory_project")): 1,
+            (("action", "link"), ("caller", "agent"), ("target", "factory_project")): 1,
+            (("action", "replace"), ("caller", "agent"), ("target", "factory_project")): 1,
+        }

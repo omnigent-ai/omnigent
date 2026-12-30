@@ -159,6 +159,9 @@ class SqlProjectShareProvider:
     :param storage_location: SQLAlchemy database URI, e.g. ``"sqlite:///omnigent.db"``.
     """
 
+    # session_levels takes its caller's loaded rows, so a wrapping policy passes them on.
+    accepts_session_rows = True
+
     def __init__(self, storage_location: str) -> None:
         self._storage_location = storage_location
         self._settings = SqlAlchemyFactorySettingsStore(storage_location)

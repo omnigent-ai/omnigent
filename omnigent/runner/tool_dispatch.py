@@ -61,6 +61,7 @@ import httpx
 
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.entities.scheduled_task import (
+    AGENT_REPORTED_REASON_MAX_CHARS,
     DEFAULT_AUTOMATION_PROJECT_NAME,
     create_uses_default_automation_project,
 )
@@ -85,6 +86,7 @@ from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.identity import AGENT_DOWNLOAD_TOOL_HEADER, ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
+    _is_unrouted,
     execute_journal_tool,
     read_server_info_response,
     server_session_triggers_enabled,
@@ -118,6 +120,7 @@ from omnigent.tools.builtins.os_env import (
     SysOsShellTool,
     SysOsWriteTool,
 )
+from omnigent.tools.builtins.scheduled_run_report import SysScheduledRunReportTool
 from omnigent.tools.builtins.scheduled_tasks import (
     canonical_scheduled_task_id,
     reminder_name,
@@ -414,7 +417,9 @@ _SESSION_QUERY_TOOLS = frozenset(
     }
 )
 
-_SESSION_SELF_WRITE_TOOLS = frozenset({SysSessionRenameTool.name(), SysSessionCompactTool.name()})
+_SESSION_SELF_WRITE_TOOLS = frozenset(
+    {SysSessionRenameTool.name(), SysSessionCompactTool.name(), SysScheduledRunReportTool.name()}
+)
 # Project and session organizing proxy the sidebar's owner-gated REST endpoints.
 _PROJECT_TOOLS = frozenset(
     {
@@ -805,6 +810,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysSessionGetInfoTool,
             SysSessionCompactTool,
             SysSessionRenameTool,
+            SysScheduledRunReportTool,
             SysSessionMessageTool,
             SysProjectListTool,
             SysSessionLinkPrTool,
@@ -7465,6 +7471,72 @@ def _session_usage_projection(snap: _JsonObject) -> _JsonObject | None:
     }
 
 
+def _session_lifecycle_projection(
+    snap: _JsonObject,
+    pending: list[object],
+    runner_online: bool | None,
+) -> _JsonObject:
+    """
+    Project a session snapshot into ``sys_session_get_info``'s ``lifecycle``.
+
+    An orchestrator can branch on two coarse states instead of deriving them
+    from ``status``, ``waiting`` and the outstanding prompts:
+
+    - ``turn_state``: ``idle`` (no turn), ``running`` (a turn is executing),
+      ``waiting_on_input`` (a prompt is unanswered), ``waiting_on_background``
+      (the turn ended, but sub-agents or workers it started are still running),
+      ``failed`` (the last turn failed), or ``unknown`` (no recognizable
+      status, which is never read as ``idle``). ``failed`` outranks an
+      unanswered prompt, which outranks background work.
+    - ``runner_state``: ``connected``, ``disconnected``, ``unbound`` (no runner
+      is bound), or ``unknown`` (the connectivity lookup was inconclusive).
+
+    Queued inputs don't change ``turn_state``: they are messages to the
+    session, not questions from it, and ``pending_input_ids`` lists them.
+
+    This is a point-in-time observation, not a lease: another orchestrator can
+    act on the session at the same moment, and ``runner_state`` can lag a
+    cross-replica disconnect by up to the runner heartbeat TTL.
+
+    :param snap: ``GET /v1/sessions/{id}`` snapshot body.
+    :param pending: The snapshot's ``pending_elicitations``.
+    :param runner_online: The resolved runner connectivity.
+    :returns: ``{"turn_state", "runner_state", "observed_at"}``.
+    """
+    if not _optional_string(snap.get("runner_id")):
+        # An empty id can't be looked up, so it counts as unbound too.
+        runner_state = "unbound"
+    elif runner_online is True:
+        runner_state = "connected"
+    elif runner_online is False:
+        runner_state = "disconnected"
+    else:
+        runner_state = "unknown"
+    status = snap.get("status")
+    if status == "failed":
+        turn_state = "failed"
+    elif status == "running":
+        if pending:
+            turn_state = "waiting_on_input"
+        elif snap.get("waiting") is True:
+            turn_state = "waiting_on_background"
+        else:
+            turn_state = "running"
+    elif status == "waiting":
+        # A server may forward the raw status instead of collapsing it to
+        # ``running`` plus the ``waiting`` flag.
+        turn_state = "waiting_on_input" if pending else "waiting_on_background"
+    elif status == "idle":
+        turn_state = "waiting_on_input" if pending else "idle"
+    else:
+        turn_state = "unknown"
+    return {
+        "turn_state": turn_state,
+        "runner_state": runner_state,
+        "observed_at": int(time.time()),
+    }
+
+
 def _session_input_ids(value: object) -> tuple[list[str] | None, bool]:
     """Project receipt IDs without content; missing or malformed evidence stays unknown."""
     if not isinstance(value, list):
@@ -7509,6 +7581,9 @@ async def _session_get_info_via_rest(
     With ``include_usage`` the snapshot also carries the spawn-tree usage
     aggregate, projected as ``usage``; it is opt-in because the aggregate
     reads every descendant session.
+
+    ``lifecycle`` sums up the turn and runner state for orchestrators; see
+    :func:`_session_lifecycle_projection`.
 
     :param args: Parsed tool arguments; optional ``session_id`` and
         ``include_usage``.
@@ -7606,6 +7681,7 @@ async def _session_get_info_via_rest(
             # waiting on.
             "pending_elicitations": pending,
             "pending_elicitation_count": len(pending),
+            "lifecycle": _session_lifecycle_projection(snap, pending, runner_online),
             **usage,
         }
     )
@@ -8826,6 +8902,45 @@ async def _rename_current_session_via_rest(
     return json.dumps({"renamed": True, "title": updated_title, "reason": None})
 
 
+async def _report_scheduled_run_via_rest(
+    args: _JsonObject,
+    conversation_id: str | None,
+    server_client: httpx.AsyncClient | None,
+) -> str:
+    """Record the calling session's scheduled-run outcome through the server API."""
+    tool = SysScheduledRunReportTool.name()
+    if server_client is None or conversation_id is None:
+        return json.dumps({"error": f"{tool} requires server access and a session id"})
+    outcome, reason = args.get("outcome"), args.get("reason")
+    if outcome not in ("blocked", "failed"):
+        return json.dumps({"error": f"{tool} outcome must be 'blocked' or 'failed'"})
+    max_chars = AGENT_REPORTED_REASON_MAX_CHARS
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > max_chars:
+        return json.dumps({"error": f"{tool} requires a 'reason' of 1-{max_chars} characters"})
+    if "\n" in reason or "\r" in reason:
+        return json.dumps({"error": f"{tool} reason must be a single line"})
+    try:
+        response = await server_client.post(
+            f"{_session_url(conversation_id)}/scheduled-run-outcome",
+            json={"outcome": outcome, "reason": reason},
+            timeout=30.0,
+        )
+    except httpx.HTTPError as exc:
+        return json.dumps({"error": f"{tool} failed: {exc}"})
+    # A server older than the route answers as it does for any unknown path.
+    if _is_unrouted(response):
+        return json.dumps({"recorded": False, "reason": "server_unsupported"})
+    if response.status_code >= 400:
+        return json.dumps(
+            {"error": f"{tool} returned {response.status_code}", "detail": response.text[:200]}
+        )
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        return json.dumps({"error": f"{tool} returned invalid JSON: {exc}"})
+    return json.dumps(payload)
+
+
 async def _collect_sub_agents(
     conversation_id: str,
     server_client: httpx.AsyncClient,
@@ -9727,6 +9842,8 @@ async def execute_tool(
                 conversation_id,
                 server_client,
             )
+        elif tool_name == SysScheduledRunReportTool.name():
+            output = await _report_scheduled_run_via_rest(args, conversation_id, server_client)
         elif tool_name in _SESSION_QUERY_TOOLS:
             output = await _execute_session_query_tool(
                 tool_name,

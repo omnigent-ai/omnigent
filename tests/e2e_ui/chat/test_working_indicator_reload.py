@@ -9,6 +9,7 @@ reload instead of falling back to the empty-session start screen.
 from __future__ import annotations
 
 import os
+import re
 
 import httpx
 import pytest
@@ -114,17 +115,10 @@ def test_midturn_connect_renders_live_tool_card(
     page: Page,
     seeded_session: tuple[str, str],
 ) -> None:
-    """A mid-turn connect renders a forwarded tool call as a LIVE card.
+    """A fresh connection restores an in-flight native tool's running heading.
 
-    Reproduces native Claude's live-tool-card path without a real LLM turn: a
-    tool call is mirrored mid-turn (no output yet) and the turn-start ``running``
-    edge carries its ``response_id``. The server tracks that id and projects it
-    as ``active_response_id`` on the snapshot; a browser connecting fresh
-    (no prior local streaming state) reopens the streaming ``activeResponse``
-    from that snapshot, so the tool card renders in its running state — a
-    spinner (``Loader2`` ``animate-spin``, emitted only for ``input-available``).
-    Before this change the reconnect left the bubble non-streaming, so the same
-    call rendered as a static, spinner-less card.
+    The snapshot's active response ID lets the browser distinguish a running
+    command from a historical call without output.
 
     :param page: Playwright page fixture.
     :param seeded_session: ``(base_url, session_id)`` from the local server.
@@ -146,18 +140,15 @@ def test_midturn_connect_renders_live_tool_card(
         # Server half: the snapshot exposes the in-flight turn id.
         assert _snapshot_active_response_id(base_url, session_id) == response_id
 
-        # UI half: a fresh connect reopens streaming from the snapshot, so the
-        # tool card shows the running spinner. The Working indicator uses a
-        # different mark (OttoIcon/Shimmer, not animate-spin), so a spinning
-        # loader in the transcript is unambiguously the live tool card.
         page.goto(f"{base_url}/c/{session_id}")
-        spinner = page.locator(".animate-spin")
-        expect(spinner.first).to_be_visible(timeout=20_000)
+        heading = page.get_by_role("button", name=re.compile(r"\brunning\b", re.IGNORECASE))
+        expect(heading).to_be_visible(timeout=20_000)
+        expect(heading).to_have_attribute("aria-expanded", "false")
 
-        # A full reload re-hydrates from the same snapshot and stays live —
-        # this is the reconnect path, not a fluke of the live SSE tail.
         page.reload()
-        expect(spinner.first).to_be_visible(timeout=20_000)
+        expect(heading).to_be_visible(timeout=20_000)
+        heading.click()
+        expect(page.get_by_title("sleep 30", exact=True)).to_be_visible()
     finally:
         _publish_status(base_url, session_id, "idle", response_id=response_id)
 
@@ -221,11 +212,11 @@ def test_live_tool_output_updates_running_card(
             arguments='{"command": "pytest -q"}',
         )
 
+        page.get_by_role("button", name=re.compile(r"\brunning\b", re.IGNORECASE)).click()
         # toolTitle.ts formats `shell` calls as the bare command, so the
         # trigger's tooltip is the command string, not "shell(...)".
         trigger = page.locator('button[title="pytest -q"]').first
         expect(trigger).to_be_visible(timeout=10_000)
-        expect(trigger.locator(".animate-spin")).to_be_visible(timeout=10_000)
 
         _publish_tool_output(base_url, session_id, call_id, "collecting tests...")
 
