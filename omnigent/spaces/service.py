@@ -1203,16 +1203,19 @@ class SpaceService:
             "owner_registration": space.owner_registration,
         }
 
-    def _reconciled_settings(self, space: Space, *, required: bool = False) -> dict:
+    def _reconciled_settings(self, space: Space, *, template_required: bool = False) -> dict:
         """The settings, first bringing their name in line with the metadata's (the one a
         rename writes first) when a rename stopped between the two, and, when the owner reads
-        them, the owner they name with the space's own. Best effort, unless *required*: then an
-        owner repair that is due but can't be made now (its lock is busy, or the write failed)
-        raises :class:`Busy`, retryable, rather than answer with settings naming someone else;
-        under a fence admitted for another space it is skipped, as without *required*."""
+        them, the owner they name with the space's own. Best effort, unless *template_required*
+        and the settings make the space a template: then an owner repair that is due but can't
+        be made now (its lock is busy, or the write failed) raises :class:`Busy`, retryable,
+        rather than answer with settings naming someone else; under a fence admitted for
+        another space it is skipped, as otherwise."""
         # One read of the head serves the settings and both checks.
         stored = self._state(space).get("settings", "current")
         settings = self._settings_from(space, stored)
+        # Only a template's list needs its owner right; another space's repair can wait.
+        required = template_required and settings["mode"] == "template"
         # The space's owner comes from the store, never from its settings, which others who may
         # publish can write. Only the owner's own read repairs it.
         owner_due = (
@@ -2103,8 +2106,9 @@ class SpaceService:
         for space in spaces:
             # Reconciled: a template whose settings still name its previous owner (it moved, or
             # a publisher wrote them) is repaired here, as listing the spaces repairs it, not
-            # left out of its owner's list. A repair that fails fails the page, retryably.
-            if self._reconciled_settings(space, required=True)["mode"] != "template":
+            # left out of its owner's list. A template's repair that fails fails the page,
+            # retryably.
+            if self._reconciled_settings(space, template_required=True)["mode"] != "template":
                 continue
             try:
                 found = self._template(self.store.template_id(space.id))

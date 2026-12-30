@@ -1003,6 +1003,49 @@ def test_a_template_list_whose_owner_repair_fails_is_retried_not_short(
     assert named() == person(1)
 
 
+@pytest.mark.parametrize("failure", ["write fails", "lock busy"])
+def test_a_failed_repair_of_a_space_that_is_not_a_template_leaves_the_template_list(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    import threading
+
+    app = publish_template(spaces)
+    ordinary = spaces.service(1).create("Synthetic notes")
+    named = _name_another_owner(spaces, ordinary)
+    held, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with spaces.store.space_files(ordinary["id"]).exclusive("lifecycle"):
+            held.set()
+            release.wait(timeout=10)
+
+    def refuse_settings_commit(real):  # type: ignore[no-untyped-def]
+        def commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if "/settings/current/" in posix_path(target):
+                raise OSError(5, "Input/output error")
+            return real(source, target, *args, **kwargs)
+
+        return commit
+
+    holder = threading.Thread(target=hold)
+    with monkeypatch.context() as broken:
+        if failure == "write fails":
+            broken.setattr(os, "replace", refuse_settings_commit(os.replace))
+            broken.setattr(os, "link", refuse_settings_commit(os.link))
+        else:
+            holder.start()
+            assert held.wait(timeout=10)
+        try:
+            # The other space's repair can wait: the template list doesn't fail for it.
+            items = spaces.service(1).templates()["items"]
+        finally:
+            release.set()
+            if holder.is_alive():
+                holder.join()
+    assert [item["template_id"] for item in items] == [app["template_id"]]
+    assert named() == person(3)
+
+
 def test_where_usernames_ignore_case_the_owner_under_another_case_repairs_and_uses_it(
     spaces: Fixture,
 ) -> None:
