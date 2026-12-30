@@ -30,10 +30,14 @@ import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
 import { useStableCallback } from "@/hooks/useStableCallback";
 import { useHosts } from "@/hooks/useHosts";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
-import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
+import { isFeatureEnabled, sandboxOptionLabel, sandboxProviderOptions } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { readAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
-import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
+import {
+  SANDBOX_HOST_CHOICE,
+  sandboxHostChoice,
+  sandboxHostChoiceProvider,
+} from "@/lib/hostPreferences";
 import { getCliServerUrl } from "@/lib/host";
 import { useFactoryRoleModes } from "@/lib/agentLabels";
 import {
@@ -126,6 +130,7 @@ export function ProjectSettingsDialog({
   // can only fail on create.
   const managedSandboxesEnabled = info !== "loading" && info.managed_sandboxes_enabled;
   const sandboxProvider = info !== "loading" ? info.sandbox_provider : null;
+  const sandboxProviders = managedSandboxesEnabled ? sandboxProviderOptions(info) : [];
 
   // Draft fields. Seeded from the stored config each time the dialog opens (or
   // the fetched config arrives); local until saved.
@@ -179,8 +184,16 @@ export function ProjectSettingsDialog({
   const factoryEnabled =
     isFeatureEnabled(info, "factory") &&
     (factoryStatus?.projectId === projectId ? factoryStatus.enabled : storedFactoryEnabled);
+  const selectedSandboxProvider = sandboxHostChoiceProvider(hostId);
+  const sandboxSelected = selectedSandboxProvider !== undefined;
+  const selectHostValue =
+    sandboxSelected && selectedSandboxProvider === null && sandboxProviders.length > 0
+      ? sandboxHostChoice(
+          sandboxProviders.includes(sandboxProvider) ? sandboxProvider : sandboxProviders[0],
+        )
+      : hostId;
   const selectHost = (nextHostId: string, clearWorkspace = factoryEnabled) => {
-    if (nextHostId !== hostId && clearWorkspace) {
+    if (nextHostId !== selectHostValue && clearWorkspace) {
       setWorkspace("");
       setWorkspaceHostId(null);
     }
@@ -231,7 +244,11 @@ export function ProjectSettingsDialog({
     // clobbering the fields would risk sending `{}` if the guard ever regressed.
     if (loadFailed) return;
     const c: ProjectConfig = projectConfigWithLaunch(stored ?? {}, launch);
-    setHostId(c.host_type === "managed" ? SANDBOX_HOST_CHOICE : (c.host_id ?? NONE));
+    setHostId(
+      c.host_type === "managed" || c.host_id === SANDBOX_HOST_CHOICE
+        ? sandboxHostChoice(c.sandbox_provider ?? null)
+        : (c.host_id ?? NONE),
+    );
     setWorkspace(c.workspace ?? "");
     setWorkspaceHostId(c.workspace ? (c.host_id ?? null) : null);
     setUseWorktree(c.use_worktree ?? readAlwaysUseWorktree());
@@ -296,17 +313,25 @@ export function ProjectSettingsDialog({
       else delete config.host_type;
       if (seeded.host_id !== undefined) config.host_id = seeded.host_id;
       else delete config.host_id;
+      if (seeded.sandbox_provider !== undefined) config.sandbox_provider = seeded.sandbox_provider;
+      else delete config.sandbox_provider;
       if (seeded.workspace !== undefined) config.workspace = seeded.workspace;
       else delete config.workspace;
     } else {
-      if (hostId !== NONE) config.host_id = hostId;
-      else delete config.host_id;
-      if (hostId !== SANDBOX_HOST_CHOICE) delete config.host_type;
+      if (sandboxSelected) {
+        config.host_id = SANDBOX_HOST_CHOICE;
+        if (selectedSandboxProvider) config.sandbox_provider = selectedSandboxProvider;
+        else delete config.sandbox_provider;
+      } else {
+        if (hostId !== NONE) config.host_id = hostId;
+        else delete config.host_id;
+        delete config.host_type;
+        delete config.sandbox_provider;
+      }
       // A workspace is host-relative and only meaningful with a concrete host —
       // don't persist a stale path from a since-cleared host, and drop it for the
       // sandbox (a sandbox create provisions its own workspace and ignores this).
-      const ws =
-        hostId !== NONE && hostId !== SANDBOX_HOST_CHOICE ? trimOrUndef(workspace) : undefined;
+      const ws = hostId !== NONE && !sandboxSelected ? trimOrUndef(workspace) : undefined;
       if (ws) config.workspace = ws;
       else delete config.workspace;
     }
@@ -407,14 +432,14 @@ export function ProjectSettingsDialog({
   // dialog doesn't silently drop the saved default.
   const onlineHosts = (hosts.data ?? []).filter((h) => h.status === "online");
   const storedHostMissing =
-    hostId !== NONE &&
-    hostId !== SANDBOX_HOST_CHOICE &&
-    !onlineHosts.some((h) => h.host_id === hostId);
+    hostId !== NONE && !sandboxSelected && !onlineHosts.some((h) => h.host_id === hostId);
+  const storedSandboxMissing =
+    sandboxSelected &&
+    !sandboxProviders.some((provider) => sandboxHostChoice(provider) === selectHostValue);
   // The filesystem browser needs a concrete, online host to list against — so
   // it's only offered when a real host is the default (not sandbox / no-default
   // / an offline stored host). Otherwise the field is a plain path input.
-  const browsableHostId =
-    hostId !== NONE && hostId !== SANDBOX_HOST_CHOICE && !storedHostMissing ? hostId : null;
+  const browsableHostId = hostId !== NONE && !sandboxSelected && !storedHostMissing ? hostId : null;
 
   // Agent picker groups, mirroring the composer's split (native harness CLIs vs
   // SDK / bundle agents). The picker takes both lists and a selection.
@@ -457,17 +482,17 @@ export function ProjectSettingsDialog({
   // hints show whether a harness is set up there). Null when no concrete host.
   const warningHost = onlineHosts.find((h) => h.host_id === browsableHostId) ?? null;
   const offered = info !== "loading" ? info.sandbox_providers : undefined;
-  const savedProvider = stored?.sandbox_provider;
+  const chosenProvider = sandboxSelected ? selectedSandboxProvider : stored?.sandbox_provider;
   const effectiveProvider =
-    savedProvider != null && (!offered?.length || offered.includes(savedProvider))
-      ? savedProvider
+    chosenProvider != null && (!offered?.length || offered.includes(chosenProvider))
+      ? chosenProvider
       : sandboxProvider;
   const repositoryCatalog =
     info !== "loading" && effectiveProvider
       ? (info.sandbox_provider_capabilities?.[effectiveProvider]?.repo_catalog ?? [])
       : [];
-  const catalogMode = hostId === SANDBOX_HOST_CHOICE && repositoryCatalog.length > 0;
-  const repositoryVisible = factoryEnabled && hostId === SANDBOX_HOST_CHOICE;
+  const catalogMode = sandboxSelected && repositoryCatalog.length > 0;
+  const repositoryVisible = factoryEnabled && sandboxSelected;
   const freeFormRepositoryVisible = repositoryVisible && !catalogMode;
   const repositoryDraft = repositories[0] ?? {
     url: freeFormRepositoryVisible ? pendingRepoUrl : "",
@@ -519,7 +544,7 @@ export function ProjectSettingsDialog({
         <form onSubmit={onSubmit} className="flex flex-col gap-4">
           <Field label="Host" hint="Where new sessions run by default">
             <Select
-              value={factoryEnabled && hostId === NONE ? "" : hostId}
+              value={factoryEnabled && selectHostValue === NONE ? "" : selectHostValue}
               onValueChange={(nextHostId) => {
                 if (nextHostId === CONNECT_HOST) {
                   setConnectOpen(true);
@@ -544,9 +569,14 @@ export function ProjectSettingsDialog({
                 {!factoryEnabled && (
                   <SelectItem value={NONE}>None, choose for each session</SelectItem>
                 )}
-                {managedSandboxesEnabled && (
-                  <SelectItem value={SANDBOX_HOST_CHOICE}>
-                    {sandboxOptionLabel(sandboxProvider)}
+                {sandboxProviders.map((provider) => (
+                  <SelectItem key={sandboxHostChoice(provider)} value={sandboxHostChoice(provider)}>
+                    {sandboxOptionLabel(provider)}
+                  </SelectItem>
+                ))}
+                {storedSandboxMissing && (
+                  <SelectItem value={selectHostValue}>
+                    {`${sandboxOptionLabel(selectedSandboxProvider ?? null)} (unavailable)`}
                   </SelectItem>
                 )}
                 {onlineHosts.map((h) => (
@@ -576,7 +606,7 @@ export function ProjectSettingsDialog({
             )}
           </Field>
 
-          {(!factoryEnabled || hostId !== SANDBOX_HOST_CHOICE) && (
+          {(!factoryEnabled || !sandboxSelected) && (
             <Field
               label="Working directory"
               hint={
@@ -814,7 +844,7 @@ export function ProjectSettingsDialog({
             supportsProjectModes={supportsProjectModes}
             roleModes={roleModes}
             host={warningHost}
-            sandboxSelected={hostId === SANDBOX_HOST_CHOICE}
+            sandboxSelected={sandboxSelected}
             disabled={inputsDisabled}
             onDropdownOpenChange={onDropdownOpenChange}
           />

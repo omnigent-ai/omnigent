@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -728,6 +729,91 @@ async def test_subagent_idle_observation_preserves_timing_and_deduplication(
             state = forwarder._read_subagent_forward_state(bridge_dir)
             await tick()
             assert len(status_events) == count
+
+
+async def test_settled_subagent_is_read_only_when_its_transcript_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A finished child costs no transcript read, but unsent work is still handled."""
+
+    def record(text: str) -> dict[str, Any]:
+        return {
+            "isSidechain": True,
+            "type": "assistant",
+            "uuid": text,
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+        }
+
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.touch()
+    child_path = _seed_subagent_on_disk(
+        transcript_path=transcript_path,
+        subagent_id="done",
+        agent_type="Explore",
+        description="finished task",
+        tool_use_id="toolu_done",
+        transcript_records=[record("first")],
+    )
+    settled = forwarder.SubagentEntry(
+        subagent_id="done",
+        child_conversation_id="conv_child",
+        byte_offset=child_path.stat().st_size,
+        last_activity_ts=1.0,
+        last_status="idle",
+        observed_model="claude-haiku-4-5",
+        posted_model="claude-haiku-4-5",
+    )
+    reads: list[Path] = []
+    read_items = forwarder.read_transcript_items_from_offset
+
+    def counting_read(path: Path, *args: Any, **kwargs: Any) -> Any:
+        reads.append(path)
+        return read_items(path, *args, **kwargs)
+
+    monkeypatch.setattr(forwarder, "read_transcript_items_from_offset", counting_read)
+    posts: list[Any] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        posts.append(body)
+        rows = body if isinstance(body, list) else []
+        return httpx.Response(202, json=[{"item_id": "item"} for _ in rows] or {})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+
+        async def tick(entry: forwarder.SubagentEntry) -> forwarder.SubagentEntry:
+            state = await forwarder._forward_available_subagents(
+                client=client,
+                parent_session_id="conv_parent",
+                bridge_dir=tmp_path / "bridge",
+                transcript_path=transcript_path,
+                state=forwarder.SubagentForwardState(subagents={"done": entry}),
+                agent_name="claude-native-ui",
+                start_retry_tracker=forwarder._PostRetryTracker(),
+                item_retry_tracker=forwarder._PostRetryTracker(),
+                status_retry_tracker=forwarder._PostRetryTracker(),
+            )
+            return state.subagents["done"]
+
+        assert await tick(settled) == settled
+        assert (reads, posts) == ([], [])
+
+        await tick(replace(settled, observed_model="claude-sonnet-4-5"))
+        assert posts.pop()["type"] == "external_model_change"
+
+        failed = await tick(replace(settled, delivery_error="item dropped"))
+        assert posts.pop()["data"]["status"] == "failed"
+        reads.clear()
+        assert await tick(failed) == failed
+        assert (reads, posts) == ([], [])
+
+        with child_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record("second")) + "\n")
+        resumed = await tick(settled)
+        assert resumed.last_status == "running"
+        assert resumed.byte_offset == child_path.stat().st_size
 
 
 @pytest.mark.parametrize("ending", ["reply", "handback", "interrupt"])

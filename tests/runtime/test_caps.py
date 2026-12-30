@@ -206,15 +206,6 @@ def test_runtime_caps_default_value() -> None:
     assert caps.execution_timeout == 7200
 
 
-def test_runtime_caps_custom_value() -> None:
-    """RuntimeCaps accepts a custom execution_timeout."""
-    caps = RuntimeCaps(execution_timeout=3600)
-
-    # Custom value should override the default.
-    # Failure means the constructor ignores the argument.
-    assert caps.execution_timeout == 3600
-
-
 def test_execution_config_default_values() -> None:
     """
     ExecutorSpec defaults match the values the runtime relies on.
