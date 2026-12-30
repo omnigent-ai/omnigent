@@ -2085,7 +2085,7 @@ def _probe_codex_home(config_overrides: Sequence[str]) -> Path:
     key = hashlib.sha256(
         "\n".join((str(source_home.resolve()), *config_overrides)).encode("utf-8")
     ).hexdigest()[:12]
-    home = Path.home() / ".omnigent" / "cache" / "codex-model-probe" / key
+    home = native_bridge_common.native_bridge_data_dir() / "cache" / "codex-model-probe" / key
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     # The bridge skips files that already exist, and config.toml is copied
     # (not symlinked), so drop the copy to re-read an edited source config.
@@ -2192,12 +2192,16 @@ async def probe_codex_model_options(
         pinned_model = databricks.model
     codex_home = await asyncio.to_thread(_probe_codex_home, config_overrides)
     env["CODEX_HOME"] = str(codex_home)
+    # model/list may call the provider, so the probe starts Codex the way sessions do.
+    configured = await asyncio.to_thread(_configured_app_server_command)
+    executable, *launch_args = configured or (resolved_codex,)
     async with _discovery_app_server_client(
-        codex_path=resolved_codex,
+        codex_path=executable,
         env=env,
         cwd=codex_home,
         client_name="omnigent-codex-model-probe",
         config_overrides=config_overrides,
+        launch_args=launch_args,
     ) as client:
         rows = await list_codex_model_options(client)
         if pinned_model is None:
@@ -2322,6 +2326,8 @@ def codex_catalog_fingerprint(launch: NativeCodexLaunch, *, codex_path: str | No
     serving model names the previous release printed. The binary is
     resolved the same way the probe launches it. Databricks profile keys also
     include the locally configured host, so repointing a profile is a miss.
+    The configured app-server wrapper is part of the key too: the probe starts
+    Codex through it, and the wrapper can change what model/list returns.
 
     :param launch: The resolved launch (``resolve_native_codex_launch``).
     :param codex_path: Optional Codex executable override, matching the
@@ -2339,6 +2345,7 @@ def codex_catalog_fingerprint(launch: NativeCodexLaunch, *, codex_path: str | No
         launch.model,
         tuple(launch.config_overrides),
         binary_identity(codex_path or _find_codex_cli()),
+        _configured_app_server_command(),
     )
 
 
@@ -3271,7 +3278,7 @@ class CodexNativeAppServer:
 
     async def _pin_effective_model_provider(self, client: CodexAppServerClient) -> None:
         """
-        Repoint the launch's ``model_provider`` pin at Codex's effective provider.
+        Persist Codex's effective provider attribution and ``model_provider`` pin.
 
         A managed config layer outranks ``-c model_provider``, but a ``--remote``
         TUI still starts its thread under the pinned provider, and Codex 0.166+
@@ -3280,13 +3287,15 @@ class CodexNativeAppServer:
         :param client: Initialized startup client.
         :returns: None.
         """
-        if (
-            self.codex_cli_version is not None
-            and self.codex_cli_version < _MIN_MODEL_PROVIDER_CHECK_CODEX_VERSION
-        ) or not any(
+        check_model_provider = (
+            self.codex_cli_version is None
+            or self.codex_cli_version >= _MIN_MODEL_PROVIDER_CHECK_CODEX_VERSION
+        ) and any(
             override.startswith(_MODEL_PROVIDER_OVERRIDE_PREFIX)
             for override in self.config_overrides
-        ):
+        )
+        refresh_attribution = bool(self.app_server_command)
+        if not refresh_attribution and not check_model_provider:
             return
         try:
             response = await asyncio.wait_for(
@@ -3298,6 +3307,22 @@ class CodexNativeAppServer:
             return
         result = response.get("result")
         config = result.get("config") if isinstance(result, dict) else None
+        providers = config.get("model_providers") if isinstance(config, dict) else None
+        if refresh_attribution and isinstance(providers, dict) and providers:
+            # Wrappers add launch-only attribution that is absent from their saved layer.
+            try:
+                self.config_overrides = materialize_codex_provider_config(
+                    self.codex_home,
+                    self.config_overrides,
+                    client_surface=self.env.get(CLIENT_SURFACE_ENV_VAR),
+                    effective_providers=providers,
+                )
+            except Exception:
+                _logger.warning(
+                    "Could not persist Codex's effective provider attribution", exc_info=True
+                )
+        if not check_model_provider:
+            return
         effective = config.get("model_provider") if isinstance(config, dict) else None
         if not isinstance(effective, str) or not effective:
             return
@@ -4446,7 +4471,7 @@ def _databricks_launch_materialization(
 
 
 def _databricks_codex_gateway(
-    host: str, profile: str
+    host: str, profile: str | None
 ) -> tuple[str, str, int | None, dict[str, object] | None]:
     """
     Return the Codex gateway URL, shell helper, cadence and structured auth for *host*.

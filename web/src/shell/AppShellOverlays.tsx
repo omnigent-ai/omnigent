@@ -7,6 +7,7 @@ import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { isElectronShell } from "@/lib/nativeBridge";
 import { updateOverlayToastOffset } from "@/lib/updateOverlayInset";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { AppShellExtensionOverlays } from "@/shell/extensionSlots";
 import { CommandPalette } from "./CommandPalette";
 import { OpenSessionPublisher } from "./openSession";
 import { RecentSessionsSwitcher } from "./RecentSessionsSwitcher";
@@ -103,6 +104,8 @@ export const AppShellOverlays = memo(function AppShellOverlays({
       <KeyboardShortcutsDialog />
       {/* Opens the import modal once per newly connected host. */}
       <ImportReviewGate />
+      {/* A downstream build's app-wide overlays (see extensionSlots.tsx). The default adds none. */}
+      <AppShellExtensionOverlays />
       {/* Dev-only `?import-preview` for the post-setup import modal. */}
       {ImportContextPreview && (
         <Suspense fallback={null}>
