@@ -571,7 +571,10 @@ async def check_manager_host(
             raise OmnigentError("The watcher changed; retry", code=ErrorCode.CONFLICT)
         _require_repair_snapshot(current, task)
 
-    return replace(placement, guard=unchanged) if placement is not None else None
+    if placement is None:
+        return None
+    owner_team = team.owner_team if team is not None else None
+    return replace(placement, guard=unchanged, owner_team=owner_team)
 
 
 def project_agent_id(caller: BetaCaller) -> str | None:

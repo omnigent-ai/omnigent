@@ -314,6 +314,8 @@ async def test_link_prepares_an_unfiled_manager_with_automatic_review(make: Any)
 
     app, _, _, _, task = await _manager(make, executor={"config": {"harness": "claude-native"}})
     assert task.project_id is None and task.host_id is not None
+    # A personal project's watcher runs as its owner and names no team.
+    assert (task.user_id, task.owner_team) == (ALICE, None)
     session = app.state.factory.conversation_store.get_conversation(task.session_id)
     assert session.project_id is None
     assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
@@ -743,8 +745,9 @@ async def test_one_slack_channel_per_project(make: Any, concurrent: bool) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("team_name", ["team-a", "😀" * 128], ids=["team", "longest_unicode"])
 async def test_team_projects_link_without_the_owner_sharing_pilot(
-    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, team_name: str
 ) -> None:
     """A verified team's new links skip its owner's sharing pilot, and settings say so."""
     from omnigent.factory.team import FactoryTeam
@@ -770,11 +773,16 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(
     team_host = _connect_manager_host(app, db_uri, monkeypatch, owner=principal)
     lead = app.state.factory.live_router_session(app.state.factory.project(project))
     app.state.factory.conversation_store.set_host_id(lead.id, team_host, workspace="/home/owner")
-    team = FactoryTeam("team-a", principal, team_host)
+    team = FactoryTeam(team_name, principal, team_host)
     app.state.factory.factory_team = lambda _project: team
     assert await available() is True
     linked = await _link(client, project)
     assert linked.status_code == 200, linked.text
+    # The watcher, kept for Repair, records the project's team as given and still runs as
+    # the project's owner.
+    doc = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, linked.json()["id"])
+    watcher = app.state.scheduled_task_store.get(doc.payload["manager_task_id"])
+    assert (watcher.owner_team, watcher.user_id) == (team_name, ALICE)
     # Preparing the session checks the team-host pin as fire does, owner-only, so it needs Repair.
     reason = f"connected host {team_host!r} is not owned by the scheduled task owner"
     found = linked.json()

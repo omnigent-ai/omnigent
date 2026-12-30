@@ -1081,6 +1081,7 @@ def ensure_manager(
                 state="active" if marked else "paused",
                 host_id=placement.host_id,
                 execution_target=placement.execution_target,
+                owner_team=placement.owner_team,
             )
             if previous is not None and generated:
                 _pause_repair_snapshot(tasks, previous, target)
