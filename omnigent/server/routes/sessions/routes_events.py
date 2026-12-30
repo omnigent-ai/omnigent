@@ -96,6 +96,7 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.content_resolver import _resolve_message_content
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.runtime.queue_limits import InputClass
 from omnigent.server import presence
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
@@ -2762,6 +2763,8 @@ def register_events_routes(
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
                 factory_connection_delivery=connection_delivery,
+                busy=_session_status_cache.get(current.id, current.live_status)
+                in ("running", "waiting"),
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {
@@ -5474,6 +5477,8 @@ def register_events_routes(
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
                 factory_connection_delivery=connection_delivery,
+                busy=_session_status_cache.get(conv.id, conv.live_status)
+                in ("running", "waiting"),
             )
             await startup.deliver_pending(request.app, session_id, conv)
             return {
@@ -5495,6 +5500,15 @@ def register_events_routes(
             from omnigent.server.child_questions import require_child_question_wake
 
             require_child_question_wake(session_id, body.question_wake)
+        input_sender_class: InputClass
+        if isinstance(request, StartupInputContext):
+            input_sender_class = request.sender_class
+        elif peer_message or request.headers.get(ORCHESTRATION_SOURCE_HEADER):
+            input_sender_class = "agent"
+        elif user_authored:
+            input_sender_class = "person"
+        else:
+            input_sender_class = "automatic"
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
@@ -5509,6 +5523,7 @@ def register_events_routes(
             created_by=created_by,
             native_shell_authorized=native_shell_authorized,
             user_authored=user_authored,
+            sender_class=input_sender_class,
             runner_router=runner_router,
             native_terminal_ready=native_terminal_ready,
             agent_revision=mcp_selection_revision(_agent.bundle_location, conv.labels)

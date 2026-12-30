@@ -1168,6 +1168,16 @@ def test_pending_payload_and_options_use_item_encoding_hooks(db_uri):
     assert restarted.list_pending_inputs(session.id) == []
     assert restarted.list_items(session.id).data == [receipt]
 
+    restarted.saved_message_delivery_enabled = lambda: True
+    item.data.user_authored = True
+    item.data.startup_options.user_authored = True
+    restarted.append(
+        session.id, [item.model_copy(update={"stable_id": uuid4().hex}) for _ in range(20)]
+    )
+    with pytest.raises(OmnigentError, match="20 messages from you are already waiting"):
+        restarted.append(session.id, [item.model_copy(update={"stable_id": uuid4().hex})])
+    assert len(restarted.list_pending_inputs(session.id)) == 20
+
 
 def test_pending_input_pages_continue_in_submission_order(db_uri):
     store = SqlAlchemyConversationStore(db_uri)
@@ -1342,7 +1352,15 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
                     _count_waiting_inputs,
                 )
 
-                assert _count_waiting_inputs(session, conversation.id, "pending") == 3
+                assert (
+                    _count_waiting_inputs(
+                        session,
+                        conversation.id,
+                        "pending",
+                        decode_data=store._decode_item_data_batch,
+                    ).total
+                    == 3
+                )
         elif path == "snapshot":
             items, neighbors = store.pending_input_snapshot(conversation.id, "pending")
             assert len(neighbors) == len(failures)

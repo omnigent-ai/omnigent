@@ -1019,6 +1019,53 @@ async def _send(client, source, target, message="Please inspect the PR"):
     )
 
 
+@pytest.mark.parametrize("busy", [False, True], ids=["idle", "busy"])
+async def test_saved_peer_backlog_refuses_the_fifty_first_message(
+    auth_client, auth_app, peers, db_uri, monkeypatch, busy
+):
+    from omnigent.entities.conversation import NewConversationItem
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes._sessions.common import _session_status_cache
+    from omnigent.stores.conversation_store import STARTUP_LABEL
+    from tests._helpers.saved_inputs import seed_saved_inputs
+
+    source, target, captured = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "saved_message_delivery"}
+    )
+    store.set_labels(target["id"], {STARTUP_LABEL: "pending"})
+    monkeypatch.setitem(_session_status_cache, target["id"], "running" if busy else "idle")
+    monkeypatch.setattr(auth_app.state.startup_inputs, "deliver_pending", AsyncMock())
+    assert (await _send(auth_client, source, target))["queued"] is True
+    [first] = store.list_pending_inputs(target["id"])
+    seed_saved_inputs(
+        store,
+        target["id"],
+        [
+            NewConversationItem(
+                type="message",
+                response_id=first.response_id,
+                status=first.status,
+                data=first.data,
+                created_by=first.created_by,
+                stable_id=uuid4().hex,
+            )
+            for _ in range(49)
+        ],
+    )
+    before = store.list_pending_inputs(target["id"])
+    assert len(before) == 50
+    result = await _send(auth_client, source, target)
+    assert "50 messages from other agents are already waiting." in result["detail"]
+    assert (
+        "Wait, or stop its current turn." if busy else "Wait for it to take them, then send again."
+    ) in result["detail"]
+    assert store.list_pending_inputs(target["id"]) == before
+    assert pending_inputs.snapshot_for(target["id"]) == []
+    assert not captured.get("posts")
+
+
 @pytest.mark.parametrize("policy_denied", [False, True])
 @pytest.mark.parametrize(
     "orchestration_environment",

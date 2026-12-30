@@ -23,7 +23,12 @@ from sqlalchemy import event
 from starlette.datastructures import Headers
 
 from omnigent.db.db_models import current_workspace_id
-from omnigent.entities.conversation import ErrorData, MessageData, NewConversationItem
+from omnigent.entities.conversation import (
+    ErrorData,
+    MessageData,
+    NewConversationItem,
+    StartupInputOptions,
+)
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.errors import OmnigentError
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT
@@ -194,6 +199,83 @@ async def _create(env: _Env, *, name: str = "startup-probe", **options: Any) -> 
     )
     assert response.status_code == 201, response.text
     return response.json()["id"]
+
+
+@pytest.mark.parametrize("sender_class,cap", [("person", 20), ("all_people", 100)])
+async def test_busy_session_refuses_messages_over_sender_cap(
+    teardown_env: _Env, sender_class: str, cap: int
+) -> None:
+    env = teardown_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    agent = await create_test_agent(env.client)
+    session_id = env.conv_store.create_conversation(
+        agent_id=agent["id"],
+        runner_id=new_move_claim(),
+        labels={STARTUP_LABEL: "pending"},
+    ).id
+    env.conv_store.set_session_live_status(session_id, "running")
+    seed_saved_inputs(
+        env.conv_store,
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                stable_id=uuid4().hex,
+                created_by=f"person-{index}@example.com" if sender_class == "all_people" else None,
+                data=MessageData(**_INPUT["data"], user_authored=True),
+            )
+            for index in range(cap)
+        ],
+    )
+    before = env.conv_store.list_pending_inputs(session_id)
+    assert len(before) == cap
+    response = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+    after = env.conv_store.list_pending_inputs(session_id)
+    assert response.status_code == 409 and after == before, (
+        f"{sender_class}: message {cap + 1} returned HTTP {response.status_code}; "
+        f"saved rows {len(before)} -> {len(after)}; response={response.text}"
+    )
+
+
+async def test_internal_automatic_input_does_not_use_the_peer_cap(teardown_env: _Env) -> None:
+    env = teardown_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    session_id = env.conv_store.create_conversation(labels={STARTUP_LABEL: "pending"}).id
+    seed_saved_inputs(
+        env.conv_store,
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                stable_id=uuid4().hex,
+                created_by="person@example.com",
+                data=MessageData(
+                    **_INPUT["data"],
+                    user_authored=True,
+                    startup_options=StartupInputOptions(user_authored=False),
+                ),
+            )
+            for _ in range(50)
+        ],
+    )
+    saved = await env.app.state.startup_inputs.enqueue(
+        session_id,
+        SessionEventInput(**_INPUT),
+        user_id="person@example.com",
+        headers=Headers(),
+        first=False,
+        user_authored=False,
+    )
+    assert not saved.data.user_authored
+    assert len(env.conv_store.list_pending_inputs(session_id)) == 51
 
 
 @pytest.mark.parametrize(

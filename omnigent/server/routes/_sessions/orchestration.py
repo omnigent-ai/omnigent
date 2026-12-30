@@ -172,6 +172,7 @@ from omnigent.runtime.policies.builder import (
     load_session_usage_and_tree_usage,
 )
 from omnigent.runtime.policies.engine import PATHS_NEEDING_APPROVAL_PREFIX, PolicyEngine
+from omnigent.runtime.queue_limits import InputClass
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server import session_live_state, session_pull_requests, shutdown_state
@@ -11993,6 +11994,7 @@ async def _dispatch_session_event_to_runner_impl(
     factory_project: Project | None = None,
     runs_genie: bool = False,
     connection_delivery: dict[str, str] | None = None,
+    sender_class: InputClass | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -12246,6 +12248,8 @@ async def _dispatch_session_event_to_runner_impl(
             conversation_store, session_id, conversation=conv
         ):
             return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
+        if sender_class is None:
+            sender_class = "person" if user_authored else "automatic"
         user_authored = (
             user_authored
             and created_by is not None
@@ -12266,6 +12270,10 @@ async def _dispatch_session_event_to_runner_impl(
                     if _session_active_response_cache.get(session_id)
                     else "idle"
                 ),
+                sender_class=sender_class,
+                busy=_session_status_cache.get(session_id, conv.live_status)
+                in ("running", "waiting"),
+                check_limits=startup_input is None,
             )
             if queues_message
             else None

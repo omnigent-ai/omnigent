@@ -939,7 +939,9 @@ def test_record_evicts_the_oldest_entry_beyond_the_per_conversation_cap(shell: b
     cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
     ids = []
     for i in range(cap + 2):
-        pid = pending_inputs.record("conv_a", [_text_block(f"{'!' if shell else ''}m{i}")])
+        pid = pending_inputs.record(
+            "conv_a", [_text_block(f"{'!' if shell else ''}m{i}")], sender_class="automatic"
+        )
         if shell:
             pending_inputs.mark_delivery_stage("conv_a", pid, "forward_accepted")
         ids.append(pid)
@@ -953,13 +955,19 @@ def test_record_evicts_the_oldest_entry_beyond_the_per_conversation_cap(shell: b
 def test_held_entries_keep_their_slot_while_the_queue_refills() -> None:
     """A drain with ``hold`` leaves the entry in place; refilling evicts unheld ones only."""
     cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
-    ids = [pending_inputs.record("conv_a", [_text_block(f"m{i}")]) for i in range(cap)]
+    ids = [
+        pending_inputs.record("conv_a", [_text_block(f"m{i}")], sender_class="automatic")
+        for i in range(cap)
+    ]
 
     held = pending_inputs.resolve_oldest("conv_a", hold=True)
     assert held is not None and held.pending_id == ids[0]
     # Other drains skip the held entry.
     assert pending_inputs.resolve_matching_text("conv_a", "m0").matched is None
-    newer = [pending_inputs.record("conv_a", [_text_block(f"n{i}")]) for i in range(2)]
+    newer = [
+        pending_inputs.record("conv_a", [_text_block(f"n{i}")], sender_class="automatic")
+        for i in range(2)
+    ]
     # Only unheld entries count against the cap: one refill fits, the second
     # evicts the oldest UNHELD entry; the held head is still first.
     after_refill = [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")]
@@ -1008,11 +1016,14 @@ def test_resolve_matching_text_drops_only_generated_leading_markers() -> None:
 def test_record_keeps_a_new_entry_when_every_other_entry_is_held() -> None:
     """A fresh record is never the eviction victim, even with the whole cap held."""
     cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
-    ids = [pending_inputs.record("conv_a", [_text_block(f"m{i}")]) for i in range(cap)]
+    ids = [
+        pending_inputs.record("conv_a", [_text_block(f"m{i}")], sender_class="automatic")
+        for i in range(cap)
+    ]
     held = pending_inputs.resolve_matching_text("conv_a", f"m{cap - 1}", hold=True)
     assert held.matched is not None and len(held.skipped) == cap - 1
 
-    newest = pending_inputs.record("conv_a", [_text_block("newest")])
+    newest = pending_inputs.record("conv_a", [_text_block("newest")], sender_class="automatic")
 
     assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")] == [
         *ids,
@@ -1061,10 +1072,16 @@ def test_resolve_matching_text_identical_texts_drain_in_queue_order() -> None:
 def test_resolve_matching_text_reports_at_most_a_cap_of_skipped_entries() -> None:
     """A drain surfaces at most a cap's worth of skipped entries and leaves the rest queued."""
     cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
-    first_wave = [pending_inputs.record("conv_a", [_text_block(f"a{i}")]) for i in range(cap)]
+    first_wave = [
+        pending_inputs.record("conv_a", [_text_block(f"a{i}")], sender_class="automatic")
+        for i in range(cap)
+    ]
     held = pending_inputs.resolve_matching_text("conv_a", f"a{cap - 1}", hold=True)
     assert held.matched is not None
-    second_wave = [pending_inputs.record("conv_a", [_text_block(f"b{i}")]) for i in range(cap)]
+    second_wave = [
+        pending_inputs.record("conv_a", [_text_block(f"b{i}")], sender_class="automatic")
+        for i in range(cap)
+    ]
     # The append failed: everything is unheld again, twice the cap in queue order.
     for entry in [*held.skipped, held.matched]:
         pending_inputs.restore("conv_a", entry)

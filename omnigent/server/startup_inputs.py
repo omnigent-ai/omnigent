@@ -36,6 +36,7 @@ from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runtime import pending_inputs
+from omnigent.runtime.queue_limits import InputClass, input_class
 from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import ProjectSessionAccess, project_session_access_scope
@@ -261,6 +262,8 @@ async def restore_pending_inputs(
                 origin=item.data.origin if isinstance(item.data, MessageData) else None,
                 background_titles_enabled=bool(options and options.background_titles_enabled),
                 state_at_submit="startup",
+                sender_class=input_class(item.data.model_dump()),
+                check_limits=False,
             )
             # A receipt can settle this input after the list read and clear its
             # cache entry before record recreates it. Recheck after recording.
@@ -297,6 +300,7 @@ class StartupInputContext:
     deferred: bool = False
     # Automation can record a sender without being a person's input.
     user_authored: bool = False
+    sender_class: InputClass = "automatic"
     waiting_inputs: Sequence[ConversationItem] = ()
 
     async def is_disconnected(self) -> bool:
@@ -827,6 +831,7 @@ class ManagedStartupInputs:
         delivery_claim: DeliveryClaim | None = None,
         factory_delivery: bool = False,
         factory_connection_delivery: dict[str, str] | None = None,
+        busy: bool = False,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
@@ -868,6 +873,10 @@ class ManagedStartupInputs:
         item = _build_new_item(event, PENDING_INPUT_RESPONSE_ID, created_by=user_id).model_copy(
             update={"stable_id": input_id, "status": "in_progress"}
         )
+        if isinstance(item.data, MessageData) and not (
+            user_authored or headers.get(ORCHESTRATION_SOURCE_HEADER)
+        ):
+            item.data = item.data.model_copy(update={"user_authored": False})
         item.data = item.data.model_copy(
             update={
                 "startup_options": StartupInputOptions(
@@ -896,6 +905,7 @@ class ManagedStartupInputs:
             [item],
             **({"label_change": LabelChange(STARTUP_LABEL, lambda _: "pending")} if first else {}),
             **({"delivery_claim": delivery_claim} if delivery_claim is not None else {}),
+            **({"pending_input_busy": True} if busy else {}),
         )
         if factory_level_cap is None:
             saved = await to_thread_joined(append)
@@ -1800,6 +1810,7 @@ class ManagedStartupInputs:
                 factory_connection_delivery=(
                     options.factory_connection_delivery if options else None
                 ),
+                sender_class=input_class(item.data.model_dump()),
                 user_authored=bool(
                     options
                     and options.user_authored

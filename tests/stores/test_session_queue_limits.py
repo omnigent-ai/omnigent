@@ -1,0 +1,186 @@
+"""The saved and native queues refuse excess sends without inserting anything."""
+
+from uuid import uuid4
+
+import pytest
+
+from omnigent.entities.conversation import MessageData, NewConversationItem, StartupInputOptions
+from omnigent.entities.scheduled_task import ScheduledRunLogContext
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runtime import pending_inputs
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID, STARTUP_LABEL
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.saved_inputs import seed_saved_inputs
+from tests._helpers.statements import recorded_statements
+
+
+def _message(sender_class: str, index: int = 0) -> NewConversationItem:
+    automatic = sender_class in {"runtime", "notice", "scheduler", "system"}
+    options = StartupInputOptions(user_authored=not automatic and sender_class != "agent")
+    if sender_class == "notice":
+        options.automatic = "ticket_update"
+    elif sender_class == "scheduler":
+        options.scheduled_run = ScheduledRunLogContext(
+            task_id=uuid4().hex,
+            run_id=uuid4().hex,
+            task_workspace_id=0,
+            scheduled_at=1000,
+            target="managed_sandbox",
+            session_mode="new",
+        )
+    return NewConversationItem(
+        type="message",
+        response_id=PENDING_INPUT_RESPONSE_ID,
+        stable_id=uuid4().hex,
+        status="in_progress",
+        created_by=f"person-{index % 10}@example.com"
+        if sender_class == "all_people"
+        else "person@example.com",
+        data=MessageData(
+            role="user",
+            content=[{"type": "input_text", "text": "Keep this text if the send is refused"}],
+            user_authored=sender_class != "system",
+            origin="runtime" if sender_class == "runtime" else None,
+            startup_options=options,
+        ),
+    )
+
+
+@pytest.mark.parametrize("queue", ["saved", "native"])
+@pytest.mark.parametrize("busy", [False, True], ids=["idle", "busy"])
+@pytest.mark.parametrize("over", [False, True], ids=["cap", "cap-plus-one"])
+@pytest.mark.parametrize(
+    "sender_class,cap",
+    [("person", 20), ("all_people", 100), ("agent", 50)]
+    + [(kind, 50) for kind in ("runtime", "notice", "scheduler", "system")],
+)
+def test_sender_class_admission_grid(
+    conversation_store: SqlAlchemyConversationStore,
+    queue: str,
+    busy: bool,
+    over: bool,
+    sender_class: str,
+    cap: int,
+) -> None:
+    store = conversation_store
+    store.saved_message_delivery_enabled = lambda: True
+    conv = store.create_conversation(labels={STARTUP_LABEL: "pending"})
+    existing = [_message(sender_class, index) for index in range(cap - 1 + over)]
+    incoming = _message(sender_class)
+
+    def record(item: NewConversationItem) -> str:
+        return pending_inputs.record(
+            conv.id,
+            item.data.content,
+            created_by=item.created_by,
+            stable_id=item.stable_id,
+            origin=item.data.origin,
+            sender_class="agent"
+            if sender_class == "agent"
+            else ("person" if sender_class in {"person", "all_people"} else "automatic"),
+            busy=busy,
+        )
+
+    try:
+        if queue == "saved":
+            seed_saved_inputs(store, conv.id, existing)
+        else:
+            for item in existing:
+                record(item)
+        saved_before = store.list_pending_inputs(conv.id)
+        pending_before = pending_inputs.snapshot_for(conv.id)
+        refusal = over and sender_class in {"person", "all_people", "agent"}
+        with recorded_statements(engines=[store._conv_engine]) as statements:
+            try:
+                if queue == "saved":
+                    store.append(
+                        conv.id, [incoming], **({"pending_input_busy": True} if busy else {})
+                    )
+                else:
+                    record(incoming)
+            except OmnigentError as error:
+                assert refusal, str(error)
+                assert error.code == ErrorCode.CONFLICT
+                source = {"person": "you", "all_people": "people", "agent": "other agents"}[
+                    sender_class
+                ]
+                advice = (
+                    "Wait, or stop its current turn."
+                    if busy
+                    else "Wait for it to take them, then send again."
+                )
+                assert (
+                    error.message == f"{cap} messages from {source} are already waiting. {advice}"
+                )
+                assert error.fields == {"queue_limit": cap, "queued": cap}
+            else:
+                assert not refusal, "The over-cap send was accepted"
+        if queue == "native":
+            assert statements == []
+            assert store.get_item(conv.id, incoming.stable_id) is None
+        if refusal:
+            assert store.list_pending_inputs(conv.id) == saved_before
+            assert pending_inputs.snapshot_for(conv.id) == pending_before
+            assert store.get_item(conv.id, incoming.stable_id) is None
+            assert not any(sql.lstrip().upper().startswith("INSERT") for sql in statements)
+        elif queue == "saved":
+            assert len(store.list_pending_inputs(conv.id)) == cap + over
+        else:
+            assert len(pending_inputs.snapshot_for(conv.id)) == cap + over
+            assert pending_inputs.dropped_count(conv.id) == 0
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.parametrize(
+    "sender_class,count", [("person", 19), ("all_people", 99), ("agent", 49), ("runtime", 50)]
+)
+def test_saved_admission_keeps_main_statement_count(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    sender_class: str,
+    count: int,
+) -> None:
+    monkeypatch.setattr("time.time", lambda: 1_800_000_000.0)
+    store = conversation_store
+    store.saved_message_delivery_enabled = lambda: True
+    conv = store.create_conversation(labels={STARTUP_LABEL: "pending"})
+    seed_saved_inputs(store, conv.id, [_message(sender_class, index) for index in range(count)])
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        store.append(conv.id, [_message(sender_class)])
+    data_statements = [
+        sql
+        for sql in statements
+        if sql.lstrip().upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE"))
+    ]
+    assert len(data_statements) == 11, data_statements
+
+
+@pytest.mark.parametrize("sender_class,cap", [("person", 20), ("agent", 50)])
+def test_saved_admission_includes_native_inputs_once(
+    conversation_store: SqlAlchemyConversationStore, sender_class: str, cap: int
+) -> None:
+    store = conversation_store
+    store.saved_message_delivery_enabled = lambda: True
+    conv = store.create_conversation(labels={STARTUP_LABEL: "pending"})
+    existing = [_message(sender_class) for _ in range(cap)]
+    saved = seed_saved_inputs(store, conv.id, existing[: cap // 2])
+    try:
+        for item in existing:
+            pending_inputs.record(
+                conv.id,
+                item.data.content,
+                created_by=item.created_by,
+                stable_id=item.stable_id,
+                sender_class=sender_class,
+            )
+        before = pending_inputs.snapshot_for(conv.id)
+        incoming = _message(sender_class)
+        with pytest.raises(OmnigentError) as refusal:
+            store.append(conv.id, [incoming])
+        assert refusal.value.fields["queued"] == cap
+        assert store.list_pending_inputs(conv.id) == saved
+        assert store.get_item(conv.id, incoming.stable_id) is None
+        assert pending_inputs.snapshot_for(conv.id) == before
+    finally:
+        pending_inputs.reset_for_tests()
