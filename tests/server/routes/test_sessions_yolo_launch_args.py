@@ -26,13 +26,17 @@ does not apply. The ``*_without_headless_defaults`` tests pin that mode.
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.entities import Conversation
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes._sessions.helpers import _inherited_parent_permission_launch_args
+from omnigent.server.routes._sessions.orchestration import _owned_child_skipping_launch_options
 from omnigent.server.routes.sessions import _derive_terminal_launch_args_from_spec
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
@@ -649,6 +653,97 @@ def test_sub_agent_inherits_its_parents_current_permission_mode(
         terminal_launch_args=parent_launch_args,
     )
     assert _inherited_parent_permission_launch_args(parent, child_harness, None) == expected
+
+
+@pytest.mark.parametrize("mode", ["bypass", "full-access"])
+def test_owned_same_runner_child_inherits_codex_skipping_mode(mode: str) -> None:
+    labels = {WRAPPER_LABEL_KEY: native_coding_agent_for_harness("codex-native").wrapper_label}
+    if mode == "bypass":
+        labels[CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY] = "1"
+    parent = Conversation(
+        id="parent",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id="parent",
+        labels=labels,
+        runner_id="runner",
+        host_id="host",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["codex-native"][mode],
+    )
+    assert _owned_child_skipping_launch_options(
+        parent,
+        harness="codex-native",
+        spec=_spec_with_config({"harness": "codex-native"}),
+        inherited_runner_id="runner",
+        host_id=None,
+        host_type="external",
+        user_id=None,
+        permission_store=None,
+        factory_active=False,
+    ) == (
+        PERMISSION_LAUNCH_ARGS["codex-native"][mode] or None,
+        {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"} if mode == "bypass" else {},
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"inherited_runner_id": None},
+        {"inherited_runner_id": "other-runner"},
+        {"host_id": "other-host"},
+        {"host_type": "managed"},
+        {"harness": "claude-native"},
+        {"factory_active": True},
+        {"spec": _spec_with_config({"harness": "codex-native", "yolo": False})},
+        {"user_id": "collaborator", "permission_store": Mock(get=Mock(return_value=None))},
+    ],
+)
+def test_skipping_mode_requires_owned_same_runner_child(change: dict[str, object]) -> None:
+    parent = Conversation(
+        id="parent",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id="parent",
+        labels={
+            WRAPPER_LABEL_KEY: native_coding_agent_for_harness("codex-native").wrapper_label,
+            CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1",
+        },
+        runner_id="runner",
+        host_id="host",
+    )
+    options = {
+        "harness": "codex-native",
+        "spec": _spec_with_config({"harness": "codex-native"}),
+        "inherited_runner_id": "runner",
+        "host_id": None,
+        "host_type": "external",
+        "user_id": None,
+        "permission_store": None,
+        "factory_active": False,
+        **change,
+    }
+    assert _owned_child_skipping_launch_options(parent, **options) is None
+
+
+def test_child_factory_checks_source_when_destination_is_not_factory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = Mock()
+    factory.may_be_enabled.return_value = True
+    factory.project_active.return_value = False
+    request = Mock()
+    request.app.state.factory = factory
+    request.state.child_project_id = None
+    request.state.parent_project_owners = {}
+    parent = Conversation(
+        id="parent", created_at=0, updated_at=0, root_conversation_id="parent", project_id="source"
+    )
+    project = Mock()
+    source_check = Mock(return_value=True)
+    monkeypatch.setattr(orchestration, "_factory_project_active", source_check)
+    assert orchestration._child_factory_active(request, project, parent)
+    source_check.assert_called_once_with(factory, "source")
 
 
 @pytest.mark.parametrize(

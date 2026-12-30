@@ -41,7 +41,10 @@ from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import session_stream
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes.sessions import routes_events as routes_events_module
-from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -1833,6 +1836,100 @@ async def test_native_subagent_yolo_args_derived_from_trusted_spec(
     )
     assert resp.status_code == 201, resp.text
     assert resp.json()["terminal_launch_args"] == expected_args
+
+
+@pytest.mark.parametrize("explicit_child_mode", [False, True])
+async def test_named_codex_worker_inherits_parent_automatic_review(
+    client: httpx.AsyncClient, db_uri: str, explicit_child_mode: bool
+) -> None:
+    config = {"permission_mode": "ask-for-approval"} if explicit_child_mode else {}
+    parent = await _create_parent_with_subagents(
+        client,
+        name="inherit-named-codex-mode",
+        sub_agents=[{"name": "impl", "harness": "codex-native", "config": config}],
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(parent["session_id"], {"omnigent.wrapper": "codex-native-ui"})
+    store.update_conversation(
+        parent["session_id"],
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+    )
+    response = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": parent["agent_id"],
+            "parent_session_id": parent["session_id"],
+            "title": "impl:inherit-mode",
+            "sub_agent_name": "impl",
+        },
+    )
+    assert response.status_code == 201, response.text
+    expected = "ask-for-approval" if explicit_child_mode else "approve-for-me"
+    assert (
+        response.json()["terminal_launch_args"] == PERMISSION_LAUNCH_ARGS["codex-native"][expected]
+    )
+
+
+async def test_named_codex_worker_inherits_owned_same_runner_bypass(
+    client: httpx.AsyncClient, app: FastAPI, db_uri: str
+) -> None:
+    register_test_runner(app, "runner_parent")
+    parent = await _create_parent_with_subagents(
+        client,
+        name="inherit-named-codex-bypass",
+        sub_agents=[{"name": "impl", "harness": "codex-native"}],
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(
+        parent["session_id"],
+        {"omnigent.wrapper": "codex-native-ui", CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"},
+    )
+    store.set_runner_id(parent["session_id"], "runner_parent")
+    response = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": parent["agent_id"],
+            "parent_session_id": parent["session_id"],
+            "title": "impl:inherit-bypass",
+            "sub_agent_name": "impl",
+        },
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["labels"][CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY] == "1"
+    assert response.json()["terminal_launch_args"] is None
+
+
+@pytest.mark.parametrize("mode", ["approve-for-me", "bypass"])
+async def test_bundled_codex_worker_inherits_parent_mode(
+    client: httpx.AsyncClient, app: FastAPI, db_uri: str, mode: str
+) -> None:
+    register_test_runner(app, "runner_parent")
+    parent = await _create_parent_session(client, agent_name="bundle-inherit-mode")
+    store = SqlAlchemyConversationStore(db_uri)
+    labels = {"omnigent.wrapper": "codex-native-ui"}
+    if mode == "bypass":
+        labels[CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY] = "1"
+    store.set_labels(parent["id"], labels)
+    store.set_runner_id(parent["id"], "runner_parent")
+    if mode == "approve-for-me":
+        store.update_conversation(
+            parent["id"], terminal_launch_args=PERMISSION_LAUNCH_ARGS["codex-native"][mode]
+        )
+    bundle = build_agent_bundle(
+        name="bundle-inherit-child",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+        include_llm=False,
+    )
+    response = await client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps({"parent_session_id": parent["id"]})},
+        files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+    )
+    assert response.status_code == 201, response.text
+    child = (await client.get(f"/v1/sessions/{response.json()['session_id']}")).json()
+    assert child["terminal_launch_args"] == (PERMISSION_LAUNCH_ARGS["codex-native"][mode] or None)
+    if mode == "bypass":
+        assert child["labels"][CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY] == "1"
 
 
 async def test_native_subagent_yolo_args_reject_overlong_spec_value(
