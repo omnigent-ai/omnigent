@@ -225,3 +225,46 @@ async def test_busy_held_input_and_buffered_follower_do_not_expire(
         with contextlib.suppress(asyncio.CancelledError):
             await runner_reports
         await startup.shutdown()
+
+
+async def test_heartbeats_after_one_hold_renew_receipt_until_they_stop(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Later heartbeats renew an earlier hold; silence still expires the receipt."""
+    env = startup_env
+    _configure(env, monkeypatch, saved_delivery=True)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    submitted: list[str] = []
+    startup.dispatch = _withholding_dispatch(env, submitted)
+    [head] = env.conv_store.list_pending_inputs(session_id)
+    await startup._deliver(env.app, session_id, head)
+    pending_id = pending_inputs.pending_id_for_stable_id(session_id, head.id)
+    assert pending_id is not None
+    identity = pending_inputs.delivery_attributes_for(session_id, pending_id)
+    try:
+        await _runner_report(
+            env, session_id, {"type": "response.heartbeat", "input_held": True, **identity}
+        )
+        busy_since = time.monotonic()
+        while True:
+            await _runner_report(env, session_id, {"type": "response.heartbeat"})
+            stopped_at = time.monotonic()
+            if stopped_at - busy_since > 1.25 * _RECEIPT_WINDOW:
+                break
+            await asyncio.sleep(_RECEIPT_WINDOW / 20)
+
+        assert env.conv_store.get_item(session_id, head.id).status == "incomplete"
+        await poll_until_async(
+            lambda: (
+                env.conv_store.get_item(session_id, head.id).status == "failed"
+                and pending_inputs.pending_id_for_stable_id(session_id, head.id) is None
+            ),
+            timeout_s=2.5 * _RECEIPT_WINDOW,
+        )
+        elapsed = time.monotonic() - stopped_at
+        assert 0.9 * _RECEIPT_WINDOW <= elapsed <= 2.5 * _RECEIPT_WINDOW
+        assert submitted == [head.data.content[-1]["text"]]
+    finally:
+        await startup.shutdown()

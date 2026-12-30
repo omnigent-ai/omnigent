@@ -709,14 +709,14 @@ def seconds_since_delivery_held(conversation_id: str, pending_id: str) -> float 
 
 
 def seconds_since_receipt_renewed(conversation_id: str, pending_id: str) -> float | None:
-    """Age of the last explicit hold, falling back to the queued input's lease."""
+    """Age of the latest queue lease renewal or explicit runner hold."""
     with _lock:
         entry = _pending.get(conversation_id, {}).get(pending_id)
         if entry is None:
             return None
-        renewed_at = entry.delivery_held_at
-        if renewed_at is None:
-            renewed_at = entry.created_at
+        renewed_at = entry.created_at
+        if entry.delivery_held_at is not None:
+            renewed_at = max(renewed_at, entry.delivery_held_at)
     return _now() - renewed_at
 
 
