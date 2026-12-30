@@ -492,6 +492,11 @@ function stackedTableLabels(table: HTMLTableElement) {
   if (!head || head.rows.length !== 1 || !body || table.children.length !== 2) return null;
   const headers = head.rows[0].cells;
   if (headers.length < 4) return null;
+  // Stacked labels are plain text and cannot stand in for an interactive header.
+  if (
+    head.querySelector("a, button, input, select, textarea, summary, [tabindex], [contenteditable]")
+  )
+    return null;
 
   const labels = [];
   for (const cell of headers) {
@@ -520,13 +525,22 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
   const { controls, isAnimating } = useContext(StreamdownContext);
   const [fullscreen, setFullscreen] = useState(false);
   const inlineTable = useRef<HTMLTableElement>(null);
+  const [narrow, setNarrow] = useState(false);
+
+  useLayoutEffect(() => {
+    const viewport = window.matchMedia("(width < 520px)");
+    const update = () => setNarrow(viewport.matches);
+    update();
+    viewport.addEventListener("change", update);
+    return () => viewport.removeEventListener("change", update);
+  }, []);
 
   // Keep labels out of the text Streamdown copies and exports. Streaming can
   // reuse cells, so update their labels only when the header or eligibility changes.
   useLayoutEffect(() => {
     const table = inlineTable.current;
     if (!table) return;
-    const labels = stackedTableLabels(table);
+    const labels = narrow ? stackedTableLabels(table) : null;
     if (!labels && !table.hasAttribute("data-chat-stackable")) return;
     table.toggleAttribute("data-chat-stackable", !!labels);
     for (const row of table.rows) {
@@ -538,7 +552,7 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
         }
       }
     }
-  }, [children]);
+  }, [children, narrow]);
 
   const showCopy = tableControlEnabled(controls, "copy");
   const showDownload = tableControlEnabled(controls, "download");
@@ -743,10 +757,9 @@ export function ChatCodeBlockPre({
   const chartFences = useContext(ChartFenceContext);
   const isChart = chartFences && isVegaLiteLanguage(language);
   const renderFenceCard = useContext(FenceCardContext);
-  // Soft-wrap long lines by default so users don't have to scroll horizontally
-  // to read code blocks. The toggle restores Streamdown's native
-  // horizontal-scroll view for every block, and the choice persists.
-  const wrap = useCodeBlockWordWrap();
+  const preferredWrap = useCodeBlockWordWrap();
+  // Diagram detection is a guess. Overriding it should not change how other blocks wrap.
+  const [wrapDiagram, setWrapDiagram] = useState(false);
   const isMermaid = isMermaidPre(children);
   const fenceOpen = useIsCodeFenceIncomplete();
   const textDiagram =
@@ -754,6 +767,7 @@ export function ChatCodeBlockPre({
     !unclosedFence &&
     ["", "text", "txt", "plaintext", "ascii"].includes(language) &&
     isTextDiagram(code);
+  const wrap = textDiagram ? wrapDiagram : preferredWrap;
   // A diagram drawn from a fence that is still streaming redraws on every update,
   // so in streaming text its source shows while the fence is open and stays until
   // the diagram draws. The fence's language can arrive after the fence opens.
@@ -786,7 +800,8 @@ export function ChatCodeBlockPre({
     <div
       className={cn(
         "chat-code-block relative",
-        textDiagram ? "chat-code-diagram" : wrap && "chat-code-wrap",
+        textDiagram && "chat-code-diagram",
+        wrap && "chat-code-wrap",
         showShellAction
           ? "[&_[data-streamdown=code-block-header]]:pr-32"
           : "[&_[data-streamdown=code-block-header]]:pr-24",
@@ -794,7 +809,10 @@ export function ChatCodeBlockPre({
     >
       <StreamdownContext.Provider value={bodyContext}>{body}</StreamdownContext.Provider>
       <div className="absolute top-px right-2 z-10 flex h-10 items-center gap-1">
-        {!textDiagram && <ChatCodeBlockWrapToggle onToggle={toggleCodeBlockWordWrap} wrap={wrap} />}
+        <ChatCodeBlockWrapToggle
+          onToggle={textDiagram ? () => setWrapDiagram((value) => !value) : toggleCodeBlockWordWrap}
+          wrap={wrap}
+        />
         {showShellAction && (
           <Button
             aria-label="Run in a new shell"

@@ -652,6 +652,44 @@ describe("MessageResponse tables", () => {
   const header = "| Route | Distance | Time | Notes |\n| --- | ---: | --- | --- |\n";
   const wide = header + `| [Lake](https://example.com/walk) | 3 km | \`noon\` | ${notes} |`;
 
+  let viewport: EventTarget & { matches: boolean };
+
+  beforeEach(() => {
+    viewport = Object.assign(new EventTarget(), { matches: true });
+    const matchMedia = window.matchMedia;
+    vi.stubGlobal("matchMedia", (query: string) =>
+      query === "(width < 520px)" ? viewport : matchMedia(query),
+    );
+  });
+
+  it("keeps linked headers in the scrolling grid, including after streaming updates", async () => {
+    const { rerender } = render(<MessageResponse isStreaming>{wide}</MessageResponse>);
+    expect(await screen.findByText(notes)).toHaveAttribute("data-label", "Notes");
+    const linked = wide.replace("Route", "[Route](https://example.com/routes)");
+    rerender(<MessageResponse isStreaming>{linked}</MessageResponse>);
+    const link = await screen.findByRole("link", { name: "Route" });
+    expect(link.closest("th")).not.toBeNull();
+    expect(link.closest("table")).not.toHaveAttribute("data-chat-stackable");
+    expect(screen.getByText(notes)).not.toHaveAttribute("data-label");
+  });
+
+  it("only labels inline tables below the stacking breakpoint", async () => {
+    viewport.matches = false;
+    render(<MessageResponse>{wide}</MessageResponse>);
+    const cell = await screen.findByText(notes);
+    expect(cell).not.toHaveAttribute("data-label");
+    viewport.matches = true;
+    act(() => {
+      viewport.dispatchEvent(new Event("change"));
+    });
+    expect(cell).toHaveAttribute("data-label", "Notes");
+    viewport.matches = false;
+    act(() => {
+      viewport.dispatchEvent(new Event("change"));
+    });
+    expect(cell).not.toHaveAttribute("data-label");
+  });
+
   it("labels inline cells without changing their text, markup or fullscreen table", async () => {
     render(<MessageResponse>{wide}</MessageResponse>);
     const table = await screen.findByRole("table");
@@ -812,14 +850,17 @@ describe("MessageResponse code-block copy", () => {
     ["txt", "┌──────┐\n│ Lake │\n└──────┘"],
     ["plaintext", "Weekend\n├── Pack\n└── Lunch"],
     ["ascii", "+------+\n| Lake |\n+------+"],
-  ])("keeps %s diagrams unwrapped without changing the preference", async (language, diagram) => {
+  ])("starts %s diagrams unwrapped without changing the preference", async (language, diagram) => {
     const { container } = render(
       <MessageResponse>{`\`\`\`${language}\n${diagram}\n\`\`\``}</MessageResponse>,
     );
     await screen.findByRole("button", { name: "Copy Code" });
     expect(container.querySelector(".chat-code-block")).toHaveClass("chat-code-diagram");
     expect(container.querySelector(".chat-code-block")).not.toHaveClass("chat-code-wrap");
-    expect(screen.queryByRole("button", { name: "Toggle word wrap" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Toggle word wrap" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
     expect(readCodeBlockWordWrap()).toBe(true);
   });
 
@@ -844,12 +885,38 @@ describe("MessageResponse code-block copy", () => {
     expect(container.querySelector(".chat-code-diagram")).toBeNull();
   });
 
+  it("wraps a detected result grid independently of other diagrams and ordinary code", async () => {
+    const grid = "+----+-------+\n| id | name  |\n+----+-------+";
+    const markdown = [grid, map, "ordinary text"]
+      .map((code) => "```text\n" + code + "\n```")
+      .join("\n\n");
+    render(<MessageResponse>{markdown}</MessageResponse>);
+    const [result, diagram, ordinary] = await screen.findAllByRole("button", {
+      name: "Toggle word wrap",
+    });
+    expect(result).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(result);
+    expect(result).toHaveAttribute("aria-pressed", "true");
+    expect(result.closest(".chat-code-block")).toHaveClass("chat-code-wrap");
+    expect(diagram).toHaveAttribute("aria-pressed", "false");
+    expect(ordinary).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(result);
+    expect(result).toHaveAttribute("aria-pressed", "false");
+    expect(readCodeBlockWordWrap()).toBe(true);
+  });
+
   it("only switches to a diagram when the fence closes, even while streaming", async () => {
     const open = "```text\n" + map + "\n";
     const { container, rerender } = render(<MessageResponse isStreaming>{open}</MessageResponse>);
     const toggle = await screen.findByRole("button", { name: "Toggle word wrap" });
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
     rerender(<MessageResponse isStreaming>{open + "```"}</MessageResponse>);
-    await waitFor(() => expect(toggle).not.toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Toggle word wrap" })).toHaveAttribute(
+        "aria-pressed",
+        "false",
+      ),
+    );
     expect(container.querySelector(".chat-code-block")).toHaveClass("chat-code-diagram");
 
     rerender(<MessageResponse mode="static">{open}</MessageResponse>);
