@@ -13,7 +13,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
-from typing import Annotated, Any, Literal, Self, cast
+from typing import Annotated, Any, ClassVar, Literal, Self, cast
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
 from pydantic import (
@@ -314,8 +314,41 @@ LaneValues = Annotated[
 ]
 
 
-class TicketCountsQuery(BaseModel):
+class PriorityModeQuery(BaseModel):
+    """Validate new filters only when their board mode uses them."""
+
+    legacy_ignored: ClassVar[tuple[str, ...]] = ()
+
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_inactive_filters(cls, data: dict[str, Any]) -> dict[str, Any]:
+        if data.get("priority") is None and (
+            "order" not in cls.model_fields or data.get("order", "newest") == "newest"
+        ):
+            return {name: value for name, value in data.items() if name not in cls.legacy_ignored}
+        return data
+
+
+class ReadStateQuery(PriorityModeQuery):
+    """Preserve legacy marker pages unless a filtered board mode is selected."""
+
+    legacy_ignored = ("needs", "owner", "kind", "q")
+
+    stage_id: StageFilter = None
+    priority: PriorityFilter = None
+    order: Literal["newest", "priority"] = "newest"
+    needs: NeedsFilter | None = None
+    owner: OwnerFilter = None
+    kind: str | None = Field(default=None, max_length=64)
+    q: str | None = None
+    after: Cursor = None
+    limit: int = Field(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX)
+
+
+class TicketCountsQuery(PriorityModeQuery):
     """Keep lane validation ordered while allowing priority totals without lanes."""
+
+    legacy_ignored = ("kind",)
 
     group: Group | None = None
     values: LaneValues = None
@@ -323,7 +356,7 @@ class TicketCountsQuery(BaseModel):
     owner: OwnerFilter = None
     q: str | None = Field(default=None, max_length=_QUERY_MAX_CHARS)
     priority: PriorityFilter = None
-    kind: str | None = Field(default=None, max_length=64)
+    kind: str | None = None
 
     @model_validator(mode="wrap")
     @classmethod
@@ -332,8 +365,6 @@ class TicketCountsQuery(BaseModel):
     ) -> Self:
         if data.get("priority") is not None:
             return handler(data)
-        # Lane counts ignore kind, so its length must not reject a request.
-        data = {name: value for name, value in data.items() if name != "kind"}
         errors: list[InitErrorDetails] = [
             {"type": "missing", "loc": (name,), "input": None}
             for name in ("group", "value")
@@ -525,7 +556,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         order: Literal["newest", "priority"] = "newest",
         owner: OwnerFilter = None,
         priority: PriorityFilter = None,
-        q: str | None = Query(default=None, max_length=_QUERY_MAX_CHARS),
+        q: str | None = None,
         kind: Annotated[
             str | None, Query(max_length=64, description="The indexed kind ID" + _EMPTY_HINT)
         ] = None,
@@ -649,8 +680,8 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         needs: NeedsFilter | None = None,
         owner: OwnerFilter = None,
         priority: PriorityFilter = None,
-        kind: str | None = Query(default=None, max_length=64),
-        group: Group | None = None,
+        kind: str | None = None,
+        group: str | None = None,
         q: str | None = Query(default=None, max_length=_QUERY_MAX_CHARS),
     ) -> dict[str, Any]:
         """How many tickets each stage holds, counted up to a bound per stage, with the
@@ -992,32 +1023,24 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     async def read_state(
         request: Request,
         caller: reader,
-        stage_id: StageFilter = None,
-        priority: PriorityFilter = None,
-        order: Literal["newest", "priority"] = "newest",
-        needs: NeedsFilter | None = None,
-        owner: OwnerFilter = None,
-        kind: str | None = Query(default=None, max_length=64),
-        q: str | None = Query(default=None, max_length=_QUERY_MAX_CHARS),
-        after: Cursor = None,
-        limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
+        filters: Annotated[ReadStateQuery, Query()],
     ) -> dict[str, Any]:
         """Which of a page of the board's tickets have activity the caller hasn't read."""
-        if priority is not None and q is not None:
+        if filters.priority is not None and filters.q is not None:
             raise HTTPException(400, "Clear search to filter by priority")
         page = await run(
             request,
             caller,
             inbox.read_state,
-            stage_id=stage_id,
-            priority=priority,
-            order=order,
-            needs=needs,
-            owner=_owners(owner),
-            kind=kind,
-            after=after,
-            limit=limit,
+            stage_id=filters.stage_id,
+            priority=filters.priority,
+            order=filters.order,
+            needs=filters.needs,
+            owner=_owners(filters.owner),
+            kind=filters.kind,
+            after=filters.after,
+            limit=filters.limit,
         )
-        return _listing(page, priority=priority)
+        return _listing(page, priority=filters.priority)
 
     return router

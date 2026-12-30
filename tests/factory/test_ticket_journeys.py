@@ -6,6 +6,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from itertools import combinations
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs
@@ -4000,36 +4001,71 @@ async def test_priority_order_without_filter_keeps_read_state_pages_aligned(boar
         assert (after is not None) == (index == 0)
 
 
-@pytest.mark.parametrize(
-    "filters",
-    [
-        "needs=input",
-        "owner=nobody@example.com",
-        "owner=nobody@example.com&owner=other@example.com",
-        "kind=unmatched",
-    ],
-)
-async def test_read_state_without_priority_preserves_unfiltered_pages(
-    board: Any, filters: str
-) -> None:
+async def test_read_state_without_priority_preserves_unfiltered_pages(board: Any) -> None:
     """Guard legacy marker pages and cursor continuation when unrelated filters are present."""
     for title in ("Older work", "Newer work"):
         await board.request("POST", title=title)
     path = f"/v1/projects/{board.project}/read-state?stage_id=open&limit=1"
+    ignored = (
+        "needs=input",
+        "needs=bad",
+        "needs=",
+        "needs=" + "x" * 65,
+        "owner=nobody@example.com",
+        "owner=nobody@example.com&owner=other@example.com",
+        "owner=" + "x" * 257,
+        "&".join(f"owner=person{index}@example.com" for index in range(101)),
+        "kind=unmatched",
+        "kind=" + "x" * 65,
+        "q=" + "x" * 501,
+    )
     after = None
     found = []
     while True:
         suffix = "&after=" + after if after else ""
         baseline = await board.client.get(path + suffix, headers=AS_ALICE)
-        filtered = await board.client.get(path + suffix + "&" + filters, headers=AS_ALICE)
-        assert baseline.status_code == filtered.status_code == 200, filtered.text
-        assert "applied_owners" not in filtered.json()
-        assert filtered.json() == baseline.json()
-        found.extend(row["ticket_id"] for row in filtered.json()["data"])
+        assert baseline.status_code == 200, baseline.text
+        for order in ("", "&order=newest"):
+            for filters in (*ignored, "&".join(ignored)):
+                filtered = await board.client.get(
+                    path + suffix + order + "&" + filters, headers=AS_ALICE
+                )
+                assert filtered.status_code == 200, filtered.text
+                assert filtered.json() == baseline.json()
+        found.extend(row["ticket_id"] for row in baseline.json()["data"])
         after = baseline.json()["next_cursor"]
         if after is None:
             break
     assert len(found) == 2
+
+
+async def test_unfiltered_listing_and_summary_ignore_unused_parameters(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guard successful legacy responses when unused filters exceed the new mode's limits."""
+    observed_at = time.time()
+    monkeypatch.setattr(time, "time", lambda: observed_at)
+    await board.request("POST", title="Example work")
+    for suffix, ignored in (
+        (
+            "",
+            ("q=ignored", "q=" + "x" * 501, "&".join(["q=ignored"] * 101)),
+        ),
+        (
+            "/summary",
+            (
+                "group=other",
+                "group=" + "x" * 65,
+                "kind=" + "x" * 65,
+                "&".join(["group=other&kind=" + "x" * 65] * 101),
+            ),
+        ),
+    ):
+        baseline = await board.request("GET", suffix)
+        for size in (1, 2):
+            for filters in combinations(ignored, size):
+                actual = await board.request("GET", suffix + "?" + "&".join(filters))
+                assert actual == baseline
 
 
 @pytest.mark.parametrize("count", [5, 6, 1000])
