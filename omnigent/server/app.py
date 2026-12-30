@@ -3894,6 +3894,8 @@ def create_app(
                 unregister_factory_tools()
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
+            # Saves still writing a launch's outcome would otherwise be lost with the process.
+            await app_inst.state.managed_launches.drain_streak_saves()
             # Record the events the trigger worker still holds, briefly; then another app
             # in this process must not record into this one's stores.
             await asyncio.to_thread(session_triggers.flush)
