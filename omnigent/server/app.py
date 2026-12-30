@@ -225,7 +225,7 @@ from omnigent.server.routes.sessions import (
     set_server_host_registry,
     set_server_runner_router,
 )
-from omnigent.server.routes.sharing import create_sharing_router
+from omnigent.server.routes.sharing import create_sharing_router, sharing_settings_editable
 from omnigent.server.routes.space_permissions import stores_space_grants
 from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.server.routes.usage import create_usage_router
@@ -394,6 +394,9 @@ class ServerInfoResponse(BaseModel):
     # Whether this server mounts its built-in user directory (``GET /auth/users``
     # and the routes beside it), which the web app's Members page reads.
     user_directory_available: bool
+    # Whether an admin can change any setting on the web app's Sharing page:
+    # false when the deployment sets every one of them itself.
+    sharing_settings_editable: bool
     ticket_activity_push: bool = False
     factory_project_updates: bool = False
     # Whether the per-project updates socket pushes ``settings_changed`` for ``changes``.
@@ -1330,11 +1333,12 @@ class _HttpMetricsMiddleware:
         # session-scoped request inherit the session id (ambient, from the route
         # ``{session_id}`` param — set to None for non-session routes so no stale
         # value leaks and no non-session route is mis-attributed).
-        operation, audit_route, audit_session_id = _resolve_audit_route(request)
+        operation, audit_route, audit_session_id, audit_project_id = _resolve_audit_route(request)
         set_current_session_id(audit_session_id)
         reset_request_audit_attrs()
         client_audit = request_client_audit_attributes(request.headers)
         add_audit_attrs(**client_audit)
+        add_audit_attrs(project_id=audit_project_id)
         if operation == "create_session":
             _logger.info(
                 "Session creation requested",
@@ -1635,8 +1639,8 @@ def _bump_route_views_epoch(app: FastAPI) -> None:
     app.state._route_views_epoch = getattr(app.state, "_route_views_epoch", 0) + 1
 
 
-def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
-    """Resolve ``(operation, route_template, session_id)`` before routing.
+def _resolve_audit_route(request: Request) -> tuple[str, str, str | None, str | None]:
+    """Resolve ``(operation, route_template, session_id, project_id)`` before routing.
 
     ``request.scope["route"]`` is only populated *after* routing (inside
     ``call_next``), so to name the pre-call ``start`` audit event and bind the
@@ -1644,8 +1648,9 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
     operation is the matched route's name (its handler function name, e.g.
     ``create_session``); the session id comes from the matched route's
     ``{session_id}`` path param — never the loose path regex — so a non-session
-    route (or ``/v1/sessions`` list) resolves to a null session id. Returns
-    ``("unmatched", "<unmatched>", None)`` when nothing matches.
+    route (or ``/v1/sessions`` list) resolves to a null session id. The project
+    id likewise comes from the matched route's ``{project_id}`` path param.
+    Returns ``("unmatched", "<unmatched>", None, None)`` when nothing matches.
     """
     route_path = get_route_path(request.scope)
     standard_route_types = (Route, APIRoute)
@@ -1666,9 +1671,9 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
         if match is Match.FULL:
             name = getattr(route, "name", None) or "unmatched"
             template = getattr(route, "path", _UNMATCHED_ROUTE_TEMPLATE)
-            session_id = child_scope.get("path_params", {}).get("session_id")
-            return name, template, session_id
-    return "unmatched", _UNMATCHED_ROUTE_TEMPLATE, None
+            path_params = child_scope.get("path_params", {})
+            return name, template, path_params.get("session_id"), path_params.get("project_id")
+    return "unmatched", _UNMATCHED_ROUTE_TEMPLATE, None, None
 
 
 def _emit_audit_event(
@@ -4350,6 +4355,8 @@ def create_app(
     app.state.space_sharing_available = lambda: (
         app.state.spaces_available() and app.state.feature_flags.enabled(Feature.SPACE_SHARING)
     )
+    # Optional async ``space_sharing_available`` for /v1/info, for a gate that blocks to read.
+    app.state.space_sharing_info = None
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
     )
@@ -5613,6 +5620,13 @@ def create_app(
         if accounts_enabled and account_store is not None:
             users = await asyncio.to_thread(account_store.list_users)
             needs_setup = not any(u.has_password for u in users)
+        # A deployment whose gate reads over the network supplies an async reader for it.
+        space_sharing_info = app.state.space_sharing_info
+        space_sharing_available = (
+            await space_sharing_info()
+            if space_sharing_info is not None
+            else app.state.space_sharing_available()
+        )
         # databricks_features gates the Databricks-only UI hints (the
         # "Databricks Lakebox" connect tab). True only when the lakebox launcher
         # module is present; otherwise the SPA shows the provider-agnostic hints.
@@ -5756,6 +5770,7 @@ def create_app(
                 and app.state.feature_flags.may_be_enabled(Feature.FACTORY),
                 "durable_initial_input": startup_inputs is not None,
                 "user_directory_available": app.state.user_directory_available,
+                "sharing_settings_editable": sharing_settings_editable(app.state),
                 "ticket_activity_push": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
@@ -5825,14 +5840,13 @@ def create_app(
                 "workflow_sharing": workflows_available
                 and stores_workflow_grants(permission_store),
                 "spaces": app.state.spaces_available(),
-                "space_sharing": app.state.space_sharing_available()
-                and stores_space_grants(permission_store),
+                "space_sharing": space_sharing_available and stores_space_grants(permission_store),
                 "space_copy": app.state.spaces_available(),
                 # Templates are the owner's without sharing, so they need only spaces.
                 "space_templates": app.state.spaces_available(),
                 # Template pages and their use (/v1/spaces/templates/{id}, .../use). Off with
                 # space sharing, so clients offer no template links.
-                "space_template_links": app.state.space_sharing_available(),
+                "space_template_links": space_sharing_available,
                 "space_template_sample_data": app.state.spaces_available(),
                 "space_shared_listing": getattr(app.state, "space_access", None) is None
                 or app.state.space_access.lists_shared,

@@ -468,6 +468,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         async def retire_and_unregister() -> None:
             removed = await asyncio.to_thread(retire_rule, factory, rule, actor=caller.user_id)
+            factory.queue_usage(
+                "connection.removed",
+                project_id=caller.project.id,
+                user_id=caller.user_id,
+                author="person",
+                props={"provider": rule.provider},
+            )
             if removed:
                 await sync_manager(request, removed, removed=True)
 

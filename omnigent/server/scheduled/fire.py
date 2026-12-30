@@ -100,6 +100,7 @@ from omnigent.factory.slack_manager_fire import (
     skip_disabled_manager_fire,
 )
 from omnigent.factory.slack_trigger import manager_marker_policy
+from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -246,6 +247,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     STARTUP_SETTLED_BY_LABEL,
+    TIMER_WAKE_FAILURE_LABEL_PREFIX,
     ConversationNotFoundError,
     failed_unbound_startup,
     muted_labels,
@@ -1449,7 +1451,9 @@ async def _disable_for_deleted_owner(
     )
 
 
-async def _pause_for_revoked_identity(deps: FireDeps, task: ScheduledTask) -> bool:
+async def _pause_for_revoked_identity(
+    deps: FireDeps, task: ScheduledTask, *, why: str = "owner can no longer be acted for"
+) -> bool:
     """Pause an active task whose owner can no longer be acted for; return whether it paused.
 
     Unlike disabling a deleted owner's task, pausing keeps the task, its run history
@@ -1478,9 +1482,7 @@ async def _pause_for_revoked_identity(deps: FireDeps, task: ScheduledTask) -> bo
             _logger.warning("scheduled fire: could not pause task %s", task.id, exc_info=True)
         return False
     if paused is not None:
-        _logger.warning(
-            "scheduled fire: task %s owner can no longer be acted for; paused task", task.id
-        )
+        _logger.warning("scheduled fire: task %s %s; paused task", task.id, why)
     return paused is not None
 
 
@@ -4900,6 +4902,12 @@ def _timer_host_retries_enabled(deps: FireDeps) -> bool:
     return flags is not None and flags.enabled(Feature.TIMER_HOST_RETRIES)
 
 
+def _timer_wake_failure_pause_enabled(deps: FireDeps) -> bool:
+    """Whether a repeating timer whose wakes keep reaching no runner is paused."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.TIMER_WAKE_FAILURE_PAUSE)
+
+
 def _timer_identity_retries_enabled(deps: FireDeps) -> bool:
     """Whether a one-shot timer whose owner couldn't be acted for fires again later."""
     flags = getattr(deps.app_state, "feature_flags", None)
@@ -5140,6 +5148,65 @@ async def _check_timer_wake(deps: FireDeps, task: ScheduledTask, conv: Conversat
     raise TimerWakeRefused(reason)
 
 
+# Failed wakes in a row before a repeating timer is paused, and the least time they span.
+# One failed sandbox launch holds off unattended retries for 15 minutes or more, so a
+# frequent timer would otherwise reach the count on a single real failure.
+_TIMER_WAKE_FAILURE_LIMIT = 5
+_TIMER_WAKE_FAILURE_MIN_SPAN_S = 60 * 60
+
+
+async def _count_failed_timer_wake(
+    deps: FireDeps, task: ScheduledTask, conv: Conversation, now: float
+) -> str | None:
+    """Count a wake that reached no runner; return why to pause the timer, or ``None``.
+
+    The count is a label on the timer's session, since a timer keeps only its newest run.
+    If it can't be read or saved, the firing just fails as before.
+    """
+    key = TIMER_WAKE_FAILURE_LABEL_PREFIX + task.id
+    count, first_at = 0, int(now)
+    try:
+        # A deployment's gate may read a remote flag service, so it's read off the loop.
+        if not await asyncio.to_thread(_timer_wake_failure_pause_enabled, deps):
+            return None
+        with contextlib.suppress(ValueError):
+            count, first_at = map(int, conv.labels.get(key, "").split(":"))
+        count += 1
+        if count < _TIMER_WAKE_FAILURE_LIMIT or now - first_at < _TIMER_WAKE_FAILURE_MIN_SPAN_S:
+            await asyncio.to_thread(
+                deps.conversation_store.set_labels,
+                conv.id,
+                {key: f"{count}:{first_at}"},
+                require_conversation=True,
+            )
+            return None
+        # Cleared before the pause, so a timer made active again starts a new count.
+        await asyncio.to_thread(deps.conversation_store.delete_label, conv.id, key)
+    except Exception:
+        _logger.warning(
+            "scheduled fire: could not count a failed wake of timer %s", task.id, exc_info=True
+        )
+        return None
+    backoff = deps.managed_launches.unattended_backoff(conv.id) if deps.managed_launches else None
+    cause = f" Last error: {backoff[0].error.rstrip('.')}." if backoff else ""
+    return (
+        f"Paused: {count} wakes in a row reached no runner.{cause} "
+        "Once the session can run again, cancel this timer and set a new one."
+    )
+
+
+async def _pause_unreachable_timer(
+    deps: FireDeps, task: ScheduledTask, recorder: _ClaimedRunRecorder, session_id: str, why: str
+) -> bool:
+    """Pause the timer and record *why* on its run; return whether it paused."""
+    if not await _pause_for_revoked_identity(deps, task, why="kept reaching no runner"):
+        return False
+    await recorder.finish(
+        "failed", conversation_id=session_id, error=why, error_code="timer_wake_paused"
+    )
+    return True
+
+
 async def _fire_timer(
     deps: FireDeps,
     task: ScheduledTask,
@@ -5160,7 +5227,8 @@ async def _fire_timer(
     unless it may have reached the runner. The session's input policies check the wake as
     they would a message. A cancel stops later firings; one already on its way may still
     arrive. A wake that finds its host's tunnel on another replica's route, before its
-    prompt is sent, gets the firing back the same way.
+    prompt is sent, gets the firing back the same way. With ``timer_wake_failure_pause``
+    on, a repeating timer whose wakes keep reaching no runner is paused.
     """
     session_id = task.session_id
     assert session_id is not None  # a timer always names its session
@@ -5260,6 +5328,14 @@ async def _fire_timer(
         ):
             return
         _logger.exception("scheduled fire: timer %s could not wake session %s", task.id, conv.id)
+        # A one-time timer has no later firing to stop.
+        if not is_one_time_rule(task.rrule) and _is_unreachable_session(exc):
+            why = await _count_failed_timer_wake(deps, task, conv, now())
+            # Joined, so a cancelled firing can't pause the timer without recording why.
+            if why is not None and await await_joined(
+                _pause_unreachable_timer(deps, task, recorder, conv.id, why)
+            ):
+                return
         await recorder.finish(
             "failed",
             conversation_id=conv.id,
@@ -5267,6 +5343,15 @@ async def _fire_timer(
             error_code="launch_failed",
         )
         return
+    failures_key = TIMER_WAKE_FAILURE_LABEL_PREFIX + task.id
+    # Cleared with the feature off too, so turning it on never resumes an old count.
+    if failures_key in conv.labels:
+        try:
+            await asyncio.to_thread(deps.conversation_store.delete_label, conv.id, failures_key)
+        except Exception:
+            _logger.warning(
+                "scheduled fire: could not clear timer %s's failed wakes", task.id, exc_info=True
+            )
     await recorder.finish("succeeded", conversation_id=conv.id)
 
 
