@@ -1337,6 +1337,10 @@ class FactoryTools:
         *,
         request: Request | None = None,
     ) -> dict[str, Any]:
+        add_audit_attrs(
+            factory_tool=name if name in _BY_NAME else "unknown",
+            project_id=conversation.project_id,
+        )
         tool = _BY_NAME.get(name)
         if tool is None:
             return _error(f"Unknown Factory tool {name!r}")
