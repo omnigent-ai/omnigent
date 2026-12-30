@@ -1,7 +1,7 @@
 """Add workflow answers.
 
 Revision ID: 4c1d7a9e2b6f
-Revises: 3fd1939f09ed
+Revises: 9c27d4e8b6a1
 
 ``workflow_answers`` records how the user answered each
 ``sys_workflow_request_input`` question set: the request ID the tool returns,
@@ -19,7 +19,7 @@ build keep working on the migrated schema, since they never touch the new
 table. An older build does not start on it, though: startup refuses a schema
 revision the build does not know.
 
-Rollback: stop the servers, downgrade to ``3fd1939f09ed`` with a build that
+Rollback: stop the servers, downgrade to ``9c27d4e8b6a1`` with a build that
 includes this migration, then start the older build. The downgrade drops every
 recorded answer; the questions and their journal statuses are unaffected.
 """
@@ -33,7 +33,7 @@ from sqlalchemy.dialects.mysql import VARBINARY
 from omnigent.db.db_models import Uuid16
 
 revision: str = "4c1d7a9e2b6f"
-down_revision: str | None = "3fd1939f09ed"
+down_revision: str | None = "9c27d4e8b6a1"
 branch_labels: tuple[str, ...] | None = None
 depends_on: tuple[str, ...] | None = None
 
