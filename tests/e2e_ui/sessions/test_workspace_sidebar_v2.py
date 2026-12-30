@@ -1384,7 +1384,7 @@ _WATCH = """(() => {
 })()"""
 
 
-@pytest.mark.parametrize("attempt", range(24))
+@pytest.mark.parametrize("attempt", range(16))
 def test_diagnose_narrow_palette(
     page: Page, seeded_session: tuple[str, str], attempt: int
 ) -> None:
@@ -1392,13 +1392,49 @@ def test_diagnose_narrow_palette(
     _stub_github(page)
     _set_flag(page, True)
     page.add_init_script(_WATCH)
+    slow = [
+        "/v1/info",
+        "/v1/me",
+        "/v1/harnesses",
+        "/v1/hosts",
+        "include_items=false",
+        "/agent",
+        "/items?",
+        "/stream",
+        "/health",
+        "/resources/github",
+        "/resources/environments",
+        "/resources/terminals",
+        "/v1/sessions?",
+        "/v1/sessions/projects",
+        "/v1/extensions",
+        "/assets/",
+    ][attempt]
+    page.add_init_script(
+        "const wait = (ms) => new Promise((done) => setTimeout(done, ms));"
+        "const plain = window.fetch;"
+        f"window.fetch = async (input, init) => {{ const url = input.url ?? String(input);"
+        f"const answer = await plain(input, init); if (url.includes({json.dumps(slow)}))"
+        "await wait(1500); return answer; };"
+    )
+    if slow == "/assets/":
+        started: set[str] = set()
+
+        def hold(route: Route) -> None:
+            if "alette" in route.request.url and route.request.url not in started:
+                started.add(route.request.url)
+                page.wait_for_timeout(300)
+            route.continue_()
+
+        page.route("**/assets/**", hold)
     _open_session(page, base_url, session_id, "narrow-desktop")
     actions = page.get_by_role("button", name=re.compile(r"^(?:Conversation|Session) actions$"))
     expect(actions).to_be_visible(timeout=30_000)
     page.keyboard.press("ControlOrMeta+k")
     palette = page.get_by_test_id("command-palette-input")
-    page.wait_for_timeout(3000)
+    page.evaluate("window.__log.push([Math.round(performance.now()), 'pressed'])")
+    page.wait_for_timeout(4000)
     lost = palette.count() == 0
-    print("PALETTE", attempt, "LOST" if lost else "ok")
+    print("PALETTE", attempt, slow, "LOST" if lost else "ok")
     if lost or attempt == 0:
         print("WATCH", attempt, json.dumps(page.evaluate("window.__log")))
