@@ -581,11 +581,26 @@ async def test_a_slack_thread_has_at_most_one_open_ticket(manager: Any) -> None:
         f"{tickets}/{elsewhere.json()['id']}", json={"add_labels": [thread]}
     )
     assert taken.status_code == 409 and first in taken.text, taken.text
-    # Once the thread's ticket ends, a new request in it may file one.
+    # Once the thread's ticket ends, a new request in it may file one; reopened, it holds the
+    # thread again.
+    for stage in ("done", "open"):
+        moved = await env.client.patch(f"{tickets}/{first}", json={"stage_id": stage})
+        assert moved.status_code == 200, moved.text
+    reopened = await env.client.post(tickets, json={"title": "Again", "labels": [thread]})
+    assert reopened.status_code == 409 and first in reopened.text, reopened.text
     done = await env.client.patch(f"{tickets}/{first}", json={"stage_id": "done"})
     assert done.status_code == 200, done.text
     again = await env.client.post(tickets, json={"title": "New request", "labels": [thread]})
     assert again.is_success, again.text
+    # Reopening the older ticket checks no thread, so two are open; the newer one holds it.
+    reopened = await env.client.patch(f"{tickets}/{first}", json={"stage_id": "open"})
+    assert reopened.status_code == 200, reopened.text
+    held = await env.client.post(tickets, json={"title": "Third", "labels": [thread]})
+    assert held.status_code == 409 and again.json()["id"] in held.text, held.text
+    # A reply's permalink without thread_ts names the reply's own timestamp as its thread.
+    alone = {**thread, "value": "https://slack.com/archives/C0FORWARD/p1700000000000150"}
+    filed = await env.client.post(tickets, json={"title": "From a reply", "labels": [alone]})
+    assert filed.is_success, filed.text
 
 
 async def test_a_failed_thread_note_after_the_commit_keeps_the_ticket(
@@ -633,10 +648,20 @@ async def test_slack_reply_instructions_in_forward_and_slot(
     from omnigent.server.session_orchestration import orchestration_message
 
     env = manager
+    reads: list[str] = []
+    # The forward and the slot each read the team once.
+    once = [env.project] if team else []
     if team:
-        env.factory.factory_team = lambda project: (
-            FactoryTeam("team-1", "principal-1", "host-1") if project.id == env.project else None
-        )
+
+        def team_of(project: Any) -> FactoryTeam | None:
+            reads.append(project.id)
+            return (
+                FactoryTeam("team-1", "principal-1", "host-1")
+                if project.id == env.project
+                else None
+            )
+
+        env.factory.factory_team = team_of
     if reply_as_bot is not None:
         assert env.beta.update_claim_metadata(
             env.project,
@@ -664,6 +689,7 @@ async def test_slack_reply_instructions_in_forward_and_slot(
         with pytest.raises(OmnigentError, match="only as @omni") as refused:
             session_messaging.forwarding_context(env.factory, env.tasks, source, env.router)
         assert refused.value.message == TEAM_REPLIES_NEED_BOT
+        assert reads == once
         call = BetaToolCall(
             env.factory,
             lead,
@@ -671,14 +697,17 @@ async def test_slack_reply_instructions_in_forward_and_slot(
             {"ticket_id": await _thread_ticket(env), "text": "The result is ready."},
             {"run_as": ALICE},
         )
+        reads.clear()
         with pytest.raises(OmnigentError, match="only as @omni"):
             slot_tool(call)
+        assert reads == once
         assert env.beta.list_docs(env.project, "slack_msg", limit=5).items == []
         return
     destination = session_messaging.forwarding_context(
         env.factory, env.tasks, env.conversations.get_conversation(env.source), env.router
     )
     assert destination is not None and destination.delivery is not None
+    assert reads == once
     context, delivery = destination.context, destination.delivery
     # Exactly the validated ids, with a fresh 32-hex record id: no channel, text or digest.
     record_id = uuid.UUID(delivery.record_id).hex
@@ -709,6 +738,7 @@ async def test_slack_reply_instructions_in_forward_and_slot(
 
     ticket_id = await _thread_ticket(env)
     reply_text = "The result is ready."
+    reads.clear()
     slot = slot_tool(
         BetaToolCall(
             env.factory,
@@ -726,6 +756,7 @@ async def test_slack_reply_instructions_in_forward_and_slot(
     if instructions:
         expected_slot["reply_instructions"] = instructions
     assert slot == json.dumps(expected_slot)
+    assert reads == once
     assert received == expected_calls * 2
     if hook == "text" and reply_as_bot is None:
         # A failing hook must not use up the reservation for a retry of the same text.
@@ -751,6 +782,7 @@ async def test_a_tickets_update_can_go_to_its_channels_top_level(manager: Any) -
     link's channel. Its marker is the channel's top-level one under the project's hour, which
     the ledger counts toward the project's hourly limit."""
     from omnigent.factory.beta.slack_threads import slot_tool
+    from omnigent.factory.beta.store import BetaStoreError
     from omnigent.factory.beta.tools import BetaToolCall
 
     env = manager
@@ -776,6 +808,11 @@ async def test_a_tickets_update_can_go_to_its_channels_top_level(manager: Any) -
     threaded = json.loads(slot_tool(call("It shipped.")))
     assert threaded["thread_ts"] == "1700000000.000100"
     assert threaded["reservation"] != top["reservation"]
+    # The channel comes from the link: a caller's channel is refused before any reservation.
+    reserved = env.beta.list_docs(env.project, "slack_msg", limit=20).items
+    with pytest.raises(BetaStoreError, match="Give a ticket_id"):
+        slot_tool(call("Elsewhere.", top_level=True, channel_id="C0OTHER"))
+    assert env.beta.list_docs(env.project, "slack_msg", limit=20).items == reserved
 
 
 async def test_a_failing_team_hook_never_reads_as_a_personal_project(manager: Any) -> None:

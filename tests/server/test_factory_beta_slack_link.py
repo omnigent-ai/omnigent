@@ -2426,6 +2426,52 @@ async def test_ticket_thread_labels_validate_both_writes_against_live_links(
         assert refused.status_code == 400, refused.text
 
 
+@pytest.mark.asyncio
+async def test_another_projects_open_ticket_never_holds_a_moved_channels_thread(
+    make: Any, db_uri: str
+) -> None:
+    """A thread's open ticket is looked up in the writing project only."""
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project, "C0MOVED")).json()["id"]
+    thread = {
+        "key": "slack-thread",
+        "value": "https://slack.com/archives/C0MOVED/p1700000000000100",
+    }
+    first = await client.post(
+        f"/v1/projects/{project}/tickets", json={"title": "First", "labels": [thread]}
+    )
+    assert first.is_success, first.text
+    # The channel moves to another project, where the first project's open ticket isn't seen.
+    assert (await client.delete(f"{_links(project)}/{binding}")).is_success
+    other = await _project(client, db_uri)
+    assert (await _link(client, other, "C0MOVED")).is_success
+    path = f"/v1/projects/{other}/tickets"
+    moved = await client.post(path, json={"title": "Second", "labels": [thread]})
+    assert moved.is_success, moved.text
+    again = await client.post(path, json={"title": "Third", "labels": [thread]})
+    assert again.status_code == 409 and moved.json()["id"] in again.text, again.text
+
+
+@pytest.mark.asyncio
+async def test_a_failing_team_hook_fails_link_reads_rather_than_read_as_personal(
+    make: Any,
+) -> None:
+    """None from the team hook means personal, so a read that needs the team fails with it."""
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    assert (await _link(client, project)).is_success
+
+    def unreadable(_project: Any) -> None:
+        raise RuntimeError("team directory unavailable")
+
+    app.state.factory.factory_team = unreadable
+    for url in (_links(project), f"/v1/projects/{project}/factory/connections"):
+        with pytest.raises(RuntimeError, match="team directory unavailable"):
+            await client.get(url)
+    # No rule provider posts as the bot, so the rule list reads no team.
+    rules = await client.get(f"/v1/projects/{project}/connections/rules")
+    assert rules.is_success, rules.text
+
+
 # ── A connected-host Repair carries the replaced manager's checkpoint ─────────
 
 
