@@ -1264,14 +1264,14 @@ def child_questions_to_parent_stamp() -> bool | None:
     return _serving_feature_enabled(Feature.CHILD_QUESTIONS_TO_PARENT)
 
 
-def automation_compact_window_enabled() -> bool:
-    """Whether an automation session launches with the role auto-compaction window, read live."""
-    return _serving_feature_enabled(Feature.AUTOMATION_COMPACT_WINDOW)
-
-
 def kms_envelope_writes_enabled() -> bool:
     """Whether an oversized credential write may request a new KMS data key."""
     return _serving_feature_enabled(Feature.KMS_ENVELOPE_WRITES)
+
+
+def automation_compact_window_enabled() -> bool:
+    """Whether an automation session launches with the role auto-compaction window, read live."""
+    return _serving_feature_enabled(Feature.AUTOMATION_COMPACT_WINDOW)
 
 
 def import_progress_enabled() -> bool:
