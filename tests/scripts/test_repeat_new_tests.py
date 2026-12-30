@@ -10,7 +10,9 @@ import pytest
 
 _SCRIPTS = Path(__file__).resolve().parents[2] / ".github/scripts/ci"
 
-_BEFORE = """import pytest
+_BEFORE = """import os
+from pathlib import Path
+import pytest
 
 def test_untouched():
     assert False
@@ -34,11 +36,17 @@ class Helper:
 class TestAdded:
     @pytest.mark.flaky(reruns=2)
     def test_flaky(self):
-        from pathlib import Path
         marker = Path("marker")
-        first = not marker.exists()
-        marker.touch()
-        assert first, "second run"
+        if not marker.exists():
+            marker.touch()
+            pytest.fail("every other attempt")
+        marker.unlink()
+
+    def test_crash(self):
+        crash = Path("crash")
+        if crash.exists():
+            os._exit(3)
+        crash.touch()
 """
 )
 
@@ -63,12 +71,13 @@ def test_warns_about_new_tests_that_fail_when_repeated(
 
     script.main()
 
-    output = capsys.readouterr().out.splitlines()
+    output = [line for line in capsys.readouterr().out.splitlines() if "::warning" in line]
     path = "tests/unit/test_sample.py"
     assert output == [
-        "Repeated 3 tests 3-3 times.",
-        f"::warning file={path},line=20,title=Possibly flaky test::"
-        f"{path}::TestAdded::test_flaky failed 2 of 3 repeats: AssertionError: second run",
-        f"::warning file={path},line=7,title=Possibly flaky test::"
+        "::warning title=Repeat stopped early::pytest exited with code 3",
+        "::warning title=Repeat stopped early::pytest exited with code 3",
+        f"::warning file={path},line=22,title=Possibly flaky test::"
+        f"{path}::TestAdded::test_flaky failed 2 of 3 repeats: Failed: every other attempt",
+        f"::warning file={path},line=9,title=Possibly flaky test::"
         f"{path}::test_new_case[2] failed 3 of 3 repeats: assert 2 == 1",
     ]

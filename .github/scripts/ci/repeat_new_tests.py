@@ -53,10 +53,11 @@ def changed_tests(base: str) -> dict[str, int]:
     return tests
 
 
-def run_once(tests: list[str], log: Path, deadline: float) -> None:
+def run_once(tests: list[str], log: Path, deadline: float) -> int:
+    """Return pytest's exit code, or 0 when the time limit stopped it."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        return
+        return 0
     command = [sys.executable, "-m", "pytest", *tests, "-v", "--tb=no", "-rfE"]
     command += [
         "-m",
@@ -67,13 +68,14 @@ def run_once(tests: list[str], log: Path, deadline: float) -> None:
         "--timeout-method=signal",
     ]
     with log.open("w") as output, contextlib.suppress(subprocess.TimeoutExpired):
-        subprocess.run(
+        return subprocess.run(
             command,
             env={**os.environ, "COLUMNS": "400"},
             stdout=output,
             stderr=output,
             timeout=remaining,
-        )
+        ).returncode
+    return 0
 
 
 def main() -> None:
@@ -91,16 +93,19 @@ def main() -> None:
             for run, log in enumerate(logs):
                 first = run * len(tests) // PARALLEL_RUNS % len(tests)
                 runs.append(pool.submit(run_once, tests[first:] + tests[:first], log, deadline))
-        for run in runs:
-            run.result()
-        for log in filter(Path.exists, logs):
+        for run, log in zip(runs, logs, strict=True):
+            exit_code = run.result()
+            if not log.exists():
+                continue
             text = log.read_text(errors="replace")
             results = re.findall(r"^(tests/.+?::.+) (PASSED|FAILED|ERROR)\b", text, re.M)
             ran.update({case for case, _ in results})
             failed.update({case for case, result in results if result != "PASSED"})
+            crashed = exit_code == 1 and all(result == "PASSED" for _, result in results)
+            if crashed or exit_code not in (0, 1, 5):
+                print(text[-3000:])
+                print(f"::warning title=Repeat stopped early::pytest exited with code {exit_code}")
             reasons.update(re.findall(r"^(?:FAILED|ERROR) (tests/.+?) - (.+)$", text, re.M))
-        if not ran:
-            print(logs[0].read_text(errors="replace"))
     counts = ran.values()
     print(f"Repeated {len(tests)} tests {min(counts, default=0)}-{max(counts, default=0)} times.")
     for case, count in sorted(failed.items()):
