@@ -96,9 +96,19 @@ def test_session_opens_before_subtree_usage(
         timeout=10,
     )
     child.raise_for_status()
-    _publish_usage(base_url, child.json()["child_session_id"], 2.5, "child-model")
-    seed_committed_turn(session_id, prompt="Previous question", reply="History loads before usage")
     session_url = f"{base_url}/v1/sessions/{session_id}"
+    # The new total reaches live viewers a second or more later, and a page already open
+    # would show it. The read timeout is shorter than the gap between heartbeats.
+    with httpx.stream("GET", f"{session_url}/stream", timeout=10) as live:
+        events = (
+            json.loads(line.removeprefix("data: "))
+            for line in live.iter_lines()
+            if line.startswith("data: {")
+        )
+        next(events)
+        _publish_usage(base_url, child.json()["child_session_id"], 2.5, "child-model")
+        assert any(event.get("total_cost_usd") == 3.5 for event in events)
+    seed_committed_turn(session_id, prompt="Previous question", reply="History loads before usage")
     usage_read = _session_read_matcher(session_url, include_usage=True)
     metadata_read = _session_read_matcher(session_url, include_usage=False)
     pending_routes: list[Route] = []
