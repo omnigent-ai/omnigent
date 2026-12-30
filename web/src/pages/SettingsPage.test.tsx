@@ -1600,6 +1600,9 @@ describe("SettingsPage", () => {
     });
     fireEvent.click(screen.getByTestId("heavier-code-text-toggle"));
     localStorage.setItem("omnigent:hidden-picker-agents", '["polly"]');
+    // The retired workspace-tab settings, which Reset still clears.
+    localStorage.setItem("omnigent:default-workspace-tab", "subagents");
+    localStorage.setItem("omnigent:pinned-workspace-tabs", '["files"]');
     // Code block wrap is toggled from a code block, not this page.
     act(() => writeCodeBlockWordWrap(false));
     const codeWrap = renderHook(() => useCodeBlockWordWrap());
@@ -1610,6 +1613,8 @@ describe("SettingsPage", () => {
     expect(localStorage.getItem("omnigent:default-transcript-view")).toBe("terminal");
     expect(localStorage.getItem("omnigent:ui-theme-palette")).toBe(JSON.stringify("github"));
     expect(localStorage.getItem("omnigent:default-workspace-panel")).toBe("open");
+    expect(localStorage.getItem("omnigent:default-workspace-tab")).toBe("subagents");
+    expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBe('["files"]');
     expect(localStorage.getItem("omnigent:ui-font-size")).toBe("16");
     expect(localStorage.getItem("omnigent:code-font-size")).toBe("15");
     expect(localStorage.getItem("omnigent:code-font-weight")).toBe("500");
@@ -1677,6 +1682,8 @@ describe("SettingsPage", () => {
       "true",
     );
     expect(localStorage.getItem("omnigent:hidden-picker-agents")).toBeNull();
+    expect(localStorage.getItem("omnigent:default-workspace-tab")).toBeNull();
+    expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBeNull();
     expect(screen.getByTestId("full-width-chat-toggle")).toHaveAttribute("aria-checked", "false");
     expect(localStorage.getItem("omnigent:full-width-chat")).toBeNull();
     expect(document.documentElement).not.toHaveAttribute("data-full-width-chat");

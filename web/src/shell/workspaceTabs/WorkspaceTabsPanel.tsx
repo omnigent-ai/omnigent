@@ -603,7 +603,7 @@ function WorkspaceTabsPanelImpl({
   // Every strip entry but a pinned one shares one width, and a split shows as one entry.
   // Pinned tabs keep their icon's width and stay put while they all fit their share of the
   // strip; past it, they scroll.
-  const pinnedCount = toolStripHost ? 0 : stripTabs.filter(isPinnedTab).length;
+  const pinnedCount = stripTabs.filter(isPinnedTab).length;
   const newTabButtonRoom = toolStripHost ? 0 : NEW_TAB_BUTTON_ROOM;
   const pinnedNaturalWidth = pinnedCount === 0 ? 0 : pinnedCount * (PINNED_TAB_WIDTH + TAB_GAP) + 1;
   const pinsStayPutIn = (areaWidth: number) =>
@@ -2357,7 +2357,7 @@ function WorkspaceTabsPanelImpl({
                       }
                       // The × is hidden where the tab can't close, not left as a dead control.
                       const closable = closeRefusalFor(tab) === undefined;
-                      const pinned = !toolStripHost && isPinnedTab(tab);
+                      const pinned = isPinnedTab(tab);
                       return {
                         key: tab.id,
                         pinned,

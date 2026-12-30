@@ -25,6 +25,7 @@ import { WorkspaceTabsPanel, type WorkspaceTabsPanelProps } from "./WorkspaceTab
 import { workspaceTabsSession } from "./workspaceTabsSessions";
 
 const NO_FORWARDED_SHORTCUTS: readonly [] = [];
+const NO_CLOSING_TERMINAL_KEYS: readonly string[] = [];
 
 /** Whether the session has a closed tab to reopen. */
 function useCanReopenTab(conversationId: string): boolean {
@@ -104,6 +105,12 @@ export function WorkspaceTabsHost({
     () => (bindsHistory ? { historyCommands, onHistoryGo: go } : {}),
     [bindsHistory, historyCommands, go],
   );
+  // A stable value keeps the memoized panel from rendering again while no shell is closing.
+  const closingTerminalId = deleteTerminal.isPending ? deleteTerminal.variables : undefined;
+  const closingTerminalKeys = useMemo(
+    () => (closingTerminalId ? [`terminal:${closingTerminalId}`] : NO_CLOSING_TERMINAL_KEYS),
+    [closingTerminalId],
+  );
 
   return (
     <>
@@ -115,11 +122,7 @@ export function WorkspaceTabsHost({
         confirmCloseShell={shellClose.confirmCloseShell}
         confirmCloseShells={shellClose.confirmCloseShells}
         endShell={shellClose.endShell}
-        closingTerminalKeys={
-          deleteTerminal.isPending && deleteTerminal.variables
-            ? [`terminal:${deleteTerminal.variables}`]
-            : []
-        }
+        closingTerminalKeys={closingTerminalKeys}
       />
       <CloseShellsDialog
         open={(shellClose.question?.count ?? 0) > 1}

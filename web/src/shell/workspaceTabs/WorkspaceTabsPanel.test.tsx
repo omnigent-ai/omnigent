@@ -672,6 +672,29 @@ describe("WorkspaceTabsPanel session tools", () => {
     },
   );
 
+  it("shows a pinned resource tab as pinned, and its neighbor can't move past it", async () => {
+    const conversationId = "conv_tools_pin";
+    const { store } = workspaceTabsSession(conversationId);
+    for (const path of ["a.ts", "b.ts"]) {
+      // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
+      await store.open({ place: { kind: "files", path } }, { opener: "user", disposition: "new" });
+    }
+    renderPanels([{ conversationId, toolStripHost: toolHost() }]);
+    const toolbar = within(screen.getByRole("toolbar", { name: "Workspace tabs" }));
+    const entryOf = (name: string) =>
+      toolbar.getByRole("tab", { name }).closest<HTMLElement>("[data-tab-strip-entry]")!;
+
+    fireEvent.contextMenu(entryOf("a.ts"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^Pin tab/ }));
+
+    await waitFor(() => expect(entryOf("a.ts")).toHaveAttribute("data-tab-pinned"));
+    expect(entryOf("b.ts")).not.toHaveAttribute("data-tab-pinned");
+    fireEvent.contextMenu(entryOf("b.ts"));
+    expect(await screen.findByRole("menuitem", { name: "Move left" })).toHaveAttribute(
+      "data-disabled",
+    );
+  });
+
   it.each([
     {
       label: "Files",
