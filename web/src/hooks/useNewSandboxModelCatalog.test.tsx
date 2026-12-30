@@ -159,6 +159,17 @@ describe("useNewSandboxModelCatalog", () => {
       expected: { defaultCatalogError: "Could not load AI Gateway models.", catalog: [] },
     },
     {
+      name: "a configured gateway failure as blocking even when default models are offered",
+      capabilities: { default_models: true },
+      response: () =>
+        new Response(
+          JSON.stringify(
+            preview({ configured: true, models: [], status: "unavailable", error: "Gateway down" }),
+          ),
+        ),
+      expected: { boundCatalogError: "Gateway down", defaultCatalogError: null, catalog: [] },
+    },
+    {
       name: "a rejected preview request",
       capabilities: { default_models: true },
       response: () => new Response(JSON.stringify({ detail: "Gateway down" }), { status: 502 }),
