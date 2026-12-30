@@ -1107,7 +1107,7 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
     store.cleared_runner_receipts_enabled = installed
     store.cleared_runner_receipts_may_be_enabled = gate
     session_id, ours = run_sites("o", sandboxes[1])
-    # Placement and non-explicit clears, bound runners and unfiled sessions add no reads.
+    # Placement and non-explicit clears, bound runners and unfiled placements add no reads.
     unread = {
         "create",
         "set_host_id",
@@ -1116,7 +1116,6 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
         "move_claim_reassign",
         "bound",
         "unfiled",
-        "unfiled_drop",
     }
     for name in unread:
         assert ours[name] == main[name], name
@@ -1136,6 +1135,7 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
         "rollback_runner_reassignment",
         "rollback_profiled_host",
         "clear_host_binding",
+        "unfiled_drop",
         "handoff",
     }
     for name in ours.keys() - {*sites, *unread}:
@@ -1341,12 +1341,13 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
     flags = app.state.feature_flags
     catalog = SandboxProfileCatalog(store, None, HostStore(db_uri))
     # Without a profile catalog, with one whose providers manage no profiles, and with the
-    # owner's flag or the deployment gate turned off for the bind and its refusal.
-    for profiles, off in (
-        (None, {}),
-        (catalog, {}),
-        (None, {"owner": BOB}),
-        (None, {"deployment": False}),
+    # owner's flag or deployment gate off, or the session unfiled before the refused bind.
+    for profiles, off, unfiled in (
+        (None, {}, False),
+        (catalog, {}, False),
+        (None, {"owner": BOB}, False),
+        (None, {"deployment": False}, False),
+        (None, {}, True),
     ):
         app.state.sandbox_profiles = profiles
         async with _client(app) as client:
@@ -1357,6 +1358,8 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
             snapshot = {"runtime_config": {}, "harness": "claude-sdk"}
             save_inference_snapshot(db_uri, refused_id, snapshot)
             assert has_cleared_runner_receipt(store.get_conversation(refused_id))
+            if unfiled:
+                await _file(client, refused_id, "")
             for name, value in off.items():
                 setattr(flags, name, value)
             response = await client.patch(
@@ -1375,7 +1378,11 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
         # With the gate off the refusal reads and writes as on main, so the receipt matches
         # again once it's back on: the accepted stale case.
         assert has_cleared_runner_receipt(refused) == ("deployment" in off)
-    assert rejecting.post.await_count == 4
+        if unfiled:
+            async with _client(app) as client:
+                await _file(client, refused_id, project_id)
+            assert not has_cleared_runner_receipt(store.get_conversation(refused_id))
+    assert rejecting.post.await_count == 5
     # A refused sandbox move releases its claim on the restored host without a receipt.
     app.state.sandbox_profiles = None
     async with _client(app) as client:

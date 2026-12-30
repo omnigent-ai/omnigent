@@ -8952,14 +8952,12 @@ class SqlAlchemyConversationStore(ConversationStore):
     def _withdraw_cleared_runner_receipt(
         self, metadata: Session, meta: SqlConversationMetadata
     ) -> None:
-        """Withdraw a live receipt as a write drops a runner that may still be live.
+        """Withdraw a live receipt when dropping a possibly live runner, even after unfiling.
 
-        A filed session may hold one from while its owner and project kept receipts, so only
-        the deployment gate skips the locked read; it writes only over a live receipt. Split
-        stores commit the withdraw first, so a failed unbind leaves the runner bound.
+        Split stores commit withdrawal first, so a failed unbind leaves the runner bound.
         """
         may_be_enabled = self.cleared_runner_receipts_may_be_enabled
-        if meta.project_id is None or may_be_enabled is None or not may_be_enabled():
+        if may_be_enabled is None or not may_be_enabled():
             return
         with self._profile_label_session(
             metadata, operation="withdraw_cleared_runner_receipt"
