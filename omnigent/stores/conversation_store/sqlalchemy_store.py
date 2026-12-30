@@ -1441,6 +1441,7 @@ def _fetch_labels_bulk(
     conversation_ids: list[str],
     *,
     keys: tuple[str, ...] | None = None,
+    for_update: bool = False,
 ) -> dict[str, dict[str, str]]:
     """
     Load labels for many conversations in a single query.
@@ -1455,6 +1456,7 @@ def _fetch_labels_bulk(
         tolerated but yield the same map entries.
     :param keys: Optional exact label keys to load, e.g.
         ``PROFILE_LABEL_KEYS``. ``None`` loads every label.
+    :param for_update: Lock the selected labels in primary-key order until commit.
     :returns: Mapping ``{conversation_id: {key: value}}``.
         Conversations with no label rows are absent from the
         outer map (callers should default to ``{}``).
@@ -1468,6 +1470,10 @@ def _fetch_labels_bulk(
     statement = _SELECT_BULK_LABELS_WITH_KEYS if keys is not None else _SELECT_BULK_LABELS
     if keys is not None:
         params["keys"] = list(keys)
+    if for_update:
+        statement = statement.order_by(
+            SqlConversationLabel.conversation_id, SqlConversationLabel.key
+        ).with_for_update()
     rows = session.execute(statement, params).all()
     by_raw_id: dict[bytes, dict[str, str]] = {}
     for raw_id, key, value in rows:
@@ -4649,6 +4655,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             conversation has no metadata row.
         """
 
+        def withdraw_unfiled_receipts(session: Session, ids: list[str]) -> None:
+            may_be_enabled = self.cleared_runner_receipts_may_be_enabled
+            if not project_id and may_be_enabled is not None and may_be_enabled():
+                self._withdraw_cleared_runner_receipts(session, ids)
+
         source = self.get_conversation(conversation_id)
         if source is None:
             return False
@@ -4675,6 +4686,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ):
                         return False
                     raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
+                withdraw_unfiled_receipts(session, [conversation_id])
                 return True
 
             return run_write_transaction(self._session_immediate, "move_session", move_standalone)
@@ -4720,7 +4732,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 .values(project_id=project_id)
             )
-            return cast(_RowCountResult, result).rowcount > 0
+            changed = cast(_RowCountResult, result).rowcount > 0
+            if changed:
+                withdraw_unfiled_receipts(session, ids)
+            return changed
 
         changed = run_write_transaction(self._session_immediate, "move_session_family", write)
         if changed and self._conv_engine is not self._engine:
@@ -8914,11 +8929,19 @@ class SqlAlchemyConversationStore(ConversationStore):
         """Record explicit clears in the caller's transaction; other calls skip receipt reads."""
         if not explicit_clear:
             return None
+        may_be_enabled = self.cleared_runner_receipts_may_be_enabled
         if (
             meta.host_id is None
             or meta.runner_id is not None
-            or not self._keeps_cleared_runner_receipts(metadata, meta, project)
+            or meta.project_id is None
+            or may_be_enabled is None
+            or not may_be_enabled()
         ):
+            return None
+        # Refresh membership under lock before a split store can commit a receipt.
+        with metadata.no_autoflush:
+            metadata.refresh(meta, attribute_names=["project_id"], with_for_update=True)
+        if not self._keeps_cleared_runner_receipts(metadata, meta, project):
             return None
         with self._profile_label_session(
             metadata, operation="record_cleared_runner_receipt"
@@ -8952,28 +8975,40 @@ class SqlAlchemyConversationStore(ConversationStore):
     def _withdraw_cleared_runner_receipt(
         self, metadata: Session, meta: SqlConversationMetadata
     ) -> None:
-        """Withdraw a live receipt when dropping a possibly live runner, even after unfiling.
+        """Withdraw a live receipt as a write drops a runner that may still be live.
 
-        Split stores commit withdrawal first, so a failed unbind leaves the runner bound.
+        A filed session may hold one from while its owner and project kept receipts, so only
+        the deployment gate skips the locked read; it writes only over a live receipt. Split
+        stores commit the withdraw first, so a failed unbind leaves the runner bound.
         """
         may_be_enabled = self.cleared_runner_receipts_may_be_enabled
-        if may_be_enabled is None or not may_be_enabled():
+        if meta.project_id is None or may_be_enabled is None or not may_be_enabled():
             return
+        self._withdraw_cleared_runner_receipts(metadata, [meta.id])
+
+    def _withdraw_cleared_runner_receipts(
+        self, metadata: Session, conversation_ids: list[str]
+    ) -> None:
+        """Withdraw live proof with one locked key read for the bounded set of sessions."""
         with self._profile_label_session(
             metadata, operation="withdraw_cleared_runner_receipt"
         ) as labels:
-            stored = _fetch_labels(
-                labels, meta.id, keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY,), for_update=True
+            stored = _fetch_labels_bulk(
+                labels,
+                conversation_ids,
+                keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY,),
+                for_update=True,
             )
-            if is_live_cleared_runner_receipt(stored.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)):
-                # The locked read checked the key, so MySQL needn't re-read it as a snapshot.
-                _upsert_prepared_labels(
-                    labels,
-                    meta.id,
-                    {PROJECT_CLEANUP_CLEARED_LABEL_KEY: ""},
-                    now_epoch(),
-                    skip_pre_read=True,
-                )
+            for conversation_id, values in stored.items():
+                if is_live_cleared_runner_receipt(values.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)):
+                    # The locked read checked the key, so MySQL needn't re-read a snapshot.
+                    _upsert_prepared_labels(
+                        labels,
+                        conversation_id,
+                        {PROJECT_CLEANUP_CLEARED_LABEL_KEY: ""},
+                        now_epoch(),
+                        skip_pre_read=True,
+                    )
 
     @contextmanager
     def _runner_binding_scope(
