@@ -112,6 +112,7 @@ class FactorySettingsChange(BaseModel):
     work_rules: WorkRules | KindEdit | None = None
     # The settings store checks its range.
     max_concurrent_helpers: StrictInt | None = None
+    require_verification_to_close: StrictBool | None = None
 
     @field_validator("work_rules", mode="before")
     @classmethod
@@ -140,6 +141,7 @@ def settings_view(
     view: dict[str, Any] = {
         "project_id": snapshot.project_id,
         "enabled": factory_turned_on(snapshot),
+        "require_verification_to_close": settings.get("require_verification_to_close") is True,
         "beta_available": factory_turned_on(snapshot) and beta_available,
         "ticket_owner_handoffs": factory_turned_on(snapshot) and owner_handoffs_available,
         "mandate": mandate if isinstance(mandate, str) else "",

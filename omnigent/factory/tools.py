@@ -1022,6 +1022,8 @@ TOOLS: tuple[_Tool, ...] = (
         "To ask a person, add needs-human with the exact question in comment and an "
         "@mention of who decides; a plain comment raises no ask. "
         "Pass one-line choices without @ in ask_options; keep them readable in the question too. "
+        "A project may require verification_evidence or a final comment to complete work; "
+        "allow_open_asks explicitly permits completion with an open needs-human ask. "
         "The asker is recorded for audit. Returns a receipt: the ticket's id, number, "
         "title, stage_id, labels and last_position, plus ask (reason and responders, or null). "
         "ticket_get reads the whole ticket." + _SCOPE,

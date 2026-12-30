@@ -523,7 +523,8 @@ class TicketChange:
     """What one ticket write does, chosen from the ticket as locked.
 
     A field left ``None`` keeps its value. When any field changes, an ``updated``
-    event records *payload*; *comment* is a ``comment`` event's payload, appended
+    event records *payload*. Verification evidence also records an ``updated`` event
+    without a field change; *comment* is a ``comment`` event's payload, appended
     after it, and *events* are ``(kind, payload)`` pairs appended last.
     *latest_update* replaces the ticket's summary when any event is recorded.
     *comment_with_move* marks a comment that belongs to a lone stage move, such as a
@@ -2163,7 +2164,7 @@ class SqlAlchemyProjectTicketStore:
             changed = _changed_fields(row, change)
             events: list[SqlProjectTicketEvent] = []
             stage_move = set(changed) == {"stage_id"}
-            if changed:
+            if changed or "verification_evidence" in change.payload:
                 routine = "labels" in changed and _label_edit_routine(
                     row.labels, changed["labels"]
                 )

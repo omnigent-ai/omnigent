@@ -128,6 +128,9 @@ from omnigent.stores.project_store.sqlalchemy_store import (
 # The Lead check reads only the supplied projects' primary keys.
 LEAD_LOOKUP_MAX_EXECUTION_MS = 1000
 
+#: Opt-in requirement for verification when delivering a ticket.
+REQUIRE_VERIFICATION_SETTING = "require_verification_to_close"
+
 #: Settings someone other than the owner may change, with the project level each needs:
 #: EDIT or MANAGE, never more, so a Manager can change every one of them.
 #: Every other key is owner-only, including keys this version doesn't know, so an older
@@ -146,6 +149,7 @@ NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
         REVIEWER_CHOICE_OPEN_SETTING: LEVEL_MANAGE,
         RETIRED_SETTING: LEVEL_MANAGE,
         MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
+        REQUIRE_VERIFICATION_SETTING: LEVEL_MANAGE,
     }
 )
 #: Setting naming the Space shown in the project's Home tab (owner-only).
@@ -175,6 +179,7 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         RETIRED_SETTING,
         REVIEW_STAGE_SETTING,
         MAX_CONCURRENT_HELPERS_SETTING,
+        REQUIRE_VERIFICATION_SETTING,
     }
 )
 #: Largest mandate, in UTF-8 bytes.
@@ -347,6 +352,8 @@ def _checked(key: str, value: object, project_id: str) -> object:
     """*value*, checked, for the known setting *key*; other keys are stored as given."""
     if key == "enabled" and not isinstance(value, bool):
         raise _invalid("enabled must be true or false")
+    if key == REQUIRE_VERIFICATION_SETTING and not isinstance(value, bool):
+        raise _invalid(f"{key} must be true or false")
     if key == "mandate":
         return validate_mandate(value)
     if key == WORK_RULES_SETTING:

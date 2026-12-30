@@ -81,7 +81,7 @@ from omnigent.factory.mentions import (
     person_mention_resolver,
     resolved_person_mentions,
 )
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import REQUIRE_VERIFICATION_SETTING, factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.signoffs import (
     APPROVED_LABEL,
@@ -143,6 +143,7 @@ logger = logging.getLogger(__name__)
 TITLE_MAX_CHARS = 160
 DESCRIPTION_MAX_CHARS = 3_000
 COMMENT_MAX_CHARS = 2_000
+VERIFICATION_EVIDENCE_MAX_CHARS = 2_000
 #: Maximum activity entries inspected for a pinned result, plus one truncation sentinel.
 FINAL_RESULT_EVENT_LIMIT = 100
 LABELS_MAX = 20
@@ -1179,6 +1180,8 @@ def update_ticket(
     audience: str | None = None,
     final: bool = False,
     outputs: Sequence[Mapping[str, Any]] = (),
+    verification_evidence: str | None = None,
+    allow_open_asks: bool = False,
 ) -> dict[str, Any]:
     """Edit a ticket's fields, move it, change its labels, post a comment and add its
     outputs (the pull requests its work opened), at once.
@@ -1215,6 +1218,17 @@ def update_ticket(
         if description is not None
         else None
     )
+    evidence = (
+        _scanned(
+            caller,
+            "verification_evidence",
+            _text(verification_evidence, "verification_evidence", VERIFICATION_EVIDENCE_MAX_CHARS),
+            VERIFICATION_EVIDENCE_MAX_CHARS,
+            found,
+        )
+        if verification_evidence is not None
+        else None
+    )
     validated_labels = _labels(factory, caller.project, add_labels)
     added = _scanned_labels(caller, validated_labels, found)
     removed = {key.strip() for key in remove_labels}
@@ -1230,7 +1244,7 @@ def update_ticket(
     )
     comment = _text(comment, "comment", COMMENT_MAX_CHARS) if comment is not None else None
     posted = _comment(caller, comment, audience or default, final) if comment is not None else None
-    requested = (new_title, new_description, stage_id, priority, related, posted)
+    requested = (new_title, new_description, stage_id, priority, related, posted, evidence)
     no_changes = all(value is None for value in requested) and not (
         added or removed or linked or options
     )
@@ -1281,6 +1295,26 @@ def update_ticket(
             original_comment=comment,
             original_labels=labels_after(ticket.labels, validated_labels, sorted(removed)),
         )
+        if (
+            project is not None
+            and factory_settings(project.config).get(REQUIRE_VERIFICATION_SETTING) is True
+            and moved_to is not None
+            and moved_to.is_complete
+            and moved_to.outcome != CANCELLED
+        ):
+            if evidence is None and not final:
+                raise _invalid(
+                    "This project requires verification_evidence or a final update comment "
+                    "before moving a ticket to Done"
+                )
+            if (
+                any(label["key"] == NEEDS_HUMAN_LABEL for label in settled.labels)
+                and not allow_open_asks
+            ):
+                raise _invalid(
+                    "The ticket still has an open needs-human ask; settle or remove it first, "
+                    "or pass allow_open_asks=True"
+                )
         if options:
             # _settle recognizes a refreshed question from the unsanitized labels, so its
             # result decides; the choices must come with the comment that asks them.
@@ -1313,9 +1347,14 @@ def update_ticket(
         if priority is not None and priority != ticket.priority:
             changes["priority"] = {"before": ticket.priority, "after": priority}
         payload: dict[str, Any] = {"changes": changes}
+        if evidence is not None:
+            payload["verification_evidence"] = evidence
         if settled.cleared_by is not None:
             payload["cleared_by"] = settled.cleared_by
-        if redacted := _redacted_writes(found, changes):
+        if redacted := _redacted_writes(
+            found,
+            {**changes, **({"verification_evidence": evidence} if evidence is not None else {})},
+        ):
             payload["redacted"] = redacted
         if moved_to is not None:
             changes["stage_id"] = moved_to.id
