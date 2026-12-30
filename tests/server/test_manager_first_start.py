@@ -506,7 +506,7 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
     if left == "unmarked":
         from omnigent.stores.conversation_store import STARTUP_SETTLED_BY_LABEL
 
-        with recorded_statements(engines=[sa.Engine]) as failed_statements:
+        with recorded_statements(engines=[sa.Engine], own_work_only=True) as failed_statements:
             shown = await _shown(client, project, binding["id"])
         assert shown["manager_state"] == "needs_repair"
         assert "Repair" in shown["manager_reason"]
@@ -528,7 +528,7 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
         assert replacement.session_id not in (None, failed_session)
         assert conversations.get_conversation(replacement.session_id).host_id is not None
         await _shown(client, project, binding["id"])
-        with recorded_statements(engines=[sa.Engine]) as healthy_statements:
+        with recorded_statements(engines=[sa.Engine], own_work_only=True) as healthy_statements:
             shown = await _shown(client, project, binding["id"])
         assert shown["manager_state"] == "active"
         failed_queries = [sql for sql in failed_statements if not sql.startswith("PRAGMA")]

@@ -2223,12 +2223,13 @@ class SqlAlchemyBetaFactoryStore:
         kind: str,
         key: str,
         *,
-        claim_kind: str,
+        claim_kind: str | None,
         expected_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Delete a project's *kind* document and, in the same transaction, the
         workspace-wide *claim_kind* claim its payload names, while that claim still
-        names this document.
+        names this document. With *claim_kind* None, a document that holds no claim is
+        deleted under the same check.
 
         A damaged document is deleted without its claim, which the retention sweep
         then releases. Expected metadata is compared under the document lock before
@@ -2240,12 +2241,15 @@ class SqlAlchemyBetaFactoryStore:
             opened now. Nothing is deleted.
         """
         project = _project(project_id)
-        pair = _pair(kind, project, claim_kind)
-        raw_key = _key(pair.holder, key)
+        if claim_kind is None:
+            _refuse_paired(kind)
+        pair = _pair(kind, project, claim_kind) if claim_kind else None
+        holder = pair.holder if pair is not None else _doc_kind(kind, project)
+        raw_key = _key(holder, key)
         if not self._gate(project):
             return None
         workspace, now = current_workspace_id(), int(self._clock())
-        pk = _doc_pk(workspace, project, pair.holder.code, raw_key)
+        pk = _doc_pk(workspace, project, holder.code, raw_key)
 
         def write(session: Session) -> dict[str, Any] | None:
             current = _locked_payload(session, pk)
@@ -2253,11 +2257,12 @@ class SqlAlchemyBetaFactoryStore:
                 return None
             if _metadata_changed(current, expected_metadata):
                 raise BetaRevisionConflictError("The document changed before deletion")
-            self._release(
-                session, workspace, (project, key), pair, current.get(pair.key_field), now
-            )
+            if pair is not None:
+                self._release(
+                    session, workspace, (project, key), pair, current.get(pair.key_field), now
+                )
             session.execute(delete(SqlBetaFactoryDoc).where(*pk))
-            self._count(session, workspace, project, pair.holder, -1, now)
+            self._count(session, workspace, project, holder, -1, now)
             return current
 
         return self._write("delete_doc_with_claim", write)

@@ -225,7 +225,7 @@ from omnigent.server.routes.sessions import (
     set_server_host_registry,
     set_server_runner_router,
 )
-from omnigent.server.routes.sharing import create_sharing_router
+from omnigent.server.routes.sharing import create_sharing_router, sharing_settings_editable
 from omnigent.server.routes.space_permissions import stores_space_grants
 from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.server.routes.usage import create_usage_router
@@ -394,6 +394,9 @@ class ServerInfoResponse(BaseModel):
     # Whether this server mounts its built-in user directory (``GET /auth/users``
     # and the routes beside it), which the web app's Members page reads.
     user_directory_available: bool
+    # Whether an admin can change any setting on the web app's Sharing page:
+    # false when the deployment sets every one of them itself.
+    sharing_settings_editable: bool
     ticket_activity_push: bool = False
     factory_project_updates: bool = False
     # Whether the per-project updates socket pushes ``settings_changed`` for ``changes``.
@@ -4350,6 +4353,8 @@ def create_app(
     app.state.space_sharing_available = lambda: (
         app.state.spaces_available() and app.state.feature_flags.enabled(Feature.SPACE_SHARING)
     )
+    # Optional async ``space_sharing_available`` for /v1/info, for a gate that blocks to read.
+    app.state.space_sharing_info = None
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
     )
@@ -5613,6 +5618,13 @@ def create_app(
         if accounts_enabled and account_store is not None:
             users = await asyncio.to_thread(account_store.list_users)
             needs_setup = not any(u.has_password for u in users)
+        # A deployment whose gate reads over the network supplies an async reader for it.
+        space_sharing_info = app.state.space_sharing_info
+        space_sharing_available = (
+            await space_sharing_info()
+            if space_sharing_info is not None
+            else app.state.space_sharing_available()
+        )
         # databricks_features gates the Databricks-only UI hints (the
         # "Databricks Lakebox" connect tab). True only when the lakebox launcher
         # module is present; otherwise the SPA shows the provider-agnostic hints.
@@ -5756,6 +5768,7 @@ def create_app(
                 and app.state.feature_flags.may_be_enabled(Feature.FACTORY),
                 "durable_initial_input": startup_inputs is not None,
                 "user_directory_available": app.state.user_directory_available,
+                "sharing_settings_editable": sharing_settings_editable(app.state),
                 "ticket_activity_push": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
@@ -5825,14 +5838,13 @@ def create_app(
                 "workflow_sharing": workflows_available
                 and stores_workflow_grants(permission_store),
                 "spaces": app.state.spaces_available(),
-                "space_sharing": app.state.space_sharing_available()
-                and stores_space_grants(permission_store),
+                "space_sharing": space_sharing_available and stores_space_grants(permission_store),
                 "space_copy": app.state.spaces_available(),
                 # Templates are the owner's without sharing, so they need only spaces.
                 "space_templates": app.state.spaces_available(),
                 # Template pages and their use (/v1/spaces/templates/{id}, .../use). Off with
                 # space sharing, so clients offer no template links.
-                "space_template_links": app.state.space_sharing_available(),
+                "space_template_links": space_sharing_available,
                 "space_template_sample_data": app.state.spaces_available(),
                 "space_shared_listing": getattr(app.state, "space_access", None) is None
                 or app.state.space_access.lists_shared,
