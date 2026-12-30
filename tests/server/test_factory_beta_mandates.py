@@ -9,9 +9,11 @@ from contextlib import nullcontext
 from typing import Any
 
 import pytest
-from sqlalchemy.exc import StatementError
+from sqlalchemy import event
+from sqlalchemy.exc import OperationalError, StatementError
 
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
+from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta.proposal_order import proposal_order
 from omnigent.factory.beta.store import (
     BetaCapError,
@@ -107,6 +109,70 @@ async def test_tool_proposer_receives_one_outcome_turn(
     ]
     assert (await client.post(url, **body)).status_code == 404
     assert [item.id for item in conversations.list_pending_inputs(session_id)] == [notice.id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", ["marked", "unmarked", "read-failure"])
+async def test_dismissing_a_stored_replaced_proposal_sends_no_notice(
+    make: Any, db_uri: str, replacement: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Retained proposals must not report a decline while their replacement still waits."""
+    app, client, project, session_id = await make("factory", opted_in=True)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.get_conversation(session_id)
+    assert conv is not None and conv.runner_id is not None
+    app.state.host_sharded = True
+    conversations.touch_runner_liveness([conv.runner_id], int(time.time()))
+    path = _path(project)
+    beta = app.state.factory.beta
+    await _tool_propose(client, session_id, "Ship weekly.")
+    (old,) = beta.list_docs(project, "mandate_proposal").items
+    await _tool_propose(client, session_id, "Ship daily.")
+    (newest,) = (await client.get(path)).json()["items"]
+    # Retain the earlier row as after failed cleanup or an older server's replacement.
+    payload = dict(old.payload)
+    if replacement == "marked":
+        payload["replaced_by"] = newest["id"]
+    assert beta.put_doc(project, "mandate_proposal", old.key, payload)
+    assert conversations.list_pending_inputs(session_id) == []
+
+    engine = get_or_create_engine(db_uri)
+
+    def unavailable(conn, cursor, statement, parameters, context, executemany):
+        sql = " ".join(statement.lower().split())
+        if sql.startswith("select") and "from beta_factory_docs" in sql and "order by" in sql:
+            raise OperationalError(
+                statement, parameters, RuntimeError("proposal list unavailable")
+            )
+
+    if replacement == "read-failure":
+        event.listen(engine, "before_cursor_execute", unavailable)
+    try:
+        response = await client.post(f"{path}/{old.key}/dismiss")
+    finally:
+        if replacement == "read-failure":
+            event.remove(engine, "before_cursor_execute", unavailable)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"dismissed": True}
+    assert beta.get_doc(project, "mandate_proposal", old.key) is None
+    assert (await client.get(f"{path}/{old.key}")).json()["state"] == "dismissed"
+    assert conversations.list_pending_inputs(session_id) == []
+    if replacement == "read-failure":
+        assert "Could not check whether a mandate proposal was replaced" in caplog.text
+
+    assert (await client.get(f"{path}/{newest['id']}")).json()["state"] == "pending"
+    response = await client.post(f"{path}/{newest['id']}/dismiss")
+    assert response.status_code == 200, response.text
+    (notice,) = conversations.list_pending_inputs(session_id)
+    assert notice.data.startup_options.automatic == "mandate_outcome"
+    assert notice.data.content == [
+        {
+            "type": "input_text",
+            "text": f"Your mandate proposal {newest['id'][:8]}, "
+            f"proposed {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(newest['updated_at']))}, "
+            "was declined.",
+        }
+    ]
 
 
 @pytest.mark.asyncio

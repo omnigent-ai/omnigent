@@ -427,6 +427,15 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             runtime = request.app.state.factory
             project_id = caller.project.id
             doc = runtime.beta.get_doc(project_id, "mandate_proposal", proposal_id)
+            # An uncertain replacement state must not become a decline notice.
+            replaced = True
+            if doc is not None:
+                try:
+                    replaced = _replaced(runtime, doc)
+                except _BEST_EFFORT_ERRORS:
+                    _log.warning(
+                        "Could not check whether a mandate proposal was replaced", exc_info=True
+                    )
             if not runtime.beta.delete_doc(project_id, "mandate_proposal", proposal_id):
                 # An older web still offers Dismiss on one already resolved as replaced, which
                 # leaves nothing to do; its outcome stays as it is.
@@ -438,7 +447,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if text is not None and _record_outcome(
                 runtime, project_id, proposal_id, "dismissed", text
             ):
-                resolved = doc
+                resolved = None if replaced else doc
             return True, resolved
 
         dropped, doc = await asyncio.to_thread(drop)
