@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import posixpath
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -29,7 +31,7 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
 )
 from omnigent.factory.identity_store import api_identity_id
-from omnigent.factory.instructions import fenced_data
+from omnigent.factory.instructions import fenced_data, inert_json, read_once_per_pass
 from omnigent.factory.memory_layout import (
     PROJECT_MEMORY_ENTRY_CONVENTIONS as PROJECT_MEMORY_ENTRY_CONVENTIONS,
 )
@@ -48,6 +50,7 @@ if TYPE_CHECKING:
     from omnigent.factory.identity_store import ProjectIdentity
     from omnigent.factory.runtime import FactoryRuntime
 
+_logger = logging.getLogger(__name__)
 MAX_PATH_BYTES = 512
 MAX_TEXT_BYTES = 16 * 1024
 WORKING_STATE_GUIDANCE_BYTES = 8 * 1024
@@ -66,14 +69,24 @@ MAX_TOKEN_CHARS = 80
 _TOKEN = re.compile(r"([0-9a-f]{16})((?:[0-9a-f]{2}){32})")
 _ROLE = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 _TOKEN_HELP = "The next_page_token from the previous page. Use the same filters as that page."
+MEMORY_INDEX_LABEL = "PROJECT_MEMORY_INDEX"
 
 
 def working_state_guidance(
-    runtime: FactoryRuntime, project: Project, identity: ProjectIdentity
+    runtime: FactoryRuntime,
+    project: Project,
+    identity: ProjectIdentity,
+    *,
+    listed: Mapping[str, Doc] | None = None,
 ) -> str | None:
-    """Read one role's checkpoint and frame a bounded excerpt for its next launch."""
+    """Frame a bounded excerpt of one role's checkpoint for its next launch.
+
+    :param listed: Memory documents this launch already read, by key. The checkpoint is
+        read by its key only when it isn't among them.
+    """
     path = f"/identities/{api_identity_id(identity.id)}/working-state"
-    entry = ProjectMemory(runtime.beta, project.id).read(path)
+    doc = (listed or {}).get(memory_key(path))
+    entry = _entry(doc) if doc is not None else ProjectMemory(runtime.beta, project.id).read(path)
     if entry is None:
         return None
     prefix = (
@@ -95,6 +108,81 @@ def working_state_guidance(
     budget = WORKING_STATE_GUIDANCE_BYTES - len((prefix + ending + notice).encode())
     excerpt = framed.removesuffix(ending).encode()[:budget].decode("utf-8", errors="ignore")
     return prefix + excerpt + ending + notice
+
+
+def role_memory_guidance(
+    runtime: FactoryRuntime, project: Project, identity: ProjectIdentity
+) -> str | None:
+    """A role's checkpoint, then the project's shared memory index, read once per refresh pass.
+
+    The index page is read first, and the checkpoint comes from it when it's there. Later
+    sessions in a pass reuse only the index, so they read their checkpoint by its key.
+    A failed read is logged and leaves out only its own block.
+    """
+    listed: dict[str, Doc] = {}
+    index = read_once_per_pass(
+        ("project_memory_index", project.id),
+        partial(_memory_index_or_none, runtime, project, listed),
+    )
+    try:
+        state = working_state_guidance(runtime, project, identity, listed=listed)
+    except Exception as error:  # noqa: BLE001 - A failed checkpoint must not drop the index.
+        _logger.warning(
+            "Couldn't read Factory working state for role %s in project %s (%s)",
+            identity.id,
+            project.id,
+            type(error).__name__,
+        )
+        state = None
+    return "\n\n".join(block for block in (state, index) if block) or None
+
+
+def _memory_index_or_none(
+    runtime: FactoryRuntime, project: Project, listed: dict[str, Doc]
+) -> str | None:
+    """The index from one page, whose documents are kept in *listed* for this launch."""
+    try:
+        page = runtime.beta.list_docs(project.id, "memory", limit=SCAN_PAGE)
+        listed.update((doc.key, doc) for doc in page.items)
+        return memory_index(page.items)
+    except Exception as error:  # noqa: BLE001 - A failed index must not drop the checkpoint.
+        _logger.warning(
+            "Couldn't read the shared memory index for project %s (%s)",
+            project.id,
+            type(error).__name__,
+        )
+        return None
+
+
+def memory_index(docs: Iterable[Doc]) -> str:
+    """The suggested /project/ folders, each with the path and first line of its entries.
+
+    *docs* is one page of up to :data:`SCAN_PAGE` memory documents, a sample in key order;
+    entries outside the folders are left out, and memory_list finds the rest.
+    """
+    entries = sorted(
+        (entry["path"], (_list_snippet(entry["text"]).splitlines() or [""])[0])
+        for entry in map(_entry, docs)
+        if entry is not None and entry["path"].startswith("/project/")
+    )
+    lines = []
+    for folder, purpose in PROJECT_MEMORY_LAYOUT:
+        lines.append(f"/project/{folder}: {purpose}")
+        root = f"/project/{folder.partition('/')[0]}"
+        lines.extend(
+            f"- {inert_json(path)}: {inert_json(first_line)}"
+            for path, first_line in entries
+            if in_prefix(path, root)
+        )
+    return (
+        "## Shared project memory index\n"
+        "The suggested shared memory folders, each with the path and first line of the "
+        f"entries saved there, from one page of up to {SCAN_PAGE} entries. Read an entry "
+        "with Factory's memory_read tool before relying on it.\n\n"
+        + fenced_data(MEMORY_INDEX_LABEL, "Saved project memory", "\n".join(lines))
+        + "\n\nFor the rest of shared memory, use Factory's memory_list tool with "
+        'path_prefix="/project".'
+    )
 
 
 class MemorySizeError(BetaCapError):
@@ -211,6 +299,10 @@ def _filter_digest(*filters: str) -> str:
     return hashlib.sha256(json.dumps(filters).encode()).hexdigest()[:16]
 
 
+def _list_snippet(text: str) -> str:
+    return text[:SNIPPET_CHARS]
+
+
 def _snippet(text: str, match: int) -> str:
     """Up to :data:`SNIPPET_CHARS` of *text* around a match.
 
@@ -275,7 +367,7 @@ class ProjectMemory:
         def pick(entry: dict[str, str]) -> dict[str, str] | None:
             if not in_prefix(entry["path"], prefix):
                 return None
-            return {"path": entry["path"], "snippet": entry["text"][:SNIPPET_CHARS]}
+            return {"path": entry["path"], "snippet": _list_snippet(entry["text"])}
 
         entries, token = self._scan(
             _filter_digest("list", prefix), options.page_token, options.page_size, pick

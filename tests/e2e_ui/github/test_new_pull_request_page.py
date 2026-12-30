@@ -1072,6 +1072,12 @@ def test_the_pull_requests_app_opens_the_sessions_only_pull_request(
 ) -> None:
     """The app opens the session's one PR, here its branch's, until the list is asked for."""
     with _pull_request_stack(tmp_path, linked=False) as session:
+        # Import the branch's PR first: the app keeps its list when the list isn't imported yet.
+        httpx.get(
+            f"{session.base_url}/v1/sessions/{session.session_id}/resources/github",
+            timeout=60.0,
+            trust_env=False,
+        ).raise_for_status()
         page.set_viewport_size({"width": 1440, "height": 900})
         page.goto(f"{session.base_url}/c/{session.session_id}")
         sidebar = _open_pull_requests_app(page)

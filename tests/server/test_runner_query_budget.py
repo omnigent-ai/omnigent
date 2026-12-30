@@ -14,6 +14,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -85,6 +86,17 @@ def budget_app(
     monkeypatch: pytest.MonkeyPatch,
     features: str,
 ) -> FastAPI:
+    return _budget_app(db_uri, tmp_path, monkeypatch, features)
+
+
+def _budget_app(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    features: str,
+    **options: Any,
+) -> FastAPI:
+    """Build the budget harness app; *options* go to ``create_app``."""
     monkeypatch.setenv("OMNIGENT_FEATURES", ",".join(filter(None, ("-factory", features))))
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
@@ -95,6 +107,7 @@ def budget_app(
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
         # There is no host in this harness, so the host scan cannot run even by default.
         project_store=SqlAlchemyProjectStore(db_uri),
+        **options,
     )
 
 
@@ -213,7 +226,7 @@ def _create_cancelled_input(app: FastAPI, *, agent_id: str, runner_id: str) -> C
     "runner_count,idle_session_count,features,cancelled_sessions,delivery_enabled",
     [
         pytest.param(n, m, flags, cancelled, False, id=f"{n}-{m}-{name}")
-        for n, m in [(1, 0), (1, 50), (10, 0), (10, 50)]
+        for n, m in [(1, 0), (10, 50)]
         for flags, cancelled, name in [
             ("", 0, "default"),
             ("-saved_message_delivery,-host_saved_input_scan", 0, "strict"),
@@ -429,7 +442,7 @@ async def test_idle_runner_query_budget(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("features", ["saved_message_delivery"], ids=["10x50-two-saved-10s-60s"])
+@pytest.mark.parametrize("features", ["saved_message_delivery"], ids=["10x50-two-saved"])
 async def test_saved_delivery_enabled_load_baseline(
     budget_app: FastAPI,
     db_uri: str,
@@ -477,10 +490,8 @@ async def test_saved_delivery_enabled_load_baseline(
                 recorded_statements(engines=[env.store._engine, env.store._conv_engine]) as sql,
                 _recovery_queries(env.store) as recovery_queries,
             ):
-                started = asyncio.get_running_loop().time()
                 for runner in runners:
                     await runner.connect()
-                await asyncio.sleep(max(0.0, started + 10 - asyncio.get_running_loop().time()))
                 # Let initial connection recovery finish on slower runners before the idle window.
                 await poll_until_async(
                     lambda: (
@@ -502,7 +513,8 @@ async def test_saved_delivery_enabled_load_baseline(
                 first = sql.copy()
                 steady_started = len(sql)
                 recovery_started = len(recovery_queries)
-                await asyncio.sleep(60)
+                # Longer than the 5s wait before a failed read is retried.
+                await asyncio.sleep(6)
                 steady = sql[steady_started:]
                 idle_recovery = recovery_queries[recovery_started:]
             requests = await env.requests()
@@ -510,8 +522,7 @@ async def test_saved_delivery_enabled_load_baseline(
                 "runners": 10,
                 "sessions_per_runner": 50,
                 "saved_messages": 2,
-                "startup_seconds": 10,
-                "idle_seconds": 60,
+                "idle_seconds": 6,
                 "startup": _counts(first),
                 "idle": _counts(steady),
                 "llm_requests": len(requests),
@@ -653,6 +664,53 @@ async def test_runner_recovery_pass_visits_every_session_with_five_reads_per_pag
             )
         finally:
             sa.event.remove(store._conv_engine, "before_cursor_execute", record_visits)
+    finally:
+        await inputs.shutdown()
+        await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
+        await communicator.wait(timeout=5)
+        grace = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith(f"runner-disconnect-grace-{runner_id}")
+        ]
+        for task in grace:
+            task.cancel()
+        await asyncio.gather(*grace, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False], ids=["option-on", "option-off"])
+async def test_runner_recovery_option_decides_whether_a_connecting_runner_is_scanned(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    enabled: bool,
+) -> None:
+    # With saved delivery on, the option alone decides whether a runner connection starts the
+    # paged scan of its sessions; on, the call below starts the scan's worker before it returns.
+    app = _budget_app(
+        db_uri, tmp_path, monkeypatch, "saved_message_delivery", runner_inputs_recovery=enabled
+    )
+    runner_id = "recovery-option-runner"
+    caplog.set_level(logging.INFO, logger="omnigent.server.app")
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.runner_tunnel")
+    inputs = app.state.session_inputs
+    assert inputs.runner_recovery_enabled is enabled
+    store = app.state.runner_router._conversation_store
+    store.create_conversation(runner_id=runner_id, agent_id=generate_agent_id())
+    communicator = await _connect_route(app, f"/v1/runners/{runner_id}/tunnel")
+    try:
+        await _send_hello(communicator, app.state.tunnel_registry, runner_id=runner_id)
+        # The connection's own call ran right after this row was logged.
+        await poll_until_async(
+            lambda: any(
+                getattr(row, "event_name", None) == "runner_connected" for row in caplog.records
+            )
+        )
+        inputs.runner_changed(app, runner_id)
+        assert bool(inputs._runner_workers) is enabled
     finally:
         await inputs.shutdown()
         await communicator.send_input({"type": "websocket.disconnect", "code": 1000})

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -1836,6 +1837,8 @@ def _copy_rollout_with_cwd(
     to the clone's id / workspace; every other line (and every other
     ``cwd`` mention, which lives inside message/tool bodies) is copied
     verbatim, so the clone's history stays truthful about the source run.
+    The one exception is a replayed call id too long for the model API,
+    which is shortened as a rebuilt rollout's would be.
 
     :param source: Existing source rollout JSONL.
     :param target: Temporary output path (atomically renamed by the
@@ -1864,10 +1867,17 @@ def _copy_rollout_with_cwd(
                 ) from exc
             record_type = record.get("type") if isinstance(record, dict) else None
             if record_type not in ("session_meta", "turn_context"):
-                # Historical record — write the original bytes back unchanged
-                # so message/tool bodies (and their incidental cwd mentions)
-                # are preserved exactly, including whitespace and key order.
-                dst.write(line)
+                # Historical record: keep its original bytes, incidental cwd mentions
+                # included, unless it replays a call id the model API would reject.
+                replayable = (
+                    _codex_rollout_record_with_replayable_call_ids(record)
+                    if isinstance(record, dict)
+                    else record
+                )
+                if replayable is record:
+                    dst.write(line)
+                else:
+                    dst.write(json.dumps(replayable, separators=(",", ":")) + "\n")
                 continue
             payload = record.get("payload")
             if isinstance(payload, dict):
@@ -2486,7 +2496,7 @@ def _codex_rollout_records_from_session_items(
         event_msg = _codex_event_msg_record_for_message(payload, timestamp=timestamp)
         if event_msg is not None:
             records.append(event_msg)
-    return records
+    return [_codex_rollout_record_with_replayable_call_ids(record) for record in records]
 
 
 def _codex_items_with_outputs_after_their_calls(
@@ -2919,6 +2929,45 @@ def _codex_file_change_arguments_without_deleted_contents(arguments: str) -> str
             change["diff"] = ""
             blanked = True
     return json.dumps(parsed, ensure_ascii=False) if blanked else arguments
+
+
+# The Responses API rejects a longer call_id. Some gateways pack provider state into
+# the id, e.g. Gemini thought signatures run past 10,000 characters.
+_MAX_REPLAYED_CALL_ID_CHARS = 64
+
+
+def _codex_with_replayable_call_id(entry: object) -> object:
+    """Return *entry* with a too-long ``call_id`` replaced by a stable hash of it."""
+    if not isinstance(entry, dict):
+        return entry
+    call_id = entry.get("call_id")
+    if not isinstance(call_id, str) or len(call_id) <= _MAX_REPLAYED_CALL_ID_CHARS:
+        return entry
+    return {**entry, "call_id": f"call_{hashlib.sha256(call_id.encode()).hexdigest()[:32]}"}
+
+
+def _codex_rollout_record_with_replayable_call_ids(record: _JsonObject) -> _JsonObject:
+    """
+    Shorten the call ids Codex would send to the model from a rollout record.
+
+    A call and its output hash to the same id, so their pairing survives.
+
+    :param record: Rollout record, e.g. a ``response_item`` or ``compacted`` record.
+    :returns: A copy with each too-long id replaced, or *record* itself when none is.
+    """
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        return record
+    if record.get("type") == "response_item":
+        replayable = _codex_with_replayable_call_id(payload)
+        return record if replayable is payload else {**record, "payload": replayable}
+    history = payload.get("replacement_history")
+    if record.get("type") != "compacted" or not isinstance(history, list):
+        return record
+    replayable_history = [_codex_with_replayable_call_id(entry) for entry in history]
+    if all(new is old for new, old in zip(replayable_history, history, strict=True)):
+        return record
+    return {**record, "payload": {**payload, "replacement_history": replayable_history}}
 
 
 # Codex truncates each replayed tool output to about this many characters by

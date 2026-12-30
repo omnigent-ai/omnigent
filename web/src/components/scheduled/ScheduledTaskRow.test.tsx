@@ -5,13 +5,12 @@
 // object — no hook mocking needed. The ⋯ menu is a Radix dropdown; opening it
 // uses pointerDown on the trigger (matching the TasksPage tests).
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { factoryKeys } from "@/lib/factoryApi";
-import factorySlackManager from "./__fixtures__/factorySlackManager.json";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
+import { useState } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ScheduledTaskRow } from "./ScheduledTaskRow";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -66,11 +65,7 @@ const NOW = new Date("2026-03-10T12:00:00Z");
 function renderRow(
   t: ScheduledTask,
   handlers: Partial<Parameters<typeof ScheduledTaskRow>[0]> = {},
-  {
-    detailPage = false,
-    factory = false,
-    watcherBindingCached = true,
-  }: { detailPage?: boolean; factory?: boolean; watcherBindingCached?: boolean } = {},
+  { detailPage = false, factory = false }: { detailPage?: boolean; factory?: boolean } = {},
 ) {
   const props = {
     task: t,
@@ -83,11 +78,6 @@ function renderRow(
     ...handlers,
   };
   const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
-  if (watcherBindingCached)
-    queryClient.setQueryData(
-      [...factoryKeys.slackLinks("1".repeat(32)), "watchers"],
-      [{ id: "2".repeat(32), manager_task_id: t.id, desired_state: "active" }],
-    );
   render(
     <QueryClientProvider client={queryClient}>
       <CapabilitiesProvider
@@ -354,6 +344,27 @@ describe("last-run failure warning", () => {
   });
 });
 
+describe("host offline label", () => {
+  it.each(["host_offline", "no_online_host"])(
+    "labels a run skipped with %s, without a failure warning",
+    (lastRunErrorCode) => {
+      renderRow(task({ lastRunStatus: "skipped", lastRunErrorCode }));
+      expect(screen.getByTestId("task-host-offline-label")).toHaveTextContent("Host offline");
+      expect(screen.queryByRole("img", { name: "Last run failed" })).toBeNull();
+    },
+  );
+
+  it.each([
+    ["failed", "host_offline"],
+    ["skipped", "task_paused"],
+    ["skipped", null],
+    ["succeeded", null],
+  ] as const)("is not shown for a %s run with code %s", (lastRunStatus, lastRunErrorCode) => {
+    renderRow(task({ lastRunStatus, lastRunErrorCode }));
+    expect(screen.queryByTestId("task-host-offline-label")).toBeNull();
+  });
+});
+
 it.each(["continue", "new"] as const)(
   "uses trigger controls only for continued templates: %s",
   async (sessionMode) => {
@@ -408,127 +419,91 @@ describe("right-click context menu", () => {
   });
 });
 
-describe("Factory watcher restrictions", () => {
-  it.each(
-    (["dropdown", "context"] as const).flatMap((menu) =>
-      (
-        [
-          ["task-edit", 1, "onEdit"],
-          ["task-delete", 3, "onDelete"],
-          ["task-pause-toggle", 2, "onPauseToggle"],
-        ] as const
-      ).map(([control, arrowSteps, handler]) => ({ menu, control, arrowSteps, handler })),
-    ),
-  )(
-    "keeps focus on $control in the $menu menu when the binding resolves as unbound",
-    async ({ menu, control, arrowSteps, handler }) => {
-      const user = userEvent.setup();
-      let resolveBinding!: (response: Response) => void;
-      const bindingResponse = new Promise<Response>((resolve) => {
-        resolveBinding = resolve;
-      });
-      const fetchBinding = vi.spyOn(globalThis, "fetch").mockReturnValue(bindingResponse);
-      onTestFinished(() => fetchBinding.mockRestore());
-      const props = renderRow(
-        task({ prompt: factorySlackManager.prompt }),
-        {},
-        { factory: true, watcherBindingCached: false },
-      );
-      if (menu === "dropdown")
-        fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
-      else fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
-      const item = screen.getByTestId(control);
-      await user.keyboard("{Home}" + "{ArrowDown}".repeat(arrowSteps));
-      expect(item).toHaveFocus();
-      expect(item).toHaveAttribute("aria-disabled", "true");
-      expect(screen.getByRole("tooltip")).toBeVisible();
-      await user.keyboard("{Enter}");
-      expect(props[handler]).not.toHaveBeenCalled();
-      await act(async () => {
-        resolveBinding(new Response(JSON.stringify({ data: [], next_cursor: null })));
-      });
-      await waitFor(() =>
-        expect(screen.getByTestId(control)).not.toHaveAttribute("aria-disabled", "true"),
-      );
-      expect(screen.getByTestId(control)).toHaveFocus();
-      expect(screen.getByTestId(control)).toBe(item);
-      expect(screen.queryByRole("tooltip")).toBeNull();
-      expect(screen.getByTestId(control)).not.toHaveAttribute("aria-describedby");
-      await user.keyboard("{Enter}");
-      expect(props[handler]).toHaveBeenCalledExactlyOnceWith(props.task);
-    },
-  );
+// Dismissing an explanation must release the page for the next unrelated action.
+describe("watcher tooltip dismissal", () => {
+  function UnrelatedControl() {
+    const [clicked, setClicked] = useState(false);
+    return (
+      <button type="button" onClick={() => setClicked(true)}>
+        {clicked ? "Unrelated action completed" : "Unrelated action"}
+      </button>
+    );
+  }
 
-  it.each(
-    (
-      [
-        ["active", "task-edit", 2, ["hover", "focus", "click"]],
-        ["active", "task-delete", 4, ["focus", "click"]],
-        ["active", "task-pause-toggle", 3, ["focus"]],
-        ["paused", "task-pause-toggle", 3, ["hover", "focus", "click"]],
-      ] as const
-    ).flatMap(([state, control, arrowSteps, interactions]) =>
-      (["dropdown", "context"] as const).flatMap((menu) =>
-        interactions.map((interaction) => ({
-          state,
-          menu,
-          control,
-          interaction,
-          arrowSteps,
-        })),
-      ),
+  it("keeps a touch long-press in the dropdown from opening the row context menu", async () => {
+    renderRow(task({ viewerRole: "owner", managedBy: { kind: "unverified" } }));
+    fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+    const edit = await screen.findByTestId("task-edit");
+    const dropdown = screen.getByRole("menu");
+    const started = performance.now();
+    fireEvent.pointerDown(edit, { pointerType: "touch", pointerId: 1, button: 0 });
+    // Radix opens the context menu after 700 ms; keep this touch down beyond it.
+    await waitFor(() => expect(performance.now() - started).toBeGreaterThan(850), {
+      timeout: 2000,
+    });
+    expect(screen.getAllByRole("menu")).toHaveLength(1);
+    expect(screen.getByRole("menu")).toBe(dropdown);
+    expect(document.querySelector('[data-slot="context-menu-content"]')).toBeNull();
+    fireEvent.pointerUp(edit, { pointerType: "touch", pointerId: 1, button: 0 });
+  });
+
+  it.each([
+    ...(["dropdown", "context"] as const).flatMap((menu) =>
+      ["outside", "Escape then outside"].map((dismissal) => ({
+        menu,
+        pointerType: "mouse",
+        dismissal,
+      })),
     ),
-  )(
-    "explains $control by $interaction in the $menu menu when $state",
-    async ({ state, menu, control, interaction, arrowSteps }) => {
-      const user = userEvent.setup({ skipHover: true });
-      const props = renderRow(
-        task({ prompt: factorySlackManager.prompt, state }),
-        {},
-        { factory: true },
+    { menu: "dropdown", pointerType: "keyboard", dismissal: "Escape twice" },
+  ])(
+    "releases $menu input after $pointerType activation and $dismissal",
+    async ({ menu, pointerType, dismissal }) => {
+      const user = userEvent.setup();
+      renderRow(
+        task({
+          viewerRole: "owner",
+          managedBy: {
+            kind: "connection_rule",
+            provider: "jira",
+            project_id: "0123456789abcdef0123456789abcdef",
+            connection_id: "connection",
+            watcher: "current",
+            slack_channel_id: null,
+            run_blocked_reason: "Manage this watcher from Connections.",
+          },
+        }),
       );
+      render(<UnrelatedControl />);
       if (menu === "dropdown")
         fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
       else fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
-      const item = screen.getByTestId(control);
-      if (state === "paused") expect(item).toHaveTextContent("Resume");
-      if (interaction === "hover") await user.hover(item.parentElement!);
-      else if (interaction === "click") await user.click(item);
-      else {
-        await user.keyboard("{Home}" + "{ArrowDown}".repeat(arrowSteps));
-        expect(item).toHaveFocus();
-        expect(screen.getByRole("tooltip")).toBeVisible();
-        await user.keyboard("{Enter} ");
+      const edit = await screen.findByTestId("task-edit");
+      if (pointerType === "keyboard") {
+        edit.focus();
+        await user.keyboard("{Enter}");
+      } else
+        await user.pointer({
+          target: edit,
+          keys: "[MouseLeft]",
+        });
+      expect(await screen.findByRole("tooltip")).toBeVisible();
+      if (dismissal !== "outside") {
+        await user.keyboard("{Escape}");
+        await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+        expect(screen.getByRole("menu")).toBeVisible();
       }
-      expect(await screen.findByRole("tooltip", {}, { timeout: 2000 })).toHaveTextContent(
-        "This automation is managed by the project's Slack link. Go to the project's Connections → Manage channel links to Pause, Resume, Repair or Unlink it. Unlink removes the watcher.",
-      );
-      expect(item).toHaveAttribute("aria-disabled", "true");
-      fireEvent.click(item);
-      expect(props.onEdit).not.toHaveBeenCalled();
-      expect(props.onDelete).not.toHaveBeenCalled();
-      expect(props.onPauseToggle).not.toHaveBeenCalled();
-      if (interaction === "focus") {
-        cleanup();
-        const ordinary = renderRow(task({ state }), {}, { factory: true });
-        if (menu === "dropdown")
-          fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
-        else fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
-        const enabled = screen.getByTestId(control);
-        await user.keyboard("{Home}" + "{ArrowDown}".repeat(arrowSteps - 1));
-        expect(enabled).toHaveFocus();
-        expect(enabled).not.toHaveAttribute("aria-disabled", "true");
-        await user.hover(enabled);
-        expect(screen.queryByRole("tooltip")).toBeNull();
-        fireEvent.click(enabled);
-        const handler =
-          control === "task-edit"
-            ? ordinary.onEdit
-            : control === "task-delete"
-              ? ordinary.onDelete
-              : ordinary.onPauseToggle;
-        expect(handler).toHaveBeenCalled();
-      }
+      if (pointerType === "keyboard") await user.keyboard("{Escape}");
+      else
+        await user.pointer({
+          target: document.documentElement,
+          keys: "[MouseLeft]",
+        });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      expect(document.body.style.pointerEvents).toBe("");
+      const unrelated = screen.getByRole("button", { name: "Unrelated action" });
+      await user.click(unrelated);
+      expect(screen.getByRole("button", { name: "Unrelated action completed" })).toBeVisible();
     },
   );
 });
