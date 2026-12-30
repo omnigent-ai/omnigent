@@ -2641,6 +2641,26 @@ class FactoryRuntime:
         if tables_ready or not self.uses_sql_sharing():
             self._access_provider.on_project_deleted(project)
 
+    def supports_manager_project_deletion(self) -> bool:
+        """Whether provider cleanup leaves a deleting Manager's grant intact for retries."""
+        from omnigent.factory.sharing_policy import SharingPolicyProvider
+        from omnigent.stores.project_store.access import DefaultProjectAccessProvider
+
+        provider = self._access_provider
+        while isinstance(provider, SharingPolicyProvider):
+            if (
+                type(provider).cleanup_project_grants
+                is not SharingPolicyProvider.cleanup_project_grants
+            ):
+                return False
+            provider = provider.inner
+        cleanup = getattr(provider, "cleanup_project_grants", None)
+        return (
+            cleanup is None
+            or getattr(cleanup, "__func__", None)
+            is DefaultProjectAccessProvider.cleanup_project_grants
+        )
+
     def uses_sql_sharing(self) -> bool:
         """Whether membership changes participate in the project's SQL transaction."""
         from omnigent.factory.share_provider import SqlProjectShareProvider
