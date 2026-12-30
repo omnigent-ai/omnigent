@@ -280,6 +280,7 @@ class ScheduledTaskDispatchStore(Protocol):
         error_code: str | None = None,
         retryable: bool = False,
         followers: Sequence[str] = (),
+        failure_backoff: bool = False,
     ) -> ScheduledTaskRun | None:
         """Finish startup conditionally on its lease still matching this snapshot.
 
@@ -305,6 +306,12 @@ class ScheduledTaskDispatchStore(Protocol):
         as undelivered on any release. After a *retryable* failure, if a retry now waits,
         they are pending again instead, for that retry to deliver; without one they fail
         with it.
+
+        With *failure_backoff*, the same write puts off the next run of a task whose
+        scheduled runs keep failing to start, or pauses it when only a person can clear the
+        cause and sets ``paused_task`` on the result. A run that starts ends the wait. The
+        rules are in the scheduler's README. Passed only while the
+        ``automation_failure_backoff`` feature is on, which needs a store that accepts it.
         """
         ...
 

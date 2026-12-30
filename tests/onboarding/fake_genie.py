@@ -87,6 +87,8 @@ def ctrl_c_once(ready: Callable[[], bool], timeout_s: float = 10.0) -> Iterator[
     the test runner had set, so ``asyncio.run`` turns it into a cancel.
     """
     previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    previous_nudge = signal.signal(signal.SIGUSR1, lambda *_: None)
+    done = threading.Event()
     main_thread = threading.main_thread().ident
     assert main_thread is not None
 
@@ -97,11 +99,17 @@ def ctrl_c_once(ready: Callable[[], bool], timeout_s: float = 10.0) -> Iterator[
                 return
             time.sleep(0.01)
         signal.pthread_kill(main_thread, signal.SIGINT)
+        # A SIGINT that lands just before the main thread blocks stays unhandled until
+        # something wakes that thread, so keep waking it with a signal that does nothing.
+        while not done.wait(0.05):
+            signal.pthread_kill(main_thread, signal.SIGUSR1)
 
     presser = threading.Thread(target=_press, daemon=True)
     presser.start()
     try:
         yield
     finally:
+        done.set()
         presser.join(timeout_s)
+        signal.signal(signal.SIGUSR1, previous_nudge)
         signal.signal(signal.SIGINT, previous)

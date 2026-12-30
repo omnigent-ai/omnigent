@@ -927,7 +927,8 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "stages_set",
-        "Replace this project's ordered stages when a Manager or the owner asks (Editor). "
+        "Replace this project's ordered stages when a Manager or the owner asks, or the "
+        "owner agrees to your proposal (Editor). "
         "Read project_get first and "
         "send the full list, keeping existing ids where possible. For each removed stage "
         "that holds tickets, pass moves from its id to a remaining stage's id. "
@@ -966,6 +967,14 @@ TOOLS: tuple[_Tool, ...] = (
         "cancelled end stages. A ticket counts by the stage it's in now." + _SCOPE,
         _NoArguments,
         _in_thread(tickets.ticket_summary),
+    ),
+    _Tool(
+        "ticket_get_url",
+        "Get a ticket's browser link on demand. ticket_url is null when this client "
+        "or deployment has no trusted browser base or stable ticket number. "
+        "Use the returned URL in connection replies; never construct a host yourself." + _SCOPE,
+        _TicketRef,
+        _in_thread(tickets.get_ticket_url, "ticket_id"),
     ),
     _Tool(
         "ticket_get",
@@ -1336,6 +1345,10 @@ class FactoryTools:
         *,
         request: Request | None = None,
     ) -> dict[str, Any]:
+        add_audit_attrs(
+            factory_tool=name if name in _BY_NAME else "unknown",
+            project_id=conversation.project_id,
+        )
         tool = _BY_NAME.get(name)
         if tool is None:
             return _error(f"Unknown Factory tool {name!r}")

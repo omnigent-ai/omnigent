@@ -918,6 +918,50 @@ async def test_claude_native_message_forwards_to_runner_without_persisting(
 
 
 @pytest.mark.asyncio
+async def test_claude_native_message_enqueue_log_names_the_state_it_was_sent_in(
+    client: httpx.AsyncClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A second message sent while a turn runs is logged as queued behind it, for later misses."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes._sessions.helpers import _session_active_response_cache
+
+    session_id = "64a784c3aa907d1774f44313546947c6"
+    pending_inputs.reset_for_tests()
+    fake_runner = _FakeRunnerClient(payload={})
+    caplog.set_level(logging.INFO)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    set_runner_client(fake_runner)  # type: ignore[arg-type]
+    try:
+        for text in ("first message", "second message"):
+            resp = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "message",
+                    "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                },
+            )
+            assert resp.status_code == 202, resp.text
+            if text == "first message":
+                # Claude is now working on the first message.
+                _session_active_response_cache[session_id] = "resp_running"
+
+        first, second = [
+            record.attributes
+            for record in caplog.records
+            if getattr(record, "event_name", None) == "native_input_enqueued"
+        ]
+        assert first["state_at_submit"] == "idle"
+        assert second["state_at_submit"] == "turn_running"
+        assert second["queued_behind"] == 1
+        assert 0 <= second["predecessor_gap_ms"] < 10_000
+        assert "second message" not in json.dumps(second)
+    finally:
+        _session_active_response_cache.pop(session_id, None)
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
 async def test_claude_native_assistant_message_rejected_not_forwarded(
     client: httpx.AsyncClient,
 ) -> None:
