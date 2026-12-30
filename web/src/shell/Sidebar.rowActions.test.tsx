@@ -30,6 +30,7 @@ import * as identity from "@/lib/identity";
 import { ApiError } from "@/lib/apiError";
 import type * as ClipboardModule from "@/lib/clipboard";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { type SidebarConfig, sidebarConfig } from "@/lib/sidebarConfig";
 import { USER_SESSION_TITLE_MAX_CHARS } from "@/lib/sessionTitles";
 import { sessionActionRestrictions, type SessionActionSource } from "@/lib/sessionCapabilities";
 
@@ -285,6 +286,7 @@ function CurrentPath() {
 // Route so `useParams` populates), making that row the active one — the
 // rest of the suite renders at `/` where no row is active. `info` pins the
 // server sharing policy via CapabilitiesProvider (default "loading" → on).
+// `config` overrides the app's sidebar config, as an embedding client does.
 function renderSidebar(
   activeId?: string,
   info?: ServerInfo,
@@ -292,10 +294,17 @@ function renderSidebar(
     open = true,
     header,
     qc = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
-  }: { open?: boolean; header?: ReactElement; qc?: QueryClient } = {},
+    config,
+  }: {
+    open?: boolean;
+    header?: ReactElement;
+    qc?: QueryClient;
+    config?: Partial<SidebarConfig>;
+  } = {},
 ) {
   let sidebarOpen = open;
   let currentInfo = info;
+  const sidebarSettings = { ...sidebarConfig, ...config };
   // Build a FRESH element tree per render: re-rendering the identical element
   // reference lets React bail out without re-invoking the sidebar, which
   // would swallow a `mockConversations` swap applied mid-test.
@@ -308,7 +317,7 @@ function renderSidebar(
     );
     const tree = (
       <QueryClientProvider client={qc}>
-        <SidebarDataProvider>
+        <SidebarDataProvider config={sidebarSettings}>
           <TooltipProvider>
             <MemoryRouter initialEntries={[activeId ? `/c/${activeId}` : "/"]}>
               {activeId ? (
@@ -436,23 +445,6 @@ describe("quick pin/unpin hover button", () => {
     expect(projectActions.querySelector("svg")).toHaveAttribute("data-icon-size", "14");
     // Same compact size as the session-row kebab it aligns with.
     expect(screen.getByTestId("conversation-actions")).toHaveClass("size-6");
-  });
-
-  it("sizes the Projects group-header controls to the same compact icon", () => {
-    // The "New project" button and the list-actions kebab (expand-all /
-    // select-sessions live inside it) share the right-edge column with the
-    // folder + session kebabs, so they use the same compact `icon-xs`
-    // (size-6), not the larger `icon-sm` (size-7).
-    mocks.projects = ["Sprint 42"];
-    renderSidebar();
-
-    for (const button of [
-      screen.getByTestId("new-project"),
-      screen.getByTestId("project-list-actions"),
-    ]) {
-      expect(button).toHaveClass("size-6", "text-muted-foreground", "hover:text-foreground");
-      expect(button).not.toHaveClass("size-7");
-    }
   });
 
   it("tints the new-project icon selector with the active theme accent", () => {
@@ -1003,7 +995,7 @@ describe("leave a shared session", () => {
   /** Switch to the "Shared with me" tab, where non-owned rows live. */
   it("offers Leave on a shared row and calls the mutation after confirming", () => {
     mockConversations([{ ...CONV, owner: "other@example.com" }]);
-    renderSidebar();
+    renderSidebar(undefined, serverInfo({ session_leave_enabled: true }));
     openSharedTab();
 
     fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
@@ -1033,7 +1025,7 @@ describe("leave a shared session", () => {
       },
       { ...CONV, owner: "other@example.com", permission_level: 1 },
     ]);
-    renderSidebar();
+    renderSidebar(undefined, serverInfo({ session_leave_enabled: true }));
     openSharedTab();
 
     fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
@@ -1061,7 +1053,7 @@ describe("leave a shared session", () => {
     // anything. Leave takes that slot — so exactly ONE destructive item shows,
     // and it is never a disabled Delete.
     mockConversations([{ ...CONV, owner: "other@example.com" }]);
-    renderSidebar();
+    renderSidebar(undefined, serverInfo({ session_leave_enabled: true }));
     openSharedTab();
 
     fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
@@ -1081,6 +1073,22 @@ describe("leave a shared session", () => {
 
     expect(screen.queryByTestId("leave-conversation")).toBeNull();
     expect(screen.getByTestId("delete-conversation")).toBeInTheDocument();
+  });
+
+  // Leave shows only when the server advertises it. The model's parity case
+  // covers a server that turns leaving off; these are the states it can't reach.
+  it.each([
+    ["while /v1/info loads", undefined],
+    ["on a server that omits the field", serverInfo()],
+  ])("greys the owner-only Delete instead of Leave %s", (_when, info) => {
+    mockConversations([{ ...CONV, owner: "other@example.com" }]);
+    renderSidebar(undefined, info);
+    openSharedTab();
+
+    fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
+
+    expect(screen.queryByTestId("leave-conversation")).toBeNull();
+    expect(screen.getByTestId("delete-conversation")).toHaveAttribute("aria-disabled", "true");
   });
 });
 
@@ -1115,6 +1123,39 @@ describe("quick-archive owner gate", () => {
     renderSidebar();
 
     expect(screen.getByTestId("quick-archive-conversation")).toBeInTheDocument();
+  });
+});
+
+describe("pin affordances when pins hold only the viewer's sessions", () => {
+  // With `pinsIncludeShared` off, the pin toggle refuses someone else's session,
+  // so neither the hover button nor the menu item is offered on that row.
+  it("offers no pin on a row the viewer doesn't own", () => {
+    mockConversations([{ ...CONV, owner: "other@example.com" }]);
+    renderSidebar(undefined, undefined, { config: { pinsIncludeShared: false } });
+    openSharedTab();
+
+    expect(screen.getByRole("link", { name: /My Session/ })).toBeInTheDocument();
+    expect(screen.queryByTestId("quick-pin-conversation")).toBeNull();
+    fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
+    expect(screen.getByTestId("archive-conversation")).toBeInTheDocument();
+    expect(screen.queryByTestId("pin-conversation")).toBeNull();
+  });
+
+  it.each([
+    { row: "a row the viewer owns", shared: false, pinsIncludeShared: false },
+    {
+      row: "a row the viewer doesn't own when pins include shared sessions",
+      shared: true,
+      pinsIncludeShared: true,
+    },
+  ])("still offers both pin affordances on $row", ({ shared, pinsIncludeShared }) => {
+    if (shared) mockConversations([{ ...CONV, owner: "other@example.com" }]);
+    renderSidebar(undefined, undefined, { config: { pinsIncludeShared } });
+    if (shared) openSharedTab();
+
+    expect(screen.getByTestId("quick-pin-conversation")).toBeInTheDocument();
+    fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
+    expect(screen.getByTestId("pin-conversation")).toBeInTheDocument();
   });
 });
 

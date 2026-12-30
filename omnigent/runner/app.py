@@ -209,6 +209,7 @@ from omnigent.runner.session_init_protocol import (
 )
 from omnigent.runner.session_instructions import (
     claim_instructions_publication,
+    claude_sdk_session_instructions,
     deliver_in_claim_order,
     forget_session_instructions,
     latest_session_instructions,
@@ -216,6 +217,7 @@ from omnigent.runner.session_instructions import (
     mark_delivery_unresolved,
     remember_given_instructions,
     remember_pending_instructions,
+    remember_sdk_session_instructions,
     remember_session_instructions,
     remember_session_skills,
     session_instructions_update,
@@ -241,6 +243,7 @@ from omnigent.runner.subagent_work import (
     _deliver_subagent_completion,
     _format_async_result_wake_notice,
     _format_subagent_wake_notice,
+    _message_send_holds,
     _post_subagent_wake,
     _session_inboxes_ref,
     _session_status_to_task_status,
@@ -254,12 +257,17 @@ from omnigent.runner.subagent_work import (
     _truncate_child_preview,
     arm_subagent_child_start_timeout,
     get_subagent_work,
+    hold_turn_report,
     latest_wake_eligible_subagent_work,
     list_subagent_work,
     mark_subagent_work_started,
     mark_subagent_work_terminal,
+    native_turn_response_id,
+    note_message_turn_ended,
+    note_message_turn_started,
     note_subagent_child_start_reported,
     note_subagent_child_turn_settled,
+    stale_message_turn_ack,
     subagent_needs_inbox_wake,
     unregister_child_session,
     unregister_subagent_work_for_session,
@@ -284,10 +292,15 @@ from omnigent.server.schemas import (
     BackgroundSessionTitleRequest,
     BackgroundSessionTitleResponse,
     ChildQuestionWake,
+    PendingElicitationAnswer,
 )
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.spec.skill_sources import resolve_session_skills
 from omnigent.spec.types import AgentSpec, LocalToolInfo, SkillSpec
+from omnigent.stores.conversation_store import (
+    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+)
 from omnigent.util.dedicated_executor import DedicatedExecutor
 from omnigent.util.http_retry import clearly_unaccepted, retry_unaccepted
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -2998,7 +3011,9 @@ def create_runner_app(
         :param diagnosis: The exit's :func:`classify_terminal_failure` result.
         """
         message = _format_required_terminal_exit_output(event, diagnosis)
-        error: dict[str, Any] = {"code": "required_terminal_exited", "message": message}
+        # A diagnosis with its own code (e.g. the host process limit) names the cause.
+        code = (diagnosis.error_code if diagnosis else None) or "required_terminal_exited"
+        error: dict[str, Any] = {"code": code, "message": message}
         if diagnosis is not None:
             error["title"] = diagnosis.title
             error["cause"] = diagnosis.cause
@@ -3667,6 +3682,11 @@ def create_runner_app(
         # Save the session's instructions so that every launch after this one adds them.
         # An empty string clears the saved text; a message without the field keeps it.
         remember_session_instructions(session_id, envelope.session_instructions)
+        remember_sdk_session_instructions(
+            session_id,
+            envelope.sdk_session_instructions,
+            session_instructions=envelope.session_instructions,
+        )
         remember_session_skills(session_id, envelope.session_skills)
         return _SessionInitContext(envelope=envelope)
 
@@ -4072,6 +4092,12 @@ def create_runner_app(
         resource_registry.set_execution_source(
             session_id,
             init_context.envelope.execution_source if init_context.envelope is not None else None,
+        )
+        # An automation's run, or a session it launched.
+        resource_registry.set_scheduled_task_id(
+            session_id,
+            surface_labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
+            or surface_labels.get(SCHEDULED_TASK_LAUNCH_LABEL_KEY),
         )
         if init_context.envelope is not None and _note_session_harness_override(
             session_id, init_context.envelope.snapshot.harness_override
@@ -5000,6 +5026,11 @@ def create_runner_app(
             # request's value as well, so that its newer text or clear is not lost, but
             # only when its envelope names the same session, as init itself requires.
             remember_session_instructions(session_id, envelope.session_instructions)
+            remember_sdk_session_instructions(
+                session_id,
+                envelope.sdk_session_instructions,
+                session_instructions=envelope.session_instructions,
+            )
             remember_session_skills(session_id, envelope.session_skills)
         return JSONResponse(
             status_code=response.status_code,
@@ -5825,6 +5856,7 @@ def create_runner_app(
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
+        note_message_turn_started(conv_id, _turn_bind_epoch[conv_id])
         _turn_handoff_state[conv_id] = (_turn_bind_epoch[conv_id], False)
         taken = _turn_pending_ids.setdefault(conv_id, _TakenInputIds())
         taken.clear()
@@ -6063,24 +6095,28 @@ def create_runner_app(
                     conv_id,
                     status="failed",
                     output="Error: sub-agent turn failed: runner turn-context desync.",
+                    turn=_turn_bind_epoch.get(conv_id),
                 )
             else:
                 _mark_subagent_terminal_and_wake(
                     conv_id,
                     status="cancelled",
                     output=None,
+                    turn=_turn_bind_epoch.get(conv_id),
                 )
         elif error is not None:
             _mark_subagent_terminal_and_wake(
                 conv_id,
                 status="failed",
                 output=f"Error: sub-agent turn failed: {error.get('message', 'unknown')}",
+                turn=_turn_bind_epoch.get(conv_id),
             )
         elif not _is_native_harness(conv_id) and not has_buffered:
             _mark_subagent_terminal_and_wake(
                 conv_id,
                 status="completed",
                 output=_extract_last_assistant_text(conv_id),
+                turn=_turn_bind_epoch.get(conv_id),
             )
         elif _is_native_harness(conv_id):
             # A clean native turn end acknowledges prompt submission, so the
@@ -7183,7 +7219,11 @@ def create_runner_app(
         only_if_work_id: str | None = None,
         confirmed_completion: bool = False,
         confirmed_cancellation: bool = False,
+        turn: int | str | None = None,
     ) -> _SubagentDeliveryAck:
+        # A retried report of a turn that ended on an earlier dispatch must not settle this one.
+        if (stale := stale_message_turn_ack(child_session_id, turn)) is not None:
+            return stale
         ack = mark_subagent_work_terminal(
             child_session_id,
             status=status,
@@ -7192,8 +7232,30 @@ def create_runner_app(
             confirmed_completion=confirmed_completion,
             confirmed_cancellation=confirmed_cancellation,
         )
+        if ack.entry is not None or ack.delivered:
+            # A report no dispatch took is refused for a retry, which may still find one.
+            note_message_turn_ended(
+                child_session_id, turn, ack.entry.work_id if ack.entry is not None else None
+            )
         if ack.entry is not None and ack.delivered_now:
             _schedule_subagent_wake(ack.entry)
+        if child_session_id in _message_send_holds:
+            # A message send to this child is in flight: it may deliver this as its reply,
+            # unless the report is bound to one dispatch.
+            hold_turn_report(
+                child_session_id,
+                ack,
+                status=status,
+                turn=turn if only_if_work_id is None else None,
+                replay=functools.partial(
+                    _mark_subagent_terminal_and_wake,
+                    child_session_id,
+                    status=status,
+                    output=output,
+                    confirmed_completion=confirmed_completion,
+                    confirmed_cancellation=confirmed_cancellation,
+                ),
+            )
         return ack
 
     # Seam for the entrypoint's launch reaper (and tests): terminal delivery
@@ -7950,6 +8012,7 @@ def create_runner_app(
                     cached_spec,
                     _raw_per_request_instructions,
                     [],
+                    framework_instructions=claude_sdk_session_instructions(harness_name, conv),
                 )
             # Warn once per (conversation, harness, delivery) if the agent has
             # authored instructions but the harness can't deliver them.
@@ -8779,7 +8842,12 @@ def create_runner_app(
                             _instr_body = {
                                 **body,
                                 "instructions": build_instructions(
-                                    _instr_spec_ds, _per_req_instr, []
+                                    _instr_spec_ds,
+                                    _per_req_instr,
+                                    [],
+                                    framework_instructions=claude_sdk_session_instructions(
+                                        harness_name, conv_id
+                                    ),
                                 ),
                             }
                         if _authored_ds and harness_name:
@@ -8822,6 +8890,10 @@ def create_runner_app(
             if harness_name == "claude-native" and body.get("role", "user") == "user":
                 given_instructions = latest_session_instructions(conv_id)
                 instructions_update = session_instructions_update(conv_id)
+                if instructions_update and not (
+                    publication := claim_instructions_publication(conv_id)
+                ):
+                    instructions_update = None
                 if instructions_update:
                     from omnigent.harnesses.claude_native.bridge import (
                         BRIDGE_DIR_ENV_VAR,
@@ -8834,7 +8906,6 @@ def create_runner_app(
                     )
                     # Unresolved until the write returns, so a cancelled or failed write retries.
                     mark_delivery_unresolved(conv_id)
-                    publication = claim_instructions_publication()
                     try:
                         # Joined, so a cancelled turn keeps its slot until the write lands.
                         await to_thread_joined(
@@ -9382,6 +9453,8 @@ def create_runner_app(
                                             in (
                                                 "sys_scheduled_task_create",
                                                 "sys_scheduled_task_update",
+                                                "sys_watch_set",
+                                                "sys_reminder_set",
                                             )
                                             else None,
                                             factory_role_automation=_factory_role_automation(
@@ -9768,6 +9841,74 @@ def create_runner_app(
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    async def _resolve_runner_approval(
+        conversation_id: str,
+        elicitation_id: str,
+        action: str,
+        content: Any,
+        resolved_by: Any,
+        *,
+        require_session_match: bool = False,
+    ) -> bool:
+        """Keep verdict attribution and turn control consistent across answer transports."""
+        from omnigent.runner.tool_dispatch import deferred_wake_actor_enabled
+
+        # A detached workflow's answer is a message, not a denial of the current turn.
+        answer_by_message = answer_arrives_as_message(str(elicitation_id))
+        actor = (
+            resolved_by
+            if isinstance(resolved_by, str) and resolved_by and deferred_wake_actor_enabled()
+            else None
+        )
+        answer = content if isinstance(content, dict) else None
+        if require_session_match:
+            runner_owned_approval = pending_approvals.resolve_pending(
+                conversation_id, elicitation_id, action == "accept", answer, resolved_by=actor
+            )
+            if not runner_owned_approval:
+                return False
+        else:
+            runner_owned_approval = pending_approvals.resolve(
+                elicitation_id, action == "accept", answer, resolved_by=actor
+            )
+        # Native dialogs consume their own declines unless a runner-owned tool is waiting.
+        native_dialog = str(elicitation_id).startswith(
+            ("elicit_pi_", "elicit_claude_mcp_", "elicit_codex_hooks_")
+        )
+        if (
+            action == "decline"
+            and not answer_by_message
+            and _session_harness_name(conversation_id) != "antigravity-native"
+            and (runner_owned_approval or not native_dialog)
+            and process_manager is not None
+        ):
+            try:
+                client = await process_manager.get_client(conversation_id, "any")
+                await client.post(
+                    f"/v1/sessions/{conversation_id}/events",
+                    json={"type": "interrupt"},
+                    timeout=5.0,
+                )
+            except Exception:  # noqa: BLE001 - best-effort; the verdict is already committed
+                pass
+        return runner_owned_approval
+
+    @app.post("/v1/sessions/{conversation_id}/elicitations/{elicitation_id}/resolve")
+    async def resolve_pending_elicitation(
+        conversation_id: str, elicitation_id: str, body: PendingElicitationAnswer
+    ) -> dict[str, str]:
+        if body.deadline_epoch is not None and time.time() >= body.deadline_epoch:
+            return {"outcome": "not_delivered"}
+        accepted = await _resolve_runner_approval(
+            conversation_id,
+            elicitation_id,
+            body.result.action,
+            body.result.content,
+            body.resolved_by,
+            require_session_match=True,
+        )
+        return {"outcome": "accepted" if accepted else "stale"}
 
     @app.post("/v1/sessions/{conversation_id}/events")
     async def post_session_events(
@@ -10367,6 +10508,11 @@ def create_runner_app(
             delivery_ack: _SubagentDeliveryAck | None = None
             recovered_entry: _SubagentWorkEntry | None = None
             terminal_status = None
+            edge_turn = (
+                native_turn_response_id(data.get("response_id"))
+                if isinstance(data, dict)
+                else None
+            )
             if status in ("idle", "failed"):
                 recovered_entry = get_subagent_work(conversation_id)
                 turn_outcome = data.get("turn_outcome") if isinstance(data, dict) else None
@@ -10415,6 +10561,7 @@ def create_runner_app(
                         for queued in retained:
                             queue.put_nowait(queued)
                 if status in ("running", "waiting"):
+                    note_message_turn_started(conversation_id, edge_turn)
                     note_subagent_child_start_reported(
                         conversation_id,
                         response_id=data.get("response_id")
@@ -10475,6 +10622,7 @@ def create_runner_app(
                     output=output if output is not None else "",
                     confirmed_completion=terminal_status == "completed",
                     confirmed_cancellation=terminal_status == "cancelled",
+                    turn=edge_turn,
                 )
             elif ambiguous_idle:
                 # This harness's forwarder marks genuine turn completions
@@ -10517,6 +10665,7 @@ def create_runner_app(
                         status="completed",
                         output=output if output is not None else "",
                         confirmed_completion=turn_completed is True,
+                        turn=edge_turn,
                     )
                 elif status == "failed":
                     _native_interrupt_runner.clear_pending_interrupt(conversation_id)
@@ -10524,6 +10673,7 @@ def create_runner_app(
                         conversation_id,
                         status="failed",
                         output=output or "Error: native sub-agent turn failed",
+                        turn=edge_turn,
                     )
             if delivery_ack is not None:
                 if (
@@ -10762,6 +10912,7 @@ def create_runner_app(
                 return await _handle_claude_native_permission_mode_change(
                     conversation_id,
                     mode,
+                    body.get("extended_tui_timeout") is True,
                 )
             return Response(status_code=204)
 
@@ -10870,58 +11021,13 @@ def create_runner_app(
 
         if body_type == "approval":
             _data = body.get("data") or body
-            _elicit_action = _data.get("action", "")
-            # ``content`` is the person's answer when the prompt asked for
-            # more than consent (an MCP ``requestedSchema``). Dropping it here
-            # is what used to make the awaiting caller invent one.
-            _elicit_content = _data.get("content")
-            # A workflow question whose tool call already returned: dismissing it
-            # mustn't interrupt whatever the agent is doing by then.
-            answer_by_message = answer_arrives_as_message(str(_data.get("elicitation_id", "")))
-            # the server sends who answered beside the
-            # verdict, outside the client-supplied ``data``.
-            from omnigent.runner.tool_dispatch import deferred_wake_actor_enabled
-
-            _resolved_by = body.get("resolved_by") if "data" in body else None
-            runner_owned_approval = pending_approvals.resolve(
+            await _resolve_runner_approval(
+                conversation_id,
                 _data.get("elicitation_id", ""),
-                _elicit_action == "accept",
-                _elicit_content if isinstance(_elicit_content, dict) else None,
-                resolved_by=(
-                    _resolved_by
-                    if isinstance(_resolved_by, str)
-                    and _resolved_by
-                    and deferred_wake_actor_enabled()
-                    else None
-                ),
+                _data.get("action", ""),
+                _data.get("content"),
+                body.get("resolved_by") if "data" in body else None,
             )
-            # Ordinary Pi dialog rejection is an answer, not a tool denial.
-            pi_dialog = str(_data.get("elicitation_id", "")).startswith("elicit_pi_")
-            # MCP form verdicts belong to the awaiting tool, including stale replies.
-            claude_mcp_form = str(_data.get("elicitation_id", "")).startswith("elicit_claude_mcp_")
-            # Declining hook trust continues the Codex session without the hooks.
-            codex_hook_review = str(_data.get("elicitation_id", "")).startswith(
-                "elicit_codex_hooks_"
-            )
-            if (
-                _elicit_action == "decline"
-                and not answer_by_message
-                # agy consumes the denied tool result and continues its own turn.
-                and _session_harness_name(conversation_id) != "antigravity-native"
-                and (
-                    runner_owned_approval
-                    or not (pi_dialog or claude_mcp_form or codex_hook_review)
-                )
-            ):
-                try:
-                    _int_client = await process_manager.get_client(conversation_id, "any")
-                    await _int_client.post(
-                        f"/v1/sessions/{conversation_id}/events",
-                        json={"type": "interrupt"},
-                        timeout=5.0,
-                    )
-                except Exception:  # noqa: BLE001 — best-effort; deny path continues
-                    pass
             body = {**_data, "type": "approval"}
 
         try:
@@ -12694,7 +12800,9 @@ def _build_spawn_env_from_spec(
     # readout but the turn still uses the provider/catalog default.
     if model_override and env is not None:
         model_key = _HARNESS_MODEL_ENV_KEY.get(harness)
-        if model_key is not None:
+        # The Copilot builder already applied the override, resolved against the
+        # selected provider's model aliases.
+        if model_key is not None and harness != "copilot":
             env[model_key] = model_override
 
     # Routing visibility: log the resolved gateway target so operators can

@@ -1,10 +1,7 @@
-"""Parse the saved Slack trigger without loading Factory's beta stores."""
+"""Read the saved Slack trigger without loading Factory's beta stores."""
 
 from __future__ import annotations
 
-import json
-import logging
-import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -13,53 +10,7 @@ if TYPE_CHECKING:
     from omnigent.entities import ScheduledTask
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.ticket_store import parse_id
-
-_logger = logging.getLogger(__name__)
-
-_HEADER_PREFIX = "<!-- omnigent-trigger v1 "
-_HEADER = re.compile(r"<!-- omnigent-trigger v1 ([^\n]*) -->\n")
-# A manager's header is under 500 characters; a longer one is never decoded.
-_MAX_HEADER_CHARS = 4096
-
-
-def trigger_config(prompt: str) -> dict | None:
-    """Read a Slack trigger header without trusting any of its fields, with bounded work."""
-    if not prompt.startswith(_HEADER_PREFIX):
-        return None
-    end = prompt.find("\n", 0, _MAX_HEADER_CHARS)
-    if end < 0:
-        if len(prompt) >= _MAX_HEADER_CHARS:
-            # Debug only: an ordinary trigger with long instructions is read on every poll.
-            _logger.debug(
-                "Ignoring a Slack trigger header longer than %d characters", _MAX_HEADER_CHARS
-            )
-        return None
-    match = _HEADER.fullmatch(prompt, 0, end + 1)
-    if match is None:
-        return None
-    try:
-        config = json.loads(match[1])
-    except (ValueError, TypeError):
-        return None
-    return config if isinstance(config, dict) and config.get("source") == "slack" else None
-
-
-def factory_target(prompt: str) -> tuple[str, str] | None:
-    """Read the project and binding ids from the persisted trigger configuration."""
-    config = trigger_config(prompt)
-    if config is None:
-        return None
-    target = config.get("factoryTarget")
-    if not isinstance(target, dict):
-        return None
-    project, binding = target.get("projectId"), target.get("bindingId")
-    if not isinstance(project, str) or not isinstance(binding, str):
-        return None
-    if parse_id(project) != project or parse_id(binding) != binding:
-        return None
-    return project, binding
-
+from omnigent.factory.managed_tasks import watcher_target
 
 #: Added to each run of a Factory Slack manager, so its saved prompt stays unchanged.
 MANAGER_SENDER_FACTS_NOTE = (
@@ -79,6 +30,13 @@ MANAGER_SENDER_FACTS_NOTE = (
     'returned as false, and "unknown" when one of those flags is missing. Write "unknown" '
     "for any sender line the lookup does not give you, and still forward.\n"
     "</omnigent-slack-sender-facts>"
+)
+#: Added to each run beside the sender facts note, for the same reason.
+MANAGER_FORWARD_NOTE = (
+    "<omnigent-slack-forwards>\n"
+    "Begin each forward with its title alone on the first line, Slack <channel ID> <message "
+    "ts>, and write the sender lines after it.\n"
+    "</omnigent-slack-forwards>"
 )
 
 
@@ -112,5 +70,5 @@ class ManagerHostUnavailableError(OmnigentError):
 
 
 def manager_marker_policy(prompt: str, operation: Literal["private"]) -> bool:
-    """Keep saved Slack manager continuations private during rollback."""
-    return operation == "private" and factory_target(prompt) is not None
+    """Keep saved watcher continuations private during rollback."""
+    return operation == "private" and watcher_target(prompt) is not None
