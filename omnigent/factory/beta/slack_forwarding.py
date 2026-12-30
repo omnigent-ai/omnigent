@@ -35,6 +35,8 @@ if TYPE_CHECKING:
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
+#: Why a forward is refused for now when the deployment can't say whether its project is a team.
+TEAM_UNREADABLE = "This project's team can't be read now; retry on a later poll"
 
 
 async def drop_queued_forwards(app: Any, project: Project, binding_id: str) -> int:
@@ -198,7 +200,12 @@ def forwarding_destination(
         )
     # Only validated ids from the binding belong outside the untrusted fence.
     context = link_context(project.id, binding_id, binding["channel_id"])
-    team = factory_team(factory, project)
+    try:
+        team = factory_team(factory, project)
+    except Exception:
+        # The watcher retries a refusal on later polls, but drops an unconfirmed send.
+        _logger.exception("Couldn't read project %s's team for a Slack forward", project.id)
+        raise OmnigentError(TEAM_UNREADABLE, code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE) from None
     reply = reply_settings(SLACK, binding, team=team)
     if not reply.allow_lead_reply:
         context += "\n" + REPLIES_OFF

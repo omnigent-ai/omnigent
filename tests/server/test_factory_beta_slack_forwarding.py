@@ -780,7 +780,9 @@ async def test_a_tickets_update_can_go_to_its_channels_top_level(manager: Any) -
 
 async def test_a_failing_team_hook_never_reads_as_a_personal_project(manager: Any) -> None:
     """None from the team hook means personal, so its error must reach the sender decision:
-    the forward and the slot raise it rather than post as the owner."""
+    the slot raises it, and the forward is refused for the watcher to retry, rather than
+    either posting as the owner."""
+    from omnigent.factory.beta.slack_forwarding import TEAM_UNREADABLE
     from omnigent.factory.beta.slack_threads import slot_tool
     from omnigent.factory.beta.tools import BetaToolCall
 
@@ -793,8 +795,20 @@ async def test_a_failing_team_hook_never_reads_as_a_personal_project(manager: An
 
     env.factory.factory_team = unreadable
     source = env.conversations.get_conversation(env.source)
-    with pytest.raises(RuntimeError, match="team directory unavailable"):
+    with pytest.raises(OmnigentError) as refused:
         session_messaging.forwarding_context(env.factory, env.tasks, source, env.router)
+    assert (refused.value.code, refused.value.message) == (
+        ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
+        TEAM_UNREADABLE,
+    )
+    # The watcher's send gets the refusal it retries on later polls, and nothing is queued.
+    queued = env.conversations.list_pending_inputs(env.router)
+    event = {"type": "session_message", "data": {"message": "Please investigate."}}
+    response = await env.client.post("/v1/sessions/lead/events", headers=env.headers, json=event)
+    assert response.status_code == 409, response.text
+    error = response.json()["error"]
+    assert (error["code"], error["message"]) == ("factory_router_unavailable", TEAM_UNREADABLE)
+    assert env.conversations.list_pending_inputs(env.router) == queued
     call = BetaToolCall(
         env.factory,
         env.conversations.get_conversation(env.router),
