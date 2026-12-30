@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Callable
 from itertools import takewhile
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -80,13 +81,16 @@ def _flush_browser_updates(page: Page) -> None:
 
 
 @pytest.mark.min_server_version("0.15.0")
+@pytest.mark.parametrize("attempt", range(12))
 @pytest.mark.parametrize("usage_status", [200, 503], ids=["delayed-success", "failure"])
 def test_session_opens_before_subtree_usage(
+    attempt: int,
     page: Page,
     seeded_session: tuple[str, str],
     usage_status: int,
 ) -> None:
     """The composer works while usage waits, and unknown cost never becomes zero."""
+    Path("/tmp/usage-interval").write_text(str(1 + attempt * 0.25))
     base_url, session_id = seeded_session
     _publish_usage(base_url, session_id, 1.0, "parent-model")
     child = httpx.post(
