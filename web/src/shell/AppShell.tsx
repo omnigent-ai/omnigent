@@ -1924,12 +1924,21 @@ function AppShellImpl() {
       if (tab === null) return fallbackTab;
       // A space tab is a dynamic mode too; the rail falls back itself when it goes away.
       if (tab === "sidechat" || tab === "space") return tab;
+      // A reader's Files depend on the owner sharing them, known once the session loads.
+      if (sessionLoading && isDefaultWorkspaceTab(tab)) return tab;
       if (tab === "content-search" && serverInfo === "loading") return tab;
       if (tab === "chrome-browser" && serverInfo === "loading") return tab;
       if (railTabsAvailable[tab]) return tab;
       return fallbackTab;
     });
-  }, [railTabsAvailable, rightRailTab, openPanels, fallbackWorkspaceTab, serverInfo]);
+  }, [
+    railTabsAvailable,
+    rightRailTab,
+    openPanels,
+    fallbackWorkspaceTab,
+    serverInfo,
+    sessionLoading,
+  ]);
 
   // Closing a file must not reveal an unpinned scope that was never opened.
   useEffect(() => {

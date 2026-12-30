@@ -5681,6 +5681,42 @@ describe("Right workspace card visibility", () => {
     expect(screen.getByRole("tab", { name: /Agents/i })).toHaveAttribute("aria-selected", "true");
   });
 
+  it("opens a reader's shared Files once the session loads after its sidebar row", () => {
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null, home: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_abc", permission_level: 1 }]);
+    useSessionMock.mockReturnValue({ session: null, isLoading: true, error: null });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { rerender } = render(sessionShellTree(client, "/c/conv_abc"));
+
+    useSessionMock.mockReturnValue({
+      session: {
+        id: "conv_abc",
+        agentId: "ag_owner",
+        agentName: "developer",
+        runnerId: null,
+        status: "idle",
+        createdAt: 1_700_000_000,
+        title: "Shared read-only session",
+        labels: {},
+        items: [],
+        pendingElicitations: [],
+        permissionLevel: 1,
+        shareWorkspaceFiles: true,
+        parentSessionId: null,
+        subAgentName: null,
+        kind: "default",
+      },
+      isLoading: false,
+      error: null,
+    });
+    rerender(sessionShellTree(client, "/c/conv_abc"));
+
+    expect(screen.getByRole("tab", { name: "Files" })).toHaveAttribute("aria-selected", "true");
+  });
+
   it("reveals Agents from a sub-agent link even when the child's workspace was closed on a file", () => {
     sessionStorage.setItem("omnigent.web.panel-key:conv_linked_child", "terminal_main");
     writeSessionWorkspaceState("conv_linked_child", {
