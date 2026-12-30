@@ -404,36 +404,39 @@ it.each([
     await user.keyboard("{Escape}");
     await user.tab();
     expect(retry).toHaveFocus();
-    fireEvent.click(retry);
-    expect(await screen.findByRole("combobox", { name: "Loading projects…" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Retry loading projects" })).toBe(retry);
-    expect(retry).toHaveAttribute("aria-disabled", "true");
-    expect(retry).not.toBeDisabled();
-    expect(retry).toHaveFocus();
-    await act(async () => {
-      fireEvent.click(retry);
-    });
-    expect(requests).toBe(cached ? 3 : 2);
-    expect(retry).toHaveFocus();
     const alert = screen.getByRole("alert");
-    expect(alert).toHaveTextContent("Loading shared projects…");
     const messages: string[] = [];
     const observer = new MutationObserver(() => messages.push(alert.textContent ?? ""));
-    observer.observe(alert, { childList: true, characterData: true, subtree: true });
     const readers = screen.getByRole("list", { name: "Board readers" });
     const readerLabels: string[] = [];
+    const settledReaderLabels: string[] = [];
     const successWindowLabels: string[] = [];
     // The scheduler exposes the query-success render before Retry’s finally; deferred fetches alone batch it away.
     notifyManager.setScheduler((notify) => {
       flushSync(notify);
       const label = readers.textContent ?? "";
-      readerLabels.push(label);
       const query = client.getQueryState(["factory-board-reader-projects", "shared"]);
+      if (query?.fetchStatus === "fetching") readerLabels.push(label);
+      else settledReaderLabels.push(label);
       if (query?.status === "success" && query.fetchStatus === "idle") {
         successWindowLabels.push(label);
       }
     });
     try {
+      fireEvent.click(retry);
+      expect(await screen.findByRole("combobox", { name: "Loading projects…" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Retry loading projects" })).toBe(retry);
+      expect(retry).toHaveAttribute("aria-disabled", "true");
+      expect(retry).not.toBeDisabled();
+      expect(retry).toHaveFocus();
+      readerLabels.push(readers.textContent ?? "");
+      await act(async () => {
+        fireEvent.click(retry);
+      });
+      expect(requests).toBe(cached ? 3 : 2);
+      expect(retry).toHaveFocus();
+      expect(alert).toHaveTextContent("Loading shared projects…");
+      observer.observe(alert, { childList: true, characterData: true, subtree: true });
       finishRetry(
         retryFails
           ? Response.json({ error: { message: "Still unavailable" } }, { status: 500 })
@@ -457,15 +460,24 @@ it.each([
         fireEvent.pointerDown(picker, { button: 0, pointerType: "mouse" });
         expect(await screen.findByRole("option", { name: "Gamma Board" })).toBeVisible();
         fireEvent.click(screen.getByRole("option", { name: "Gamma Board" }));
+        expect(screen.getByRole("button", { name: "Remove Gamma Board" })).toBeVisible();
       } else {
         await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
         expect(screen.queryByRole("button", { name: "Retry loading projects" })).toBeNull();
         expect(screen.getByRole("combobox", { name: "Add a project" })).toBeEnabled();
         expect(messages.join("\n")).not.toContain("Could not load shared projects");
+        expect(successWindowLabels).not.toHaveLength(0);
         expect(successWindowLabels[0]).toContain("Loading project name…");
         expect(successWindowLabels[0]).not.toContain("Unavailable project");
-        expect(readerLabels.join("\n")).not.toContain("(name not loaded)");
+        expect([...readerLabels, ...settledReaderLabels].join("\n")).not.toContain(
+          "(name not loaded)",
+        );
         expect(screen.getByText("Unavailable project")).toBeVisible();
+      }
+      expect(readerLabels).not.toHaveLength(0);
+      for (const label of readerLabels) {
+        expect(label).not.toContain("(name not loaded)");
+        expect(label).toContain("Loading project name…");
       }
     } finally {
       notifyManager.setScheduler(defaultScheduler);
@@ -525,6 +537,7 @@ it.each([
       if (state === "loading" && !edit) {
         // jsdom has no text layout, so classes guard wrapping here.
         expect(readerLabel).toHaveClass("break-words", "whitespace-normal");
+        expect(readerLabel).not.toHaveClass("truncate");
         expect(list.querySelector("[title]")).toBeNull();
       }
       if (expectUnavailable) {
