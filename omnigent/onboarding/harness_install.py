@@ -35,6 +35,8 @@ when the credentials file is absent — see ``ambient._claude_login_detected``.)
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
 import json
 import logging
@@ -47,6 +49,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlparse
@@ -829,6 +832,71 @@ def missing_harness_cli(harness: str, timeout: float | None = None) -> HarnessIn
     return spec
 
 
+# The version-range probes of one launch, keyed by binary signature: the version,
+# or None when ``--version`` failed to start, exited nonzero or printed no version.
+# A timeout removes the entry. Set only inside :func:`launch_probe_scope`.
+_LAUNCH_VERSION_PROBES: contextvars.ContextVar[dict[tuple[str, int, int], str | None] | None] = (
+    contextvars.ContextVar("launch_version_probes", default=None)
+)
+
+
+@contextlib.contextmanager
+def launch_probe_scope() -> Iterator[None]:
+    """Record a launch's CLI version probes for :func:`harness_cli_unusable_reason`.
+
+    ``asyncio.to_thread`` copies the context, so a probe in a worker thread the
+    launch starts is recorded here. Probes run elsewhere, such as the host's
+    background readiness checks, aren't, so a refusal never names their outcome.
+    """
+    token = _LAUNCH_VERSION_PROBES.set({})
+    try:
+        yield
+    finally:
+        _LAUNCH_VERSION_PROBES.reset(token)
+
+
+def harness_cli_unusable_reason(harness: str) -> str | None:
+    """Why the CLI *harness* needs can't be used, for a launch refusal.
+
+    Names the two causes :func:`missing_harness_cli` rejects a CLI for: the binary
+    isn't found, or its version is outside the supported range. It reads the
+    outcome of this launch's readiness probe of the same binary, recorded by
+    :func:`launch_probe_scope`, and never runs ``--version`` itself, so the
+    refusal isn't held past the launch deadline. A CLI whose probe timed out, or
+    that this launch didn't probe, gets no reason: its version is unknown rather
+    than wrong.
+
+    :param harness: An executor harness identifier or alias, e.g.
+        ``"claude-native"`` or ``"devin"``.
+    :returns: E.g. ``"claude was not found"`` or ``"claude 1.0.3 is outside the
+        supported range >=2.1.0"``; ``None`` when the harness needs no CLI, the
+        CLI is usable, or its version is unknown, so the refusal has another cause.
+    """
+    from omnigent.harness_aliases import canonicalize_harness
+
+    # An alias (``devin`` → ``devin-native``) needs the same CLI as its canonical id.
+    harness = canonicalize_harness(harness) or harness
+    spec = required_cli_for_harness(harness)
+    key = _all_harness_name_to_key().get(harness)
+    if spec is None or key is None:
+        return None
+    binary = harness_cli_binary(key)
+    if binary is None:
+        return f"{spec.binary} was not found"
+    if spec.min_version is None and spec.max_version_exclusive is None:
+        return None
+    sig = _binary_signature(binary)
+    probes = _LAUNCH_VERSION_PROBES.get()
+    if sig is None or probes is None or sig not in probes:
+        return None
+    version = probes[sig]
+    if version is None:
+        return f"{spec.binary} --version failed or printed no usable version"
+    if _version_in_range(spec, version):
+        return None
+    return f"{spec.binary} {version} is outside the supported range {_version_range_str(spec)}"
+
+
 def harness_setup_hint(harness: str | None) -> str:
     """Return actionable remediation when *harness* can't launch on a machine.
 
@@ -932,7 +1000,7 @@ READINESS_CLI_PROBE_TIMEOUT_S = 10.0
 # Cache successful probes to limit subprocess churn during readiness checks.
 # Launchers can delegate to an updated executable without changing themselves.
 _VERSION_PROBE_CACHE: dict[tuple[str, int, int], tuple[str, float]] = {}
-_LOGIN_PROBE_CACHE: dict[tuple[str, str], float] = {}
+_LOGIN_PROBE_CACHE: dict[tuple[str, str] | tuple[str, str, str], float] = {}
 _PROBE_CACHE_LOCK = threading.Lock()
 # ponytail: a 60s TTL bounds staleness without tracking launcher dependencies.
 _VERSION_PROBE_CACHE_TTL_S = 60.0
@@ -1006,7 +1074,26 @@ def _harness_cli_version_satisfies(
     """
     if spec.min_version is None and spec.max_version_exclusive is None:
         return True
-    version = _harness_cli_version_string(spec, binary, timeout, raise_on_timeout=raise_on_timeout)
+    probes = _LAUNCH_VERSION_PROBES.get()
+    sig = _binary_signature(binary) if probes is not None else None
+    try:
+        version = _harness_cli_version_string(spec, binary, timeout, raise_on_timeout=True)
+    except subprocess.TimeoutExpired:
+        if probes is not None and sig is not None:
+            probes.pop(sig, None)
+        if raise_on_timeout:
+            raise
+        return False
+    if probes is not None and sig is not None:
+        probes[sig] = version
+    return _version_in_range(spec, version)
+
+
+def _version_in_range(spec: HarnessInstallSpec, version: str | None) -> bool:
+    """Whether *version*, from ``--version``, is inside *spec*'s declared range.
+
+    :param version: The parsed version, e.g. ``"2.1.0"``; ``None`` is never in range.
+    """
     if version is None:
         return False
     if spec == _HARNESS_INSTALL[OPENCODE_KEY] and opencode_version_check_skipped():
@@ -1491,7 +1578,9 @@ def install_harness_cli(key: str) -> bool:
     return try_install_harness_cli(key).installed
 
 
-def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S) -> bool:
+def harness_cli_logged_in(
+    key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S, *, isolated_agy: bool = False
+) -> bool:
     """Return whether the harness CLI itself reports a usable login.
 
     Asks the CLI's own status command (``claude auth status`` /
@@ -1510,7 +1599,7 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     (``0`` only when logged in) and stdout is never parsed.
 
     Positive verdicts are cached for :data:`_LOGIN_PROBE_CACHE_TTL_S`
-    seconds per ``(key, binary)`` so readiness refreshes don't exec the
+    seconds per family, binary and login scope so readiness refreshes don't exec the
     vendor CLI on every pass; negative verdicts are never cached, and
     :func:`harness_logout` invalidates the key's entries.
 
@@ -1518,6 +1607,8 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
         ``"openai"`` (Codex), or ``"gemini"`` (Antigravity, via ``agy models``).
     :param timeout: Seconds to wait for the status subprocess, e.g. ``10.0`` on
         the readiness path where a hung CLI must not stall the refresh.
+    :param isolated_agy: Check the native session's isolated Gemini login separately
+        from the user's default CLI login.
     :returns: ``True`` when the CLI reports a usable login; ``False`` when the
         key has no status command, the CLI binary is missing, the status
         process failed to spawn, or the CLI reports no login.
@@ -1538,20 +1629,33 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     # are sticky, and the readiness loop re-probing a logged-in CLI every
     # refresh is the ambient storm. Negatives always re-probe so a login
     # made a moment ago is seen immediately.
-    cache_key = (key, binary)
+    isolated_agy = isolated_agy and key == GEMINI_FAMILY
+    cache_key = (key, binary, "isolated") if isolated_agy else (key, binary)
     with _PROBE_CACHE_LOCK:
         if time.monotonic() < _LOGIN_PROBE_CACHE.get(cache_key, 0.0):
             return True
     try:
-        result = run_isolated(
-            [binary, *spec.status_args],
-            timeout=timeout,
-            # Concurrent probes must not change or restore a shared terminal's input mode.
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            cwd=probe_cwd,
-        )
+        with contextlib.ExitStack() as stack:
+            argv = [binary, *spec.status_args]
+            if isolated_agy:
+                from omnigent.harnesses.antigravity_native.bridge import seed_agy_login
+
+                gemini_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                try:
+                    home = Path.home()
+                except RuntimeError:
+                    return False
+                seed_agy_login(home, gemini_dir)
+                argv.insert(1, f"--gemini_dir={gemini_dir}")
+            result = run_isolated(
+                argv,
+                timeout=timeout,
+                # Concurrent probes must not change or restore a shared terminal's input mode.
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                cwd=probe_cwd,
+            )
     except (OSError, subprocess.TimeoutExpired):
         return False
     # Dispatch is explicit per spec: a harness that publishes a JSON status

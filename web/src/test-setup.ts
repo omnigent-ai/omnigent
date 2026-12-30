@@ -12,11 +12,21 @@ import { abortInFlightXhrs, FetchBackedXhr, sentXhrs } from "@/test/fetchBackedX
 const pollFocus = await vi.importActual<typeof GitHubPollFocusModule>("@/lib/githubPollFocus");
 const pollIdle = await vi.importActual<typeof GitHubPollIdleModule>("@/lib/githubPollIdle");
 
+// jsdom keeps the sheet of a style whose ancestor was removed, and every style lookup reads it.
+function dropRemovedStyles() {
+  if (typeof document === "undefined") return;
+  for (const sheet of document.styleSheets) {
+    if (sheet.ownerNode?.isConnected) continue;
+    while (sheet.cssRules.length > 0) sheet.deleteRule(0);
+  }
+}
+
 // Each test starts with a fresh window-focus pause and idle clock; both count from first use,
 // and jsdom's window is never focused. Unmount first, so a component's pending frame can't
 // fire against what a test tore down, and wait for nothing, so no other timer fires either.
 afterEach(() => {
   cleanup();
+  dropRemovedStyles();
   pollFocus.resetGitHubPollFocusForTests();
   pollIdle.resetGitHubPollIdleForTests();
 });
