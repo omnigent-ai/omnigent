@@ -86,14 +86,21 @@ def reminder_id(
     ).hex
 
 
-def _merge_time(merged_at: object) -> float | None:
-    """GitHub's merge time in epoch seconds, or ``None`` when it is missing or malformed."""
-    if not isinstance(merged_at, str):
-        return None
-    try:
-        return datetime.fromisoformat(merged_at.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
+def _log_merged(project_id: str, ticket_id: str, url: str, merged_at: object) -> None:
+    """Log a merge once, when its reminder's fixed id first saves, keyed like KPIs' PRs."""
+    # Imported here so loading the server doesn't load the beta package.
+    from omnigent.factory.beta.pr_metrics import pr_key
+
+    _logger.info(
+        "Factory ticket PR merged",
+        extra=debug_event(
+            "factory_pr_merged",
+            project_id=project_id,
+            ticket_id=ticket_id,
+            pr_key=pr_key(url),
+            merged_at=merged_at,
+        ),
+    )
 
 
 async def _public_credential(_user_id: str | None) -> tuple[str, str | None]:
@@ -283,8 +290,6 @@ class BoardScan:
         self._github_credential = github_credential or _public_credential
         # Merged links this process already reminded about; the event id is the durable dedupe.
         self._merge_reminded: LRUCache[tuple[int, str, str, str], bool] = LRUCache(4096)
-        # Merged links this process already counted in usage; the event id is the durable dedupe.
-        self._merge_counted: LRUCache[tuple[int, str, str], bool] = LRUCache(4096)
         # Each PR's last read by account: when, and the status, which every project reuses.
         self._merge_read: LRUCache[tuple[str, str], tuple[float, dict[str, Any] | None]] = (
             LRUCache(4096)
@@ -989,30 +994,13 @@ class BoardScan:
         for status in statuses:
             url = status["url"]
             state = status.get("state")
-            merged_at = _merge_time(status.get("merged_at")) if state == "MERGED" else None
-            recent = merged_at is not None and self._clock() - merged_at <= MERGED_RECENT_SECONDS
+            recent = state == "MERGED" and self._recent(status.get("merged_at"))
             # A private repository's PR state never reaches a reminder that members can see.
             public = status.get("public") is True
             if state is not None and (
                 state == "CLOSED" or not public or (state == "MERGED" and not recent)
             ):
                 github_pr_status.mark_settled(url)
-            # Count each newly seen merge once, in usage counts that members can see too.
-            if merged_at is not None and public and pending.get(url):
-                counted = (*scope, url)
-                if counted not in self._merge_counted and self._monotonic() < deadline:
-                    # Imported here so loading the server doesn't load the beta package.
-                    from omnigent.factory.beta.usage import record_pr_merged
-
-                    self._merge_counted[counted] = True
-                    await asyncio.to_thread(
-                        record_pr_merged,
-                        self._runtime,
-                        project_id=project.id,
-                        ticket_id=pending[url][0].id,
-                        url=url,
-                        merged_at=int(merged_at),
-                    )
             if not recent or not public:
                 continue
             for listed in pending.get(url, []):
@@ -1043,6 +1031,8 @@ class BoardScan:
                     ),
                 )
                 budget.remaining -= 1
+                if saved:
+                    _log_merged(project.id, ticket.id, url, status.get("merged_at"))
                 if (
                     saved
                     and links[ticket.id] > 1
@@ -1057,6 +1047,16 @@ class BoardScan:
                     self._runtime.tickets.has_event, project.id, ticket.id, event_id
                 ):
                     self._merge_reminded[(*scope, ticket.id, url)] = True
+
+    def _recent(self, merged_at: object) -> bool:
+        """A merge from the last day, so old merges don't wake every active ticket at once."""
+        if not isinstance(merged_at, str):
+            return False
+        try:
+            when = datetime.fromisoformat(merged_at.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return False
+        return self._clock() - when <= MERGED_RECENT_SECONDS
 
     @staticmethod
     def _triage_candidate(ticket: Ticket, initial: str | None) -> bool:
