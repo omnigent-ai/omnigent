@@ -894,6 +894,7 @@ export function ProjectSettingsDialog({
               label="System prompt"
               hint="Added to every session in this project, after your default system prompt"
               htmlFor="project-settings-system-prompt"
+              stacked
             >
               <Textarea
                 id="project-settings-system-prompt"
