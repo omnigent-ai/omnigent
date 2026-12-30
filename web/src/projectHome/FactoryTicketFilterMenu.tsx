@@ -26,6 +26,8 @@ import { personName } from "./factoryTicketLabels";
 import { ticketLaneLabel, ticketLanes } from "./factoryTicketLanes";
 import type { ticketFilterRestrictions } from "./factoryTicketFilters";
 
+import { TicketPriorityIcon, TICKET_PRIORITY_NAMES } from "./FactoryTicketPriority";
+
 type TicketNeeds = NonNullable<TicketActions["needs"]>;
 
 /** The board's ticket filters in one menu; with nothing checked, the board shows every ticket. */
@@ -43,7 +45,11 @@ export function TicketFilterMenu({
   onKindChange,
   kindAvailable,
   restrictions,
+  priorities,
+  onPriorityChange,
 }: {
+  priorities?: number[];
+  onPriorityChange: (priorities: number[] | undefined) => void;
   kind?: string;
   kinds?: FactoryWorkRules["kinds"];
   onKindChange: (kind: string | undefined) => void;
@@ -89,6 +95,18 @@ export function TicketFilterMenu({
       id: lane.value,
       label: ticketLaneLabel("kind", lane),
       checked: kind === lane.value,
+    })),
+  };
+  const priorityCategory: FilterMenuCategory = {
+    id: "priority",
+    label: "Priority",
+    icon: <TicketPriorityIcon priority={2} />,
+    disabledReason: restrictions.priority,
+    options: [1, 2, 3, 4, 0].map((level) => ({
+      id: String(level),
+      label: TICKET_PRIORITY_NAMES[level],
+      icon: <TicketPriorityIcon priority={level} />,
+      checked: priorities?.includes(level) ?? false,
     })),
   };
   const owners = [
@@ -171,7 +189,13 @@ export function TicketFilterMenu({
       onOwnerChange(
         ownerIds.includes(option) ? ownerIds.filter((id) => id !== option) : [...ownerIds, option],
       );
-    else if (category === "kind") onKindChange(kind === option ? undefined : option);
+    else if (category === "priority") {
+      const level = Number(option);
+      const selected = priorities?.includes(level)
+        ? priorities.filter((item) => item !== level)
+        : [...(priorities ?? []), level];
+      onPriorityChange(selected.length > 0 ? selected.toSorted() : undefined);
+    } else if (category === "kind") onKindChange(kind === option ? undefined : option);
     // The server takes one ask filter, so picking the other replaces it.
     else onNeedsChange(needs === option ? undefined : (option as TicketNeeds));
   };
@@ -194,6 +218,7 @@ export function TicketFilterMenu({
       categories={[
         ...(ownerAvailable ? [owner] : []),
         action,
+        priorityCategory,
         ...(kindAvailable ? [kindCategory] : []),
       ]}
       onToggle={toggle}
@@ -203,10 +228,16 @@ export function TicketFilterMenu({
         onNeedsChange(undefined);
         onOwnerChange([]);
         onKindChange(undefined);
+        onPriorityChange(undefined);
       }}
       trigger={
         <TicketFilterButton
-          applied={(needs ? 1 : 0) + ownerIds.length + (kind !== undefined ? 1 : 0)}
+          applied={
+            (needs ? 1 : 0) +
+            ownerIds.length +
+            (kind !== undefined ? 1 : 0) +
+            (priorities?.length ?? 0)
+          }
         />
       }
     />

@@ -133,7 +133,8 @@ export function TicketGroupMenu({
         >
           <DropdownMenuRadioItem value="none">None</DropdownMenuRadioItem>
           {groupings.map((option) => {
-            const reason = option === "owner" ? restrictions?.groupOwner : undefined;
+            const reason =
+              restrictions?.group ?? (option === "owner" ? restrictions?.groupOwner : undefined);
             return (
               <DropdownMenuRadioItem
                 key={option}

@@ -75,7 +75,6 @@ import {
   formatTicketCount,
   sumTicketCounts,
   getReadState,
-  getTicketSummary,
   getTicketCounts,
   listTickets,
   setHomeSpace,
@@ -160,6 +159,7 @@ import {
   useReviewerSetupNeeded,
 } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
+import { ticketStageCountQuery } from "./factoryTicketLanes";
 import { useRefreshSettingsOnRefusal, useReportRefusal } from "./useFactoryRefusal";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
@@ -1777,11 +1777,13 @@ export function FactoryTicketBoard({
         : pendingFilters !== null
           ? {
               needs: pendingFilters.needs,
+              priorities: pendingFilters.priorities,
               kind: kindSupported ? pendingFilters.kind : undefined,
               owners: ownerSupported ? pendingFilters.owners : [],
             }
           : {
               needs: requested.needs,
+              priorities: requested.priorities,
               kind: kindSupported && !kindLost ? requested.kind : undefined,
               owners: fallbackOwners ?? (ownerSupported && ownerAllowed ? requested.owners : []),
             },
@@ -1971,6 +1973,7 @@ export function FactoryTicketBoard({
         ? {
             needs: applied.needs,
             kind: searchTerm === "" ? applied.kind : undefined,
+            priority: searchTerm === "" ? applied.priorities : undefined,
             owner: applied.owners.length ? applied.owners.slice().sort() : undefined,
             onUnsupportedOwnerFilter: () => {
               // A reply for a request made before any newer choice is out of date.
@@ -2005,7 +2008,10 @@ export function FactoryTicketBoard({
   const offered = chosenGroup !== null && groupings.includes(chosenGroup);
   if (chosenGroup !== null && !offered && groupingsReported) setChosenGroup(null);
   const conflicts = ticketFilterRestrictions(applied, null, false);
-  const group = offered && !(chosenGroup === "owner" && conflicts.groupOwner) ? chosenGroup : null;
+  const group =
+    offered && !conflicts.group && !(chosenGroup === "owner" && conflicts.groupOwner)
+      ? chosenGroup
+      : null;
   const restrictions = ticketFilterRestrictions(applied, group, searchTerm !== "");
   const onKindRefused = useRefreshSettingsOnRefusal(projectId);
   const kindCounts = useQuery({
@@ -2022,21 +2028,23 @@ export function FactoryTicketBoard({
   });
   useReportRefusal(kindCounts.error, onKindRefused, "kind");
   const summary = useQuery({
-    queryKey: [...viewKey, "summary", actionFiltersSupported ? searchTerm : ""],
+    ...ticketStageCountQuery(
+      projectId,
+      viewerId,
+      actions,
+      actionFiltersSupported ? searchTerm : "",
+    ),
     enabled: actions.kind === undefined,
-    queryFn: ({ signal }) =>
-      getTicketSummary(
-        projectId,
-        actions,
-        actionFiltersSupported && searchTerm ? searchTerm : undefined,
-        signal,
-      ),
-    staleTime: 0,
   });
   const stageCounts =
     actions.kind === undefined
       ? summary.data?.stages
       : kindCounts.data?.lanes.find((lane) => lane.value === actions.kind)?.stages;
+  useReportRefusal(
+    actions.priority !== undefined ? summary.error : null,
+    onKindRefused,
+    "priority",
+  );
   const counts = new Map((stageCounts ?? []).map((stage) => [stage.id, stage]));
   // Several end stages fold into one Finished strip; one end stage is an ordinary lane.
   const ends = endStages(stages);
@@ -2155,6 +2163,8 @@ export function FactoryTicketBoard({
               onNeedsChange={(needs) => applyFilters({ ...appliedRef.current, needs })}
               ownerIds={applied.owners}
               onOwnerChange={(owners) => applyFilters({ ...appliedRef.current, owners })}
+              priorities={applied.priorities}
+              onPriorityChange={(priorities) => applyFilters({ ...appliedRef.current, priorities })}
               kind={applied.kind}
               kinds={kinds}
               onKindChange={(kind) => applyFilters({ ...appliedRef.current, kind })}
@@ -2176,6 +2186,11 @@ export function FactoryTicketBoard({
         </div>
       )}
       {betaViews}
+      {actions.priority !== undefined && summary.error && (
+        <p role="alert" className="text-sm text-destructive">
+          {summary.error.message}
+        </p>
+      )}
       {ownerLimited && (
         <p role="status" className="text-sm text-muted-foreground">
           This server can filter by one owner at a time. Kept the first selected owner.
@@ -2514,10 +2529,21 @@ const TicketLane = memo(function TicketLane({
   overlayClearance?: string;
 }) {
   const queryClient = useQueryClient();
-  const readKey = useMemo(
-    () => [...factoryKeys.boardReadState(projectId, viewerId), stage.id],
-    [projectId, viewerId, stage.id],
+  const markerFilterKey = JSON.stringify(
+    actions.priority === undefined ? [] : ["priority", actions.priority, actions.needs ?? null],
   );
+  const readKey = useMemo(
+    () => [
+      ...factoryKeys.boardReadState(projectId, viewerId),
+      stage.id,
+      ...JSON.parse(markerFilterKey),
+    ],
+    [projectId, viewerId, stage.id, markerFilterKey],
+  );
+  const markerActions = useMemo<TicketActions>(() => {
+    const filter = JSON.parse(markerFilterKey);
+    return filter.length ? { priority: filter[1], needs: filter[2] ?? undefined } : {};
+  }, [markerFilterKey]);
   // Keep the small marker snapshots through view switches, with normal inactive retention.
   useQuery<TicketReadPages>({ queryKey: readKey, queryFn: skipToken });
   const seenKey = useMemo(
@@ -2560,7 +2586,7 @@ const TicketLane = memo(function TicketLane({
       unreadPages.current.add(pending);
       return Promise.resolve({ data: cached ?? [], deferred: true });
     }
-    return getReadState(projectId, stage.id, cursor).then(
+    return getReadState(projectId, stage.id, cursor, markerActions).then(
       (page) => ({
         data: page.data,
         deferred: false,
@@ -2569,7 +2595,8 @@ const TicketLane = memo(function TicketLane({
           bumpMarkerReadGeneration(pending);
         },
       }),
-      () => {
+      (error: unknown) => {
+        if (markerActions.priority !== undefined && !isRetryableRequestError(error)) throw error;
         unreadPages.current.add(pending);
         return { data: [], deferred: true };
       },
@@ -2594,7 +2621,9 @@ const TicketLane = memo(function TicketLane({
         const generationBefore = markerReadGenerations.current.get(pending);
         // Sequential by design: stop at the first read the server refuses again.
         // oxlint-disable-next-line no-await-in-loop
-        const page = await getReadState(projectId, stage.id, cursor).catch(() => null);
+        const page = await getReadState(projectId, stage.id, cursor, markerActions).catch(
+          () => null,
+        );
         if (!current) return false;
         if (page === null) {
           if (rateLimitRefusalCount() > refusalsBefore) return true;
@@ -2635,7 +2664,7 @@ const TicketLane = memo(function TicketLane({
       current = false;
       unregister();
     };
-  }, [queryClient, projectId, stage.id, readKey, seenKey, laneKey, laneKeyText]);
+  }, [queryClient, projectId, stage.id, readKey, seenKey, laneKey, laneKeyText, markerActions]);
   // A lane shown or opened again keeps only its cached first page, which refreshes at once;
   // later pages load again on scroll, with cursors from that fresh page.
   const restored = useRef<{ key: string | null; updatedAt?: number }>({ key: null });
@@ -2663,7 +2692,8 @@ const TicketLane = memo(function TicketLane({
       const cachedReads = queryClient.getQueryData<TicketReadPages>(readKey)?.[cursorKey];
       const [tickets, reads] = await Promise.all([
         listTickets(projectId, stage.id, pageParam, actions, signal),
-        actions.needs || actions.owner !== undefined || actions.kind !== undefined
+        actions.priority === undefined &&
+        (actions.needs || actions.owner !== undefined || actions.kind !== undefined)
           ? Promise.resolve<PageMarkers>({ data: [], deferred: false })
           : readMarkers(pageParam, cachedReads),
       ]);
@@ -2692,13 +2722,14 @@ const TicketLane = memo(function TicketLane({
     // A strip shows only the stage's count, so its cards load once it opens.
     enabled: !collapsed,
     // As in grouped cells, a Kind refusal such as a 409 isn't retried.
-    ...(actions.kind === undefined
+    ...(actions.kind === undefined && actions.priority === undefined
       ? {}
       : {
           retry: (failures: number, error: Error) => failures < 3 && isRetryableRequestError(error),
         }),
   });
   useReportRefusal(actions.kind !== undefined ? lane.error : null, onKindRefused, "kind");
+  useReportRefusal(actions.priority !== undefined ? lane.error : null, onKindRefused, "priority");
   // Cards can sit in their old lanes until the first refresh after a restore lands.
   const refreshing = lane.isRefetching && lane.dataUpdatedAt === restored.current.updatedAt;
   const pages = lane.data?.pages;
@@ -2726,7 +2757,9 @@ const TicketLane = memo(function TicketLane({
   } else if (lane.isError && lane.data === undefined) {
     content = (
       <div role="alert" className="flex flex-col items-start gap-2 px-1.5 text-sm">
-        <span className="text-muted-foreground">Couldn’t load these tickets.</span>
+        <span className="text-muted-foreground">
+          {actions.priority !== undefined ? lane.error.message : "Couldn’t load these tickets."}
+        </span>
         <Button variant="outline" size="xs" onClick={() => void lane.refetch()}>
           Try again
         </Button>
