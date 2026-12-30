@@ -21,11 +21,13 @@ in ``test_repl_subagent_panel_events_e2e.py`` (skipped without
 from __future__ import annotations
 
 import asyncio
+import json
 
 import httpx
 from omnigent_client._sessions import SessionsNamespace
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
+from omnigent.runner.tool_dispatch import execute_tool
 from tests.e2e.conftest import create_runner_bound_session, lookup_agent_id
 
 
@@ -71,10 +73,21 @@ def test_child_sessions_sdk_helpers_against_live_server(
         assert r["kind"] == "sub_agent"
 
     async def _drive() -> dict[str, object]:
-        async with httpx.AsyncClient(timeout=30.0) as ac:
+        async with httpx.AsyncClient(base_url=live_server, timeout=30.0) as ac:
             ns = SessionsNamespace(ac, live_server)
             one_level = await ns.child_sessions(parent)
             tree = await ns.child_sessions_tree(parent)
+            # A worker should see the other branch, even when neither child has a title.
+            siblings = json.loads(
+                await execute_tool(
+                    tool_name="sys_session_list",
+                    arguments='{"siblings_only":true}',
+                    conversation_id=child_a,
+                    server_client=ac,
+                )
+            )
+            assert [row["conversation_id"] for row in siblings["sub_agents"]] == [child_b]
+            assert siblings["sessions"] == []
             busy = await ns.subtree_busy(parent)
             # A child with no parent of its own (grandchild's parent) — recursion
             # must descend into child_a to find the grandchild.

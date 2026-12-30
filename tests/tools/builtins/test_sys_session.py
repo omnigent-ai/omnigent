@@ -1670,10 +1670,16 @@ def test_session_list_schema_exposes_bounded_pagination() -> None:
     assert "default" not in properties["limit"]
     assert properties["limit"]["maximum"] == 100
     assert properties["cursor"]["type"] == "string"
+    assert properties["siblings_only"]["type"] == "boolean"
     # Trigger-template managers pass it to find workers they archived.
     assert properties["include_archived"]["type"] == "boolean"
     # Own sessions by default; other users' shared sessions only on request.
     assert properties["visibility"]["enum"] == ["mine", "shared", "all"]
+
+
+def test_sibling_lookup_requires_runner_access(session_fixture: _Fixture) -> None:
+    result = SysSessionListTool().invoke('{"siblings_only":true}', session_fixture.ctx)
+    assert "runner" in json.loads(result)["error"]
 
 
 def test_close_unknown_conversation_id_returns_not_found(

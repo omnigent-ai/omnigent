@@ -16,6 +16,7 @@ import pytest
 from omnigent.runner import tool_dispatch
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.server.auth import LEVEL_OWNER
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 
 _ROW_COUNT = 12
 
@@ -489,6 +490,87 @@ async def test_sys_session_list_preserves_small_default_then_pages() -> None:
     assert 0 < len(large["sessions"]) < _ROW_COUNT
     assert large["page"]["limit"] == len(large["sessions"])
     assert large["page"]["has_more"] == {"sessions": True}
+
+
+@pytest.mark.asyncio
+async def test_siblings_only_pages_the_parents_children_without_global_discovery() -> None:
+    rows = [
+        {"id": "conv_caller"},
+        {"id": "closed", "labels": {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}},
+        {"id": "plain", "title": "Check the client", "busy": True},
+        {
+            "id": "named",
+            "title": "ui:worker:api",
+            "tool": "worker",
+            "session_name": "api",
+            "task_summary": "Check the API",
+            "last_message_preview": "Unrelated conversation text",
+            "busy": False,
+        },
+        {"id": "untitled"},
+    ]
+    paths = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/v1/sessions/conv_caller":
+            return httpx.Response(200, json={"id": "conv_caller", "parent_session_id": "parent"})
+        assert request.url.path == "/v1/sessions/parent/child_sessions"
+        return _server_page(request, [dict(row, parent_session_id="parent") for row in rows])
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://server"
+    ) as client:
+        args = {"siblings_only": True, "limit": 1}
+        siblings = []
+        for _ in range(len(rows)):
+            result = await _call_session(client, args)
+            assert result["sessions"] == []
+            assert len(result["sub_agents"]) <= 1
+            siblings.extend(result["sub_agents"])
+            if not result["page"]["has_more"]["sub_agents"]:
+                break
+            args["cursor"] = result["page"]["next_cursor"]
+        else:
+            pytest.fail("Sibling pagination did not finish")
+        wrong_scope = await _call_session(client, {"cursor": args["cursor"]})
+        assert "different filter" in wrong_scope["error"]
+    assert set(paths) == {"/v1/sessions/conv_caller", "/v1/sessions/parent/child_sessions"}
+    assert [row["conversation_id"] for row in siblings] == ["plain", "named", "untitled"]
+    assert siblings[0]["title"] == "Check the client" and siblings[0]["busy"] is True
+    assert siblings[1] == {
+        "conversation_id": "named",
+        "agent": "worker",
+        "title": "api",
+        "task_summary": "Check the API",
+        "busy": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_siblings_only_distinguishes_top_level_from_unreadable_siblings() -> None:
+    parent = None
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_caller":
+            return httpx.Response(200, json={"id": "conv_caller", "parent_session_id": parent})
+        assert request.url.path == "/v1/sessions/parent/child_sessions"
+        return httpx.Response(403)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://server"
+    ) as client:
+        assert await _call_session(client, {"siblings_only": True}) == {
+            "sub_agents": [],
+            "sessions": [],
+        }
+        parent = "parent"
+        denied = await _call_session(client, {"siblings_only": True})
+        assert "403" in denied["error"]
+        incompatible = await _call_session(client, {"siblings_only": True, "needs_user": True})
+        assert "siblings_only" in incompatible["error"]
+        invalid = await _call_session(client, {"siblings_only": "true"})
+        assert "boolean" in invalid["error"]
 
 
 @pytest.mark.asyncio

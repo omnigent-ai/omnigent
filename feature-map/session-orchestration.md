@@ -84,6 +84,13 @@ MCP independent creation.
   waiting rows holds up to three prompts, with a question's options or a preview of
   the call to approve. `page.has_more` means the search stopped at its limit or a
   read failed, never that nothing waits.
+- `sibling-discovery` lets a subagent call `sys_session_list(siblings_only=true)`
+  to find other workers under its immediate parent. The runner pages `sub_agents`
+  with `limit` and `cursor`, including unnamed workers, their task summaries and
+  busy states. It skips the global session list. Top-level sessions have no
+  subagent siblings. A worker can use a peer's `conversation_id` as the
+  `session_id` for `sys_session_message` when messaging is permitted.
+  Covered by `tests/e2e/test_child_sessions_sdk_live_e2e.py`.
 - `list-scope`: `sys_session_list`'s global `sessions` view lists only the
   caller's own sessions by default, like the sidebar's My view. Sessions other
   users shared with the caller appear only with `visibility: "shared"` (or
