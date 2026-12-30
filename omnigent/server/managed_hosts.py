@@ -849,6 +849,13 @@ class _PersistedStreak:
         return self.retry_after_epoch - unattended_relaunch_backoff_s(self.failures)
 
 
+@dataclass(frozen=True, eq=False)
+class _LaunchSuccess:
+    """A launch that succeeded in this process; compared by identity."""
+
+    at_epoch: float
+
+
 def _encode_persisted_streak(streak: _PersistedStreak) -> str:
     error = streak.error[:_PERSISTED_STREAK_ERROR_MAX_LEN]
     while True:
@@ -938,11 +945,12 @@ class ManagedLaunchTracker:
         self._clock = clock
         self._wall_clock = wall_clock
         self._streak_store = streak_store
-        # The streak each session's label holds, as this process last read or wrote it.
-        self._saved_streaks: dict[str, LaunchFailureStreak] = {}
-        # When each session's latest launch succeeded here, so clearing its saved
-        # streak keeps a failure another replica saved after that.
-        self._succeeded_at: dict[str, float] = {}
+        # Failures counted here that the session's label doesn't hold yet.
+        self._unsaved_failures: dict[str, int] = {}
+        # Each session's latest success here that its label doesn't reflect yet. A
+        # saved failure from before it is stale; one from after it is another
+        # replica's and is kept.
+        self._unsaved_successes: dict[str, _LaunchSuccess] = {}
         # Per session, the latest save; each waits for the one before, so saves land in order.
         self._streak_saves: dict[str, asyncio.Task[None]] = {}
 
@@ -1007,8 +1015,10 @@ class ManagedLaunchTracker:
         :param session_id: Session/conversation identifier.
         """
         self._failure_streaks.pop(session_id, None)
-        self._succeeded_at[session_id] = self._wall_clock()
-        self._schedule_streak_save(session_id)
+        if self._streak_store is not None:
+            self._unsaved_failures.pop(session_id, None)
+            self._unsaved_successes[session_id] = _LaunchSuccess(at_epoch=self._wall_clock())
+            self._schedule_streak_save(session_id)
         entry = self._by_session.pop(session_id, None)
         if entry is not None:
             entry.settled.set()
@@ -1034,8 +1044,9 @@ class ManagedLaunchTracker:
                 error=error,
                 retry_after=self._clock() + unattended_relaunch_backoff_s(failures),
             )
-            self._succeeded_at.pop(session_id, None)
-            self._schedule_streak_save(session_id)
+            if self._streak_store is not None:
+                self._unsaved_failures[session_id] = self._unsaved_failures.get(session_id, 0) + 1
+                self._schedule_streak_save(session_id)
         entry.error = error
         entry.settled.set()
 
@@ -1061,8 +1072,9 @@ class ManagedLaunchTracker:
         """
         :meth:`unattended_backoff`, after taking up the streak saved on the session.
 
-        A longer saved streak means launches failed on another replica, or here
-        before a restart, and replaces this process's count.
+        The saved streak counts launches that failed on any replica, or here
+        before a restart, since the session's last success; when every local
+        change is saved it replaces this process's count.
 
         :param session_id: Session/conversation identifier.
         :returns: As :meth:`unattended_backoff`.
@@ -1070,6 +1082,9 @@ class ManagedLaunchTracker:
         store = self._streak_store
         # While this process's own save is pending, its count is the newer one.
         if store is not None and session_id not in self._streak_saves:
+            local = self._failure_streaks.get(session_id)
+            unsaved = self._unsaved_failures.get(session_id, 0)
+            success = self._unsaved_successes.get(session_id)
             try:
                 labels = await asyncio.to_thread(
                     store.get_labels, session_id, (MANAGED_LAUNCH_FAILURES_LABEL_KEY,)
@@ -1081,24 +1096,38 @@ class ManagedLaunchTracker:
                     exc_info=True,
                 )
             else:
-                saved = _decode_persisted_streak(labels.get(MANAGED_LAUNCH_FAILURES_LABEL_KEY))
-                if saved is not None:
-                    self._adopt_saved_streak(session_id, saved)
+                unchanged = (
+                    self._failure_streaks.get(session_id) is local
+                    and self._unsaved_failures.get(session_id, 0) == unsaved
+                    and self._unsaved_successes.get(session_id) is success
+                )
+                if unchanged:
+                    saved = _since_success(
+                        _decode_persisted_streak(labels.get(MANAGED_LAUNCH_FAILURES_LABEL_KEY)),
+                        success,
+                    )
+                    self._adopt_saved_streak(session_id, saved, keep_local=unsaved > 0)
         return self.unattended_backoff(session_id)
 
-    def _adopt_saved_streak(self, session_id: str, saved: _PersistedStreak) -> None:
-        retry_after = self._clock() + (saved.retry_after_epoch - self._wall_clock())
+    def _adopt_saved_streak(
+        self, session_id: str, saved: _PersistedStreak | None, *, keep_local: bool
+    ) -> None:
         local = self._failure_streaks.get(session_id)
-        if local is not None and (local.failures, local.retry_after) >= (
-            saved.failures,
-            retry_after,
+        if saved is None:
+            # Nothing failed since the last success, wherever it ran.
+            if not keep_local:
+                self._failure_streaks.pop(session_id, None)
+            return
+        retry_after = self._clock() + (saved.retry_after_epoch - self._wall_clock())
+        if (
+            keep_local
+            and local is not None
+            and (local.failures, local.retry_after) >= (saved.failures, retry_after)
         ):
             return
-        adopted = LaunchFailureStreak(
+        self._failure_streaks[session_id] = LaunchFailureStreak(
             failures=saved.failures, error=saved.error, retry_after=retry_after
         )
-        self._failure_streaks[session_id] = adopted
-        self._saved_streaks[session_id] = adopted
 
     def _schedule_streak_save(self, session_id: str) -> None:
         if self._streak_store is None:
@@ -1136,40 +1165,39 @@ class ManagedLaunchTracker:
         assert store is not None
         key = MANAGED_LAUNCH_FAILURES_LABEL_KEY
         for _ in range(_PERSISTED_STREAK_WRITE_ATTEMPTS):
-            streak = self._failure_streaks.get(session_id)
-            if streak is not None and self._saved_streaks.get(session_id) is streak:
+            unsaved = self._unsaved_failures.get(session_id, 0)
+            success = self._unsaved_successes.get(session_id)
+            if unsaved == 0 and success is None:
                 return
             labels = await asyncio.to_thread(store.get_labels, session_id, (key,))
-            if self._failure_streaks.get(session_id) is not streak:
+            if (
+                self._unsaved_failures.get(session_id, 0) != unsaved
+                or self._unsaved_successes.get(session_id) is not success
+            ):
                 continue
             raw = labels.get(key)
-            saved = _decode_persisted_streak(raw)
-            if streak is None:
-                self._saved_streaks.pop(session_id, None)
-                succeeded_at = self._succeeded_at.pop(session_id, None)
-                if raw is None or (
-                    saved is not None
-                    and succeeded_at is not None
-                    and saved.failed_at_epoch > succeeded_at
+            saved = _since_success(_decode_persisted_streak(raw), success)
+            if unsaved == 0:
+                # Clear the label unless another replica saved a failure since this success.
+                if (
+                    raw is None
+                    or saved is not None
+                    or await asyncio.to_thread(
+                        partial(store.replace_label_if, session_id, key, expected=raw, value=None)
+                    )
                 ):
+                    self._settle_saved(session_id, success=success, failures=0)
                     return
-                if await asyncio.to_thread(
-                    partial(store.replace_label_if, session_id, key, expected=raw, value=None)
-                ):
-                    return
-                if succeeded_at is not None:
-                    self._succeeded_at.setdefault(session_id, succeeded_at)
                 continue
-            if saved is not None and saved.failures >= streak.failures:
-                # Another replica counted failures this one never saw; this failure
-                # comes after them.
-                failures = saved.failures + 1
-                streak = LaunchFailureStreak(
-                    failures=failures,
-                    error=streak.error,
-                    retry_after=self._clock() + unattended_relaunch_backoff_s(failures),
-                )
-                self._failure_streaks[session_id] = streak
+            local = self._failure_streaks[session_id]
+            # Failures saved since the last success, wherever they ran, come before these.
+            failures = (saved.failures if saved is not None else 0) + unsaved
+            failed_at = local.retry_after - unattended_relaunch_backoff_s(local.failures)
+            streak = LaunchFailureStreak(
+                failures=failures,
+                error=local.error,
+                retry_after=failed_at + unattended_relaunch_backoff_s(failures),
+            )
             value = _encode_persisted_streak(
                 _PersistedStreak(
                     failures=streak.failures,
@@ -1180,12 +1208,41 @@ class ManagedLaunchTracker:
             if await asyncio.to_thread(
                 partial(store.replace_label_if, session_id, key, expected=raw, value=value)
             ):
-                self._saved_streaks[session_id] = streak
+                if self._settle_saved(session_id, success=success, failures=unsaved):
+                    self._failure_streaks[session_id] = streak
                 return
         _logger.warning(
             "Gave up saving the launch failures of session %s: the saved value kept changing",
             session_id,
         )
+
+    def _settle_saved(
+        self, session_id: str, *, success: _LaunchSuccess | None, failures: int
+    ) -> bool:
+        """
+        Mark *success* and *failures* as saved on the session's label.
+
+        :returns: Whether nothing changed here since, so the label matches this process.
+        """
+        if self._unsaved_successes.get(session_id) is not success:
+            # A later success here supersedes the write; its own save follows.
+            return False
+        self._unsaved_successes.pop(session_id, None)
+        remaining = self._unsaved_failures.get(session_id, 0) - failures
+        if remaining > 0:
+            self._unsaved_failures[session_id] = remaining
+            return False
+        self._unsaved_failures.pop(session_id, None)
+        return True
+
+
+def _since_success(
+    saved: _PersistedStreak | None, success: _LaunchSuccess | None
+) -> _PersistedStreak | None:
+    """*saved*, or ``None`` when its last failure came before *success*."""
+    if saved is None or success is None or saved.failed_at_epoch > success.at_epoch:
+        return saved
+    return None
 
 
 @dataclass

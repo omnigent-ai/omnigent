@@ -7955,6 +7955,92 @@ async def test_clearing_a_launch_failure_streak_keeps_a_later_failure_saved_else
     await poll_until_async(lambda: _saved_launch_failures(store, session_id) is None)
 
 
+async def test_repeated_successes_keep_a_later_failure_saved_elsewhere(db_uri: str) -> None:
+    """Every queued clear from a replica's successes leaves a failure saved after them."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    succeeded = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_000.0, streak_store=store)
+    failed = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_100.0, streak_store=store)
+    _fail_launch(failed, session_id)
+    await poll_until_async(lambda: _saved_launch_failures(store, session_id) is not None)
+
+    for _ in range(3):
+        succeeded.begin(session_id)
+        succeeded.finish(session_id)
+    await poll_until_async(lambda: not succeeded._streak_saves)
+    assert '"failures":1' in (_saved_launch_failures(store, session_id) or "")
+    restarted = ManagedLaunchTracker(wall_clock=lambda: 1_700_000_200.0, streak_store=store)
+    backoff = await restarted.load_unattended_backoff(session_id)
+    assert backoff is not None
+    assert backoff[0].failures == 1
+
+
+async def test_success_on_another_replica_resets_a_warm_failure_streak(db_uri: str) -> None:
+    """A replica holding a streak drops it once another replica's launch succeeds, and
+    its next failure counts from one."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    wall = [1_700_000_000.0]
+    warm = ManagedLaunchTracker(
+        clock=lambda: wall[0], wall_clock=lambda: wall[0], streak_store=store
+    )
+    other = ManagedLaunchTracker(
+        clock=lambda: wall[0], wall_clock=lambda: wall[0], streak_store=store
+    )
+    _fail_launch(warm, session_id)
+    _fail_launch(warm, session_id)
+    await poll_until_async(
+        lambda: '"failures":2' in (_saved_launch_failures(store, session_id) or "")
+    )
+    await poll_until_async(lambda: not warm._streak_saves)
+
+    wall[0] += 60
+    other.begin(session_id)
+    other.finish(session_id)
+    await poll_until_async(lambda: _saved_launch_failures(store, session_id) is None)
+
+    assert await warm.load_unattended_backoff(session_id) is None
+
+    # Its next failure is the first since that success, even without a read before it.
+    _fail_launch(warm, session_id)
+    await poll_until_async(lambda: not warm._streak_saves)
+    assert '"failures":1' in (_saved_launch_failures(store, session_id) or "")
+    backoff = await warm.load_unattended_backoff(session_id)
+    assert backoff is not None
+    assert backoff[0].failures == 1
+    assert backoff[1] == pytest.approx(15 * 60)
+
+
+async def test_failure_after_a_remote_success_does_not_republish_a_stale_streak(
+    db_uri: str,
+) -> None:
+    """A warm replica that fails right after another replica cleared the streak saves a
+    count of one, not its stale count plus one."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    wall = [1_700_000_000.0]
+    warm = ManagedLaunchTracker(
+        clock=lambda: wall[0], wall_clock=lambda: wall[0], streak_store=store
+    )
+    other = ManagedLaunchTracker(
+        clock=lambda: wall[0], wall_clock=lambda: wall[0], streak_store=store
+    )
+    for _ in range(3):
+        _fail_launch(warm, session_id)
+    await poll_until_async(lambda: not warm._streak_saves)
+    assert '"failures":3' in (_saved_launch_failures(store, session_id) or "")
+
+    wall[0] += 60
+    other.begin(session_id)
+    other.finish(session_id)
+    await poll_until_async(lambda: _saved_launch_failures(store, session_id) is None)
+
+    wall[0] += 60
+    _fail_launch(warm, session_id)
+    await poll_until_async(lambda: not warm._streak_saves)
+    assert '"failures":1' in (_saved_launch_failures(store, session_id) or "")
+
+
 async def test_saved_launch_failure_streak_past_its_wait_does_not_hold_back(db_uri: str) -> None:
     """A saved streak whose wait ran out lets an automation try again, and its next
     failure waits longer."""
