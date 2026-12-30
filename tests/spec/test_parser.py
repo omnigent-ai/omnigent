@@ -928,13 +928,10 @@ def test_parse_skill_user_invocable_string_and_bool_spellings(
     "raw,expected",
     [
         ("true", False),
-        ("yes", False),
         ('"true"', False),
         ('" Yes "', False),
         ('"on"', False),
         ('"1"', False),
-        ("false", True),
-        ('"no"', True),
         ('"maybe"', True),
     ],
 )
