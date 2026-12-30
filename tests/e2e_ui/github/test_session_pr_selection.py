@@ -192,12 +192,14 @@ def test_session_pr_selection_and_unlink(
 
 @pytest.mark.parametrize("viewport_width", [1280, 390], ids=["desktop", "mobile"])
 @pytest.mark.parametrize("leave_first", [True, False])
+@pytest.mark.parametrize("slow", ["github", "pull", "/v1/"])
 def test_session_pr_list_long_title(
     page: Page,
     seeded_session: tuple[str, str],
     tmp_path: Path,
     viewport_width: int,
     leave_first: bool,
+    slow: str,
 ) -> None:
     base_url, session_id = seeded_session
     # With the Repository field shown, a long identity follows the title in the row.
@@ -238,6 +240,18 @@ def test_session_pr_list_long_title(
         "window.localStorage.setItem("
         "'omnigent:pull-request-panel-fields', JSON.stringify({repository: true}))"
     )
+    page.add_init_script(
+        """(() => {
+          const real = window.fetch;
+          window.fetch = async (input, init) => {
+            const url = input.url ?? String(input);
+            const answer = await real(input, init);
+            if (window.__slow && url.includes(window.__slow))
+              await new Promise(done => setTimeout(done, 700));
+            return answer;
+          };
+        })()"""
+    )
     page.set_viewport_size({"width": viewport_width, "height": 900})
     page.goto(f"{base_url}/c/{session_id}")
     open_session_pull_requests(page, mobile=viewport_width < 1181)
@@ -249,6 +263,7 @@ def test_session_pr_list_long_title(
     if viewport_width < 1181:
         expect(panel.get_by_role("heading", name="Pull Requests", exact=True)).to_have_count(1)
         header = panel.locator("header")
+        page.evaluate(f"window.__slow = {slow!r}")
         header.get_by_role("button", name="Refresh", exact=True).click()
         header.get_by_role("button", name="Link a PR", exact=True).click()
         expect(panel.get_by_role("textbox", name="Pull request URL")).to_be_visible()
@@ -256,7 +271,8 @@ def test_session_pr_list_long_title(
         if leave_first:
             page.mouse.move(0, 0)
         page.wait_for_timeout(1500)
-        print("TOOLTIPS", leave_first, page.get_by_role("tooltip").all_inner_texts())
+        shown = page.get_by_role("tooltip").all_inner_texts()
+        print("TOOLTIPS", slow, leave_first, shown)
         if not leave_first:
             page.mouse.move(0, 0)
         panel.get_by_role("button", name="Cancel", exact=True).click()
