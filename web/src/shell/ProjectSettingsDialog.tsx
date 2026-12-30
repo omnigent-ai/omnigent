@@ -26,7 +26,7 @@ import { FactoryOptInField } from "@/projectHome/FactoryOptInField";
 import { Switch } from "@/components/ui/switch";
 import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
-import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
+import { useProjectAgentModelChoices } from "@/hooks/useAgentModelChoices";
 import { useStableCallback } from "@/hooks/useStableCallback";
 import { useHosts } from "@/hooks/useHosts";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
@@ -65,6 +65,7 @@ import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
 import { ProjectAgentFields, ProjectSettingsField as Field } from "./ProjectAgentFields";
+import { guardModelPickerEscape } from "./ProjectModelPicker";
 
 const NONE = "__none__";
 const CONNECT_HOST = "__connect_host__";
@@ -74,6 +75,12 @@ const CONNECT_HOST = "__connect_host__";
 function trimOrUndef(value: string): string | undefined {
   const trimmed = value.trim();
   return trimmed === "" ? undefined : trimmed;
+}
+
+function projectHostChoice(config: ProjectConfig): string {
+  return config.host_type === "managed" || config.host_id === SANDBOX_HOST_CHOICE
+    ? sandboxHostChoice(config.sandbox_provider ?? null)
+    : (config.host_id ?? NONE);
 }
 
 function repositorySelection(repository: ProjectConfig["repository"]): LastSandboxRepo | undefined {
@@ -244,11 +251,7 @@ export function ProjectSettingsDialog({
     // clobbering the fields would risk sending `{}` if the guard ever regressed.
     if (loadFailed) return;
     const c: ProjectConfig = projectConfigWithLaunch(stored ?? {}, launch);
-    setHostId(
-      c.host_type === "managed" || c.host_id === SANDBOX_HOST_CHOICE
-        ? sandboxHostChoice(c.sandbox_provider ?? null)
-        : (c.host_id ?? NONE),
-    );
+    setHostId(projectHostChoice(c));
     setWorkspace(c.workspace ?? "");
     setWorkspaceHostId(c.workspace ? (c.host_id ?? null) : null);
     setUseWorktree(c.use_worktree ?? readAlwaysUseWorktree());
@@ -297,7 +300,7 @@ export function ProjectSettingsDialog({
   const saveSettings = async (enablingFactory = false) => {
     // Guard against submitting a blank draft seeded from a failed load, which
     // the server would read as "clear the stored defaults".
-    if (loadFailed || isLoading) return;
+    if (loadFailed || isLoading || modelBlocked || (enablingFactory && choices.unsupported)) return;
     // A last-start agent that no longer exists saves as the stored agent, even
     // before the fallback effect below has re-rendered the field.
     const savedAgentId = launchAgentGone ? (stored?.agent_id ?? null) : agentId;
@@ -456,37 +459,52 @@ export function ProjectSettingsDialog({
     (supportsProjectModes || permissionMode === NONE);
   // Like the composer, fall back to the stored agent when the last start's agent
   // no longer exists, while the field still holds it.
-  const launchAgentGone =
+  const launchAgentMissing =
     launch?.agentId != null &&
-    agentId === launch.agentId &&
     agents !== undefined &&
     !agentsArePlaceholder &&
-    selectedAgent === null;
+    !agentList.some((agent) => agent.id === launch.agentId);
+  const launchAgentGone = launchAgentMissing && agentId === launch.agentId;
   useEffect(() => {
     if (!launchAgentGone) return;
     setAgentId(stored?.agent_id ?? null);
     setModel(stored?.model ?? NONE);
     setEffort(typeof stored?.effort === "string" && stored.effort ? stored.effort : NONE);
   }, [launchAgentGone, stored]);
-  // Live host-resolved model options. The project's default host when set,
-  // else the first online host (the composer's auto-pick) — without the
-  // fallback a Codex project (no static catalog) could never populate the
-  // picker unless a host default was also stored.
-  const modelCatalogHostId = browsableHostId ?? onlineHosts[0]?.host_id ?? null;
-  const choices = useAgentModelChoices(selectedAgent, modelCatalogHostId);
-  const supportsModelDefault = choices.harnessTakesModel;
-  const shown = choices.shownEffort(effort === NONE ? null : effort, model === NONE ? null : model);
-  const supportsEffortDefault = shown.options !== null;
-  const effortValue = shown.value ?? NONE;
-  // The host the agent picker's readiness badges check against (its config
-  // hints show whether a harness is set up there). Null when no concrete host.
-  const warningHost = onlineHosts.find((h) => h.host_id === browsableHostId) ?? null;
   const offered = info !== "loading" ? info.sandbox_providers : undefined;
   const chosenProvider = sandboxSelected ? selectedSandboxProvider : stored?.sandbox_provider;
   const effectiveProvider =
     chosenProvider != null && (!offered?.length || offered.includes(chosenProvider))
       ? chosenProvider
       : sandboxProvider;
+  const catalogHost =
+    hostId === NONE
+      ? onlineHosts.find((host) => !host.sandbox_provider)
+      : onlineHosts.find((host) => host.host_id === browsableHostId);
+  const modelProvider = sandboxHostChoiceProvider(selectHostValue);
+  const choices = useProjectAgentModelChoices(
+    open ? selectedAgent : null,
+    catalogHost?.host_id ?? null,
+    modelProvider,
+  );
+  const seededConfig = projectConfigWithLaunch(stored ?? {}, launch);
+  const modelDefaults = launchAgentMissing ? stored : seededConfig;
+  const sameModelScope =
+    hostId === projectHostChoice(seededConfig) && agentId === (modelDefaults?.agent_id ?? null);
+  const preserveMissingModel = sameModelScope && model === modelDefaults?.model;
+  const modelBlocked =
+    (!sameModelScope && choices.unsupported) ||
+    (choices.harnessTakesModel &&
+      !preserveMissingModel &&
+      model !== NONE &&
+      (choices.pending || choices.resolveModelId(model) === undefined));
+  const supportsModelDefault = choices.harnessTakesModel;
+  const shown = choices.shownEffort(effort === NONE ? null : effort, model === NONE ? null : model);
+  const supportsEffortDefault = shown.options !== null;
+  const effortValue = shown.value ?? NONE;
+  // The host the agent picker's readiness badges check against (its config
+  // hints show whether a harness is set up there). Null when no concrete host.
+  const warningHost = browsableHostId ? catalogHost : null;
   const repositoryCatalog =
     info !== "loading" && effectiveProvider
       ? (info.sandbox_provider_capabilities?.[effectiveProvider]?.repo_catalog ?? [])
@@ -526,6 +544,7 @@ export function ProjectSettingsDialog({
         // Keep a nested dropdown's dismiss (pick an option, or click the modal
         // body while it's open) from closing the whole Dialog. See
         // `guardDialogDismiss`; real backdrop clicks and Escape still close.
+        onEscapeKeyDown={guardModelPickerEscape}
         onPointerDownOutside={guardDialogDismiss}
         onInteractOutside={guardDialogDismiss}
       >
@@ -839,6 +858,12 @@ export function ProjectSettingsDialog({
             setPermissionMode={setPermissionMode}
             agents={agents ?? []}
             choices={choices}
+            modelTargetLabel={
+              modelProvider !== undefined
+                ? sandboxOptionLabel(modelProvider)
+                : (catalogHost?.name ?? "the host")
+            }
+            preserveMissingModel={preserveMissingModel}
             permissionHarness={permissionHarness}
             onHarnessChange={(next) => setPermissionHarness(permissionHarness ? next : null)}
             supportsProjectModes={supportsProjectModes}
@@ -856,7 +881,11 @@ export function ProjectSettingsDialog({
               onEnabledChange={reportFactoryEnabled}
               onPendingChange={setFactoryPending}
               prepareEnable={() => saveSettings(true)}
-              disabled={updateConfig.isPending || (!factoryEnabled && (isLoading || loadFailed))}
+              disabled={
+                updateConfig.isPending ||
+                (!factoryEnabled &&
+                  (isLoading || loadFailed || modelBlocked || choices.unsupported))
+              }
             />
           )}
 
@@ -889,7 +918,7 @@ export function ProjectSettingsDialog({
               type="submit"
               data-testid="project-settings-save"
               loading={updateConfig.isPending}
-              disabled={inputsDisabled || loadFailed}
+              disabled={inputsDisabled || loadFailed || modelBlocked}
             >
               Save
             </Button>
