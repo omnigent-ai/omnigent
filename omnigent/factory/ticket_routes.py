@@ -840,12 +840,25 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         request: Request,
         caller: reader,
         stage_id: StageFilter = None,
+        order: Literal["newest", "priority"] = "newest",
         after: Cursor = None,
         limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
     ) -> dict[str, Any]:
-        """Which of a page of the board's tickets have activity the caller hasn't read."""
+        """Which tickets on a page have activity the caller hasn't read.
+
+        Defaults to newest creation time first. Use the ticket listing's same
+        ``order`` and ``after`` cursor; priority order requires ``stage_id`` and
+        lists Urgent, High, Medium, Low, then No priority, newest within each level.
+        Cursors from a different order are refused. Markers are keyed by ticket_id.
+        """
         page = await run(
-            request, caller, inbox.read_state, stage_id=stage_id, after=after, limit=limit
+            request,
+            caller,
+            inbox.read_state,
+            stage_id=stage_id,
+            order=order,
+            after=after,
+            limit=limit,
         )
         return _listing(page)
 

@@ -142,6 +142,7 @@ export interface FactorySettings {
 
 /** What the board can split its stage columns into lanes by. */
 export type TicketGroup = "owner" | "kind";
+export type TicketSort = "priority";
 
 export interface FactorySessionDefaults {
   host_type: string | null;
@@ -1206,18 +1207,19 @@ function kindFiltered<T>(page: T, kind: string | undefined): T {
   return page;
 }
 
-/** One page of a stage's tickets, newest first. */
+/** One page of a stage's tickets, newest first by default. */
 export function listTickets(
   projectId: string,
   stageId: string,
   after: string | null,
   actions: TicketActions = {},
   signal?: AbortSignal,
+  sort?: TicketSort,
 ): Promise<Page<Ticket>> {
   return ticketPage(
     projectPath(
       projectId,
-      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions), kind: actions.kind })}`,
+      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions), kind: actions.kind, order: sort })}`,
     ),
     signal,
     actions,
@@ -1310,9 +1312,13 @@ export function getReadState(
   projectId: string,
   stageId: string,
   after: string | null,
+  sort?: TicketSort,
 ): Promise<Page<TicketReadState>> {
   return request(
-    projectPath(projectId, `/read-state${query({ stage_id: stageId, after, limit: PAGE })}`),
+    projectPath(
+      projectId,
+      `/read-state${query({ stage_id: stageId, after, limit: PAGE, order: sort })}`,
+    ),
   );
 }
 

@@ -8,7 +8,8 @@ in work order: Urgent, High, Medium, Low, then none.
 - `priority-dropdown`: editors use the same dropdown format as Stage and Assignee; readers see a badge.
 - `priority-property`: every ticket read includes an integer from 0 (none) to 4 (Low).
 - `priority-writes`: create defaults to 0; edits keep omitted priority and 0 clears it.
-- `priority-order`: a stage's indexed, paged work order keeps newest first within each level.
+- `priority-order`: Sort → Priority orders each stage by level, with newest first within a level; Default preserves the usual board order and requests.
+- `priority-read-state`: sorted cards keep unread markers, including No priority cards.
 - `priority-guidance`: roles follow people's priorities without changing them autonomously.
 - `priority-digest`: activity records numeric before/after values and digests name the levels.
 
@@ -48,10 +49,41 @@ The existing journeys in tests/factory/test_ticket_journeys.py and
 tests/server/test_factory_tools.py cover the public contracts;
 tests/stores/test_ticket_filter_reads.py checks paging and bounded indexed SQL.
 
+In the board's Sort menu, choose Priority. Each stage lists Urgent, High, Medium,
+Low, then No priority, newest creation time first within a level. Change a ticket's
+priority and its card moves when the board refreshes. Unread markers and card
+behavior stay the same. Default restores the existing order.
+
+Kind, Owner, Needs filters, search and grouping pause Priority; the menu explains
+what to clear. Clearing them resumes the saved choice with fresh first pages.
+
+### Read-state API
+
+`GET /v1/projects/{project_id}/read-state` accepts optional
+`order: "newest" | "priority"` (default `"newest"`), alongside `stage_id`, `after`
+and `limit`. Priority requires `stage_id`. Send the same order, stage and cursor
+as the ticket list; the response retains `data` markers keyed by `ticket_id` and
+`next_cursor`. A cursor for the other order is refused with 400; an unsupported
+order is refused with 422. The parameter's literal type defines the runtime query
+schema; Factory routes are intentionally excluded from the exported OpenAPI file.
+
+Older read-state servers may ignore order and return markers for different tickets,
+or reject a priority continuation cursor. Markers are matched by ticket ID, so a
+marker never transfers to another card. Some markers can remain missing until an
+ordinary refresh reaches an updated server. Rejected priority read cursors are not
+retried or queued for rate-limit recovery. No extra pages are fetched to fill gaps.
+
+A Priority ticket-list response resets the board once to Default if any ticket lacks
+a supported priority, an empty page has a continuation cursor, or a continuation
+request returns 400 with a malformed-cursor error.
+The user can explicitly choose Priority again; late abandoned replies cannot
+restore old pages.
+
 ## Gotchas
 
-Priority order requires one stage and cannot combine with owner, kind, needs or
-completed_since filters. Each page is one statement with at most five bounded
+The ticket-list API requires one stage for Priority and rejects owner, kind, needs
+and completed_since filters with it. Read-state accepts only stage, order, cursor
+and limit. Each priority page is one statement with at most five bounded
 index ranges and one bounded merge; priority 0 comes last. Within a priority,
 newest creation time and then descending ID break ties. Cursors are opaque and
 belong to their list order.

@@ -135,3 +135,87 @@ async def test_deleting_the_project_removes_everyones_read_state(
     deleted = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
     assert deleted.status_code in (200, 204), deleted.text
     assert rows() == 0
+
+
+async def test_read_markers_follow_priority_pages_and_reject_other_order_cursors(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sorted pages keep each reader's markers, including priority zero, through real cursors."""
+    client, project_id, url = board
+    _share(db_uri, project_id, LEVEL_EDIT)
+    monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: 1_800_000_000)
+    rows = [
+        _ok(
+            await client.post(
+                url, json={"title": f"Level {level}", "priority": level}, headers=AS_ALICE
+            )
+        )
+        for level in (4, 0, 1, 1, 2)
+    ]
+    stage_id = rows[0]["stage_id"]
+    _ok(await client.post(f"{url}/{rows[2]['id']}/seen", json={"position": 0}, headers=AS_BOB))
+    reads_url = f"/v1/projects/{project_id}/read-state"
+    params: dict[str, Any] = {"stage_id": stage_id, "order": "priority", "limit": 2}
+    markers = []
+    expected = sorted(rows, key=lambda row: (row["priority"] or 5, -int(row["id"], 16)))
+    first_cursor = None
+    while True:
+        tickets = _ok(await client.get(url, params=params, headers=AS_BOB))
+        reads = _ok(await client.get(reads_url, params=params, headers=AS_BOB))
+        assert [row["ticket_id"] for row in reads["data"]] == [
+            row["id"] for row in tickets["data"]
+        ]
+        assert reads["next_cursor"] == tickets["next_cursor"]
+        markers.extend(reads["data"])
+        if reads["next_cursor"] is None:
+            break
+        first_cursor = first_cursor or reads["next_cursor"]
+        params["after"] = reads["next_cursor"]
+    assert [row["ticket_id"] for row in markers] == [row["id"] for row in expected]
+    assert {row["ticket_id"]: row["unread"] for row in markers} == {
+        row["id"]: row["id"] != rows[2]["id"] for row in rows
+    }
+    default = _ok(
+        await client.get(reads_url, params={"stage_id": stage_id, "limit": 2}, headers=AS_BOB)
+    )
+    for invalid, status in (
+        ({"order": "priority"}, 400),
+        ({"stage_id": stage_id, "order": "other"}, 422),
+        ({"stage_id": stage_id, "after": first_cursor}, 400),
+        ({"stage_id": stage_id, "order": "priority", "after": default["next_cursor"]}, 400),
+    ):
+        response = await client.get(reads_url, params=invalid, headers=AS_BOB)
+        assert response.status_code == status, response.text
+
+
+async def test_priority_read_state_stays_within_its_project(board: Any, db_uri: str) -> None:
+    """Priority pagination must never expose tickets from another project in the same stage."""
+    client, project_id, url = board
+    other_project = await _project(client, db_uri)
+    projects = [
+        [
+            _ok(
+                await client.post(
+                    ticket_url,
+                    json={"title": f"example.com priority {priority}", "priority": priority},
+                    headers=AS_ALICE,
+                )
+            )
+            for priority in (0, 1)
+        ]
+        for ticket_url in (url, f"/v1/projects/{other_project}/tickets")
+    ]
+    assert projects[0][0]["stage_id"] == projects[1][0]["stage_id"]
+    params = {"stage_id": projects[0][0]["stage_id"], "order": "priority", "limit": 1}
+    markers = []
+    while True:
+        page = _ok(
+            await client.get(
+                f"/v1/projects/{project_id}/read-state", params=params, headers=AS_ALICE
+            )
+        )
+        markers.extend(row["ticket_id"] for row in page["data"])
+        if page["next_cursor"] is None:
+            break
+        params["after"] = page["next_cursor"]
+    assert markers == [row["id"] for row in reversed(projects[0])]

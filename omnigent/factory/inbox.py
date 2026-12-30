@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
@@ -60,15 +60,22 @@ def read_state(
     caller: FactoryCaller,
     *,
     stage_id: str | None = None,
+    order: Literal["newest", "priority"] = "newest",
     after: str | None = None,
     limit: int = 50,
 ) -> dict[str, Any]:
-    """What the caller has read of one page of the board's tickets, newest first."""
+    """Read markers for the same order and cursor as a ticket page.
+
+    Priority order requires a stage; cursors cannot cross listing orders.
+    """
     _require_reader(caller)
+    if order == "priority" and stage_id is None:
+        raise OmnigentError("priority order requires stage_id", code=ErrorCode.INVALID_INPUT)
     try:
         page = factory.tickets.list_tickets(
             caller.project.id,
             stage_id=stage_id,
+            order=order,
             after=after,
             limit=min(max(limit, 1), TICKET_PAGE_MAX),
         )

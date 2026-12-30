@@ -88,6 +88,7 @@ import {
   type StageCount,
   type Ticket,
   type TicketGroup,
+  type TicketSort,
   type TicketReadState,
   type TicketReadPages,
   type TicketSeenAcknowledgements,
@@ -160,7 +161,9 @@ import {
   useReviewerSetupNeeded,
 } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
+import { isTicketPriority } from "./FactoryTicketPriority";
 import { useRefreshSettingsOnRefusal, useReportRefusal } from "./useFactoryRefusal";
+import { TicketSortMenu } from "./FactoryTicketSortMenu";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
 import { useFactoryUpdatesProject } from "./useTicketActivityPush";
@@ -1992,6 +1995,16 @@ export function FactoryTicketBoard({
   );
   const viewKey = factoryKeys.boardView(projectId, viewerId, actions);
   const viewId = JSON.stringify(viewKey);
+  const sortScope = JSON.stringify(factoryKeys.boardView(projectId, viewerId, {}));
+  const [chosenSort, setChosenSort] = useState<{
+    scope: string;
+    attempt: number;
+    value?: TicketSort;
+  }>({
+    scope: sortScope,
+    attempt: 0,
+  });
+  const priorityAttemptKey = JSON.stringify([sortScope, chosenSort.attempt]);
   const [chosenGroup, setChosenGroup] = useState<TicketGroup | null>(null);
   // A grouping the server says it no longer offers is dropped, so it doesn't come back by
   // itself; settings without the list (an older replica, say) only hide it meanwhile.
@@ -2013,6 +2026,20 @@ export function FactoryTicketBoard({
     retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   useReportRefusal(kindCounts.error, onKindRefused, "kind");
+  const priorityDisabledReason =
+    searchTerm !== ""
+      ? "Clear search to sort by priority"
+      : actions.kind !== undefined
+        ? actions.needs
+          ? "Clear the Kind and Needs filters to sort by priority"
+          : "Clear the Kind filter to sort by priority"
+        : actions.needs || actions.owner !== undefined
+          ? "Clear the Owner and Needs filters to sort by priority"
+          : group !== null
+            ? "Clear grouping to sort by priority"
+            : undefined;
+  const sort =
+    !priorityDisabledReason && chosenSort.scope === sortScope ? chosenSort.value : undefined;
   const summary = useQuery({
     queryKey: [...viewKey, "summary", actionFiltersSupported ? searchTerm : ""],
     enabled: actions.kind === undefined,
@@ -2046,6 +2073,40 @@ export function FactoryTicketBoard({
     useSensor(TouchSensor, { activationConstraint: { delay: 250, tolerance: 8 } }),
   );
   const queryClient = useQueryClient();
+  const activePriorityAttempt = useRef<string | null>(null);
+  const recoveredPriorityAttempt = useRef<string | null>(null);
+  const sortBaseKey = useMemo<unknown[]>(() => JSON.parse(sortScope), [sortScope]);
+  useLayoutEffect(() => {
+    activePriorityAttempt.current = sort === "priority" ? priorityAttemptKey : null;
+    return () => {
+      activePriorityAttempt.current = null;
+    };
+  }, [sort, priorityAttemptKey]);
+  const recoverPriorityOrder = useCallback(() => {
+    if (
+      activePriorityAttempt.current !== priorityAttemptKey ||
+      recoveredPriorityAttempt.current === priorityAttemptKey
+    )
+      return;
+    recoveredPriorityAttempt.current = priorityAttemptKey;
+    const priorityQueries = {
+      queryKey: sortBaseKey,
+      predicate: (query: { queryKey: readonly unknown[] }) =>
+        query.queryKey[sortBaseKey.length] === "lane" &&
+        query.queryKey.at(-2) === "priority" &&
+        query.queryKey.at(-1) === priorityAttemptKey,
+    };
+    // Cancel before removing: late replica replies must not repopulate abandoned pages.
+    void queryClient.cancelQueries(priorityQueries).then(() => {
+      queryClient.removeQueries(priorityQueries);
+      if (activePriorityAttempt.current !== priorityAttemptKey) return;
+      setChosenSort((current) =>
+        current.scope === sortScope && current.attempt === chosenSort.attempt
+          ? { ...current, value: undefined }
+          : current,
+      );
+    });
+  }, [queryClient, sortBaseKey, priorityAttemptKey, sortScope, chosenSort.attempt]);
   // The same stage write as the panel's picker, which stays the keyboard way to move a ticket.
   const move = useMutation({
     mutationFn: ({ ticket, stageId }: { ticket: Ticket; stageId: string }) =>
@@ -2165,6 +2226,20 @@ export function FactoryTicketBoard({
               restrictions={restrictions}
             />
           )}
+          <TicketSortMenu
+            sort={sort}
+            priorityDisabledReason={priorityDisabledReason}
+            onChange={(value) => {
+              const chosenSortForScope =
+                chosenSort.scope === sortScope ? chosenSort.value : undefined;
+              if (value === chosenSortForScope) return;
+              setChosenSort((current) => ({
+                scope: sortScope,
+                attempt: current.attempt + 1,
+                value,
+              }));
+            }}
+          />
         </div>
       )}
       {betaViews}
@@ -2327,6 +2402,9 @@ export function FactoryTicketBoard({
                   return (
                     <TicketLane
                       onKindRefused={onKindRefused}
+                      sort={sort}
+                      priorityAttemptKey={priorityAttemptKey}
+                      onPriorityOrderMismatch={recoverPriorityOrder}
                       actions={actions}
                       viewerId={viewerId}
                       inTab
@@ -2351,6 +2429,9 @@ export function FactoryTicketBoard({
                 return (
                   <TicketLane
                     onKindRefused={onKindRefused}
+                    sort={sort}
+                    priorityAttemptKey={priorityAttemptKey}
+                    onPriorityOrderMismatch={recoverPriorityOrder}
                     actions={actions}
                     viewerId={viewerId}
                     key={stage.id}
@@ -2457,8 +2538,13 @@ interface PageMarkers {
   publish?: () => void;
 }
 
+class PriorityOrderMismatch extends Error {}
+
 const TicketLane = memo(function TicketLane({
   onKindRefused,
+  sort,
+  priorityAttemptKey,
+  onPriorityOrderMismatch,
   actions,
   viewerId,
   projectId,
@@ -2480,6 +2566,9 @@ const TicketLane = memo(function TicketLane({
   overlayClearance,
 }: {
   onKindRefused: () => void;
+  sort?: TicketSort;
+  priorityAttemptKey: string;
+  onPriorityOrderMismatch: () => void;
   actions: TicketActions;
   viewerId: string | null;
   projectId: string;
@@ -2507,8 +2596,8 @@ const TicketLane = memo(function TicketLane({
 }) {
   const queryClient = useQueryClient();
   const readKey = useMemo(
-    () => [...factoryKeys.boardReadState(projectId, viewerId), stage.id],
-    [projectId, viewerId, stage.id],
+    () => [...factoryKeys.boardReadState(projectId, viewerId), stage.id, ...(sort ? [sort] : [])],
+    [projectId, viewerId, stage.id, sort],
   );
   // Keep the small marker snapshots through view switches, with normal inactive retention.
   // Ticket pages still expire immediately so their cursors and cards always restart.
@@ -2528,6 +2617,7 @@ const TicketLane = memo(function TicketLane({
     ...factoryKeys.boardView(projectId, viewerId, actions),
     "lane",
     stage.id,
+    ...(sort ? [sort, priorityAttemptKey] : []),
   ]);
   const laneKey = useMemo<unknown[]>(() => JSON.parse(laneKeyText), [laneKeyText]);
   // Pages whose markers were not read during a rate-limit window: [lane view, cursor], as text.
@@ -2553,7 +2643,7 @@ const TicketLane = memo(function TicketLane({
       unreadPages.current.add(pending);
       return Promise.resolve({ data: cached ?? [], deferred: true });
     }
-    return getReadState(projectId, stage.id, cursor).then(
+    return getReadState(projectId, stage.id, cursor, sort).then(
       (page) => ({
         data: page.data,
         deferred: false,
@@ -2562,7 +2652,14 @@ const TicketLane = memo(function TicketLane({
           bumpMarkerReadGeneration(pending);
         },
       }),
-      () => {
+      (error: unknown) => {
+        // Older replicas reject priority cursors; retry only on a later ordinary refresh.
+        if (sort === "priority" && error instanceof ApiError && [400, 422].includes(error.status))
+          return {
+            data: [],
+            deferred: false,
+            publish: () => unreadPages.current.delete(pending),
+          };
         unreadPages.current.add(pending);
         return { data: [], deferred: true };
       },
@@ -2587,7 +2684,17 @@ const TicketLane = memo(function TicketLane({
         const generationBefore = markerReadGenerations.current.get(pending);
         // Sequential by design: stop at the first read the server refuses again.
         // oxlint-disable-next-line no-await-in-loop
-        const page = await getReadState(projectId, stage.id, cursor).catch(() => null);
+        const page = await getReadState(projectId, stage.id, cursor, sort).catch(
+          (error: unknown) => {
+            if (
+              sort === "priority" &&
+              error instanceof ApiError &&
+              [400, 422].includes(error.status)
+            )
+              unreadPages.current.delete(pending);
+            return null;
+          },
+        );
         if (!current) return false;
         if (page === null) {
           if (rateLimitRefusalCount() > refusalsBefore) return true;
@@ -2628,16 +2735,41 @@ const TicketLane = memo(function TicketLane({
       current = false;
       unregister();
     };
-  }, [queryClient, projectId, stage.id, readKey, seenKey, laneKey, laneKeyText]);
+  }, [queryClient, projectId, stage.id, readKey, seenKey, laneKey, laneKeyText, sort]);
   const lane = useInfiniteQuery({
     queryKey: laneKey,
     gcTime: 0,
     queryFn: async ({ pageParam, signal }): Promise<LanePage> => {
-      // Both read the same page of the stage, so each card gets its read marker.
+      // Tickets and markers use the same order and cursor, including priority pages.
       const cursorKey = JSON.stringify(pageParam);
       const cachedReads = queryClient.getQueryData<TicketReadPages>(readKey)?.[cursorKey];
+      let ticketPage = listTickets(projectId, stage.id, pageParam, actions, signal, sort);
+      if (sort === "priority") {
+        ticketPage = ticketPage
+          .catch((error: unknown) => {
+            signal.throwIfAborted();
+            if (
+              pageParam !== null &&
+              error instanceof ApiError &&
+              error.status === 400 &&
+              /malformed(?: priority)? cursor/i.test(error.message)
+            )
+              throw new PriorityOrderMismatch(error.message, { cause: error });
+            throw error;
+          })
+          .then((page) => {
+            signal.throwIfAborted();
+            // Empty terminal pages reveal no order, but have no rows or cursor to mix.
+            if (
+              page.data.some((ticket) => !isTicketPriority(ticket.priority)) ||
+              (page.data.length === 0 && page.next_cursor !== null)
+            )
+              throw new PriorityOrderMismatch("This response cannot supply priority order.");
+            return page;
+          });
+      }
       const [tickets, reads] = await Promise.all([
-        listTickets(projectId, stage.id, pageParam, actions, signal),
+        ticketPage,
         actions.needs || actions.owner !== undefined || actions.kind !== undefined
           ? Promise.resolve<PageMarkers>({ data: [], deferred: false })
           : readMarkers(pageParam, cachedReads),
@@ -2666,13 +2798,20 @@ const TicketLane = memo(function TicketLane({
     getNextPageParam: (page) => page.next_cursor,
     // A strip shows only the stage's count, so its cards load once it opens.
     enabled: !collapsed,
-    // As in grouped cells, a Kind refusal such as a 409 isn't retried.
-    ...(actions.kind === undefined
-      ? {}
-      : {
-          retry: (failures: number, error: Error) => failures < 3 && isRetryableRequestError(error),
-        }),
+    // Refusals and order mismatches need a new choice or refresh, not a retry.
+    ...(sort === "priority" || actions.kind !== undefined
+      ? {
+          retry: (failures: number, error: Error) =>
+            !(error instanceof PriorityOrderMismatch) &&
+            failures < 3 &&
+            isRetryableRequestError(error),
+        }
+      : {}),
   });
+  useEffect(() => {
+    if (sort === "priority" && lane.error instanceof PriorityOrderMismatch)
+      onPriorityOrderMismatch();
+  }, [sort, lane.error, onPriorityOrderMismatch]);
   useReportRefusal(actions.kind !== undefined ? lane.error : null, onKindRefused, "kind");
   const pages = lane.data?.pages;
   const tickets = useMemo(() => pages?.flatMap((page) => page.tickets) ?? [], [pages]);
