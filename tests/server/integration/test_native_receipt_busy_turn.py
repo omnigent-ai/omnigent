@@ -6,15 +6,19 @@ import asyncio
 import contextlib
 import json
 import time
+from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+import pytest_asyncio
 from starlette.datastructures import Headers
 
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runtime import pending_inputs
+from omnigent.server import startup_inputs
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
 from omnigent.server.startup_inputs import (
@@ -23,6 +27,7 @@ from omnigent.server.startup_inputs import (
     restore_pending_inputs,
 )
 from tests._helpers.polling import poll_until_async
+from tests.server.helpers import install_recording_runner
 from tests.server.integration.test_managed_launch_failure_teardown import (
     _Env,
 )
@@ -34,7 +39,6 @@ from tests.server.integration.test_managed_startup_inputs import (
     _forwarder_echo,
     _message_event,
     _tunnel_runner,
-    _withholding_dispatch,
 )
 from tests.server.integration.test_managed_startup_inputs import (
     startup_env as startup_env,
@@ -43,6 +47,24 @@ from tests.server.integration.test_managed_startup_inputs import (
 pytestmark = pytest.mark.asyncio
 _RECEIPT_WINDOW = 2.0
 _HOLD_WINDOW = 0.1
+
+
+@pytest_asyncio.fixture
+async def submitted(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[list[str]]:
+    messages: list[str] = []
+
+    async def accept(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            event = json.loads(request.content)
+            if event.get("type") == "message":
+                messages.append(event["content"][-1]["text"])
+        return httpx.Response(202, json={"queued": True})
+
+    runner = install_recording_runner(monkeypatch, accept)
+    try:
+        yield messages
+    finally:
+        await runner.client.aclose()
 
 
 async def _runner_report(env: _Env, session_id: str, event: dict) -> None:
@@ -81,14 +103,13 @@ async def test_runner_restart_releases_followers_without_replaying_uncertain_inp
     startup_env: _Env,
     monkeypatch: pytest.MonkeyPatch,
     server_restart: bool,
+    submitted: list[str],
 ) -> None:
     env = startup_env
     _configure(env, monkeypatch, saved_delivery=True)
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
     _tunnel_runner(env, session_id)
     startup = env.app.state.startup_inputs
-    submitted: list[str] = []
-    startup.dispatch = _withholding_dispatch(env, submitted)
     [head] = env.conv_store.list_pending_inputs(session_id)
     follower = await startup.enqueue(
         session_id, _message_event("Saved follower"), user_id=None, headers=Headers(), first=False
@@ -148,14 +169,13 @@ async def test_busy_held_input_and_buffered_follower_do_not_expire(
     monkeypatch: pytest.MonkeyPatch,
     server_restart: bool,
     saved_delivery: bool,
+    submitted: list[str],
 ) -> None:
     env = startup_env
     _configure(env, monkeypatch, saved_delivery=saved_delivery)
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
     _tunnel_runner(env, session_id)
     startup = env.app.state.startup_inputs
-    submitted: list[str] = []
-    startup.dispatch = _withholding_dispatch(env, submitted)
     [head] = env.conv_store.list_pending_inputs(session_id)
     await startup._deliver(env.app, session_id, head)
     pending_id = pending_inputs.pending_id_for_stable_id(session_id, head.id)
@@ -228,7 +248,7 @@ async def test_busy_held_input_and_buffered_follower_do_not_expire(
 
 
 async def test_heartbeats_after_one_hold_renew_receipt_until_they_stop(
-    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, submitted: list[str]
 ) -> None:
     """Later heartbeats renew an earlier hold; silence still expires the receipt."""
     env = startup_env
@@ -236,34 +256,47 @@ async def test_heartbeats_after_one_hold_renew_receipt_until_they_stop(
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
     _tunnel_runner(env, session_id)
     startup = env.app.state.startup_inputs
-    submitted: list[str] = []
-    startup.dispatch = _withholding_dispatch(env, submitted)
+    receipt_time = [pending_inputs._now()]
+    alarms: asyncio.Queue[asyncio.Event] = asyncio.Queue()
+
+    async def sleep(delay: float) -> None:
+        deadline = receipt_time[0] + delay
+        resume = asyncio.Event()
+        alarms.put_nowait(resume)
+        await resume.wait()
+        receipt_time[0] = max(receipt_time[0], deadline)
+
+    monkeypatch.setattr(pending_inputs, "_now", lambda: receipt_time[0])
+    monkeypatch.setattr(
+        startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": sleep})
+    )
     [head] = env.conv_store.list_pending_inputs(session_id)
     await startup._deliver(env.app, session_id, head)
     pending_id = pending_inputs.pending_id_for_stable_id(session_id, head.id)
     assert pending_id is not None
     identity = pending_inputs.delivery_attributes_for(session_id, pending_id)
+    [watch] = startup._receipt_watches.values()
     try:
         await _runner_report(
             env, session_id, {"type": "response.heartbeat", "input_held": True, **identity}
         )
-        busy_since = time.monotonic()
-        while True:
+        first_alarm = await asyncio.wait_for(alarms.get(), timeout=_RECEIPT_WINDOW)
+        for step in range(3):
+            receipt_time[0] += _RECEIPT_WINDOW / 2
             await _runner_report(env, session_id, {"type": "response.heartbeat"})
-            stopped_at = time.monotonic()
-            if stopped_at - busy_since > 1.25 * _RECEIPT_WINDOW:
-                break
-            await asyncio.sleep(_RECEIPT_WINDOW / 20)
+            if step == 1:
+                first_alarm.set()
+                await poll_until_async(lambda: watch.done() or not alarms.empty())
 
         assert env.conv_store.get_item(session_id, head.id).status == "incomplete"
-        await poll_until_async(
-            lambda: (
-                env.conv_store.get_item(session_id, head.id).status == "failed"
-                and pending_inputs.pending_id_for_stable_id(session_id, head.id) is None
-            ),
-            timeout_s=2.5 * _RECEIPT_WINDOW,
-        )
-        elapsed = time.monotonic() - stopped_at
+        stopped_at = receipt_time[0]
+        while not watch.done():
+            await poll_until_async(lambda: watch.done() or not alarms.empty())
+            if not watch.done():
+                alarms.get_nowait().set()
+        assert env.conv_store.get_item(session_id, head.id).status == "failed"
+        assert pending_inputs.pending_id_for_stable_id(session_id, head.id) is None
+        elapsed = receipt_time[0] - stopped_at
         assert 0.9 * _RECEIPT_WINDOW <= elapsed <= 2.5 * _RECEIPT_WINDOW
         assert submitted == [head.data.content[-1]["text"]]
     finally:
