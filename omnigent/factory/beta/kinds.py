@@ -264,6 +264,9 @@ def payload_with_extensions(
 #: Feature document kinds by name. A later change brings back the Inbox's attention
 #: list, so its code, 109, stays reserved. Never give it to another kind.
 DOC_KINDS: dict[str, DocKind] = {
+    "fleet_question": DocKind(
+        code=132, cap=1_000, key=key_format(ID), ttl_days=30, max_decoded_bytes=24 * 1024
+    ),
     # KPI revisions: the project's, and each identity's.
     "kpi_rev": DocKind(code=100, cap=1_000, key=key_format(REVISION)),
     "role_kpi_rev": DocKind(code=101, cap=5_000, key=key_format(ID, REVISION)),

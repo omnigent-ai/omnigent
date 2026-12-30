@@ -671,6 +671,7 @@ class FactoryNotifications:
             enabled=lambda: self._enabled(),
             owned_projects=owned_projects,
             delivery=board_scan_delivery,
+            local_delivery=self._deliver_fleet_question,
             github_credential=github_credential,
             scan_interval=scan_interval,
         )
@@ -910,6 +911,23 @@ class FactoryNotifications:
                 finally:
                     self._pass_roles.pop((workspace_id, project.id), None)
                     self._drop_expiry_roles((workspace_id, project.id))
+
+    async def _deliver_fleet_question(
+        self, project: Project, session_id: str, request: TurnDeliveryRequest
+    ) -> Literal["delivered", "retry", "refused"]:
+        """Deliver a fleet turn through the existing local session boundary."""
+        session = await asyncio.to_thread(self._runtime.project_session, project, session_id)
+        if session is None:
+            return "refused"
+        accepted = await self._deliver_bounded(
+            None,
+            session,
+            request.text,
+            actor=TurnActor(request.user_id),
+            stable_id=request.stable_id,
+            automatic=request.automatic,
+        )
+        return "delivered" if accepted else "retry"
 
     async def _deliver_bounded(
         self, event: TicketEvent | None, session: Conversation, text: str, **options: Any

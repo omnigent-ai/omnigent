@@ -996,6 +996,60 @@ class SqlAlchemyBetaFactoryStore:
 
     # ── Documents ───────────────────────────────────────────────────────────
 
+    def create_fleet_question(
+        self, project_id: str, key: str, payload: dict[str, Any], *, now: int
+    ) -> bool:
+        """Admit a question under the kind lock so concurrent asks share the limits."""
+        from omnigent.factory.beta.fleet_questions import MAX_DAILY_PER_ASKER, MAX_OPEN_PER_ASKER
+
+        project = _project(project_id)
+        kind = "fleet_question"
+        spec = _doc_kind(kind, project)
+        raw_key = _key(spec, key)
+        _require_version(payload)
+        if not self._gate(project):
+            return False
+        workspace = current_workspace_id()
+        self._take_write(workspace, project, kind, spec)
+
+        def write(session: Session) -> bool:
+            self._lock_kind(session, workspace, project, spec, now)
+            rows = session.scalars(
+                select(_RAW_DOC_PAYLOAD)
+                .prefix_with(_HINT, dialect="mysql")
+                .with_hint(SqlBetaFactoryDoc, "FORCE INDEX (PRIMARY)", "mysql")
+                .where(
+                    SqlBetaFactoryDoc.workspace_id == workspace,
+                    SqlBetaFactoryDoc.project_id == project,
+                    SqlBetaFactoryDoc.kind == spec.code,
+                )
+                .limit(spec.cap + 1)
+            ).all()
+            if len(rows) > spec.cap:
+                raise BetaStoreError("Fleet question scan exceeded its limit")
+            prior = _open_page(workspace, rows, max_decoded_bytes=spec.max_decoded_bytes)
+            if any(question is None for question in prior):
+                raise BetaStoreError("Unable to safely scan fleet questions")
+            same = [
+                question
+                for question in prior
+                if question is not None
+                and question.get("asker_session_id") == payload["asker_session_id"]
+            ]
+            if sum(question.get("state") == "open" for question in same) >= MAX_OPEN_PER_ASKER:
+                raise BetaStoreError("Too many open questions")
+            if (
+                sum(question.get("created_at", 0) > now - 86400 for question in same)
+                >= MAX_DAILY_PER_ASKER
+            ):
+                raise BetaStoreError("Daily question limit reached")
+            self._upsert(
+                session, workspace, project, spec, raw_key, now, payload, insert_only=True
+            )
+            return True
+
+        return self._write("create_fleet_question", write)
+
     def put_doc(
         self,
         project_id: str,
