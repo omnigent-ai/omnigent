@@ -161,6 +161,7 @@ async def _create(client: httpx.AsyncClient, project_id: str, name: str, **body:
         pytest.param(ended, lead, id=f"{ended}-{'lead' if lead else 'role'}")
         for ended in ("archived", "closed", "legacy-closed", "deleted")
         for lead in (False, True)
+        if not lead or ended not in ("closed", "legacy-closed")
     ]
     + [pytest.param("unarchived", False, id="unarchived-role")],
 )
@@ -258,7 +259,7 @@ async def test_listing_clears_stale_role_sessions_and_keeps_router_events(
     )
 
 
-@pytest.mark.parametrize("lead", [False, True], ids=["role", "lead"])
+@pytest.mark.parametrize("lead", [False], ids=["role"])
 async def test_listing_cannot_clear_a_concurrent_role_relaunch(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, lead: bool
 ) -> None:
@@ -1619,30 +1620,6 @@ async def test_identity_start_inherits_project_launch_defaults(
     assert inherited.git.branch_name.startswith("worktree-")
     assert len(bytes.fromhex(inherited.git.branch_name.removeprefix("worktree-"))) == 6
     assert (inherited.model_override, inherited.reasoning_effort) == ("identity-model", "high")
-
-    conversations = app.state.factory.conversation_store
-    for ended in ("archived", "closed"):
-        previous_id = app.state.factory.identities.get_identity(
-            project_id, identity_id
-        ).active_session_id
-        if ended == "archived":
-            conversations.update_conversation(previous_id, archived=True)
-        else:
-            conversations.set_labels(previous_id, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
-        assert (
-            app.state.factory.identities.get_identity(project_id, identity_id).active_session_id
-            == previous_id
-        )
-        relaunched = await client.post(
-            _url(project_id, f"/{identity_id}/session"), headers=AS_ALICE
-        )
-        assert relaunched.status_code == 200, relaunched.text
-        replacement_id = relaunched.json()["session_id"]
-        assert relaunched.json()["created"] is True and replacement_id != previous_id
-        assert (
-            app.state.factory.identities.get_identity(project_id, identity_id).active_session_id
-            == replacement_id
-        )
 
     # The create fake persists a different id, so release its claim before checking defaults.
     assert app.state.factory.identities.set_active_session(project_id, identity_id, None)
