@@ -627,6 +627,14 @@ class SessionStatusPoller:
         return self._holding_background_agents and not self._exhausted
 
     @property
+    def reports_background_shells(self) -> bool:
+        """Whether the last read said the turn ended with a background shell running."""
+        if self._exhausted:
+            return False
+        status = self._last_status
+        return status is not None and status.raw_status == "shell"
+
+    @property
     def reports_idle(self) -> bool:
         """Whether the last read mapped Claude to :data:`IDLE`.
 

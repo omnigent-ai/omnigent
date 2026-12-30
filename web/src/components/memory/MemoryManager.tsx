@@ -1,5 +1,14 @@
-import { useEffect, useRef, useState, type AriaAttributes, type ReactNode } from "react";
-import { useMutation, useQuery, useQueryClient, type QueryKey } from "@tanstack/react-query";
+import { Fragment, useEffect, useRef, useState, type AriaAttributes, type ReactNode } from "react";
+import { ChevronRightIcon, FileTextIcon, FolderIcon } from "lucide-react";
+import {
+  useInfiniteQuery,
+  useIsFetching,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type InfiniteData,
+  type QueryKey,
+} from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -13,6 +22,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiError } from "@/lib/apiError";
+import { cn } from "@/lib/utils";
 
 export interface MemoryEntry {
   entry_id?: string | null;
@@ -82,6 +92,10 @@ export interface MemoryManagerProps {
     row?: MemoryAttributes;
     select?: MemoryAttributes;
     view?: MemoryAttributes;
+    /** A folder's toggle, retry and load-more buttons, each named by its folder. */
+    folder?: MemoryAttributes;
+    retryFolder?: MemoryAttributes;
+    moreInFolder?: MemoryAttributes;
     deleteDialog?: MemoryAttributes;
     cancelDelete?: MemoryAttributes;
   };
@@ -92,7 +106,7 @@ const CONTROL_NAMES: Record<MemoryControl, string> = {
   search: "Search memories",
   filter: "Filter",
   retryList: "Retry loading memories",
-  selectPage: "Select all on this page",
+  selectPage: "Select all shown",
   delete: "Delete selected memories",
   retryDetail: "Retry loading memory",
   previous: "Previous page",
@@ -101,6 +115,207 @@ const CONTROL_NAMES: Record<MemoryControl, string> = {
 };
 
 class MemoryPathExistsError extends Error {}
+
+interface MemoryLevel {
+  folders: { path: string; name: string }[];
+  entries: { entry: MemoryEntry; name: string }[];
+}
+
+/**
+ * The folders and entries directly inside `folder` (`""` for the root), built from `/` path
+ * segments. Each path shows once; `folder`'s own entry shows only when `includeFolderEntry`.
+ */
+function memoryLevel(
+  entries: readonly MemoryEntry[],
+  folder: string,
+  includeFolderEntry: boolean,
+): MemoryLevel {
+  const folders = new Map<string, string>();
+  const leaves = new Map<string, { entry: MemoryEntry; name: string }>();
+  for (const entry of entries) {
+    if (entry.path === folder) {
+      if (includeFolderEntry) leaves.set(entry.path, { entry, name: folder.split("/").at(-1)! });
+      continue;
+    }
+    let rest = "";
+    if (folder === "") rest = entry.path.replace(/^\//, "");
+    else if (entry.path.startsWith(`${folder}/`)) rest = entry.path.slice(folder.length + 1);
+    const [name, ...deeper] = rest.split("/");
+    if (!name) continue;
+    if (deeper.length > 0) folders.set(`${folder}/${name}`, name);
+    else leaves.set(entry.path, { entry, name });
+  }
+  const byName = (left: { name: string }, right: { name: string }) =>
+    left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
+  return {
+    folders: [...folders].map(([path, name]) => ({ path, name })).sort(byName),
+    entries: [...leaves.values()].sort(byName),
+  };
+}
+
+/**
+ * Whether an open folder shows its own entry: only when the level above, which would show it,
+ * lacks it. Listings come in key order, so that level may miss what the folder's listing returns.
+ */
+function showsOwnEntry(parentEntries: readonly MemoryEntry[], folder: string): boolean {
+  return !parentEntries.some((entry) => entry.path === folder);
+}
+
+/**
+ * The entries whose rows show, in the tree's order: those in each open folder, then `folder`'s
+ * own. `openFolderEntries` gives an open folder's loaded entries and `null` for a closed one.
+ */
+function shownEntries(
+  folder: string,
+  entries: readonly MemoryEntry[],
+  includeFolderEntry: boolean,
+  openFolderEntries: (path: string) => readonly MemoryEntry[] | null,
+): MemoryEntry[] {
+  const level = memoryLevel(entries, folder, includeFolderEntry);
+  return [
+    ...level.folders.flatMap(({ path }) => {
+      const loaded = openFolderEntries(path);
+      return loaded
+        ? shownEntries(
+            path,
+            [...entries, ...loaded],
+            showsOwnEntry(entries, path),
+            openFolderEntries,
+          )
+        : [];
+    }),
+    ...level.entries.map(({ entry }) => entry),
+  ];
+}
+
+interface MemoryTree {
+  /** Folder listings live under the page key, so saves and deletes refresh them too. */
+  queryKey: QueryKey;
+  list: MemoryOperations["list"];
+  expanded: ReadonlySet<string>;
+  toggle: (path: string) => void;
+  attributes: MemoryManagerProps["attributes"];
+  renderEntry: (entry: MemoryEntry, name: string) => ReactNode;
+}
+
+function MemoryTreeLevel({
+  folder,
+  entries,
+  includeFolderEntry = false,
+  tree,
+}: {
+  folder: string;
+  entries: readonly MemoryEntry[];
+  includeFolderEntry?: boolean;
+  tree: MemoryTree;
+}) {
+  const level = memoryLevel(entries, folder, includeFolderEntry);
+  return (
+    <ul className="flex flex-col">
+      {level.folders.map(({ path, name }) => (
+        <MemoryTreeFolder
+          key={`folder:${path}`}
+          path={path}
+          name={name}
+          known={entries}
+          tree={tree}
+        />
+      ))}
+      {level.entries.map(({ entry, name }) => (
+        <Fragment key={`entry:${entry.path}`}>{tree.renderEntry(entry, name)}</Fragment>
+      ))}
+    </ul>
+  );
+}
+
+/**
+ * Expanding a folder lists it by prefix, so its entries on root pages not yet loaded show too.
+ * Each folder loads once per mount; a save or delete refreshes the ones loaded.
+ */
+function MemoryTreeFolder({
+  path,
+  name,
+  known,
+  tree,
+}: {
+  path: string;
+  name: string;
+  known: readonly MemoryEntry[];
+  tree: MemoryTree;
+}) {
+  const open = tree.expanded.has(path);
+  const listing = useInfiniteQuery({
+    queryKey: [...tree.queryKey, path],
+    queryFn: ({ pageParam, signal }) => tree.list({ prefix: path, pageToken: pageParam, signal }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_page_token ?? undefined,
+    enabled: open,
+    staleTime: Infinity,
+  });
+  const loaded = listing.data?.pages.flatMap((page) => page.entries) ?? [];
+  return (
+    <li {...tree.attributes?.row}>
+      <button
+        type="button"
+        {...tree.attributes?.folder}
+        aria-expanded={open}
+        className="flex w-full min-w-0 items-center gap-1.5 rounded px-1 py-1 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
+        onClick={() => tree.toggle(path)}
+      >
+        <ChevronRightIcon
+          aria-hidden
+          className={cn("size-4 shrink-0 text-muted-foreground", open && "rotate-90")}
+        />
+        <FolderIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+        <span className="truncate">{name}</span>
+      </button>
+      {open && (
+        <div className="ml-3 border-l border-border pl-2">
+          {listing.isPending && (
+            <p className="py-1 text-sm text-muted-foreground">Loading {name}...</p>
+          )}
+          {listing.isError && (
+            <p role="alert" className="py-1 text-sm">
+              Could not load {name}.{" "}
+              <Button
+                variant="ghost"
+                size="sm"
+                {...tree.attributes?.retryFolder}
+                aria-label={`Retry loading ${name}`}
+                onClick={() =>
+                  void (listing.isFetchNextPageError ? listing.fetchNextPage() : listing.refetch())
+                }
+              >
+                Retry
+              </Button>
+            </p>
+          )}
+          <MemoryTreeLevel
+            folder={path}
+            entries={[...known, ...loaded]}
+            includeFolderEntry={showsOwnEntry(known, path)}
+            tree={tree}
+          />
+          {listing.hasNextPage && (
+            <Button
+              variant="ghost"
+              size="sm"
+              {...tree.attributes?.moreInFolder}
+              aria-label={`Load more in ${name}`}
+              disabled={listing.isFetching}
+              onClick={() => void listing.fetchNextPage()}
+            >
+              Load more
+            </Button>
+          )}
+        </div>
+      )}
+    </li>
+  );
+}
+
+/** Tells one mount's folder listings from another's, so each mount reads its folders afresh. */
+let memoryManagerMounts = 0;
 
 /** Browsing and mutations share state, while each scope owns its transport and copy. */
 export function MemoryManager({
@@ -133,6 +348,11 @@ export function MemoryManager({
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  const [mount] = useState(() => ++memoryManagerMounts);
+  const folderKey: QueryKey = [...baseKey, "page", "folder", mount];
+  // Re-render when a folder listing lands, so the rows counted as shown stay current.
+  useIsFetching({ queryKey: folderKey });
   const active = useRef(true);
   useEffect(() => {
     active.current = true;
@@ -180,20 +400,28 @@ export function MemoryManager({
     mutationFn: (path: string) => operations.read(path, new AbortController().signal),
   });
   useEffect(() => {
-    if (focusViewed && viewed && !editing) detailHeading.current?.focus();
-  }, [focusViewed, viewed, editing, page.isSuccess, settled]);
+    if (!viewed || editing) return;
+    if (focusViewed) detailHeading.current?.focus();
+    // Stacked on a narrow screen, the text shows below the list.
+    else detailHeading.current?.scrollIntoView({ block: "nearest" });
+  }, [focusViewed, viewed, editing]);
   const comparePaths = (left: MemoryEntry, right: MemoryEntry) =>
     left.path < right.path ? -1 : left.path > right.path ? 1 : 0;
   const entries = sortByPath
     ? [...(page.data?.entries ?? [])].sort(comparePaths)
     : (page.data?.entries ?? []);
-  const displayEntries = settled ? [...entries] : [];
-  if (viewed && selectedPath !== undefined && !entries.some((entry) => entry.path === viewed)) {
-    displayEntries.push({ path: viewed });
-  }
-  if (sortByPath) displayEntries.sort(comparePaths);
   const isSelected = (entry: MemoryEntry) => selected.get(entry.path) === (entry.entry_id ?? null);
-  const allOnPage = entries.length > 0 && entries.every(isSelected);
+  const rootFolder = prefix.replace(/\/+$/, "");
+  const shown = searching
+    ? entries
+    : shownEntries(rootFolder, entries, true, (path) =>
+        expanded.has(path)
+          ? (client
+              .getQueryData<InfiniteData<MemoryPage>>([...folderKey, path])
+              ?.pages.flatMap((loaded) => loaded.entries) ?? [])
+          : null,
+      );
+  const allShown = shown.length > 0 && shown.every(isSelected);
 
   function viewPath(path: string) {
     setViewed(path);
@@ -240,11 +468,11 @@ export function MemoryManager({
       setEditing(null);
     },
   });
-  function selectPage() {
+  function selectShown() {
     setSelected((previous) => {
       const next = new Map(previous);
-      for (const entry of entries) {
-        if (allOnPage) next.delete(entry.path);
+      for (const entry of shown) {
+        if (allShown) next.delete(entry.path);
         else next.set(entry.path, entry.entry_id ?? null);
       }
       return next;
@@ -283,8 +511,62 @@ export function MemoryManager({
     setConfirm(failed.length > 0 && keepDeleteDialogOnError);
     setBusy(false);
   }
+  const tree: MemoryTree = {
+    queryKey: folderKey,
+    list: operations.list,
+    expanded,
+    toggle: (path) =>
+      setExpanded((current) => {
+        const next = new Set(current);
+        if (!next.delete(path)) next.add(path);
+        return next;
+      }),
+    attributes,
+    renderEntry: (entry, name) => (
+      <li data-memory-row {...attributes?.row} className="flex items-start gap-2">
+        {canEdit && (
+          <Checkbox
+            {...attributes?.select}
+            aria-label={`Select ${entry.path}`}
+            className="mt-1.5"
+            checked={isSelected(entry)}
+            disabled={busy}
+            onCheckedChange={(checked) =>
+              setSelected((previous) => {
+                const next = new Map(previous);
+                if (checked === true) next.set(entry.path, entry.entry_id ?? null);
+                else next.delete(entry.path);
+                return next;
+              })
+            }
+          />
+        )}
+        <div className="min-w-0 flex-1">
+          <button
+            type="button"
+            {...attributes?.view}
+            aria-pressed={viewed === entry.path}
+            className={cn(
+              "flex w-full min-w-0 items-start gap-1.5 rounded px-1 py-1 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring",
+              viewed === entry.path && "bg-muted font-medium",
+            )}
+            onClick={() => {
+              if (viewed === entry.path) setViewed(null);
+              else viewPath(entry.path);
+            }}
+          >
+            <FileTextIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 break-all">{name}</span>
+          </button>
+          {entry.description && (
+            <p className="truncate pl-7 text-xs text-muted-foreground">{entry.description}</p>
+          )}
+        </div>
+      </li>
+    ),
+  };
   return (
-    <>
+    <div className="flex min-h-0 flex-1 flex-col">
       {slots?.before}
       <form
         className="mt-4 flex flex-wrap items-end gap-2"
@@ -323,177 +605,158 @@ export function MemoryManager({
           </Button>
         )}
       </form>
-      {(!settled || page.isPending) && <p className="mt-4 text-sm">Loading memories...</p>}
-      {settled && page.isError && (
-        <div className="mt-4 text-sm" role="alert">
-          Could not load memories.{" "}
-          <Button
-            variant="ghost"
-            size="sm"
-            {...control("retryList")}
-            onClick={() => void page.refetch()}
-          >
-            Retry
-          </Button>
-        </div>
-      )}
-      {((settled && page.data) || displayEntries.length > 0) && (
-        <div className="mt-4">
-          {settled && page.data && searching && !paginateSearch && (
-            <p className="mb-2 text-sm text-muted-foreground">Top matches</p>
-          )}
-          {settled && page.data && canEdit && (
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  {...control("selectPage")}
-                  checked={allOnPage}
-                  disabled={!entries.length || busy}
-                  onChange={selectPage}
-                />
-                Select all on this page
-              </label>
-              <span className="text-sm text-muted-foreground">
-                {selected.size} selected across pages
-              </span>
-              <Button
-                variant="destructive"
-                size="sm"
-                {...control("delete")}
-                disabled={!selected.size || busy}
-                onClick={() => setConfirm(true)}
-              >
-                Delete selected
-              </Button>
-            </div>
-          )}
-          {settled && page.data && entries.length === 0 && (
-            <p className="mt-3 text-sm text-muted-foreground">No memories on this page.</p>
-          )}
-          <div {...attributes?.entries} className="mt-3 divide-y divide-border">
-            {displayEntries.map((entry) => (
-              <div
-                key={entry.path}
-                data-memory-row
-                {...attributes?.row}
-                className="flex items-start gap-3 py-3"
-              >
-                {canEdit && (
-                  <Checkbox
-                    {...attributes?.select}
-                    aria-label={`Select ${entry.path}`}
-                    checked={isSelected(entry)}
-                    disabled={busy}
-                    onCheckedChange={(checked) =>
-                      setSelected((previous) => {
-                        const next = new Map(previous);
-                        if (checked === true) next.set(entry.path, entry.entry_id ?? null);
-                        else next.delete(entry.path);
-                        return next;
-                      })
-                    }
-                  />
-                )}
-                <div className="min-w-0 flex-1">
-                  {focusViewed ? (
-                    <h3
-                      ref={viewed === entry.path ? detailHeading : undefined}
-                      tabIndex={-1}
-                      className="break-all text-sm font-medium outline-none"
-                    >
-                      {entry.path}
-                    </h3>
-                  ) : (
-                    <p className="break-all text-sm font-medium">{entry.path}</p>
-                  )}
-                  {entry.description && (
-                    <p className="mt-1 break-words text-sm text-muted-foreground">
-                      {entry.description}
-                    </p>
-                  )}
-                  {viewed === entry.path && (
-                    <div className="mt-2 text-sm">
-                      {detail.isPending && <p>Loading memory...</p>}
-                      {detail.isError && (
-                        <p role="alert">
-                          Could not load memory.{" "}
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            {...control("retryDetail")}
-                            onClick={() => void detail.refetch()}
-                          >
-                            Retry
-                          </Button>
-                        </p>
-                      )}
-                      {detail.data && (
-                        <pre className="whitespace-pre-wrap break-words font-sans">
-                          {detail.data.content}
-                        </pre>
-                      )}
-                    </div>
-                  )}
-                </div>
+      <div className="@container mt-4 flex min-h-0 flex-1 flex-col">
+        <div className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto @2xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] @2xl:grid-rows-[minmax(0,1fr)] @2xl:overflow-hidden">
+          <div className="min-w-0 @2xl:overflow-y-auto">
+            {(!settled || page.isPending) && <p className="text-sm">Loading memories...</p>}
+            {settled && page.isError && (
+              <div className="text-sm" role="alert">
+                Could not load memories.{" "}
                 <Button
                   variant="ghost"
                   size="sm"
-                  {...attributes?.view}
-                  aria-label="View memory"
-                  aria-expanded={viewed === entry.path}
-                  onClick={() => {
-                    if (viewed === entry.path) setViewed(null);
-                    else viewPath(entry.path);
-                  }}
+                  {...control("retryList")}
+                  onClick={() => void page.refetch()}
                 >
-                  {viewed === entry.path ? "Hide" : "View"}
+                  Retry
                 </Button>
-                {canEdit && operations.save && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    aria-label={`Edit ${entry.path}`}
-                    disabled={busy}
-                    onClick={() => editEntry(entry.path)}
-                  >
-                    Edit
-                  </Button>
-                )}
               </div>
-            ))}
+            )}
+            {settled && page.data && (
+              <>
+                {searching && !paginateSearch && (
+                  <p className="mb-2 text-sm text-muted-foreground">Top matches</p>
+                )}
+                {canEdit && (
+                  <div className="flex flex-wrap items-center gap-3">
+                    <label className="flex items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        {...control("selectPage")}
+                        checked={allShown}
+                        disabled={!shown.length || busy}
+                        onChange={selectShown}
+                      />
+                      Select all shown
+                    </label>
+                    <span className="text-sm text-muted-foreground">
+                      {selected.size} selected across pages
+                    </span>
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      {...control("delete")}
+                      disabled={!selected.size || busy}
+                      onClick={() => setConfirm(true)}
+                    >
+                      Delete selected
+                    </Button>
+                  </div>
+                )}
+                {entries.length === 0 && (
+                  <p className="mt-3 text-sm text-muted-foreground">No memories on this page.</p>
+                )}
+                <div {...attributes?.entries} className="mt-3">
+                  {searching ? (
+                    <ul className="flex flex-col">
+                      {entries.map((entry) => (
+                        <Fragment key={entry.path}>{tree.renderEntry(entry, entry.path)}</Fragment>
+                      ))}
+                    </ul>
+                  ) : (
+                    <MemoryTreeLevel
+                      folder={rootFolder}
+                      entries={entries}
+                      includeFolderEntry
+                      tree={tree}
+                    />
+                  )}
+                </div>
+                {(!searching || paginateSearch) && (
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      {...control("previous")}
+                      disabled={pageIndex === 0 || busy}
+                      onClick={() => {
+                        setViewed(null);
+                        setPageIndex(pageIndex - 1);
+                      }}
+                    >
+                      Previous
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      {...control("next")}
+                      disabled={!page.data.next_page_token || busy}
+                      onClick={() => {
+                        setViewed(null);
+                        setTokens([...tokens.slice(0, pageIndex + 1), page.data.next_page_token]);
+                        setPageIndex(pageIndex + 1);
+                      }}
+                    >
+                      Next
+                    </Button>
+                  </div>
+                )}
+              </>
+            )}
           </div>
-          {settled && page.data && (!searching || paginateSearch) && (
-            <div className="mt-3 flex flex-wrap gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                {...control("previous")}
-                disabled={pageIndex === 0 || busy}
-                onClick={() => {
-                  setViewed(null);
-                  setPageIndex(pageIndex - 1);
-                }}
-              >
-                Previous
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                {...control("next")}
-                disabled={!page.data.next_page_token || busy}
-                onClick={() => {
-                  setViewed(null);
-                  setTokens([...tokens.slice(0, pageIndex + 1), page.data.next_page_token]);
-                  setPageIndex(pageIndex + 1);
-                }}
-              >
-                Next
-              </Button>
-            </div>
-          )}
+          <div className="min-w-0 @2xl:overflow-y-auto">
+            {viewed === null ? (
+              <p className="hidden text-sm text-muted-foreground @2xl:block">
+                Choose a memory to read it here.
+              </p>
+            ) : (
+              <>
+                <div className="flex items-start gap-2">
+                  <h3
+                    ref={detailHeading}
+                    tabIndex={-1}
+                    className="min-w-0 flex-1 break-all text-sm font-medium outline-none"
+                  >
+                    {viewed}
+                  </h3>
+                  {canEdit && operations.save && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      aria-label={`Edit ${viewed}`}
+                      disabled={busy}
+                      onClick={() => editEntry(viewed)}
+                    >
+                      Edit
+                    </Button>
+                  )}
+                </div>
+                <div className="mt-2 text-sm">
+                  {detail.isPending && <p>Loading memory...</p>}
+                  {detail.isError && (
+                    <p role="alert">
+                      Could not load memory.{" "}
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        {...control("retryDetail")}
+                        onClick={() => void detail.refetch()}
+                      >
+                        Retry
+                      </Button>
+                    </p>
+                  )}
+                  {detail.data && (
+                    <pre className="whitespace-pre-wrap break-words font-sans">
+                      {detail.data.content}
+                    </pre>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
         </div>
-      )}
+      </div>
       {message && (!confirm || !keepDeleteDialogOnError) && (
         <p role="status" className="mt-3 text-sm">
           {message}
@@ -647,6 +910,6 @@ export function MemoryManager({
           </form>
         </DialogContent>
       </Dialog>
-    </>
+    </div>
   );
 }

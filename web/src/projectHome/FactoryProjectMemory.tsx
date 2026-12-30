@@ -1,11 +1,10 @@
-import { useEffect, useRef } from "react";
-import { XIcon } from "lucide-react";
+import { useRef } from "react";
 import {
   MemoryManager,
   type MemoryOperations,
   type MemoryPage,
 } from "@/components/memory/MemoryManager";
-import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useViewerId } from "@/hooks/useViewerId";
 import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
 import {
@@ -69,54 +68,70 @@ function projectMemoryOperations(projectId: string): MemoryOperations {
   };
 }
 
+/** Project memory as a dialog over the board, with folders beside the entry being read. */
 export function FactoryProjectMemory({
   projectId,
   canEdit,
   selectedPath,
   onSelectPath,
-  focusOnOpen,
   onClose,
+  returnFocusTo,
 }: {
   projectId: string;
   canEdit: boolean;
   selectedPath: string | null;
   onSelectPath: (path: string | null) => void;
-  focusOnOpen: boolean;
   onClose: () => void;
+  /** The control that opened Memory, which takes focus back once it closes. */
+  returnFocusTo: () => HTMLElement | null | undefined;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
-  const focusHeading = useRef(focusOnOpen && selectedPath === null);
-  useEffect(() => {
-    if (focusHeading.current) heading.current?.focus();
-  }, []);
   const viewer = useViewerId();
   const server = getOmnigentServerIdentity() ?? `mount:${getOmnigentHostGeneration()}`;
   const scopeKey = [...factoryKeys.memory(projectId), server, viewer];
   return (
-    <section aria-label="Project memory" className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <header className="flex min-h-16 shrink-0 items-center gap-2 border-b px-4 py-3">
-        <h2 ref={heading} tabIndex={-1} className="mr-auto text-base font-medium outline-none">
-          Memory
-        </h2>
-        <Button size="icon-sm" variant="ghost" aria-label="Close memory" onClick={onClose}>
-          <XIcon className="size-4" />
-        </Button>
-      </header>
-      <div className="min-h-0 flex-1 overflow-y-auto p-4">
-        <MemoryManager
-          key={JSON.stringify(scopeKey)}
-          scopeKey={scopeKey}
-          operations={projectMemoryOperations(projectId)}
-          canEdit={canEdit}
-          selectedPath={selectedPath}
-          onSelectPath={onSelectPath}
-          focusViewed
-          sortByPath
-          paginateSearch
-          searchMaxLength={512}
-          keepDeleteDialogOnError
-        />
-      </div>
-    </section>
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogContent
+        aria-describedby={undefined}
+        className="flex h-[85dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-5xl"
+        // A reopened entry's heading takes focus first; otherwise the title does.
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          heading.current?.focus();
+        }}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          returnFocusTo()?.focus();
+        }}
+      >
+        <DialogHeader className="shrink-0 border-b px-6 py-4">
+          <DialogTitle asChild>
+            <h2 ref={heading} tabIndex={-1} className="outline-none">
+              Memory
+            </h2>
+          </DialogTitle>
+        </DialogHeader>
+        <div className="flex min-h-0 flex-1 flex-col px-6 pb-6">
+          <MemoryManager
+            key={JSON.stringify(scopeKey)}
+            scopeKey={scopeKey}
+            operations={projectMemoryOperations(projectId)}
+            canEdit={canEdit}
+            selectedPath={selectedPath}
+            onSelectPath={onSelectPath}
+            focusViewed
+            sortByPath
+            paginateSearch
+            searchMaxLength={512}
+            keepDeleteDialogOnError
+          />
+        </div>
+      </DialogContent>
+    </Dialog>
   );
 }

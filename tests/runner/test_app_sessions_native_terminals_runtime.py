@@ -67,6 +67,13 @@ from tests.runner.helpers import NullServerClient, make_test_terminal_instance
 _ROTATED_BRIDGE_ID = "5f1c0a9e7b2d4c36a8e4d1f0b9a72c15"
 
 
+@pytest.fixture(autouse=True)
+def _isolated_user_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep the developer's own Omnigent config and agy path out of launches."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("OMNIGENT_ANTIGRAVITY_PATH", raising=False)
+
+
 @pytest.mark.asyncio
 async def test_create_session_threads_cursor_bridge_dir_without_dead_guard_env(
     tmp_path: Path,
@@ -699,6 +706,9 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         # Known wrappers can differ; unknown versions retain the server's fallback.
         codex_cli_version = app_server_version
 
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
+            return []
+
         def __init__(self) -> None:
             """:returns: None."""
             self.env = {"OPENAI_API_KEY": "sk-test", "IGNORED": "nope"}
@@ -1269,6 +1279,9 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = None
 
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
+            return []
+
         def __init__(self) -> None:
             """:returns: None."""
             self.env = {"OPENAI_API_KEY": "sk-test"}
@@ -1577,6 +1590,9 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = None
 
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
+            return []
+
         def __init__(self) -> None:
             """:returns: None."""
             self.env = {"OPENAI_API_KEY": "sk-test"}
@@ -1824,6 +1840,9 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
 
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = None
+
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
+            return []
 
         def __init__(self) -> None:
             """:returns: None."""
@@ -2096,6 +2115,9 @@ async def test_auto_create_codex_terminal_fresh_launch_loads_relaunch_graph(
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = None
 
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
+            return []
+
         def __init__(self) -> None:
             """:returns: None."""
             self.env = {"OPENAI_API_KEY": "sk-test"}
@@ -2349,6 +2371,9 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
 
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = None
+
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
+            return []
 
         def __init__(self) -> None:
             """:returns: None."""
@@ -2750,6 +2775,7 @@ async def _run_antigravity_auto_create(
     from omnigent.harnesses.antigravity_native import bridge as bridge_mod
     from omnigent.runner import app as runner_app_mod
 
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
     monkeypatch.setattr(bridge_mod, "_BRIDGE_ROOT", tmp_path / "antigravity-native")
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
     monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path / "workspace"))
@@ -2979,6 +3005,27 @@ async def test_auto_create_antigravity_forwards_launch_args_to_agy_argv(
     # Bypass must come only from the pass-through args on this attended path.
     assert call["permission_mode"] is None
     assert call["headless"] is False
+
+
+@pytest.mark.asyncio
+async def test_auto_create_antigravity_runs_configured_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A web launch runs the host's ``harness.antigravity-native.command``."""
+    (tmp_path / "config.yaml").write_text(
+        "harness:\n  antigravity-native:\n    command: agy-wrapper\n", encoding="utf-8"
+    )
+    specs: list[Any] = []
+    await _run_antigravity_auto_create(
+        tmp_path,
+        monkeypatch,
+        session_id="a2b5f9222c7ac0f45ba2736b57b51f99",
+        snapshot={},
+        candidate_ports=[52550],
+        during_cold_start=specs.append,
+    )
+    assert [spec.command for spec in specs] == ["agy-wrapper"]
 
 
 @pytest.mark.asyncio
@@ -4732,6 +4779,9 @@ async def test_codex_discover_thread_and_forward_waits_while_terminal_alive(
         async def is_alive(self) -> bool:
             return True
 
+        def liveness_refused_seconds(self) -> float:
+            return 0.0
+
         async def read(
             self, scrollback: int = 0, *, join_wrapped: bool = False
         ) -> dict[str, object]:
@@ -4871,6 +4921,9 @@ async def test_codex_discover_thread_and_forward_records_a_sign_in_prompt_before
         async def is_alive(self) -> bool:
             return True
 
+        def liveness_refused_seconds(self) -> float:
+            return 0.0
+
         async def read(
             self, scrollback: int = 0, *, join_wrapped: bool = False
         ) -> dict[str, object]:
@@ -4934,6 +4987,9 @@ class _ScriptedCodexPane:
 
     async def is_alive(self) -> bool:
         return True
+
+    def liveness_refused_seconds(self) -> float:
+        return 0.0
 
     async def read(self, scrollback: int = 0, *, join_wrapped: bool = False) -> dict[str, object]:
         del scrollback, join_wrapped
@@ -5626,6 +5682,9 @@ async def test_auto_create_codex_terminal_default_pin_requires_a_fresh_catalog(
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = (0, 145, 0)
 
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
+            return []
+
         def __init__(self) -> None:
             """Initialize the fake app-server state."""
             self.env = {"OPENAI_API_KEY": "sk-test"}
@@ -5866,6 +5925,9 @@ async def test_auto_create_codex_terminal_accepts_gateway_spelled_override(
 
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = (0, 145, 0)
+
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
+            return []
 
         def __init__(self) -> None:
             """Initialize the fake app-server state."""

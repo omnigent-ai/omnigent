@@ -15,6 +15,14 @@
   syntax: "*";
   inherits: false;
 }
+@property --app-sidebar-width {
+  syntax: "*";
+  inherits: false;
+}
+@property --omnigent-sidebar-width {
+  syntax: "*";
+  inherits: false;
+}
 
 /* Streamdown ships utility classes pre-compiled in its dist; this @source
  * pragma tells Tailwind v4 to scan those files so the classes survive the
@@ -177,7 +185,7 @@
 
 /* Keep these non-inline: `@theme inline` bakes values into utilities and
  * bypasses the runtime typography mapping. Unitless line heights scale with
- * font size: 1.6 for interface and message text, and 1.3 for captions. */
+ * font size: 1.45 for interface and message text, and 1.3 for captions. */
 @theme {
   /* Mobile layout up to an iPad Air in landscape (1180px); the variants above and
    * MOBILE_BREAKPOINT_PX repeat it. px, not rem: a media query's rem follows the
@@ -186,7 +194,7 @@
   /* App-default interface/body text — every control, label, and menu item. */
   --font-weight-normal: 450;
   --text-ui: 1rem;
-  --text-ui--line-height: 1.6;
+  --text-ui--line-height: 1.45;
   --text-message: var(--text-ui);
   --text-message--line-height: var(--text-ui--line-height);
   /* Captions, descriptions, and sub/group titles stay 1px below body text
@@ -522,11 +530,11 @@
   )[data-active="true"],
 .composer-agent-menu[data-input-method="pointer"]:not([data-initial-selection="true"])
   :is(
-    [role^="menuitem"]:not(.composer-agent-select, .composer-agent-edit),
+    [role^="menuitem"]:not(.composer-agent-select, .composer-agent-edit, .composer-effort-stop),
     .composer-agent-row
   ):not([data-disabled]):hover,
 .composer-agent-menu[data-input-method="keyboard"]
-  [role^="menuitem"]:not(.composer-agent-select, .composer-agent-edit):focus,
+  [role^="menuitem"]:not(.composer-agent-select, .composer-agent-edit, .composer-effort-stop):focus,
 .composer-agent-menu[data-input-method="keyboard"] .composer-agent-row:focus-within,
 .composer-agent-menu
   [role="menuitem"][aria-haspopup="menu"][data-state="open"]:not(
@@ -560,6 +568,55 @@
 
 .composer-agent-config-menu :is([role="menuitem"], [role="menuitemcheckbox"]) {
   min-height: 28px;
+}
+
+/* Allocate the remaining menu height to the model catalog on desktop and mobile. */
+.composer-agent-menu:has([data-model-list]) {
+  display: flex;
+  flex-direction: column;
+}
+
+.composer-agent-menu:has([data-model-list])
+  :is([role="separator"], [data-harness-menu-section-label]),
+.composer-agent-menu:has([data-model-list]) > [role^="menuitem"] {
+  flex-shrink: 0;
+}
+
+/* Keep at least one model reachable when a harness adds extra configuration sections. */
+.composer-agent-menu [data-model-section]:has(> [data-model-list]:not(:empty)) {
+  min-height: 3.75rem;
+}
+.composer-agent-menu [data-model-section]:has(> [data-model-list]):has(input) {
+  min-height: 6.5rem;
+}
+
+.composer-agent-menu .composer-effort-slider .composer-effort-stop {
+  display: grid;
+  width: 1.25rem;
+  height: 1.75rem;
+  min-height: 0;
+  place-items: center;
+  padding: 0;
+  background: transparent;
+  @variant max-md {
+    /* Grow the hit area equally on both sides so each dot stays aligned with the thumb. */
+    margin-inline: calc((1.25rem - 44px) / 2);
+  }
+}
+.composer-effort-stop [data-slot="dropdown-menu-checkbox-item-indicator"] {
+  display: none;
+}
+.composer-agent-menu[data-input-method="keyboard"]
+  .composer-effort-slider
+  :is(.composer-effort-stop, [role="slider"]):focus {
+  outline: 2px solid var(--foreground);
+  outline-offset: 2px;
+}
+.composer-effort-slider > span:has(> [role="slider"]) {
+  pointer-events: none;
+}
+.composer-effort-slider:has([role="slider"][data-disabled]) {
+  opacity: 0.6;
 }
 
 /* Density rules above are unlayered, so opted-in app targets need the same cascade priority. */
@@ -1262,12 +1319,6 @@ html:not(.dark) .conversations-sidebar:not(.is-peek) {
   }
 }
 
-/* Snap target for the "Worked for" fold row (scrollIntoView block:"start").
- * Keep it below the overlaid glass header after programmatic navigation. */
-.turn-fold-row {
-  scroll-margin-top: 88px;
-}
-
 /* Turn rail's edges dissolve so it's clear the ticks scroll past both ends.
  * Short symmetric ramps since the ticks are small and evenly spaced. The ramp
  * width comes from --turn-rail-fade, set inline from TurnRail's FADE constant
@@ -1410,6 +1461,13 @@ aside[aria-label="Workspace"][data-maximized] {
   }
 }
 
+/* Radix animates only the content, leaving the sibling glass visible on its own. */
+[data-radix-popper-content-wrapper] > .mobile-menu-glass[data-state] {
+  @variant max-md {
+    animation: none;
+  }
+}
+
 .mobile-menu-glass [data-slot="command"] {
   @variant max-md {
     background: transparent;
@@ -1529,6 +1587,7 @@ html[data-electron-mac] .electron-sidebar-header-actions {
 /* Keep Collapse beside the traffic lights while the sidebar is open, and dock
  * the Back/Forward pair at its right edge. */
 html[data-electron-mac] .app-shell[data-sidebar-open] .electron-sidebar-header-actions {
+  --app-sidebar-width: inherit;
   right: calc(100% - var(--app-sidebar-width) + 0.75rem);
 }
 html[data-electron-mac]
@@ -1774,10 +1833,6 @@ html[data-electron-mac] .breadcrumb-folder {
       black calc(100% - 32px),
       transparent 100%
     );
-  }
-
-  [data-ios-native] .turn-fold-row {
-    scroll-margin-top: calc(88px + var(--omnigent-inset-top));
   }
 
   /* Android: the floating server-switcher pill sits at the top. Start the
@@ -2113,7 +2168,8 @@ body {
 /* The virtualized transcript holds its own read position across history
  * prepends, row re-measures and changes above the list (Transcript.tsx), so
  * native anchoring would double-count each of them. */
-[data-virtualized-transcript] {
+[data-virtualized-transcript],
+[data-expanding-trace] {
   overflow-anchor: none;
 }
 
@@ -2143,9 +2199,39 @@ body {
   font-size: 1em;
 }
 
-/* Keep Streamdown's actions aligned with our header overlays; sticky controls
- * otherwise drift into the block body when the transcript scrolls. */
-.chat-code-block > [data-streamdown="code-block"] > .sticky,
+/* The header and code share one frame. The body's top border divides them. */
+.chat-code-block > [data-streamdown="code-block"] {
+  @apply gap-1 overflow-clip px-0 pt-1 pb-0;
+}
+
+.chat-code-block > [data-streamdown="code-block"] > [data-streamdown="code-block-header"] {
+  @apply mx-2;
+}
+
+.chat-code-block > [data-streamdown="code-block"] > [data-streamdown="code-block-body"] {
+  @apply rounded-none border-x-0 border-b-0 px-0;
+}
+
+/* Streamdown puts each line number in ::before. Table layout sizes one shared
+ * column to the widest number and wraps the syntax tokens in the next cell. */
+.chat-code-block [data-streamdown="code-block-body"] pre > code {
+  display: table;
+  width: 100%;
+}
+
+.chat-code-block [data-streamdown="code-block-body"] pre > code > span {
+  display: table-row;
+}
+
+.chat-code-block [data-streamdown="code-block-body"] pre > code > span::before {
+  display: table-cell;
+  width: 0;
+  padding-inline: 0.5rem 1rem;
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+/* Keep Streamdown's diagram actions aligned with the fullscreen control. */
 .chat-mermaid > [data-streamdown="mermaid-block"] > .sticky {
   position: static;
 }
@@ -2161,14 +2247,6 @@ body {
 .chat-code-wrap > [data-streamdown="code-block"] > [data-streamdown="code-block-body"] code {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-/* Hang-indent wrapped continuation lines past the line-number gutter so they
- * align with the code, not under the numbers. Gutter = before:w-6 (1.5rem) +
- * before:mr-4 (1rem) = 2.5rem; the negative text-indent pulls the first line
- * (and its ::before number) back to the left edge. */
-.chat-code-wrap > [data-streamdown="code-block"] > [data-streamdown="code-block-body"] code > span {
-  padding-left: 2.5rem;
-  text-indent: -2.5rem;
 }
 
 /* Reserve the 1.5rem fullscreen button plus Streamdown's 0.5rem action gap.
@@ -2304,6 +2382,13 @@ body {
       --chat-prose-width: 120ch;
     }
   }
+}
+
+/* Open export menus toward the table so a chat fold cannot clip them below the footer. */
+.chat-table-actions button + .absolute {
+  top: auto;
+  bottom: 100%;
+  margin-block: 0 0.25rem;
 }
 
 /* Wide tables break out of the reading column, Pageless-style: a table grows
@@ -3250,13 +3335,6 @@ body {
 .turn-fold-content[data-state="open"] {
   animation: turn-fold-expand 200ms cubic-bezier(0.4, 0, 0.2, 1);
 }
-/* User-click expands open at full height in one frame: the animation
-   starts at height 0, so the snap-to-top that accompanies a user expand
-   would clamp against a scroller that has no room yet, then lose the
-   200ms growth to the stick-to-bottom pin / scroll anchoring. */
-.turn-fold-content-instant[data-state="open"] {
-  animation: none;
-}
 .turn-fold-content[data-state="closed"] {
   animation: turn-fold-collapse 200ms cubic-bezier(0.4, 0, 0.2, 1);
 }
@@ -3264,6 +3342,15 @@ body {
   .turn-fold-content[data-state="open"],
   .turn-fold-content[data-state="closed"] {
     animation: none;
+  }
+}
+
+/* A newly delivered final answer reserves its space while the worked heading settles. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-answer-waiting],
+  [data-role="assistant"]:has([data-answer-waiting], [data-answer-streaming])
+    [data-assistant-actions] {
+    visibility: hidden;
   }
 }
 
