@@ -505,6 +505,97 @@ async def test_unimplemented_apply_preserves_possible_mutation(scenario, monkeyp
     assert len(pod.service_calls) == len(pod.lookups) == 1
 
 
+@pytest.mark.parametrize("action", ["apply", "inspect"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "raise_unimplemented",
+        "raise_version",
+        "stream_unimplemented",
+        "stream_version",
+        "reply_version",
+        "echo_version",
+    ],
+)
+async def test_post_dispatch_protocol_failures_preserve_apply_uncertainty(scenario, action, fault):
+    command = scenario.request
+    if action == "inspect":
+        await scenario.launch.receive(scenario.target, command)
+        command = command.model_copy(update={"action": action, "attempt_id": "inspect"})
+    calls = []
+    failure = UnsupportedNetworkChangeVersion if fault.endswith("version") else NotImplementedError
+
+    class InterruptedReply(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"version":2,'
+            raise failure("Reply interrupted after dispatch")
+
+    async def service(request):
+        calls.append(request)
+        delivered = NetworkChangeRequest.model_validate_json(request.content)
+        reply = await scenario.launch.receive(scenario.target, delivered)
+        assert reply.outcome == "observed" and scenario.owner.applications == 1
+        if fault.startswith("raise_"):
+            raise failure("Reply unavailable after dispatch")
+        if fault.startswith("stream_"):
+            return httpx.Response(200, stream=InterruptedReply())
+        payload = json.loads(reply.model_dump_json())
+        envelope = payload if fault == "reply_version" else payload["request"]
+        envelope["version"] = 3
+        return httpx.Response(200, json=payload)
+
+    async with HttpNetworkChanges(
+        token=TOKEN,
+        transport=httpx.MockTransport(service),
+        clock=lambda: scenario.clock.now,
+        clock_guarantee=scenario.clock.project_guarantee,
+    ) as client:
+        reply = await client.send(command)
+    assert reply.outcome == ("unconfirmed" if action == "apply" else "unsupported")
+    assert reply.request == command and reply.evidence is None
+    assert not confirmed(scenario, reply, command)
+    assert len(calls) == scenario.owner.applications == 1
+    assert scenario.owner.inspections == (action == "inspect")
+
+
+@pytest.mark.parametrize("action", ["apply", "inspect"])
+@pytest.mark.parametrize("envelope", ["reply", "echo"])
+async def test_in_process_unknown_reply_version_preserves_apply_uncertainty(
+    scenario, monkeypatch, action, envelope
+):
+    command = scenario.request
+    if action == "inspect":
+        await scenario.launch.receive(scenario.target, command)
+        command = command.model_copy(update={"action": action, "attempt_id": "inspect"})
+    callback_name = "receive" if action == "apply" else "inspect_sandbox_network_change"
+    callback = getattr(scenario.owner, callback_name)
+
+    async def unknown_version(request):
+        reply = await callback(request)
+        if envelope == "reply":
+            return reply.model_copy(update={"version": 3})
+        return reply.model_copy(update={"request": request.model_copy(update={"version": 3})})
+
+    monkeypatch.setattr(scenario.owner, callback_name, unknown_version)
+    reply = await scenario.launch.receive(scenario.target, command)
+    assert reply.outcome == ("unconfirmed" if action == "apply" else "unsupported")
+    assert reply.evidence is None and not confirmed(scenario, reply, command)
+    assert scenario.owner.applications == 1
+    assert scenario.owner.inspections == (action == "inspect")
+
+
+@pytest.mark.parametrize("action", ["apply", "inspect"])
+async def test_preflight_nonimplementation_stays_unsupported(scenario, monkeypatch, action):
+    def unsupported_timing(request):
+        raise NotImplementedError("Preflight unavailable before mutation")
+
+    monkeypatch.setattr(scenario.owner, "timing_for", unsupported_timing)
+    command = scenario.request.model_copy(update={"action": action})
+    reply = await FixturePod(scenario).deliver(command)
+    assert reply.outcome == "unsupported" and reply.evidence is None
+    assert scenario.owner.applications == scenario.owner.inspections == 0
+
+
 @pytest.mark.parametrize(
     "workspace,tunnel_workspace,expected",
     [(0, None, "observed"), (7, None, "rejected"), (0, 7, "rejected")],
@@ -630,14 +721,20 @@ async def test_malformed_interval_is_never_confirmed(scenario, fault):
         assert (await client.send(scenario.request)).outcome == "unconfirmed"
 
 
-async def test_scalar_version_request_and_reply_are_explicitly_unsupported(scenario):
+@pytest.mark.parametrize("action", ["apply", "inspect"])
+async def test_scalar_version_refusal_depends_on_dispatch_phase(scenario, action):
     pod = FixturePod(scenario)
     request = json.loads(scenario.request.model_dump_json())
     request["version"] = 1
+    request["action"] = action
     with pytest.raises(UnsupportedNetworkChangeVersion):
         await pod.receiver.receive(scenario.context, HEADERS, json.dumps(request).encode())
     assert not pod.lookups and pod.connection.outbound_queue.empty()
     reply = await scenario.launch.receive(scenario.target, scenario.request)
+    command = scenario.request
+    if action == "inspect":
+        command = command.model_copy(update={"action": action, "attempt_id": "inspect"})
+        reply = await scenario.launch.receive(scenario.target, command)
     body = json.loads(reply.model_dump_json())
     body["version"] = body["request"]["version"] = 1
     body["evidence"].pop("observed_earliest")
@@ -649,16 +746,23 @@ async def test_scalar_version_request_and_reply_are_explicitly_unsupported(scena
         clock=lambda: scenario.clock.now,
         clock_guarantee=scenario.clock.project_guarantee,
     ) as client:
-        assert (await client.send(scenario.request)).outcome == "unsupported"
+        result = await client.send(command)
+    assert result.outcome == ("unconfirmed" if action == "apply" else "unsupported")
+    assert result.evidence is None and not confirmed(scenario, result, command)
+    assert scenario.owner.applications == 1
 
 
-@pytest.mark.parametrize("fault", ["unknown", "negative", "bool", "expired", "reversed"])
-async def test_invalid_clock_guarantee_refuses_before_dispatch(scenario, fault):
+@pytest.mark.parametrize(
+    "fault", ["unknown", "missing_bound", "negative", "bool", "float", "expired", "reversed"]
+)
+async def test_invalid_clock_guarantee_refuses_before_dispatch(scenario, monkeypatch, fault):
     guarantee = scenario.clock.project_guarantee
     guarantee = {
         "unknown": None,
+        "missing_bound": replace(guarantee, error_us=None),
         "negative": replace(guarantee, error_us=-1),
         "bool": replace(guarantee, error_us=True),
+        "float": replace(guarantee, error_us=1.5),
         "expired": replace(guarantee, valid_until_us=utc_us(scenario.clock.now) - 1),
         "reversed": replace(guarantee, valid_from_us=guarantee.valid_until_us + 1),
     }[fault]
@@ -676,7 +780,29 @@ async def test_invalid_clock_guarantee_refuses_before_dispatch(scenario, fault):
     assert (
         await launch.receive(scenario.target, scenario.request)
     ).outcome == "clock_bound_unavailable"
+    timing = replace(scenario.owner.timing_for(scenario.request), project_clock=guarantee)
+    monkeypatch.setattr(scenario.owner, "timing_for", lambda request: timing)
+    assert (await scenario.launch.receive(scenario.target, scenario.request)).outcome == "rejected"
     assert not calls and scenario.owner.applications == 0
+
+
+@pytest.mark.parametrize("shortfall_us,expected", [(700_000, "observed"), (800_002, "rejected")])
+async def test_launch_tolerance_uses_both_distinct_clock_bounds(
+    scenario, monkeypatch, shortfall_us, expected
+):
+    configure_clocks(scenario, host_us=100_000, project_us=300_000)
+    expiry_us = utc_us(scenario.request.intent.expires_at) - shortfall_us
+    timing = replace(
+        scenario.owner.timing_for(scenario.request), expiry_earliest_ns=expiry_us * 1000
+    )
+    monkeypatch.setattr(scenario.owner, "timing_for", lambda request: timing)
+    reply = await FixturePod(scenario).deliver(scenario.request)
+    assert reply.outcome == expected
+    assert scenario.owner.applications == (expected == "observed")
+    if expected == "observed":
+        assert utc_us(reply.evidence.accepted.expires_at) == expiry_us
+    else:
+        assert reply.evidence is None
 
 
 @pytest.mark.parametrize(
@@ -923,6 +1049,42 @@ async def test_repeated_earlier_nonce_cannot_answer_new_calls(scenario, action):
             assert (await client.send(request)).outcome == "unconfirmed"
             assert request.intent.operation_id == old_request.intent.operation_id
     assert len(calls) == 2 and scenario.owner.applications == 1
+
+
+@pytest.mark.parametrize("action", ["apply", "inspect"])
+async def test_pending_operation_change_refuses_reply_with_matching_attempt(scenario, action):
+    previous = scenario.request
+    old = await FixturePod(scenario).deliver(previous)
+    if action == "inspect":
+        previous = previous.model_copy(update={"action": action, "attempt_id": "inspection"})
+        old = await FixturePod(scenario).deliver(previous)
+    assert confirmed(scenario, old, previous)
+    current = replace(previous.intent, operation_id="replacement")
+    command = previous.model_copy(update={"intent": current})
+    assert old.request.attempt_id == command.attempt_id and old.request.action == command.action
+    assert not confirms_network_change(
+        current,
+        command,
+        old,
+        not_before=scenario.clock.now,
+        now=scenario.clock.now,
+        clock_guarantee=scenario.clock.project_guarantee,
+    )
+    calls = []
+
+    def old_response(request):
+        calls.append(request)
+        return httpx.Response(200, content=old.model_dump_json())
+
+    async with HttpNetworkChanges(
+        token=TOKEN,
+        transport=httpx.MockTransport(old_response),
+        clock=lambda: scenario.clock.now,
+        clock_guarantee=scenario.clock.project_guarantee,
+    ) as client:
+        reply = await client.send(command)
+    assert reply.outcome == "unconfirmed" and reply.evidence is None
+    assert len(calls) == scenario.owner.applications == 1
 
 
 async def test_plane_all_uses_same_interval_receiver_without_service_request(scenario):
@@ -1191,6 +1353,7 @@ async def test_cancellation_after_application_never_acknowledges_or_retries(scen
         403,
         422,
         404,
+        405,
         501,
         "unimplemented",
         "lost",
@@ -1220,7 +1383,7 @@ async def test_old_or_ambiguous_service_is_single_attempt(scenario, fault):
         clock_guarantee=scenario.clock.project_guarantee,
     ) as client:
         reply = await client.send(scenario.request)
-    expected = "unsupported" if fault in (404, 501, "unimplemented") else "unconfirmed"
+    expected = "unsupported" if fault in (404, 405, 501) else "unconfirmed"
     if fault in (401, 403, 422):
         expected = "rejected"
     assert reply.outcome == expected

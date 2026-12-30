@@ -277,7 +277,7 @@ def _checked_reply(
     clock_guarantee: TrustedClockGuarantee | None,
 ) -> NetworkChangeReply:
     if reply.version != 2 or reply.request.version != 2:
-        return _reply(request, "unsupported")
+        return _reply(request, "unsupported" if request.action == "inspect" else "unconfirmed")
     if reply.request != request:
         return _reply(request, "unconfirmed")
     evidence = reply.evidence
@@ -391,7 +391,7 @@ async def _send_once(
                     return _reply(request, "unconfirmed")
                 return _checked_reply(request, reply, not_before, now, clock_guarantee)
     except (NotImplementedError, UnsupportedNetworkChangeVersion):
-        return _reply(request, "unsupported")
+        return _reply(request, "unsupported" if request.action == "inspect" else "unconfirmed")
     except (httpx.RequestError, TimeoutError, ConnectionError, ValueError):
         return _reply(request, "unconfirmed")
 

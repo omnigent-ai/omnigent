@@ -43,7 +43,10 @@ launch receiver. Its owner must bind the exact provider capability and local
 generation, deduplicate operation IDs atomically for the entire grant lifetime,
 reject conflicting reuse and retain bounded history without eviction. State
 belongs at that shared launch owner, never in a session pod. The owner must
-preserve the earlier of the original deadline and provider limit across retries,
+serialize the exact expected-version CAS with deduplication and retirement
+across pods. Retain at most 32 approvals plus one reserved withdrawal, without
+evicting history to regain capacity, and fence approvals after withdrawal.
+Preserve the earlier of the original deadline and provider limit across retries,
 refuse elapsed deadlines and retire before replacement. This slice supplies a
 Protocol and contract fixtures, not another local provider adapter.
 
@@ -91,10 +94,10 @@ or the host guarantee's validity. The shortfall from approval to conservative
 earliest expiry uses the shared `grant_operations._clock_tolerance` rule. That
 helper owns the validated bound calculation and absolute two-second cap;
 invalid or unavailable tolerance, including `None`, refuses before dispatch.
-Its current main implementation returns `min(2_000_000,
-2 * (host_error_us + project_error_us))`. The approved shared refinement allows
-one microsecond of total representation loss inside that same absolute cap.
-It requires no further transport or wire change when merged at that entry point.
+The base helper returns `min(2_000_000, 2 * (host_error_us + project_error_us))`.
+Its representation-loss refinement permits at most one additional microsecond
+in total, inside that same absolute cap. Both use the shared entry point;
+the transport adds no allowance and needs no further code or wire change.
 Beyond the shared tolerance, reject before local dispatch. Already applied narrower remote
 evidence can still be inspected for withdrawal, without effective confirmation.
 Duplicates retain their original deadline. Return the conservative expiry in
@@ -134,9 +137,18 @@ preflight nonimplementation and an unimplemented inspection stay unsupported.
 There are no automatic retries, redirects, rerouting, local-host fallbacks or
 saved callers. Cancellation propagates without an acknowledgement; tunnel
 cancellation is best effort and cannot prove non-delivery. Lost, late, stale,
-malformed, replaced or uncertain replies remain unconfirmed. Old service 404,
-405, 501/UNIMPLEMENTED and missing runner/provider capabilities are unsupported,
-distinct from rejection. No mixed-fleet rollout depends on new peer support.
+malformed, replaced or uncertain apply replies remain unconfirmed. Explicit
+HTTP 404/405/501 responses mean unsupported service by this protocol: a missing
+route, disallowed method or unimplemented handler must refuse before mutation.
+Ingress must uphold that promise; an ambiguous gateway response cannot stand in
+for a pre-dispatch refusal. Missing runner/provider capabilities and preflight
+nonimplementation likewise remain unsupported, distinct from rejection.
+An exception after sending, including `NotImplementedError` or
+`UnsupportedNetworkChangeVersion`, does not prove that apply was refused.
+Those failures, including mid-stream exceptions and a 200 response with an old
+or unknown reply/echo version, leave apply unconfirmed with no evidence.
+Inspection reports unsupported for those protocol/nonimplementation failures;
+it never falls back to apply. No mixed-fleet rollout depends on new peer support.
 JSON decoder recursion failures are normalized to `ValueError`: malformed
 ingress fails before lookup or dispatch, and a malformed reply remains
 unconfirmed without an additional request or mutation.
@@ -165,8 +177,13 @@ Unsafe-timing rows start with an accepted baseline, then change only the named
 guard. Shortfall refusals exceed the sub-cap tolerance by two microseconds or
 the absolute two-second ceiling by one microsecond, so they remain meaningful
 with either shared-helper merge order. Upper-deadline overruns still refuse.
-Replayed replies and changed current intent share one scenario, while
-conservative expiry and short observed evidence retain dedicated coverage.
+Distinct nonzero host/project bounds also admit a shortfall requiring both
+bounds and refuse excess shortening; reusing either bound cannot pass both
+rows. Invalid host, project and retained project guarantees refuse before apply.
+Pending-operation changes retain the matching attempt/action to test intent
+matching independently of nonce replay. Replayed replies and stale requests
+retain separate checks, while conservative expiry and short observed evidence
+retain dedicated coverage.
 Schema, clock, action, capability and old-peer refusal matrices remain explicit
 because their distinct ingress and evidence boundaries must fail closed. The
 fixture's provider-policy examples are not counted as production-policy proof.
@@ -275,9 +292,12 @@ the target to host/session IDs or discard HTTP rules or named TCP restrictions.
 Map an authenticated old-version request refusal to unsupported/UNIMPLEMENTED;
 the unmounted receiver raises `UnsupportedNetworkChangeVersion`. Authentication
 failure raises `PermissionError`; oversized or malformed ingress raises
-`ValueError`/validation errors. The client maps HTTP 404/405/501 or UNIMPLEMENTED
-to `unsupported`, 401/403/422 to `rejected`, and other statuses, oversized or
-malformed replies, transport errors and timeouts to `unconfirmed`. Cancellation
+`ValueError`/validation errors. The client maps explicit HTTP 404/405/501
+pre-dispatch refusals to `unsupported` and 401/403/422 to `rejected`. Other
+statuses, oversized or malformed replies, transport errors and timeouts stay
+`unconfirmed`. A post-send nonimplementation/version exception or unsupported
+reply version is `unconfirmed` for apply and `unsupported` for inspect; it is
+not a positive pre-dispatch UNIMPLEMENTED refusal. Cancellation
 propagates without acknowledgement. A failure before apply dispatch can be
 rejected; after possible mutation, lost clock trust or inconsistent evidence
 stays unconfirmed. No error implies permission was removed in an earlier call.
