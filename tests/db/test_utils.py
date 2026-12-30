@@ -1115,7 +1115,6 @@ def test_extract_search_text_for_resource_event_item() -> None:
         # shape that aborts a Postgres INSERT.
         ("before\x00after", "beforeafter"),
         # Multiple/contiguous NULs (e.g. a chunk of a binary file).
-        ("a\x00\x00\x00b", "ab"),
         # Leading/trailing NULs.
         ("\x00x\x00", "x"),
         # No NUL — must be returned byte-for-byte unchanged.

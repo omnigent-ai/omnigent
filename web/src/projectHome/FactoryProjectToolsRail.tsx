@@ -33,18 +33,33 @@ import { resolvedSharedProjectId, sharedProjectLookupOptions } from "./useFactor
  * The tools in tab order. A tool marked unavailable keeps its entry but leaves the rail; a board
  * can also make a tool unavailable at runtime (see `unavailableTools`).
  * Files never shares the board with a ticket, so it takes Escape first; Team and Automations sit
- * beside a ticket and leave Escape to it.
+ * beside a ticket and leave Escape to it. A `dialog` tool opens over the board instead of beside it.
  */
 export const FACTORY_PROJECT_TOOLS = [
-  { id: "files", label: "Files", Icon: FolderIcon, available: true, ownsEscape: true },
-  { id: "team", label: "Team", Icon: UsersIcon, available: true, ownsEscape: false },
-  { id: "memory", label: "Memory", Icon: BrainIcon, available: true, ownsEscape: false },
+  {
+    id: "files",
+    label: "Files",
+    Icon: FolderIcon,
+    available: true,
+    ownsEscape: true,
+    dialog: false,
+  },
+  { id: "team", label: "Team", Icon: UsersIcon, available: true, ownsEscape: false, dialog: false },
+  {
+    id: "memory",
+    label: "Memory",
+    Icon: BrainIcon,
+    available: true,
+    ownsEscape: false,
+    dialog: true,
+  },
   {
     id: "automations",
     label: "Automations",
     Icon: ClockIcon,
     available: true,
     ownsEscape: false,
+    dialog: false,
   },
 ] as const;
 export type FactoryProjectToolId = (typeof FACTORY_PROJECT_TOOLS)[number]["id"];
@@ -82,6 +97,11 @@ const KEY_STEPS: Partial<Record<string, -1 | 1>> = {
   ArrowDown: 1,
   ArrowRight: 1,
 };
+
+/** Whether a tool opens as a dialog, which leaves the board's layout as it is. */
+export function isDialogProjectTool(tool: FactoryProjectToolId | null): boolean {
+  return FACTORY_PROJECT_TOOLS.some((entry) => entry.id === tool && entry.dialog);
+}
 
 /**
  * The available tool a `tool` parameter names, not counting `unavailableTools`; anything else
@@ -147,10 +167,10 @@ export function FactoryProjectToolsRail({
     search.get(PROJECT_ID_PARAM) ??
     projects.data?.find((project) => project.name === projectName)?.id ??
     resolvedSharedProjectId(shared);
-  // Wider screens open the Lead from here, so the board view reads the roster; phones use
-  // the header's button instead.
+  // Wider screens open the Lead from here, so every view reads the roster; phones use the
+  // header's button instead.
   const leadToggle = useProjectLeadToggle(projectId ?? "", {
-    enabled: Boolean(projectId) && !phone && !search.has("tab"),
+    enabled: Boolean(projectId) && !phone,
     onOpen: onLeadOpen,
   });
   const { lead } = leadToggle;
@@ -169,12 +189,13 @@ export function FactoryProjectToolsRail({
     (tool) => tool.available && !unavailableTools.has(tool.id),
   );
   const activeTool = tools.find((tool) => tool.id === selectedTool);
+  const panelTool = activeTool?.dialog ? undefined : activeTool;
   // The roving tab stop follows focus; until a tab is focused, it's the open tool's tab.
   const [focusedTab, setFocusedTab] = useState<number | null>(null);
   const selectedIndex = tools.findIndex((tool) => tool.id === selectedTool);
   const tabStop = focusedTab ?? Math.max(0, selectedIndex);
   const resize = useResizablePanel(
-    selectedTool !== null && !phone,
+    panelTool !== undefined && !phone,
     40,
     FACTORY_PROJECT_TOOL_MIN_WIDTH_PX,
     "factoryProjectToolPanelWidthPx",
@@ -211,7 +232,7 @@ export function FactoryProjectToolsRail({
     <div
       ref={tabsRef}
       // Collapsed, the tabs carry the sidebar's left edge; an open panel carries it otherwise.
-      className={cn("flex shrink-0 flex-col items-center gap-1 p-2", !activeTool && "border-l")}
+      className={cn("flex shrink-0 flex-col items-center gap-1 p-2", !panelTool && "border-l")}
       style={{ width: TABS_WIDTH, marginTop: TOOLS_RISE }}
     >
       {leadSessionId && (
@@ -268,7 +289,7 @@ export function FactoryProjectToolsRail({
                   role="tab"
                   aria-label={name}
                   aria-selected={selected}
-                  aria-controls={selected ? panelId : undefined}
+                  aria-controls={selected && !tool.dialog ? panelId : undefined}
                   tabIndex={index === tabStop ? 0 : -1}
                   className={cn(
                     "relative flex size-9 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
@@ -290,12 +311,12 @@ export function FactoryProjectToolsRail({
     </div>
   );
 
-  const panel = activeTool && (
+  const panel = panelTool && (
     <section
       id={panelId}
       role="tabpanel"
-      aria-label={activeTool.label}
-      data-escape-owner={activeTool.ownsEscape || coversTicket ? "" : undefined}
+      aria-label={panelTool.label}
+      data-escape-owner={panelTool.ownsEscape || coversTicket ? "" : undefined}
       className={cn(
         "flex min-h-0 min-w-0 flex-col bg-background",
         phone ? "fixed inset-0 z-50" : "relative shrink-0 border-l",
@@ -315,7 +336,7 @@ export function FactoryProjectToolsRail({
           className="absolute inset-y-0 -left-1 z-20 w-2 touch-none cursor-col-resize rounded hover:bg-primary/15 focus-visible:bg-primary/15 focus-visible:outline-2 focus-visible:outline-ring"
         />
       )}
-      {renderTool(activeTool.id)}
+      {renderTool(panelTool.id)}
     </section>
   );
 
@@ -328,6 +349,7 @@ export function FactoryProjectToolsRail({
         {panel}
       </div>
       {tabs}
+      {activeTool?.dialog && renderTool(activeTool.id)}
     </div>
   );
 }

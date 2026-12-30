@@ -147,7 +147,16 @@ export function AdminGeneralPage() {
                 <div className="min-w-0 flex-1 md:pt-1">
                   <SettingsEntryLabel
                     entry={NESTED_AGENT_DESTINATIONS_ENTRY}
-                    description={destination?.description}
+                    description={
+                      <>
+                        {destination?.description}
+                        {!sharing.sibling_session_destinations_editable && (
+                          <span className="mt-1 block">
+                            Managed by this deployment and can&apos;t be changed here.
+                          </span>
+                        )}
+                      </>
+                    }
                   />
                 </div>
               </SettingsItem>
