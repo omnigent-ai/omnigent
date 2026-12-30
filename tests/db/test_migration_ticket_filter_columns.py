@@ -75,9 +75,9 @@ def previous_revision_engine(tmp_path: Path) -> Iterator[sa.Engine]:
             metadata = sa.MetaData()
             table = SqlProjectTicket.__table__.to_metadata(metadata)
             for index in list(table.indexes):
-                if index.name in _INDEXES:
+                if index.name in _INDEXES or index.name == "ix_project_tickets_ask_open":
                     table.indexes.remove(index)
-            for column in _COLUMNS:
+            for column in (*_COLUMNS, "ask_open_at"):
                 table._columns.remove(table.c[column])
             # Table copies lose the SQLite-only guards on these value checks.
             # CockroachDB's old schema has none of these constraints.

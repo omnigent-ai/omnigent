@@ -1216,7 +1216,7 @@ class SqlProjectTicket(OmnigentBase):
             "created_at",
             "id",
         ),
-        Index("ix_project_tickets_ask_open", "workspace_id", "project_id", "ask_open_at"),
+        Index("ix_project_tickets_ask_open", "workspace_id", "project_id", "ask_open_at", "id"),
         Index(
             "uq_project_tickets_number",
             "workspace_id",

@@ -21,7 +21,7 @@ _PREVIOUS = "9c27d4e8b6a1"
 _REVISION = "a6e8c20d5f91"
 _TABLE = "project_tickets"
 _INDEX = "ix_project_tickets_ask_open"
-_INDEX_COLUMNS = ["workspace_id", "project_id", "ask_open_at"]
+_INDEX_COLUMNS = ["workspace_id", "project_id", "ask_open_at", "id"]
 _INTEGER_CHECK = "ck_project_tickets_ask_open_at_integer"
 
 
@@ -78,7 +78,8 @@ def _assert_schema(engine: sa.Engine) -> None:
     column = next(
         column for column in inspector.get_columns(_TABLE) if column["name"] == "ask_open_at"
     )
-    assert isinstance(column["type"], sa.BigInteger)
+    timestamp_type = sa.Integer if engine.dialect.name == "cockroachdb" else sa.BigInteger
+    assert isinstance(column["type"], timestamp_type)
     assert column["nullable"] and column["default"] is None
     index = next(index for index in inspector.get_indexes(_TABLE) if index["name"] == _INDEX)
     assert index["column_names"] == _INDEX_COLUMNS
@@ -135,7 +136,8 @@ def test_upgrade_preserves_legacy_rows_and_rollback_keeps_values(
     _migrate(engine, "upgrade", _REVISION)
     _assert_schema(engine)
     after = _snapshot(engine)
-    assert after["columns"] == before["columns"] + [("ask_open_at", "BIGINT", True, None)]
+    timestamp_type = "INTEGER" if engine.dialect.name == "cockroachdb" else "BIGINT"
+    assert after["columns"] == before["columns"] + [("ask_open_at", timestamp_type, True, None)]
     assert [tuple(row) for row in after["rows"]] == [(*row, None) for row in before["rows"]]
     with engine.begin() as connection:
         connection.execute(

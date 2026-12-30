@@ -157,7 +157,7 @@ _INDEXES = {
             "created_at",
             "id",
         ],
-        "ix_project_tickets_ask_open": ["workspace_id", "project_id", "ask_open_at"],
+        "ix_project_tickets_ask_open": ["workspace_id", "project_id", "ask_open_at", "id"],
         "uq_project_tickets_number": ["workspace_id", "project_id", "number"],
     },
     "project_ticket_events": {

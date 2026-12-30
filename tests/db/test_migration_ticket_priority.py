@@ -51,7 +51,15 @@ def previous_revision_engine(tmp_path: Path) -> Iterator[sa.Engine]:
             tickets.indexes.remove(
                 next(index for index in tickets.indexes if index.name == _INDEX)
             )
+            tickets.indexes.remove(
+                next(
+                    index
+                    for index in tickets.indexes
+                    if index.name == "ix_project_tickets_ask_open"
+                )
+            )
             tickets._columns.remove(tickets.c.priority)
+            tickets._columns.remove(tickets.c.ask_open_at)
             for constraint in list(tickets.constraints):
                 if isinstance(constraint, sa.CheckConstraint):
                     tickets.constraints.remove(constraint)

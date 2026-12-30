@@ -27,7 +27,7 @@ depends_on: tuple[str, ...] | None = None
 
 _TABLE = "project_tickets"
 _INDEX = "ix_project_tickets_ask_open"
-_INDEX_COLUMNS = ["workspace_id", "project_id", "ask_open_at"]
+_INDEX_COLUMNS = ["workspace_id", "project_id", "ask_open_at", "id"]
 _SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
 
 
