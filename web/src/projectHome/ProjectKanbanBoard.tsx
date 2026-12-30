@@ -70,6 +70,7 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useOptionalLoadedConversations, useOptionalSidebarShow } from "@/hooks/useSidebarData";
 import {
   isConversationUnseen,
+  isExplicitlyUnread,
   markConversationRead,
   markConversationUnread,
   useUnseenTick,
@@ -178,10 +179,12 @@ function isUnseen(row: Conversation): boolean {
   return isConversationUnseen(row.id, row.updated_at, row.status);
 }
 
-/** Marks every unread session on the card read, so it leaves Unread. */
+/** Marks every unread session on the card read, including running ones flagged unread. */
 function markCardRead(card: KanbanCard) {
   for (const member of card.members) {
-    if (isUnseen(member)) markConversationRead(member.id, member.updated_at);
+    if (isUnseen(member) || isExplicitlyUnread(member.id)) {
+      markConversationRead(member.id, member.updated_at);
+    }
   }
 }
 
@@ -201,7 +204,14 @@ function moveCardToLane(card: KanbanCard, target: StatusBucket) {
   if (drop.readChange === "mark_read") markCardRead(card);
   else if (drop.readChange === "mark_unread") markCardUnread(card);
   writeProjectKanbanPlacements(
-    placeKanbanCard(readProjectKanbanPlacements(), card, target, liveColumnOf, Date.now()),
+    placeKanbanCard(
+      readProjectKanbanPlacements(),
+      card,
+      target,
+      liveColumnOf,
+      isExplicitlyUnread,
+      Date.now(),
+    ),
   );
 }
 
@@ -232,7 +242,7 @@ export function ProjectKanbanBoard({
   const query = useProjectSessions(projectName, true);
   const loaded = useOptionalLoadedConversations();
   // Read marks, drafts and project mutes live outside the query cache; re-render when they change.
-  useUnseenTick();
+  const readStateVersion = useUnseenTick();
   useSessionDraftIds();
   useMutedProjects();
   const rows = useMemo(
@@ -248,13 +258,13 @@ export function ProjectKanbanBoard({
   const nestedCards = useProjectKanbanNestedCardsPreference();
   const placements = useProjectKanbanPlacements();
   useEffect(() => {
-    const released = releasedKanbanPlacements(rows, placements);
+    const released = releasedKanbanPlacements(rows, placements, isExplicitlyUnread);
     if (released.length === 0) return;
     writeProjectKanbanPlacements(withoutKanbanPlacements(readProjectKanbanPlacements(), released));
-  }, [rows, placements]);
+  }, [rows, placements, readStateVersion]);
   const columns = kanbanColumns(
     rows,
-    (row) => placedKanbanColumn(row, liveColumnOf(row), placements),
+    (row) => placedKanbanColumn(row, liveColumnOf(row), placements, isExplicitlyUnread),
     { nestedCards },
   );
   const arrivedIds = useArrivedIds(rows, query.isSuccess);

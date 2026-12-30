@@ -60,6 +60,10 @@ export interface ProjectKanbanPlacement {
   lane: StatusBucket;
   /** The session's state fingerprint when it was placed; any change releases the placement. */
   key: string;
+  /** The card's head: the session itself, or its family head when moved as a family card. */
+  readStateOf: string;
+  /** Whether `readStateOf` was flagged unread; marking it read or unread releases the placement. */
+  flaggedUnread: boolean;
   /** When it was placed, in epoch milliseconds; only the newest are kept. */
   placedAt: number;
 }
@@ -82,10 +86,12 @@ const placementsPreference = createStoredPreference<string>(
 
 function isPlacement(value: unknown): value is ProjectKanbanPlacement {
   if (typeof value !== "object" || value === null) return false;
-  const { lane, key, placedAt } = value as Record<string, unknown>;
+  const { lane, key, readStateOf, flaggedUnread, placedAt } = value as Record<string, unknown>;
   return (
     STATUS_BUCKETS.includes(lane as StatusBucket) &&
     typeof key === "string" &&
+    typeof readStateOf === "string" &&
+    typeof flaggedUnread === "boolean" &&
     typeof placedAt === "number"
   );
 }

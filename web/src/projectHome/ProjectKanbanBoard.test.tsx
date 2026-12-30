@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
+import { isExplicitlyUnread, resetReadStateForTests } from "@/hooks/useUnseenConversations";
 import type * as LastAssistantText from "@/lib/lastAssistantText";
 import {
   readProjectKanbanPlacements,
@@ -22,6 +23,8 @@ afterEach(() => {
   cleanup();
   writeProjectKanbanNestedCards(false);
   writeProjectKanbanPlacements({});
+  resetReadStateForTests();
+  vi.unstubAllGlobals();
 });
 
 const family = { id: "family", representative_id: "head", pinned: false };
@@ -111,5 +114,28 @@ describe("ProjectKanbanBoard", () => {
     fireEvent.click(await screen.findByTestId("kanban-card-move-to-Needs attention"));
     expect(titlesIn("Needs attention")).toEqual(["Review PR 101"]);
     expect(readProjectKanbanPlacements()).toEqual({});
+  });
+
+  it("clears a running session's unread flag when it moves from Unread to Done", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("{}", { status: 200 })),
+    );
+    const user = userEvent.setup();
+    writeProjectKanbanNestedCards(true);
+    renderBoard();
+    const moveRunningCardTo = async (lane: string) => {
+      await user.click(screen.getByRole("button", { name: "Actions for Review PR 102" }));
+      await user.click(await screen.findByTestId("kanban-card-move-to"));
+      fireEvent.click(await screen.findByTestId(`kanban-card-move-to-${lane}`));
+    };
+
+    await moveRunningCardTo("Unread");
+    expect(titlesIn("Unread")).toEqual(["Review PR 102"]);
+    expect(isExplicitlyUnread("running")).toBe(true);
+
+    await moveRunningCardTo("Done");
+    expect(titlesIn("Done")).toEqual(["Review open PRs", "Review PR 102"]);
+    expect(isExplicitlyUnread("running")).toBe(false);
   });
 });

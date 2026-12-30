@@ -210,6 +210,7 @@ export function kanbanPlacementKey(row: Conversation): string {
   return JSON.stringify([
     row.status ?? null,
     row.pending_elicitations_count ?? 0,
+    row.pending_elicitations_revision ?? null,
     row.blocked_on ?? null,
     Boolean(row.background_work_running),
     row.labels?.["omnigent.last_task_error_at"] ?? null,
@@ -217,15 +218,35 @@ export function kanbanPlacementKey(row: Conversation): string {
   ]);
 }
 
+/** Whether the viewer has flagged a session unread by hand. */
+export type IsFlaggedUnread = (sessionId: string) => boolean;
+
+/**
+ * Whether the placement still applies: the session's state is unchanged and its
+ * card head is still flagged unread, or still not. A session that can't be
+ * flagged unread never holds its own Unread placement.
+ */
+function placementHolds(
+  row: Conversation,
+  placement: ProjectKanbanPlacement,
+  isFlaggedUnread: IsFlaggedUnread,
+): boolean {
+  if (placement.key !== kanbanPlacementKey(row)) return false;
+  if (isFlaggedUnread(placement.readStateOf) !== placement.flaggedUnread) return false;
+  return !(placement.lane === "Unread" && placement.readStateOf === row.id && !canFlagUnread(row));
+}
+
 /** The lane the viewer moved the session to while its state is unchanged, or its live lane. */
 export function placedKanbanColumn(
   row: Conversation,
   liveColumn: StatusBucket,
   placements: ProjectKanbanPlacements,
+  isFlaggedUnread: IsFlaggedUnread,
 ): StatusBucket {
   const placement = placements[row.id];
-  if (placement === undefined || placement.key !== kanbanPlacementKey(row)) return liveColumn;
-  if (placement.lane === "Unread" && !canFlagUnread(row)) return liveColumn;
+  if (placement === undefined || !placementHolds(row, placement, isFlaggedUnread)) {
+    return liveColumn;
+  }
   return placement.lane;
 }
 
@@ -236,10 +257,13 @@ export function placedKanbanColumn(
 export function releasedKanbanPlacements(
   rows: readonly Conversation[],
   placements: ProjectKanbanPlacements,
+  isFlaggedUnread: IsFlaggedUnread,
 ): string[] {
   return rows.flatMap((row) => {
     const placement = placements[row.id];
-    return placement !== undefined && placement.key !== kanbanPlacementKey(row) ? [row.id] : [];
+    return placement !== undefined && !placementHolds(row, placement, isFlaggedUnread)
+      ? [row.id]
+      : [];
   });
 }
 
@@ -247,21 +271,31 @@ export function releasedKanbanPlacements(
  * The placements after moving the card to `target`, once the drop's read change
  * has applied: each member whose live lane isn't `target` is held there, and the
  * others drop any placement, so a card moved back to its live lane follows it again.
+ * Every member follows the head's read state, so reading the head releases the card.
  */
 export function placeKanbanCard(
   placements: ProjectKanbanPlacements,
   card: KanbanCard,
   target: StatusBucket,
   liveColumnOf: (row: Conversation) => StatusBucket,
+  isFlaggedUnread: IsFlaggedUnread,
   placedAt: number,
 ): ProjectKanbanPlacements {
   const next: Record<string, ProjectKanbanPlacement> = withoutKanbanPlacements(
     placements,
     card.members.map((member) => member.id),
   );
+  const readStateOf = card.conversation.id;
+  const flaggedUnread = isFlaggedUnread(readStateOf);
   for (const member of card.members) {
-    if (liveColumnOf(member) !== target)
-      next[member.id] = { lane: target, key: kanbanPlacementKey(member), placedAt };
+    if (liveColumnOf(member) === target) continue;
+    next[member.id] = {
+      lane: target,
+      key: kanbanPlacementKey(member),
+      readStateOf,
+      flaggedUnread,
+      placedAt,
+    };
   }
   return next;
 }

@@ -1,3 +1,5 @@
+// Storage for the project board's per-device card placements: parsing, the size cap, and clearing.
+
 import { afterEach, describe, expect, it } from "vitest";
 import {
   parseProjectKanbanPlacements,
@@ -13,6 +15,8 @@ afterEach(() => localStorage.clear());
 const placement = (placedAt: number): ProjectKanbanPlacement => ({
   lane: "Done",
   key: "[]",
+  readStateOf: "session",
+  flaggedUnread: false,
   placedAt,
 });
 
@@ -26,7 +30,8 @@ describe("project kanban placements", () => {
         JSON.stringify({
           kept: placement(1),
           unknownLane: { ...placement(1), lane: "Archived" },
-          noKey: { lane: "Done", placedAt: 1 },
+          noKey: { lane: "Done", readStateOf: "session", flaggedUnread: false, placedAt: 1 },
+          noReadState: { lane: "Done", key: "[]", placedAt: 1 },
         }),
       ),
     ).toEqual({ kept: placement(1) });
