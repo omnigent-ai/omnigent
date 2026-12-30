@@ -2531,8 +2531,9 @@ class FactoryRuntime:
         """Validate optional thread links at the shared ticket-write boundary, returning the
         threads they resolve to for :meth:`record_ticket_threads`.
 
-        A thread has at most one open ticket. *ticket_id* is the ticket being written, if it
-        exists, which may keep its own thread.
+        A thread's open ticket refuses another, as an advisory check: a note that fails to save
+        is only logged. *ticket_id* is the ticket being written, if it exists, which may keep
+        its own thread.
         """
         if not self._checks_thread_labels(project, labels):
             return []

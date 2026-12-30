@@ -535,7 +535,7 @@ async def _thread_ticket(env: Any) -> str:
     return ticket.json()["id"]
 
 
-async def test_a_slack_thread_has_at_most_one_open_ticket(manager: Any) -> None:
+async def test_a_slack_threads_open_ticket_refuses_another(manager: Any) -> None:
     """A follow-up updates the thread's open ticket instead of filing a second one."""
     from omnigent.factory.beta.kinds import DOC_KINDS
 
