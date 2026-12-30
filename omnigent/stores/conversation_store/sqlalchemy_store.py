@@ -8911,14 +8911,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         explicit_clear: bool = False,
         project: SqlProject | None = None,
     ) -> str | None:
-        """Record in the caller's transaction that this host binding has no runner.
-
-        Only a project-filed, host-bound session without a runner needs the receipt; others
-        skip the project read. Non-explicit writers keep a withdrawn receipt or a pending start.
-
-        :param project: The session's project row the transaction already locked, reused.
-        :returns: The receipt value written, or ``None`` when none was.
-        """
+        """Record explicit clears in the caller's transaction; other calls skip receipt reads."""
+        if not explicit_clear:
+            return None
         if (
             meta.host_id is None
             or meta.runner_id is not None
@@ -8928,18 +8923,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._profile_label_session(
             metadata, operation="record_cleared_runner_receipt"
         ) as labels:
-            # A current read: the plain project read above fixes a MySQL snapshot, and a
-            # start going pending commits under the conversation lock, not this one.
-            stored = _fetch_labels(
+            # Keep a current receipt read after the project read fixes a MySQL snapshot.
+            _fetch_labels(
                 labels,
                 meta.id,
-                keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY, STARTUP_LABEL),
+                keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY,),
                 for_update=True,
             )
-            previous = stored.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
-            withdrawn = previous is not None and not is_live_cleared_runner_receipt(previous)
-            if not explicit_clear and (withdrawn or stored.get(STARTUP_LABEL) == "pending"):
-                return None
             value = cleared_runner_receipt_value(
                 meta.id, meta.host_id, meta.workspace, meta.git_branch
             )
@@ -8978,8 +8968,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 labels, meta.id, keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY,), for_update=True
             )
             if is_live_cleared_runner_receipt(stored.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)):
-                _upsert_labels(
-                    labels, meta.id, {PROJECT_CLEANUP_CLEARED_LABEL_KEY: ""}, now_epoch()
+                # The locked read checked the key, so MySQL needn't re-read it as a snapshot.
+                _upsert_prepared_labels(
+                    labels,
+                    meta.id,
+                    {PROJECT_CLEANUP_CLEARED_LABEL_KEY: ""},
+                    now_epoch(),
+                    skip_pre_read=True,
                 )
 
     @contextmanager

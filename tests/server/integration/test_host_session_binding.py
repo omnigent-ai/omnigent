@@ -2301,11 +2301,12 @@ async def test_move_launch_queued_behind_a_refused_relaunch_still_starts(
     assert not is_move_claim(conv.runner_id)
 
 
-@pytest.mark.parametrize("runner_id", ["", "runner_other_tab"])
+@pytest.mark.parametrize("runner_id, receipt", [("", None), ("runner_other_tab", "")])
 async def test_runner_change_waits_for_a_move_to_release_its_claim(
     managed_session_env: ManagedSessionEnv,
     monkeypatch: pytest.MonkeyPatch,
     runner_id: str,
+    receipt: str | None,
     db_uri: str,
 ) -> None:
     """
@@ -2315,7 +2316,7 @@ async def test_runner_change_waits_for_a_move_to_release_its_claim(
     left pending is settled with it, so messages are dispatched normally again
     instead of queueing for a sandbox nothing will launch. The recovery holds the
     session while it settles, so another recovery or a new move waits for it. A claim
-    is no runner, so clearing it keeps a withdrawn cleared-runner receipt withdrawn.
+    is no runner, so clearing it neither creates nor revives a cleared-runner receipt.
     """
     import threading
     import time
@@ -2335,7 +2336,7 @@ async def test_runner_change_waits_for_a_move_to_release_its_claim(
 
     env = managed_session_env
     session_id = await _session_released_from_laptop(env, agent_name="move-claim-patch-agent")
-    # A Factory project's session whose receipt a dropped runner withdrew.
+    # A Factory project's session with no proof, or one a dropped runner withdrew.
     env.app.state.factory = FactoryRuntime(
         db_uri,
         enabled_for=lambda _owner: True,
@@ -2347,7 +2348,8 @@ async def test_runner_change_waits_for_a_move_to_release_its_claim(
         project_id, actor_user_id=RESERVED_USER_LOCAL, changes={"enabled": True}
     )
     env.conv_store.set_conversation_project(session_id, project_id)
-    env.conv_store.set_labels(session_id, {PROJECT_CLEANUP_CLEARED_LABEL_KEY: ""})
+    if receipt is not None:
+        env.conv_store.set_labels(session_id, {PROJECT_CLEANUP_CLEARED_LABEL_KEY: receipt})
     claim = new_move_claim()
     assert env.conv_store.set_runner_id(session_id, claim)
 
@@ -2401,7 +2403,7 @@ async def test_runner_change_waits_for_a_move_to_release_its_claim(
     assert conv is not None
     assert (conv.host_id, conv.runner_id) == (_LAPTOP_HOST_ID, None)
     assert conv.labels.get(STARTUP_LABEL) == STARTUP_WITHDRAWN
-    assert conv.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY] == ""
+    assert conv.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY) == receipt
     assert env.app.state.managed_launches.get(session_id) is None
     assert [item.status for item in env.conv_store.list_pending_inputs(session_id)] == ["failed"]
     assert not await startup.accepts(conv, env.app)

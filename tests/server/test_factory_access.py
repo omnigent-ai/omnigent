@@ -864,39 +864,118 @@ async def _receipt_project(
 
 @pytest.mark.asyncio
 async def test_cleared_runner_receipt_reads_its_labels_as_a_current_read(
-    runtime_init: None, db_uri: str, tmp_path: Path
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A placement locks the receipt and startup labels it decides from, so a MySQL
-    snapshot can't hide a start gone pending, and a drop locks the receipt it withdraws.
-    Compiled for MySQL only: SQLite runs none."""
+    """Receipt bookkeeping retains current label reads, and a drop locks its receipt
+    and withdraws it without a snapshot re-read. Compiled for MySQL only: SQLite runs none."""
     from sqlalchemy.dialects import mysql
     from sqlalchemy.orm import Session
 
     from omnigent.stores.conversation_store import (
         PROJECT_CLEANUP_CLEARED_LABEL_KEY,
         has_cleared_runner_receipt,
+        sqlalchemy_store,
     )
 
     store = SqlAlchemyConversationStore(db_uri)
     project_id, host_id, _ = await _receipt_project(db_uri, tmp_path, "owner-on", store)
-    session_id = store.create_conversation(project_id=project_id).id
+    session_id = store.create_conversation(
+        project_id=project_id, host_id=host_id, workspace="/work"
+    ).id
+    store.replace_runner_id(session_id, "r" * 32)
+    store.clear_runner_id(session_id)
     reads: list[str] = []
 
     def record_receipt_read(execution) -> None:
-        keys = (execution.parameters or {}).get("keys", ())
-        if execution.is_select and PROJECT_CLEANUP_CLEARED_LABEL_KEY in keys:
-            reads.append(str(execution.statement.compile(dialect=mysql.dialect())))
+        if not execution.is_select:
+            return
+        compiled = execution.statement.compile(dialect=mysql.dialect())
+        bound = {**compiled.params, **(execution.parameters or {})}.values()
+        keys = [key for value in bound if isinstance(value, (list, tuple)) for key in value]
+        if PROJECT_CLEANUP_CLEARED_LABEL_KEY in keys:
+            reads.append(str(compiled))
 
     sa.event.listen(Session, "do_orm_execute", record_receipt_read)
     try:
         store.set_host_id(session_id, host_id, "/work")
         assert has_cleared_runner_receipt(store.get_conversation(session_id))
         store.replace_runner_id(session_id, "r" * 32)
+        # MySQL reads labels before an upsert (forced here); the withdraw skips that read.
+        monkeypatch.setattr(sqlalchemy_store, "_upsert_skips_unchanged_rows", lambda _: False)
         store.clear_runner_id(session_id, withdraw_receipt=True)
     finally:
         sa.event.remove(Session, "do_orm_execute", record_receipt_read)
-    assert len(reads) == 2 and all(sql.endswith("FOR UPDATE") for sql in reads), reads
+    assert len(reads) == 1 and all(sql.endswith("FOR UPDATE") for sql in reads), reads
     assert not has_cleared_runner_receipt(store.get_conversation(session_id))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation, previous",
+    [
+        ("place", None),
+        ("empty-clear", None),
+        ("place", ""),
+        ("place", "voided:token:"),
+        ("place", "same"),
+        ("place", "changed"),
+        ("empty-clear", "same"),
+        ("real-clear", None),
+    ],
+)
+async def test_only_a_real_clear_records_fresh_runner_proof(
+    runtime_init: None, db_uri: str, tmp_path: Path, operation: str, previous: str | None
+) -> None:
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.stores.conversation_store import (
+        PROJECT_CLEANUP_CLEARED_LABEL_KEY,
+        has_cleared_runner_receipt,
+    )
+    from tests._helpers.statements import is_write_statement
+
+    store = SqlAlchemyConversationStore(db_uri)
+    project_id, host_id, _ = await _receipt_project(db_uri, tmp_path, "owner-on", store)
+    created = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/work")
+    if previous in {"same", "changed"}:
+        store.replace_runner_id(created.id, "r" * 32)
+        assert has_cleared_runner_receipt(store.clear_runner_id(created.id))
+    elif previous is None:
+        store.delete_label(created.id, PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+    else:
+        store.set_labels(created.id, {PROJECT_CLEANUP_CLEARED_LABEL_KEY: previous})
+    if operation == "real-clear":
+        store.replace_runner_id(created.id, "r" * 32)
+    receipt_key = (
+        SqlConversationLabel.conversation_id == created.id,
+        SqlConversationLabel.key == PROJECT_CLEANUP_CLEARED_LABEL_KEY,
+    )
+    receipt = sa.select(SqlConversationLabel.value, SqlConversationLabel.updated_at).where(
+        *receipt_key
+    )
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversationLabel).where(*receipt_key).values(updated_at=1)
+        )
+        before = connection.execute(receipt).one_or_none()
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        if operation == "place":
+            store.set_host_id(created.id, host_id, "/moved" if previous == "changed" else "/work")
+        else:
+            store.clear_runner_id(created.id)
+    with get_or_create_engine(db_uri).connect() as connection:
+        after = connection.execute(receipt).one_or_none()
+    current = store.get_conversation(created.id)
+    if operation == "real-clear":
+        assert before is None and after is not None
+        assert has_cleared_runner_receipt(current)
+    else:
+        assert after == before
+        assert not any(
+            "conversation_labels" in sql and is_write_statement(sql) for sql in statements
+        )
+        assert has_cleared_runner_receipt(current) == (previous == "same")
+        if previous is None:
+            assert PROJECT_CLEANUP_CLEARED_LABEL_KEY not in current.labels
 
 
 @pytest.mark.asyncio
@@ -905,11 +984,16 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
     runtime_init: None, db_uri: str, tmp_path: Path, state: str
 ) -> None:
     from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
+    from omnigent.server.managed_hosts import new_move_claim
     from omnigent.stores.conversation_store import (
+        ARCHIVED_AT_LABEL_KEY,
         PROJECT_CLEANUP_CLEARED_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
         STARTUP_LABEL,
         has_cleared_runner_receipt,
     )
+    from tests.server.test_managed_sandbox_stop_on_archive import _archived_session_on_a_sandbox
 
     store = SqlAlchemyConversationStore(db_uri)
     project_id, host_id, app = await _receipt_project(db_uri, tmp_path, state, store)
@@ -917,8 +1001,10 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
     gate = store.cleared_runner_receipts_may_be_enabled
     assert installed is not None and gate is not None
     sites = ("create", "set_host_id", "reassign", "clear_runner_id")
+    identity = {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+    sandboxes = [await _archived_session_on_a_sandbox(db_uri, labels=identity) for _ in "mo"]
 
-    def run_sites(prefix: str) -> tuple[str, dict[str, list[str]]]:
+    def run_sites(prefix: str, sandbox: Any) -> tuple[str, dict[str, list[str]]]:
         captured: dict[str, list[str]] = {}
 
         def site(name: str, call: Callable[[], Any]) -> Any:
@@ -934,6 +1020,9 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
             ),
         )
         site("set_host_id", lambda: store.set_host_id(created.id, host_id, "/work/b"))
+        site("empty_clear", lambda: store.clear_runner_id(created.id))
+        store.replace_runner_id(created.id, new_move_claim())
+        site("move_claim_clear", lambda: store.clear_runner_id(created.id))
         # A second session shares the runner, so the rotation may detach it from this one.
         sharer = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w")
         for session in (created.id, sharer.id):
@@ -987,44 +1076,69 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
         site("unfiled", lambda: store.set_host_id(unfiled.id, host_id, "/work/d"))
         store.replace_runner_id(unfiled.id, runner[0])
         site("unfiled_drop", lambda: store.clear_host_binding(unfiled.id))
+        # An archived session's sandbox handoff drops the stale runner a clear left a receipt for.
+        _, hosts, _, archived = sandbox
+        store.set_conversation_project(archived.id, project_id)
+        store.set_runner_id(archived.id, runner[2])
+        store.clear_runner_id(archived.id)
+        store.set_runner_id(archived.id, runner[2])
+        store.set_labels(archived.id, {ARCHIVED_AT_LABEL_KEY: "1"})
+        successor = store.create_conversation(project_id=project_id, labels=identity)
+        assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
+            project_id, LEAD_IDENTITY_UUID, successor.id
+        )
+        previous = store.get_conversation(archived.id)
+        handoff = (previous, successor, hosts.get_host(archived.host_id))
+        assert site("handoff", lambda: store.handoff_archived_host(*handoff, reuse=True))
         return created.id, captured
 
     # Main's store has no receipt hooks; the app installs them.
     store.cleared_runner_receipts_enabled = store.cleared_runner_receipts_may_be_enabled = None
-    main_session, main = run_sites("m")
+    main_session, main = run_sites("m", sandboxes[0])
     store.cleared_runner_receipts_enabled = installed
     store.cleared_runner_receipts_may_be_enabled = gate
-    session_id, ours = run_sites("o")
-    # A bound runner or an unfiled session needs no receipt, so nothing is read or withdrawn.
-    unread = {"bound", "unfiled", "unfiled_drop"}
+    session_id, ours = run_sites("o", sandboxes[1])
+    # Placement and non-explicit clears, bound runners and unfiled sessions add no reads.
+    unread = {
+        "create",
+        "set_host_id",
+        "empty_clear",
+        "move_claim_clear",
+        "bound",
+        "unfiled",
+        "unfiled_drop",
+    }
     for name in unread:
         assert ours[name] == main[name], name
     for name in sites:
-        if state == "gate-off":
+        if state == "gate-off" or name in unread:
             assert ours[name] == main[name], name
             continue
         writes = [sql for sql in ours[name] if sql.startswith("INSERT INTO conversation_labels")]
-        # With the owner's flag on, each site writes its receipt in its own transaction.
+        # Only a real clear or detaching rotation can record proof of a stop.
         assert len(writes) == (1 if state == "owner-on" else 0), name
-        # Each site adds one projects primary-key read on its own connection; fenced
-        # creation reuses the project row its fence locked.
+        # Explicit clears add one projects primary-key read on their own connection.
         (project_read,) = [sql for sql in ours[name] if "FROM projects" in sql]
         assert project_read.endswith("WHERE projects.workspace_id = ? AND projects.id = ?")
         if state == "owner-off":
-            added = [] if name == "create" else [project_read]
-            assert [sql for sql in ours[name] if sql not in added] == main[name], name
-    withdrawing = {"rollback_runner_reassignment", "rollback_profiled_host", "clear_host_binding"}
+            assert [sql for sql in ours[name] if sql != project_read] == main[name], name
+    withdrawing = {
+        "rollback_runner_reassignment",
+        "rollback_profiled_host",
+        "clear_host_binding",
+        "handoff",
+    }
     for name in ours.keys() - {*sites, *unread}:
-        # A bind writes as on main. With the gate on, whatever the owner's flag, a rollback or
-        # host clear that drops the session's runner locks its receipt label, reads no project
-        # row, and writes only over a live receipt; the profiled rollback finds one withdrawn.
+        # Binds write as on main. With the gate on, drops lock their receipt, read no project
+        # row, and write only over live proof. The profiled rollback finds it withdrawn;
+        # the host clear never had proof from a real clear.
         if state == "gate-off" or name not in withdrawing:
             assert ours[name] == main[name], name
             continue
         added = list(ours[name])
         for sql in main[name]:
             added.remove(sql)
-        live = state == "owner-on" and name != "rollback_profiled_host"
+        live = state == "owner-on" and name in {"rollback_runner_reassignment", "handoff"}
         assert [sql.split()[0] for sql in added] == ["SELECT", *["INSERT"] * live], name
         assert added[0].startswith("SELECT conversation_labels"), name
     # A rollback withdrew the receipt; clearing the already-empty binding keeps it so.
@@ -1045,6 +1159,8 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
         lapsed = store.create_conversation(
             project_id=project_id, host_id=host_id, workspace="/w/l"
         )
+        store.replace_runner_id(lapsed.id, "l" * 32)
+        lapsed = store.clear_runner_id(lapsed.id)
         assert has_cleared_runner_receipt(lapsed)
         store.replace_runner_id(lapsed.id, "l" * 32)
         turn(False)
@@ -1052,13 +1168,15 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
         turn(True)
         assert not has_cleared_runner_receipt(store.get_conversation(lapsed.id))
 
-    # A never-launched session carries its receipt from creation.
+    # Neither creation nor placement proves a stop. A real clear records one.
     created = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/c")
-    assert has_cleared_runner_receipt(created)
-    assert has_cleared_runner_receipt(store.get_conversation(created.id))
-    # A move rewrites it for the new binding; a writer that skips it leaves none.
+    assert not has_cleared_runner_receipt(created)
+    assert not has_cleared_runner_receipt(store.get_conversation(created.id))
+    store.replace_runner_id(created.id, "c" * 32)
+    assert has_cleared_runner_receipt(store.clear_runner_id(created.id))
+    # A move leaves the old proof mismatched; a writer that skips it does too.
     store.set_host_id(created.id, host_id, "/w/d")
-    assert has_cleared_runner_receipt(store.get_conversation(created.id))
+    assert not has_cleared_runner_receipt(store.get_conversation(created.id))
     with get_or_create_engine(db_uri).begin() as connection:
         connection.execute(
             sa.update(SqlConversationMetadata)
@@ -1089,6 +1207,8 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
     split.cleared_runner_receipts_enabled = store.cleared_runner_receipts_enabled
     split.cleared_runner_receipts_may_be_enabled = gate
     held = split.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/s")
+    split.replace_runner_id(held.id, "s" * 32)
+    held = split.clear_runner_id(held.id)
     previous = split.bind_profiled_host(
         *(held.id, host_id, "/w/s", _ACCEPTED_PROFILE), runner_id="s" * 32
     )
@@ -1136,6 +1256,8 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
 
     # A rollback to the unbound binding empties the receipt, so none matches it again.
     rotated = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/r")
+    cleared(rotated.id)
+    rotated = store.get_conversation(rotated.id)
     source = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/r")
     store.replace_runner_id(source.id, "q" * 32)
     store.reassign_runner_with_host(rotated.id, host_id, "q" * 32, expected_runner_id=None)
@@ -1143,6 +1265,8 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
         rotated, expected_runner_id="q" * 32, expected_host_id=host_id
     )
     profiled = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/p")
+    cleared(profiled.id)
+    profiled = store.get_conversation(profiled.id)
     previous = store.bind_profiled_host(
         *(profiled.id, host_id, "/w/p", _ACCEPTED_PROFILE), runner_id="y" * 32
     )
@@ -1154,8 +1278,7 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
         assert has_cleared_runner_receipt(unbound) and current.runner_id is None
         assert (current.host_id, current.workspace) == (host_id, unbound.workspace)
         assert not has_cleared_runner_receipt(current)
-    # A drop writes only over a receipt, so one that never held one is left unmarked and
-    # a later placement records one: a known limit, though its runner may be live.
+    # A drop without proof stays unmarked, including after a later placement.
     unplaced = store.create_conversation(project_id=project_id)
     previous = store.bind_profiled_host(
         *(unplaced.id, host_id, "/w/u", _ACCEPTED_PROFILE), runner_id="u" * 32
@@ -1165,9 +1288,9 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
     )
     assert PROJECT_CLEANUP_CLEARED_LABEL_KEY not in store.get_conversation(unplaced.id).labels
     store.set_host_id(unplaced.id, host_id, "/w/u")
-    assert has_cleared_runner_receipt(store.get_conversation(unplaced.id))
+    assert not has_cleared_runner_receipt(store.get_conversation(unplaced.id))
     # A host clear drops its runner unstopped, so placing the session back records none;
-    # one without a runner keeps recording.
+    # one without proof stays unmarked.
     moved = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/m")
     idle = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/i")
     cleared(moved.id)
@@ -1176,7 +1299,7 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
         store.clear_host_binding(session.id)
         store.set_host_id(session.id, host_id, session.workspace)
     assert not has_cleared_runner_receipt(store.get_conversation(moved.id))
-    assert has_cleared_runner_receipt(store.get_conversation(idle.id))
+    assert not has_cleared_runner_receipt(store.get_conversation(idle.id))
     # So does an archived session's sandbox handoff, whose stale runner may still be live.
     store.set_conversation_project(archived.id, project_id)
     cleared(archived.id)
@@ -1220,6 +1343,7 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
             refused_id = (await create_test_agent(client, user=ALICE))["_session_id"]
             store.set_conversation_project(refused_id, project_id)
             store.set_host_id(refused_id, host_id, "/w/f")
+            cleared(refused_id)
             snapshot = {"runtime_config": {}, "harness": "claude-sdk"}
             save_inference_snapshot(db_uri, refused_id, snapshot)
             assert has_cleared_runner_receipt(store.get_conversation(refused_id))
@@ -1248,6 +1372,7 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
         unmoved_id = (await create_test_agent(client, user=ALICE))["_session_id"]
         store.set_conversation_project(unmoved_id, project_id)
         store.set_host_id(unmoved_id, host_id, "/w/v")
+        cleared(unmoved_id)
         assert has_cleared_runner_receipt(store.get_conversation(unmoved_id))
         moved = await client.post(
             f"/v1/sessions/{unmoved_id}/managed-host", json={}, headers=AS_ALICE
