@@ -9972,14 +9972,26 @@ async def _stop_session_host_runner(
     return True
 
 
-def _without_client_sender_class(data: dict[str, Any]) -> dict[str, Any]:
-    """Drop the server-owned sender stamp from client-supplied item data."""
+def _without_client_startup_provenance(data: dict[str, Any]) -> dict[str, Any]:
+    """Drop server-owned startup provenance from client-supplied item data."""
     options = data.get("startup_options")
-    if not isinstance(options, dict) or "sender_class" not in options:
+    if not isinstance(options, dict):
         return data
     return {
         **data,
-        "startup_options": {key: value for key, value in options.items() if key != "sender_class"},
+        "startup_options": {
+            key: value
+            for key, value in options.items()
+            if key
+            not in {
+                "user_authored",
+                "sender_class",
+                "factory_level_cap",
+                "factory_source_session_id",
+                "factory_delivery",
+                "factory_connection_delivery",
+            }
+        },
     }
 
 
@@ -10022,20 +10034,7 @@ def _build_new_item(
     :raises OmnigentError: When ``body.data`` does not satisfy the
         payload schema for ``body.type``.
     """
-    item_data = _without_client_sender_class({"type": body.type, **body.data})
-    if isinstance(item_data.get("startup_options"), dict):
-        item_data["startup_options"] = {
-            key: value
-            for key, value in item_data["startup_options"].items()
-            if key
-            not in {
-                "user_authored",
-                "factory_level_cap",
-                "factory_source_session_id",
-                "factory_delivery",
-                "factory_connection_delivery",
-            }
-        }
+    item_data = _without_client_startup_provenance({"type": body.type, **body.data})
 
     if body.type == "terminal_command":
         # Direct events do not drain a web submission, regardless of producer claims.

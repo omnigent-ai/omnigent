@@ -2191,6 +2191,26 @@ def register_events_routes(
             if isinstance(request, StartupInputContext)
             else None
         )
+        # A person writing to the session, not an agent, workflow or runner.
+        human_input = (
+            isinstance(request, Request)
+            and not peer_message
+            and body.workflow_run_id is None
+            and not request.headers.get(ORCHESTRATION_SOURCE_HEADER)
+            and not request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
+            and (
+                (body.type == "message" and body.data.get("role", "user") == "user")
+                or body.type == _SLASH_COMMAND_TYPE
+            )
+        )
+        user_authored = human_input or (
+            isinstance(request, StartupInputContext) and request.user_authored
+        )
+        interactive_run_id = (
+            conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
+            if human_input and not conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
+            else None
+        )
         if peer_message:
             if not isinstance(request, Request):
                 raise OmnigentError(
@@ -2262,41 +2282,30 @@ def register_events_routes(
                     raise cap_not_preserved()
             body = orchestration_message(source.id, body.data.get("message"), context=context)
         verified_origin = cached_agent_origin(request) if isinstance(request, Request) else None
-        agent_input = peer_source is not None or (
+        cap_agent_input = peer_source is not None or (
             verified_origin is not None
             and verified_origin.source is not None
             and not verified_origin.overflow
             and verified_origin.missing is None
         )
-        runner_authority = _has_runner_created_by_authority(request, conv)
-        human_input = (
+        cap_human_input = (
             isinstance(request, Request)
-            and not agent_input
-            and not runner_authority
+            and not cap_agent_input
+            and not _has_runner_created_by_authority(request, conv)
             and (
                 (body.type == "message" and body.data.get("role", "user") == "user")
                 or body.type == _SLASH_COMMAND_TYPE
             )
         )
-        user_authored = human_input or (
-            isinstance(request, StartupInputContext) and request.user_authored
-        )
         input_sender_class: InputClass
         if isinstance(request, StartupInputContext):
             input_sender_class = request.sender_class
-        elif agent_input:
+        elif cap_agent_input:
             input_sender_class = "agent"
-        elif user_authored:
+        elif cap_human_input:
             input_sender_class = "person"
         else:
             input_sender_class = "automatic"
-        interactive_run_id = (
-            conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
-            if human_input
-            and body.workflow_run_id is None
-            and not conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
-            else None
-        )
         native_shell_authorized = False
         if (
             body.type == "message"
@@ -5259,7 +5268,7 @@ def register_events_routes(
         if dispatch_conv is None:
             raise _session_not_found()
         conv = dispatch_conv
-        if human_input and body.workflow_run_id is None:
+        if human_input:
             await _end_run_pull_request_turn(request.app, session_id, conv.labels)
         # A human's next turn ends attribution from an earlier continuation.
         # Leave a newer fire or a prompt still being dispatched untouched.

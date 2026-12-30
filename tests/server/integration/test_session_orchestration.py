@@ -1123,8 +1123,66 @@ async def test_queue_sender_class_uses_verified_authority(
     else:
         assert len(after) == len(before) + 1
         assert after[-1].data.startup_options.sender_class == expected
-        assert after[-1].data.startup_options.user_authored == (expected == "person")
+        assert after[-1].data.startup_options.user_authored is False
     assert pending_inputs.snapshot_for(target["id"]) == []
+    assert not captured.get("posts")
+
+
+@pytest.mark.parametrize("authority", ["current_run", "bogus_tunnel", "bare_source"])
+async def test_factory_off_preserves_nonhuman_input_effects(
+    auth_client, auth_app, peers, db_uri, monkeypatch, authority
+):
+    from omnigent.server.session_journal import open_store
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY, STARTUP_LABEL
+
+    source, target, captured = peers
+    store = auth_app.state.startup_inputs.conversations
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "saved_message_delivery,-factory"}
+    )
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("bob")
+    permissions.grant("bob", target["id"], LEVEL_EDIT)
+    store.set_labels(target["id"], {STARTUP_LABEL: "pending"})
+    monkeypatch.setattr(auth_app.state.startup_inputs, "deliver_pending", AsyncMock())
+    body = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "Keep this draft"}]},
+    }
+    headers = {
+        "X-Forwarded-Email": "bob",
+        RUNNER_TUNNEL_TOKEN_HEADER: "",
+        ORCHESTRATION_SOURCE_HEADER: "",
+    }
+    if authority == "current_run":
+        run_id = uuid4().hex
+        store.set_labels(target["id"], {SCHEDULED_TASK_RUN_LABEL_KEY: run_id})
+        journal = open_store(store)
+        assert journal is not None
+        body["workflow_run_id"] = journal.append(
+            target["id"],
+            "plan",
+            {"name": "Review", "steps": [{"id": "review", "name": "Review"}]},
+            idempotency_key="nonhuman-input-plan",
+            scheduled_task_run_id=run_id,
+        ).entry.id
+    else:
+        store.update_conversation(target["id"], archived=True)
+        if authority == "bogus_tunnel":
+            headers[RUNNER_TUNNEL_TOKEN_HEADER] = "bogus-queue-token"
+        else:
+            headers[ORCHESTRATION_SOURCE_HEADER] = source["id"]
+    response = await auth_client.post(
+        f"/v1/sessions/{target['id']}/events", headers=headers, json=body
+    )
+    assert response.status_code == 202, response.text
+    [saved] = store.list_pending_inputs(target["id"])
+    assert saved.data.startup_options.user_authored is False
+    assert saved.data.startup_options.sender_class == "person"
+    if authority == "current_run":
+        assert store.get_conversation(target["id"]).labels[SCHEDULED_TASK_RUN_LABEL_KEY] == run_id
+    else:
+        assert store.get_conversation(target["id"]).archived is True
     assert not captured.get("posts")
 
 

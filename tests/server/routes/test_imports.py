@@ -180,6 +180,10 @@ async def test_import_session_creates_normal_session_and_blocks_duplicate(
                     "startup_options": {
                         "sender_class": "automatic",
                         "user_authored": True,
+                        "factory_level_cap": 1,
+                        "factory_source_session_id": "a" * 32,
+                        "factory_delivery": True,
+                        "factory_connection_delivery": {"connection_id": "b" * 32},
                         "background_titles_enabled": True,
                     },
                 },
@@ -205,9 +209,13 @@ async def test_import_session_creates_normal_session_and_blocks_duplicate(
     assert conversation.labels["omnigent.wrapper"] == "claude-code-native-ui"
     if forged_pending:
         [pending] = SqlAlchemyConversationStore(db_uri).list_pending_inputs(session_id)
-        assert input_class(pending.data.model_dump()) == "person"
+        assert input_class(pending.data.model_dump()) == "agent"
         assert pending.data.startup_options.sender_class is None
-        assert pending.data.startup_options.user_authored is True
+        assert pending.data.startup_options.user_authored is False
+        assert pending.data.startup_options.factory_level_cap is None
+        assert pending.data.startup_options.factory_source_session_id is None
+        assert pending.data.startup_options.factory_delivery is False
+        assert pending.data.startup_options.factory_connection_delivery is None
         assert pending.data.startup_options.background_titles_enabled is True
     items = await client.get(f"/v1/sessions/{session_id}/items")
     assert items.status_code == 200

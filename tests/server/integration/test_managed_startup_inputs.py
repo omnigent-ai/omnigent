@@ -33,6 +33,7 @@ from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.errors import OmnigentError
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT
 from omnigent.host.frames import HostHelloFrame
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import pending_inputs
@@ -2075,15 +2076,23 @@ async def test_saved_input_waits_while_clear_moves_the_session(
         await runner.aclose()
 
 
-async def test_pending_input_retains_request_options_on_service_restart(startup_env: _Env) -> None:
+@pytest.mark.parametrize("tunnel_token", [False, True], ids=["person", "runner-token"])
+async def test_pending_input_retains_request_options_on_service_restart(
+    startup_env: _Env, tunnel_token: bool
+) -> None:
     env = startup_env
+    if tunnel_token:
+        env.client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = "startup-runner-token"
     event = {**_INPUT, "model_override": "chosen-model", "tools": []}
     session_id = await _create(env, initial_input=event)
     item = _bind(env, session_id)
+    assert item.data.startup_options.user_authored == (not tunnel_token)
+    assert item.data.startup_options.sender_class == "person"
     startup = ManagedStartupInputs(env.conv_store, env.app.state.host_registry)
     dispatched = []
 
     async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
+        assert context.user_authored == (not tunnel_token)
         assert await context.claim(env.conv_store, session_id)
         dispatched.append(event)
         return {"queued": True}
