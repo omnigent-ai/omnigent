@@ -3032,6 +3032,7 @@ async def _codex_creator(
         # Full Access was chosen for the user's hosts, not a sandbox the server runs.
         pytest.param("full-access", "managed", None, None, None, id="approval-skipping-off-host"),
         pytest.param("full-access", "from-sandbox", None, None, None, id="off-creators-sandbox"),
+        pytest.param("full-access", "onto-sandbox", None, None, None, id="onto-users-sandbox"),
         pytest.param(
             "approve-for-me",
             "managed",
@@ -3092,19 +3093,23 @@ async def test_nested_agent_starts_in_its_creators_permission_mode(
 
     monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
     arguments = {"agent_id": agent_id, "placement": placement}
-    if placement in ("own-host", "other-host", "from-sandbox"):
+    if placement in ("own-host", "other-host", "from-sandbox", "onto-sandbox"):
         from tests.server.integration.test_sessions_permissions import _register_online_host
 
-        auth_app.state.feature_flags = resolve_feature_flags(
-            {FEATURES_ENV_VAR: "scripted_sessions"}
-        )
+        features = "scripted_sessions"
+        if placement == "onto-sandbox":
+            # Without nested agents nothing else refuses an explicit host that is a sandbox.
+            features += ",-sibling_sessions"
+        auth_app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: features})
         host_id = creator["host_id"]
         if placement != "own-host":
             host_id = uuid4().hex
             _register_online_host(auth_app, host_id, "alice")
-        if placement == "from-sandbox":
+        if placement in ("from-sandbox", "onto-sandbox"):
             assert auth_app.state.host_store.bind_sandbox(
-                creator["host_id"], provider="modal", sandbox_id=uuid4().hex
+                creator["host_id"] if placement == "from-sandbox" else host_id,
+                provider="modal",
+                sandbox_id=uuid4().hex,
             )
         arguments.update(placement="host", host_id=host_id, workspace="/tmp")
     if requested_mode is not None:
