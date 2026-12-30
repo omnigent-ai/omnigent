@@ -23,6 +23,7 @@ from sqlalchemy.exc import StatementError
 
 from omnigent.db.account_authority import current_account_user
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
+from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Project
 from omnigent.entities.project import is_project_owner
 from omnigent.errors import ErrorCode, OmnigentError
@@ -136,7 +137,10 @@ class BetaGate:
                     )
                 return BetaCaller(user_id, project, level)
 
-            return await asyncio.to_thread(resolve)
+            resolved = await asyncio.to_thread(resolve)
+            # The request's audit row names the Factory it acted on.
+            add_audit_attrs(project_id=resolved.project.id)
+            return resolved
 
         return caller
 

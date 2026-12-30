@@ -360,6 +360,13 @@ def _claim_link(
         channel_id=channel_id,
         took_over=claimed.took_over,
     )
+    factory.queue_usage(
+        "connection.added",
+        project_id=project_id,
+        user_id=actor,
+        author="person",
+        props={"provider": SLACK.source},
+    )
     return _link_json(binding_id, payload, factory)
 
 
@@ -902,6 +909,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             )
 
         removed_task = await asyncio.to_thread(remove)
+        request.app.state.factory.queue_usage(
+            "connection.removed",
+            project_id=caller.project.id,
+            user_id=caller.user_id,
+            author="person",
+            props={"provider": SLACK.source},
+        )
         if removed_task:
             await sync_manager(request, removed_task, removed=True)
         try:
