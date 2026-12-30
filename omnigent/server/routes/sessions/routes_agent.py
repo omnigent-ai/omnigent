@@ -20,6 +20,7 @@ from fastapi.responses import Response
 from omnigent.automations_availability import (
     ACCEPTED_TOOL_GROUPS_HEADER,
     AUTOMATIONS_HEADER,
+    INBOX_DECISIONS_HEADER,
     NEGOTIATED_TOOL_GROUPS,
     SPACES_HEADER,
     USER_INBOX_HEADER,
@@ -537,6 +538,9 @@ def register_agent_routes(
                 )
                 inbox_on = False
             selection_headers[USER_INBOX_HEADER] = "1" if inbox_on else "0"
+            selection_headers[INBOX_DECISIONS_HEADER] = (
+                "1" if inbox_on and request.app.state.inbox_decisions_available() else "0"
+            )
         spaces_available = getattr(request.app.state, "spaces_available", None)
         selection_headers[SPACES_HEADER] = (
             "1" if spaces_available is not None and spaces_available() else "0"

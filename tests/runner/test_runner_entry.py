@@ -4906,14 +4906,15 @@ async def test_runner_hides_scheduled_task_tools_only_when_server_turns_automati
 
 @pytest.mark.asyncio
 async def test_runner_keeps_user_inbox_tools_only_when_the_server_turns_them_on(tmp_path):
-    from omnigent.automations_availability import USER_INBOX_HEADER
+    from omnigent.automations_availability import INBOX_DECISIONS_HEADER, USER_INBOX_HEADER
     from omnigent.tools.manager import ToolManager
     from tests.server.helpers import build_agent_bundle
 
     # The group is on by default, so a plain agent gets the tools where offered.
     bundle = build_agent_bundle("inbox-agent")
     # No header is a server without the Inbox routes, so the tools would only fail.
-    gate_headers = [{USER_INBOX_HEADER: "0"}, {USER_INBOX_HEADER: "1"}, {}]
+    on, decisions = {USER_INBOX_HEADER: "1"}, {INBOX_DECISIONS_HEADER: "1"}
+    gate_headers = [{USER_INBOX_HEADER: "0"}, on, {}, {**on, **decisions}, decisions]
 
     def handler(request):
         return httpx.Response(
@@ -4933,14 +4934,21 @@ async def test_runner_keeps_user_inbox_tools_only_when_the_server_turns_them_on(
             await _resolve_agent_spec_from_server(
                 client, _AgentSpecCache(tmp_path), "ag_inbox", session_id="session"
             )
-            for _ in range(3)
+            for _ in range(5)
         ]
 
     def advertised(spec):
         names = {schema["function"]["name"] for schema in ToolManager(spec).get_tool_schemas()}
-        return {"sys_user_inbox_post", "sys_user_inbox_list", "sys_user_inbox_withdraw"} <= names
+        inbox = {"sys_user_inbox_post", "sys_user_inbox_list", "sys_user_inbox_withdraw"} <= names
+        return inbox, "sys_user_inbox_ask" in names
 
-    assert [advertised(result.spec) for result in results] == [False, True, False]
+    assert [advertised(result.spec) for result in results] == [
+        (False, False),
+        (True, False),
+        (False, False),
+        (True, True),
+        (False, False),
+    ]
 
 
 @pytest.mark.asyncio

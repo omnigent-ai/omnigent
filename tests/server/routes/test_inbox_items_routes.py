@@ -100,6 +100,7 @@ def _app(
     *,
     enabled: bool = True,
     auth: bool = False,
+    decisions: bool = False,
     **extra: Any,
 ) -> FastAPI:
     if auth:
@@ -116,7 +117,11 @@ def _app(
             stores.conversations.storage_location
         ),
         feature_flags=resolve_feature_flags(
-            {"OMNIGENT_FEATURES": "" if enabled else "-user_inbox"}
+            {
+                "OMNIGENT_FEATURES": ",".join(
+                    [*([] if enabled else ["-user_inbox"]), *(["inbox_decisions"] * decisions)]
+                )
+            }
         ),
         **extra,
     )
@@ -140,6 +145,53 @@ def _session(
     return stores.conversations.create_conversation(
         agent_id=agent_id, runner_id=runner_id, sub_agent_name=sub_agent_name
     ).id
+
+
+_DATABASE = "Which database should carts use?"
+_QUESTIONS = [
+    {
+        "question": _DATABASE,
+        "header": "Database",
+        "options": [{"label": "Postgres", "description": "We run it already"}, {"label": "Redis"}],
+        "recommended": "Postgres",
+    },
+    {
+        "question": "Move existing carts?",
+        "header": "Migration",
+        "options": [{"label": "Yes"}, {"label": "No"}],
+    },
+]
+
+
+def _decision(**overrides: Any) -> dict[str, Any]:
+    media = [{"type": "questions", "questions": _QUESTIONS}]
+    return _body(**{"kind": "decision", "title": "Cart storage", "media": media, **overrides})
+
+
+@pytest_asyncio.fixture()
+async def asking(stores: SimpleNamespace, tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
+    """A client of a server that takes decisions."""
+    transport = httpx.ASGITransport(app=_app(stores, tmp_path, decisions=True))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        yield c
+
+
+async def _posted(
+    client: httpx.AsyncClient, stores: SimpleNamespace, item: dict[str, Any], **session: Any
+) -> tuple[str, str]:
+    """Post *item* from a session whose host is away; return the session and answer URL."""
+    bound = {"host_id": "e" * 32, "workspace": "/w", "runner_id": token_bound_runner_id(_TOKEN)}
+    source = stores.conversations.create_conversation(
+        agent_id=_INBOX_AGENT, **{**bound, **session}
+    ).id
+    resp = await client.post("/v1/inbox/items", json=item, headers=_from(source))
+    assert resp.status_code == 200, resp.text
+    return source, f"/v1/sessions/{source}/inbox-items/{resp.json()['item']['id']}/answer"
+
+
+def _saved(stores: SimpleNamespace, session_id: str) -> list[str]:
+    pending = stores.conversations.list_pending_inputs(session_id)
+    return [item.data.content[0]["text"] for item in pending]
 
 
 def _from(session_id: str, token: str = _TOKEN) -> dict[str, str]:
@@ -1251,3 +1303,172 @@ async def test_a_per_request_gate_turns_the_routes_on_and_off(
         gate["on"] = True
         assert (await c.get("/v1/inbox/items")).status_code == 200
         assert (await c.get("/v1/info")).json()["inbox_items_available"] is True
+
+
+@pytest.mark.parametrize(
+    ("item", "error"),
+    [
+        (_decision(media=[]), "a decision carries one questions block"),
+        (_decision(kind="info"), "a decision carries one questions block"),
+        (
+            _decision(
+                media=[{"type": "questions", "questions": [{**_QUESTIONS[0], "recommended": "X"}]}]
+            ),
+            "recommended must be one of its option labels",
+        ),
+    ],
+)
+async def test_a_decision_needs_well_formed_questions(
+    asking: httpx.AsyncClient, stores: SimpleNamespace, item: dict[str, Any], error: str
+) -> None:
+    resp = await asking.post("/v1/inbox/items", json=item, headers=_from(_session(stores)))
+    assert resp.status_code == 422
+    assert error in resp.text
+
+
+async def test_without_the_feature_nothing_new_is_asked_or_replied_to(
+    client: httpx.AsyncClient, asking: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    refused = await client.post(
+        "/v1/inbox/items", json=_decision(), headers=_from(_session(stores))
+    )
+    assert refused.status_code == 400
+    _, reply_url = await _posted(client, stores, _body())
+    assert (await client.post(reply_url, json={"note": "Later"})).status_code == 404
+    # One asked before the feature was turned off can still be answered.
+    source, answer_url = await _posted(asking, stores, _decision())
+    assert (await client.post(answer_url, json={"note": "Your call"})).status_code == 200
+    assert len(_saved(stores, source)) == 1
+
+
+async def test_an_answer_becomes_the_sessions_next_message_and_closes_the_item(
+    asking: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    source, url = await _posted(asking, stores, _decision())
+    empty = await asking.post(url, json={"answers": {"Not a question?": "Yes"}})
+    assert (empty.status_code, _saved(stores, source)) == (400, [])
+
+    # The form marks the recommended option's label.
+    resp = await asking.post(
+        url, json={"answers": {_DATABASE: "Postgres (recommended)"}, "note": "Keep Redis too."}
+    )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    kept = (
+        f"Q: {_DATABASE}\nA: Postgres\nQ: Move existing carts?\nA: (skipped)\n"
+        "Note: Keep Redis too."
+    )
+    assert (body["delivery"], body["status"], body["resolution"]) == ("saved", "done", "answered")
+    assert (body["feedback_text"], body["unread_count"]) == (kept, 0)
+    assert _saved(stores, source) == [f'[Answer to your Inbox question "Cart storage"]\n{kept}']
+    [message] = stores.conversations.list_pending_inputs(source)
+    assert message.data.startup_options.user_authored is True
+
+    again = await asking.post(url, json={"note": "Actually, Redis"})
+    assert again.status_code == 409
+    assert len(_saved(stores, source)) == 1
+
+
+@pytest.mark.parametrize(
+    ("first", "status", "kept"),
+    [({"note": "First"}, "done", "Note: First"), ({"dismissed": True}, "dismissed", None)],
+)
+async def test_an_answer_whose_item_stayed_open_is_not_replaced_by_a_later_one(
+    asking: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    first: dict[str, Any],
+    status: str,
+    kept: str | None,
+) -> None:
+    source, url = await _posted(asking, stores, _decision())
+    with monkeypatch.context() as patch:
+        # The server stops between saving the message and closing the item.
+        patch.setattr(stores.inbox, "update", lambda *_, **__: None)
+        assert (await asking.post(url, json=first)).status_code == 404
+
+    assert (await asking.post(url, json={"note": "Second"})).status_code == 409
+
+    assert len(_saved(stores, source)) == 1
+    [item] = (await asking.get("/v1/inbox/items")).json()["data"]
+    feedback = item["feedback_text"]
+    assert (item["status"], feedback and feedback.splitlines()[-1]) == (status, kept)
+
+
+async def test_only_the_owner_in_person_answers_and_only_through_its_session(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    transport = httpx.ASGITransport(app=_app(stores, tmp_path, auth=True, decisions=True))
+    alice = {"X-Forwarded-Email": "alice@example.com"}
+    bob = {"X-Forwarded-Email": "bob@example.com"}
+    source, other = _session(stores), _session(stores)
+    for session_id in (source, other):
+        stores.permissions.grant("alice@example.com", session_id, LEVEL_OWNER)
+        stores.permissions.grant("bob@example.com", session_id, LEVEL_OWNER)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        posted = await c.post(
+            "/v1/inbox/items", json=_decision(), headers={**alice, **_from(source)}
+        )
+        path = f"inbox-items/{posted.json()['item']['id']}/answer"
+        answers = [
+            (source, {**alice, **_from(source)}, 403),
+            (source, bob, 404),
+            (other, alice, 404),
+        ]
+        for session_id, headers, status in answers:
+            resp = await c.post(
+                f"/v1/sessions/{session_id}/{path}", json={"note": "Yes"}, headers=headers
+            )
+            assert resp.status_code == status, resp.text
+    assert _saved(stores, source) == []
+
+
+@pytest.mark.parametrize(("archived", "status"), [(True, 409), (False, 503)])
+async def test_an_answer_its_session_cannot_take_leaves_the_item_open_until_dismissed(
+    asking: httpx.AsyncClient, stores: SimpleNamespace, archived: bool, status: int
+) -> None:
+    # Without a host, nothing can restart the session's runner.
+    source, url = await _posted(asking, stores, _decision(), host_id=None, workspace=None)
+    if archived:
+        stores.conversations.update_conversation(source, archived=True)
+
+    assert (await asking.post(url, json={"note": "Yes"})).status_code == status
+    [item] = (await asking.get("/v1/inbox/items")).json()["data"]
+    assert item["status"] == "unread"
+
+    dismissed = (await asking.post(url, json={"dismissed": True})).json()
+    assert (dismissed["delivery"], dismissed["resolution"]) == ("unsent", "not_now")
+
+
+async def test_a_dismissed_question_and_a_reply_reach_the_session(
+    asking: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    source, url = await _posted(asking, stores, _decision())
+    resp = await asking.post(url, json={"dismissed": True})
+    assert (resp.status_code, resp.json()["status"]) == (200, "dismissed")
+    assert _saved(stores, source)[0].startswith(
+        '[The user dismissed your Inbox question "Cart storage" without answering]'
+    )
+
+    source, url = await _posted(asking, stores, _body())
+    resp = await asking.post(url, json={"note": "Wait until Monday"})
+    assert (resp.json()["resolution"], resp.json()["feedback_text"]) == (
+        "answered",
+        "Wait until Monday",
+    )
+    assert _saved(stores, source) == [
+        '[Reply to your Inbox item "Ramp up the flag"]\nWait until Monday'
+    ]
+
+
+async def test_dismissing_everything_keeps_questions_open(
+    asking: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    await _posted(asking, stores, _decision())
+    await _posted(asking, stores, _body())
+    marked = await asking.post("/v1/inbox/items/mark-read", json={"dismiss": True})
+    assert len(marked.json()["marked_ids"]) == 1
+    params = [("status", "unread"), ("status", "read")]
+    [left] = (await asking.get("/v1/inbox/items", params=params)).json()["data"]
+    assert left["kind"] == "decision"

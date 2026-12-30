@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import Any
 
 import pytest
 
+from omnigent.automations_availability import with_inbox_decisions
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.tool_dispatch import (
     _ALL_LOCAL_TOOLS,
@@ -51,8 +53,11 @@ def _names(spec: AgentSpec) -> set[str]:
 
 
 def test_tools_register_unless_the_spec_opts_out() -> None:
-    assert _names(AgentSpec(spec_version=1)) >= _USER_INBOX_TOOLS
-    opted_out = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(user_inbox=False))
+    offered = _USER_INBOX_TOOLS & _names(AgentSpec(spec_version=1))
+    assert offered == _USER_INBOX_TOOLS - {"sys_user_inbox_ask"}
+    asking = with_inbox_decisions(AgentSpec(spec_version=1))
+    assert _names(asking) >= _USER_INBOX_TOOLS
+    opted_out = replace(asking, tool_groups=ToolGroupsConfig(user_inbox=False))
     assert not _USER_INBOX_TOOLS & _names(opted_out)
     assert parse_tool_groups({"user_inbox": False}, spawn=False).user_inbox is False
     assert parse_tool_groups(None, spawn=False).user_inbox is True
@@ -76,6 +81,50 @@ async def test_post_forwards_the_body_with_the_source_session() -> None:
     (call,) = client.calls
     assert (call["verb"], call["url"], call["json"]) == ("POST", "/v1/inbox/items", arguments)
     assert call["headers"] == {ORCHESTRATION_SOURCE_HEADER: "conv_source"}
+
+
+@pytest.mark.asyncio
+async def test_ask_posts_a_decision_and_says_how_a_repeated_one_stands() -> None:
+    answered = {"status": "done", "resolution": "answered", "feedback_text": "Q: Ship?\nA: Yes"}
+    client = _RecordingClient(
+        _Resp({"item": {"id": "i1"}, "duplicate": False}),
+        _Resp({"item": {"id": "i1", "title": "Ship it", **answered}, "duplicate": True}),
+        _Resp({"item": {"id": "i2"}, "duplicate": False}),
+    )
+    question = {
+        "question": "Ship?",
+        "header": "Release",
+        "options": [{"label": "Yes"}, {"label": "No"}],
+    }
+
+    async def ask(question: dict[str, Any]) -> dict[str, Any]:
+        arguments = {"title": "Ship it", "context_md": "Tests pass.", "questions": [question]}
+        return json.loads(
+            await execute_tool(
+                tool_name="sys_user_inbox_ask",
+                arguments=json.dumps(arguments),
+                server_client=client,
+                conversation_id="conv_source",
+            )
+        )
+
+    first = await ask(question)
+    assert (first["item_id"], first["duplicate"]) == ("i1", False)
+    assert "arrives here as a new message" in first["detail"]
+    assert await ask(question) == {"item_id": "i1", "duplicate": True, **answered}
+    await ask({**question, "question": "Ship on Friday?"})
+
+    posts = [call["json"] for call in client.calls]
+    assert {key: value for key, value in posts[0].items() if key != "topic"} == {
+        "kind": "decision",
+        "title": "Ship it",
+        "body_md": "Tests pass.",
+        "links": [],
+        "media": [{"type": "questions", "questions": [question]}],
+    }
+    # Only the same questions count as a repeat.
+    assert posts[0]["topic"] == posts[1]["topic"] != posts[2]["topic"]
+    assert client.calls[0]["headers"] == {ORCHESTRATION_SOURCE_HEADER: "conv_source"}
 
 
 @pytest.mark.asyncio

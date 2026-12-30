@@ -3,7 +3,8 @@
 Posting or withdrawing an item is for agents only: the request must come from a
 session the caller owns, through that session's runner, and the session's
 agent must enable the ``user_inbox`` tool group. ``GET``, ``PATCH`` and
-``POST /v1/inbox/items/mark-read`` serve the owner's Inbox.
+``POST /v1/inbox/items/mark-read`` serve the owner's Inbox, and the answer route
+sends what the owner replies to the session that posted the item.
 """
 
 from __future__ import annotations
@@ -14,18 +15,20 @@ import dataclasses
 import logging
 import re
 import time
+import uuid
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from omnigent.db.db_models import INBOX_MAX_STORED_BYTES
 from omnigent.debug_logging import debug_event
 from omnigent.entities import InboxItem
+from omnigent.entities.workflow_questions import answers_from_content
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime.workflow import _find_spec_by_name
-from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.inbox_dedupe import (
     DedupeInputs,
     InvalidLinkError,
@@ -37,8 +40,10 @@ from omnigent.server.inbox_dedupe import (
 )
 from omnigent.server.inbox_media import MAX_MEDIA_BLOCKS, InboxMediaBlock, stored_media
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
-from omnigent.server.routes._agent_origin import require_agent_origin
-from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._agent_origin import is_agent_connection, require_agent_origin
+from omnigent.server.routes._auth_helpers import require_access, require_user
+from omnigent.server.routes.sessions.routes_events import _raise_if_runner_on_another_replica
+from omnigent.server.startup_inputs import deliver_turn_result, input_content, session_inputs
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore
 from omnigent.stores.inbox_item_store import (
     INBOX_ITEMS_PER_SESSION,
@@ -48,6 +53,7 @@ from omnigent.stores.inbox_item_store import (
     InboxSessionCapError,
     NewInboxItem,
 )
+from omnigent.util.session_lifecycle import is_session_closed
 from omnigent.util.uuid import normalize_uuid
 
 _logger = logging.getLogger(__name__)
@@ -57,6 +63,8 @@ MAX_ACTIONS_PER_ITEM = 3
 # Most characters of feedback one answer may carry. Even this many four-byte
 # characters stay well under the stored-size limit.
 MAX_FEEDBACK_CHARS = 2000
+# An answer reaches its session whole; the item keeps the first MAX_FEEDBACK_CHARS of it.
+MAX_ANSWER_CHARS = 10_000
 # The unread badge counts up to this many; GET reports when the count is capped.
 UNREAD_COUNT_LIMIT = 100
 # Unread items one mark-read call reads, so each call is one bounded transaction.
@@ -70,7 +78,7 @@ MAX_TOPIC_CHARS = 128
 # Names the stored-size limit, so an agent whose post is refused knows to shorten it.
 _STORED_SIZE_LIMIT = f"at most {INBOX_MAX_STORED_BYTES:,} bytes after compression"
 
-InboxItemKind = Literal["followup", "info", "reminder"]
+InboxItemKind = Literal["followup", "info", "reminder", "decision"]
 InboxItemStatus = Literal["unread", "read", "done", "dismissed"]
 InboxItemResolution = Literal[
     "none", "action_taken", "already_done", "useful", "not_relevant", "incorrect", "not_now"
@@ -149,6 +157,31 @@ class CreateInboxItemRequest(BaseModel):
     topic: str = Field(min_length=1, max_length=100)
     expires_at: int | None = Field(default=None, gt=0, le=MAX_EPOCH)
 
+    @model_validator(mode="after")
+    def _only_a_decision_asks(self) -> CreateInboxItemRequest:
+        asks = sum(block.type == "questions" for block in self.media)
+        if asks != (self.kind == "decision"):
+            raise ValueError("a decision carries one questions block, and no other kind has any")
+        return self
+
+
+AnswerText = Annotated[str, Field(min_length=1, max_length=MAX_ANSWER_CHARS)]
+
+
+class AnswerInboxItemRequest(BaseModel):
+    """Body for ``POST /v1/sessions/{session_id}/inbox-items/{item_id}/answer``.
+
+    ``answers`` holds a decision's answers by question text: an option's label or the
+    person's own words. ``note`` adds to them, or alone replies to any item.
+    ``dismissed`` closes a decision unanswered and tells its session so.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    answers: dict[str, AnswerText] = Field(default_factory=dict)
+    note: AnswerText | None = None
+    dismissed: bool = False
+
 
 class UpdateInboxItemRequest(BaseModel):
     """Body for ``PATCH /v1/inbox/items/{item_id}``.
@@ -215,6 +248,74 @@ def _log_item_update(
         )
 
 
+def _answer_text(item: InboxItem, body: AnswerInboxItemRequest) -> tuple[str, str | None]:
+    """The message *body* sends to the item's session, and what the item keeps of it."""
+    title = " ".join(item.title.split())
+    if body.dismissed and item.kind == "decision":
+        return (
+            f'[The user dismissed your Inbox question "{title}" without answering]\n'
+            "Don't ask it again unless they bring it up. Go on where a choice is safe to undo."
+        ), None
+    questions = next(
+        (block["questions"] for block in item.media if block.get("type") == "questions"), []
+    )
+    answers = answers_from_content(questions, body.answers)
+    if not body.note and not any(answer["answer"] for answer in answers):
+        raise OmnigentError("Answer a question or write a note", code=ErrorCode.INVALID_INPUT)
+    lines = []
+    for answer in answers:
+        lines += [f"Q: {answer['question']}", f"A: {answer['answer'] or '(skipped)'}"]
+    if body.note:
+        lines.append(f"Note: {body.note}" if lines else body.note)
+    kept = "\n".join(lines)
+    about = "Answer to your Inbox question" if questions else "Reply to your Inbox item"
+    return f'[{about} "{title}"]\n{kept}', kept[:MAX_FEEDBACK_CHARS]
+
+
+async def _send_to_source(
+    app: FastAPI,
+    conversation_store: ConversationStore,
+    item: InboxItem,
+    text: str,
+    user_id: str | None,
+) -> tuple[Literal["sent", "saved"], str]:
+    """Save *text* as the next message of the session that posted *item*, and send it.
+
+    :returns: ``"saved"`` when the session gets it only once its host is back, and the
+        text the session has: an earlier answer, if one got there first.
+    """
+    conv = await asyncio.to_thread(conversation_store.get_conversation, item.source_session_id)
+    inputs = session_inputs(app)
+    result: Literal["delivering", "saved", False] | None = False
+    input_id = uuid.uuid5(uuid.NAMESPACE_URL, f"inbox-answer:{item.id}").hex
+    if (
+        conv is not None
+        and inputs is not None
+        and not is_session_closed(conv.labels, conv.title, conversation_id=conv.id)
+    ):
+        if app.state.host_sharded:
+            await _raise_if_runner_on_another_replica(conv, app.state, conversation_store)
+        result = await deliver_turn_result(
+            app, inputs, conv, text, user_id=user_id, stable_id=input_id, user_authored=True
+        )
+    if conv is None or result is False:
+        raise OmnigentError(
+            "The session that posted this is archived or closed, so it can't take your answer",
+            code=ErrorCode.CONFLICT,
+        )
+    saved = await asyncio.to_thread(conversation_store.get_item, conv.id, input_id)
+    if result is None and saved is None:
+        raise OmnigentError(
+            "The session that posted this can't be reached, so your answer wasn't sent. "
+            "Try again later.",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        )
+    return (
+        "sent" if result == "delivering" else "saved",
+        text if saved is None else input_content(saved)[0]["text"],
+    )
+
+
 def _parse_cursor(after: str | None) -> tuple[int, str] | None:
     if after is None:
         return None
@@ -228,6 +329,7 @@ def create_inbox_items_router(
     store: InboxItemStore,
     *,
     enabled: Callable[[str], bool],
+    decisions_enabled: Callable[[], bool] = lambda: False,
     conversation_store: ConversationStore,
     agent_store: AgentStore,
     agent_cache: Any,
@@ -239,6 +341,8 @@ def create_inbox_items_router(
     :param store: Store for Inbox items.
     :param enabled: Whether Inbox items are on for the caller, given the caller's
         user id; every route returns 404 when it is false.
+    :param decisions_enabled: Whether agents may post decisions and people may reply to
+        other items. A decision posted earlier can be answered either way.
     :param conversation_store: Store used to load the posting session.
     :param agent_store: Store used to load that session's agent.
     :param agent_cache: Cache used to load the agent's spec.
@@ -304,14 +408,21 @@ def create_inbox_items_router(
         source_session_id, agent_id = await asyncio.to_thread(
             _inbox_agent, request, owner, "Inbox posts"
         )
-        # Its session is hidden from the viewer, so a reply into it would be unseen.
-        if normalize_uuid(agent_id) in PROACTIVE_AGENT_IDS and any(
-            action.target == "source_session" for action in body.actions
-        ):
+        if body.kind == "decision" and not decisions_enabled():
             raise OmnigentError(
-                "Omni Advisor items cannot use target 'source_session'; omit target",
-                code=ErrorCode.INVALID_INPUT,
+                "This server does not take Inbox questions", code=ErrorCode.INVALID_INPUT
             )
+        # Its session is hidden from the viewer, so a reply into it would be unseen.
+        if normalize_uuid(agent_id) in PROACTIVE_AGENT_IDS:
+            if body.kind == "decision":
+                raise OmnigentError(
+                    "Omni Advisor items cannot ask questions", code=ErrorCode.INVALID_INPUT
+                )
+            if any(action.target == "source_session" for action in body.actions):
+                raise OmnigentError(
+                    "Omni Advisor items cannot use target 'source_session'; omit target",
+                    code=ErrorCode.INVALID_INPUT,
+                )
 
         links = [link.model_dump(exclude_none=True) for link in body.links]
         try:
@@ -491,6 +602,74 @@ def create_inbox_items_router(
         if withdrawn:
             _log_item_update(item, "withdraw", "withdrawn")
         return {"item": _item_json(item), "withdrawn": withdrawn}
+
+    # Under the session's path, so the request reaches the replica that holds its host.
+    @router.post("/sessions/{session_id}/inbox-items/{item_id}/answer")
+    async def answer_inbox_item(
+        request: Request, session_id: str, item_id: str, body: AnswerInboxItemRequest
+    ) -> dict[str, Any]:
+        """Send the caller's answer to the session that posted the item, then close the item.
+
+        The answer is saved as the session's next message before the item closes, so it
+        outlives a crash, and a host that is away gets it once it is back.
+        """
+        user_id = require_user(request, auth_provider)
+        owner = _owner(request)
+        if is_agent_connection(request):
+            raise OmnigentError("Only a person can answer an Inbox item", code=ErrorCode.FORBIDDEN)
+        item = (
+            await asyncio.to_thread(store.get, item_id, owner)
+            if _ITEM_ID.fullmatch(item_id)
+            else None
+        )
+        if (
+            item is None
+            or normalize_uuid(item.source_session_id) != normalize_uuid(session_id)
+            or (item.kind != "decision" and not decisions_enabled())
+        ):
+            raise OmnigentError("Inbox item not found", code=ErrorCode.NOT_FOUND)
+        await require_access(user_id, session_id, LEVEL_EDIT, permission_store, conversation_store)
+        text, kept = _answer_text(item, body)
+        if item.status not in ("unread", "read"):
+            raise OmnigentError("This item is already closed", code=ErrorCode.CONFLICT)
+        delivery: Literal["sent", "saved", "unsent"] = "unsent"
+        got = text
+        try:
+            delivery, got = await _send_to_source(
+                request.app, conversation_store, item, text, user_id
+            )
+        except OmnigentError as exc:
+            # A dismissal closes the item even if its session can't hear of it.
+            if kept is not None or exc.code == ErrorCode.WRONG_REPLICA:
+                raise
+        if got != text:
+            unanswered = got.startswith("[The user dismissed ")
+            kept = None if unanswered else got.partition("\n")[2][:MAX_FEEDBACK_CHARS]
+        resolution = "answered" if kept is not None else "not_now"
+        closed = await asyncio.to_thread(
+            lambda: store.update(
+                item.id,
+                owner,
+                status="done" if kept is not None else "dismissed",
+                resolution=resolution,
+                feedback_text=kept,
+                now=int(time.time()),
+            )
+        )
+        if closed is None:
+            raise OmnigentError("Inbox item not found", code=ErrorCode.NOT_FOUND)
+        _log_item_update(closed, "answer", resolution)
+        if got != text:
+            raise OmnigentError("This item was already answered", code=ErrorCode.CONFLICT)
+        unread = await asyncio.to_thread(
+            lambda: store.count_unread(owner, limit=UNREAD_COUNT_LIMIT)
+        )
+        return {
+            **_item_json(closed),
+            "delivery": delivery,
+            "unread_count": unread,
+            "unread_count_capped": unread >= UNREAD_COUNT_LIMIT,
+        }
 
     @router.patch("/inbox/items/{item_id}")
     async def update_inbox_item(

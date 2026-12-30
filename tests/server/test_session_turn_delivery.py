@@ -815,6 +815,53 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_a_turn_saved_while_a_persons_host_was_away_goes_out_once_when_it_connects(
+    db_uri: str, managed: bool
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    host_id = "e" * 32
+    session = conversations.create_conversation(
+        agent_id=uuid.uuid4().hex, runner_id=RUNNER, host_id=host_id, workspace="/workspace"
+    )
+    hosts: dict[str, Any] = {}
+    inputs = ManagedStartupInputs(conversations, hosts)  # type: ignore[arg-type]
+    sent: list[str] = []
+
+    async def dispatch(
+        context: StartupInputContext, session_id: str, event: SessionEventInput
+    ) -> dict[str, bool | str]:
+        assert await context.claim(conversations, session_id)
+        sent.append(event.data["content"][0]["text"])
+        return {"queued": True}
+
+    inputs.dispatch = dispatch
+    # Another replica could hold the host of a sharded server; a person's request was routed here.
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            tunnel_registry={}, feature_flags=FeatureFlags(), host_sharded=True, host_store=None
+        )
+    )
+    answer = {"user_id": None, "stable_id": "a" * 32, "user_authored": True}
+    try:
+        assert await deliver_turn_result(app, inputs, session, "Yes", **answer) is None
+        assert [item.id for item in conversations.list_pending_inputs(session.id)] == ["a" * 32]
+
+        hosts[host_id] = SimpleNamespace(host_id=host_id, registered_with_managed_token=managed)
+        inputs.own_host_connected(app, host_id)
+        inputs.own_host_connected(app, host_id)
+        if managed:
+            # Its own worker serves a managed host.
+            assert not inputs._own_host_scans
+            return
+        await poll_until_async(lambda: sent == ["Yes"], timeout_s=DELIVERY_TIMEOUT_S)
+        await _settled(inputs, session.id, sent)
+        assert (sent, conversations.list_pending_inputs(session.id)) == (["Yes"], [])
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["shutdown", "enqueue", "flip"])
 @pytest.mark.parametrize("delivery_enabled", [False, True])
 async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(

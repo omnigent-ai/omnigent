@@ -9,6 +9,10 @@ queue of background-work results.
 ``sys_user_inbox_post``
     Post one suggestion to the owner's Inbox.
 
+``sys_user_inbox_ask``
+    Ask questions that wait there; the answer arrives as the session's next message.
+    Offered only when the server enables the ``inbox_decisions`` feature.
+
 ``sys_user_inbox_list``
     List the agent's recent suggestions with the owner's responses.
 
@@ -20,6 +24,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from omnigent.entities.workflow_questions import OPTIONS_MAX, OPTIONS_MIN, QUESTIONS_MAX
 from omnigent.tools.base import Tool
 
 # How far back sys_user_inbox_list reads, so the agent sees what it already posted.
@@ -177,6 +182,100 @@ class SysUserInboxPostTool(Tool):
         }
 
 
+class SysUserInboxAskTool(Tool):
+    """Ask questions that wait in the owner's Inbox. Dispatched to ``POST /v1/inbox/items``."""
+
+    @classmethod
+    def name(cls) -> str:
+        """:returns: ``"sys_user_inbox_ask"``."""
+        return "sys_user_inbox_ask"
+
+    @classmethod
+    def description(cls) -> str:
+        """:returns: Human-readable description of the tool."""
+        return (
+            "Ask the user to decide something without waiting for them. The questions stay in "
+            "their Inbox, with your options as buttons or in their own words, until they "
+            "answer, even if this session's host sleeps or restarts. The answer arrives here "
+            "as a new message. Use it when the user may be away and the choice is theirs, or "
+            "for a step only they can take, such as signing in (offer 'Done' and 'I can't'). If "
+            "they are here and you can't go on without them, ask in the conversation instead. "
+            "Don't ask what you can look up, or where one choice is safe to undo: take it and "
+            "say so. They will not have this session open, so say what you are doing, what "
+            "each option leads to and which you recommend. Ask everything about one subject in "
+            "one call. Then finish what doesn't depend on the answer and end your turn; don't "
+            "poll. Withdraw the item with sys_user_inbox_withdraw once you no longer need it. "
+            "duplicate: true means you already asked this; the reply says how it stands."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        """:returns: The OpenAI-format tool schema."""
+        post = SysUserInboxPostTool().get_schema()["function"]["parameters"]["properties"]
+        option = {
+            "type": "object",
+            "properties": {
+                "label": {"type": "string", "description": "Button text, a few words."},
+                "description": {
+                    "type": "string",
+                    "description": "What choosing it leads to, in a sentence.",
+                },
+            },
+            "required": ["label"],
+            "additionalProperties": False,
+        }
+        question = {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "header": {"type": "string", "description": "Its subject in one or two words."},
+                "options": {
+                    "type": "array",
+                    "items": option,
+                    "minItems": OPTIONS_MIN,
+                    "maxItems": OPTIONS_MAX,
+                },
+                "recommended": {
+                    "type": "string",
+                    "description": "The label of the option you would choose.",
+                },
+            },
+            "required": ["question", "header", "options"],
+            "additionalProperties": False,
+        }
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": {
+                            "type": "string",
+                            "description": "What is to be decided, in under 100 characters.",
+                        },
+                        "context_md": {
+                            "type": "string",
+                            "description": (
+                                "Markdown: what the user needs to know to answer without "
+                                "opening this session, under 8000 characters."
+                            ),
+                        },
+                        "questions": {
+                            "type": "array",
+                            "items": question,
+                            "minItems": 1,
+                            "maxItems": QUESTIONS_MAX,
+                        },
+                        "links": post["links"],
+                    },
+                    "required": ["title", "context_md", "questions"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+
 class SysUserInboxListTool(Tool):
     """List recent Inbox items. Dispatched to ``GET /v1/inbox/items``."""
 
@@ -191,7 +290,7 @@ class SysUserInboxListTool(Tool):
         return (
             f"List the user's Inbox items from the last {USER_INBOX_LIST_WINDOW_DAYS} days in "
             "every status, with each item's topic and how the user responded: read, done (an "
-            "action taken, or already done), or a Dismiss reason (useful, not relevant, "
+            "action taken, answered, or already done), or a Dismiss reason (useful, not relevant, "
             "incorrect, not now). A withdrawn item was taken back by its posting agent. "
             "Use it before posting to avoid repeats and to learn what the "
             "user wants."

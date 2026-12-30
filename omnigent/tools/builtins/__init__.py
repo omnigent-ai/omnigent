@@ -97,6 +97,7 @@ from omnigent.tools.builtins.timer import (
 )
 from omnigent.tools.builtins.update_comment import UpdateCommentTool
 from omnigent.tools.builtins.user_inbox import (
+    SysUserInboxAskTool,
     SysUserInboxListTool,
     SysUserInboxPostTool,
     SysUserInboxWithdrawTool,
@@ -157,6 +158,7 @@ __all__ = [
     "SysTimerCancelTool",
     "SysTimerSetTool",
     "SysTriggerSubscriptionUpdateTool",
+    "SysUserInboxAskTool",
     "SysUserInboxListTool",
     "SysUserInboxPostTool",
     "SysUserInboxWithdrawTool",

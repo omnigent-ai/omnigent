@@ -685,6 +685,41 @@
         "title": "AgentObject",
         "type": "object"
       },
+      "AnswerInboxItemRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/sessions/{session_id}/inbox-items/{item_id}/answer`.\n\n`answers` holds a decision's answers by question text: an option's label or the\nperson's own words. `note` adds to them, or alone replies to any item.\n`dismissed` closes a decision unanswered and tells its session so.",
+        "properties": {
+          "answers": {
+            "additionalProperties": {
+              "maxLength": 10000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": "Answers",
+            "type": "object"
+          },
+          "dismissed": {
+            "default": false,
+            "title": "Dismissed",
+            "type": "boolean"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 10000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "title": "AnswerInboxItemRequest",
+        "type": "object"
+      },
       "AutomaticSessionRenameRequest": {
         "additionalProperties": false,
         "description": "Proposed title for a framework or agent-initiated rename.",
@@ -2768,7 +2803,8 @@
             "enum": [
               "followup",
               "info",
-              "reminder"
+              "reminder",
+              "decision"
             ],
             "title": "Kind",
             "type": "string"
@@ -2783,7 +2819,21 @@
           },
           "media": {
             "items": {
-              "$ref": "#/components/schemas/ChartBlock"
+              "discriminator": {
+                "mapping": {
+                  "chart": "#/components/schemas/ChartBlock",
+                  "questions": "#/components/schemas/QuestionsBlock"
+                },
+                "propertyName": "type"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/ChartBlock"
+                },
+                {
+                  "$ref": "#/components/schemas/QuestionsBlock"
+                }
+              ]
             },
             "maxItems": 3,
             "title": "Media",
@@ -8013,6 +8063,31 @@
           "base_sha"
         ],
         "title": "PullRequestCommentAnchor",
+        "type": "object"
+      },
+      "QuestionsBlock": {
+        "additionalProperties": false,
+        "description": "What a decision asks, in the form `sys_workflow_request_input` uses.",
+        "properties": {
+          "questions": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Questions",
+            "type": "array"
+          },
+          "type": {
+            "const": "questions",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "questions"
+        ],
+        "title": "QuestionsBlock",
         "type": "object"
       },
       "QueuedEvent": {
@@ -27008,6 +27083,70 @@
         "summary": "Get Session Context Breakdown",
         "tags": [
           "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/inbox-items/{item_id}/answer": {
+      "post": {
+        "description": "Send the caller's answer to the session that posted the item, then close the item.\n\nThe answer is saved as the session's next message before the item closes, so it\noutlives a crash, and a host that is away gets it once it is back.",
+        "operationId": "answer_inbox_item_v1_sessions__session_id__inbox_items__item_id__answer_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "title": "Item Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnswerInboxItemRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Answer Inbox Item V1 Sessions  Session Id  Inbox Items  Item Id  Answer Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Answer Inbox Item",
+        "tags": [
+          "inbox_items"
         ]
       }
     },

@@ -563,6 +563,7 @@ async def deliver_turn_result(
     label_keys: tuple[str, ...] | None = None,
     delivery_claim: DeliveryClaim | None = None,
     factory_delivery: bool = False,
+    user_authored: bool = False,
 ) -> Literal["delivering", "saved", False] | None:
     """Save *text* as the session's next user turn and start delivering it.
 
@@ -570,7 +571,10 @@ async def deliver_turn_result(
     sharding are enabled. A retry with the same *stable_id*, 32 lowercase hex
     characters, finds the saved turn instead of adding another.
 
-    :returns: The accepted state, False to drop, or None to retry later.
+    :param user_authored: A person wrote *text*, in a request its session routed here,
+        so a host no replica holds is asleep and the turn is saved for its return.
+    :returns: The accepted state, False to drop, or None to retry later. None can also
+        mean saved and waiting for the session's host.
     """
     factory_delivery = factory_delivery and _feature_enabled(app, Feature.FACTORY_DIGEST_WRITES)
     candidate = NewConversationItem(
@@ -597,7 +601,11 @@ async def deliver_turn_result(
         flags = getattr(app.state, "feature_flags", None)
         host_store = getattr(app.state, "host_store", None)
         sharded = getattr(app.state, "host_sharded", False)
-        if sharded and not (flags is not None and factory_may_be_enabled(flags)):
+        if (
+            sharded
+            and not user_authored
+            and not (flags is not None and factory_may_be_enabled(flags))
+        ):
             # Another replica may hold the host and this one can't tell: retry, as before.
             return None
         remote = False
@@ -653,7 +661,7 @@ async def deliver_turn_result(
             headers=Headers(),
             first=False,
             automatic=automatic,
-            user_authored=False,
+            user_authored=user_authored,
             # A held turn isn't delivered yet, so its caller's claim stays retryable.
             delivery_claim=(
                 replace(delivery_claim, complete=False)
@@ -708,6 +716,7 @@ class ManagedStartupInputs:
             tuple[int, str], tuple[HostConnection, asyncio.Task[None], asyncio.Event]
         ] = {}
         self._runner_workers: dict[tuple[int, str], tuple[Any, asyncio.Task[None]]] = {}
+        self._own_host_scans: set[asyncio.Task[None]] = set()
         self._deliveries: dict[tuple[int, str], asyncio.Task[Any]] = {}
         self._receipt_watches: dict[tuple[int, str, str], asyncio.Task[None]] = {}
         # When each submitted input still awaiting its echo was sent, for its hold.
@@ -1320,6 +1329,35 @@ class ManagedStartupInputs:
                 self._workers.pop(key, None)
 
         task.add_done_callback(remove_worker)
+
+    def own_host_connected(self, app: Any, host_id: str) -> None:
+        """Deliver, once per connection, what was saved while a person's own host was away.
+
+        A managed host's sessions have the worker :meth:`host_changed` starts.
+        """
+        connection = self.hosts.get(host_id)
+        if connection is None or connection.registered_with_managed_token:
+            return
+
+        async def deliver() -> None:
+            after = None
+            while self.hosts.get(host_id) is connection:
+                ids, after = await asyncio.to_thread(
+                    self.conversations.list_host_startup_work_page, host_id, after=after
+                )
+                for session_id in ids:
+                    await self.deliver_pending(app, session_id)
+                if after is None:
+                    return
+
+        def finished(task: asyncio.Task[None]) -> None:
+            self._own_host_scans.discard(task)
+            if not task.cancelled() and (error := task.exception()) is not None:
+                _logger.error("Unable to deliver saved inputs on host %s", host_id, exc_info=error)
+
+        task = asyncio.create_task(deliver(), name=f"own-host-inputs-{host_id}")
+        self._own_host_scans.add(task)
+        task.add_done_callback(finished)
 
     def runner_changed(self, app: Any, runner_id: str) -> None:
         """Recover saved turns in one paged pass for this runner connection."""
@@ -2340,6 +2378,7 @@ class ManagedStartupInputs:
             *([self._factory_idle_task] if self._factory_idle_task is not None else []),
             *(task for _, task, _ in self._workers.values()),
             *(task for _, task in self._runner_workers.values()),
+            *self._own_host_scans,
             *(task for task, _ in self._drains.values()),
             *self._deliveries.values(),
             *self._receipt_watches.values(),
