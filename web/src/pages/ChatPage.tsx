@@ -2022,6 +2022,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
     }),
   );
 
+  // The Space dock uses the area above the form for upload errors and retry actions.
+  const showStartingIndicator = dockTarget === null && liveness.kind === "starting";
   const connectionIndicator = useMemo(
     () => <ConnectionIndicator liveness={liveness} onShowReconnectHelp={onShowReconnectHelp} />,
     [liveness, onShowReconnectHelp],
@@ -2131,7 +2133,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             showCodexApprovalMode={showCodexApprovalMode}
             showGoalControl={showGoalControl}
             runnerOnline={runnerOnline}
-            startingIndicator={liveness.kind === "starting" ? connectionIndicator : null}
+            startingIndicator={showStartingIndicator ? connectionIndicator : null}
             runnerStarting={
               sandboxStatus?.stage !== "failed" &&
               (sandboxLaunching || liveness.kind === "starting")
