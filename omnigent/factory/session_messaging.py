@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError
@@ -17,6 +19,10 @@ if TYPE_CHECKING:
 
 # Clients cannot change this label, even when Factory is disabled.
 MANAGER_TARGET_LABEL = "omnigent.factory_slack_target"
+#: The events route's answer to a replayed forward: a success that saves nothing new.
+DUPLICATE_FORWARD_ANSWER: Mapping[str, bool] = MappingProxyType(
+    {"queued": False, "duplicate": True}
+)
 
 
 @dataclass(frozen=True)
@@ -27,6 +33,8 @@ class ForwardingDestination:
     delivery: ConnectionDelivery | None = None
     #: The forwarded message's key, noted once the forward is saved.
     replay: str | None = None
+    #: A replay of a saved forward: answered as delivered, and nothing new is saved.
+    duplicate: bool = False
 
 
 def forwarding_destination(
@@ -68,7 +76,7 @@ def forwarding_context(
 
 
 def note_forward(factory: FactoryRuntime, destination: ForwardingDestination) -> None:
-    """Note a saved forward through the beta hook, so a replay of it is refused."""
+    """Note a saved forward through the beta hook, so a replay of it isn't saved again."""
     from omnigent.factory.beta.slack_forwarding import note_forward as note
 
     note(factory, destination)

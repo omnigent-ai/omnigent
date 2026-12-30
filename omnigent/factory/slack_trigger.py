@@ -35,8 +35,7 @@ MANAGER_SENDER_FACTS_NOTE = (
 MANAGER_FORWARD_NOTE = (
     "<omnigent-slack-forwards>\n"
     "Begin each forward with its title alone on the first line, Slack <channel ID> <message "
-    "ts>, and write the sender lines after it. A forward refused as already forwarded was "
-    "delivered before: count it as accepted and never resend it.\n"
+    "ts>, and write the sender lines after it.\n"
     "</omnigent-slack-forwards>"
 )
 

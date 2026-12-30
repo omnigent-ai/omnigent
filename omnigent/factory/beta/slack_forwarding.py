@@ -38,7 +38,6 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 #: Why a forward is refused for now when the deployment can't say whether its project is a team.
 TEAM_UNREADABLE = "This project's team can't be read now; retry on a later poll"
-ALREADY_FORWARDED = "This message was already forwarded; the server recorded it before"
 FORWARD_KIND = "slack_forward"
 #: A forward's first line, its title: the link's channel, then the message's timestamp.
 _TITLE = re.compile(r"Slack ([CG][A-Z0-9]{2,30}) ([0-9]{10}\.[0-9]{6})")
@@ -98,7 +97,7 @@ def forwarding_destination(
     scheduled-task label means no added read, even with Factory enabled.
 
     :param message: The forward's text. When its first line is its title, a message
-        already saved through this link is refused as a duplicate.
+        already saved through this link is marked as a duplicate.
     """
     from omnigent.factory.beta.slack_link import claimed_binding, record
 
@@ -211,7 +210,7 @@ def forwarding_destination(
     title = _TITLE.fullmatch(message.partition("\n")[0]) if isinstance(message, str) else None
     replay = f"{binding_id}:{title[2]}" if title and title[1] == channel_id else None
     if replay and factory.beta.get_doc_after_gate(project.id, FORWARD_KIND, replay):
-        raise OmnigentError(ALREADY_FORWARDED, code=ErrorCode.CONFLICT)
+        return ForwardingDestination(router.id, "", duplicate=True)
     if marked is None:
         # The claimed binding above created this task, so its session may take the label.
         conversations.set_labels(source.id, {MANAGER_TARGET_LABEL: f"{project_id}:{binding_id}"})
@@ -234,7 +233,7 @@ def forwarding_destination(
 
 
 def note_forward(factory: FactoryRuntime, destination: ForwardingDestination) -> None:
-    """Note a saved forward's message, so a replay of it is refused as a duplicate."""
+    """Note a saved forward's message, so a replay of it is answered as a duplicate."""
     if destination.replay is None or destination.delivery is None:
         return
     project_id = destination.delivery.project_id

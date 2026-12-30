@@ -919,11 +919,11 @@ async def test_hardened_forward_saves_its_cap_before_delivery(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("caps_enabled", [True, False], ids=["saved-input", "dispatched"])
-async def test_a_replayed_forward_is_refused_and_the_next_message_in_its_thread_isnt(
+async def test_a_replay_is_answered_as_delivered_and_the_next_message_in_its_thread_is_saved(
     manager: Any, monkeypatch: pytest.MonkeyPatch, caps_enabled: bool
 ) -> None:
-    """A forward's message is noted once the Lead's input is saved, so a replay of it is refused
-    as a duplicate, while another message in the same thread is forwarded."""
+    """A forward's message is noted once the Lead's input is saved, so a replay of it gets a
+    success that saves nothing, while another message in the same thread is forwarded."""
     env, sent = manager, []
     env.app.state.factory_forwarded_caps_enabled = lambda: caps_enabled
     runner = _fake_runner(monkeypatch, sent)
@@ -946,11 +946,8 @@ async def test_a_replayed_forward_is_refused_and_the_next_message_in_its_thread_
         assert first.is_success, first.text
         assert saved("Login fails") == 1
         replayed = await forward("1700000000.000100", "Login fails")
-        assert replayed.status_code == 409, replayed.text
-        assert replayed.json()["error"] == {
-            "code": ErrorCode.CONFLICT,
-            "message": forwarding.ALREADY_FORWARDED,
-        }
+        assert replayed.status_code == first.status_code, replayed.text
+        assert replayed.json() == {"queued": False, "duplicate": True}
         assert saved("Login fails") == 1
         later = await forward("1700000000.000200", "Billing is wrong too")
         assert later.is_success, later.text
