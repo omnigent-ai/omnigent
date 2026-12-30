@@ -9973,8 +9973,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                 _bind_runner(meta, runner_id)
                 if runner_id is None:
-                    # A rotation that detaches the runner clears it, as clear_runner_id does.
-                    self._record_cleared_runner_receipt(session, meta, explicit_clear=True)
+                    from omnigent.server.managed_hosts import is_move_claim
+
+                    # Only detaching a real runner proves a stop, as clear_runner_id does.
+                    self._record_cleared_runner_receipt(
+                        session,
+                        meta,
+                        explicit_clear=expected_runner_id is not None
+                        and not is_move_claim(expected_runner_id),
+                    )
 
         run_write_transaction(self._session_immediate, "rotate_profiled_runner", write)
 

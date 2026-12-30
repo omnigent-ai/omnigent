@@ -1025,14 +1025,23 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
         site("move_claim_clear", lambda: store.clear_runner_id(created.id))
         # A second session shares the runner, so the rotation may detach it from this one.
         sharer = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w")
-        for session in (created.id, sharer.id):
-            store.replace_runner_id(session, prefix + "1" * 31)
-        site(
-            "reassign",
-            lambda: store.reassign_runner_with_host(
-                created.id, host_id, None, expected_runner_id=prefix + "1" * 31
-            ),
-        )
+        for name, runner_id in (
+            ("move_claim_reassign", new_move_claim()),
+            ("reassign", prefix + "1" * 31),
+        ):
+            for session in (created.id, sharer.id):
+                store.replace_runner_id(session, runner_id)
+            site(
+                name,
+                lambda runner_id=runner_id: store.reassign_runner_with_host(
+                    created.id, host_id, None, expected_runner_id=runner_id
+                ),
+            )
+            if name == "move_claim_reassign":
+                assert (
+                    PROJECT_CLEANUP_CLEARED_LABEL_KEY
+                    not in store.get_conversation(created.id).labels
+                )
         store.replace_runner_id(created.id, prefix + "2" * 31)
         site("bound", lambda: store.set_host_id(created.id, host_id, "/work/c"))
         site("clear_runner_id", lambda: store.clear_runner_id(created.id))
@@ -1104,6 +1113,7 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
         "set_host_id",
         "empty_clear",
         "move_claim_clear",
+        "move_claim_reassign",
         "bound",
         "unfiled",
         "unfiled_drop",
