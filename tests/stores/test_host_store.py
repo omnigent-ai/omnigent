@@ -3367,3 +3367,198 @@ async def test_deleted_automation_session_retains_reusable_sandbox(
     tasks.delete(task.id)
     retained_host = host_store.get_host(host_id, include_deleted=True)
     assert retained_host is not None and retained_host.deleted_at is not None
+
+
+def test_require_room_for_pinned_task_without_rotation_runs_no_sql(db_uri: str) -> None:
+    from omnigent.stores.host_store import require_room_for_pinned_task
+    from tests._helpers.statements import recorded_statements
+
+    host_id = uuid.uuid4().hex
+    with Session(get_or_create_engine(db_uri)) as session:
+        for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+            with serving_features(features), recorded_statements(db_uri) as statements:
+                assert require_room_for_pinned_task(session, host_id) is None
+            assert statements == []
+
+
+@pytest.mark.parametrize("limit", [501, 1_001])
+def test_require_room_for_pinned_task_scoped_keyset_parity(
+    monkeypatch: pytest.MonkeyPatch, limit: int
+) -> None:
+    from sqlalchemy import create_engine
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.db.db_models import SqlScheduledTask
+    from omnigent.stores import host_store as hosts
+    from tests._helpers.statements import recorded_statements
+
+    monkeypatch.setattr(hosts, "HOST_PINNED_TASK_LIMIT", limit)
+    host_id = uuid.uuid4().hex
+    task = {
+        "host_id": host_id,
+        "agent_id": uuid.uuid4().hex,
+        "name": "Pinned",
+        "prompt": "Daily summary",
+        "rrule": "FREQ=DAILY",
+        "created_at": now_epoch(),
+    }
+    ids = [f"{index * 3:032x}" for index in range(1, limit + 1)]
+    engine = create_engine("sqlite://")
+    SqlScheduledTask.__table__.create(engine)
+    workspace_id = 17
+    with (
+        workspace_scope(workspace_id),
+        engine.connect() as connection,
+        Session(connection) as session,
+    ):
+        connection.execute(
+            insert(SqlScheduledTask), [{**task, "id": task_id} for task_id in reversed(ids[:-1])]
+        )
+        connection.execute(
+            insert(SqlScheduledTask),
+            {**task, "id": f"{limit * 3 + 1:032x}", "host_id": uuid.uuid4().hex},
+        )
+        with workspace_scope(workspace_id + 1):
+            connection.execute(insert(SqlScheduledTask), {**task, "id": ids[-1]})
+
+        reads = []
+
+        @event.listens_for(connection, "before_cursor_execute")
+        def capture(_conn, _cursor, statement, parameters, context, _many):
+            if statement.lstrip().startswith("SELECT"):
+                mysql_sql = str(context.compiled.statement.compile(dialect=mysql.dialect()))
+                reads.append((statement, parameters, mysql_sql))
+
+        for full in (False, True):
+            if full:
+                connection.execute(insert(SqlScheduledTask), {**task, "id": ids[-1]})
+            for bounded in (False, True):
+                features = {Feature.ROTATION_MOVES_SCHEDULED_TASKS}
+                if bounded:
+                    features.add(Feature.BOUNDED_STORE_READS_P2)
+                reads.clear()
+                with (
+                    serving_features(features),
+                    recorded_statements(engines=[engine]) as statements,
+                ):
+                    if full:
+                        with pytest.raises(OmnigentError) as error:
+                            hosts.require_room_for_pinned_task(session, host_id)
+                        assert error.value.code == ErrorCode.CONFLICT
+                        assert str(error.value) == (
+                            f"This host already has the maximum of {limit:,} "
+                            "scheduled tasks pinned to it"
+                        )
+                    else:
+                        assert hosts.require_room_for_pinned_task(session, host_id) is None
+
+                assert statements == [sql for sql, _, _ in reads]
+                if not bounded:
+                    [(sql, params, mysql_sql)] = reads
+                    assert re.search(
+                        r"^SELECT count\(\*\).* FROM \(SELECT scheduled_tasks\.id ",
+                        " ".join(sql.split()),
+                    )
+                    assert "LIMIT" in sql and params[-2:] == (limit, 0)
+                    assert "FORCE INDEX" not in sql and "FORCE INDEX" not in mysql_sql
+                    continue
+
+                assert len(reads) == limit // 500 + 1
+                for page, (sql, params, mysql_sql) in enumerate(reads):
+                    assert sql.startswith("SELECT scheduled_tasks.id ")
+                    assert "COUNT(" not in sql.upper()
+                    assert "ORDER BY scheduled_tasks.id ASC" in sql
+                    assert "FORCE INDEX (ix_scheduled_tasks_host_id)" in mysql_sql
+                    assert "LIMIT" in sql and params[-2:] == (min(500, limit - page * 500), 0)
+                    if page:
+                        assert re.search(r"scheduled_tasks\.id\)? > \(?\?", sql)
+                        assert bytes(params[2]).hex() == ids[page * 500 - 1]
+                    plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()
+                    assert "ix_scheduled_tasks_host_id" in str(plan), plan
+                    assert "TEMP B-TREE" not in str(plan), plan
+    engine.dispose()
+
+
+def test_require_room_for_pinned_task_d1_page_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import sqlite3
+    from contextlib import ExitStack, closing
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlScheduledTask
+    from omnigent.stores import host_store as hosts
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    monkeypatch.setattr(hosts, "HOST_PINNED_TASK_LIMIT", 550)
+    reads = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100
+        if sql.split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        rows = cursor.fetchall()
+        if sql.lstrip().startswith("SELECT"):
+            reads.append((sql, len(rows)))
+        return httpx.Response(200, json=_d1_response(columns, rows))
+
+    def check_room(session: Session) -> tuple[str, str] | None:
+        reads.clear()
+        try:
+            hosts.require_room_for_pinned_task(session, host_id)
+        except OmnigentError as error:
+            return error.code, str(error)
+        return None
+
+    host_id = uuid.uuid4().hex
+    agent_id = uuid.uuid4().hex
+    tasks = [
+        {
+            "id": f"{index:032x}",
+            "host_id": host_id,
+            "agent_id": agent_id,
+            "name": "Pinned",
+            "prompt": "Daily summary",
+            "rrule": "FREQ=DAILY",
+            "created_at": 1,
+        }
+        for index in range(1, 551)
+    ]
+    with ExitStack() as stack:
+        backing = stack.enter_context(closing(sqlite3.connect(":memory:", isolation_level=None)))
+        router = stack.enter_context(respx.mock())
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle)
+        engine = create_engine("cloudflare_d1://acct:token@db")
+        stack.callback(engine.dispose)
+        assert isinstance(engine.dialect, CloudflareD1Dialect)
+        SqlScheduledTask.__table__.create(engine)
+        session = stack.enter_context(Session(engine))
+        last_task = tasks.pop()
+        for start in range(0, len(tasks), 10):
+            session.execute(insert(SqlScheduledTask).values(tasks[start : start + 10]))
+
+        for full in (False, True):
+            if full:
+                session.execute(insert(SqlScheduledTask).values(last_task))
+            with serving_features({Feature.ROTATION_MOVES_SCHEDULED_TASKS}) as active:
+                legacy = check_room(session)
+                [(sql, size)] = reads
+                assert "COUNT(*)" in sql.upper() and size == 1
+                if full:
+                    assert legacy is not None and legacy[0] == ErrorCode.CONFLICT
+                else:
+                    assert legacy is None
+
+                active.add(Feature.BOUNDED_STORE_READS_P2)
+                assert check_room(session) == legacy
+                assert [size for _, size in reads] == [500, 50 if full else 49]
+                assert all("COUNT(" not in sql.upper() for sql, _ in reads)
+                assert re.search(r"scheduled_tasks\.id\)? > \(?\?", reads[1][0])
