@@ -2,7 +2,7 @@ import { joinTitle, useDocumentTitle } from "@/lib/documentTitle";
 import { useQuery } from "@tanstack/react-query";
 import { getProject, projectByIdKey } from "@/lib/projectsApi";
 import { ProjectFileViewerHost } from "@/projectHome/ProjectFileViewer";
-import { useCallback, useEffect, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, type KeyboardEvent, type ReactNode } from "react";
 import { PageScroll } from "@/components/PageScroll";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
@@ -78,35 +78,42 @@ export function ProjectHomePage() {
   // Each project starts unfiltered.
   useEffect(() => () => setSearchQuery(""), [projectName, requestedId, setSearchQuery]);
 
-  function closeComposerOnEscape(event: KeyboardEvent<HTMLDivElement>) {
-    // Portaled menus bubble through React too; they handle their own Escape.
-    if (
-      event.key === "Escape" &&
-      !event.defaultPrevented &&
-      event.currentTarget.contains(event.target as Node)
-    ) {
-      // Handled here, so an open session panel stays.
-      event.preventDefault();
-      setComposerOpen(false);
-    }
-  }
+  const closeComposerOnEscape = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>) => {
+      // Portaled menus bubble through React too; they handle their own Escape.
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        event.currentTarget.contains(event.target as Node)
+      ) {
+        // Handled here, so an open session panel stays.
+        event.preventDefault();
+        setComposerOpen(false);
+      }
+    },
+    [setComposerOpen],
+  );
 
-  const composer = composerOpen ? (
-    <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex justify-center px-4 pb-6">
-      <div
-        data-testid="project-floating-composer"
-        // drop-shadow() takes no spread, so this can't use the spread-based shadow tokens.
-        className="project-floating-composer pointer-events-auto w-full max-w-3xl [filter:drop-shadow(0_16px_48px_rgb(var(--ui-shadow-neutral-rgb)/0.2))]"
-        onKeyDown={closeComposerOnEscape}
-      >
-        <NewChatLandingScreen
-          projectName={projectName}
-          onSessionStarted={() => setComposerOpen(false)}
-          onClose={() => setComposerOpen(false)}
-        />
-      </div>
-    </div>
-  ) : null;
+  const composer = useMemo(
+    () =>
+      composerOpen ? (
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex justify-center px-4 pb-6">
+          <div
+            data-testid="project-floating-composer"
+            // drop-shadow() takes no spread, so this can't use the spread-based shadow tokens.
+            className="project-floating-composer pointer-events-auto w-full max-w-3xl [filter:drop-shadow(0_16px_48px_rgb(var(--ui-shadow-neutral-rgb)/0.2))]"
+            onKeyDown={closeComposerOnEscape}
+          >
+            <NewChatLandingScreen
+              projectName={projectName}
+              onSessionStarted={() => setComposerOpen(false)}
+              onClose={() => setComposerOpen(false)}
+            />
+          </div>
+        </div>
+      ) : null,
+    [composerOpen, projectName, closeComposerOnEscape, setComposerOpen],
+  );
   const overlayClearance = composerOpen ? "10rem" : undefined;
   const sessionsBoard = (
     <ProjectSessionsHome

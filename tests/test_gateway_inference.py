@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -192,11 +193,16 @@ def test_claude_not_gateway_backed_for_managed_non_databricks_url(
     assert claude_gateway_inference_backed() is False
 
 
-def test_codex_gateway_backed_for_databricks_profile(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
-) -> None:
+def isolate_gateway_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     # A profile launch's base URL is read from ucode state first; keep it empty here.
     monkeypatch.setattr("omnigent.onboarding.ucode_state._STATE_PATH", tmp_path / "state.json")
+    return tmp_path / "state.json"
+
+
+def test_codex_gateway_backed_for_databricks_profile(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate_gateway_state(monkeypatch, tmp_path)
     monkeypatch.setattr(
         codex_native_app_server,
         "_databricks_gateway_host",

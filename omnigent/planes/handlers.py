@@ -16,16 +16,23 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.planes.api import (
     DELEGATED_ROLE_SESSION_PATH,
+    GUARDED_COMMENT_OPERATION,
+    GUARDED_UPDATE_OPERATION,
     PLANE_API_HEADER,
     PLANE_API_VERSION,
     PLANE_TOKEN_HEADER,
+    PRIORITY_CREATE_OPERATION,
+    PRIORITY_UPDATE_OPERATION,
     ROLE_DELEGATION_HEADER,
     ROLE_SESSION_PATH,
+    SESSION_PROMPT_ANSWER_PATH,
     TICKET_WRITE_HEADER,
     TICKET_WRITE_PATH,
     PlaneError,
     RoleSessionRequest,
     SessionEventsRequest,
+    SessionPromptAnswerReply,
+    SessionPromptAnswerRequest,
     TicketActivityRequest,
     TicketCommentRequest,
     TicketCreateRequest,
@@ -132,6 +139,31 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
     """Build the private app explicitly; do not mount it on the public app."""
     app = _create_internal_app(session_app, auth=auth, disabled_is_gone=True)
 
+    @app.post(SESSION_PROMPT_ANSWER_PATH)
+    async def answer_prompt(body: SessionPromptAnswerRequest) -> Any:
+        from omnigent.planes.inprocess import InProcessTurnDelivery
+
+        with workspace_scope(body.workspace_id):
+            try:
+                return await InProcessTurnDelivery(
+                    session_app, session_inputs(session_app)
+                ).answer_prompt(body)
+            except WrongReplicaError:
+                return SessionPromptAnswerReply(outcome="unsupported")
+            except OmnigentError as exc:
+                if exc.code in (ErrorCode.FORBIDDEN, ErrorCode.NOT_FOUND):
+                    return _error(403, "forbidden", exc.message)
+                if exc.code == ErrorCode.INVALID_INPUT:
+                    return _error(422, "invalid", exc.message, delivery_refused=True)
+                return _error(
+                    503, "unavailable", "Prompt answer is unavailable", delivery_refused=True
+                )
+            except Exception:
+                _logger.exception("Prompt answer failed before delivery")
+                return _error(
+                    503, "unavailable", "Prompt answer is unavailable", delivery_refused=True
+                )
+
     @app.post("/internal/v1/sessions/{session_id}/turns")
     async def turn(session_id: str, body: TurnDeliveryRequest) -> Any:
         with workspace_scope(body.workspace_id):
@@ -139,6 +171,11 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                 return _error(404, "gone", "Factory delivery is disabled", delivery_refused=True)
             if body.user_id is not None and len(body.user_id) > 128:
                 return _error(422, "invalid", "Delivery author is too long", delivery_refused=True)
+            if body.level_cap is not None:
+                # This API saves no cap with the turn, so it must not run a capped turn uncapped.
+                return _error(
+                    422, "invalid", "This API can't keep a turn's level cap", delivery_refused=True
+                )
             inputs = session_inputs(session_app)
             if inputs is None:
                 return _error(503, "retry", "Turn delivery is unavailable")
@@ -184,6 +221,7 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                     label_keys=label_keys,
                     delivery_claim=body.delivery_claim,
                     factory_delivery=True,
+                    factory_connection_delivery=body.connection_delivery,
                 )
             except FactoryDeliveryDeferred as exc:
                 return _error(
@@ -338,13 +376,17 @@ def create_ticket_write_plane_app(project_app: Any, *, auth: PlaneAuth) -> FastA
             )
 
     @app.post(TICKET_WRITE_PATH + "/create")
+    @app.post(f"{TICKET_WRITE_PATH}/{PRIORITY_CREATE_OPERATION}")
     async def create_ticket(body: TicketCreateRequest) -> JSONResponse:
         return await write(body)
 
+    @app.post(f"{TICKET_WRITE_PATH}/{GUARDED_UPDATE_OPERATION}")
     @app.post(TICKET_WRITE_PATH + "/update")
+    @app.post(f"{TICKET_WRITE_PATH}/{PRIORITY_UPDATE_OPERATION}")
     async def update_ticket(body: TicketUpdateRequest) -> JSONResponse:
         return await write(body)
 
+    @app.post(f"{TICKET_WRITE_PATH}/{GUARDED_COMMENT_OPERATION}")
     @app.post(TICKET_WRITE_PATH + "/comment")
     async def comment_on_ticket(body: TicketCommentRequest) -> JSONResponse:
         return await write(body)

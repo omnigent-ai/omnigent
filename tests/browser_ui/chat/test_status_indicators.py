@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from itertools import pairwise
 
 import pytest
@@ -15,10 +14,6 @@ from tests.browser_ui.chat.session_contract import (
     session_status_event,
 )
 
-_WORKING_LABEL_RE = re.compile(
-    r"^(Working|Cooking|Crunching|Tinkering|Pondering|Brewing|Noodling|Wrangling|"
-    r"Conjuring|Assembling|Percolating|Untangling|Scheming|Finagling|Whirring|Puzzling)…$"
-)
 _MONITOR_TASK = {
     "id": "monitor-ci",
     "type": "shell",
@@ -269,7 +264,7 @@ def test_bare_idle_clears_the_live_working_indicator(
 
     chat.emit_busy("browser-turn")
     expect(working).to_be_visible(timeout=10_000)
-    working_font = working.locator(".text-shimmer").evaluate(
+    working_font = working.get_by_text("Working…", exact=True).evaluate(
         "element => getComputedStyle(element).fontFamily"
     )
     body_font = page.evaluate("() => getComputedStyle(document.body).fontFamily")
@@ -390,46 +385,25 @@ _RECORD_CLOSING_ROW = """(() => {
 })()"""
 
 
-# Pauses the indicator's animations and steps them through 3.4s, recording what moves.
-_STEP_WORKING_ANIMATIONS = """(indicator) => {
-  const starfish = indicator.querySelector(".otto-working");
-  const eye = starfish.querySelector(".otto-eye");
-  const label = indicator.querySelector(".text-shimmer");
-  const animations = indicator.getAnimations({ subtree: true });
-  for (const animation of animations) animation.pause();
-  const frames = [];
-  for (let time = 0; time <= 3400; time += 100) {
-    for (const animation of animations) animation.currentTime = time;
-    const row = starfish.parentElement.getBoundingClientRect();
-    frames.push({
-      starfishTop: starfish.getBoundingClientRect().top - row.top,
-      eyeHeight: eye.getBoundingClientRect().height,
-      labelShimmer: getComputedStyle(label).backgroundPosition,
-    });
-  }
-  return frames;
-}"""
-
-
-def test_working_starfish_holds_still_while_it_blinks_and_the_label_shimmers(
+@pytest.mark.parametrize("reduced_motion", [False, True], ids=["animated", "reduced-motion"])
+def test_working_label_respects_reduced_motion(
     page: Page,
     chat_session_contract: ChatSessionContract,
+    reduced_motion: bool,
 ) -> None:
-    """Only the starfish's eyes and the label animate while Working shows."""
+    """The working label shimmers only when the reader allows motion."""
     chat = chat_session_contract
+    page.emulate_media(reduced_motion="reduce" if reduced_motion else "no-preference")
     page.goto(chat.url)
     expect(page.get_by_label("Message the agent")).to_be_visible(timeout=20_000)
     chat.wait_for_stream()
-    working = page.get_by_test_id("working-indicator")
-
     chat.emit_busy("browser-turn")
-    expect(working).to_be_visible(timeout=10_000)
 
-    frames = working.evaluate(_STEP_WORKING_ANIMATIONS)
-    tops = sorted({frame["starfishTop"] for frame in frames})
-    assert len(tops) == 1, f"the starfish moved between offsets {tops}"
-    assert len({frame["eyeHeight"] for frame in frames}) > 1, "the eyes stopped blinking"
-    assert len({frame["labelShimmer"] for frame in frames}) > 1, "the label stopped shimmering"
+    working = page.get_by_test_id("working-indicator")
+    label = working.get_by_text("Working…", exact=True)
+    expect(label).to_be_visible(timeout=10_000)
+    expect(label).to_have_css("animation-name", "none" if reduced_motion else "tw-shimmer")
+    expect(working.locator("svg")).to_have_count(0)
 
 
 def test_blocked_reason_reaches_the_live_working_indicator(
@@ -459,7 +433,7 @@ def test_blocked_reason_reaches_the_live_working_indicator(
 
     chat.emit(session_status_event(chat.session_id, "running"))
     expect(working).not_to_contain_text("Waiting for your approval", timeout=10_000)
-    expect(working.get_by_text(_WORKING_LABEL_RE)).to_be_visible(timeout=10_000)
+    expect(working.get_by_text("Working…", exact=True)).to_be_visible(timeout=10_000)
 
     chat.emit_idle(None)
     expect(working).to_be_hidden(timeout=10_000)
@@ -682,9 +656,15 @@ def test_background_task_popover_stays_interactive_and_within_viewport(
 
     activate(expand_command)
     expect(collapse_command).to_have_attribute("aria-expanded", "true")
+    if width == 375:
+        expect(panel).to_have_css("animation-name", "none")
+
+    # Mobile glass has no native exit animation. Supply one so both viewports
+    # still exercise reopening and moving focus during a delayed unmount.
     exit_animation = page.add_style_tag(
-        content='[data-slot="popover-content"][data-state="closed"] '
-        "{ animation-duration: 5s !important; }"
+        content="@keyframes test-popover-exit { from { opacity: 1 } to { opacity: 0 } } "
+        '[data-slot="popover-content"][data-state="closed"] '
+        "{ animation: test-popover-exit 5s !important; }"
     )
     activate(pill)
     expect(panel).to_have_attribute("data-state", "closed")
@@ -692,19 +672,19 @@ def test_background_task_popover_stays_interactive_and_within_viewport(
     expect(panel).to_have_attribute("data-state", "open")
     expect(expand_command).to_have_attribute("aria-expanded", "false")
     compact_command_height()
-    exit_animation.evaluate("element => element.remove()")
 
     composer = page.get_by_label("Message the agent")
-    exit_animation = page.add_style_tag(
-        content='[data-slot="popover-content"][data-state="closed"] '
-        "{ animation-duration: 5s !important; }"
-    )
     page.keyboard.press("Escape")
     expect(panel).to_have_attribute("data-state", "closed")
     activate(composer)
     expect(composer).to_be_focused()
-    exit_animation.evaluate("element => element.remove()")
+    # Radix checks the current animation name when the exit ends.
+    panel.evaluate(
+        "element => element.getAnimations()"
+        ".find(a => a.animationName === 'test-popover-exit').finish()"
+    )
     expect(panel).to_have_count(0)
+    exit_animation.evaluate("element => element.remove()")
     expect(composer).to_be_focused()
 
     draft = "Keep watching while I review."

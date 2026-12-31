@@ -13,6 +13,7 @@ from omnigent.server.schemas import UsageReport
 from omnigent.version import VERSION
 
 from ._errors import OmnigentError, raise_for_status, require_json_object, response_body
+from ._factory import FactoryNamespace
 from ._files import FilesNamespace
 from ._http import is_loopback_url, session_url
 from ._query import QueryResult, QueryStream
@@ -192,6 +193,7 @@ class OmnigentClient:
             self._base_url,
             held_input_read_timeout_s=_HELD_INPUT_READ_TIMEOUT_S if timeout is None else None,
         )
+        self.factory = FactoryNamespace(self._http, self._base_url)
         self.files = FilesNamespace(self._http, self._base_url)
         self.responses = ResponsesNamespace(self._http, self._base_url)
 
