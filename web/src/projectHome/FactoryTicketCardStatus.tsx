@@ -96,10 +96,14 @@ export function CardStatusProvider({
   visible,
   canEdit = false,
   refreshSettings = false,
+  boardPushLive = false,
+  boardPushEnabled = false,
   watchSettings = false,
   children,
 }: {
   projectId: string;
+  boardPushLive?: boolean;
+  boardPushEnabled?: boolean;
   enabled: boolean;
   visible: boolean;
   /** The viewer's board edit permission; a viewer who can't edit can't post a Wake comment. */
@@ -111,19 +115,30 @@ export function CardStatusProvider({
   children: ReactNode;
 }) {
   const client = useQueryClient();
+  const refreshMs = boardPushLive ? EXPIRE_MS : REFRESH_MS;
   useOwnerSettingsPush(projectId, watchSettings && visible);
   const [clock] = useState(() => createCardStatusClock(Date.now()));
   // The shell resolves identity; subscribing here adds no identity request when beta is off.
   const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId, () => null);
   const refreshedAt = useRef(Date.now());
+  const settingsRefreshedAt = useRef(Date.now());
+  const wasVisible = useRef(visible && document.visibilityState !== "hidden");
   useEffect(() => {
     if (!enabled) return;
     const tick = () => {
-      if (!visible || document.visibilityState === "hidden") return;
+      if (!visible || document.visibilityState === "hidden") {
+        wasVisible.current = false;
+        return;
+      }
       const current = Date.now();
+      // Push reconciles once on return, so the safety poll waits its next interval.
+      if (!wasVisible.current && boardPushEnabled) refreshedAt.current = current;
+      wasVisible.current = true;
       clock.tick(current);
-      if (current - refreshedAt.current >= REFRESH_MS) {
+      let refreshedBoard = false;
+      if (current - refreshedAt.current >= refreshMs) {
         refreshedAt.current = current;
+        refreshedBoard = true;
         void client.refetchQueries(
           {
             queryKey: factoryKeys.board(projectId),
@@ -133,12 +148,18 @@ export function CardStatusProvider({
           },
           { cancelRefetch: false },
         );
-        if (refreshSettings) {
-          void client.refetchQueries(
-            { queryKey: factoryKeys.settings(projectId), type: "active" },
-            { cancelRefetch: false },
-          );
-        }
+      }
+      if (
+        refreshSettings &&
+        (refreshMs === REFRESH_MS
+          ? refreshedBoard
+          : current - settingsRefreshedAt.current >= REFRESH_MS)
+      ) {
+        settingsRefreshedAt.current = current;
+        void client.refetchQueries(
+          { queryKey: factoryKeys.settings(projectId), type: "active" },
+          { cancelRefetch: false },
+        );
       }
     };
     tick();
@@ -148,7 +169,7 @@ export function CardStatusProvider({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", tick);
     };
-  }, [client, projectId, enabled, visible, refreshSettings, clock]);
+  }, [client, projectId, enabled, visible, refreshSettings, refreshMs, boardPushEnabled, clock]);
   const value = useMemo(
     () => ({ enabled, viewerId, projectId, canEdit }),
     [enabled, viewerId, projectId, canEdit],

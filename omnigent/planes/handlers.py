@@ -306,6 +306,7 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                 body.workspace_id,
                 project_id,
                 body.ticket_ids,
+                body.ticket_stages,
             )
             return {}
 

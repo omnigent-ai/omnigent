@@ -317,7 +317,6 @@ export function FactoryProjectGate({
   overlayClearance?: string;
 }) {
   const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
-  useFactoryUpdatesProject(projectId);
   const [searchParams] = useSearchParams();
   const location = useLocation();
   const navigationType = useNavigationType();
@@ -801,6 +800,11 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
   const mainAreaVisible =
     !expanded && !(phone && (ticketId !== null || panelTool !== null || sessionPanelId !== null));
   const boardHidden = !mainAreaVisible || homeOpen || rulesOpen;
+  const { live: boardPushLive, enabled: boardPushEnabled } = useFactoryUpdatesProject(
+    projectId,
+    !boardHidden,
+    settings.data?.beta_available === true,
+  );
   const sessionPanelReturnTarget = useCallback(
     (sessionId: string, isLead: boolean) => {
       const teamTab = toolTabs.current?.querySelector<HTMLElement>(
@@ -1236,6 +1240,8 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
         className={cn("relative min-h-0 min-w-0 flex-1", mainAreaVisible ? "flex" : "hidden")}
       >
         <CardStatusProvider
+          boardPushLive={boardPushLive}
+          boardPushEnabled={boardPushEnabled}
           projectId={projectId}
           enabled={settings.data.beta_available === true}
           visible={!boardHidden}

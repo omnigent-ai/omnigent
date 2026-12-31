@@ -8,6 +8,7 @@ import { factoryKeys, getFactorySettings } from "@/lib/factoryApi";
 import { factorySettingsSocket } from "@/lib/sessionUpdatesSocket";
 import { showFactoryProject } from "@/lib/ticketActivityUpdates";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
+import { useFactoryUpdatesProject, useOwnerSettingsPush } from "./useTicketActivityPush";
 
 const PROJECT = "project-one";
 const SETTINGS_PATH = `/v1/projects/${PROJECT}/factory`;
@@ -18,6 +19,7 @@ class FakeWebSocket {
   static CLOSED = 3;
   static instances: FakeWebSocket[] = [];
   readyState = 0;
+  closeCount = 0;
   url: string;
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
@@ -32,6 +34,7 @@ class FakeWebSocket {
   send(): void {}
 
   close(): void {
+    this.closeCount += 1;
     this.readyState = FakeWebSocket.CLOSED;
   }
 
@@ -143,6 +146,40 @@ async function until(check: () => boolean, attempts = 200): Promise<void> {
 }
 
 describe("owner board settings refresh", () => {
+  it("keeps the settings socket open across tab visibility changes with board push off", async () => {
+    stopRoute();
+    function OwnerBoard() {
+      useFactoryUpdatesProject(PROJECT);
+      useOwnerSettingsPush(PROJECT, true);
+      return null;
+    }
+    render(
+      <CapabilitiesProvider
+        info={{ ...info, features: { ...info.features, factory_board_push: false } }}
+      >
+        <QueryClientProvider client={new QueryClient()}>
+          <OwnerBoard />
+        </QueryClientProvider>
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const socket = latestWs();
+    act(() => socket.open());
+    const visibility = vi.spyOn(document, "visibilityState", "get");
+    act(() => {
+      visibility.mockReturnValue("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    act(() => {
+      visibility.mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(FakeWebSocket.instances).toEqual([socket]);
+    expect(latestWs()).toBe(socket);
+    expect(socket.readyState).toBe(FakeWebSocket.OPEN);
+    expect(socket.closeCount).toBe(0);
+  });
+
   it("re-reads the stored setting through the real query when settings_changed arrives", async () => {
     const client = new QueryClient();
     renderBoard(client, info);

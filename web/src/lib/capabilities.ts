@@ -103,6 +103,7 @@ export type FeatureKey =
   | "shared_session_updates_socket"
   | "reduced_ui_polling"
   | "factory"
+  | "factory_board_push"
   | "terminal_theme_colors"
   | "terminal_file_upload"
   | "comparison_patch_diffs"
@@ -1156,6 +1157,13 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
  */
 export function getCachedServerInfo(): ServerInfo | null {
   return cachedServerInfo;
+}
+
+/** Forget the cached server info so the next test starts as a cold boot. */
+export function resetServerInfoForTests(): void {
+  cachedServerInfo = null;
+  pendingServerInfo = null;
+  serverInfoUpdatedAt = 0;
 }
 
 /**
