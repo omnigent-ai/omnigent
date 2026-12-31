@@ -46,12 +46,14 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
 from omnigent.stores.project_store import (
     APPROVAL_MEMBERSHIP,
     FACTORY_CONFIG_KEY,
@@ -74,6 +76,7 @@ from omnigent.stores.project_store.factory_seal import (
 _CONFIG_MAX_SERIALIZED_LEN = 64 * 1024
 _PROJECT_ORDER_KEY = "project_order"
 _PREFERENCE_MAX_STORED_BYTES = 65535
+_LIST_PROJECTS_PAGE_SIZE = 500
 _TICKET_NUMBER_INDEX = "uq_project_tickets_number"
 _TICKET_NUMBER_INDEX_COLUMNS = ["workspace_id", "project_id", "number"]
 _TICKET_COUNTER_COLUMNS = ["workspace_id", "project_id", "last_number"]
@@ -611,6 +614,11 @@ class SqlAlchemyProjectStore(ProjectStore):
             self._engine,
             query_name_prefix="omnigent.project_store",
         )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.project_store",
+            reuse_shared_reads=False,
+        )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.project_store",
@@ -855,6 +863,26 @@ class SqlAlchemyProjectStore(ProjectStore):
 
     def list(self, *, user_id: str | None) -> builtins.list[Project]:
         """List every owned project by ``created_at, id``; ``list_page`` is the bounded read."""
+        if bounded_store_reads_p1_enabled():
+            dialect_name = self._engine.dialect.name
+            release_shared_read_session(self._engine)
+            projects: builtins.list[Project] = []
+            after: tuple[int, str] | None = None
+            while True:
+                stmt = owner_page_statement(
+                    dialect_name,
+                    user_id=user_id,
+                    limit=_LIST_PROJECTS_PAGE_SIZE,
+                    after=after,
+                ).with_hint(SqlProject, "FORCE INDEX (ix_projects_user_id)", dialect_name="mysql")
+                with self._unshared_session("list_projects") as session:
+                    page = list(session.execute(stmt).scalars().all())
+                projects.extend(project_entity(row) for row in page)
+                if len(page) < _LIST_PROJECTS_PAGE_SIZE:
+                    break
+                after = (page[-1].created_at, page[-1].id)
+            return projects
+
         with self._session("list_projects") as session:
             rows = self._select_page(session, user_id=user_id, limit=None, after=None)
             return [project_entity(row) for row in rows]

@@ -9,7 +9,8 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from functools import partial
 from typing import Any
 
 import pytest
@@ -19,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 
 import omnigent.factory.ticket_store as ticket_store_module
 import omnigent.stores.project_store.sqlalchemy_store as project_store_module
+from omnigent.db import utils as db_utils
 from omnigent.db.db_models import (
     ConversationBase,
     OmnigentBase,
@@ -27,17 +29,20 @@ from omnigent.db.db_models import (
     SqlProjectTicketCounter,
 )
 from omnigent.db.query_context import current_query_name
-from omnigent.db.utils import create_small_pool_engine, run_write_transaction
+from omnigent.db.utils import create_small_pool_engine, run_write_transaction, shared_read_scope
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
+from omnigent.server.feature_flags import Feature
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import (
     SqlAlchemyProjectStore,
     _ticket_counter_storage_exists,
     _ticket_number_schema_ready,
 )
+from tests._helpers.import_host_harness import serving_features
 from tests._helpers.statements import is_write_statement, recorded_statements
+from tests.db.test_d1_fts_dialect import d1_engine as d1_engine
 
 
 # projects.id is a Uuid16 column (16 raw bytes) read back as bare 32-char hex.
@@ -579,15 +584,17 @@ def test_ticket_number_readiness_rejects_incompatible_counter_shape(
         sa.Column("last_number", last_number_type, nullable=False),
         sa.PrimaryKeyConstraint(*primary_key),
     )
+    counter_table = SqlProjectTicketCounter.__table__
+    assert isinstance(counter_table, sa.Table)
     try:
         with store._engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
-            SqlProjectTicketCounter.__table__.drop(connection)
+            counter_table.drop(connection)
             incompatible.create(connection)
         assert not _ticket_number_schema_ready(store._engine)
     finally:
         with store._engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
             incompatible.drop(connection, checkfirst=True)
-            SqlProjectTicketCounter.__table__.create(connection, checkfirst=True)
+            counter_table.create(connection, checkfirst=True)
 
 
 def test_ticket_number_readiness_rejects_nonunique_number_index(
@@ -713,12 +720,16 @@ def test_list_empty(store: SqlAlchemyProjectStore) -> None:
 
 
 @contextmanager
-def _project_reads(store: SqlAlchemyProjectStore) -> Iterator[list[tuple[str, Any]]]:
+def _project_reads(
+    store: SqlAlchemyProjectStore, *, max_reads: int | None = None
+) -> Iterator[list[tuple[str, Any]]]:
     """Record each statement on the ``projects`` table with its parameters."""
     reads: list[tuple[str, Any]] = []
 
     def record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any) -> None:
         if "FROM projects" in statement:
+            if max_reads is not None and len(reads) >= max_reads:
+                pytest.fail(f"Exceeded {max_reads} project reads, cursor may have stalled")
             reads.append((statement, parameters))
 
     sa.event.listen(store._engine, "before_cursor_execute", record)
@@ -755,6 +766,218 @@ def _bound_project_ids(store: SqlAlchemyProjectStore) -> Iterator[list[set[str]]
         yield batches
     finally:
         sa.event.remove(store._engine, "before_execute", record)
+
+
+def _seed_list_projects(
+    engine: sa.Engine, count: int, user_id: str | None
+) -> list[tuple[int, str]]:
+    # UUID order differs from insertion order, and the first 600 timestamps tie.
+    keys = [(1_700_000_000 + index // 600, _uid(f"list-{index}")) for index in range(count)]
+    if keys:
+        with engine.begin() as connection:
+            connection.execute(
+                sa.insert(SqlProject),
+                [
+                    {
+                        "id": project_id,
+                        "name": f"Project {index}",
+                        "user_id": user_id,
+                        "created_at": created_at,
+                        "updated_at": created_at + index if index % 2 else None,
+                        "config": '{"host":"test"}' if index % 3 else None,
+                    }
+                    for index, (created_at, project_id) in enumerate(keys)
+                ],
+            )
+    return sorted(keys)
+
+
+@pytest.mark.parametrize("user_id", ["alice", None])
+@pytest.mark.parametrize("count", [0, 1, 499, 500, 501, 1050])
+def test_list_bounded_pages_match_unbounded_owner_read(
+    store: SqlAlchemyProjectStore, user_id: str | None, count: int
+) -> None:
+    from omnigent.db.db_models import workspace_scope
+
+    engine = store._engine
+    dialect = engine.dialect.name
+    workspace = 42
+    with workspace_scope(workspace + 1):
+        store.create(_uid("list-0"), "Same ID elsewhere", user_id)
+        store.create(_uid("other-workspace"), "Other workspace", user_id)
+    with workspace_scope(workspace), serving_features(set()) as active:
+        expected = _seed_list_projects(engine, count, user_id)
+        store.create(_uid("bob"), "Bob", "bob")
+        if user_id is not None:
+            store.create(_uid("solo"), "Solo", None)
+
+        with recorded_statements(engines=[engine]) as statements:
+            unbounded = store.list(user_id=user_id)
+        if dialect == "sqlite":
+            assert statements[:2] == ["PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000"]
+            statements = statements[2:]
+        (statement,) = statements
+        assert statement.startswith("SELECT ") and "FROM projects" in statement
+        assert "LIMIT" not in statement and "FORCE INDEX" not in statement
+        assert [(p.created_at, p.id) for p in unbounded] == expected
+
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        page_count = count // 500 + 1
+        with _project_reads(store, max_reads=page_count) as pages:
+            bounded = store.list(user_id=user_id)
+        assert bounded == unbounded
+        assert len(pages) == page_count
+        for index, (sql, parameters) in enumerate(pages):
+            assert "LIMIT" in sql
+            assert ("FORCE INDEX (ix_projects_user_id)" in sql) == (dialect == "mysql")
+            if dialect == "sqlite":
+                assert parameters[-2:] == (500, 0)
+                if index:
+                    timestamp, project_id = expected[index * 500 - 1]
+                    assert "(projects.created_at, projects.id) > (?, ?)" in sql
+                    assert parameters[-4] == timestamp
+                    assert bytes(parameters[-3]).hex() == project_id
+                with engine.connect() as connection:
+                    plan = str(
+                        connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, parameters).all()
+                    )
+                assert "SEARCH projects USING INDEX ix_projects_user_id" in plan, plan
+                assert "TEMP B-TREE" not in plan, plan
+
+
+def test_list_releases_shared_checkout_before_each_page(db_uri: str) -> None:
+    uri = db_utils.normalize_database_url(db_uri)
+    engine = create_small_pool_engine(uri, pool_size=1, pool_timeout=1)
+    previous = db_utils._engine_cache[uri]
+    db_utils._engine_cache[uri] = engine
+    try:
+        store = SqlAlchemyProjectStore(uri)
+        assert store._engine is engine
+        keys = _seed_list_projects(engine, 1050, "alice")
+        events: list[str] = []
+
+        def record_event(name: str, *_args: Any) -> None:
+            events.append(name)
+
+        def record_read(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+            if "FROM projects" in sql:
+                assert current_query_name() == "omnigent.project_store.list_projects"
+                assert events.count("page") < 3
+                events.append("page" if "LIMIT" in sql else "unbounded")
+
+        with serving_features(set()) as active, shared_read_scope():
+            assert store.get(keys[0][1], user_id="alice") is not None
+            with ExitStack() as listeners:
+                for event in ("checkout", "begin", "rollback", "commit", "checkin"):
+                    record = partial(record_event, event)
+                    sa.event.listen(engine, event, record)
+                    listeners.callback(sa.event.remove, engine, event, record)
+                sa.event.listen(engine, "before_cursor_execute", record_read)
+                listeners.callback(sa.event.remove, engine, "before_cursor_execute", record_read)
+                unbounded = store.list(user_id="alice")
+                assert events == ["unbounded"]
+                events.clear()
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+                assert store.list(user_id="alice") == unbounded
+                page = ["checkout", "begin", "page", "rollback", "checkin"]
+                assert events == ["rollback", "checkin"] + page * 3
+            assert store.get(keys[-1][1], user_id="alice") == unbounded[-1]
+    finally:
+        db_utils._engine_cache[uri] = previous
+        engine.dispose()
+
+
+def test_list_handles_deletion_between_pages(store: SqlAlchemyProjectStore) -> None:
+    engine = store._engine
+    keys = _seed_list_projects(engine, 502, "alice")
+    with serving_features(set()) as active, engine.connect() as writer:
+        before = store.list(user_id="alice")
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        checkins = 0
+
+        def delete_after_first_page(*_args: Any) -> None:
+            nonlocal checkins
+            checkins += 1
+            assert checkins <= 2
+            if checkins == 1:
+                # Remove the cursor itself and the next unseen row from a separate transaction.
+                with writer.begin():
+                    writer.execute(
+                        sa.delete(SqlProject).where(
+                            SqlProject.id.in_([keys[499][1], keys[500][1]])
+                        )
+                    )
+
+        sa.event.listen(engine, "checkin", delete_after_first_page)
+        try:
+            result = store.list(user_id="alice")
+        finally:
+            sa.event.remove(engine, "checkin", delete_after_first_page)
+        assert checkins == 2
+        assert result == before[:500] + before[501:]
+        assert len({p.id for p in result}) == 501
+
+
+def test_list_d1_keyset_pages_respect_bind_budget(
+    d1_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real D1 dialect sends /raw requests through respx to in-memory SQLite."""
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    assert isinstance(d1_engine.dialect, CloudflareD1Dialect)
+    uri = str(d1_engine.url)
+    monkeypatch.setitem(db_utils._engine_cache, uri, d1_engine)
+    projects = SqlProject.__table__
+    assert isinstance(projects, sa.Table)
+    projects.create(d1_engine)
+    store = SqlAlchemyProjectStore(uri)
+    keys = _seed_list_projects(d1_engine, 501, "alice")
+    with serving_features(set()) as active:
+        unbounded = store.list(user_id="alice")
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        with _project_reads(store, max_reads=2) as pages:
+            bounded = store.list(user_id="alice")
+    assert bounded == unbounded
+    # D1 orders the base64 representation of the binary UUIDs.
+    assert sorted((p.created_at, p.id) for p in bounded) == keys
+    assert len(pages) == 2
+    assert "(projects.created_at, projects.id) > (?, ?)" in pages[1][0]
+    for sql, parameters in pages:
+        assert "LIMIT" in sql and parameters[-1] == 500
+        assert len(parameters) <= 100
+
+
+def test_list_mysql_hint_only_on_bounded_pages(
+    store: SqlAlchemyProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = store._engine
+    _seed_list_projects(engine, 501, "alice")
+    statements: list[str] = []
+
+    def compile_mysql(_conn: Any, clause: Any, *_args: Any) -> None:
+        if isinstance(clause, sa.sql.Select):
+            assert len(statements) < 3
+            statements.append(str(clause.compile(dialect=mysql.dialect())))
+
+    # Exercise the MySQL scalar cursor on SQLite and compile the actual store statements.
+    if engine.dialect.name == "sqlite":
+        monkeypatch.setattr(engine.dialect, "name", "mysql")
+    sa.event.listen(engine, "before_execute", compile_mysql)
+    try:
+        with serving_features(set()) as active:
+            unbounded = store.list(user_id="alice")
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            assert store.list(user_id="alice") == unbounded
+    finally:
+        sa.event.remove(engine, "before_execute", compile_mysql)
+    off, first, second = statements
+    assert "FORCE INDEX" not in off and "LIMIT" not in off
+    for sql in (first, second):
+        assert "FROM projects FORCE INDEX (ix_projects_user_id)" in sql
+    if engine.dialect.name == "mysql":
+        assert (
+            "projects.created_at > %s OR projects.created_at = %s AND projects.id > %s" in second
+        )
 
 
 def test_list_page_walks_the_owner_index_with_a_keyset_cursor(
@@ -917,7 +1140,8 @@ def test_named_owner_cannot_mutate_none_owner_project(store: SqlAlchemyProjectSt
     deleted = store.delete(_uid("solo"), user_id="alice@example.com")
     assert deleted is False
     # Untouched for the real (None) owner.
-    assert store.get(_uid("solo"), user_id=None).name == "Solo"
+    project = store.get(_uid("solo"), user_id=None)
+    assert project is not None and project.name == "Solo"
 
 
 # ── name uniqueness ────────────────────────────────────────────────────────
@@ -990,14 +1214,16 @@ def test_create_defaults_to_empty_config(store: SqlAlchemyProjectStore) -> None:
     """A project created without config reads back an empty dict (SQL NULL)."""
     project = store.create(_uid("p1"), "No Config", "alice@example.com")
     assert project.config == {}
-    assert store.get(_uid("p1"), user_id="alice@example.com").config == {}
+    stored = store.get(_uid("p1"), user_id="alice@example.com")
+    assert stored is not None and stored.config == {}
 
 
 def test_create_persists_config(store: SqlAlchemyProjectStore) -> None:
     """A config passed to ``create`` round-trips through ``get``/``list``."""
     cfg = {"host_id": "host_abc", "workspace": "/work/repo", "model": "claude-opus-4-8"}
     store.create(_uid("p1"), "Configured", "alice@example.com", cfg)
-    assert store.get(_uid("p1"), user_id="alice@example.com").config == cfg
+    stored = store.get(_uid("p1"), user_id="alice@example.com")
+    assert stored is not None and stored.config == cfg
     assert store.list(user_id="alice@example.com")[0].config == cfg
 
 
@@ -1143,7 +1369,8 @@ def test_update_rejects_oversized_config(store: SqlAlchemyProjectStore) -> None:
         store.update(_uid("p1"), user_id="alice@example.com", config=huge)
     assert exc.value.code == ErrorCode.INVALID_INPUT
     # The prior config is untouched (the encode guard fires before any write).
-    assert store.get(_uid("p1"), user_id="alice@example.com").config == {"host_id": "keep"}
+    stored = store.get(_uid("p1"), user_id="alice@example.com")
+    assert stored is not None and stored.config == {"host_id": "keep"}
 
 
 def test_decode_coerces_non_object_blob_to_empty(store: SqlAlchemyProjectStore) -> None:
@@ -1198,7 +1425,8 @@ def test_update_scoped_to_owner(store: SqlAlchemyProjectStore) -> None:
     updated = store.update(_uid("p1"), user_id="bob@example.com", name="Hacked")
     assert updated is None
     # Unchanged for the real owner.
-    assert store.get(_uid("p1"), user_id="alice@example.com").name == "Alice Project"
+    project = store.get(_uid("p1"), user_id="alice@example.com")
+    assert project is not None and project.name == "Alice Project"
 
 
 def test_update_rejects_duplicate_name(store: SqlAlchemyProjectStore) -> None:
