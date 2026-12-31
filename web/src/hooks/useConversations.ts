@@ -32,7 +32,11 @@ import {
 } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { currentLivenessOrder, streamLiveness } from "@/lib/livenessLedger";
-import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
+import {
+  currentPendingOrder,
+  streamedStatusSince,
+  streamPendingStateSince,
+} from "@/lib/pendingStateLedger";
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { isSupersededWrite, supersededWriteLanded } from "@/lib/supersededWrite";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
@@ -963,13 +967,32 @@ export function keepStreamedLiveness(
   return changed ? { ...page, data } : page;
 }
 
-/** Reconcile an HTTP list page with streamed pending and liveness state. */
+/**
+ * Keep the status an open session's stream reported while the list was being read.
+ * A list read just before a turn starts would otherwise show it idle until the next read.
+ */
+function keepStreamedStatus(page: ConversationsPage, sinceOrder: number): ConversationsPage {
+  let changed = false;
+  const data = page.data.map((row) => {
+    const status = streamedStatusSince(row.id, sinceOrder);
+    if (status === undefined || status === row.status) return row;
+    changed = true;
+    return { ...row, status };
+  });
+  return changed ? { ...page, data } : page;
+}
+
+/** Reconcile an HTTP list page with streamed pending, status and liveness state. */
 function applyStreamedListState(
   page: ConversationsPage,
   sincePendingOrder: number,
   sinceLivenessOrder: number,
 ): ConversationsPage {
-  return keepStreamedLiveness(keepNewerPendingState(page, sincePendingOrder), sinceLivenessOrder);
+  const current = keepStreamedStatus(
+    keepNewerPendingState(page, sincePendingOrder),
+    sincePendingOrder,
+  );
+  return keepStreamedLiveness(current, sinceLivenessOrder);
 }
 
 export async function timeInitialConversationLoad(

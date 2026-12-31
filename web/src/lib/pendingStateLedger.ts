@@ -61,3 +61,24 @@ export function streamPendingStateSince(
   if (state === undefined || state.order <= sinceOrder) return undefined;
   return { count: state.count, revision: state.revision };
 }
+
+/** The list status each open session's own stream last reported, tagged like the pending state. */
+const latestStatuses = new Map<string, { status: ListStatus; order: number }>();
+
+type ListStatus = "idle" | "running" | "failed";
+
+/** Record the status a session's own event stream just reported. */
+export function noteStreamedStatus(sessionId: string, status: ListStatus): void {
+  order += 1;
+  latestStatuses.delete(sessionId);
+  latestStatuses.set(sessionId, { status, order });
+  if (latestStatuses.size <= MAX_SESSIONS) return;
+  const oldest = latestStatuses.keys().next().value;
+  if (oldest !== undefined) latestStatuses.delete(oldest);
+}
+
+/** The status a session's stream reported after `sinceOrder`, or undefined when none arrived. */
+export function streamedStatusSince(sessionId: string, sinceOrder: number): ListStatus | undefined {
+  const reported = latestStatuses.get(sessionId);
+  return reported !== undefined && reported.order > sinceOrder ? reported.status : undefined;
+}
