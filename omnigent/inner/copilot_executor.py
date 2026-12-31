@@ -1378,9 +1378,10 @@ def _finalize_usage(acc: dict[str, int]) -> dict[str, Any] | None:  # type: igno
     if not acc:
         return None
     usage: dict[str, Any] = dict(acc)  # type: ignore[explicit-any]
-    nano_aiu = usage.pop("_cost_nano_aiu", 0)
+    nano_aiu = usage.pop("_cost_nano_aiu", None)
     usage["total_tokens"] = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
-    if nano_aiu:
+    if nano_aiu is not None:
+        # An explicit zero charge must bypass catalog pricing too.
         # 1 AIC = 1e9 nano-AIU = $0.01, so nano-AIU / 1e11 = USD.
         usage["cost_usd"] = nano_aiu / 1e11
     return usage

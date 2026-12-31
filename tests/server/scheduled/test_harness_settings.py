@@ -352,7 +352,7 @@ _CODEX_FULL_ACCESS = (_CODEX_ARGS["full-access"], {})
 
 
 @pytest.mark.parametrize(
-    ("harness", "labels", "launch_args", "on_creator_host", "expected"),
+    ("harness", "labels", "launch_args", "on_users_host", "expected"),
     [
         pytest.param("codex-native", {}, _CODEX_ARGS["full-access"], True, _CODEX_FULL_ACCESS),
         # Codex resumes with the same settings however the args spell them.
@@ -513,7 +513,7 @@ _CODEX_FULL_ACCESS = (_CODEX_ARGS["full-access"], {})
             (["--permission-mode", "auto"], {}),
             id="claude-off-host",
         ),
-        # A mode that skips approval was chosen for the creator's host only.
+        # A mode that skips approval was chosen only for the hosts the user connected.
         pytest.param(
             "codex-native",
             {_CODEX_APPROVAL_MODE: "full-access"},
@@ -571,7 +571,7 @@ def test_session_another_session_starts_uses_the_creators_mode(
     harness: str,
     labels: dict[str, str],
     launch_args: list[str] | None,
-    on_creator_host: bool,
+    on_users_host: bool,
     expected: tuple[list[str] | None, dict[str, str]] | None,
 ) -> None:
     creator = SimpleNamespace(labels=labels, terminal_launch_args=launch_args)
@@ -579,7 +579,7 @@ def test_session_another_session_starts_uses_the_creators_mode(
         creator,
         harness=harness,
         creator_harness=harness,
-        on_creator_host=on_creator_host,
+        on_users_host=on_users_host,
     )
     assert options == expected
 
@@ -597,7 +597,7 @@ def test_creator_mode_needs_the_same_harness(
         terminal_launch_args=_CODEX_ARGS["approve-for-me"],
     )
     options = creator_session_launch_options(
-        creator, harness=harness, creator_harness=creator_harness, on_creator_host=True
+        creator, harness=harness, creator_harness=creator_harness, on_users_host=True
     )
     assert options is None
 
@@ -618,7 +618,7 @@ def test_other_harnesses_report_their_launch_mode_without_passing_it_on(
     session = SimpleNamespace(labels={}, terminal_launch_args=launch_args)
     assert session_permission_mode(session, harness) == expected
     options = creator_session_launch_options(
-        session, harness=harness, creator_harness=harness, on_creator_host=True
+        session, harness=harness, creator_harness=harness, on_users_host=True
     )
     assert options is None
 

@@ -70,6 +70,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   offline host and desktop reconnect action stay visible. Closing the menu resets it.
 - `pill-tooltip`: hovering the pill shows one tooltip with Harness, Model, and
   Connection rows (plus effort when the harness has it).
+- `agent-name-pill`: when New Chat's pick is a named agent rather than a
+  harness's stock wrapper (a custom agent on Codex, say, whether it sits under
+  Agents or Harnesses), the pill names the agent before its model and effort,
+  and its tooltip shows Agent and Harness rows. Bare harness picks keep the
+  glyph, model and effort only.
 - `pill-tooltip-suppressed`: the tooltip stays hidden while the model picker is
   open and does not reappear when the picker closes.
 - `pill-opens-config`: clicking anywhere on the highlighted pill label opens the
@@ -134,6 +139,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (`restrict_to_agent_names`, see `native-harnesses.md`) does not offer, which
   New Chat reports as unavailable until the user picks an offered agent while
   project settings keeps storing it.
+- `project-system-prompt`: Project settings' **System prompt** (up to 8,000
+  characters) is added to the instructions of every session filed in that
+  project, for its owner only, behind `default_system_prompt`. Agents can't set it.
 - `project-factory-slack-links`: **Connections → Slack → Open** shows linked
   channels to project readers when Factory and beta storage are available.
   **Connection details** starts collapsed. Only the owner gets **Link channel**,
@@ -444,6 +452,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   containing only links the user pinned. Pin or unpin an HTTP(S) link from its
   message control, or paste an address into the menu. Bare local or IP addresses
   use HTTP; credentials are rejected. Each row opens its link and can unpin it.
+  Project-file content pins open the in-app file viewer, including in embedded
+  deployments, and keep comment targets. Query-based downloads keep their content URL.
   Up to eight pins are kept per session in owner-scoped browser storage, for the
   200 most recently pinned sessions. Pins are not displayed as composer chips.
 - `review-context`: submitting an Agent comment in PR Changes attaches a chip
@@ -644,7 +654,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   reply quotes or other message context. A tall draft's quotes and
   attachments scroll within the room the popover has, so Send stays in view.
   Escape, a click elsewhere or going back into the space closes it, a `Draft ·
-  N quotes` badge on the Open session button (in the space's header on a
+N quotes` badge on the Open session button (in the space's header on a
   phone) reopens it, its exit button leaves full screen with the same draft,
   and sending closes it. A parked attachment failure shows "Couldn't send a
   message · Leave full screen to retry" in it, and a "Couldn't send" badge while
@@ -1002,6 +1012,7 @@ inert while the session is unreachable or structurally read-only, such as a Clau
 Code sub-agent. A cell whose managed sandbox is still launching lists no models until
 its host is bound, unlike the full-screen composer, which previews the sandbox's
 catalog.
+
 - In a space filling the screen beside a session, select text and choose
   **Reply**: the session's composer opens next to the selection. On a phone it is
   a sheet along the bottom.

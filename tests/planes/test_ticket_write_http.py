@@ -32,6 +32,8 @@ from omnigent.factory.ticket_store import NOTIFICATION_PENDING, EventActor
 from omnigent.factory.tools import FactoryTools
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.planes.api import (
+    GUARDED_COMMENT_OPERATION,
+    GUARDED_UPDATE_OPERATION,
     PLANE_TOKEN_HEADER,
     PRIORITY_CREATE_OPERATION,
     PRIORITY_UPDATE_OPERATION,
@@ -167,7 +169,14 @@ def plane(db_uri: str) -> Iterator[Any]:
     ]
     + [
         ("plane", f"{operation}:{proof}", 403)
-        for operation in ("create", "update", "comment", "intake")
+        for operation in (
+            "create",
+            "update",
+            "comment",
+            "intake",
+            GUARDED_UPDATE_OPERATION,
+            GUARDED_COMMENT_OPERATION,
+        )
         for proof in ("none", "missing", "author", "session", "workspace", "assistant")
     ],
 )
@@ -268,8 +277,10 @@ async def test_service_token_and_stored_actor(
         operation, proof = claims.split(":")
         wire["actor"]["user_id"] = MEMBER
         plane.permissions.grant(MEMBER, plane.source.id, LEVEL_EDIT)
-        if operation in {"update", "comment"}:
+        if operation in {"update", "comment", GUARDED_UPDATE_OPERATION, GUARDED_COMMENT_OPERATION}:
             wire.update(ticket_id=plane.board.ticket(plane.project), text="Refused")
+        if operation in {GUARDED_UPDATE_OPERATION, GUARDED_COMMENT_OPERATION}:
+            wire["expected_last_position"] = 0
         if operation == "intake":
             target = plane.board.project()
             plane.board.factory.settings.update(
@@ -335,6 +346,8 @@ async def test_service_token_and_stored_actor(
                     "intake",
                     PRIORITY_CREATE_OPERATION,
                     PRIORITY_UPDATE_OPERATION,
+                    GUARDED_UPDATE_OPERATION,
+                    GUARDED_COMMENT_OPERATION,
                 )
             }
             for route in internal.routes:
@@ -391,7 +404,16 @@ async def test_disabled_ticket_namespace_is_missing(plane: Any, with_token: bool
     plane.board.factory.ticket_writes_enabled = lambda: enabled[0]
     headers = {PLANE_TOKEN_HEADER: TOKEN} if with_token else {}
     methods = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT")
-    paths = ("", "/create", "/update", "/comment", "/intake", "/missing/nested")
+    paths = (
+        "",
+        "/create",
+        "/update",
+        "/comment",
+        "/intake",
+        "/missing/nested",
+        f"/{GUARDED_UPDATE_OPERATION}",
+        f"/{GUARDED_COMMENT_OPERATION}",
+    )
     async with httpx.AsyncClient(transport=plane.transport, base_url="http://plane") as client:
         for active in (False, True, False):
             enabled[0] = active
@@ -897,3 +919,113 @@ async def test_intake_forwarded_cap_uses_project_owner(plane: Any) -> None:
     )
     assert sum("FROM projects" in sql for sql in statements) == 2
     assert factory.tickets.list_tickets(target.id).items == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["current", "old", "wrapper"])
+async def test_guarded_tool_writes_across_plane_versions(plane: Any, mode: str) -> None:
+    """Guards against older planes silently discarding a tool's position precondition."""
+    factory = plane.board.factory
+    opening_id = _opening_item(plane.board.conversations, plane.source.id, MEMBER)
+    session_app = FastAPI()
+    session_app.state.factory_push = None
+    paths = []
+    bodies = []
+
+    async def receiver(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        bodies.append(json.loads(request.content))
+        if mode == "old" and request.url.path.endswith("-guarded"):
+            return httpx.Response(404)
+        return await plane.transport.handle_async_request(request)
+
+    async with HttpTicketWrites(token=TOKEN, transport=httpx.MockTransport(receiver)) as writer:
+
+        class WriterWrapper:
+            supports_expected_last_position = True
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(writer, name)
+
+        factory.ticket_writes = WriterWrapper() if mode == "wrapper" else writer
+        factory.ticket_writes_enabled = True
+
+        async def tool(name: str, **arguments: Any) -> Any:
+            return await FactoryTools(factory).call(
+                plane.source,
+                name,
+                arguments,
+                {"run_as": OWNER, OPENER_PROOF_ACTOR_KEY: MEMBER},
+                request=Request(
+                    {
+                        "type": "http",
+                        "app": session_app,
+                        "headers": [(b"x-omnigent-turn-item-id", opening_id.encode())],
+                    }
+                ),
+            )
+
+        created = await tool("ticket_create", title="Guarded")
+        assert not created["isError"], created
+        ticket = json.loads(created["result"]["output"])
+        current = await tool(
+            "ticket_update",
+            ticket_id=ticket["id"],
+            title="Changed",
+            priority=2,
+            expected_last_position=ticket["last_position"],
+        )
+        assert not current["isError"], current
+        changed = json.loads(current["result"]["output"])
+        posted = await tool(
+            "ticket_comment",
+            ticket_id=ticket["id"],
+            text="Current",
+            expected_last_position=changed["last_position"],
+        )
+        assert not posted["isError"], posted
+        events = factory.tickets.list_events(plane.project.id, ticket["id"]).items
+        for name, fields in (
+            ("ticket_update", {"title": "Stale", "priority": 4}),
+            ("ticket_comment", {"text": "Stale"}),
+        ):
+            result = await tool(name, ticket_id=ticket["id"], expected_last_position=0, **fields)
+            assert result["isError"], result
+        assert factory.tickets.list_events(plane.project.id, ticket["id"]).items == events
+        stored = factory.tickets.get_ticket(plane.project.id, ticket["id"])
+        assert (stored.title, stored.priority) == ("Changed", 2)
+    assert bodies[1]["priority"] == 2
+    assert bodies[1]["expected_last_position"] == ticket["last_position"]
+    assert bodies[3]["priority"] == 4 and bodies[3]["expected_last_position"] == 0
+    assert [path.rsplit("/", 1)[-1] for path in paths] == [
+        "create",
+        "update-guarded",
+        "comment-guarded",
+        "update-guarded",
+        "comment-guarded",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_custom_writer_cannot_drop_position_guard(plane: Any) -> None:
+    """Guards against a custom writer that predates position preconditions."""
+    from omnigent.planes.api import TicketUpdateRequest
+
+    class OldWriter:
+        async def update(self, request: Any) -> Any:
+            raise AssertionError("An unsupported writer must not receive a guarded write")
+
+    plane.board.factory.ticket_writes = OldWriter()
+    plane.board.factory.ticket_writes_enabled = True
+
+    async def prepare() -> TicketUpdateRequest:
+        return TicketUpdateRequest(
+            workspace_id=current_workspace_id(),
+            project_id=plane.project.id,
+            actor=ticket_write_actor(plane.source, OWNER),
+            ticket_id="a" * 32,
+            expected_last_position=0,
+        )
+
+    with pytest.raises(OmnigentError, match="Guarded ticket writes are unavailable"):
+        await dispatch_ticket_write(plane.board.factory, prepare)

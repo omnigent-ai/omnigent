@@ -197,7 +197,8 @@ def _settled_startup(conv: Conversation) -> str | None:
 
 
 # A new automatic kind is kept until it is added here.
-EXPIRABLE_AUTOMATIC_KINDS = frozenset({"ticket_update", "stuck_tool_call"})
+# Outcome notices can expire like other automatic inputs; project_get has the current mandate.
+EXPIRABLE_AUTOMATIC_KINDS = frozenset({"ticket_update", "stuck_tool_call", "mandate_outcome"})
 
 
 def automatic_kind(item: ConversationItem, session_id: str | None = None) -> str | None:
@@ -260,6 +261,7 @@ async def restore_pending_inputs(
                 created_by=item.created_by,
                 origin=item.data.origin if isinstance(item.data, MessageData) else None,
                 background_titles_enabled=bool(options and options.background_titles_enabled),
+                state_at_submit="startup",
             )
             # A receipt can settle this input after the list read and clear its
             # cache entry before record recreates it. Recheck after recording.
@@ -2190,7 +2192,7 @@ class ManagedStartupInputs:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
         await asyncio.sleep(_RECEIPT_TIMEOUT_S)
         while (
-            held_ago := pending_inputs.seconds_since_delivery_held(session_id, pending_id)
+            held_ago := pending_inputs.seconds_since_receipt_renewed(session_id, pending_id)
         ) is not None and held_ago < _RECEIPT_TIMEOUT_S:
             await asyncio.sleep(_RECEIPT_TIMEOUT_S - held_ago)
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)

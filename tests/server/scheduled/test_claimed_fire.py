@@ -66,6 +66,7 @@ from omnigent.server.workflows import open_store as open_workflow_store
 from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+    TIMER_WAKE_FAILURE_LABEL_PREFIX,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -4488,6 +4489,116 @@ def _wake_deps(
     )
 
 
+@pytest.fixture
+def timer_sessions(db_uri: str) -> SqlAlchemyConversationStore:
+    """The stored session the timers wake, whose labels count their failed wakes."""
+    sessions = SqlAlchemyConversationStore(db_uri)
+    sessions.create_conversation(
+        conversation_id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo"
+    )
+    return sessions
+
+
+def _wake_failure_pause(enabled: bool = True) -> SimpleNamespace:
+    """An app state with ``timer_wake_failure_pause`` turned on, or left at its default."""
+    features = "timer_wake_failure_pause" if enabled else ""
+    return SimpleNamespace(feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}))
+
+
+async def _fire_next(
+    store: SqlAlchemyScheduledTaskStore,
+    sessions: SqlAlchemyConversationStore,
+    timer: ScheduledTask,
+    *,
+    enabled: bool = True,
+    delivered: bool = False,
+) -> None:
+    """Fire *timer*'s next occurrence; unless *delivered*, its sandbox won't start."""
+    launches = ManagedLaunchTracker()
+    launches.begin(_CONV_ID)
+    launches.fail(_CONV_ID, "Sign in again.")
+    unreachable = fire_mod._SessionUnreachableError("no runner")
+    claimed = _claim_timer(store, repeat=True, task=store.get(timer.id))
+    await ClaimedRunExecutor(
+        _timer_deps(
+            store,
+            conversation_store=sessions,
+            managed_launches=launches,
+            app_state=_wake_failure_pause(enabled),
+        ),
+        launch_dispatch=AsyncMock(side_effect=None if delivered else unreachable),
+        now=claimed.clock.now,
+    ).fire(claimed.task, claimed.lease)
+
+
+def _failed_wakes(sessions: SqlAlchemyConversationStore, timer: ScheduledTask) -> int | None:
+    """How many of *timer*'s wakes in a row its session has counted as failed."""
+    session = sessions.get_conversation(_CONV_ID)
+    assert session is not None
+    count = session.labels.get(TIMER_WAKE_FAILURE_LABEL_PREFIX + timer.id)
+    return None if count is None else int(count.split(":")[0])
+
+
+async def test_a_timer_whose_wakes_reach_no_runner_for_an_hour_is_paused(
+    store, timer_sessions
+) -> None:
+    """The fifth failure in a row, an hour after the first, pauses the timer and says why."""
+    timer = _set_timer(store, repeat=True, seconds=900)
+    for failures in range(1, 5):
+        await _fire_next(store, timer_sessions, timer)
+        assert _failed_wakes(timer_sessions, timer) == failures
+        assert store.get(timer.id).state == "active"
+        assert [run.error_code for run in _runs(store, timer)] == ["launch_failed"]
+
+    await _fire_next(store, timer_sessions, timer)
+
+    [run] = _runs(store, timer)
+    assert (run.status, run.error_code, run.error) == (
+        "failed",
+        "timer_wake_paused",
+        "Paused: 5 wakes in a row reached no runner. Last error: Sign in again. "
+        "Once the session can run again, cancel this timer and set a new one.",
+    )
+    assert store.get(timer.id).state == "paused"
+    assert _failed_wakes(timer_sessions, timer) is None
+
+
+@pytest.mark.parametrize(
+    ("seconds", "enabled", "counted"),
+    [(120, True, 6), (900, False, None)],
+    ids=["within_the_hour", "feature_off"],
+)
+async def test_a_failing_timer_keeps_firing(
+    store, timer_sessions, seconds, enabled, counted
+) -> None:
+    """A short outage doesn't stop a frequent timer, and off, the feature counts nothing."""
+    timer = _set_timer(store, repeat=True, seconds=seconds)
+    for _ in range(6):
+        await _fire_next(store, timer_sessions, timer, enabled=enabled)
+        assert [run.error_code for run in _runs(store, timer)] == ["launch_failed"]
+    assert store.get(timer.id).state == "active"
+    assert _failed_wakes(timer_sessions, timer) == counted
+
+
+async def test_a_delivered_wake_clears_only_its_own_timers_failures(store, timer_sessions) -> None:
+    """Timers in one session are counted apart, and a one-time timer isn't counted."""
+    timer, other = (_set_timer(store, repeat=True, seconds=900) for _ in range(2))
+    one_time = _set_timer(store, repeat=False)
+    await _fire_next(store, timer_sessions, one_time)
+    for _ in range(4):
+        await _fire_next(store, timer_sessions, timer)
+        await _fire_next(store, timer_sessions, other)
+
+    await _fire_next(store, timer_sessions, timer, delivered=True)
+    assert [run.status for run in _runs(store, timer)] == ["succeeded"]
+    counts = [_failed_wakes(timer_sessions, each) for each in (timer, other, one_time)]
+    assert counts == [None, 4, None]
+
+    await _fire_next(store, timer_sessions, timer)
+    await _fire_next(store, timer_sessions, other)
+    assert [store.get(each.id).state for each in (timer, other)] == ["active", "paused"]
+
+
 async def test_a_timer_whose_host_is_offline_is_skipped_and_keeps_its_schedule(
     store, monkeypatch, caplog
 ) -> None:
@@ -4499,10 +4610,11 @@ async def test_a_timer_whose_host_is_offline_is_skipped_and_keeps_its_schedule(
     _allow_input_policy(monkeypatch)
     claimed = _claim_timer(store, repeat=True)
     hosts = FakeHostStore({_HOST_ID: _FakeHost(_HOST_ID, None)})
+    deps = _wake_deps(store, hosts, FakeHostRegistry())
+    # A skipped firing isn't counted as a failed wake.
+    deps.app_state.feature_flags = _wake_failure_pause().feature_flags
 
-    await ClaimedRunExecutor(_wake_deps(store, hosts, FakeHostRegistry())).fire(
-        claimed.task, claimed.lease
-    )
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
 
     [run] = _runs(store, claimed.task)
     assert (run.status, run.error_code, run.conversation_id) == (
