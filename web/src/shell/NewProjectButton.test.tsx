@@ -1,5 +1,4 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -8,7 +7,6 @@ import { projectLeadLandingPath } from "@/projectHome/projectHomeNavigation";
 import { factoryKeys } from "@/lib/factoryApi";
 import type * as FactoryApiModule from "@/lib/factoryApi";
 import type { Host } from "@/hooks/useHosts";
-import type * as AvailableAgentsModule from "@/hooks/useAvailableAgents";
 import type * as HostFilesystemModule from "@/hooks/useHostFilesystem";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
@@ -28,38 +26,9 @@ const mocks = vi.hoisted(() => ({
   serverInfo: "loading" as unknown,
 }));
 
-vi.mock("@/hooks/useAvailableAgents", async (importOriginal) => ({
-  ...(await importOriginal<typeof AvailableAgentsModule>()),
-  useAvailableAgents: () => ({
-    data: [
-      {
-        id: "ag_claude",
-        name: "claude-native-ui",
-        display_name: "Claude Code",
-        harness: "claude-native",
-        description: null,
-        skills: [],
-      },
-      {
-        id: "ag_codex",
-        name: "codex-native-ui",
-        display_name: "Codex",
-        harness: "codex-native",
-        description: null,
-        skills: [],
-      },
-      ...["cursor", "devin"].map((name) => ({
-        id: `ag_${name}`,
-        name: `${name}-native-ui`,
-        display_name: name === "cursor" ? "Cursor" : "Devin",
-        harness: `${name}-native`,
-        description: null,
-        skills: [],
-      })),
-    ],
-    isPending: false,
-    isError: false,
-  }),
+vi.mock("@/hooks/useAvailableAgents", () => ({
+  useAvailableAgents: () => ({ data: [], isPending: false, isError: false }),
+  prefetchAvailableAgentDetails: vi.fn(),
 }));
 
 vi.mock("@/lib/CapabilitiesContext", async (importOriginal) => ({
@@ -1002,7 +971,7 @@ describe("NewProjectButton project repositories", () => {
   });
 
   it("offers no repository source when there is no host to run on", () => {
-    mocks.serverInfo = projectServerInfo;
+    mocks.serverInfo = { ...projectServerInfo, managed_sandboxes_enabled: false };
     render(projectButton(null, []));
     fireEvent.click(screen.getByRole("button", { name: "New project" }));
 
@@ -1010,6 +979,57 @@ describe("NewProjectButton project repositories", () => {
     expect(screen.queryByRole("radio", { name: "Repository" })).toBeNull();
     expect(screen.queryByLabelText("Repository URL")).toBeNull();
   });
+
+  it.each([
+    {
+      label: "no host is online",
+      opened: { hostId: null, hosts: [] },
+      loaded: { hostId: null, hosts: [] },
+      shown: "Modal Sandbox",
+      config: { host_id: "__sandbox__", sandbox_provider: "modal" },
+    },
+    {
+      label: "a host is online",
+      opened: { hostId: "host_1", hosts: [laptop] },
+      loaded: { hostId: "host_1", hosts: [laptop] },
+      shown: "Laptop",
+      config: undefined,
+    },
+    {
+      label: "a host comes online after the dialog opens",
+      opened: { hostId: null, hosts: [] },
+      loaded: { hostId: "host_1", hosts: [laptop] },
+      shown: "Laptop",
+      config: undefined,
+    },
+    {
+      label: "a host comes online after a sandbox repository is typed",
+      opened: { hostId: null, hosts: [] },
+      typed: repoUrl,
+      loaded: { hostId: "host_1", hosts: [laptop] },
+      shown: "Modal Sandbox",
+      config: { host_id: "__sandbox__", sandbox_provider: "modal", repository: { url: repoUrl } },
+    },
+  ])(
+    "starts Run on on the default target when $label",
+    async ({ opened, typed, loaded, shown, config }) => {
+      mocks.serverInfo = projectServerInfo;
+      const view = render(projectButton(opened.hostId, opened.hosts));
+      fireEvent.click(screen.getByRole("button", { name: "New project" }));
+      if (typed !== undefined) typeRepository(typed);
+      view.rerender(projectButton(loaded.hostId, loaded.hosts));
+
+      expect(screen.getByRole("combobox", { name: "Run on" })).toHaveTextContent(shown);
+      nameProject("Garden");
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+
+      await waitFor(() => expect(mocks.createProject).toHaveBeenCalledTimes(1));
+      expect(mocks.createProject).toHaveBeenCalledWith(
+        { name: "Garden", config },
+        expect.any(Object),
+      );
+    },
+  );
 
   it.each([
     ["an older server omits the feature", {}],
@@ -1082,89 +1102,6 @@ describe("New project… in the QuickPick ⌘K palette", () => {
 });
 
 describe("Factory during project creation", () => {
-  it.each([
-    { label: "Cursor", modesSaved: false },
-    { label: "Devin", modesSaved: false },
-  ])(
-    "blocks creating a Factory project whose Lead cannot start on $label (modes saved: $modesSaved)",
-    async ({ label, modesSaved }) => {
-      mocks.serverInfo = {
-        features: { factory: true },
-        factory_project_runtime_validation: true,
-        factory_project_permission_modes: modesSaved,
-      };
-      renderButton();
-      chooseName();
-      const picker = screen.getByTestId("new-project-agent");
-      await userEvent.click(
-        within(picker).getByRole("button", { name: /No default|Claude Code|Codex|Cursor|Devin/ }),
-      );
-      if (label === "Devin") {
-        const more = screen.getByTestId("new-chat-landing-harness-more");
-        fireEvent.click(more);
-        fireEvent.keyDown(more, { key: "ArrowRight" });
-      }
-      await userEvent.click(
-        await screen.findByTestId(`new-chat-landing-agent-ag_${label.toLowerCase()}`),
-      );
-      const startLead = vi.fn();
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-          const { pathname } = new URL(String(input), "http://localhost");
-          if (init?.method === "POST" && pathname.endsWith("/identities/orchestrator/session")) {
-            startLead();
-            const createdAgent = mocks.createProject.mock.calls.at(-1)?.[0].config?.agent_id;
-            if (createdAgent !== "ag_codex") {
-              return Response.json(
-                { detail: "This harness has no explicit approval-asking default" },
-                { status: 400 },
-              );
-            }
-            return Response.json({ session_id: "conv_lead", created: true });
-          }
-          return Response.json({ data: [] });
-        }),
-      );
-      fireEvent.click(screen.getByTestId("new-project-confirm"));
-      expect(await screen.findByRole("alert")).toHaveTextContent(
-        modesSaved
-          ? new RegExp(`A project’s Lead on ${label} needs the .+ permission mode`)
-          : `A project’s Lead can’t run on ${label} yet. Choose a Claude or Codex agent.`,
-      );
-      expect(mocks.createProject).not.toHaveBeenCalled();
-      expect(mocks.createDirectory).not.toHaveBeenCalled();
-      expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
-      expect(startLead).not.toHaveBeenCalled();
-      expect(mocks.onCreated).not.toHaveBeenCalled();
-
-      await userEvent.click(
-        within(picker).getByRole("button", { name: /No default|Claude Code|Codex|Cursor|Devin/ }),
-      );
-      await userEvent.click(await screen.findByTestId("new-chat-landing-agent-ag_codex"));
-      fireEvent.click(screen.getByTestId("new-project-confirm"));
-      await waitFor(() => expect(mocks.onCreated).toHaveBeenCalled());
-      expect(startLead).toHaveBeenCalledTimes(1);
-    },
-  );
-
-  it("omits the picked Codex agent when Factory is switched off", async () => {
-    offerFactory();
-    const picker = screen.getByTestId("new-project-agent");
-    await userEvent.click(within(picker).getByRole("button", { name: /No default/ }));
-    await userEvent.click(await screen.findByTestId("new-chat-landing-agent-ag_codex"));
-    expect(within(picker).getByRole("button", { name: /Codex/ })).toHaveTextContent("Codex");
-    fireEvent.click(screen.getByRole("switch", { name: "Factory" }));
-    expect(screen.queryByTestId("new-project-agent")).toBeNull();
-    fireEvent.click(screen.getByTestId("new-project-confirm"));
-    await waitFor(() => expect(mocks.onCreated).toHaveBeenCalled());
-    expect(mocks.createProject.mock.calls[0][0].config).toEqual({
-      host_id: "host_1",
-      workspace: "/work/repo",
-    });
-    expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
-  });
-
   function chooseName() {
     fireEvent.change(screen.getByPlaceholderText("Project name…"), {
       target: { value: "Garden" },
@@ -1192,6 +1129,33 @@ describe("Factory during project creation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Working directory: Not selected" }));
     fireEvent.click(screen.getByRole("button", { name: "Select test folder" }));
   }
+
+  // jsdom has no layout, so this checks the limits that keep Create on screen.
+  it("keeps Create reachable above the Android navigation bar", () => {
+    (window as unknown as Record<string, unknown>).omnigentNative = { kind: "android" };
+    try {
+      offerFactory();
+      const dialog = screen.getByRole("dialog", { name: "New project" });
+      const create = screen.getByTestId("new-project-confirm");
+      // The panel's height cap leaves out the navigation bar's inset.
+      expect
+        .soft(`${dialog.style.maxHeight} ${dialog.className}`)
+        .toContain("--omnigent-safe-bottom");
+      // Create sits inside something that scrolls when the form is taller than that cap.
+      const scrollers: string[] = [];
+      for (let node = create.parentElement; node; node = node.parentElement) {
+        if (
+          /\boverflow-(y-)?(auto|scroll)\b/.test(node.className) ||
+          /auto|scroll/.test(node.style.overflowY)
+        )
+          scrollers.push(node.getAttribute("data-slot") ?? node.tagName);
+        if (node === dialog) break;
+      }
+      expect.soft(scrollers).not.toEqual([]);
+    } finally {
+      delete (window as unknown as Record<string, unknown>).omnigentNative;
+    }
+  });
 
   it("offers the settings toggle and copy, defaulting to on while the flag is enabled", () => {
     offerFactory();

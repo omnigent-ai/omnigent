@@ -1,6 +1,6 @@
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import type { Host } from "@/hooks/useHosts";
-import type { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
+import type { useProjectAgentModelChoices } from "@/hooks/useAgentModelChoices";
 import { Button } from "@/components/ui/button";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import {
@@ -12,31 +12,47 @@ import {
 } from "@/components/ui/select";
 import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
-import { isNativeCodingAgent } from "@/lib/nativeCodingAgents";
+import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
+import { isNativeCodingAgent, nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
 import { normalizeEffortLabel } from "@/lib/composerModelLabel";
+import { cn } from "@/lib/utils";
+import { ProjectModelPicker } from "./ProjectModelPicker";
 import { AgentHarnessPicker } from "./NewChatDialog";
 
 const NONE = "__none__";
+
+// Radix defers restoring focus until after the next field may have opened.
+function preserveModelSearchFocus(event: Event) {
+  if (document.activeElement?.closest("[data-project-model-open]")) event.preventDefault();
+}
 
 /** A labeled row: label + optional hint on the left, the control on the right. */
 export function ProjectSettingsField({
   label,
   hint,
   htmlFor,
+  stacked = false,
   children,
 }: {
   label: string;
   hint?: string;
   htmlFor?: string;
+  /** Put the control under the label at full width, for long text. */
+  stacked?: boolean;
   children: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-col gap-1.5 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+    <div
+      className={cn(
+        "flex flex-col gap-1.5",
+        !stacked && "sm:flex-row sm:items-start sm:justify-between sm:gap-4",
+      )}
+    >
       <label htmlFor={htmlFor} className="flex flex-col pt-1.5">
         <span className="font-medium text-ui">{label}</span>
         {hint && <span className="text-muted-foreground text-sm">{hint}</span>}
       </label>
-      <div className="sm:w-64">{children}</div>
+      <div className={cn(!stacked && "sm:w-64")}>{children}</div>
     </div>
   );
 }
@@ -51,8 +67,9 @@ interface ProjectAgentFieldsProps {
   permissionMode: string;
   setPermissionMode: (value: string) => void;
   agents: AvailableAgent[];
-  choices: ReturnType<typeof useAgentModelChoices>;
+  choices: ReturnType<typeof useProjectAgentModelChoices>;
   permissionHarness: string | null | undefined;
+  onHarnessChange?: (harness: string | null) => void;
   supportsProjectModes: boolean;
   roleModes: Readonly<Record<string, string>> | undefined;
   host: Host | null | undefined;
@@ -63,6 +80,8 @@ interface ProjectAgentFieldsProps {
   onDropdownOpenChange: (open: boolean) => void;
   testIdPrefix?: string;
   modelCatalogEmptyHint?: string;
+  modelTargetLabel: string;
+  preserveMissingModel?: boolean;
 }
 
 /** Shared project launch defaults for creation and settings. */
@@ -79,6 +98,7 @@ export function ProjectAgentFields({
   choices,
   permissionHarness,
   supportsProjectModes,
+  onHarnessChange,
   roleModes,
   host: warningHost,
   sandboxSelected,
@@ -87,6 +107,8 @@ export function ProjectAgentFields({
   entriesFailed,
   onDropdownOpenChange,
   testIdPrefix = "project-settings",
+  modelTargetLabel,
+  preserveMissingModel = false,
   modelCatalogEmptyHint = "No model catalog available — pick a Host default (or connect a host) to choose from its models",
 }: ProjectAgentFieldsProps) {
   const agentList = selectableSessionAgents(agents);
@@ -101,15 +123,27 @@ export function ProjectAgentFields({
     permissionMode !== NONE && !permissionModes.some(({ value }) => value === permissionMode);
   const { modelOptions } = choices;
   const pinned = (value: string) => (value === NONE ? null : value);
-  // Keep a stored model the current options don't list as a labeled fallback
-  // item, so opening + saving the dialog doesn't silently drop the default.
-  const storedModelMissing = model !== NONE && !modelOptions.some((m) => m.id === model);
-  // Keep a supported model field visible when its host catalog is unavailable;
-  // disable it with a hint until there are choices.
+  const resolvedModel = choices.resolveModelId(model);
+  const storedModelMissing = model !== NONE && resolvedModel === undefined;
   const modelPickerEmpty = modelOptions.length === 0 && model === NONE;
-  // Offer the control only for a model-taking harness; when it can only render
-  // "No default" it stays visible but disabled with an explanatory hint.
   const supportsModelDefault = choices.harnessTakesModel;
+  const scope = `${agentLabel} on ${modelTargetLabel}`;
+  function modelHint() {
+    if (choices.pending) return `Loading models for ${scope}…`;
+    if (choices.unsupported)
+      return `No models are available for ${scope}. Choose another agent or target.`;
+    if (choices.unavailable) return `Couldn’t load models for ${scope}.`;
+    if (modelOptions.length === 0) {
+      return sandboxSelected
+        ? `No models listed for ${scope}.`
+        : `Models for ${scope}. ${modelCatalogEmptyHint}.`;
+    }
+    if (choices.usingBuiltInModels)
+      return `Built-in choices for ${agentLabel}. Availability depends on ${modelTargetLabel}.`;
+    if (choices.fromLastSession)
+      return `Models reported by the last ${agentLabel} session on ${modelTargetLabel}.`;
+    return `Models offered by ${modelTargetLabel} for ${agentLabel}.`;
+  }
   // A stored level a known ladder lacks would never apply, so show and save no default.
   const shown = choices.shownEffort(pinned(effort), pinned(model));
   const effortOptions = shown.options;
@@ -122,6 +156,25 @@ export function ProjectAgentFields({
     setModel(next);
     // Keep only the shown level, and only if the new model's ladder can run it.
     if (choices.effortClearsOnModel(pinned(effortValue), pinned(next))) setEffort(NONE);
+  };
+  const agentHarness = (agent: AvailableAgent | null) =>
+    nativeCodingAgentForAvailableAgent(agent)?.harness ?? agent?.harness ?? null;
+  const sameHarness = (left: string | null, right: string | null) =>
+    canonicalNativeHarness(left ?? "") === canonicalNativeHarness(right ?? "");
+  const selectAgent = (agent: AvailableAgent | null) => {
+    if (agent && agent.id === agentId) return;
+    const nextHarness = agentHarness(agent);
+    // Model and effort belong to the shown agent's harness, which a last start can
+    // change; the mode belongs to the saved harness when there is one.
+    if (!agent || !sameHarness(nextHarness, agentHarness(selectedAgent))) {
+      setModel(NONE);
+      setEffort(NONE);
+    }
+    if (!sameHarness(nextHarness, permissionHarness || agentHarness(selectedAgent))) {
+      setPermissionMode(NONE);
+      onHarnessChange?.(nextHarness);
+    }
+    setAgentId(agent?.id ?? null);
   };
   return (
     <>
@@ -137,15 +190,7 @@ export function ProjectAgentFields({
             entriesFailed={entriesFailed}
             disabled={disabled}
             host={warningHost}
-            onSelectAgent={(a) => {
-              // A model default belongs to the picked harness's vocab —
-              // don't carry an alias onto a different agent.
-              if (a.id !== agentId) {
-                setModel(NONE);
-                setEffort(NONE);
-              }
-              setAgentId(a.id);
-            }}
+            onSelectAgent={selectAgent}
             pendingAgent={null}
             pendingAgentId="__unused_pending_agent__"
             onSelectPending={() => {}}
@@ -183,11 +228,7 @@ export function ProjectAgentFields({
               variant="ghost"
               size="sm"
               className="h-auto p-0 text-muted-foreground text-sm hover:bg-transparent"
-              onClick={() => {
-                setAgentId(null);
-                setModel(NONE);
-                setEffort(NONE);
-              }}
+              onClick={() => selectAgent(null)}
             >
               Clear
             </Button>
@@ -214,7 +255,13 @@ export function ProjectAgentFields({
             >
               <SelectValue placeholder="Unavailable" />
             </SelectTrigger>
-            <SelectContent>
+            <SelectContent
+              position="popper"
+              align="end"
+              collisionPadding={8}
+              onCloseAutoFocus={preserveModelSearchFocus}
+              className="max-h-[min(14rem,var(--radix-select-content-available-height))]"
+            >
               <SelectItem value={NONE}>Agent / harness default</SelectItem>
               {permissionModes.map(({ value, label }) => (
                 <SelectItem key={value} value={value}>
@@ -226,49 +273,22 @@ export function ProjectAgentFields({
         </ProjectSettingsField>
       )}
 
-      {supportsProjectModes &&
-        roleModes !== undefined &&
-        permissionModes.length === 0 &&
-        permissionMode !== NONE && (
-          <Button
-            type="button"
-            disabled={disabled}
-            variant="outline"
-            onClick={() => setPermissionMode(NONE)}
-          >
-            Clear saved permission mode
-          </Button>
-        )}
-
       {supportsModelDefault && (
-        <ProjectSettingsField
-          label="Model"
-          hint={
-            modelPickerEmpty
-              ? modelCatalogEmptyHint
-              : "Default model for new sessions with this agent"
-          }
+        <ProjectModelPicker
+          key={choices.scopeKey}
+          id={`${testIdPrefix}-model`}
+          scope={scope}
+          hint={modelHint()}
+          options={[{ id: NONE, label: "No default" }, ...modelOptions]}
+          value={resolvedModel ?? model}
+          onChange={selectModel}
+          disabled={disabled || modelPickerEmpty}
         >
-          <Select
-            value={model}
-            onValueChange={selectModel}
-            onOpenChange={onDropdownOpenChange}
-            disabled={disabled || modelPickerEmpty}
-          >
-            <SelectTrigger className="w-full" data-testid={`${testIdPrefix}-model`}>
-              <SelectValue placeholder="No default" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={NONE}>No default</SelectItem>
-              {modelOptions.map((m) => (
-                <SelectItem key={m.id} value={m.id}>
-                  {m.label}
-                </SelectItem>
-              ))}
-              {storedModelMissing && <SelectItem value={model}>{model}</SelectItem>}
-            </SelectContent>
-          </Select>
-        </ProjectSettingsField>
+          {storedModelMissing &&
+            (preserveMissingModel
+              ? "The saved model isn’t listed. Saving keeps this default."
+              : "This model isn’t listed here. Choose another model or No default.")}
+        </ProjectModelPicker>
       )}
 
       {supportsEffortDefault && (
@@ -291,7 +311,13 @@ export function ProjectAgentFields({
             <SelectTrigger className="w-full" data-testid={`${testIdPrefix}-effort`}>
               <SelectValue placeholder="No default" />
             </SelectTrigger>
-            <SelectContent>
+            <SelectContent
+              position="popper"
+              align="end"
+              collisionPadding={8}
+              onCloseAutoFocus={preserveModelSearchFocus}
+              className="max-h-[min(14rem,var(--radix-select-content-available-height))]"
+            >
               <SelectItem value={NONE}>No default</SelectItem>
               {(effortOptions ?? []).map((e) => (
                 <SelectItem key={e.value} value={e.value}>

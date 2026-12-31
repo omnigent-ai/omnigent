@@ -3,7 +3,7 @@
 const https = require("node:https");
 const os = require("node:os");
 const { performance } = require("node:perf_hooks");
-const { canonicalAddress, isLoopbackName } = require("./browserUrlPolicy");
+const { canonicalOwnAddress: canonicalIpAddress, isLoopbackName } = require("./browserUrlPolicy");
 
 const SESSION_HOST_PROTOCOL = 1;
 const SSH_PREVIEW_PROTOCOL = 1;
@@ -112,6 +112,7 @@ function fetchOverTls(url, { signal }) {
 async function probeLoopbackHost(host, port, { fetchImpl, tlsFetchImpl, timeoutMs }) {
   const target = `${host}:${port}/.well-known/omnigent.json`;
   let response;
+  let overTls = false;
   try {
     response = await fetchImpl(`http://${target}`, {
       redirect: "manual",
@@ -126,32 +127,36 @@ async function probeLoopbackHost(host, port, { fetchImpl, tlsFetchImpl, timeoutM
       response = await tlsFetchImpl(`https://${target}`, {
         signal: AbortSignal.timeout(timeoutMs),
       });
+      overTls = true;
     } catch {
       // A certificate error included: the manifest went unread, so the listener stays unknown.
       return null;
     }
   }
+  // A plain-HTTP listener without a manifest may be an Omnigent server older than the manifest
+  // route, so only a TLS answer (which no Omnigent server gives) proves the port is something else.
+  const notAManifest = !overTls;
   if (
     !response.ok ||
     !(response.headers.get("content-type") ?? "").toLowerCase().includes("json")
   ) {
-    return false;
+    return notAManifest;
   }
   try {
     const body = await response.json();
-    return typeof body?.manifest_version === "number";
+    return typeof body?.manifest_version === "number" || notAManifest;
   } catch {
-    return false;
+    return notAManifest;
   }
 }
 
 /**
- * Whether an Omnigent server answers on loopback `port` over IPv4 or IPv6: its
- * `/.well-known/omnigent.json` manifest carries a numeric `manifest_version`.
- * True if either family serves one; false when nothing answers, every family
- * refuses, or the listener answers with something else over HTTP or TLS; null
- * when the probe could not tell (a timeout, a TLS certificate that fails validation, or
- * another error).
+ * Whether an Omnigent server may be answering on loopback `port` over IPv4 or IPv6.
+ * True if either family serves an `/.well-known/omnigent.json` manifest with a numeric
+ * `manifest_version`, or answers plain HTTP without one: an Omnigent server older than the
+ * manifest route answers that way. False only when every family refuses the connection or the
+ * listener speaks only TLS, which no Omnigent server does. Null when the probe could not tell
+ * (a timeout, a TLS certificate that fails validation, or another error).
  *
  * @param {number} port
  * @param {{ fetchImpl?: typeof fetch, tlsFetchImpl?: typeof fetch, timeoutMs?: number }} [options]
@@ -176,10 +181,11 @@ async function probeOmnigentServer(
  * the background local server's pidfile port, the loopback servers of live host daemons, and
  * live dedicated servers' ports. Local state is read at most once per `ttlMs`.
  *
- * A port leaves the set once an identity probe finds no Omnigent server on it, so a dev server
- * that took a port after its Omnigent server stopped can be opened. A port not yet probed, or
- * whose probe could not tell, stays refused. Each port is probed again after five seconds. A
- * probe that could not tell is retried after half a second with twice the timeout, up to eight
+ * A port leaves the set once an identity probe shows no Omnigent server can be on it: nothing
+ * listens there, or the listener speaks only TLS. A plain-HTTP dev server on a port that local
+ * state still names stays refused, because it can't be told apart from an older Omnigent server.
+ * A port not yet probed, or whose probe could not tell, stays refused. Each port is probed again
+ * after five seconds. A probe that could not tell is retried after half a second with twice the timeout, up to eight
  * seconds, so a slow server is told apart without waiting out the interval at the same timeout.
  *
  * @param {{ serverUrls?: () => Iterable<string | null | undefined>, readPidfile?: () => ({ port: number } | null),
@@ -264,13 +270,18 @@ function createOmnigentPortsReader({
   };
 }
 
-/** An interface address as the URL policy compares it: no brackets or zone, IPv4 unmapped. */
+/**
+ * An address as the URL policy compares it: lower case, no brackets or zone, and an IP in the
+ * policy's canonical form, so an IPv4-mapped IPv6 address matches its IPv4 whether it is written
+ * dotted (`::ffff:203.0.113.7`) or in the hex form the URL parser produces (`::ffff:cb00:7107`).
+ * A NAT64 address (`64:ff9b::cb00:7107`) matches its embedded IPv4 too.
+ */
 function canonicalOwnAddress(address) {
-  return canonicalAddress(
-    String(address)
-      .replace(/^\[|\]$/g, "")
-      .replace(/%.*$/, ""),
-  );
+  const value = String(address)
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/%.*$/, "");
+  return canonicalIpAddress(value) ?? value;
 }
 
 /**

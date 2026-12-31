@@ -151,6 +151,37 @@ def test_evaluation_keeps_the_head_that_acquired_the_lock(tmp_path: Path, event:
     assert not calls
 
 
+@pytest.mark.parametrize("event", ["workflow_run", "check_run"])
+@pytest.mark.parametrize(
+    ("git_exit", "state", "expected"),
+    [(0, "open", {"pr": "123", "sha": HEAD}), (0, "closed", {"skip": "true"}), (1, "open", {})],
+)
+def test_evaluation_finds_fork_pr_from_pull_refs(
+    tmp_path: Path, event: str, git_exit: int, state: str, expected: dict[str, str]
+) -> None:
+    git = tmp_path / "git"
+    git.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\t%s\\n" {"b" * 40} refs/pull/122/head {HEAD} refs/pull/123/head\n'
+        f"exit {git_exit}\n"
+    )
+    git.chmod(0o755)
+    context = {"github.event_name": event, "github.event.workflow_run.head_sha": HEAD}
+    script = re.sub(
+        r"\$\{\{ (.*?) \}\}",
+        lambda match: context.get(match.group(1), ""),
+        _step("evaluate", "ctx")["run"],
+    )
+    process, outputs, _ = _run_step(
+        tmp_path,
+        script,
+        env={"WF_PRS": "[]", "CHECK_RUN_SHA": HEAD},
+        pull={"state": state, "head": {"sha": HEAD}},
+    )
+    assert (process.returncode == 0) == (git_exit == 0), process.stdout + process.stderr
+    assert outputs == expected
+
+
 @pytest.mark.parametrize(
     ("event", "automerge", "post_red"),
     [

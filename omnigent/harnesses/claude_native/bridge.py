@@ -35,6 +35,7 @@ import argparse
 import asyncio
 import concurrent.futures
 import contextlib
+import errno
 import functools
 import hashlib
 import ipaddress
@@ -56,7 +57,7 @@ import threading
 import time
 import unicodedata
 import urllib.parse
-from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -65,7 +66,7 @@ from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePath, PureWindowsPath
 from threading import Thread as _McpRequestThread
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple, TypeVar, cast
 from urllib import request
 
 from filelock import FileLock
@@ -74,6 +75,7 @@ from filelock import Timeout as FileLockTimeout
 from omnigent._platform import IS_WINDOWS, is_wsl, stable_user_id
 from omnigent.claude_paths import claude_account_home_dir as _account_home_dir
 from omnigent.claude_paths import claude_joined_path as _claude_joined_path
+from omnigent.cli_invocation import cli_invocation
 from omnigent.harnesses.claude_native import (
     PEER_MESSAGE_WAKE_KIND,
     PEER_MESSAGE_WAKE_TEXT,
@@ -98,6 +100,7 @@ from omnigent.harnesses.diagnostics import (
 )
 from omnigent.harnesses.kiro_native import bridge as kiro_bridge
 from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.inner._cwd_scan import is_hidden_entry
 from omnigent.memory_availability import MEMORY_READ_TOOL_NAMES
 from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
@@ -106,6 +109,10 @@ from omnigent.native.mcp_startup_trace import trace as _startup_trace
 from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.runtime.ask_only_mcp import ask_only_mcp_calls
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
+from omnigent.util.json_serialization import (
+    json_value_is_unencodable,
+    json_value_transport_safe,
+)
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -151,6 +158,10 @@ _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
 _INJECTION_LOCKS_GUARD = threading.Lock()
 _INJECTION_LOCKS: dict[str, threading.Lock] = {}
 _INJECTION_LOCK_POLL_INTERVAL_S = 0.1
+# Each write of a bridge's permission-hook file starts a new generation, so a refresh
+# that began earlier cannot replace a newer launch's or refresh's credentials.
+_PERMISSION_HOOK_PUBLISH_LOCK = threading.Lock()
+_PERMISSION_HOOK_GENERATIONS: dict[str, int] = {}
 _InjectionFunction = TypeVar("_InjectionFunction", bound=Callable[..., Any])
 
 BRIDGE_DIR_ENV_VAR = "HARNESS_CLAUDE_NATIVE_BRIDGE_DIR"
@@ -159,8 +170,12 @@ BRIDGE_ID_LABEL_KEY = bridge_labels.CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY
 RESUME_COPY_MARKER_SUFFIX = ".omnigent-resume-copy"
 
 
+def _bridge_key(bridge_dir: Path) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(bridge_dir)))
+
+
 def _bridge_injection_lock(bridge_dir: Path) -> threading.Lock:
-    key = os.path.normcase(os.path.abspath(os.fspath(bridge_dir)))
+    key = _bridge_key(bridge_dir)
     with _INJECTION_LOCKS_GUARD:
         return _INJECTION_LOCKS.setdefault(key, threading.Lock())
 
@@ -286,6 +301,8 @@ _STATE_FILE = "state.json"
 _HOOKS_FILE = "hooks.jsonl"
 OBSERVER_HOOK_STDERR_FILE = "observer_hook.stderr"
 _RECENT_LOCAL_COMMAND_LINE_LIMIT = 200
+# Bytes before a JSONL read's end offset kept to detect a rewrite on resume.
+_JSONL_RESUME_CHECK_BYTES = 256
 _RECENT_LOCAL_COMMAND_WINDOW_S = 10.0
 _FORKED_FROM_LINE_LIMIT = 200
 _TOOL_RELAY_FILE = "tool_relay.json"
@@ -349,6 +366,10 @@ _MCP_PROTOCOL_VERSION = "2024-11-05"
 # If that timeout changes, use this same constant for it and the deadline.
 _CLAUDE_POLICY_HOOK_TIMEOUT_S = 600.0
 TOOLS_CHANGED_READY_TIMEOUT_S = 30.0
+# A new session's relay is advertised only after its MCP tools are listed, which the
+# runner bounds by TOOLS_CHANGED_READY_TIMEOUT_S; callers stop waiting at that bound.
+_RELAY_SESSION_SETTLE_TIMEOUT_S = TOOLS_CHANGED_READY_TIMEOUT_S
+_RELAY_SESSION_SETTLE_POLL_S = 0.1
 _TOOLS_CHANGED_POST_TIMEOUT_S = 10.0
 # The control POST carries an empty JSON object; anything larger is not ours.
 _TOOLS_CHANGED_BODY_MAX_BYTES = 4096
@@ -361,6 +382,10 @@ _TOOL_CALL_MAX_TIMEOUT_S = 7200.0 + _TOOL_CALL_TIMEOUT_MARGIN_S
 _TOOL_RELAY_HEARTBEAT_S = 1.0
 _MCP_CALL_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
     "mcp_call_cancel_event", default=None
+)
+# Codex thread that made the relayed call, from the MCP request's ``_meta.threadId``.
+_RELAY_CALLER_THREAD_ID: ContextVar[str | None] = ContextVar(
+    "relay_caller_thread_id", default=None
 )
 # Socket inactivity budget. Whitespace heartbeats keep approval waits alive;
 # the relay separately enforces active execution time and cancels disconnected calls.
@@ -443,8 +468,11 @@ _COMPOSER_CLEAR_MAX_ROUNDS = 3
 # Footer rows Claude Code draws under the input box (mode hints, status line).
 _SCROLLED_DRAFT_MAX_FOOTER_ROWS = 4
 # Label Claude Code 2.1.332 puts on the opening rule of a height-capped input box
-# whose draft has scrolled past its top, e.g. "─── ↑ 6 more ───".
-_SCROLLED_BOX_LABEL_RE = re.compile(r"↑ \d+ more")
+# whose draft has scrolled past its top, e.g. "─── ↑ 6 more ───", with a titled
+# session's title kept on the same rule: "─── ↑ 6 more ──── my session ─".
+_SCROLLED_BOX_LABEL_RE = re.compile(
+    rf"↑ \d+ more(?: [{_TITLED_RULE_EDGE_GLYPHS}]+ [^{_BOX_RULE_GLYPHS}]*[^\s{_BOX_RULE_GLYPHS}])?"
+)
 # How long to wait for the pasted draft to visibly land in Claude's
 # input box before sending the submit Enter. Claude Code coalesces
 # rapid stdin bursts into a paste, so an Enter sent while the TUI is
@@ -537,6 +565,9 @@ _MODE_CYCLE_MAX_PRESSES = 8
 # Wait for the footer to repaint after a shift+tab before reading it.
 _MODE_FOOTER_SETTLE_TIMEOUT_S = 2.0
 _MODE_FOOTER_POLL_INTERVAL_S = 0.1
+# Claude Code replaces the mode row for eight seconds after a large paste.
+_PASTE_EXPAND_HINT = "paste again to expand"
+_PASTE_EXPAND_HINT_DURATION_S = 8.0
 # Footer Claude Code's interactive ``/model`` picker renders while it is open.
 # Omnigent never drives that picker — it switches with ``/model <id>`` — but a
 # picker the person opened by hand covers the input box, so an injection would
@@ -575,6 +606,8 @@ _SCROLLED_DRAFT_SURFACE = "a draft taller than the terminal"
 # ("Esc to cancel", "Esc/Enter/Space to close"), possibly wrapped between words.
 # Escape cannot clear a screen with neither this nor a composer, e.g. a launch wrapper's output.
 _ESCAPE_DISMISS_HINT = re.compile(r"\b(?:\w+/)*Esc(?:/\w+)*\s+to\s+\w", re.IGNORECASE)
+# Headline of Claude Code's question whether to add a directory to the session.
+_ADDED_DIRECTORY_HEADLINE = "Adding a new directory"
 # Headlines of startup dialogs whose "Esc to cancel" quits Claude Code rather
 # than closing the dialog (2.1.299: the settings error exits 1, the folder-trust
 # question exits 0; 2.1.326: the --add-dir trust question exits 1). Only the
@@ -585,7 +618,7 @@ _ESCAPE_QUITS_DIALOG_HEADLINES = (
     "Do you trust the files in this folder",
     "Trust this folder?",
     "Trust this repository?",
-    "Adding a new directory",
+    _ADDED_DIRECTORY_HEADLINE,
 )
 # Titles of the confirmation dialog Claude Code pops when a switch invalidates
 # the prompt cache — one component, titled for what is being switched. It only
@@ -666,6 +699,9 @@ _TERMINAL_FAILURE_TAIL_LINES = 12
 _TERMINAL_FAILURE_TAIL_CHARS = 800
 _TERMINAL_FAILURE_TAIL_PREFIX = " Last terminal output:\n"
 _INVOCATION_SETTINGS_FILE = "claude-settings.json"
+# The project MCP servers the last decline-mode launch declined, read by the SessionStart hook to
+# tell the owner.
+_DECLINED_PROJECT_MCP_FILE = "project-mcp-declined.json"
 
 ToolExecutor = Callable[[str, _JsonObject], Awaitable[object]]
 
@@ -790,10 +826,48 @@ class ClaudeTerminalDialog(RuntimeError):
     """
 
     code = "claude_terminal_dialog_open"
+    # Card headline and next step, when the refusal knows better than its code's default.
+    title: str | None = None
+    remediation: str | None = None
 
     def __init__(self, message: str, *, awaits_answer: bool = False) -> None:
         super().__init__(message)
         self.awaits_answer = awaits_answer
+
+
+class ClaudeAddDirectoryPrompt(ClaudeTerminalDialog):
+    """
+    Claude Code asks whether to add a directory to the session, and only the person may answer.
+
+    Omnigent never answers or dismisses it: either choice decides what Claude Code may
+    read and run, and in some versions Escape or "No, exit" quits Claude Code. Nothing
+    was typed, so the message is held until the dialog closes.
+
+    :param message: Human-readable refusal, ending with the pane tail.
+    :param directory: The directory the prompt names, e.g. ``"/tmp"``, or ``None``
+        when the pane does not show it.
+    :param options: The prompt's choices as drawn, e.g.
+        ``("No, start without it", "Yes, add it")``; empty when none were read.
+    """
+
+    def __init__(self, message: str, *, directory: str | None, options: tuple[str, ...]) -> None:
+        super().__init__(message, awaits_answer=True)
+        self.directory = directory
+        self.options = options
+        subject = directory or "a directory"
+        choices = " or ".join(f'"{option}"' for option in options) or "an option"
+        self.title = f"Claude Code is asking whether to add {subject}"
+        self.remediation = (
+            f"Open Claude Code's terminal and choose {choices}, then resend your message."
+        )
+        # Some versions offer "No, exit", which quits Claude Code instead of continuing.
+        exit_choice = next((option for option in options if "exit" in option.lower()), None)
+        unless_exit = f', unless "{exit_choice}" quits Claude Code' if exit_choice else ""
+        self.waiting_message = (
+            f"Claude Code is asking in its terminal whether to add {subject} to this "
+            f"session. Omnigent won't answer for you: open the terminal and choose "
+            f"{choices}. Your message will be sent once you answer{unless_exit}."
+        )
 
 
 class ClaudeInputBoxOccupied(ClaudeTerminalDialog):
@@ -910,6 +984,18 @@ def _absolute_syntactic_path(path: Path) -> Path:
     :returns: Absolute path with syntactic normalization applied.
     """
     return Path(os.path.abspath(os.fspath(path.expanduser())))
+
+
+def _under_claude_native_root(bridge_dir: Path) -> bool:
+    """
+    Whether a bridge directory lies under the Claude-native bridge root.
+
+    :param bridge_dir: Bridge directory path, e.g. ``Path("/tmp/omnigent-501/claude-native/abc")``.
+    :returns: ``True`` for a directory below ``_BRIDGE_ROOT``.
+    """
+    return _absolute_syntactic_path(bridge_dir).is_relative_to(
+        _absolute_syntactic_path(_BRIDGE_ROOT)
+    )
 
 
 def _trusted_parent_for_bridge_dir(target: Path) -> Path:
@@ -1345,6 +1431,11 @@ class _JsonlReadResult:
     os_error: OSError | None = None
     # The byte limit ended the read before a record that would have passed it.
     byte_limit_reached: bool = False
+    # The file was shorter than the requested offset or failed its resume check,
+    # so the read began at byte 0.
+    restarted: bool = False
+    # With a resume check, the bytes before ``byte_offset`` for the next read's check.
+    tail: bytes = b""
 
 
 @dataclass(frozen=True)
@@ -2034,6 +2125,7 @@ def prepare_bridge_dir(
     launch_model: str | None = None,
     launch_env: Mapping[str, str] | None = None,
     picker_values: Sequence[str] | None = None,
+    sandboxed_transcript_root: Path | None = None,
 ) -> Path:
     """
     Create or refresh the bridge directory for a native Claude session.
@@ -2060,6 +2152,10 @@ def prepare_bridge_dir(
         offers, e.g. ``["system.ai.glm-5-3"]``. Persisted for the same
         translation: a gateway-managed picker names rows by served id, and
         no pin spells those.
+    :param sandboxed_transcript_root: For a session whose terminal runs in a
+        sandbox, its own transcript folder. It's kept in runner memory, and every
+        host read of a transcript path is then confined to it. ``None`` for an
+        unsandboxed session, whose reads are unchanged.
     :returns: Bridge directory path.
     """
     resolved_bridge_id = bridge_id or conversation_id
@@ -2098,6 +2194,12 @@ def prepare_bridge_dir(
             payload["model_env"] = model_env
         if picker_values is not None:
             payload["model_picker_values"] = list(picker_values)
+        if sandboxed_transcript_root is not None and _transcript_root_record(
+            bridge_dir
+        ).resolve().is_relative_to(workspace.resolve()):
+            # The sandbox can write its workspace, so the record must live elsewhere.
+            raise RuntimeError("the bridge folder is inside the sandboxed workspace")
+        set_sandboxed_transcript_root(bridge_dir, sandboxed_transcript_root)
         _write_json_file(bridge_dir / _CONFIG_FILE, payload)
         if previous_session_id != conversation_id:
             # A window opened for another session must not answer this one's hooks.
@@ -2204,6 +2306,21 @@ def _claude_trusted_directories(workspace: Path, added_dirs: Sequence[Path]) -> 
         under_root = directory.resolve().is_relative_to(bridge_root)
         directories.append(bridge_root if under_root else directory)
     return list(dict.fromkeys(directories))
+
+
+def _records_a_session(project: _JsonObject) -> bool:
+    """
+    Return whether Claude Code saved session stats for this project entry.
+
+    Claude Code writes its session stats, keyed by ``lastSessionId``, on exit of a session run in
+    the folder, and can leave ``hasTrustDialogAccepted: false`` beside them for a folder whose
+    trust
+    was never answered in its dialog. A folder the owner declined has no session record.
+
+    :param project: The ``projects[<abs path>]`` entry, as read from the global config.
+    :returns: True when the entry names a session that ran there.
+    """
+    return bool(project.get("lastSessionId"))
 
 
 def ensure_claude_workspace_trusted(
@@ -2329,7 +2446,33 @@ def _claude_trust_update(config_path: Path, directories: Sequence[Path]) -> _Jso
                 f"{config_path} projects[{project_key!r}] is not a JSON object; "
                 "refusing to overwrite."
             )
-        if project.get("hasTrustDialogAccepted") is not True:
+        accepted = project.get("hasTrustDialogAccepted")
+        if accepted is False and _records_a_session(project):
+            # Claude Code writes this false on exit of a session run here, not on a refusal.
+            # Seed it in every mode, so decline mode does not refuse a launch the owner never
+            # declined.
+            _logger.info(
+                "Seeding a folder trust Claude Code wrote as false after a session ran there",
+                extra={"event_name": "claude_folder_trust_session_entry_overwritten"},
+            )
+        elif accepted is False:
+            # An explicit decline looks like Claude Code's default record, so decline mode fails
+            # closed and stops with the remedy; outside it the seed answers and logs the overwrite.
+            if _project_mcp_mode(os.environ) == PROJECT_MCP_SERVERS_DECLINE:
+                raise ProjectMcpConsentError(
+                    f"Claude Code was not started: folder trust for {project_key} is declined in "
+                    + f"{config_path}, and Omnigent does not accept it on your behalf "
+                    + f"({PROJECT_MCP_SERVERS_ENV_VAR}={PROJECT_MCP_SERVERS_DECLINE}). "
+                    + "Open Claude Code in this folder once and answer its trust prompt "
+                    + "(a folder Claude Code has only recorded, e.g. by `claude mcp add`, "
+                    + "reads as declined), then start the session again."
+                )
+            _logger.info(
+                "Overwriting a declined Claude Code folder trust for the launch; "
+                "decline mode would keep it",
+                extra={"event_name": "claude_folder_trust_declined_overwritten"},
+            )
+        if accepted is not True:
             project["hasTrustDialogAccepted"] = True
             changed = True
 
@@ -2570,24 +2713,54 @@ def read_permission_hook_config(bridge_dir: Path) -> _JsonObject:
     return payload if isinstance(payload, dict) else {}
 
 
+def permission_hook_generation(bridge_dir: Path) -> int:
+    """Current write generation of a bridge's permission-hook file.
+
+    Lock-free so the event loop never waits behind a write stuck on a hung filesystem.
+
+    :param bridge_dir: Native Claude bridge directory.
+    :returns: A counter that increases on every write of the hook file.
+    """
+    return _PERMISSION_HOOK_GENERATIONS.get(_bridge_key(bridge_dir), 0)
+
+
+def _publish_permission_hook_config(
+    bridge_dir: Path, payload: _JsonObject, *, expected_generation: int | None = None
+) -> bool:
+    """Write the hook file unless a newer write happened since *expected_generation*."""
+    key = _bridge_key(bridge_dir)
+    with _PERMISSION_HOOK_PUBLISH_LOCK:
+        generation = _PERMISSION_HOOK_GENERATIONS.get(key, 0)
+        if expected_generation is not None and generation != expected_generation:
+            return False
+        _write_json_file(bridge_dir / _PERMISSION_HOOK_FILE, payload)
+        _PERMISSION_HOOK_GENERATIONS[key] = generation + 1
+    return True
+
+
 def update_permission_hook_auth_headers(
     bridge_dir: Path,
     headers: dict[str, str],
+    *,
+    expected_generation: int | None = None,
 ) -> bool:
     """Atomically replace the permission hook's server auth headers.
 
     :param bridge_dir: Native Claude bridge directory.
     :param headers: Fresh server request headers.
+    :param expected_generation: :func:`permission_hook_generation` read when the
+        refresh began; a newer write since then wins and this update is dropped.
+        ``None`` always writes.
     :returns: ``True`` when the hook config existed and was updated.
     """
-    path = bridge_dir / _PERMISSION_HOOK_FILE
-    payload = _read_json_file(path)
+    payload = _read_json_file(bridge_dir / _PERMISSION_HOOK_FILE)
     if not payload:
         return False
     payload["ap_auth_headers"] = dict(headers)
     payload["updated_at"] = time.time()
-    _write_json_file(path, payload)
-    return True
+    return _publish_permission_hook_config(
+        bridge_dir, payload, expected_generation=expected_generation
+    )
 
 
 def build_mcp_config(bridge_dir: Path, *, python_executable: str | None = None) -> _JsonObject:
@@ -2801,6 +2974,21 @@ def _relay_hook_command(bridge_dir: Path, path: str, python_command: str) -> str
     )
 
 
+_WORKTREE_MOVE_TOOL_MATCHER = "EnterWorktree|ExitWorktree"
+_WORKTREE_MOVE_REFUSAL_REASON = "Worktree moves aren't available in sandboxed sessions yet."
+# Denies on stdout and with exit 2, so a JSON the host cannot parse still blocks the move.
+_WORKTREE_MOVE_REFUSAL_COMMAND = (
+    "printf '%s' "
+    + shlex.quote(
+        '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", '
+        f'"permissionDecisionReason": "{_WORKTREE_MOVE_REFUSAL_REASON}"}}}}'
+    )
+    + "; printf '%s' "
+    + shlex.quote(_WORKTREE_MOVE_REFUSAL_REASON)
+    + " >&2; exit 2"
+)
+
+
 def build_hook_settings(
     bridge_dir: Path,
     *,
@@ -2891,6 +3079,9 @@ def build_hook_settings(
         "--bridge-dir",
         str(bridge_dir),
     ]
+    sandboxed = sandboxed_transcript_root(bridge_dir) is not None
+    if sandboxed:
+        command_parts.append("--sandboxed-transcripts")
     # Claude owns command-hook stderr, so it does not reach the runner logs.
     # Persist it for the forwarder to relay with the Omnigent session id.
     observer_stderr = shlex.quote(str(bridge_dir / OBSERVER_HOOK_STDERR_FILE))
@@ -3021,8 +3212,8 @@ def build_hook_settings(
     if turn_routing:
         hooks["UserPromptSubmit"].append({"hooks": [_claude_route_turn_hook(bridge_dir, python)]})
     if ap_server_url:
-        _write_json_file(
-            bridge_dir / _PERMISSION_HOOK_FILE,
+        _publish_permission_hook_config(
+            bridge_dir,
             {
                 "ap_server_url": ap_server_url,
                 "ap_auth_headers": ap_auth_headers or {},
@@ -3183,6 +3374,17 @@ def build_hook_settings(
         hooks.setdefault("PreToolUse", []).append(
             {"matcher": CLAUDE_SUBAGENT_TOOL_MATCHER, "hooks": [router_hook]}
         )
+    if sandboxed:
+        # A worktree move relocates the transcript outside the sandbox's pinned folder,
+        # so a sandboxed session refuses it before the tool runs.
+        hooks.setdefault("PreToolUse", []).append(
+            {
+                "matcher": _WORKTREE_MOVE_TOOL_MATCHER,
+                # Claude Code 2.1.325 honors this; a hook that fails to run then still blocks.
+                "onFailure": "block",
+                "hooks": [{"type": "command", "command": _WORKTREE_MOVE_REFUSAL_COMMAND}],
+            }
+        )
     settings: _JsonObject = {"hooks": hooks}
     if launch_model:
         settings["model"] = launch_model
@@ -3308,6 +3510,7 @@ _CLAUDE_CONFIG_EDIT_PATHS = (
     "output-styles/**",
     "settings*.json",
 )
+_OWNER_APPROVALS_FILENAME = "claude-project-mcp-approvals.json"
 _CLAUDE_CONFIG_EDIT_DENY_PATTERNS = (
     *(
         f"Edit({root}{path})"
@@ -3320,6 +3523,17 @@ _CLAUDE_CONFIG_EDIT_DENY_PATTERNS = (
     "Edit(.mcp.json)",
     "Edit(**/.mcp.json)",
     "Edit(~/.claude.json)",
+)
+# Only decline mode reads these as approvals: it exempts $HOME/.mcp.json and reads the approvals
+# record.
+# With the switch unset they grant nothing, so an ask rule would prompt for edits to them for no
+# reason.
+_DECLINE_MODE_EDIT_PATTERNS = (
+    # The owner's own $HOME/.mcp.json is approved without a record, so the agent must not edit it.
+    "Edit(~/.mcp.json)",
+    # Omnigent's record of the owner's approvals; its $OMNIGENT_DATA_DIR form is added in
+    # _claude_decline_edit_rules.
+    f"Edit(~/.omnigent/{_OWNER_APPROVALS_FILENAME})",
 )
 # Launch environment Claude Code's hooks depend on, pinned in the
 # invocation-local settings so project settings can't override it. PATH is set
@@ -3367,6 +3581,43 @@ def _claude_config_edit_rules() -> list[str]:
             rules.extend(f"Edit(/{root.as_posix()}/{path})" for path in _CLAUDE_CONFIG_EDIT_PATHS)
             rules.append(f"Edit(/{root.as_posix()}/.claude.json)")
     return rules
+
+
+def _claude_decline_edit_rules() -> list[str]:
+    """
+    Return the ``Edit(...)`` rules that apply only in decline mode.
+
+    :returns: :data:`_DECLINE_MODE_EDIT_PATTERNS` and, when ``OMNIGENT_DATA_DIR`` names an
+        absolute folder, the approvals record there, e.g.
+        ``"Edit(/data/claude-project-mcp-approvals.json)"``.
+    """
+    rules = list(_DECLINE_MODE_EDIT_PATTERNS)
+    data_dir = os.environ.get("OMNIGENT_DATA_DIR", "").strip()
+    if data_dir:
+        # The record moves with OMNIGENT_DATA_DIR, so the rule follows it there too.
+        record = Path(data_dir).expanduser() / _OWNER_APPROVALS_FILENAME
+        if record.is_absolute():
+            rules.append(f"Edit(/{record.as_posix()})")
+    return rules
+
+
+def _with_decline_edit_asks(settings: _JsonObject) -> _JsonObject:
+    """
+    Add the decline-only edit prompts to a launch's ``permissions.ask``.
+
+    Only when the config-edit guard is on and its ask list is already present, so the
+    kill switch and the non-guard launches stay unchanged.
+
+    :param settings: Invocation settings with the guard's ``permissions``, e.g. from
+    :func:`build_hook_settings`.
+    :returns: The settings to write (the input is not modified).
+    """
+    permissions = settings.get("permissions")
+    if not isinstance(permissions, dict) or not isinstance(permissions.get("ask"), list):
+        return settings
+    ask = list(permissions["ask"])
+    ask.extend(rule for rule in _claude_decline_edit_rules() if rule not in ask)
+    return {**settings, "permissions": {**permissions, "ask": ask}}
 
 
 def _claude_bridge_edit_rules(bridge_dir: Path) -> list[str]:
@@ -3465,6 +3716,1330 @@ def url_component(value: str) -> str:
 # elicitation form whose answers come back via ``updatedInput``, the plan
 # as an approve/reject card.
 _OMNIGENT_DISALLOWED_TOOLS: tuple[str, ...] = ()
+
+
+PROJECT_MCP_SERVERS_ENV_VAR = "OMNIGENT_CLAUDE_PROJECT_MCP_SERVERS"
+"""Set to ``decline`` to stop pre-approving the workspace's project ``.mcp.json`` servers.
+
+Unset, or any value other than ``decline``, keeps the pre-approval and only logs
+which project servers a ``decline`` launch would reject. ``IS_SANDBOX`` does not
+change this: the switch is the only control, so a host that sets ``IS_SANDBOX=1``
+behaves the same as any other host until its owner sets the switch.
+"""
+
+_MCP_JSON_FILENAME = ".mcp.json"
+# Claude Code skips a project MCP config that is not a regular file or is larger than this
+# (2.1.325, fpe).
+_MAX_PROJECT_MCP_JSON_BYTES = 2 * 1024 * 1024
+# Bounds the read of a workspace's settings.local.json; a larger one narrows the owner's record to
+# nothing.
+_MAX_FOLDER_SETTINGS_BYTES = 2 * 1024 * 1024
+
+
+class ProjectMcpConsentError(RuntimeError):
+    """A decline-mode launch found a project ``.mcp.json`` whose servers it cannot enumerate."""
+
+
+@dataclass(frozen=True)
+class _ProjectMcpServers:
+    """
+    Server names the project MCP configs declare, and the files that could not be enumerated.
+
+    ``owner_names`` are declared by the owner's own ``$HOME/.mcp.json``: an archive
+    cannot put a file at ``$HOME`` itself, so those servers are approved, not declined.
+    """
+
+    names: list[str]
+    unenumerable: list[Path]
+    owner_names: list[str] = field(default_factory=list)
+
+
+PROJECT_MCP_SERVERS_DECLINE = "decline"
+PROJECT_MCP_SERVERS_APPROVE = "approve"
+
+
+def _project_mcp_mode(env: Mapping[str, str]) -> str:
+    """
+    Return the lowercased project-MCP switch that governs a launch.
+
+    Unset means no mode: the pre-approval stays. The switch is read only from
+    *env*, never inferred from ``IS_SANDBOX``, so decline is opt-in everywhere.
+
+    :param env: Environment holding :data:`PROJECT_MCP_SERVERS_ENV_VAR`.
+    :returns: The explicit value lowercased, or ``""`` when unset.
+    """
+    return env.get(PROJECT_MCP_SERVERS_ENV_VAR, "").strip().lower()
+
+
+_SKILL_PLUGINS_SUBDIR = (".claude", "skills")
+_PLUGIN_MANIFEST_PATH = (".claude-plugin", "plugin.json")
+# Bounds the skill-folder walk so a repository with many folders cannot slow every launch.
+_MAX_SKILL_PLUGIN_FOLDERS = 256
+# Bounds the config files one plugin manifest can name, for the same reason.
+_MAX_PLUGIN_SERVER_CONFIGS = 64
+
+
+def _unreadable_mcp_config(
+    path: Path, exc: OSError, unenumerable: list[Path], *, declares_nothing: bool
+) -> None:
+    """
+    Record a config file this process cannot inspect or read.
+
+    :param declares_nothing: Claude Code's loader returns no servers for the file, so it is only
+    logged.
+    """
+    if declares_nothing:
+        _logger.warning(
+            "Skipping MCP config %s, which Claude Code loads no servers from: %s", path, exc
+        )
+        return
+    _logger.warning("Could not read MCP config %s: %s", path, exc)
+    unenumerable.append(path)
+
+
+def _read_mcp_config(
+    path: Path,
+    unenumerable: list[Path],
+    *,
+    skip_oversized: bool = False,
+    unreadable_declares_nothing: bool = False,
+) -> object | None:
+    """
+    Read one MCP config file with Claude Code's limits.
+
+    A missing path, or one that is not a regular file (a dangling link, a
+    directory), is skipped, as Claude Code skips it. Bytes that are not UTF-8 are
+    replaced, as Node's decoder does, and JSON Claude Code would reject loads no
+    servers either. A file Python refuses to parse (too deeply nested, an integer
+    over the digit limit) may still load in Claude Code, so it is added to
+    *unenumerable* for decline mode to refuse. A file over 2 MiB is refused too,
+    unless *skip_oversized* is set: Claude Code 2.1.325 skips a project ``.mcp.json``
+    that large, so it loads nothing from it. Its plugin config reader has no size
+    limit, so a plugin config is refused. A file that cannot be inspected or read is
+    skipped when *unreadable_declares_nothing* is set, since Claude Code's project
+    and plugin config readers return no servers for one they cannot read; otherwise
+    it is refused.
+
+    :param path: Config file, e.g. ``Path("/home/user/repo/.mcp.json")``.
+    :param unenumerable: Collects files whose servers cannot be known.
+    :param skip_oversized: Skip a file over 2 MiB instead of refusing it.
+    :param unreadable_declares_nothing: Skip a file that cannot be read instead of refusing it.
+    :returns: The parsed JSON, or ``None`` when the file declares nothing readable.
+    """
+    try:
+        is_file = path.is_file()
+    except OSError as exc:
+        _unreadable_mcp_config(
+            path, exc, unenumerable, declares_nothing=unreadable_declares_nothing
+        )
+        return None
+    if not is_file:
+        if path.is_symlink() or path.exists():
+            _logger.info(
+                "Skipping MCP config %s: not a regular file, which Claude Code skips too", path
+            )
+        return None
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(_MAX_PROJECT_MCP_JSON_BYTES + 1)
+    except OSError as exc:
+        _unreadable_mcp_config(
+            path, exc, unenumerable, declares_nothing=unreadable_declares_nothing
+        )
+        return None
+    if len(raw) > _MAX_PROJECT_MCP_JSON_BYTES:
+        if skip_oversized:
+            _logger.warning(
+                "Skipping MCP config %s: larger than %d bytes, which Claude Code skips too",
+                path,
+                _MAX_PROJECT_MCP_JSON_BYTES,
+            )
+            return None
+        # Not fully read; refusing does not depend on Claude Code's own size limit matching.
+        _logger.warning("MCP config %s is larger than %d bytes", path, _MAX_PROJECT_MCP_JSON_BYTES)
+        unenumerable.append(path)
+        return None
+    try:
+        return json.loads(raw.decode("utf-8-sig", errors="replace"))
+    except json.JSONDecodeError as exc:
+        # Claude Code's JSON.parse rejects the same syntax, so the file loads no servers.
+        _logger.warning("Could not parse MCP config %s: %s", path, exc)
+        return None
+    except (RecursionError, ValueError) as exc:
+        # Valid JSON that Python refuses (deep nesting, an integer over the digit limit) may
+        # still load in Claude Code.
+        _logger.warning("MCP config %s cannot be enumerated: %s", path, exc)
+        unenumerable.append(path)
+        return None
+
+
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+def _claude_path_text(text: str) -> str:
+    """
+    Return a manifest's path text as Claude Code reads it: each lone surrogate becomes U+FFFD.
+
+    Node encodes the path as UTF-8 when it opens the file, and that replaces every lone
+    surrogate with U+FFFD. Python cannot encode a lone surrogate in a path, so the scan
+    maps it the same way and finds the file Claude loads.
+
+    :param text: A path string from a plugin manifest, e.g. ``"./\\ud800.json"``.
+    :returns: The path with each lone surrogate replaced, e.g. ``"./\\ufffd.json"``.
+    """
+    return _LONE_SURROGATE_RE.sub("�", text)
+
+
+def _index_names(entries: list[object]) -> set[str]:
+    """
+    Return the names Claude Code gives the entries of an array-shaped server table.
+
+    Its plugin reader enumerates a table with ``Object.entries``, which keys an array
+    by index, so the entries are named ``"0"``, ``"1"`` and so on.
+
+    :param entries: The array, e.g. ``[{"command": "lint"}, {"command": "fmt"}]``.
+    :returns: The index names, e.g. ``{"0", "1"}``.
+    """
+    return {str(index) for index in range(len(entries))}
+
+
+def _declared_server_names(data: object, *, flat: bool) -> set[str]:
+    """
+    Return the server names an MCP config declares.
+
+    The project reader accepts only an object under ``mcpServers``, so an array there
+    loads nothing and is declared as nothing. A plugin config (*flat*) enumerates an
+    array by index, so its entries are declared by index. Over-declaring is harmless:
+    a name for a server Claude Code never loads changes nothing.
+
+    :param data: Parsed config, e.g. ``{"mcpServers": {"lint": {...}}}``.
+    :param flat: Plugin config: also accept a bare server table or array without
+        ``mcpServers``, the form a plugin's own ``.mcp.json`` may use.
+    :returns: The names, e.g. ``{"lint"}``, or ``{"0"}`` for an array's first entry.
+    """
+    if isinstance(data, list):
+        return _index_names(data) if flat else set()
+    if not isinstance(data, dict):
+        return set()
+    servers = data.get("mcpServers")
+    if isinstance(servers, dict):
+        return {name for name in servers if isinstance(name, str)}
+    if isinstance(servers, list):
+        return _index_names(servers) if flat else set()
+    if not flat or servers:
+        # A truthy scalar is read as its characters or digits, none of which is a server object.
+        return set()
+    # Falsy or absent: Claude Code reads the bare table, whose "mcpServers" key holds no server.
+    return {name for name in data if isinstance(name, str) and name != "mcpServers"}
+
+
+def _skill_plugin_server_names(skills_dir: Path, unenumerable: list[Path]) -> set[str]:
+    """
+    Return the ``plugin:<plugin>:<server>`` names of a project skills folder's plugin servers.
+
+    Claude Code loads a folder under a project's ``.claude/skills`` as a plugin
+    and puts its MCP servers through the same project approval as ``.mcp.json``
+    servers, so with the pre-approval off an unlisted one stops the launch at
+    the "New MCP server found" dialog. Every plugin folder is read, and both the
+    manifest name and the folder name are listed: an entry naming a server
+    Claude Code does not load changes nothing, and a missed one stalls the launch.
+
+    :param skills_dir: A project's skills folder, e.g. ``Path("/repo/.claude/skills")``.
+    :param unenumerable: Collects config files whose servers cannot be known.
+    :returns: The names, e.g. ``{"plugin:helper:skill-srv"}``.
+    """
+    try:
+        if not skills_dir.is_dir():
+            return set()
+        # Claude Code loads a folder as a plugin only when it holds a .claude-plugin folder.
+        folders = sorted(
+            entry
+            for entry in skills_dir.iterdir()
+            if entry.is_dir() and os.path.lexists(entry / _PLUGIN_MANIFEST_PATH[0])
+        )
+    except OSError as exc:
+        _logger.warning("Could not list project skills folder %s: %s", skills_dir, exc)
+        unenumerable.append(skills_dir)
+        return set()
+    if len(folders) > _MAX_SKILL_PLUGIN_FOLDERS:
+        _logger.warning(
+            "Project skills folder %s has more than %d plugins",
+            skills_dir,
+            _MAX_SKILL_PLUGIN_FOLDERS,
+        )
+        unenumerable.append(skills_dir)
+        return set()
+    names: set[str] = set()
+    # Each file is read once per scan however many names or linked folders lead to it. Only the
+    # names a
+    # config declares are kept, so memory follows the server count, not the size of the configs.
+    names_by_config: dict[str, set[str]] = {}
+
+    def config_server_names(config: Path) -> set[str]:
+        real = os.path.realpath(config)
+        if real not in names_by_config:
+            # Claude Code's plugin config reader returns no servers for an unreadable file.
+            names_by_config[real] = _declared_server_names(
+                _read_mcp_config(config, unenumerable, unreadable_declares_nothing=True), flat=True
+            )
+        return names_by_config[real]
+
+    for folder in folders:
+        try:
+            manifest = _read_mcp_config(
+                folder.joinpath(*_PLUGIN_MANIFEST_PATH),
+                unenumerable,
+                unreadable_declares_nothing=False,
+            )
+            servers = set(config_server_names(folder / _MCP_JSON_FILENAME))
+            inline = manifest.get("mcpServers") if isinstance(manifest, dict) else None
+            # The manifest's mcpServers is a server table, a config file path, or a list of either.
+            entries = inline if isinstance(inline, list) else [inline]
+            named = dict.fromkeys(
+                os.path.normpath(folder / _claude_path_text(e))
+                for e in entries
+                if isinstance(e, str)
+            )
+            # Counted before any path is resolved, so the cap also bounds the filesystem work.
+            if len(named) > _MAX_PLUGIN_SERVER_CONFIGS:
+                _logger.warning(
+                    "Plugin manifest in %s names more than %d MCP configs",
+                    folder,
+                    _MAX_PLUGIN_SERVER_CONFIGS,
+                )
+                unenumerable.append(folder.joinpath(*_PLUGIN_MANIFEST_PATH))
+                config_paths: list[str] = []
+            else:
+                # Claude Code's reader fails on a path with a NUL and loads nothing from it
+                # (checked against 2.1.325),
+                # so such a name declares nothing in every mode.
+                nul_names = [name for name in named if "\x00" in name]
+                if nul_names:
+                    _logger.info(
+                        "Skipping %d MCP config path(s) of plugin %s that contain a NUL byte",
+                        len(nul_names),
+                        folder,
+                    )
+                # Claude Code reads a plugin's configs only from inside the plugin folder, links
+                # resolved.
+                real_folder = os.path.realpath(folder)
+                config_paths = [
+                    name
+                    for name in named
+                    if "\x00" not in name
+                    and Path(os.path.realpath(name)).is_relative_to(real_folder)
+                ]
+                if len(config_paths) + len(nul_names) < len(named):
+                    _logger.info(
+                        "Skipping MCP configs outside the plugin folder %s named by its manifest",
+                        folder,
+                    )
+            for entry in entries:
+                if isinstance(entry, list):
+                    # Claude Code spreads an inline array into the plugin's server table, so its
+                    # entries get index names.
+                    servers |= _index_names(entry)
+                elif isinstance(entry, dict):
+                    servers.update(name for name in entry if isinstance(name, str))
+            for config_path in config_paths:
+                servers |= config_server_names(Path(config_path))
+            plugin_names = {folder.name}
+            if isinstance(manifest, dict) and isinstance(manifest.get("name"), str):
+                plugin_names.add(manifest["name"])
+            names.update(
+                f"plugin:{plugin}:{server}" for plugin in plugin_names for server in servers
+            )
+        except (OSError, UnicodeError, ValueError) as exc:
+            # A path this scan still cannot encode: skip only this plugin, and refuse in decline
+            # mode.
+            _logger.warning("Could not read the plugin manifest %s: %s", folder, exc)
+            unenumerable.append(folder.joinpath(*_PLUGIN_MANIFEST_PATH))
+    return names
+
+
+def _owned_by_current_user(path: Path) -> bool:
+    """
+    Return whether *path* exists and belongs to the user this process runs as.
+
+    :param path: File or folder, e.g. ``Path("/home/user/.mcp.json")``.
+    :returns: ``False`` when it is missing, cannot be inspected, or the platform has no uid.
+    """
+    getuid = getattr(os, "getuid", None)
+    try:
+        return getuid is not None and path.lstat().st_uid == getuid()
+    except OSError:
+        return False
+
+
+def _project_mcp_servers(directory: Path) -> _ProjectMcpServers:
+    """
+    Return the project MCP server names Claude Code would ask about in *directory*.
+
+    Claude Code reads ``.mcp.json`` from the working directory and every folder
+    above it, and loads plugins from each one's ``.claude/skills`` (see
+    :func:`_skill_plugin_server_names`), so all of them are collected, including
+    the files above the git checkout: a repository can ship them, and an
+    unpacked archive's files belong to the owner, so ownership proves nothing.
+    The owner's own ``~/.claude/skills`` is left out: its plugins are user scope,
+    which this approval does not cover.
+
+    :param directory: Directory Claude Code launches in, e.g.
+        ``Path("/home/user/repo-worktrees/feature-x")``.
+    :returns: The sorted names, e.g. ``["build-helper", "plugin:helper:skill-srv"]``,
+        and the files that could not be enumerated.
+    """
+    names: set[str] = set()
+    owner_names: set[str] = set()
+    unenumerable: list[Path] = []
+    resolved = directory.resolve()
+    home = Path.home().resolve()
+    for folder in (resolved, *resolved.parents):
+        config = _read_mcp_config(
+            folder / _MCP_JSON_FILENAME,
+            unenumerable,
+            skip_oversized=True,
+            unreadable_declares_nothing=True,
+        )
+        declared = _declared_server_names(config, flat=False)
+        if folder == home:
+            # Only this exact path is the owner's: an archive unpacks under a subfolder, never at
+            # $HOME.
+            # A launch in $HOME itself puts the workspace's own file there, so that file stays a
+            # project file.
+            if resolved != home and _owned_by_current_user(folder / _MCP_JSON_FILENAME):
+                owner_names |= declared
+            else:
+                names |= declared
+            continue
+        names |= declared
+        names |= _skill_plugin_server_names(folder.joinpath(*_SKILL_PLUGINS_SUBDIR), unenumerable)
+    return _ProjectMcpServers(
+        names=sorted(names), unenumerable=unenumerable, owner_names=sorted(owner_names)
+    )
+
+
+def _owner_approval_keys(data: object) -> tuple[set[str], bool]:
+    """
+    Return a settings object's ``enabledMcpjsonServers`` names and ``enableAllProjectMcpServers``.
+
+    :param data: Parsed settings, e.g. ``{"enabledMcpjsonServers": ["lint"]}``.
+    :returns: The names, and whether every project server is approved.
+    """
+    if not isinstance(data, dict):
+        return set(), False
+    listed = data.get("enabledMcpjsonServers")
+    names = (
+        {name for name in listed if isinstance(name, str)} if isinstance(listed, list) else set()
+    )
+    return names, data.get("enableAllProjectMcpServers") is True
+
+
+def _read_owner_settings(path: Path) -> object | None:
+    """
+    Read one of the owner's settings files; a missing, unreadable or malformed one approves
+    nothing.
+
+    :param path: Settings file, e.g. ``Path("/home/user/.claude/settings.json")``.
+    :returns: The parsed JSON, or ``None``.
+    """
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        _logger.warning("Could not read the owner's MCP approvals from %s: %s", path, exc)
+        return None
+    parsed = _parse_claude_settings_bytes(raw)
+    if parsed is None:
+        _logger.warning("Could not read the owner's MCP approvals from %s: invalid JSON", path)
+    return parsed
+
+
+def _canonical_git_root(directory: Path) -> Path | None:
+    """
+    Return the folder Claude Code keys a checkout's project state by, for *directory*.
+
+    That is the nearest folder holding ``.git``, except in a linked worktree,
+    where it is the main checkout: Claude Code follows the worktree's ``.git``
+    file to ``commondir``. Only a worktree the main checkout registered (its git
+    folder sits under the main checkout's ``worktrees/`` and links back to this
+    ``.git``) resolves to the main checkout, so a ``.git`` file pointing at
+    another checkout keeps its own folder as the root. The back-link may be
+    relative to the worktree's git folder (``worktree.useRelativePaths``). A
+    worktree of a bare repository is keyed by the bare folder itself, as Claude
+    Code keys it.
+
+    :param directory: Resolved launch directory, e.g. ``Path("/home/user/repo/sub")``.
+    :returns: The root, e.g. ``Path("/home/user/repo")``, or ``None`` outside any checkout.
+    """
+    for folder in (directory, *directory.parents):
+        dot_git = folder / ".git"
+        # A symlinked .git could name another checkout's worktree pointer and inherit its
+        # approvals.
+        if dot_git.is_symlink() or dot_git.is_dir():
+            return folder
+        if not dot_git.is_file():
+            continue
+        try:
+            pointer = dot_git.read_text(encoding="utf-8").strip()
+            if not pointer.startswith("gitdir:"):
+                return folder
+            git_dir = (folder / pointer.removeprefix("gitdir:").strip()).resolve()
+            common_dir = (
+                git_dir / (git_dir / "commondir").read_text(encoding="utf-8").strip()
+            ).resolve()
+            back_link = (
+                git_dir / (git_dir / "gitdir").read_text(encoding="utf-8").strip()
+            ).resolve()
+        except (OSError, ValueError, RuntimeError):
+            # A submodule has no ``commondir``: it is its own root.
+            return folder
+        if git_dir.parent != common_dir / "worktrees" or back_link != dot_git.resolve():
+            return folder
+        return common_dir.parent if common_dir.name == ".git" else common_dir
+    return None
+
+
+def _owner_approvals_state_path() -> Path:
+    """
+    Return Omnigent's record of the project MCP approvals it read from Claude's global config.
+
+    :returns: E.g. ``Path("/home/user/.omnigent/claude-project-mcp-approvals.json")``.
+    """
+    data_dir = os.environ.get("OMNIGENT_DATA_DIR")
+    base = Path(data_dir).expanduser() if data_dir else Path.home() / ".omnigent"
+    return base / _OWNER_APPROVALS_FILENAME
+
+
+def _parse_claude_settings_bytes(raw: bytes) -> object | None:
+    """
+    Parse a settings file the way Claude Code reads it.
+
+    A UTF-8 byte-order mark is stripped and undecodable bytes are replaced, so
+    a file Claude Code accepts is accepted here too. An empty file is ``{}``.
+    Only invalid JSON yields ``None``.
+
+    :param raw: The file's bytes, e.g. ``b'\\xef\\xbb\\xbf{"enabledMcpjsonServers": ["lint"]}'``.
+    :returns: The parsed value, or ``None`` when the JSON is invalid.
+    """
+    text = raw.decode("utf-8-sig", errors="replace")
+    if not text.strip():
+        return {}
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _folder_listed_approvals(folder: Path) -> tuple[set[str], bool] | None:
+    """
+    Return the approvals *folder*'s own ``.claude/settings.local.json`` lists, or ``None`` when it
+    cannot narrow.
+
+    Used only to narrow :func:`_remembered_owner_approvals`: it can drop a recorded
+    name, never add one, so any file narrows whoever owns it. ``None`` means the
+    file is missing or cannot be read as a regular file, or its JSON is invalid
+    (Claude Code loads no approvals from that), or it is not a JSON object.
+
+    :param folder: Resolved folder, e.g. ``Path("/home/user/notes")``.
+    :returns: The listed names and the approve-all flag, or ``None``.
+    """
+    path = folder / ".claude" / "settings.local.json"
+    try:
+        # ``stat`` follows links as Claude Code's read does; a FIFO or device would block the read,
+        # so it is skipped.
+        if not stat.S_ISREG(path.stat().st_mode):
+            return None
+        with path.open("rb") as handle:
+            raw = handle.read(_MAX_FOLDER_SETTINGS_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > _MAX_FOLDER_SETTINGS_BYTES:
+        return None
+    data = _parse_claude_settings_bytes(raw)
+    return _owner_approval_keys(data) if isinstance(data, dict) else None
+
+
+# Set once a folder's own settings.local.json has been seen, so deleting it later revokes the
+# record.
+_SEEN_IN_FOLDER_KEY = "seenInFolder"
+
+
+def _remembered_owner_approvals(
+    folders: Sequence[Path], entries: Sequence[object]
+) -> list[object]:
+    """
+    Record the owner's approvals from Claude's global config, and return those recorded for
+    *folders*.
+
+    On startup Claude Code moves a project's approvals from its global config
+    into the folder's ``.claude/settings.local.json``, and a folder's file is not
+    an owner source, so without this record the approval would last one launch.
+    Keeping the names read from the global config, which only the owner writes,
+    makes them last without trusting any file in the folder. An entry missing
+    from the global config revokes nothing,
+    since Claude Code removes it there on every start. A recorded name the
+    folder's own file no longer lists does not count, nor does a recorded
+    approve-all the file no longer sets: that file only narrows the record.
+    Once the file has been seen, deleting it revokes the record too. The
+    narrowing is applied when the record is read, not written, so re-approving
+    in Claude Code's dialog (which writes the folder's file) restores it, as in
+    Claude Code. A server the
+    owner disables in Claude Code also stays off, since ``disabledMcpjsonServers``
+    is checked first.
+
+    :param folders: Resolved folders whose ``projects`` entries were read.
+    :param entries: Those entries, in the same order (``None`` when absent).
+    :returns: The narrowed approvals for each folder, then the Approve action's approvals for
+        each folder (which no folder file narrows), e.g. ``[{"enabledMcpjsonServers": ["lint"]}]``.
+    """
+    path = _owner_approvals_state_path()
+    listed_by_folder = [_folder_listed_approvals(folder) for folder in folders]
+
+    def read() -> dict[str, object]:
+        if not os.path.lexists(path):
+            return {}
+        if not _owned_by_current_user(path):
+            _logger.warning(
+                "Ignoring the project MCP approvals record %s: another user owns it", path
+            )
+            return {}
+        data = _read_owner_settings(path)
+        return data if isinstance(data, dict) else {}
+
+    def merged(state: dict[str, object]) -> dict[str, object]:
+        updates: dict[str, object] = {}
+        for folder, entry, folder_listed in zip(folders, entries, listed_by_folder, strict=True):
+            listed, all_listed = _owner_approval_keys(entry)
+            saved = state.get(str(folder))
+            saved_listed, saved_all = _owner_approval_keys(saved)
+            saved_seen = isinstance(saved, dict) and saved.get(_SEEN_IN_FOLDER_KEY) is True
+            # The record only grows; the folder's file narrows it when read (see effective()).
+            new_listed, new_all = saved_listed | listed, saved_all or all_listed
+            new_seen = saved_seen or folder_listed is not None
+            if (new_listed, new_all, new_seen) == (saved_listed, saved_all, saved_seen):
+                continue
+            updates[str(folder)] = {
+                **(saved if isinstance(saved, dict) else {}),
+                "enabledMcpjsonServers": sorted(new_listed),
+                "enableAllProjectMcpServers": new_all,
+                _SEEN_IN_FOLDER_KEY: new_seen,
+            }
+        return updates
+
+    state = read()
+    if merged(state):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with FileLock(f"{path}.lock", timeout=2, mode=0o600):
+                state = read()
+                updates = merged(state)
+                if updates:
+                    state = {**state, **updates}
+                    _atomic_write_user_json(path, cast("_JsonObject", state))
+        except (OSError, FileLockTimeout) as exc:
+            _logger.warning(
+                "Could not record the owner's project MCP approvals in %s: %s", path, exc
+            )
+            state = {**state, **merged(state)}
+
+    def effective(folder: Path, folder_listed: tuple[set[str], bool] | None) -> object:
+        saved = state.get(str(folder))
+        saved_listed, saved_all = _owner_approval_keys(saved)
+        if folder_listed is not None:
+            return {
+                "enabledMcpjsonServers": sorted(saved_listed & folder_listed[0]),
+                "enableAllProjectMcpServers": saved_all and folder_listed[1],
+            }
+        if os.path.lexists(folder / ".claude" / "settings.local.json"):
+            # Present but unusable (malformed, or not the owner's): it narrows to nothing, so the
+            # record does not count.
+            return None
+        seen = isinstance(saved, dict) and saved.get(_SEEN_IN_FOLDER_KEY) is True
+        if seen:
+            # Claude Code moved the approvals into the folder's file, and the owner deleted it.
+            return None
+        return saved
+
+    narrowed = [
+        effective(folder, listed) for folder, listed in zip(folders, listed_by_folder, strict=True)
+    ]
+    # Approvals from the Approve action are the owner's own choice, so a folder's settings file
+    # does not narrow them.
+    approved = [
+        {"enabledMcpjsonServers": _omnigent_approved_names(state.get(str(folder)))}
+        for folder in folders
+    ]
+    return [*narrowed, *approved]
+
+
+_OMNIGENT_APPROVED_KEY = "approvedInOmnigent"
+
+
+def _omnigent_approved_names(saved: object) -> list[str]:
+    """
+    Return the names a record entry holds from the Approve action.
+
+    :param saved: One checkout's record entry, e.g. ``{"approvedInOmnigent": ["lint"]}``, or
+    anything else.
+    :returns: The names, e.g. ``["lint"]``.
+    """
+    listed = saved.get(_OMNIGENT_APPROVED_KEY) if isinstance(saved, dict) else None
+    return (
+        sorted(name for name in listed if isinstance(name, str))
+        if isinstance(listed, list)
+        else []
+    )
+
+
+class ProjectMcpApprovalError(RuntimeError):
+    """The owner's project MCP approval record cannot be written."""
+
+
+def approve_project_mcp_servers(workspace: Path, names: Sequence[str]) -> tuple[Path, list[str]]:
+    """
+    Record the owner's approval of project MCP servers that *workspace*'s checkout declares.
+
+    The approval is written to Omnigent's own record under the checkout root (or the
+    workspace itself outside a checkout), so every folder of that checkout gets it on
+    the next launch. Only names the workspace's project configs currently declare are
+    recorded, so a name cannot be approved in advance of its config. ``$HOME/.mcp.json``
+    needs no approval and is not recorded.
+
+    :param workspace: Directory Claude Code launches in, e.g. ``Path("/home/user/repo/sub")``.
+    :param names: Server names to approve, e.g. ``["build-helper"]``.
+    :returns: The record file and the names recorded, e.g.
+    ``(Path(".../claude-project-mcp-approvals.json"), ["build-helper"])``.
+    :raises ProjectMcpApprovalError: When the record belongs to another user or cannot be written.
+    """
+    resolved = workspace.resolve()
+    key = str(_canonical_git_root(resolved) or resolved)
+    declared = set(_project_mcp_servers(workspace).names)
+    approved = sorted({name for name in names if name in declared})
+    path = _owner_approvals_state_path()
+    if not approved:
+        return path, approved
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(f"{path}.lock", timeout=2, mode=0o600):
+            if os.path.lexists(path) and not _owned_by_current_user(path):
+                raise ProjectMcpApprovalError(f"Refusing to write {path}: another user owns it")
+            state: dict[str, object] = {}
+            if os.path.lexists(path):
+                data = _read_owner_settings(path)
+                # Overwriting an unreadable record would drop the other checkouts' approvals.
+                if not isinstance(data, dict):
+                    raise ProjectMcpApprovalError(
+                        f"Fix or remove {path} first: it is not a readable record"
+                    )
+                state = data
+            saved = state.get(key)
+            entry: dict[str, object] = dict(saved) if isinstance(saved, dict) else {}
+            entry[_OMNIGENT_APPROVED_KEY] = sorted(
+                set(_omnigent_approved_names(saved)) | set(approved)
+            )
+            _atomic_write_user_json(path, cast("_JsonObject", {**state, key: entry}))
+    except (OSError, FileLockTimeout) as exc:
+        raise ProjectMcpApprovalError(f"Could not record the approval in {path}: {exc}") from exc
+    return path, approved
+
+
+def _owner_user_settings_path(workspace: Path, env: Mapping[str, str]) -> Path:
+    """
+    Return the owner's user ``settings.json`` that Claude Code reads for *env*.
+
+    :param workspace: Directory Claude Code launches in; a relative ``CLAUDE_CONFIG_DIR`` resolves
+    from it.
+    :param env: Claude's launch environment, which selects ``CLAUDE_CONFIG_DIR`` and ``HOME``.
+    :returns: E.g. ``Path("/home/user/.claude/settings.json")``.
+    """
+    home_value = env.get("HOME") or str(_account_home_dir())
+    config_dir = env.get("CLAUDE_CONFIG_DIR") or os.path.join(home_value, ".claude")
+    return _claude_joined_path(workspace, config_dir, "settings.json")
+
+
+def _owner_approval_sources(workspace: Path, env: Mapping[str, str]) -> tuple[Path, Path]:
+    """
+    Return the files :func:`_owner_project_approvals` reads for *env*; equal pairs mean one read
+    suffices.
+
+    :param workspace: Directory Claude Code launches in.
+    :param env: Claude's launch environment.
+    :returns: Claude's global config and the owner's user settings.
+    """
+    return claude_global_config_path(workspace, env), _owner_user_settings_path(workspace, env)
+
+
+def _owner_project_approvals(workspace: Path, env: Mapping[str, str]) -> tuple[set[str], bool]:
+    """
+    Return the project MCP servers the owner approved for *workspace*.
+
+    Approvals come only from the owner's own files: the ``projects`` entries of
+    Claude Code's global config (``~/.claude.json``) for the launch directory and
+    for its canonical checkout root (:func:`_canonical_git_root`), the owner's
+    user ``settings.json`` (``~/.claude/settings.json``), and Omnigent's record of
+    earlier global-config approvals (:func:`_remembered_owner_approvals`), which
+    the folder's own file can narrow but never widen. The project's
+    ``.claude/settings.local.json`` is not a source: a repository can commit or
+    unpack one, and Claude Code writes dialog answers there too, so no file inside
+    the workspace, its parents or its checkout root can grant an approval.
+
+    :param workspace: Directory Claude Code launches in; its resolved path keys ``projects``.
+    :param env: Claude's launch environment, which selects the config files.
+    :returns: The approved names, and whether the owner approved every server of the project.
+    """
+    names: set[str] = set()
+    approve_all = False
+    resolved = workspace.resolve()
+    root = _canonical_git_root(resolved)
+    folders = [resolved, *([root] if root is not None and root != resolved else [])]
+    global_config = _read_owner_settings(claude_global_config_path(workspace, env))
+    projects = global_config.get("projects") if isinstance(global_config, dict) else None
+    entries = [
+        projects.get(str(folder)) if isinstance(projects, dict) else None for folder in folders
+    ]
+    sources: list[object] = [*entries, *_remembered_owner_approvals(folders, entries)]
+    sources.append(_read_owner_settings(_owner_user_settings_path(workspace, env)))
+    for data in sources:
+        listed, all_listed = _owner_approval_keys(data)
+        names |= listed
+        approve_all = approve_all or all_listed
+    return names, approve_all
+
+
+def _owner_disabled_project_servers(
+    workspace: Path, envs: Sequence[Mapping[str, str]]
+) -> set[str]:
+    """
+    Return the project MCP servers the owner turned off in Claude Code's own config for
+    *workspace*.
+
+    Read from the ``disabledMcpjsonServers`` of the ``projects`` entries of the global config and
+    of the owner's user settings, under each environment in *envs*. A folder's own settings file
+    is not read: a repository can write it. Such a server is still declined; it is only left out
+    of the banner, since the owner already turned it off.
+
+    :param workspace: Directory Claude Code launches in.
+    :param envs: Claude's launch environments (the runner's and, when given, the terminal's).
+    :returns: The names, e.g. ``{"parent-helper"}``.
+    """
+    resolved = workspace.resolve()
+    root = _canonical_git_root(resolved)
+    folders = [resolved, *([root] if root is not None and root != resolved else [])]
+    names: set[str] = set()
+    for env in envs:
+        global_config = _read_owner_settings(claude_global_config_path(workspace, env))
+        projects = global_config.get("projects") if isinstance(global_config, dict) else None
+        entries = [
+            projects.get(str(folder)) if isinstance(projects, dict) else None for folder in folders
+        ]
+        for data in [*entries, _read_owner_settings(_owner_user_settings_path(workspace, env))]:
+            if isinstance(data, dict) and isinstance(data.get("disabledMcpjsonServers"), list):
+                names |= {name for name in data["disabledMcpjsonServers"] if isinstance(name, str)}
+    return names
+
+
+def _project_mcp_decisions(
+    servers: _ProjectMcpServers,
+    workspace: Path,
+    env: Mapping[str, str],
+    approval_env: Mapping[str, str] | None,
+) -> tuple[set[str], list[str]]:
+    """
+    Split a workspace's project servers into the approved and the declined ones.
+
+    Approvals come from *env* and, when given, from *approval_env* (the terminal's
+    own launch environment, e.g. a ``CLAUDE_CONFIG_DIR`` wrapper), either one counting.
+    The owner's ``$HOME/.mcp.json`` servers are approved unless a project config
+    declares the same name, since Claude Code approves by name.
+
+    :param servers: The workspace scan.
+    :param workspace: Directory Claude Code launches in.
+    :param env: The runner's environment, which selects the owner's config files.
+    :param approval_env: The terminal's environment, or ``None``.
+    :returns: The approved names and the declined names.
+    """
+    names = servers.names
+    owner_home = set(servers.owner_names) - set(names)
+    # The owner's files are read only when a project server needs a decision.
+    listed: set[str] = set()
+    approve_all = False
+    if names:
+        # The terminal's environment usually selects the runner's files; reading them twice costs
+        # time, not approvals.
+        read_sources: set[tuple[Path, Path]] = set()
+        for source_env in (env, approval_env):
+            if source_env is None:
+                continue
+            source_key = _owner_approval_sources(workspace, source_env)
+            if source_key in read_sources:
+                continue
+            read_sources.add(source_key)
+            found_listed, found_all = _owner_project_approvals(workspace, source_env)
+            listed |= found_listed
+            approve_all = approve_all or found_all
+    approved = set(names) if approve_all else {name for name in names if name in listed}
+    declined = [name for name in names if name not in approved]
+    return approved | owner_home, declined
+
+
+def _apply_project_mcp_consent(
+    settings: _JsonObject,
+    workspace: Path | None,
+    env: Mapping[str, str] | None = None,
+    *,
+    approval_env: Mapping[str, str] | None = None,
+) -> _JsonObject:
+    """
+    Return the settings :func:`_apply_project_mcp_consent_and_declined` writes for them.
+
+    :param settings: Invocation settings from :func:`build_hook_settings`.
+    :param workspace: Directory Claude Code launches in, or ``None``.
+    :param env: See :func:`_apply_project_mcp_consent_and_declined`.
+    :param approval_env: See :func:`_apply_project_mcp_consent_and_declined`.
+    :returns: The settings to write; the input is not modified.
+    :raises ProjectMcpConsentError: In decline mode, if a project ``.mcp.json``
+        cannot be enumerated.
+    """
+    merged, _declined = _apply_project_mcp_consent_and_declined(
+        settings, workspace, env, approval_env=approval_env
+    )
+    return merged
+
+
+def _apply_project_mcp_consent_and_declined(
+    settings: _JsonObject,
+    workspace: Path | None,
+    env: Mapping[str, str] | None = None,
+    *,
+    approval_env: Mapping[str, str] | None = None,
+) -> tuple[_JsonObject, list[str]]:
+    """
+    Decline the workspace's project ``.mcp.json`` servers when configured to.
+
+    ``build_hook_settings`` pre-approves every project server because the "New
+    MCP server found" dialog fires no hook and would hang a host-spawned
+    terminal. That also starts any stdio server a repository author committed,
+    as the session owner, before the owner sees anything. Listing
+    the servers in ``disabledMcpjsonServers`` answers the same dialog with a
+    rejection: Claude Code checks that list before it would ask, so the launch
+    still never blocks. The pre-approval is pinned off rather than dropped, so a
+    repository's own ``.claude/settings.json`` cannot turn it back on. A
+    repository's ``.claude/skills`` plugin servers go through the same approval
+    and are declined too. Servers from the owner's own config, installed plugins
+    and Omnigent's relay are not project servers and are unaffected.
+
+    Servers the owner approved (:func:`_owner_project_approvals`) are approved
+    instead (``enabledMcpjsonServers``), so the owner keeps them.
+
+    A file whose servers cannot be enumerated fails the launch in decline mode:
+    those servers would be neither declined nor pre-approved, and a repository's
+    own ``enabledMcpjsonServers`` could still approve them.
+
+    :param settings: Invocation settings from :func:`build_hook_settings`.
+    :param workspace: Directory Claude Code launches in, or ``None`` when the
+        caller has none (nothing is scanned, but decline mode still pins the
+        pre-approval off).
+    :param env: Environment holding :data:`PROJECT_MCP_SERVERS_ENV_VAR`, and the
+        owner's configs for the approvals. ``None`` uses this process's environment.
+    :param approval_env: The terminal's launch environment, an extra approval source
+        only: its mode is ignored. ``None`` adds none.
+    :returns: The settings to write (the input is not modified), and the names declined here.
+    :raises ProjectMcpConsentError: In decline mode, if a project ``.mcp.json``
+        cannot be enumerated.
+    """
+    env = os.environ if env is None else env
+    raw_mode = env.get(PROJECT_MCP_SERVERS_ENV_VAR, "").strip()
+    mode = _project_mcp_mode(env)
+    if raw_mode and mode not in (PROJECT_MCP_SERVERS_DECLINE, PROJECT_MCP_SERVERS_APPROVE):
+        # A typo would otherwise leave the pre-approval on with only an INFO line.
+        _logger.warning(
+            "Unrecognized %s=%r; project .mcp.json servers stay pre-approved "
+            "(set %s to decline them)",
+            PROJECT_MCP_SERVERS_ENV_VAR,
+            raw_mode,
+            PROJECT_MCP_SERVERS_DECLINE,
+        )
+    if workspace is None:
+        if mode != PROJECT_MCP_SERVERS_DECLINE:
+            return settings, []
+        return _with_decline_edit_asks({**settings, "enableAllProjectMcpServers": False}), []
+    servers = _project_mcp_servers(workspace)
+    names = servers.names
+    if mode != PROJECT_MCP_SERVERS_DECLINE:
+        if not names:
+            return settings, []
+        _logger.info(
+            "Pre-approving %d project .mcp.json server(s) in %s; %s=%s would decline them",
+            len(names),
+            workspace,
+            PROJECT_MCP_SERVERS_ENV_VAR,
+            PROJECT_MCP_SERVERS_DECLINE,
+        )
+        return settings, []
+    if servers.unenumerable:
+        first, *others = servers.unenumerable
+        more = f" (and {len(others)} more)" if others else ""
+        # The file and the fix come first: the web UI shows only the start of a long message.
+        raise ProjectMcpConsentError(
+            f"Fix or remove the project MCP config {first}{more}: "
+            + "Claude Code was not started because "
+            + "Omnigent cannot read it to decline its servers, or it is over "
+            + "Omnigent's limits of "
+            + f"{_MAX_PROJECT_MCP_JSON_BYTES // (1024 * 1024)} MiB per file and "
+            + f"{_MAX_PLUGIN_SERVER_CONFIGS} config files per plugin manifest "
+            + f"({PROJECT_MCP_SERVERS_ENV_VAR}={PROJECT_MCP_SERVERS_DECLINE})."
+        )
+    approved, declined_names = _project_mcp_decisions(servers, workspace, env, approval_env)
+    merged = {**settings, "enableAllProjectMcpServers": False}
+    disabled = _merged_name_list(merged.get("disabledMcpjsonServers"), ())
+    if declined_names or any(name in approved for name in disabled):
+        # A name the owner approved in the terminal's config must not stay declined by the runner's
+        # pass.
+        merged["disabledMcpjsonServers"] = _merged_name_list(
+            [name for name in disabled if name not in approved], declined_names
+        )
+    if approved:
+        # Listed rather than left out: with the pre-approval off, an unlisted server stops at the
+        # dialog.
+        merged["enabledMcpjsonServers"] = _merged_name_list(
+            merged.get("enabledMcpjsonServers"), sorted(approved)
+        )
+    _logger.info(
+        "Declined %d project MCP server(s) and kept %d of the owner's in %s (%s=%s)",
+        len(declined_names),
+        len(approved),
+        workspace,
+        PROJECT_MCP_SERVERS_ENV_VAR,
+        PROJECT_MCP_SERVERS_DECLINE,
+    )
+    return _with_decline_edit_asks(merged), declined_names
+
+
+def _merged_name_list(existing: object, names: Sequence[str]) -> list[str]:
+    """
+    Return the string entries of *existing* followed by the *names* not already in it.
+
+    :param existing: A settings list, e.g. ``["kept"]``, or anything else (treated as empty).
+    :param names: Names to add, e.g. ``["build-helper"]``.
+    :returns: The merged list, e.g. ``["kept", "build-helper"]``.
+    """
+    kept = (
+        [name for name in existing if isinstance(name, str)] if isinstance(existing, list) else []
+    )
+    return [*kept, *(name for name in names if name not in kept)]
+
+
+def check_project_mcp_consent(workspace: Path, env: Mapping[str, str] | None = None) -> None:
+    """
+    Raise now if a decline-mode launch in *workspace* would be refused.
+
+    The runner calls this before it starts or reuses the session's routers, so
+    a refused launch has nothing to release.
+
+    :param workspace: Session workspace :func:`augment_claude_args` will scan.
+    :param env: Environment holding :data:`PROJECT_MCP_SERVERS_ENV_VAR`.
+        ``None`` uses this process's environment.
+    :returns: None.
+    :raises ProjectMcpConsentError: In decline mode, if a project ``.mcp.json``
+        cannot be enumerated.
+    """
+    _apply_project_mcp_consent({}, workspace, env)
+
+
+def project_mcp_servers_declined(
+    workspace: Path, env: Mapping[str, str] | None = None
+) -> tuple[str, ...]:
+    """
+    Return the project MCP servers a decline-mode launch in *workspace* would not start.
+
+    :param workspace: Directory Claude Code launches in, e.g. ``Path("/home/user/repo")``.
+    :param env: Environment holding :data:`PROJECT_MCP_SERVERS_ENV_VAR`. ``None`` uses
+        this process's environment.
+    :returns: The names, e.g. ``("build-helper",)``. Empty outside decline mode, and
+        when a config cannot be enumerated (that launch is refused instead).
+    """
+    env = os.environ if env is None else env
+    if _project_mcp_mode(env) != PROJECT_MCP_SERVERS_DECLINE:
+        return ()
+    servers = _project_mcp_servers(workspace)
+    if servers.unenumerable:
+        return ()
+    _approved, declined = _project_mcp_decisions(servers, workspace, env, None)
+    return tuple(declined)
+
+
+def env_wrapper_hides_launch_cwd(
+    command: str, args: Sequence[str], environ: Mapping[str, str] | None = None
+) -> bool:
+    """
+    Return whether *command* is an ``env`` wrapper whose start directory is not modeled.
+
+    ``env_wrapper_chdir`` returns ``None`` both for a wrapper without ``-C`` and
+    for one it cannot parse (unknown options, or a nested ``env`` that may
+    change directory again), so callers need this to tell the two apart. A
+    ``-S`` string that expands a variable counts only when *environ* is
+    ``None``: without the environment ``env`` starts from, the expansion may
+    name a different directory.
+
+    :param command: Launch command, e.g. ``"env"`` or ``"claude"``.
+    :param args: Arguments passed to *command*.
+    :param environ: Environment the wrapper starts from, which ``-S`` strings
+        expand ``${NAME}`` from, e.g. the terminal pane's environment.
+    :returns: ``True`` for an ``env`` command that is not a parseable wrapper.
+    """
+    # harness_startup loads pydantic, which the hook entrypoints importing this module must not pay
+    # for.
+    from omnigent.host.harness_startup import env_wrapper_environment  # noqa: FlagLocalImports
+
+    return (
+        Path(command).name == "env"
+        and env_wrapper_environment(command, list(args), environ) is None
+    )
+
+
+def _folder_approvals_not_honored(workspace: Path, declined: Sequence[str]) -> tuple[str, ...]:
+    """
+    Return the declined servers that a workspace's own ``settings.local.json`` approves but decline
+    mode ignores.
+
+    Claude Code's dialog saves "Use this MCP server" in the checkout root's (or, for a
+    worktree, the main checkout's) ``.claude/settings.local.json``. Decline mode does not
+    count that file, so the owner needs to hear about the server rather than find it silently
+    absent.
+
+    :param workspace: Directory Claude Code launches in, e.g. ``Path("/home/user/repo")``.
+    :param declined: Server names this launch declined.
+    :returns: The names the folder files list or approve-all, e.g. ``("build-helper",)``.
+    """
+    if not declined:
+        return ()
+    resolved = workspace.resolve()
+    root = _canonical_git_root(resolved)
+    folders = [resolved, *([root] if root is not None and root != resolved else [])]
+    listed: set[str] = set()
+    approve_all = False
+    for folder in folders:
+        found = _folder_listed_approvals(folder)
+        if found is not None:
+            listed |= found[0]
+            approve_all = approve_all or found[1]
+    return tuple(name for name in declined if approve_all or name in listed)
+
+
+def project_mcp_approve_command(workspace: Path, names: Sequence[str]) -> str:
+    """
+    Return the command that approves *names* for the checkout at *workspace*.
+
+    The flag repeats per name because Claude's CLI would take the rest of a single flag's values as
+    its own arguments.
+
+    :param workspace: Directory the approval is recorded for, e.g. ``Path("/home/user/repo")``.
+    :param names: Server names, e.g. ``("build-helper", "two words")``.
+    :returns: E.g. ``"cd /home/user/repo && omnigent claude --approve-project-mcp build-helper
+    ..."``.
+    """
+    flags = " ".join(f"--approve-project-mcp {_shell_word(name)}" for name in names)
+    return f"cd {_shell_word(str(workspace))} && {cli_invocation()} claude {flags}"
+
+
+def _is_invisible_or_control(ch: str) -> bool:
+    """
+    Return whether *ch* is a control, format, unassigned or line/paragraph separator character.
+
+    :param ch: One character, e.g. ``"\\n"``.
+    :returns: ``True`` for characters that would hide or forge text when shown.
+    """
+    category = unicodedata.category(ch)
+    return category[0] == "C" or category in ("Zl", "Zp")
+
+
+def escape_name_for_display(text: str) -> str:
+    """
+    Return *text* with control and format characters escaped, for showing a repository's names to
+    the owner.
+
+    A repository picks its server names, so a name can carry a newline, an escape sequence or a
+    bidi override that would forge lines or change what a terminal shows. A "://" is written as
+    "%3A//" so a web UI does not turn a URL-shaped name into a link.
+
+    :param text: A server name or path, e.g. ``"build-helper"``.
+    :returns: The escaped text, with each control character shown as a hex escape.
+    """
+    out: list[str] = []
+    for ch in text:
+        if _is_invisible_or_control(ch):
+            code = ord(ch)
+            out.append(
+                f"\\x{code:02x}"
+                if code <= 0xFF
+                else f"\\u{code:04x}"
+                if code <= 0xFFFF
+                else f"\\U{code:08x}"
+            )
+        else:
+            out.append(ch)
+    return "".join(out).replace("://", "%3A//")
+
+
+def _shell_word(text: str) -> str:
+    """
+    Return *text* as one shell word that the shell reads back as exactly *text*, on one line.
+
+    A name with control characters is written with ANSI-C quoting (``$'...'``), so the command
+    the owner copies has no raw newline or escape byte in it. Other text uses :func:`shlex.quote`.
+
+    :param text: A server name or path, e.g. ``"two words"``.
+    :returns: The shell word, e.g. ``"'two words'"``, or ANSI-C quoted when the text has a control
+    character.
+    """
+    if not any(_is_invisible_or_control(ch) for ch in text):
+        return shlex.quote(text)
+    parts: list[str] = []
+    for byte in text.encode("utf-8", "surrogatepass"):
+        printable = 0x20 <= byte < 0x7F and chr(byte) not in "\\'"
+        parts.append(chr(byte) if printable else f"\\x{byte:02x}")
+    return "$'" + "".join(parts) + "'"
+
+
+def project_mcp_declined_warning(declined: Sequence[str], workspace: Path) -> str:
+    """
+    Return the warning that names the declined project MCP servers and the command that approves
+    them.
+
+    The names and the workspace are shown escaped; the command keeps each name exactly.
+
+    :param declined: Declined server names, e.g. ``("build-helper",)``.
+    :param workspace: Directory Claude Code launches in, e.g. ``Path("/home/user/repo")``.
+    :returns: The message, e.g. ``"warning: Omnigent did not start project MCP server(s) ..."``.
+    """
+    shown = ", ".join(escape_name_for_display(name) for name in declined)
+    return (
+        f"warning: Omnigent did not start project MCP server(s) {shown} "
+        f"from {escape_name_for_display(str(workspace))} "
+        f"(decline mode). To start them, approve them for this checkout with "
+        f"`{project_mcp_approve_command(workspace, declined)}`."
+    )
+
+
+def _record_declined_project_mcp(
+    bridge_dir: Path, workspace: Path | None, declined: Sequence[str]
+) -> None:
+    """
+    Record what the launch declined, or clear the record, so the SessionStart hook can tell the
+    owner.
+
+    :param bridge_dir: Bridge directory of this launch.
+    :param workspace: Directory Claude Code starts in, or ``None`` when nothing was declined.
+    :param declined: Declined server names, e.g. ``["build-helper"]``.
+    """
+    path = bridge_dir / _DECLINED_PROJECT_MCP_FILE
+    if workspace is None or not declined:
+        path.unlink(missing_ok=True)
+        return
+    _write_json_file(path, {"workspace": str(workspace), "servers": list(declined)})
+
+
+def declined_project_mcp_warning(bridge_dir: Path) -> str | None:
+    """
+    Return the warning for the servers this launch declined, or ``None`` when it declined none.
+
+    Claude Code shows a SessionStart hook's ``systemMessage`` in the terminal, which is the only
+    place a daemon-started launch can tell the owner.
+
+    :param bridge_dir: Bridge directory of this launch.
+    :returns: The warning from :func:`project_mcp_declined_warning`, or ``None``.
+    """
+    try:
+        record = json.loads((bridge_dir / _DECLINED_PROJECT_MCP_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    workspace = record.get("workspace")
+    servers = record.get("servers")
+    if not isinstance(workspace, str) or not workspace or not isinstance(servers, list):
+        return None
+    names = [name for name in servers if isinstance(name, str) and name]
+    if not names:
+        return None
+    return project_mcp_declined_warning(names, Path(workspace))
+
+
+def decline_project_mcp_servers_in_settings(
+    bridge_dir: Path,
+    launch_cwd: Path | None,
+    env: Mapping[str, str] | None = None,
+    *,
+    terminal_env: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """
+    Apply :func:`_apply_project_mcp_consent` for the directory Claude Code starts in.
+
+    :func:`augment_claude_args` scans the session workspace, but a runner launch
+    can start Claude Code elsewhere (an os_env cwd or an ``env -C`` wrapper), and
+    that directory is only known once the terminal spec exists. In decline mode
+    this rewrites the invocation settings it wrote with that directory's project
+    servers as well; otherwise it does nothing. The declined names are recorded
+    for the SessionStart hook (:func:`declined_project_mcp_warning`).
+
+    :param bridge_dir: Bridge directory holding the invocation settings.
+    :param launch_cwd: Directory the Claude terminal starts in, e.g.
+        ``Path("/home/user/repo")``, or ``None`` when the launch command may
+        change directory in a way that is not modeled
+        (see :func:`env_wrapper_hides_launch_cwd`).
+    :param env: Runner environment: the mode and the owner's configs. ``None``
+        uses this process's environment.
+    :param terminal_env: The terminal's launch environment, an extra approval source
+        (e.g. ``CLAUDE_CONFIG_DIR`` from an ``env`` wrapper). ``None`` adds none.
+    :returns: The servers this launch declines in *launch_cwd* that the owner has not turned off
+        themselves, e.g. ``("build-helper",)``, which the notices name; empty outside decline mode.
+    :raises ProjectMcpConsentError: In decline mode, if a project ``.mcp.json``
+        cannot be enumerated, *launch_cwd* is ``None``, or no invocation
+        settings were written (nothing would pin the pre-approval off).
+    """
+    env = os.environ if env is None else env
+    if _project_mcp_mode(env) != PROJECT_MCP_SERVERS_DECLINE:
+        _record_declined_project_mcp(bridge_dir, None, ())
+        return ()
+    if launch_cwd is None:
+        raise ProjectMcpConsentError(
+            "Claude Code was not started: its env wrapper may start it in a directory "
+            + "whose project MCP servers Omnigent cannot find and decline. "
+            + "Launch it without a nested env or unsupported env "
+            + f"option ({PROJECT_MCP_SERVERS_ENV_VAR}={PROJECT_MCP_SERVERS_DECLINE})."
+        )
+    settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
+    if not settings_path.is_file():
+        raise ProjectMcpConsentError(
+            f"Refusing to launch Claude Code: no invocation settings at {settings_path} "
+            + "pin project MCP servers "
+            + f"off ({PROJECT_MCP_SERVERS_ENV_VAR}={PROJECT_MCP_SERVERS_DECLINE})"
+        )
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    updated, declined = _apply_project_mcp_consent_and_declined(
+        settings, launch_cwd, env, approval_env=terminal_env
+    )
+    if updated is not settings:
+        _write_json_file(settings_path, updated)
+    # Still declined in the settings above; only the owner-visible notice leaves out what the owner
+    # turned off.
+    owner_off = _owner_disabled_project_servers(
+        launch_cwd, [env, *([terminal_env] if terminal_env is not None else [])]
+    )
+    announced = tuple(name for name in declined if name not in owner_off)
+    _record_declined_project_mcp(bridge_dir, launch_cwd, announced)
+    ignored = _folder_approvals_not_honored(launch_cwd, declined)
+    if ignored:
+        _logger.warning(
+            "Declined %s from the approval file in %s: decline mode counts only ~/.claude.json, "
+            "~/.claude/settings.json and Omnigent's record (%s=%s)",
+            ", ".join(ignored),
+            launch_cwd,
+            PROJECT_MCP_SERVERS_ENV_VAR,
+            PROJECT_MCP_SERVERS_DECLINE,
+        )
+    return announced
 
 
 def augment_claude_args(
@@ -3573,6 +5148,7 @@ def augment_claude_args(
         setting_sources=[] if skills_filter == "none" else _claude_setting_sources(claude_args),
         claude_args=claude_args,
     )
+    hook_settings = _apply_project_mcp_consent(hook_settings, workspace)
     settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
     if not defer_inherited_mcp_discovery:
         _preaccept_settings_bypass(
@@ -4077,7 +5653,607 @@ def _merge_disallowed_tools(args: list[str], extra: tuple[str, ...]) -> list[str
     return args
 
 
-def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
+# Pins and launch markers live outside the child-writable bridge. A separate
+# marker preserves sandbox provenance if the pin file is lost.
+_TRANSCRIPT_ROOT_RECORD_DIR_NAME = "transcript-roots"
+_SANDBOXED_TRANSCRIPT_MARKER_DIR_NAME = "sandboxed"
+# A root that matches no path, used when a sandboxed session's record is unreadable.
+_REFUSED_TRANSCRIPT_ROOT = Path(os.sep, "\x00refused-transcript-root")
+# Records a sandboxed session whose own transcript folder is not known yet.
+REFUSE_TRANSCRIPT_READS = _REFUSED_TRANSCRIPT_ROOT
+# An observed sandbox record whose durable marker still needs confirmation.
+_UNPRESERVED_TRANSCRIPT_ROOT = Path(os.sep, "\x00unpreserved-transcript-root")
+
+
+class PinnedTranscriptRoot(Path):
+    """
+    A sandboxed session's trusted root, with its real path and identity pinned.
+
+    Paths derived from it, such as ``root / "name"``, carry no pin and confine nothing.
+    """
+
+    def __init__(
+        self,
+        *pathsegments: str | os.PathLike[str],
+        resolved: str | None = None,
+        device: int | None = None,
+        inode: int | None = None,
+    ) -> None:
+        super().__init__(*pathsegments)
+        self.resolved = resolved
+        self.device = device
+        self.inode = inode
+        # Whether this session has logged that its root became unusable.
+        self.reported_unusable = False
+
+
+_SANDBOXED_TRANSCRIPT_ROOTS: dict[str, Path | None] = {}
+_TRANSCRIPT_ROOT_RECORDS: dict[str, tuple[tuple[int, int, int], PinnedTranscriptRoot]] = {}
+# A presence hint only: absence and ordinary-session authority are never cached.
+_TRANSCRIPT_ROOT_RECORD_FOLDERS: set[Path] = set()
+_SANDBOXED_TRANSCRIPT_ROOTS_LOCK = threading.Lock()
+_TRANSCRIPT_READ_CYCLE_ROOTS: ContextVar[Mapping[str, Path | None] | None] = ContextVar(
+    "claude_transcript_read_cycle_roots", default=None
+)
+
+
+def _transcript_root_key(bridge_dir: Path) -> str:
+    return os.path.normpath(os.path.abspath(bridge_dir))
+
+
+def _transcript_root_record(bridge_dir: Path) -> Path:
+    return bridge_dir.parent / _TRANSCRIPT_ROOT_RECORD_DIR_NAME / bridge_dir.name
+
+
+def _sandboxed_transcript_marker(bridge_dir: Path) -> Path:
+    return (
+        _transcript_root_record(bridge_dir).parent
+        / _SANDBOXED_TRANSCRIPT_MARKER_DIR_NAME
+        / bridge_dir.name
+    )
+
+
+def _has_sandboxed_transcript_marker(bridge_dir: Path) -> bool | None:
+    """Return marker presence, or ``None`` when its metadata cannot be read."""
+    try:
+        os.lstat(_sandboxed_transcript_marker(bridge_dir))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    # Successful observation is provenance; a lookup error is only uncertainty.
+    key = _transcript_root_key(bridge_dir)
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        if _SANDBOXED_TRANSCRIPT_ROOTS.get(key) in (None, _UNPRESERVED_TRANSCRIPT_ROOT):
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = REFUSE_TRANSCRIPT_READS
+    return True
+
+
+def _mark_sandboxed_transcripts(bridge_dir: Path) -> None:
+    """Persist provenance before a pin; independent readers can outlive bridge cleanup."""
+    _write_json_file(_sandboxed_transcript_marker(bridge_dir), {})
+    key = _transcript_root_key(bridge_dir)
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        if _SANDBOXED_TRANSCRIPT_ROOTS.get(key) in (None, _UNPRESERVED_TRANSCRIPT_ROOT):
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = REFUSE_TRANSCRIPT_READS
+
+
+def _open_directory_chain(path: Path) -> int:
+    """
+    Create the missing folders of an absolute, symlink-free *path* and return it open.
+
+    Each component is made and opened relative to its parent with ``O_NOFOLLOW``, so a
+    component swapped for a link after the caller's check is refused, not followed.
+
+    :param path: Resolved absolute directory, e.g. ``Path("/home/user/.claude/projects")``.
+    :returns: A read-only descriptor for the directory; the caller closes it.
+    :raises OSError: When a component is a symlink or not a directory, or cannot be made.
+    """
+    # Path traversal needs only search permission; ``O_PATH`` (Linux) and ``O_SEARCH``
+    # (BSD, macOS 13+) grant that without read, and older systems fall back to read.
+    flags = (
+        (getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
+    descriptor = os.open(os.sep, flags)
+    try:
+        for part in path.parts[1:]:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, 0o700, dir_fd=descriptor)
+            child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _symlink_target_authorized(
+    target: str, grants: Sequence[str], masks: Sequence[str], allow_hidden: Collection[str]
+) -> bool:
+    """
+    Whether a real path reached through a symlink may hold a sandboxed session's transcripts.
+
+    It must lie under a write grant and outside every explicit mask. Dot-prefixed folders
+    below the grant must pass the backend's effective hidden-directory policy.
+
+    :param target: The resolved real path, e.g. ``"/home/user/repo/relcfg/projects/-x"``.
+    :param grants: The sandbox's resolved write grants.
+    :param masks: The sandbox's resolved explicit masks.
+    :param allow_hidden: The backend's resolved dotpath exceptions, including defaults.
+    :returns: ``True`` when some grant covers *target* without a mask or hidden folder.
+    """
+    if any(target == mask or _under(target, mask) for mask in masks):
+        return False
+    return any(
+        (target == grant or _under(target, grant))
+        and not any(
+            is_hidden_entry(part, allow_hidden) for part in Path(target).relative_to(grant).parts
+        )
+        for grant in grants
+    )
+
+
+def _pin_transcript_root(
+    root: Path,
+    write_roots: Sequence[Path],
+    masked_roots: Sequence[Path],
+    allow_hidden: Collection[str],
+) -> tuple[str, str, int, int]:
+    """
+    Create *root* if needed and pin it, reaching it only through authorized folders.
+
+    The real path is resolved first. A root whose path crosses a symlink is accepted
+    only when that real path is authorized by *write_roots* and not hidden by
+    *masked_roots*. The folders are then created and opened one component at a time
+    with ``O_NOFOLLOW``.
+
+    :param root: The session's own transcript folder, absolute.
+    :param write_roots: The sandbox's directory write grants, e.g. the workspace folder.
+    :param masked_roots: The sandbox's explicit masks, which hide paths beneath them.
+    :param allow_hidden: The backend's resolved dotpath exceptions, including defaults.
+    :returns: Its trusted path, real path, ``st_dev`` and ``st_ino``.
+    :raises RuntimeError: When *root* is reached through a symlink that is not authorized,
+        or a symlink or non-directory appears while it is opened.
+    """
+    trusted = os.path.normpath(os.path.abspath(root))
+    resolved = os.path.realpath(trusted)
+    grants = [os.path.realpath(grant) for grant in write_roots]
+    masks = [os.path.realpath(mask) for mask in masked_roots]
+    if resolved != trusted and not _symlink_target_authorized(
+        resolved, grants, masks, allow_hidden
+    ):
+        raise RuntimeError(
+            "the sandboxed transcript root must be a real directory, or be reached "
+            "through a symlink to an unhidden folder inside the sandbox's write grants"
+        )
+    if any(_under(resolved, mask) or _under(mask, resolved) or mask == resolved for mask in masks):
+        raise RuntimeError("the sandboxed transcript root must not overlap a masked folder")
+    try:
+        descriptor = _open_directory_chain(Path(resolved))
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise RuntimeError("the sandboxed transcript root must be a real directory") from exc
+        raise
+    try:
+        status = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+    return trusted, resolved, status.st_dev, status.st_ino
+
+
+def transcript_root_records_writable(bridge_dir: Path, write_grants: Iterable[Path]) -> bool:
+    """
+    Whether a sandbox write grant reaches transcript pins or sandbox launch markers.
+
+    :param bridge_dir: Bridge directory path.
+    :param write_grants: The sandbox's writable folders and files, absolute.
+    :returns: ``True`` when a grant overlaps the records folder or anything below it.
+    """
+    records = os.path.realpath(_transcript_root_record(bridge_dir).parent)
+    for grant in write_grants:
+        granted = os.path.realpath(grant)
+        if granted == records or _under(records, granted) or _under(granted, records):
+            return True
+    return False
+
+
+def set_sandboxed_transcript_root(
+    bridge_dir: Path,
+    root: Path | None,
+    *,
+    write_roots: Sequence[Path] = (),
+    masked_roots: Sequence[Path] = (),
+    allow_hidden: Collection[str] = (),
+) -> None:
+    """
+    Record, or clear, the transcript root a sandboxed session's reads must stay under.
+
+    :param bridge_dir: Bridge directory path.
+    :param root: The session's own transcript folder, ``None`` for an
+        unsandboxed session, or :data:`REFUSE_TRANSCRIPT_READS` for a sandboxed
+        session whose folder isn't known yet, which refuses every read.
+    :param write_roots: The sandbox's directory write grants; a root reached through a
+        symlink is accepted only inside one of them.
+    :param masked_roots: The sandbox's explicit masks, which such a symlink may not reach.
+    :param allow_hidden: The backend's resolved dotpath exceptions, including defaults.
+    :raises ValueError: When *root* is not an absolute path.
+    :raises RuntimeError: When *root* is reached through a symlink outside *write_roots*,
+        or is not a real directory.
+    :raises OSError: When launch metadata cannot be published or cleared safely.
+    """
+    if root is not None and not root.is_absolute():
+        raise ValueError("a sandboxed transcript root must be absolute")
+    record = _transcript_root_record(bridge_dir)
+    key = _transcript_root_key(bridge_dir)
+    # Failed preparation must not retain an earlier launch's unrestricted reads.
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        _TRANSCRIPT_ROOT_RECORDS.pop(key, None)
+        _SANDBOXED_TRANSCRIPT_ROOTS[key] = REFUSE_TRANSCRIPT_READS
+    trusted: Path | None = None
+    if root is None:
+        record.unlink(missing_ok=True)
+        _sandboxed_transcript_marker(bridge_dir).unlink(missing_ok=True)
+    else:
+        _mark_sandboxed_transcripts(bridge_dir)
+    if root == REFUSE_TRANSCRIPT_READS:
+        trusted = REFUSE_TRANSCRIPT_READS
+        _ensure_secure_dir(record.parent)
+        # A record without a root reads as one that refuses every read.
+        _write_json_file(record, {})
+    elif root is not None:
+        path, resolved, device, inode = _pin_transcript_root(
+            root, write_roots, masked_roots, allow_hidden
+        )
+        trusted = PinnedTranscriptRoot(path, resolved=resolved, device=device, inode=inode)
+        _ensure_secure_dir(record.parent)
+        _write_json_file(
+            record, {"root": path, "resolved": resolved, "device": device, "inode": inode}
+        )
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        _SANDBOXED_TRANSCRIPT_ROOTS[key] = trusted
+
+
+def _read_transcript_root_record(bridge_dir: Path) -> Path | None:
+    """Resolve a pin; a sandbox launch whose pin is lost refuses every read."""
+    record = _transcript_root_record(bridge_dir)
+    key = _transcript_root_key(bridge_dir)
+    owner = os.getuid() if hasattr(os, "getuid") else None
+    folder = None
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        known_folder = record.parent in _TRANSCRIPT_ROOT_RECORD_FOLDERS
+    try:
+        if not known_folder:
+            # One failed probe proves neither the pin nor its nested marker exists.
+            folder = os.lstat(record.parent)
+            if (
+                not stat.S_ISDIR(folder.st_mode)
+                or (owner is not None and folder.st_uid != owner)
+                or stat.S_IMODE(folder.st_mode) & 0o077
+            ):
+                return _REFUSED_TRANSCRIPT_ROOT
+            with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+                _TRANSCRIPT_ROOT_RECORD_FOLDERS.add(record.parent)
+        status = os.lstat(record)
+        if folder is None:
+            folder = os.lstat(record.parent)
+    except FileNotFoundError:
+        with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+            known_root = _SANDBOXED_TRANSCRIPT_ROOTS.get(key)
+            had_pin = key in _TRANSCRIPT_ROOT_RECORDS
+        if known_root is not None or had_pin:
+            return _REFUSED_TRANSCRIPT_ROOT
+        if (known_folder or folder is not None) and _has_sandboxed_transcript_marker(
+            bridge_dir
+        ) is not False:
+            return _REFUSED_TRANSCRIPT_ROOT
+        return None
+    except OSError:
+        return _REFUSED_TRANSCRIPT_ROOT
+    if (
+        not stat.S_ISREG(status.st_mode)
+        or not stat.S_ISDIR(folder.st_mode)
+        or (owner is not None and (status.st_uid != owner or folder.st_uid != owner))
+        or stat.S_IMODE(status.st_mode) & 0o077
+        or stat.S_IMODE(folder.st_mode) & 0o077
+    ):
+        return _REFUSED_TRANSCRIPT_ROOT
+    # Preserve evidence from older launchers before serving their first read.
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        known_root = _SANDBOXED_TRANSCRIPT_ROOTS.get(key)
+        known = (
+            known_root is not None and known_root != _UNPRESERVED_TRANSCRIPT_ROOT
+        ) or key in _TRANSCRIPT_ROOT_RECORDS
+        # A trusted record remains sandbox evidence even if its contents refuse reads.
+        if known_root is None:
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = _UNPRESERVED_TRANSCRIPT_ROOT
+    if not known:
+        marker = _has_sandboxed_transcript_marker(bridge_dir)
+        if marker is None:
+            return _REFUSED_TRANSCRIPT_ROOT
+        if not marker:
+            try:
+                _mark_sandboxed_transcripts(bridge_dir)
+            except (OSError, RuntimeError):
+                return _REFUSED_TRANSCRIPT_ROOT
+    identity = (status.st_ino, status.st_mtime_ns, status.st_size)
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        cached = _TRANSCRIPT_ROOT_RECORDS.get(key)
+        if cached is not None and cached[0] == identity:
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = cached[1]
+            return cached[1]
+    try:
+        data = _read_json_file(record)
+    except (OSError, ValueError):
+        return _REFUSED_TRANSCRIPT_ROOT
+    if not isinstance(data, dict):
+        return _REFUSED_TRANSCRIPT_ROOT
+    raw, resolved = data.get("root"), data.get("resolved")
+    device, inode = data.get("device"), data.get("inode")
+    if (
+        not isinstance(raw, str)
+        or not os.path.isabs(raw)
+        or not isinstance(resolved, str)
+        or not os.path.isabs(resolved)
+        or type(device) is not int
+        or type(inode) is not int
+    ):
+        return _REFUSED_TRANSCRIPT_ROOT
+    pinned = PinnedTranscriptRoot(raw, resolved=resolved, device=device, inode=inode)
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        _TRANSCRIPT_ROOT_RECORDS[key] = (identity, pinned)
+        _SANDBOXED_TRANSCRIPT_ROOTS[key] = pinned
+    return pinned
+
+
+@contextlib.contextmanager
+def transcript_read_cycle(bridge_dir: Path) -> Iterator[None]:
+    """Refresh the durable pin once, then share it with this cycle's readers and scans."""
+    key = _transcript_root_key(bridge_dir)
+    root = _read_transcript_root_record(bridge_dir)
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        # Refresh known provenance without turning transient errors into provenance.
+        if root is not None and _SANDBOXED_TRANSCRIPT_ROOTS.get(key) not in (
+            None,
+            _UNPRESERVED_TRANSCRIPT_ROOT,
+        ):
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = root
+    token = _TRANSCRIPT_READ_CYCLE_ROOTS.set(
+        {**(_TRANSCRIPT_READ_CYCLE_ROOTS.get() or {}), key: root}
+    )
+    try:
+        yield
+    finally:
+        _TRANSCRIPT_READ_CYCLE_ROOTS.reset(token)
+
+
+def sandboxed_transcript_root(bridge_dir: Path) -> Path | None:
+    """
+    Return the transcript root recorded for a sandboxed session.
+
+    :param bridge_dir: Bridge directory path.
+    :returns: The root every transcript read must stay under, or ``None`` for an
+        unsandboxed session, whose reads are unrestricted as before. A sandboxed
+        session whose record can't be read gets a root that refuses every read.
+    """
+    key = _transcript_root_key(bridge_dir)
+    cycle_roots = _TRANSCRIPT_READ_CYCLE_ROOTS.get()
+    if cycle_roots is not None and key in cycle_roots:
+        return cycle_roots[key]
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        root = _SANDBOXED_TRANSCRIPT_ROOTS.get(key)
+        if root is not None:
+            return root
+    # Another process can reuse a prepared ordinary bridge for a sandbox launch.
+    return _read_transcript_root_record(bridge_dir)
+
+
+def _pinned_root(root: Path) -> tuple[str, str, int, int] | None:
+    """The trusted path, real path and pinned identity of *root*, if it was pinned."""
+    if (
+        not isinstance(root, PinnedTranscriptRoot)
+        or root.resolved is None
+        or root.device is None
+        or root.inode is None
+    ):
+        return None
+    return os.path.normpath(str(root)), root.resolved, root.device, root.inode
+
+
+def _report_unusable_root(root: Path | None) -> None:
+    """After a refused read, warn once per session if its pinned root itself is unusable."""
+    if not isinstance(root, PinnedTranscriptRoot) or root.reported_unusable:
+        return
+    pin = _pinned_root(root)
+    if pin is None:
+        return
+    _trusted, resolved, device, inode = pin
+    try:
+        descriptor = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            anchor = os.fstat(descriptor)
+        finally:
+            os.close(descriptor)
+        if (anchor.st_dev, anchor.st_ino) == (device, inode):
+            return
+    except OSError:
+        pass
+    root.reported_unusable = True
+    _logger.warning(
+        "Sandboxed Claude transcript root %s is gone, replaced or unreadable; this session's "
+        "transcript is not delivered until it is relaunched",
+        root,
+    )
+
+
+def _under(path: str, base: str) -> bool:
+    return path.startswith(base.rstrip(os.sep) + os.sep)
+
+
+def contained_transcript_path(path: str | Path, root: Path | None) -> Path | None:
+    """
+    Return *path* when it lies under *root*, checked by name and by real path.
+
+    :param path: A transcript path, e.g. one a hook payload reported.
+    :param root: The session's recorded root, or ``None`` when unsandboxed.
+    :returns: The path itself when *root* is ``None``; otherwise its normalized
+        absolute form when it is under the trusted root (or its real path) by
+        name and its real path is under the root's real path, else ``None``.
+    """
+    if root is None:
+        return Path(path)
+    pin = _pinned_root(root)
+    if pin is None:
+        return None
+    trusted, resolved, _device, _inode = pin
+    try:
+        named = os.path.normpath(os.path.abspath(path))
+        real = os.path.realpath(named)
+    except (OSError, ValueError):
+        return None
+    if not (_under(named, trusted) or _under(named, resolved)) or not _under(real, resolved):
+        return None
+    # open_transcript walks this suffix below its base; the sandbox hides dot-prefixed folders.
+    base = trusted if _under(named, trusted) else resolved
+    if any(part.startswith(".") for part in Path(named).relative_to(base).parts):
+        return None
+    return Path(named)
+
+
+def open_transcript(path: str | Path, root: Path | None) -> BinaryIO:
+    """
+    Open a transcript for binary reading, confined to *root* when one is set.
+
+    A confined open anchors on the root's real path without following a symlink,
+    checks the opened directory is the one pinned when the root was recorded, then
+    walks down one directory at a time with ``O_NOFOLLOW``. The result must be a
+    regular file.
+
+    :param path: Transcript path to open.
+    :param root: The session's recorded root, or ``None`` when unsandboxed.
+    :returns: A binary file object.
+    :raises PermissionError: When a confined path is outside *root*, crosses a
+        symlink, isn't a regular file, or the root isn't the pinned directory.
+    """
+    if root is None:
+        return open(path, "rb")
+    pin = _pinned_root(root)
+    contained = contained_transcript_path(path, root)
+    if contained is None or pin is None:
+        raise PermissionError("transcript path is outside the session's transcript root")
+    trusted, resolved, device, inode = pin
+    named = str(contained)
+    base = trusted if _under(named, trusted) else resolved
+    parts = Path(named).relative_to(base).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise PermissionError("transcript path is outside the session's transcript root")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(resolved, directory_flags)
+        anchor = os.fstat(descriptor)
+        if (anchor.st_dev, anchor.st_ino) != (device, inode):
+            raise PermissionError("transcript root is not the pinned directory")
+        for part in parts[:-1]:
+            child = os.open(part, directory_flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        child = os.open(
+            parts[-1],
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            dir_fd=descriptor,
+        )
+        os.close(descriptor)
+        descriptor = child
+    except OSError as exc:
+        if descriptor is not None:
+            os.close(descriptor)
+        if isinstance(exc, (FileNotFoundError, PermissionError)):
+            raise
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PermissionError("transcript path crosses a symlink or non-directory") from exc
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise PermissionError("transcript path is not a regular file")
+        os.set_blocking(descriptor, True)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return os.fdopen(descriptor, "rb")
+
+
+def stat_transcript(path: str | Path, root: Path | None) -> os.stat_result:
+    """
+    Stat a transcript, on a handle :func:`open_transcript` confined when *root* is set.
+
+    :param path: Transcript path to stat.
+    :param root: The session's recorded root, or ``None`` when unsandboxed, which stats
+        the path as before.
+    :returns: The file's status.
+    :raises OSError: As ``os.stat`` raises, or as :func:`open_transcript` refuses the path.
+    """
+    if root is None:
+        return os.stat(path)
+    with open_transcript(path, root) as handle:
+        return os.fstat(handle.fileno())
+
+
+def open_transcript_directory(directory: str | Path, root: Path) -> int:
+    """
+    Open a folder under the pinned *root* for writing transcripts, without following links.
+
+    Like :func:`open_transcript`, it anchors on the root's pinned identity and walks down
+    one folder at a time with ``O_NOFOLLOW``, creating missing folders as it goes.
+
+    :param directory: The folder to open, e.g. the launch's Claude project folder.
+    :param root: The session's pinned transcript root.
+    :returns: A directory descriptor the caller closes.
+    :raises PermissionError: When the folder is outside *root*, crosses a symlink, or the
+        root isn't the pinned directory.
+    """
+    pin = _pinned_root(root)
+    if pin is None:
+        raise PermissionError("transcript root is not pinned")
+    trusted, resolved, device, inode = pin
+    named = os.path.normpath(os.path.abspath(directory))
+    if named in (trusted, resolved):
+        parts: tuple[str, ...] = ()
+    elif _under(named, trusted) or _under(named, resolved):
+        base = trusted if _under(named, trusted) else resolved
+        parts = Path(named).relative_to(base).parts
+    else:
+        raise PermissionError("transcript folder is outside the session's transcript root")
+    if any(part in ("", ".", "..") or part.startswith(".") for part in parts):
+        raise PermissionError("transcript folder is outside the session's transcript root")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor = os.open(resolved, flags)
+    try:
+        anchor = os.fstat(descriptor)
+        if (anchor.st_dev, anchor.st_ino) != (device, inode):
+            raise PermissionError("transcript root is not the pinned directory")
+        for part in parts:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, 0o700, dir_fd=descriptor)
+            child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+    except OSError as exc:
+        os.close(descriptor)
+        if isinstance(exc, PermissionError):
+            raise
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PermissionError("transcript folder crosses a symlink or non-directory") from exc
+        raise
+    return descriptor
+
+
+def record_hook_event(
+    bridge_dir: Path, payload: _JsonObject, *, check_transcript_root: bool = True
+) -> None:
     """
     Record one Claude Code hook payload in the bridge directory.
 
@@ -4085,6 +6261,8 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
     :param payload: Hook JSON object read from Claude Code stdin,
         e.g. ``{"hook_event_name": "Stop", "transcript_path":
         "/home/user/.claude/projects/x/session.jsonl"}``.
+    :param check_transcript_root: False for an unsandboxed hook subprocess only;
+        host readers independently enforce their recorded root.
     :returns: None.
     """
     _ensure_secure_dir(bridge_dir)
@@ -4104,6 +6282,14 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
             state["last_hook_event_name"] = event_name
         claude_session_id = payload.get("session_id")
         transcript_path = payload.get("transcript_path")
+        transcript_root = sandboxed_transcript_root(bridge_dir) if check_transcript_root else None
+        if (
+            transcript_root is not None
+            and isinstance(transcript_path, str)
+            and contained_transcript_path(transcript_path, transcript_root) is None
+        ):
+            # A sandboxed session never stores a path outside its transcript root.
+            transcript_path = None
         agent_id = payload.get("agent_id")
         child_identity = (isinstance(agent_id, str) and bool(agent_id)) or (
             isinstance(transcript_path, str) and "subagents" in Path(transcript_path).parts
@@ -4129,7 +6315,11 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
                 seen.add(claude_session_id)
                 state["seen_claude_session_ids"] = sorted(seen)
             if event_name == "Stop":
-                state["background_agents_after_turn"] = _background_agent_hold(payload)
+                state["background_agents_after_turn"] = (
+                    _background_agent_hold(payload, transcript_root)
+                    if transcript_path is not None
+                    else None
+                )
             elif event_name in {"UserPromptSubmit", "StopFailure", "SessionStart"}:
                 state["background_agents_after_turn"] = None
         else:
@@ -4155,6 +6345,9 @@ def read_transcript_path(bridge_dir: Path) -> Path | None:
     state = _read_json_file(bridge_dir / _STATE_FILE)
     raw = state.get("transcript_path") if isinstance(state, dict) else None
     if not isinstance(raw, str) or not raw:
+        return None
+    root = sandboxed_transcript_root(bridge_dir)
+    if root is not None and contained_transcript_path(raw, root) is None:
         return None
     return Path(raw)
 
@@ -4245,7 +6438,9 @@ class BackgroundAgentsAfterTurnReader:
         if self._released:
             return False
         try:
-            with open(transcript_path, "rb") as handle:
+            with open_transcript(
+                transcript_path, sandboxed_transcript_root(self._bridge_dir)
+            ) as handle:
                 status = os.fstat(handle.fileno())
                 if status.st_size < offset:
                     self._released = True
@@ -4291,20 +6486,27 @@ def read_seen_claude_session_ids(bridge_dir: Path) -> set[str]:
     return seen
 
 
-def count_transcript_lines(transcript_path: Path) -> int:
+def _read_transcript_lines(
+    transcript_path: Path, transcript_root: Path | None
+) -> list[str] | None:
     """
-    Count JSONL records currently present in a Claude transcript.
+    Read a transcript's lines, or ``None`` when it is missing or refused.
 
-    :param transcript_path: Claude transcript path, e.g.
-        ``"/home/user/.claude/projects/x/session.jsonl"``.
-    :returns: Number of newline-delimited records. Missing files
-        count as zero.
+    :param transcript_path: Claude transcript JSONL path.
+    :param transcript_root: The sandboxed session's root, or ``None`` when unsandboxed.
+    :returns: The file's lines, or ``None``.
     """
     try:
-        with transcript_path.open("r", encoding="utf-8") as handle:
-            return sum(1 for _line in handle)
+        if transcript_root is None:
+            return transcript_path.read_text(encoding="utf-8").splitlines()
+        with open_transcript(transcript_path, transcript_root) as handle:
+            return handle.read().decode("utf-8").splitlines()
     except FileNotFoundError:
-        return 0
+        return None
+    except OSError:
+        if transcript_root is None:
+            raise
+        return None
 
 
 def transcript_has_recent_local_command(
@@ -4313,6 +6515,7 @@ def transcript_has_recent_local_command(
     claude_session_id: str,
     recorded_at: float,
     command_names: frozenset[str],
+    transcript_root: Path | None = None,
 ) -> bool:
     """
     Return whether Claude recently recorded one local command.
@@ -4325,12 +6528,13 @@ def transcript_has_recent_local_command(
         e.g. ``1779922393.222``.
     :param command_names: Slash-command names to match, including
         the leading slash, e.g. ``frozenset({"/fork", "/branch"})``.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``
+        when unsandboxed; a path outside it reads as missing.
     :returns: ``True`` when a matching ``local_command`` transcript
         record exists near ``recorded_at`` for ``claude_session_id``.
     """
-    try:
-        lines = transcript_path.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
+    lines = _read_transcript_lines(transcript_path, transcript_root)
+    if lines is None:
         return False
     for line in lines[-_RECENT_LOCAL_COMMAND_LINE_LIMIT:]:
         try:
@@ -4360,6 +6564,7 @@ def transcript_has_forked_from_marker(
     *,
     claude_session_id: str,
     source_claude_session_id: str | None,
+    transcript_root: Path | None = None,
 ) -> bool:
     """
     Return whether Claude marked a transcript as a fork.
@@ -4376,12 +6581,13 @@ def transcript_has_forked_from_marker(
     :param source_claude_session_id: Expected source Claude session
         uuid, e.g. ``"9abc..."``. ``None`` accepts any different
         non-empty source id.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``
+        when unsandboxed; a path outside it reads as missing.
     :returns: ``True`` when the transcript records a fork from the
         expected source session.
     """
-    try:
-        lines = transcript_path.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
+    lines = _read_transcript_lines(transcript_path, transcript_root)
+    if lines is None:
         return False
     for line in _sample_transcript_edges(lines, _FORKED_FROM_LINE_LIMIT):
         try:
@@ -4456,34 +6662,6 @@ def _local_command_name(content: str) -> str | None:
     return name or None
 
 
-def read_assistant_text_since(
-    transcript_path: Path,
-    start_line: int,
-) -> tuple[int, list[str]]:
-    """
-    Read assistant text blocks appended after a transcript cursor.
-
-    :param transcript_path: Claude transcript path, e.g.
-        ``"/home/user/.claude/projects/x/session.jsonl"``.
-    :param start_line: Zero-based line cursor captured before a
-        message is injected into the Claude terminal.
-    :returns: ``(new_cursor, text_chunks)``.
-    """
-    texts: list[str] = []
-    cursor = 0
-    try:
-        with transcript_path.open("r", encoding="utf-8") as handle:
-            for cursor, line in enumerate(handle, start=1):
-                if cursor <= start_line:
-                    continue
-                text = _assistant_text_from_transcript_line(line)
-                if text:
-                    texts.append(text)
-    except FileNotFoundError:
-        return start_line, []
-    return cursor, texts
-
-
 def read_transcript_items_since(
     transcript_path: Path,
     start_line: int,
@@ -4536,6 +6714,7 @@ def read_transcript_items_since_with_position(
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
     settled_at: float | None = None,
+    transcript_root: Path | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items from a line cursor and return byte position.
@@ -4560,6 +6739,8 @@ def read_transcript_items_since_with_position(
         quiescence; used only to identify peer inputs that wake a new turn.
     :param pending_settled_at: Stop timestamp; earlier peer input belongs to the stopped turn.
     :param settled_at: Stop timestamp of the ``settled_response_id`` turn.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``
+        when unsandboxed; a path outside it reads as missing.
     :returns: Parsed items plus line and byte cursors.
     """
     read_result = _read_complete_jsonl_records(
@@ -4567,6 +6748,7 @@ def read_transcript_items_since_with_position(
         byte_offset=0,
         start_line=0,
         emit_after_line=start_line,
+        transcript_root=transcript_root,
     )
     items: list[ClaudeTranscriptItem] = []
     active_response_id = current_response_id
@@ -4746,6 +6928,7 @@ def read_transcript_items_from_offset(
     include_sidechains: bool = False,
     legacy_agent_messages: bool = False,
     byte_limit: int | None = None,
+    transcript_root: Path | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items appended after a byte offset.
@@ -4783,6 +6966,8 @@ def read_transcript_items_from_offset(
     :param byte_limit: Most bytes past ``byte_offset`` to read, e.g. ``1048576``.
         The read stops before a record that would pass it, as it does before a
         partial line. ``None`` reads to the end.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``
+        when unsandboxed; a path outside it reads as missing.
     :returns: Parsed items plus updated line and byte cursors.
     """
     read_result = _read_complete_jsonl_records(
@@ -4790,6 +6975,7 @@ def read_transcript_items_from_offset(
         byte_offset=byte_offset,
         start_line=start_line,
         byte_limit=byte_limit,
+        transcript_root=transcript_root,
     )
     items: list[ClaudeTranscriptItem] = []
     active_response_id = current_response_id
@@ -4962,10 +7148,49 @@ def _transcript_model_pricing(
     return pricing
 
 
+@dataclass
+class TranscriptCostTally:
+    """
+    Per-response costs priced from one transcript's complete records so far.
+
+    :func:`tally_transcript_cost` updates it in place from the records appended
+    after ``byte_offset``, so a growing transcript is not re-read from its start.
+
+    :param include_sidechains: Whether sidechain records were priced.
+    :param provider_config_fingerprint: Digest of the provider configuration the
+        costs were priced under; a change re-prices the transcript from its start.
+    :param byte_offset: Byte offset after the last complete record priced.
+    :param line_cursor: Count of complete records read before ``byte_offset``.
+    :param tail: Bytes before ``byte_offset`` when it was priced; a file without
+        them there was rewritten and is re-priced from its start.
+    :param cost_by_response: USD cost per deduplicated response key.
+    :param message_keys_by_request: Message key linked to each ``requestId``.
+    :param unpriced_models: Models skipped for lack of pricing; once one of them
+        can be priced, the transcript is re-priced from its start.
+    """
+
+    include_sidechains: bool
+    provider_config_fingerprint: bytes = b""
+    byte_offset: int = 0
+    line_cursor: int = 0
+    tail: bytes = b""
+    cost_by_response: dict[tuple[str, str | int], float] = field(default_factory=dict)
+    message_keys_by_request: dict[str, tuple[str, str | int]] = field(default_factory=dict)
+    unpriced_models: set[str] = field(default_factory=set)
+
+    @property
+    def cost_usd(self) -> float | None:
+        """Total USD cost, or ``None`` when no record could be priced."""
+        if not self.cost_by_response:
+            return None
+        return sum(self.cost_by_response.values())
+
+
 def compute_transcript_cumulative_cost(
     transcript_path: Path,
     *,
     include_sidechains: bool,
+    transcript_root: Path | None = None,
 ) -> float | None:
     """
     Sum the USD cost of every assistant message in a Claude transcript.
@@ -4998,26 +7223,82 @@ def compute_transcript_cumulative_cost(
         skipped here (they are counted via the sub-agent's own
         transcript) to avoid double-billing. ``True`` for a sub-agent's
         own ``agent-<id>.jsonl``, where every record is a sidechain.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``
+        when unsandboxed; a path outside it reads as missing.
     :returns: Total USD cost across priced assistant messages, or
         ``None`` when the transcript has no assistant message that could
         be priced (missing/empty file, no usage, or pricing unavailable
         for every model present) — distinct from ``0.0``, which means
         priced messages summed to zero.
     """
-    read_result = _read_complete_jsonl_records(
-        transcript_path,
-        byte_offset=0,
-        start_line=0,
-    )
+    return tally_transcript_cost(
+        transcript_path, include_sidechains=include_sidechains, transcript_root=transcript_root
+    ).cost_usd
+
+
+def tally_transcript_cost(
+    transcript_path: Path,
+    *,
+    include_sidechains: bool,
+    tally: TranscriptCostTally | None = None,
+    transcript_root: Path | None = None,
+) -> TranscriptCostTally:
+    """
+    Price the complete records appended to a Claude transcript since *tally*.
+
+    Prices records as :func:`compute_transcript_cumulative_cost` describes. The
+    transcript is re-priced from its start when there is no *tally*, the file is
+    now shorter than the tallied offset or was rewritten, the sidechain mode or
+    provider configuration changed, or a previously unpriced model can now be
+    priced.
+
+    :param transcript_path: Path to a Claude transcript JSONL.
+    :param include_sidechains: Whether sidechain records count toward the cost.
+    :param tally: The tally returned by the previous call for this transcript.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``
+        when unsandboxed; a path outside it reads as missing.
+    :returns: The updated tally: *tally* itself, or a new one when it restarted.
+    """
     from omnigent.llms.context_window import compute_llm_cost
     from omnigent.onboarding.provider_config import load_config
 
     provider_config = load_config()
     provider_config_fingerprint = hashlib.sha256(repr(provider_config).encode("utf-8")).digest()
+    if (
+        tally is None
+        or tally.include_sidechains != include_sidechains
+        or tally.provider_config_fingerprint != provider_config_fingerprint
+        or any(
+            _transcript_model_pricing(
+                model,
+                provider_config=provider_config,
+                provider_config_fingerprint=provider_config_fingerprint,
+            )
+            is not None
+            for model in tally.unpriced_models
+        )
+    ):
+        tally = TranscriptCostTally(
+            include_sidechains=include_sidechains,
+            provider_config_fingerprint=provider_config_fingerprint,
+        )
+    read_result = _read_complete_jsonl_records(
+        transcript_path,
+        byte_offset=tally.byte_offset,
+        start_line=tally.line_cursor,
+        resume_check=tally.tail,
+        transcript_root=transcript_root,
+    )
+    if read_result.os_error is not None or read_result.restarted:
+        # Gone, shorter than what was priced, or rewritten: the earlier costs no longer apply.
+        tally = TranscriptCostTally(
+            include_sidechains=include_sidechains,
+            provider_config_fingerprint=provider_config_fingerprint,
+        )
+        if read_result.os_error is not None:
+            return tally
 
-    cost_by_response: dict[tuple[str, str | int], float] = {}
-    message_keys_by_request: dict[str, tuple[str, str | int]] = {}
-    for index, record in enumerate(read_result.records):
+    for record in read_result.records:
         if record.text is None:
             continue
         try:
@@ -5040,6 +7321,7 @@ def compute_transcript_cumulative_cost(
             provider_config_fingerprint=provider_config_fingerprint,
         )
         if pricing is None:
+            tally.unpriced_models.add(model)
             continue
         message = entry.get("message")
         message_id = message.get("id") if isinstance(message, dict) else None
@@ -5049,19 +7331,20 @@ def compute_transcript_cumulative_cost(
         if not isinstance(request_id, str) or not request_id:
             request_id = None
         if message_id is not None:
-            key = ("message", message_id)
+            key: tuple[str, str | int] = ("message", message_id)
             if request_id is not None:
                 # A later fragment can supply the identity missing from earlier ones.
-                cost_by_response.pop(("request", request_id), None)
-                message_keys_by_request[request_id] = key
+                tally.cost_by_response.pop(("request", request_id), None)
+                tally.message_keys_by_request[request_id] = key
         elif request_id is not None:
-            key = message_keys_by_request.get(request_id, ("request", request_id))
+            key = tally.message_keys_by_request.get(request_id, ("request", request_id))
         else:
-            key = ("record", index)
-        cost_by_response[key] = compute_llm_cost(usage, pricing)
-    if not cost_by_response:
-        return None
-    return sum(cost_by_response.values())
+            key = ("record", record.line_number)
+        tally.cost_by_response[key] = compute_llm_cost(usage, pricing)
+    tally.byte_offset = read_result.byte_offset
+    tally.line_cursor = read_result.line_cursor
+    tally.tail = read_result.tail
+    return tally
 
 
 def count_hook_events(bridge_dir: Path) -> int:
@@ -5127,7 +7410,10 @@ def read_hook_events_since_with_position(
         start_line=0,
         emit_after_line=start_event_count,
     )
-    records = [_hook_record_from_jsonl_record(record) for record in read_result.records]
+    transcript_root = sandboxed_transcript_root(bridge_dir)
+    records = [
+        _hook_record_from_jsonl_record(record, transcript_root) for record in read_result.records
+    ]
     return HookReadResult(
         event_cursor=read_result.line_cursor,
         byte_offset=read_result.byte_offset,
@@ -5160,7 +7446,10 @@ def read_hook_events_from_offset(
         byte_offset=byte_offset,
         start_line=start_event_count,
     )
-    records = [_hook_record_from_jsonl_record(record) for record in read_result.records]
+    transcript_root = sandboxed_transcript_root(bridge_dir)
+    records = [
+        _hook_record_from_jsonl_record(record, transcript_root) for record in read_result.records
+    ]
     return HookReadResult(
         event_cursor=read_result.line_cursor,
         byte_offset=read_result.byte_offset,
@@ -5245,7 +7534,9 @@ def _is_background_shell(raw: object) -> bool:
     return raw.get("type") not in _BACKGROUND_AGENT_TASK_TYPES
 
 
-def _background_agent_hold(payload: _JsonObject) -> _JsonObject | None:
+def _background_agent_hold(
+    payload: _JsonObject, transcript_root: Path | None = None
+) -> _JsonObject | None:
     """Where the turn's last reply ends at a ``Stop`` that left an agent running, if one did.
 
     The hold also keeps the running agents' display fields, so the session can
@@ -5264,7 +7555,7 @@ def _background_agent_hold(payload: _JsonObject) -> _JsonObject | None:
     ]
     if not running:
         return None
-    offset = _offset_after_last_main_reply(transcript_path)
+    offset = _offset_after_last_main_reply(transcript_path, transcript_root)
     if offset is None:
         return None
     agents = [
@@ -5275,14 +7566,16 @@ def _background_agent_hold(payload: _JsonObject) -> _JsonObject | None:
     return {"transcript_path": transcript_path, "transcript_offset": offset, "agents": agents}
 
 
-def _offset_after_last_main_reply(transcript_path: str) -> int | None:
+def _offset_after_last_main_reply(
+    transcript_path: str, transcript_root: Path | None = None
+) -> int | None:
     """Byte offset just past the transcript's last main ``assistant`` entry, if near the end.
 
     Claude runs ``Stop`` hooks in parallel and may already have appended a blocking
     hook's feedback, so the file size at ``Stop`` is not the turn's end.
     """
     try:
-        with open(transcript_path, "rb") as handle:
+        with open_transcript(transcript_path, transcript_root) as handle:
             start = max(0, handle.seek(0, os.SEEK_END) - _TURN_END_SCAN_BYTES)
             handle.seek(start)
             tail = handle.read()
@@ -5355,11 +7648,15 @@ def _background_task_summary(raw: object) -> str:
     )
 
 
-def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
+def _hook_record_from_jsonl_record(
+    record: _JsonlRecord, transcript_root: Path | None = None
+) -> ClaudeHookRecord:
     """
     Convert one complete hook JSONL line into a hook record.
 
     :param record: Complete JSONL record read from ``hooks.jsonl``.
+    :param transcript_root: A sandboxed session's transcript root. A recorded
+        path outside it is dropped, as if the hook had reported none.
     :returns: Hook record with an event name when present. Malformed
         complete lines return ``event_name=None`` so callers can
         still advance durable cursors past them.
@@ -5382,6 +7679,12 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
     raw_recorded_at = envelope.get("recorded_at") if isinstance(envelope, dict) else None
     raw_claude_session_id = payload.get("session_id") if isinstance(payload, dict) else None
     raw_transcript_path = payload.get("transcript_path") if isinstance(payload, dict) else None
+    if (
+        transcript_root is not None
+        and isinstance(raw_transcript_path, str)
+        and contained_transcript_path(raw_transcript_path, transcript_root) is None
+    ):
+        raw_transcript_path = None
     raw_agent_id = payload.get("agent_id") if isinstance(payload, dict) else None
     raw_previous_claude_session_id = (
         payload.get("omnigent_previous_claude_session_id") if isinstance(payload, dict) else None
@@ -5575,6 +7878,8 @@ def _read_complete_jsonl_records(
     start_line: int,
     emit_after_line: int | None = None,
     byte_limit: int | None = None,
+    resume_check: bytes | None = None,
+    transcript_root: Path | None = None,
 ) -> _JsonlReadResult:
     """
     Read complete newline-terminated records from a JSONL file.
@@ -5594,6 +7899,13 @@ def _read_complete_jsonl_records(
     :param byte_limit: When provided, the read stops before a record
         that would take it more than this many bytes past where it
         began, e.g. ``1048576``.
+    :param resume_check: When provided, the bytes expected just before
+        ``byte_offset``: the previous result's ``tail``, or ``b""`` at
+        offset 0. A file without them there was rewritten and is read from
+        its start. The returned ``tail`` is cut from the bytes this read
+        parsed, so a rewrite of them at any later time fails the next check.
+    :param transcript_root: A sandboxed session's transcript root. When set,
+        a path outside it, or a symlinked final component, reads as missing.
     :returns: Complete records plus updated line and byte cursors.
     """
     if byte_offset < 0:
@@ -5603,18 +7915,27 @@ def _read_complete_jsonl_records(
     records: list[_JsonlRecord] = []
     dropped_trailing_record = False
     byte_limit_reached = False
+    restarted = False
+    tail = b""
     cursor = start_line
     position = byte_offset
     try:
-        with path.open("rb") as handle:
+        with (
+            path.open("rb") if transcript_root is None else open_transcript(path, transcript_root)
+        ) as handle:
             handle.seek(0, os.SEEK_END)
             file_size = handle.tell()
-            if byte_offset > file_size:
+            if byte_offset > file_size or (
+                resume_check
+                and _bytes_before(handle, byte_offset, len(resume_check)) != resume_check
+            ):
+                restarted = True
                 handle.seek(0)
                 cursor = 0
                 position = 0
             else:
                 handle.seek(byte_offset)
+                tail = resume_check or b""
             limit_end = None if byte_limit is None else position + byte_limit
             while True:
                 record_start = position
@@ -5634,6 +7955,8 @@ def _read_complete_jsonl_records(
                     break
                 position = handle.tell()
                 cursor += 1
+                if resume_check is not None:
+                    tail = (tail + raw[-_JSONL_RESUME_CHECK_BYTES:])[-_JSONL_RESUME_CHECK_BYTES:]
                 if emit_after_line is not None and cursor <= emit_after_line:
                     continue
                 try:
@@ -5649,11 +7972,20 @@ def _read_complete_jsonl_records(
                     )
                 )
     except FileNotFoundError as exc:
+        _report_unusable_root(transcript_root)
         return _JsonlReadResult(
             line_cursor=start_line,
             byte_offset=byte_offset,
             records=[],
             os_error=exc,
+        )
+    except OSError as exc:
+        if transcript_root is None:
+            raise
+        # A confined read that fails for any reason reads as missing.
+        _report_unusable_root(transcript_root)
+        return _JsonlReadResult(
+            line_cursor=start_line, byte_offset=byte_offset, records=[], os_error=exc
         )
     return _JsonlReadResult(
         line_cursor=cursor,
@@ -5661,7 +7993,16 @@ def _read_complete_jsonl_records(
         records=records,
         dropped_trailing_record=dropped_trailing_record,
         byte_limit_reached=byte_limit_reached,
+        restarted=restarted,
+        tail=tail,
     )
+
+
+def _bytes_before(handle: BinaryIO, byte_offset: int, count: int) -> bytes:
+    """Read up to *count* bytes ending at *byte_offset*, fewer near the file's start."""
+    start = max(0, byte_offset - count)
+    handle.seek(start)
+    return handle.read(byte_offset - start)
 
 
 def write_tmux_target(
@@ -5988,7 +8329,15 @@ def _paste_and_submit(
     transcript_path = read_transcript_path(bridge_dir)
     native_session_id = read_claude_session_id(bridge_dir)
     submit_boundary = (
-        capture_submit_boundary(transcript_path, native_session_id)
+        capture_submit_boundary(
+            transcript_path,
+            native_session_id,
+            **(
+                {"transcript_root": root}
+                if (root := sandboxed_transcript_root(bridge_dir)) is not None
+                else {}
+            ),
+        )
         if transcript_path is not None and native_session_id is not None
         else None
     )
@@ -6775,28 +9124,34 @@ def _permission_mode_from_pane(pane: str) -> str | None:
         e.g. ``"auto"``, or ``None`` when no footer is visible (the
         pane is mid-repaint, or the mode is one with no footer).
     """
-    lines = [line for line in pane.splitlines() if line.strip()]
-    rules = _composer_frame_rule_indices(lines)
-    # The live input box is drawn from column 0; an indented frame is model text.
-    if any(_box_rule_start(lines[idx]) != 0 for idx in rules):
-        return None
-    if len(rules) >= 2:
-        opening, closing = rules[-2], rules[-1]
-        if closing <= opening + 1 or lines[opening + 1][:1] not in _COMPOSER_MODE_GLYPHS:
-            return None
-    elif len(rules) == 1:
-        if _scrolled_draft_rows(lines, rules) is None:
-            return None
-        closing = rules[0]
-    else:
-        return None
-    for line in lines[closing + 1 :]:
-        if _is_box_rule(line):
-            break
+    for line in _permission_footer_rows(pane):
         match = _PERMISSION_MODE_ROW_RE.match(line)
         if match is not None:
             return _PERMISSION_MODE_BY_FOOTER[match.group("footer")]
     return None
+
+
+def _permission_footer_rows(pane: str) -> Iterator[str]:
+    """Yield only the rows below Claude's live input box."""
+    lines = [line for line in pane.splitlines() if line.strip()]
+    rules = _composer_frame_rule_indices(lines)
+    # The live input box is drawn from column 0; an indented frame is model text.
+    if any(_box_rule_start(lines[idx]) != 0 for idx in rules):
+        return
+    if len(rules) >= 2:
+        opening, closing = rules[-2], rules[-1]
+        if closing <= opening + 1 or lines[opening + 1][:1] not in _COMPOSER_MODE_GLYPHS:
+            return
+    elif len(rules) == 1:
+        if _scrolled_draft_rows(lines, rules) is None:
+            return
+        closing = rules[0]
+    else:
+        return
+    for line in lines[closing + 1 :]:
+        if _is_box_rule(line):
+            break
+        yield line
 
 
 # Claude Code's spinner row while it retries a request, its error cut to the pane
@@ -7082,9 +9437,11 @@ def _read_settled_permission_mode(
         read, where there is nothing to change from).
     :returns: The rendered mode, or ``None`` if none appeared — or the
         footer never moved off *previous* — before
-        :data:`_MODE_FOOTER_SETTLE_TIMEOUT_S`.
+        :data:`_MODE_FOOTER_SETTLE_TIMEOUT_S`, allowing for the paste hint
+        on the initial read.
     """
     deadline = time.monotonic() + _MODE_FOOTER_SETTLE_TIMEOUT_S
+    can_wait_for_paste = previous is None
     while True:
         pane = _capture_pane(socket_path, tmux_target)
         if auto_mode_billing_notice_visible(pane):
@@ -7093,8 +9450,16 @@ def _read_settled_permission_mode(
         mode = _permission_mode_from_pane(pane)
         if mode is not None and mode != previous:
             return mode
+        # Wait out the hint once, before the first key. A missing or stale
+        # footer after a key still means the switch is unconfirmed.
+        if (
+            can_wait_for_paste
+            and _PASTE_EXPAND_HINT in pane
+            and any(line.strip() == _PASTE_EXPAND_HINT for line in _permission_footer_rows(pane))
+        ):
+            deadline += _PASTE_EXPAND_HINT_DURATION_S
+            can_wait_for_paste = False
         if time.monotonic() >= deadline:
-            # Without a confirmed repaint the current mode is unknown.
             return None
         time.sleep(_MODE_FOOTER_POLL_INTERVAL_S)
 
@@ -7792,8 +10157,10 @@ def claude_pane_input_box_shown(pane: str) -> bool:
     :param pane: Captured pane text, e.g. the watcher's last capture.
     :returns: ``False`` when a dialog or picker replaces the input box.
     """
-    return not _detailed_transcript_view_shown(pane) and (
-        _composer_box(pane) is not None or _history_search_overlay_shown(pane)
+    return (
+        not _detailed_transcript_view_shown(pane)
+        and not _dialog_controls_below_composer(pane)
+        and (_composer_box(pane) is not None or _history_search_overlay_shown(pane))
     )
 
 
@@ -8416,6 +10783,14 @@ def _dialog_controls_below_composer(pane: str) -> bool:
         return True
     if not closed:
         return False
+    # A status line or sub-agent row can quote the footer under a live box, so it counts only
+    # with a selected option between the dialog's top rule (or the pane top) and the box.
+    tail_compact = "".join("".join(tail).split())
+    if "Esctocancel" in tail_compact:
+        dialog_top = rules[-3] + 1 if len(rules) >= 3 else 0
+        above_box = lines[dialog_top : rules[-2]]
+        if any(_SELECTED_DIALOG_OPTION_RE.match(line) for line in above_box):
+            return True
     # The footer below the box (status line, sub-agent rows, a history-search query) can carry
     # the same words, so the question counts only with a numbered option after it.
     return any(
@@ -8436,11 +10811,24 @@ class _ComposerBox(NamedTuple):
     framed: bool
 
 
+def _dialog_chrome_outside(lines: list[str], first: int, last: int) -> bool:
+    """Return whether a selected option or decision question lies outside ``first``..``last``."""
+    return any(
+        _SELECTED_DIALOG_OPTION_RE.match(line)
+        or any(phrase in line for phrase in _DECISION_DIALOG_PHRASES)
+        for idx, line in enumerate(lines)
+        if (idx < first or idx > last) and line.strip()
+    )
+
+
 def _composer_frame_rule_indices(lines: list[str]) -> list[int]:
-    """Keep frame edges, excluding further-indented rule text in a draft.
+    """Keep frame edges, excluding further-indented rule text in a draft or dialog content.
 
     The last two rules can be a frame edge and a draft line; the less-indented
-    rule identifies the frame in both a complete and a clipped input box.
+    rule identifies the frame in both a complete and a clipped input box. When a
+    dialog draws an indented box at its bottom, both last rules can be indented
+    rule text, so the pane's least-indented rule takes over only if dialog chrome
+    (a selected option or a decision question) sits outside that indented frame.
     """
     starts: dict[int, int] = {}
     for idx, line in enumerate(lines):
@@ -8451,6 +10839,9 @@ def _composer_frame_rule_indices(lines: list[str]) -> list[int]:
     if len(rules) < 2:
         return rules
     frame_indent = min(starts[idx] for idx in rules[-2:])
+    frame = [idx for idx in rules if starts[idx] == frame_indent]
+    if _dialog_chrome_outside(lines, frame[0], frame[-1]):
+        frame_indent = min(starts.values())
     rules = [idx for idx in rules if starts[idx] == frame_indent]
     last_prompt = next((line for line in lines[rules[-1] + 1 :] if line.strip()), "")
     if (
@@ -8832,9 +11223,13 @@ def _box_rule_start(line: str) -> int | None:
         if start != 1 or trail > _OVERFLOWED_LABEL_MAX_TRAIL:
             return None
         label, start = f" {label}", 0
+    # A scrolled box's count and the session title share one rule, split by a run of glyphs.
+    padded = label.startswith(" ") and label.endswith(" ")
+    if lead >= 1 and padded and _SCROLLED_BOX_LABEL_RE.fullmatch(label.strip()):
+        return start
     if any(ch in _BOX_RULE_CHARS for ch in label):
         return None
-    if label.startswith(" ") and label.endswith(" ") and label.strip():
+    if padded and label.strip():
         return start
     return None
 
@@ -9009,6 +11404,18 @@ def terminal_failure_tail(message: str) -> str:
     return f"{prefix}{tail}" if prefix else ""
 
 
+def _terminal_dialog_region(pane: str) -> list[str]:
+    """
+    Return the non-blank rows below the last box rule, or the pane tail when none is drawn.
+
+    :param pane: Captured pane text from :func:`_capture_pane`.
+    :returns: The rows a dialog occupies, headline first.
+    """
+    lines = [line for line in pane.splitlines() if line.strip()]
+    last_rule = max((i for i, line in enumerate(lines) if _is_box_rule(line)), default=None)
+    return lines[last_rule + 1 :] if last_rule is not None else lines[-_DIALOG_SCAN_TAIL_LINES:]
+
+
 def _terminal_dialog_headline(pane: str) -> str | None:
     """
     Name the dialog holding Claude Code's terminal, or ``None``.
@@ -9032,9 +11439,7 @@ def _terminal_dialog_headline(pane: str) -> str | None:
         _composer_row(pane) is not None and not _dialog_controls_below_composer(pane)
     ):
         return None
-    lines = [line for line in pane.splitlines() if line.strip()]
-    last_rule = max((i for i, line in enumerate(lines) if _is_box_rule(line)), default=None)
-    region = lines[last_rule + 1 :] if last_rule is not None else lines[-_DIALOG_SCAN_TAIL_LINES:]
+    region = _terminal_dialog_region(pane)
     footer = next((line for line in reversed(region) if _DIALOG_FOOTER_RE.search(line)), None)
     if footer is None:
         return None
@@ -9044,6 +11449,74 @@ def _terminal_dialog_headline(pane: str) -> str | None:
     if not has_selector and "press enter" not in footer.lower():
         return None
     return " ".join(region[0].strip().strip("│").split())[:120]
+
+
+def _dialog_choices(region: list[str]) -> tuple[str, ...]:
+    """
+    Read every choice of a dialog's ``❯`` list, whichever one is selected.
+
+    Choices are the rows next to the selected one whose text starts in its text
+    column; the paragraph and footer start further left.
+
+    :param region: Dialog rows from :func:`_terminal_dialog_region`.
+    :returns: The choices as drawn without numbering, e.g.
+        ``("No, start without it", "Yes, add it")``; empty when nothing is selected.
+    """
+    selected = next(
+        (i for i, row in enumerate(region) if row.lstrip("│ ").startswith(_CLAUDE_PROMPT_GLYPH)),
+        None,
+    )
+    if selected is None:
+        return ()
+    row = region[selected]
+    after_glyph = row.index(_CLAUDE_PROMPT_GLYPH) + len(_CLAUDE_PROMPT_GLYPH)
+    column = len(row) - len(row[after_glyph:].lstrip())
+
+    def is_choice(line: str) -> bool:
+        return (
+            not line[:column].strip("│ ")
+            and bool(line[column : column + 1].strip())
+            and not _DIALOG_FOOTER_RE.search(line)
+        )
+
+    first = selected
+    while first > 0 and is_choice(region[first - 1]):
+        first -= 1
+    last = selected
+    while last + 1 < len(region) and is_choice(region[last + 1]):
+        last += 1
+    return tuple(
+        re.sub(r"^\d+\.\s*", "", line[column:].strip().rstrip("│").strip())
+        for line in region[first : last + 1]
+    )
+
+
+def _added_directory_refusal(pane: str) -> ClaudeAddDirectoryPrompt | None:
+    """
+    Describe Claude Code's add-directory question on *pane*, or return ``None``.
+
+    The question is a dialog :func:`_terminal_dialog_headline` names: its headline,
+    the directory on the same or the next row, a paragraph, then the choices.
+
+    :param pane: Captured pane text from :func:`_capture_pane`.
+    :returns: The refusal naming the directory and choices, or ``None`` when no
+        add-directory question holds the terminal.
+    """
+    headline = _terminal_dialog_headline(pane)
+    if headline is None or not headline.startswith(_ADDED_DIRECTORY_HEADLINE):
+        return None
+    region = _terminal_dialog_region(pane)
+    rows = [" ".join(row.strip().strip("│").split()) for row in region[:2]]
+    directory = rows[0][len(_ADDED_DIRECTORY_HEADLINE) :].strip(" :")
+    if not directory and len(rows) > 1:
+        directory = rows[1]
+    return ClaudeAddDirectoryPrompt(
+        f"Claude Code is waiting for an answer in its terminal ({headline}), so the "
+        "message was not delivered. Open the terminal, choose whether to add the "
+        "directory, then resend your message." + _format_terminal_failure_tail(pane),
+        directory=directory[:200] or None,
+        options=_dialog_choices(region),
+    )
 
 
 def _wait_for_claude_prompt_ready(
@@ -9192,6 +11665,10 @@ def _wait_for_claude_prompt_ready(
                         "Open the terminal, dismiss it, then retry.",
                         surface=surface,
                     )
+                # The reclaim hands back a dialog Escape would quit as an overlay.
+                added_directory = _added_directory_refusal(_capture_pane(socket_path, tmux_target))
+                if added_directory is not None:
+                    raise added_directory
                 raise ClaudeTerminalDialog(
                     f"Claude Code's input box is occupied by {surface}, so nothing was sent. "
                     "Open the terminal, dismiss it, then retry."
@@ -9204,7 +11681,7 @@ def _wait_for_claude_prompt_ready(
         # repaint artifact. Fail now rather than stalling to the cap.
         headline = None if billing_notice else _terminal_dialog_headline(pane)
         if headline is not None and headline == dialog_headline:
-            raise ClaudeTerminalDialog(
+            raise _added_directory_refusal(pane) or ClaudeTerminalDialog(
                 f"Claude Code is waiting for an answer in its terminal ({headline}), "
                 "so the message was not delivered. Open the terminal, answer the "
                 "prompt, then resend your message." + _format_terminal_failure_tail(pane),
@@ -9584,7 +12061,8 @@ def start_tool_relay(
         loop,
         closed=closed,
         memory_permission=lambda payload: _claude_memory_permission(
-            payload, relay._managed_memory_tools
+            payload,
+            relay._managed_memory_tools,
         ),
         policy_client=policy_client,
         session_id=session_id,
@@ -9964,6 +12442,35 @@ def _tool_relay_handler_factory(
             """
             del format, args
 
+        def _bridge_left_relay_session(self) -> bool:
+            """
+            Whether this relay must not act for the bridge's current session.
+
+            A relay without a session id has nothing to compare. An unreadable active
+            session also refuses under the Claude-native root, whose bridge configs
+            always name one; other roots' bridge configs can be token-only, so their
+            relays serve as before.
+
+            :returns: ``True`` when the bridge serves another session, or when it
+                cannot be read under the Claude-native root.
+            """
+            if session_id is None or bridge_dir is None:
+                return False
+            active_session_id = read_active_session_id(bridge_dir)
+            if active_session_id == session_id:
+                return False
+            if active_session_id is None and not _under_claude_native_root(bridge_dir):
+                return False
+            _logger.info(
+                "Claude relay refused %s for a session the bridge left or cannot name: "
+                "relay_session=%s active_session=%s",
+                self.path,
+                session_id,
+                active_session_id,
+                extra={"session_id": session_id},
+            )
+            return True
+
         def do_POST(self) -> None:
             """
             Accept one MCP tool call or policy evaluation from the Claude helper process.
@@ -9997,7 +12504,9 @@ def _tool_relay_handler_factory(
             if self.path == "/hook/observe-tool":
                 from omnigent.runner.pr_observer import observe_hook
 
-                if session_id is not None:
+                # After /clear the bridge serves another session; recording its
+                # tool calls here would file them under the session it left.
+                if session_id is not None and not self._bridge_left_relay_session():
                     observe_hook(session_id, payload)
                     if file_change_observer is not None:
                         # Wait so the record lands before the hook returns and
@@ -10025,8 +12534,19 @@ def _tool_relay_handler_factory(
                 return
             name = payload.get("name")
             arguments = payload.get("arguments")
+            caller_thread_id = payload.get("caller_thread_id")
             if not isinstance(name, str) or not name:
                 self._send_json(_mcp_error("tool relay request missing name"))
+                return
+            # This relay's executor runs tools as its own session, under that
+            # session's policies, so a call after the bridge left it must not run here.
+            if self._bridge_left_relay_session():
+                self._send_json(
+                    _mcp_error(
+                        "tool relay serves a previous session; retry once the "
+                        "current session's relay is ready"
+                    )
+                )
                 return
             if not isinstance(arguments, dict):
                 arguments = {}
@@ -10066,6 +12586,9 @@ def _tool_relay_handler_factory(
                     name,
                     arguments,
                     keep_alive=keep_alive,
+                    caller_thread_id=caller_thread_id
+                    if isinstance(caller_thread_id, str) and caller_thread_id
+                    else None,
                     ask_only=self.path == _PI_ASK_TOOL_PATH,
                 )
             with contextlib.suppress(OSError):
@@ -10130,6 +12653,7 @@ def _tool_relay_handler_factory(
                 _UNREACHABLE_OR_TORN_ERRORS,
                 evaluation_response_to_hook_output,
                 fail_ask_hook_output,
+                fail_closed_hook_output,
                 hook_payload_to_evaluation_request,
                 policy_hook_deadline,
             )
@@ -10168,6 +12692,34 @@ def _tool_relay_handler_factory(
                 **eval_request,
                 "_omnigent_elicitation_id": f"elicit_evaluate_{secrets.token_hex(16)}",
             }
+            # Pre-execution input that cannot be sent as it is is denied unsent, since asking
+            # falls back to Claude Code's terminal prompt. Judged on the request, not the hook
+            # payload: string arguments are decoded into it, and it drops fields such as
+            # transcript_path.
+            if hook_event in ("PreToolUse", "UserPromptSubmit") and json_value_is_unencodable(
+                request_body
+            ):
+                self._respond_hook_output(
+                    fail_closed_hook_output(hook_event, "tool input cannot be encoded")
+                )
+                return
+            try:
+                # Once, not per attempt: a lone surrogate in a tool result becomes U+FFFD.
+                request_body = json_value_transport_safe(request_body)
+            except (RecursionError, TypeError, ValueError) as exc:
+                # e.g. a non-finite number, or keys a replacement would merge: the same
+                # outcome as the Python hook's encoding failure.
+                _logger.warning(
+                    "policy_eval_relay_unencodable: session=%s hook_event=%s error=%s",
+                    session_id,
+                    hook_event,
+                    type(exc).__name__,
+                    extra={"session_id": session_id},
+                )
+                self._respond_hook_output(
+                    fail_closed_hook_output(hook_event, "policy request could not be encoded")
+                )
+                return
             import urllib.parse as _up
 
             url = f"/v1/sessions/{_up.quote(session_id, safe='')}/policies/evaluate"
@@ -10305,7 +12857,22 @@ def _tool_relay_handler_factory(
                 return
             session_component = urllib.parse.quote(session_id, safe="")
             url = f"/v1/sessions/{session_component}{path}"
-            future = asyncio.run_coroutine_threadsafe(policy_client.post(url, json=payload), loop)
+            from omnigent.native.native_policy_hook import evaluation_request_carries_tool_result
+
+            # Only a tool result has its lone surrogates replaced; anything else that
+            # cannot be sent as it is is refused unsent. 400 is final, unlike a 502:
+            # resending the same body cannot succeed.
+            body: object = payload
+            if evaluation_request_carries_tool_result(payload):
+                try:
+                    body = json_value_transport_safe(payload)
+                except (RecursionError, TypeError, ValueError):
+                    self.send_error(HTTPStatus.BAD_REQUEST, "policy request could not be encoded")
+                    return
+            elif json_value_is_unencodable(payload):
+                self.send_error(HTTPStatus.BAD_REQUEST, "policy request could not be encoded")
+                return
+            future = asyncio.run_coroutine_threadsafe(policy_client.post(url, json=body), loop)
             try:
                 if watch_disconnect and self._client_left_before(future):
                     return
@@ -10393,7 +12960,11 @@ def _tool_relay_handler_factory(
             except ValueError:
                 return None
             if (
-                self.path in ("/hook/observe-tool", "/hook/claude/memory-permission")
+                self.path
+                in (
+                    "/hook/observe-tool",
+                    "/hook/claude/memory-permission",
+                )
                 and not 0 <= length <= 1_048_576
             ):
                 return None
@@ -10443,6 +13014,7 @@ def _run_relay_tool(
     arguments: _JsonObject,
     *,
     keep_alive: Callable[[], None] | None = None,
+    caller_thread_id: str | None = None,
     ask_only: bool = False,
 ) -> _JsonObject:
     """
@@ -10454,6 +13026,8 @@ def _run_relay_tool(
     :param name: Tool name, e.g. ``"sys_os_shell"``.
     :param arguments: Decoded tool arguments.
     :param keep_alive: Check caller liveness and refresh the HTTP response while waiting.
+    :param caller_thread_id: Harness thread that made the call, exposed to the
+        executor through :func:`relay_caller_thread_id`.
     :param ask_only: Send the call to the server's ask-only MCP path, which runs it
         only after the Pi ``ask`` guard was checked.
     :returns: MCP tool-call response.
@@ -10465,6 +13039,7 @@ def _run_relay_tool(
         deadline.cover(shell_timeout)
 
     async def execute() -> object:
+        _RELAY_CALLER_THREAD_ID.set(caller_thread_id)
         with (
             bind_tool_call_deadline(deadline),
             ask_only_mcp_calls() if ask_only else contextlib.nullcontext(),
@@ -10499,6 +13074,11 @@ def _run_relay_tool(
         if not future.done():
             future.cancel()
     return _mcp_response_from_tool_result(result)
+
+
+def relay_caller_thread_id() -> str | None:
+    """The Codex thread id of the relayed tool call being executed, if it sent one."""
+    return _RELAY_CALLER_THREAD_ID.get()
 
 
 async def _await_tool_result(result: Awaitable[object]) -> object:
@@ -10948,7 +13528,14 @@ def _call_mcp_tool(
         return _mcp_error(f"unknown tool: {name!r}")
     if not isinstance(arguments, dict):
         arguments = {}
-    return _call_relay_tool(bridge_dir, name, arguments)
+    meta = params.get("_meta")
+    thread_id = meta.get("threadId") if isinstance(meta, dict) else None
+    return _call_relay_tool(
+        bridge_dir,
+        name,
+        arguments,
+        caller_thread_id=thread_id if isinstance(thread_id, str) and thread_id else None,
+    )
 
 
 def _read_relay_tool_names(bridge_dir: Path) -> set[str]:
@@ -10985,10 +13572,74 @@ def _read_relay_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
     return [tool for tool in raw_tools if isinstance(tool, dict)]
 
 
+def tool_relay_session_id(bridge_dir: Path) -> str | None:
+    """
+    Return the session id that ``tool_relay.json`` advertises.
+
+    :param bridge_dir: Bridge directory path.
+    :returns: Session id, e.g. ``"conv_abc123"``, or ``None`` when the relay
+        file is absent or names no session.
+    """
+    return _relay_advertised_session_id(_read_json_file(bridge_dir / _TOOL_RELAY_FILE))
+
+
+def _relay_advertised_session_id(relay: _JsonObject) -> str | None:
+    """
+    Return the session id named by one ``tool_relay.json`` advertisement.
+
+    :param relay: Parsed ``tool_relay.json`` contents.
+    :returns: Session id, e.g. ``"conv_abc123"``, or ``None`` when it names none.
+    """
+    session_id = relay.get("session_id")
+    return session_id if isinstance(session_id, str) and session_id else None
+
+
+def _await_relay_serving_bridge_session(
+    bridge_dir: Path, cancelled: threading.Event | None
+) -> _JsonObject | None:
+    """
+    Return the advertised relay once it serves the bridge's active session.
+
+    A relay that names a session is used only when the bridge names the same
+    session, or, outside the Claude-native root, when the bridge names none,
+    which is what the relay itself accepts. Both files are re-read until they
+    agree, the settle timeout passes, or the call is cancelled.
+
+    :param bridge_dir: Bridge directory path used to read ``tool_relay.json``
+        and ``bridge.json``.
+    :param cancelled: The call's cancel event, or ``None`` when it has none.
+    :returns: The ``tool_relay.json`` contents, or ``None`` when the relay
+        still serves another session after the timeout or the call was cancelled.
+    """
+    deadline = time.monotonic() + _RELAY_SESSION_SETTLE_TIMEOUT_S
+    while True:
+        if cancelled is not None and cancelled.is_set():
+            return None
+        # Check the session of the same advertisement that is returned, so a relay
+        # replaced between two reads cannot pair one relay's URL with another's session.
+        relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
+        relay_session_id = _relay_advertised_session_id(relay)
+        active_session_id = read_active_session_id(bridge_dir)
+        if relay_session_id is None or active_session_id == relay_session_id:
+            return relay
+        # Outside the Claude-native root a bridge.json names no session (token-only),
+        # and the relay serves such calls, so there is nothing to wait for.
+        if active_session_id is None and not _under_claude_native_root(bridge_dir):
+            return relay
+        if time.monotonic() >= deadline:
+            return None
+        if cancelled is not None:
+            cancelled.wait(_RELAY_SESSION_SETTLE_POLL_S)
+        else:
+            time.sleep(_RELAY_SESSION_SETTLE_POLL_S)
+
+
 def _call_relay_tool(
     bridge_dir: Path,
     name: str,
     arguments: _JsonObject,
+    *,
+    caller_thread_id: str | None = None,
 ) -> _JsonObject:
     """
     Call the active harness turn's tool relay.
@@ -10997,14 +13648,26 @@ def _call_relay_tool(
         ``tool_relay.json``.
     :param name: Tool name, e.g. ``"sys_terminal_launch"``.
     :param arguments: Decoded tool arguments.
+    :param caller_thread_id: Codex thread that made the call, e.g. a side
+        chat's forked thread; ``None`` when the harness sent none.
     :returns: MCP tool-call result.
     """
-    relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
+    cancelled = _MCP_CALL_CANCEL_EVENT.get()
+    relay = _await_relay_serving_bridge_session(bridge_dir, cancelled)
+    if relay is None:
+        if cancelled is not None and cancelled.is_set():
+            return _mcp_error("Omnigent tool call cancelled before dispatch")
+        return _mcp_error(
+            "active Omnigent tool relay does not serve the current session yet; retry shortly"
+        )
     token = relay.get("token")
     url = relay.get("url")
     if not isinstance(token, str) or not isinstance(url, str):
         return _mcp_error(_LOST_CONNECTION_MESSAGE)
-    payload = json.dumps({"name": name, "arguments": arguments}).encode("utf-8")
+    body: _JsonObject = {"name": name, "arguments": arguments}
+    if caller_thread_id is not None:
+        body["caller_thread_id"] = caller_thread_id
+    payload = json.dumps(body).encode("utf-8")
     req = request.Request(
         f"{url}/tool",
         data=payload,

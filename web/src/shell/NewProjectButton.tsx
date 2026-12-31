@@ -75,7 +75,8 @@ import {
 } from "@/lib/sandboxRepositories";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 import { ProjectAgentFields } from "./ProjectAgentFields";
-import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
+import { guardModelPickerEscape } from "./ProjectModelPicker";
+import { useProjectAgentModelChoices } from "@/hooks/useAgentModelChoices";
 import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
 import { friendlyDirectoryError, friendlyProjectError } from "./projectCreationErrors";
 import { homeProjectLeadIssue } from "./newSessionHome/homeProjectLead";
@@ -267,18 +268,6 @@ export const NewProjectButton = memo(function NewProjectButton({
   const permissionModes = supportsProjectModes ? identityPermissionModes(harness, roleModes) : [];
   const savedPermissionMode = permissionModes.find(({ value }) => value === permissionMode)?.value;
   const roleModesLoading = choosingFactoryAgent && agentId !== null && roleModes === undefined;
-  const permissionModeUnavailable =
-    choosingFactoryAgent &&
-    agentId !== null &&
-    supportsProjectModes &&
-    !roleModesLoading &&
-    permissionMode !== NO_RUN_ON_TARGET &&
-    savedPermissionMode === undefined;
-  const permissionModeIssue = !permissionModeUnavailable
-    ? null
-    : permissionModes.length === 0
-      ? "This agent doesn't use a permission mode. Clear the previous choice to continue."
-      : "Choose a permission mode for this agent. The previous choice is not available for its harness.";
   const projectLeadIssue =
     choosingFactoryAgent && agentId
       ? homeProjectLeadIssue({
@@ -295,6 +284,10 @@ export const NewProjectButton = memo(function NewProjectButton({
     repositoryCreation && serverInfo.managed_sandboxes_enabled === true
       ? sandboxProviderOptions(serverInfo)
       : [];
+  // Start on the first online host; once hosts have loaded without one, on the first sandbox.
+  const firstSandboxChoice =
+    sandboxProviders.length > 0 ? sandboxHostChoice(sandboxProviders[0]) : null;
+  const defaultRunOn = hostId ?? (hostsLoading ? null : firstSandboxChoice);
   const { data: projects = [] } = useProjects();
   const createFactoryProject = useCreateFactoryProject();
   const createDirectory = useCreateHostDirectory();
@@ -314,11 +307,20 @@ export const NewProjectButton = memo(function NewProjectButton({
   const runsOnSandbox = sandboxProvider !== undefined;
   const hostTarget = runOn !== null && !runsOnSandbox ? runOn : null;
   const hostName = hosts.find((host) => host.host_id === hostTarget)?.name ?? "the host";
-  const modelChoices = useAgentModelChoices(
+  const effectiveProvider =
+    sandboxProvider ?? (serverInfo !== "loading" ? serverInfo.sandbox_provider : null);
+  const modelChoices = useProjectAgentModelChoices(
     choosingFactoryAgent ? (selectedAgent ?? null) : null,
     hostTarget ?? onlineHosts[0]?.host_id ?? null,
-    { poll: false },
+    runsOnSandbox ? effectiveProvider : undefined,
+    false,
   );
+  const modelBlocked =
+    choosingFactoryAgent &&
+    modelChoices.harnessTakesModel &&
+    (modelChoices.unsupported ||
+      (model !== NO_RUN_ON_TARGET &&
+        (modelChoices.pending || modelChoices.resolveModelId(model) === undefined)));
   const shownEffort = modelChoices.shownEffort(
     effort === NO_RUN_ON_TARGET ? null : effort,
     model === NO_RUN_ON_TARGET ? null : model,
@@ -328,8 +330,6 @@ export const NewProjectButton = memo(function NewProjectButton({
   const workingDirectoryRequired =
     factoryAvailable && factoryEnabled && folderMode && hostTarget !== null;
   const repositoryMode = repositoryCreation && (runsOnSandbox || sourceMode === "repository");
-  const effectiveProvider =
-    sandboxProvider ?? (serverInfo !== "loading" ? serverInfo.sandbox_provider : null);
   const repositoryCatalog =
     serverInfo !== "loading" && effectiveProvider
       ? (serverInfo.sandbox_provider_capabilities?.[effectiveProvider]?.repo_catalog ?? [])
@@ -363,16 +363,23 @@ export const NewProjectButton = memo(function NewProjectButton({
   const nameFolderPath = workingDirectoryRequired
     ? `${PROJECT_FOLDER_PARENT}/${projectFolderSlug(name)}`
     : joinPath("~", name.trim() || "Project name");
+  // Editing a sandbox's repository keeps the sandbox, as picking it would.
+  const keepSandboxRunOn = () => {
+    if (runsOnSandbox) runOnPicked.current = true;
+  };
 
   useEffect(() => {
     if (open && workingDirectoryRequired) setWorkingDirectoryOpen(true);
   }, [open, workingDirectoryRequired]);
 
   useEffect(() => {
-    if (open && runOn === null && hostId !== null) {
-      setRunOn(hostId);
+    if (!open || runOnPicked.current || runOn === defaultRunOn) return;
+    // A sandbox chosen by default gives way to a host that comes online, unless a save is running.
+    const defaultSandbox = runOn !== null && sandboxHostChoiceProvider(runOn) !== undefined;
+    if (runOn === null || (defaultSandbox && !isPending && !configurationDisabled)) {
+      setRunOn(defaultRunOn);
     }
-  }, [runOn, hostId, open]);
+  }, [runOn, defaultRunOn, open, isPending, configurationDisabled]);
 
   useEffect(() => {
     // Only replaces the Factory project-named default; plain projects stay folder-free.
@@ -471,8 +478,7 @@ export const NewProjectButton = memo(function NewProjectButton({
       if (factoryAvailable) await retryFactorySetup(factoryProject);
       return;
     }
-    if (roleModesLoading) return;
-    if (permissionModeIssue) return;
+    if (roleModesLoading || modelBlocked) return;
     if (projectLeadIssue) {
       setSubmitError(projectLeadIssue);
       return;
@@ -703,7 +709,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     agentPickerOpen.current = false;
     agentPickerClosedAt.current = 0;
     setIcon(undefined);
-    setRunOn(hostId);
+    setRunOn(defaultRunOn);
     runOnPicked.current = false;
     setSourceMode("folder");
     setWorkspace(null);
@@ -769,8 +775,11 @@ export const NewProjectButton = memo(function NewProjectButton({
         }
       }}
     >
+      {/* The Factory form can outgrow a phone screen. Cap it inside both system bars,
+          since Android's WebView reports no safe-area env(), and scroll the rest. */}
       <DialogContent
-        className="sm:max-w-lg"
+        className="max-h-[calc(100dvh_-_2_*_max(var(--omnigent-safe-top),var(--omnigent-safe-bottom))_-_2rem)] overflow-y-auto sm:max-w-lg"
+        onEscapeKeyDown={guardModelPickerEscape}
         onInteractOutside={(event) => {
           if (
             factoryAvailable &&
@@ -960,6 +969,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                   value={repoUrl || draftRepositoryUrl || NO_RUN_ON_TARGET}
                   disabled={configurationDisabled}
                   onValueChange={(value) => {
+                    keepSandboxRunOn();
                     setRepositories(value === NO_RUN_ON_TARGET ? [] : [{ url: value, branch: "" }]);
                     setPendingRepoUrl("");
                     setPendingRepoBranch("");
@@ -990,6 +1000,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                 <SandboxRepositoryPicker
                   selections={repositories}
                   onChange={(next) => {
+                    keepSandboxRunOn();
                     // The picker adds a URL with a blank branch; keep the branch typed for it.
                     const typedBranch = pendingRepoBranch.trim();
                     if (repositories.length === 0) {
@@ -1009,6 +1020,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                   maxRepos={1}
                   pendingUrl={pendingRepoUrl}
                   onPendingUrlChange={(url) => {
+                    keepSandboxRunOn();
                     setPendingRepoUrl(url);
                     setSubmitError(null);
                   }}
@@ -1021,6 +1033,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                   placeholder="Default branch"
                   value={pendingRepoBranch}
                   onChange={(event) => {
+                    keepSandboxRunOn();
                     setPendingRepoBranch(event.target.value);
                     setSubmitError(null);
                   }}
@@ -1160,6 +1173,7 @@ export const NewProjectButton = memo(function NewProjectButton({
           {factoryAvailable && factoryEnabled && (
             <ProjectAgentFields
               testIdPrefix="new-project"
+              modelTargetLabel={runsOnSandbox ? sandboxOptionLabel(effectiveProvider) : hostName}
               modelCatalogEmptyHint="No model catalog available — connect a host to choose from its models"
               agentId={agentId}
               setAgentId={setAgentId}
@@ -1190,11 +1204,6 @@ export const NewProjectButton = memo(function NewProjectButton({
               Loading agent permissions…
             </p>
           )}
-          {permissionModeIssue && (
-            <p role="alert" className="text-ui text-destructive">
-              {permissionModeIssue}
-            </p>
-          )}
           {runtimeIssue && (
             <p className="text-ui text-destructive" role="alert">
               {runtimeIssue.message}
@@ -1223,7 +1232,7 @@ export const NewProjectButton = memo(function NewProjectButton({
               (factoryProject === null && name.trim() === "") ||
               isPending ||
               repositorySubmitting ||
-              (factoryProject === null && (roleModesLoading || permissionModeUnavailable)) ||
+              (factoryProject === null && (roleModesLoading || modelBlocked)) ||
               (factoryProject !== null && !factoryAvailable)
             }
             onClick={() => void submit()}

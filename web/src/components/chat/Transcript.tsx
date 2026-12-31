@@ -1,3 +1,4 @@
+import { FactoryTicketLinksProvider } from "@/components/blocks/FactoryTicketLink";
 import {
   memo,
   startTransition,
@@ -11,6 +12,7 @@ import {
 } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { elementScroll, measureElement, useVirtualizer } from "@tanstack/react-virtual";
+import { DisplayedTranscriptContext } from "@/components/chat/displayedTranscript";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import {
   Conversation,
@@ -56,6 +58,7 @@ import { useUserMessageNav } from "@/hooks/useUserMessageNav";
 import { useQuickPickPaletteEnabled } from "@/shell/screenCommands/useQuickPickPaletteCommands";
 import { ChatTasksPreview, hasTaskPreview } from "@/shell/ChatTasksPreview";
 import { setChatPaneTasksShown, useChatPaneTasksHost } from "@/shell/chatPaneToolbarHost";
+import { useTranscriptBanners } from "@/shell/extensionSlots";
 import {
   RunnerStartingIndicator,
   McpStartupIndicator,
@@ -73,6 +76,8 @@ import {
   LatestTurnSpacer,
   ScrollToBottomOnSend,
   WorkingIndicatorRow,
+  isEmptyAssistantBubble,
+  replyHandoff,
   bubbleKey,
   collectPendingElicitations,
   computeIsWorking,
@@ -219,6 +224,7 @@ export function visibleTranscriptBubbles(bubbles: Bubble[], hideSessionMessages 
   for (let index = 0; index < bubbles.length; index += 1) {
     const bubble = bubbles[index]!;
     if (
+      isEmptyAssistantBubble(bubble) ||
       isHiddenSubagentWakeBubble(bubble) ||
       (hideSessionMessages && isSessionMessageBubble(bubble))
     ) {
@@ -509,6 +515,8 @@ function TranscriptImpl({
   const showWorkingIndicator =
     !sandboxFailed && shouldShowWorkingIndicator(display.showsWorking, display.bubbles);
   const hasPinnedBanner = display.hasTasks;
+  // A downstream build's banners (see shell/extensionSlots.tsx). The default adds none.
+  const extensionBanners = useTranscriptBanners({ conversationId });
   const empty = display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive;
   const emptyState =
     empty && !sandboxLaunching && !sandboxFailed ? (
@@ -583,26 +591,29 @@ function TranscriptImpl({
                 <RunnerStartingIndicator variant="hero" />
               ) : null
             ) : (
-              <>
+              <DisplayedTranscriptContext.Provider value={display.conversationId ?? null}>
                 {/* Older pages prepend here while their request is in flight. */}
                 {display.loadingMoreHistory && <HistoryLoadingIndicator />}
-                <FactoryCardPinsProvider pins={factoryPins}>
-                  <VirtualBubbleList
-                    bubbles={display.streamBubbles}
-                    scrollEl={scroller?.el ?? null}
-                    lastAssistantIndex={lastAssistantIndex}
-                    showsWorking={display.showsWorking}
-                    sessionIdle={sessionStatus === "idle"}
-                    conversationId={display.conversationId}
-                    hasTasks={display.hasTasks}
-                    loadingMoreHistory={display.loadingMoreHistory}
-                    disableVirtualization={disableVirtualization}
-                    messageId={messageId}
-                    onGeometryChange={onGeometryChange}
-                  />
-                  {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
-                  <PinnedFactoryCards pins={factoryPins} />
-                </FactoryCardPinsProvider>
+                <FactoryTicketLinksProvider sessionId={display.conversationId}>
+                  <FactoryCardPinsProvider pins={factoryPins}>
+                    <VirtualBubbleList
+                      bubbles={display.streamBubbles}
+                      scrollEl={scroller?.el ?? null}
+                      lastAssistantIndex={lastAssistantIndex}
+                      showsWorking={display.showsWorking}
+                      sessionIdle={sessionStatus === "idle"}
+                      conversationId={display.conversationId}
+                      hasTasks={display.hasTasks}
+                      loadingMoreHistory={display.loadingMoreHistory}
+                      disableVirtualization={disableVirtualization}
+                      recoveryDisabled={readOnly}
+                      messageId={messageId}
+                      onGeometryChange={onGeometryChange}
+                    />
+                    {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
+                    <PinnedFactoryCards pins={factoryPins} />
+                  </FactoryCardPinsProvider>
+                </FactoryTicketLinksProvider>
                 {/* Pending elicitation cards, floated to the bottom of the chat
                 so an outstanding question stays in view. Newest renders last,
                 nearest the composer. Above the Working… indicator. */}
@@ -626,13 +637,14 @@ function TranscriptImpl({
                 <WorkingIndicatorRow
                   key={display.conversationId ?? "landing"}
                   show={showWorkingIndicator}
+                  handoff={replyHandoff(display.streamBubbles)}
                 />
                 {/* Managed-sandbox launch status; only when Working is absent. */}
                 {!showWorkingIndicator && <RunnerStartingIndicator variant="row" />}
                 {/* MCP-server startup band (codex-native); clears once the
                 round settles (failures stay in host logs, not the chat). */}
                 <McpStartupIndicator />
-              </>
+              </DisplayedTranscriptContext.Provider>
             )}
             {/* Frames the initially loaded turn at the top of the viewport. */}
             <LatestTurnSpacer
@@ -676,6 +688,7 @@ function TranscriptImpl({
         <FloatingBannerStack>
           <StreamBudgetBanner />
           <SandboxActionBanner />
+          {extensionBanners.floating}
         </FloatingBannerStack>
         {/* Left-edge minimap: one tick per turn. Desktop-only. */}
         {!isMobileViewport && (
@@ -899,7 +912,7 @@ function rememberTranscriptView(convId: string, snap: TranscriptViewSnapshot): v
 /** Physical "is this scroll element at (or within a hair of) its bottom". */
 const BOTTOM_EPSILON_PX = 8;
 /** Space between virtualized rows, shared by the virtualizer's offsets and the list's layout. */
-const ROW_GAP_PX = 16;
+const ROW_GAP_PX = 24;
 const RESTORE_CANCEL_EVENTS = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
 function bubbleIndexForItem(bubbles: readonly Bubble[], itemId: string): number {
   const index = bubbles.findIndex(
@@ -956,6 +969,7 @@ export function VirtualBubbleList({
   hasTasks,
   loadingMoreHistory,
   disableVirtualization,
+  recoveryDisabled = false,
   messageId,
   onGeometryChange,
 }: {
@@ -968,6 +982,8 @@ export function VirtualBubbleList({
   hasTasks: boolean;
   loadingMoreHistory: boolean;
   disableVirtualization: boolean;
+  /** Hide retry/recovery controls when the surrounding session is read-only. */
+  recoveryDisabled?: boolean;
   messageId?: string | null;
   /** Publishes virtualizer-derived geometry up to the rail/spacer. */
   onGeometryChange: (geometry: TranscriptGeometry) => void;
@@ -1477,6 +1493,9 @@ export function VirtualBubbleList({
         void c.scrollToBottom("instant");
       };
       pinBottom();
+      // A measurement render before the scroll event can otherwise unmount the latest reply.
+      if (virtualizerRef.current.scrollElement === scrollEl && !prependCommitRef.current)
+        virtualizerRef.current.scrollOffset = scrollEl.scrollTop;
       // Runs after sibling layout effects (notably LatestTurnSpacer) but before
       // the browser's next paint.
       queueMicrotask(() => {
@@ -1653,6 +1672,7 @@ export function VirtualBubbleList({
               actionsPersistent={
                 index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
               }
+              recoveryDisabled={recoveryDisabled}
             />
           </div>
         ))}
@@ -1692,6 +1712,7 @@ export function VirtualBubbleList({
               actionsPersistent={
                 item.index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
               }
+              recoveryDisabled={recoveryDisabled}
             />
           </div>
         );

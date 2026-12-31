@@ -69,6 +69,7 @@ function Attention({
       </CardStatusProvider>
       {ask && (
         <FactoryTicketDecision
+          projectId="project"
           ask={ask}
           linkedPullRequests={linkedPullRequests}
           viewerId={VIEWER}
@@ -87,17 +88,44 @@ function Attention({
 it.each([
   [question, "Question for you", true],
   [{ ...question, responders: [] }, "Response needed", false],
-  [{ ...question, reason: "risk-ok", responders: [] }, "Sign-off needed", false],
+  [{ ...question, reason: "risk-ok", responders: [] }, "Approval needed", false],
   [{ ...question, responders: [OTHER] }, "Response needed", false],
   [
     { ...question, responders: [OTHER], raised_by_user_id: null },
     "Question · Waiting on Pat",
     false,
   ],
-  [{ ...question, reason: "risk-ok" }, "Your sign-off is needed", true],
+  [{ ...question, reason: "risk-ok" }, "Your approval is needed", true],
+  [
+    {
+      ...question,
+      reason: "approved",
+      responders: [VIEWER, OTHER],
+      raised_by_user_id: null,
+      deciders: [VIEWER],
+    },
+    "Your approval is needed",
+    true,
+  ],
+  [
+    {
+      ...question,
+      reason: "approved",
+      responders: [OTHER, VIEWER],
+      raised_by_user_id: null,
+      deciders: [OTHER],
+    },
+    "Waiting for approval from Pat",
+    false,
+  ],
+  [
+    { ...question, reason: "approved", responders: [OTHER, VIEWER], raised_by_user_id: null },
+    "Your approval is needed",
+    true,
+  ],
   [
     { ...question, reason: "risk-ok", responders: [OTHER], raised_by_user_id: null },
-    "Sign-off · Waiting on Pat",
+    "Waiting for approval from Pat",
     false,
   ],
 ])("keeps the audience and kind explicit: %s", (ask, title, needsViewer) => {
@@ -124,7 +152,8 @@ it.each([
   expect(within(detail).queryAllByRole("button").length > 0).toBe(mayReply);
   // A short question shows whole, with no fold.
   expect(within(detail).queryByRole("button", { name: "Show more" })).toBeNull();
-  if (ask.reason !== "question") expect(detail).toHaveTextContent("Required sign-off: risk-ok");
+  if (ask.reason !== "question")
+    expect(detail).toHaveTextContent(`Required approval: ${ask.reason}`);
   expect(screen.queryByRole("button", { name: /approve|decline/i })).toBeNull();
   expect(post).not.toHaveBeenCalled();
 });

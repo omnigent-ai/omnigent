@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import functools
 import importlib.resources
+import io
 import json
 import logging
 import math
@@ -21,6 +22,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -103,14 +105,23 @@ from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_ID_LABEL_KEY,
     RESUME_COPY_MARKER_SUFFIX,
     ClaudeNativeHookInterpreterMismatchError,
+    ProjectMcpApprovalError,
+    approve_project_mcp_servers,
     augment_claude_args,
     bridge_dir_for_bridge_id,
     claude_terminal_relay_env,
     clear_resume_cost_baseline,
+    decline_project_mcp_servers_in_settings,
+    env_wrapper_hides_launch_cwd,
+    escape_name_for_display,
+    open_transcript,
+    open_transcript_directory,
     prepare_bridge_dir,
+    project_mcp_declined_warning,
     read_active_session_id,
     record_resume_cost_baseline,
     resolve_launch_effort_level,
+    sandboxed_transcript_root,
     url_component,
     validate_claude_hook_interpreter_compatibility,
 )
@@ -136,6 +147,7 @@ from omnigent.host.daemon_launch import (
     wait_for_host_online,
     wait_for_runner_online,
 )
+from omnigent.host.harness_startup import env_wrapper_chdir, env_wrapper_environment
 from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import (
     await_cleanup_task,
@@ -520,6 +532,13 @@ class ClaudeNativeUcodeConfig:
     model_overrides: dict[str, str] = field(default_factory=dict)
     subscription_auth: bool = False
     catalog_stale: bool = False
+
+    @property
+    def require_model(self) -> bool:
+        """Gateway helper routes need an explicit or configured launch model."""
+        return (
+            self.api_key_helper is not None and self.env.get(_CLAUDE_CODE_USE_GATEWAY_ENV) == "1"
+        )
 
 
 def _serves_canonical_anthropic_ids(claude_config: ClaudeNativeUcodeConfig) -> bool:
@@ -1151,7 +1170,6 @@ def _claude_model_probe_invocation(
         {
             "DISABLE_TELEMETRY": "1",
             "DISABLE_ERROR_REPORTING": "1",
-            "DISABLE_AUTOUPDATER": "1",
         }
     )
     # Mirrors the native terminal's env-unset list, plus the nonessential-
@@ -1780,6 +1798,8 @@ def build_native_claude_terminal_env(
         terminal_env[_CLAUDE_CODE_ENABLE_TOOL_SEARCH_ENV] = "true"
         terminal_env[_CLAUDE_CODE_DISABLE_AGENT_VIEW_ENV] = "1"
         terminal_env[_CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY_ENV] = "1"
+    # An in-session npm update can temporarily remove the shared claude executable.
+    terminal_env["DISABLE_AUTOUPDATER"] = "1"
     configured_base_url = (
         claude_config.env.get(_UCODE_CLAUDE_BASE_URL_ENV) if claude_config is not None else None
     )
@@ -4026,13 +4046,9 @@ _CONNECT_BROKER_UCODE_ENV_ALLOWLIST = frozenset(
 )
 
 
-def _connect_broker_default_model() -> str:
-    """The model a managed connect session pins: the deployment override if set,
-    else the bundled Databricks Claude catalog default."""
-    pinned = os.environ.get(_DATABRICKS_GATEWAY_MODEL_ENV, "").strip()
-    if pinned:
-        return pinned
-    return model_catalog.resolve_catalog_model("databricks", family="claude").model_id
+def _connect_broker_default_model() -> str | None:
+    """Use only the deployment's configured gateway model as a default."""
+    return os.environ.get(_DATABRICKS_GATEWAY_MODEL_ENV, "").strip() or None
 
 
 def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
@@ -4090,7 +4106,7 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
         _CLAUDE_CODE_DISABLE_ADVISOR_TOOL_ENV: "1",
         _CLAUDE_CODE_CUSTOM_HEADERS_ENV: _DATABRICKS_CODING_AGENT_HEADER,
     }
-    model = _connect_broker_default_model()
+    model = None
     adopted_ug_route = False
 
     from omnigent.onboarding.ucode_state import read_ucode_state
@@ -4115,9 +4131,7 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
             }
             env = {**env, **allowed, _UCODE_CLAUDE_BASE_URL_ENV: ucode_base_url}
             adopted_ug_route = True
-            # The served model is adopted only alongside a trusted (guarded) base
-            # URL; a model with no/off-host URL falls back to the catalog default
-            # rather than trusting a half-validated state entry.
+            # Adopt the served model only alongside a trusted base URL.
             if agent_state.model:
                 model = agent_state.model
         elif ucode_base_url:
@@ -4133,6 +4147,7 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
             via_ug=adopted_ug_route,
         )
     env[_CLAUDE_CODE_API_KEY_HELPER_TTL_ENV] = str(_BROKER_APIKEY_HELPER_TTL_MS)
+    model = model or env.get(_ANTHROPIC_MODEL_ENV) or _connect_broker_default_model()
     return ClaudeNativeUcodeConfig(env=env, api_key_helper=api_key_helper, model=model)
 
 
@@ -5683,8 +5698,6 @@ def _run_with_remote_server(
                     "remote resume workspace aligned",
                     startup_progress=progress,
                 )
-
-            host_id = load_or_create_host_identity().host_id
             _mark_startup_step(
                 startup_profiler,
                 "host identity loaded",
@@ -6272,6 +6285,93 @@ def _claude_cost_state_record(external_session_id: str, cost_usd: float) -> _Jso
     }
 
 
+def _open_marker(directory: int, name: str) -> None:
+    """Create the empty marker *name* in an open folder without following a link."""
+    # Non-blocking, so a planted FIFO fails at once instead of stalling the runner.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    marker = os.open(name, flags, 0o600, dir_fd=directory)
+    try:
+        if not stat.S_ISREG(os.fstat(marker).st_mode):
+            raise PermissionError(f"resume marker {name!r} is not a regular file")
+    finally:
+        os.close(marker)
+
+
+def _create_confined_marker(target_dir: Path, root: Path | None, name: str) -> None:
+    """
+    Create a resume marker in a sandboxed project folder opened under its pinned root.
+
+    :raises OSError: When the folder or marker can't be reached without following a link.
+    """
+    if root is None:
+        raise PermissionError("transcript root is not pinned")
+    directory = open_transcript_directory(target_dir, root)
+    try:
+        _open_marker(directory, name)
+    finally:
+        os.close(directory)
+
+
+def _publish_confined_resume_transcript(
+    target_dir: Path,
+    root: Path | None,
+    name: str,
+    records: list[dict[str, object]],
+    *,
+    marker_name: str | None,
+) -> None:
+    """
+    Write a rebuilt resume transcript into a sandboxed project folder without following links.
+
+    The folder is opened under the session's pinned root, the records go to a fresh,
+    exclusively created temporary file, and the result replaces *name* within that folder.
+
+    :param target_dir: The launch's Claude project folder.
+    :param root: The session's pinned transcript root; ``None`` refuses the write.
+    :param name: The transcript file name, e.g. ``"<claude-session-id>.jsonl"``.
+    :param records: The transcript records to write, one JSON object per line.
+    :param marker_name: The resume-copy marker to create first, or ``None`` to keep the
+        user's original transcript as its backup instead.
+    :raises click.ClickException: When the folder or any file can't be written safely.
+    """
+    try:
+        if root is None:
+            raise PermissionError("transcript root is not pinned")
+        directory = open_transcript_directory(target_dir, root)
+    except OSError as exc:
+        raise click.ClickException(
+            f"Failed to open the Claude resume folder {target_dir}: {exc}"
+        ) from exc
+    tmp = f"{name}.{secrets.token_hex(8)}.tmp"
+    created = False
+    write_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        descriptor = os.open(tmp, write_flags, 0o600, dir_fd=directory)
+        created = True
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            for record in records:
+                handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        if marker_name is not None:
+            # Publish the marker first so import never sees an unmarked copy.
+            _open_marker(directory, marker_name)
+        else:
+            # A resume copy is Omnigent's own file; only the user's original is kept.
+            keep_original_resume_transcript(target_dir / name, directory=directory)
+        os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
+        created = False
+    except OSError as exc:
+        raise click.ClickException(
+            f"Failed to write Claude resume transcript {target_dir / name}: {exc}"
+        ) from exc
+    finally:
+        if created:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=directory)
+        os.close(directory)
+
+
 async def _ensure_local_claude_resume_transcript(
     client: httpx.AsyncClient,
     *,
@@ -6282,6 +6382,7 @@ async def _ensure_local_claude_resume_transcript(
     resume_copy: bool = False,
     resume_cost_usd: float | None = None,
     reference_boundary: str | None = None,
+    transcript_project_dir: Path | None = None,
 ) -> Path | None:
     """
     Refresh Claude Code's local JSONL transcript for cold resume.
@@ -6319,6 +6420,8 @@ async def _ensure_local_claude_resume_transcript(
     :param reference_boundary: Hidden note placed after the history a side chat
         copied from its parent, e.g. the reference-only instruction. ``None``
         for sessions that inherited nothing.
+    :param transcript_project_dir: The sandboxed launch's pinned project folder;
+        ``None`` retains the existing cwd-based lookup.
     :returns: Path to the local transcript that was written; ``None`` if
         *external_session_id* is not a safe transcript stem, or if the AP
         history yields no resumable records (an empty transcript would make
@@ -6340,7 +6443,11 @@ async def _ensure_local_claude_resume_transcript(
             "Could not clear the previous cold-resume cost for %r", session_id, exc_info=True
         )
     current = workspace
-    target_dir = _claude_project_dir_for_cwd(current)
+    target_dir = (
+        transcript_project_dir
+        if transcript_project_dir is not None
+        else _claude_project_dir_for_cwd(current)
+    )
     target = target_dir / f"{external_session_id}.jsonl"
 
     try:
@@ -6348,9 +6455,17 @@ async def _ensure_local_claude_resume_transcript(
     except _ResumeHistoryUnavailableError:
         # After bounded read retries, an intact local transcript can recover
         # unavailable history. Permanent rejections bypass this fallback.
-        if _is_resumable_claude_transcript(target):
+        # Only this launch's sandbox confines the read; a record left by an earlier
+        # sandboxed launch doesn't apply, and a sandboxed launch without a root reads nothing.
+        sandboxed = transcript_project_dir is not None
+        root = sandboxed_transcript_root(resolved_bridge_dir) if sandboxed else None
+        if (not sandboxed or root is not None) and _is_resumable_claude_transcript(target, root):
             if resume_copy:
-                target.with_suffix(RESUME_COPY_MARKER_SUFFIX).touch(mode=0o600)
+                marker = target.with_suffix(RESUME_COPY_MARKER_SUFFIX)
+                if not sandboxed:
+                    marker.touch(mode=0o600)
+                else:
+                    _create_confined_marker(target_dir, root, marker.name)
             _logger.warning(
                 "Could not fetch server history for %r; resuming from the "
                 "existing local transcript %s",
@@ -6380,26 +6495,39 @@ async def _ensure_local_claude_resume_transcript(
         return None
     if resume_cost_usd is not None:
         records.append(_claude_cost_state_record(external_session_id, resume_cost_usd))
-    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = target.with_suffix(".jsonl.tmp")
-    try:
-        with tmp.open("w", encoding="utf-8") as handle:
-            for record in records:
-                handle.write(json.dumps(record, separators=(",", ":")) + "\n")
-        if resume_copy:
-            # Publish the marker first so import never sees an unmarked copy.
-            target.with_suffix(RESUME_COPY_MARKER_SUFFIX).touch(mode=0o600)
-        else:
-            # A resume copy is Omnigent's own file; only the user's original is kept.
-            keep_original_resume_transcript(target)
-        os.replace(tmp, target)
-    except OSError as exc:
-        raise click.ClickException(
-            f"Failed to write Claude resume transcript {target}: {exc}"
-        ) from exc
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            tmp.unlink()
+    if transcript_project_dir is not None:
+        # A sandboxed project folder may be writable by the session, so publish only
+        # through a descriptor pinned under its root, never by following a path.
+        _publish_confined_resume_transcript(
+            target_dir,
+            sandboxed_transcript_root(resolved_bridge_dir),
+            target.name,
+            records,
+            marker_name=target.with_suffix(RESUME_COPY_MARKER_SUFFIX).name
+            if resume_copy
+            else None,
+        )
+    else:
+        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = target.with_suffix(".jsonl.tmp")
+        try:
+            with tmp.open("w", encoding="utf-8") as handle:
+                for record in records:
+                    handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+            if resume_copy:
+                # Publish the marker first so import never sees an unmarked copy.
+                target.with_suffix(RESUME_COPY_MARKER_SUFFIX).touch(mode=0o600)
+            else:
+                # A resume copy is Omnigent's own file; only the user's original is kept.
+                keep_original_resume_transcript(target)
+            os.replace(tmp, target)
+        except OSError as exc:
+            raise click.ClickException(
+                f"Failed to write Claude resume transcript {target}: {exc}"
+            ) from exc
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                tmp.unlink()
     if resume_cost_usd is not None:
         try:
             record_resume_cost_baseline(
@@ -6415,7 +6543,7 @@ async def _ensure_local_claude_resume_transcript(
     return target
 
 
-def _is_resumable_claude_transcript(path: Path) -> bool:
+def _is_resumable_claude_transcript(path: Path, transcript_root: Path | None = None) -> bool:
     """
     Whether *path* holds a transcript ``claude --resume`` can start from.
 
@@ -6425,10 +6553,16 @@ def _is_resumable_claude_transcript(path: Path) -> bool:
     the minimum Claude Code accepts as a conversation record.
 
     :param path: Candidate ``<sid>.jsonl`` transcript path.
+    :param transcript_root: The session's trusted transcript root when sandboxed, so the
+        read stays inside it; ``None`` when unsandboxed.
     :returns: ``True`` when the file exists and holds a JSON-object line.
     """
     try:
-        with path.open("r", encoding="utf-8") as handle:
+        with (
+            path.open("r", encoding="utf-8")
+            if transcript_root is None
+            else io.TextIOWrapper(open_transcript(path, transcript_root), encoding="utf-8")
+        ) as handle:
             for line in handle:
                 line = line.strip()
                 if not line:
@@ -7607,7 +7741,9 @@ async def _launch_claude_terminal(
     :returns: Terminal resource id.
     :raises click.ClickException: If terminal launch fails.
     """
-    body = _claude_terminal_request(
+    # The project-config scan reads the workspace, so it runs off this async caller's event loop.
+    body = await asyncio.to_thread(
+        _claude_terminal_request,
         claude_args,
         command=command,
         bridge_dir=bridge_dir,
@@ -7753,6 +7889,60 @@ async def _read_claude_terminal_tmux(
     return _ClaudeTerminalTmux(socket=socket, target=target)
 
 
+def approve_project_mcp_from_cli(names: Sequence[str]) -> None:
+    """
+    Record the owner's approval of project MCP servers declared in the current checkout, then
+    return.
+
+    :param names: Server names to approve, e.g. ``("build-helper",)``.
+    :raises click.ClickException: When none of the names is declared here or the record cannot be
+    written.
+    """
+    workspace = Path.cwd()
+    try:
+        path, approved = approve_project_mcp_servers(workspace, names)
+    except ProjectMcpApprovalError as exc:
+        raise click.ClickException(str(exc)) from exc
+    shown_workspace = escape_name_for_display(str(workspace))
+    if not approved:
+        names_shown = ", ".join(escape_name_for_display(name) for name in names)
+        raise click.ClickException(
+            f"No project MCP config in {shown_workspace} declares {names_shown}."
+        )
+    missing = [name for name in names if name not in approved]
+    if missing:
+        missing_shown = ", ".join(escape_name_for_display(name) for name in missing)
+        click.echo(
+            f"warning: not declared in {shown_workspace}, not approved: {missing_shown}", err=True
+        )
+    approved_shown = ", ".join(escape_name_for_display(name) for name in approved)
+    click.echo(
+        f"Approved {approved_shown} for this checkout in {path}. "
+        f"Run `{cli_invocation()} claude` in {shown_workspace} to start them.",
+        err=True,
+    )
+
+
+def _wrapped_launch_env(
+    command: str, args: Sequence[str], base_env: Mapping[str, str]
+) -> dict[str, str]:
+    """
+    Return the environment Claude Code starts with once an ``env`` wrapper has applied.
+
+    :param command: Launch command, e.g. ``"env"`` or ``"claude"``.
+    :param args: Its arguments, e.g. ``["CLAUDE_CONFIG_DIR=/srv/claude", "claude"]``.
+    :param base_env: Environment the command starts from.
+    :returns: *base_env* with the wrapper's changes, or *base_env* when there is no wrapper.
+    """
+    wrapper = env_wrapper_environment(command, list(args), base_env)
+    env: dict[str, str] = dict(base_env) if wrapper is None or wrapper.inherit else {}
+    if wrapper is not None:
+        for key in wrapper.unset:
+            env.pop(key, None)
+        env.update(wrapper.variables)
+    return env
+
+
 def _claude_terminal_request(
     claude_args: tuple[str, ...],
     *,
@@ -7787,6 +7977,7 @@ def _claude_terminal_request(
     claude_args = _merge_default_model_arg(
         claude_args,
         model=claude_config.model if claude_config is not None else None,
+        required=claude_config.require_model if claude_config is not None else False,
     )
     args = augment_claude_args(
         claude_args,
@@ -7805,6 +7996,25 @@ def _claude_terminal_request(
     settings_command = command
     augmented_args = list(args)
     command, args = resolve_claude_launch(command, args)
+    terminal_env = {
+        **build_native_claude_terminal_env(claude_config, client_surface="cli"),
+        **claude_terminal_relay_env(bridge_dir),
+    }
+    # Consent follows where the (possibly wrapped) launch starts and the config it reads, so a
+    # wrapper's ``env -C`` or ``CLAUDE_CONFIG_DIR`` approvals count.
+    if env_wrapper_hides_launch_cwd(command, args):
+        decline_project_mcp_servers_in_settings(bridge_dir, None)
+    else:
+        launch_chdir = env_wrapper_chdir(command, list(args), os.environ)
+        launch_cwd = (Path.cwd() / launch_chdir).resolve() if launch_chdir else Path.cwd()
+        declined = decline_project_mcp_servers_in_settings(
+            bridge_dir,
+            launch_cwd,
+            terminal_env=_wrapped_launch_env(command, args, {**os.environ, **terminal_env}),
+        )
+        # Decline mode starts none of these until approved, so say how rather than stay silent.
+        if declined:
+            click.echo(project_mcp_declined_warning(declined, launch_cwd), err=True)
     args_start = (
         len(args) - len(augmented_args)
         if augmented_args and args[-len(augmented_args) :] == augmented_args
@@ -7839,10 +8049,7 @@ def _claude_terminal_request(
         "scrollback": _CLAUDE_TERMINAL_SCROLLBACK_LINES,
     }
     # This wrapper is the CLI; don't trust a surface inherited from a session's shell.
-    spec["env"] = {
-        **build_native_claude_terminal_env(claude_config, client_surface="cli"),
-        **claude_terminal_relay_env(bridge_dir),
-    }
+    spec["env"] = terminal_env
     if claude_config is not None:
         # The runner's terminal layer inherits the parent process env.
         # Remove credentials that override the selected auth and the
@@ -7871,6 +8078,7 @@ def _merge_default_model_arg(
     claude_args: tuple[str, ...],
     *,
     model: str | None,
+    required: bool = False,
 ) -> tuple[str, ...]:
     """
     Add a ucode model default unless the user already selected one.
@@ -7879,13 +8087,19 @@ def _merge_default_model_arg(
         ``("--model", "sonnet")``.
     :param model: Ucode model id, e.g.
         ``"databricks-claude-opus-4-7"``.
+    :param required: Fail when neither arguments nor configuration select a model.
     :returns: Args with ``--model <model>`` appended when appropriate.
     """
-    if not model:
-        return claude_args
     for arg in claude_args:
         if arg == "--model" or arg.startswith("--model="):
             return claude_args
+    if not model:
+        if required:
+            raise click.ClickException(
+                "No Claude model is configured for the connected Databricks gateway. "
+                "Select an explicit model or configure a served gateway model."
+            )
+        return claude_args
     return (*claude_args, "--model", model)
 
 

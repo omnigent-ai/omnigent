@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from omnigent.automation_permissions import FACTORY_ROLE_AUTOMATION_KEY
 from omnigent.entities import Conversation
 from omnigent.runner.identity import EXECUTION_SOURCES
 from omnigent.stores.conversation_store import (
@@ -103,10 +104,18 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # The server's live ``chrome_browser`` answer, which gates the owner's Mac Chrome;
     # older servers leave it out, and the runner then keeps what it knew.
     chrome_browser: bool | None = None
+    # The server's informational child-question gate; absence means off.
+    child_questions_to_parent: bool | None = None
     # Extra instructions from registered features, for native launches. The server sends
     # the text, or "" to clear it. It leaves the field out when a provider read fails, and
     # older servers never send it; either way, the runner keeps the text it already has.
     session_instructions: str | None = None
+    # Omitted when mid-session updates use the full launch text.
+    session_update_instructions: str | None = None
+    # The part of ``session_instructions`` from providers that also serve claude-sdk, which
+    # adds it when its client starts. Sent only when there is some; the runner updates it
+    # whenever ``session_instructions`` arrives, so an init without it clears the part.
+    sdk_session_instructions: str | None = None
     # The framework skills a registered feature offers this session, e.g. ["setup-project"]
     # for a Factory project's Lead; kept and cleared like ``session_instructions``.
     session_skills: list[str] | None = None
@@ -163,11 +172,13 @@ class SessionInitLaunch:
 def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) -> dict[str, object]:
     """*payload* with its snapshot labels set to the launch's window, or stripped when off.
 
-    A launch that wasn't read keeps the labels the payload was built with, so a failed
-    lookup falls back to the stored window.
+    A launch that wasn't read keeps the stored window. Only a successful active
+    Factory read lets a role session delegate automation consent to server policy.
     """
     if launch.permission_error is not None:
         raise launch.permission_error
+    payload = {**payload}
+    payload.pop(FACTORY_ROLE_AUTOMATION_KEY, None)
     envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
     if launch.state is LaunchWindowState.UNREAD or not isinstance(envelope, dict):
         return payload
@@ -180,6 +191,8 @@ def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) ->
         labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
     else:
         labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = str(launch.auto_compact_window)
+    if launch.state is LaunchWindowState.RESOLVED and labels.get(PROJECT_IDENTITY_LABEL_KEY):
+        payload[FACTORY_ROLE_AUTOMATION_KEY] = True
     return {
         **payload,
         SESSION_INIT_PAYLOAD_KEY: {
@@ -210,6 +223,7 @@ def build_runner_session_init_payload(
     agent_revision: str | None = None,
     chrome_browser_agent_tools: bool | None = None,
     chrome_browser: bool | None = None,
+    child_questions_to_parent: bool | None = None,
 ) -> dict[str, object]:
     """Build the versioned initialization fields appended to the legacy body.
 
@@ -240,6 +254,10 @@ def build_runner_session_init_payload(
         from omnigent.server.feature_flags import chrome_browser_stamp
 
         chrome_browser = chrome_browser_stamp()
+    if child_questions_to_parent is None:
+        from omnigent.server.feature_flags import child_questions_to_parent_stamp
+
+        child_questions_to_parent = child_questions_to_parent_stamp()
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
         server_version=server_version,
@@ -257,6 +275,7 @@ def build_runner_session_init_payload(
         agent_revision=agent_revision,
         chrome_browser_agent_tools=chrome_browser_agent_tools,
         chrome_browser=chrome_browser,
+        child_questions_to_parent=child_questions_to_parent,
         snapshot=RunnerSessionInitSnapshot(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
@@ -284,7 +303,13 @@ def build_runner_session_init_payload(
         # the field when a provider is registered.
         SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(
             mode="json",
-            exclude={"session_instructions", "session_skills", "execution_source"}
+            exclude={
+                "session_instructions",
+                "session_update_instructions",
+                "sdk_session_instructions",
+                "session_skills",
+                "execution_source",
+            }
             | ({"agent_revision"} if agent_revision is None else set()),
         ),
     }

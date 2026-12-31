@@ -140,6 +140,7 @@ function askerName(
 const NAME_LIST = new Intl.ListFormat("en", { style: "long", type: "conjunction" });
 
 export function FactoryTicketDecision({
+  projectId,
   ask,
   viewerId,
   identities,
@@ -152,6 +153,7 @@ export function FactoryTicketDecision({
   onShowAsk,
   linkedPullRequests = NO_PULL_REQUESTS,
 }: {
+  projectId: string;
   ask: TicketAsk;
   linkedPullRequests?: LoadedTicketPullRequests;
   viewerId: string | null;
@@ -180,7 +182,7 @@ export function FactoryTicketDecision({
   // Measured on the server's copy as stored, before trimming.
   const cut = codePointLength(ask.question ?? "") >= STORED_QUESTION_LIMIT;
   const isQuestion = ask.reason === QUESTION_REASON;
-  const title = hasSignableApproval ? "Your sign-off is needed" : askAttentionText(ask, viewerId);
+  const title = hasSignableApproval ? "Your approval is needed" : askAttentionText(ask, viewerId);
   const position = typeof ask.position === "number" ? ask.position : null;
   const seeFullAsk = position !== null && onShowAsk && (
     <SeeFullAsk position={position} onShowAsk={onShowAsk} />
@@ -221,6 +223,7 @@ export function FactoryTicketDecision({
         render={(text, incompleteAt) =>
           text ? (
             <TicketMarkdown
+              projectId={projectId}
               linkedPullRequests={linkedPullRequests}
               incompleteAt={incompleteAt}
               className="rounded-md border border-brand-accent/20 bg-background/60 p-3 text-[15px] font-medium"
@@ -235,7 +238,7 @@ export function FactoryTicketDecision({
         }
       />
       {!isQuestion && (
-        <p className="text-sm text-muted-foreground">Required sign-off: {ask.reason}</p>
+        <p className="text-sm text-muted-foreground">Required approval: {ask.reason}</p>
       )}
       {needsViewer && !canAnswer && (
         <p className="text-sm text-muted-foreground">

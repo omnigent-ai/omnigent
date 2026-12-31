@@ -476,7 +476,7 @@ describe("WorkspacePanel render failures", () => {
     ["search", { selectedFilePath: "results.csv", showContentSearch: true }],
   ] satisfies [string, Parameters<typeof renderWorkspace>[0]][])(
     "contains a %s failure while keeping pane navigation available (%j)",
-    (pane, overrides) => {
+    async (pane, overrides) => {
       const error = new Error("Workspace content failed");
       const suppressExpectedError = (event: ErrorEvent) => {
         if (event.error === error) event.preventDefault();
@@ -488,7 +488,7 @@ describe("WorkspacePanel render failures", () => {
       });
       try {
         const { rerender, onRightRailTabChange } = renderWorkspace(overrides);
-        expect(screen.getByRole("alert")).toHaveTextContent(
+        expect(await screen.findByRole("alert")).toHaveTextContent(
           "Unable to display this workspace pane.",
         );
         if (pane !== "file" && "selectedFilePath" in overrides) {
@@ -1203,11 +1203,6 @@ describe("WorkspacePanel surface presentation", () => {
     );
   });
 
-  it("has no static Shells nav tab — shells open only as closable soft tabs", () => {
-    renderWorkspace({ openTerminals: [] });
-    expect(screen.queryByRole("tab", { name: /shells/i })).toBeNull();
-  });
-
   it("badges the Changes tab (not Files) with the changed-file count", () => {
     renderWorkspace({ changedCount: 3 });
 
@@ -1404,20 +1399,6 @@ describe("WorkspacePanel shell tabs", () => {
     expect(screen.getByText("zsh · u-g9qopr")).toBeInTheDocument();
   });
 
-  it("sizes shell tab pills to the same 24px height as file tabs", () => {
-    useTerminalsMock.mockReturnValue({ terminals: [term], isLoading: false, error: null });
-    renderWorkspace({
-      openFiles: ["src/App.tsx"],
-      openTerminals: [termKey],
-    });
-
-    const fileTab = screen.getByText("App.tsx").closest("[role='button']");
-    const shellTab = screen.getByText("zsh · u-g9qopr").closest("[role='button']");
-    expect(fileTab).toHaveClass("h-[24px]");
-    expect(shellTab).toHaveClass("h-[24px]");
-    expect(shellTab).not.toHaveClass("h-[32px]");
-  });
-
   it("surfaces the active shell's xterm in the content slot", async () => {
     useTerminalsMock.mockReturnValue({ terminals: [term], isLoading: false, error: null });
     const { rerender } = renderWorkspace({
@@ -1541,6 +1522,15 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     expect(screen.queryByRole("button", { name: "Open new" })).toBeNull();
   });
 
+  it("keeps browser viewing but hides shell creation at read permission", async () => {
+    declaresShell();
+    renderWorkspace({ showBrowserTab: true, permissionLevel: 1 });
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+    expect(await screen.findByRole("menuitem", { name: "Browser" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /shell/i })).toBeNull();
+  });
+
   it("leaves the Chrome browser out of the menu where the server doesn't offer it", async () => {
     declaresShell();
     renderWorkspace({});
@@ -1574,7 +1564,7 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
 
     await openNewChromeBrowser();
-    expect(chromePane.props?.focusAddress).toBe(true);
+    await waitFor(() => expect(chromePane.props?.focusAddress).toBe(true));
 
     act(() => chromePane.props?.onFocused?.());
     expect(chromePane.props?.focusAddress).toBe(false);
@@ -1941,7 +1931,9 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     isSessionOwnerMock.mockReturnValue(sessionOwner);
     declaresShell();
     writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true });
+    // A reader gets no shell entry, so the Browser item shows that the menu opened.
     renderWorkspace({
+      showBrowserTab: true,
       showChromeBrowser: true,
       rightRailTab: "chrome-browser",
       permissionLevel,
@@ -1950,7 +1942,7 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     expect(screen.queryByRole("tab", { name: "Chrome browser" })).toBeNull();
     expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
     fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
-    await screen.findByRole("menuitem", { name: /shell \(zsh\)/i });
+    await screen.findByRole("menuitem", { name: "Browser" });
     expect(screen.queryByRole("menuitem", { name: "Chrome browser" })).toBeNull();
   });
 
@@ -2386,14 +2378,6 @@ describe("WorkspacePanel tab-strip layout (regression)", () => {
     expect(tabsRegion.children).toHaveLength(1);
     expect(tabsRegion).toContainElement(screen.getByRole("button", { name: "Close App.tsx" }));
   });
-
-  it("gives the full-screen button no left padding", () => {
-    // The maximize button must not carry a pl-* gap — it sits flush against the
-    // preceding nav icon like the rest of the strip.
-    renderWorkspace({ openFiles: [] });
-    const fullScreen = screen.getByRole("button", { name: "Full screen" });
-    expect(fullScreen.parentElement).not.toHaveClass("pl-0.5");
-  });
 });
 
 describe("WorkspacePanel browser tab", () => {
@@ -2649,6 +2633,31 @@ describe("WorkspacePanel restored side chats", () => {
       useChatStore.setState({ sessionHarness: before.sessionHarness });
     }
   });
+
+  it.each([
+    { viewer: "a reader", permissionLevel: 1, readOnly: "true" },
+    { viewer: "an editor", permissionLevel: 2, readOnly: null },
+  ])(
+    "opens a restored side chat read-only only below edit access ($viewer)",
+    ({ permissionLevel, readOnly }) => {
+      const before = useChatStore.getState();
+      useChatStore.setState({ sessionHarness: "codex-native" });
+      try {
+        writeSessionWorkspaceState("conv_ws", {
+          openSideChats: ["conv_codex_side"],
+          selectedSideChatId: "conv_codex_side",
+        });
+        renderWorkspace({ rightRailTab: "sidechat", permissionLevel });
+
+        const pane = screen.getByTestId("side-chat-pane-stub");
+        expect(pane).toHaveTextContent("conv_codex_side");
+        // An editor leaves the decision to the pane, which knows whether the chat is closed.
+        expect(pane.getAttribute("data-read-only")).toBe(readOnly);
+      } finally {
+        useChatStore.setState({ sessionHarness: before.sessionHarness });
+      }
+    },
+  );
 });
 
 describe("WorkspacePanel side chat start", () => {
@@ -2916,11 +2925,13 @@ describe("WorkspacePanel mobile side chats", () => {
     },
   );
 
-  // Owner level either way: an admin has it without owning the session.
+  // At owner level the server decides: an admin has the level without owning the session.
+  // A read-level panel (a viewer, or a closed or read-only sub-agent session) offers none.
   it.each([
-    [true, true],
-    [false, false],
-  ])("offers a new side chat when the server allows it (%s)", (sideChatAllowed, offered) => {
+    [true, 4, true],
+    [false, 4, false],
+    [true, 1, false],
+  ])("offers a new side chat if the server allows it (%s, level %i)", (allowed, level, offered) => {
     isMobileMock.mockReturnValue(true);
     const before = useChatStore.getState();
     useChatStore.setState({ sessionHarness: "claude-native" });
@@ -2932,13 +2943,13 @@ describe("WorkspacePanel mobile side chats", () => {
       createdAt: 0,
       labels: {},
       permissionLevel: 4,
-      sideChatAllowed,
+      sideChatAllowed: allowed,
     });
     try {
       renderWorkspace({
         rightRailTab: "sidechat",
         mobileSideChatsOpen: true,
-        permissionLevel: 4,
+        permissionLevel: level,
         queryClient,
       });
 

@@ -29,13 +29,14 @@ and :class:`PolicyResult` from here (or from the
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, cast
 
 from omnigent.spec.types import Phase, PolicyAction, StateUpdate
 
 if TYPE_CHECKING:
+    from omnigent.entities import ScheduledTask
     from omnigent.llms.client import Client
     from omnigent.llms.types import Response, ResponseStreamEvent
 
@@ -267,6 +268,12 @@ class EvaluationContext:
     # Only the MCP proxy can require a fresh check of the target at dispatch.
     guarded_task_change: bool = False
     claude_sdk_preapproved: bool = False
+    # Watches the bound runner reports running for this session; None when unreported.
+    active_watch_count: int | None = None
+    # Server-owned snapshot for this evaluation; never forwarded to policy events.
+    automation_task: ScheduledTask | None = None
+    # Request-scoped memo of the caller's active Factory project; same exclusion.
+    automation_project: Callable[[], object] | None = None
 
 
 @dataclass(frozen=True)

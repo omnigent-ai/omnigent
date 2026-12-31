@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from sqlalchemy.orm import Session
 
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -185,8 +186,11 @@ async def test_a_deployment_can_lift_the_cap_after_create_app(
     assert reported == [["viewer"], all_levels, ["viewer"], ["viewer"], all_levels, ["viewer"]]
 
 
+@pytest.mark.parametrize(
+    "provided", [(), (1,), (0, 1, 2, 3)], ids=["no-rows", "partial-rows", "all-rows"]
+)
 def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, provided: tuple[int, ...]
 ) -> None:
     workspaces = [SHAREABLE, "/home/alice", "/", None]
     project, sessions = _project_with_sessions(db_uri, workspaces)
@@ -197,16 +201,16 @@ def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(
 
     conversations = restricted._conversations
     assert conversations is not None
-    hydrate = conversations.get_conversations
-    label_keys_seen: list[tuple[str, ...] | None] = []
-
-    def load(ids: list[str], *, label_keys: tuple[str, ...] | None = None) -> Any:
-        label_keys_seen.append(label_keys)
-        return hydrate(ids, label_keys=label_keys)
-
+    # partial-rows supplies only a blocked session, so the shareable one must come from the read.
+    rows = conversations.get_conversations([sessions[i] for i in provided], label_keys=())
+    load = Mock(wraps=conversations.get_conversations)
     monkeypatch.setattr(conversations, "get_conversations", load)
-    assert restricted.session_levels(BOB, sessions) == {sessions[0]: LEVEL_READ}
-    assert label_keys_seen == [()]
+    assert restricted.session_levels(BOB, sessions, sessions=rows) == {sessions[0]: LEVEL_READ}
+    missing = [session for i, session in enumerate(sessions) if i not in provided]
+    # One batched read of only the sessions not supplied, in any order.
+    assert [(sorted(args[0]), kwargs) for args, kwargs in load.call_args_list] == (
+        [(sorted(missing), {"label_keys": ()})] if missing else []
+    )
     assert read_only.session_levels(BOB, sessions) == dict.fromkeys(sessions, LEVEL_READ)
     # Grants carry no directory, so the rule doesn't block sharing the project.
     assert _granted(restricted, project, LEVEL_READ)
@@ -235,7 +239,15 @@ class _InjectedProvider(DefaultProjectAccessProvider):
     def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
         self.granted.append(level)
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
+        # The policy keeps inner providers on the id-only contract older ones implement.
+        assert sessions is None
         return dict.fromkeys(session_ids, LEVEL_EDIT)
 
 
@@ -248,8 +260,21 @@ class _UnknownLevelProvider(_InjectedProvider):
     def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
         return dict.fromkeys(project_ids, LEGACY_COMMENT_LEVEL)
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
+        assert sessions is None
         return dict.fromkeys(session_ids, LEGACY_COMMENT_LEVEL)
+
+
+class _UnavailableShareProvider(SqlProjectShareProvider):
+    @staticmethod
+    def _stored_level(session: Session, project: Project, user_id: str) -> int | None:
+        raise RuntimeError("project share lookup unavailable")
 
 
 @pytest.mark.parametrize("kind", ["default", "injected"])
@@ -271,8 +296,11 @@ def test_lifting_the_cap_leaves_project_session_access_as_it_was(
         expected = {sessions[0]: LEVEL_READ}
     else:
         expected = dict.fromkeys(asked if kind == "injected" else sessions, LEVEL_READ)
+    # The runtime passes loaded rows; the policy must not forward them to the inner provider.
+    assert capped._conversations is not None
+    rows = capped._conversations.get_conversations(sessions, label_keys=())
     for user_id in (BOB, ALICE):
-        assert uncapped.session_levels(user_id, asked) == expected
+        assert uncapped.session_levels(user_id, asked, sessions=rows) == expected
         assert capped.session_levels(user_id, asked) == expected
 
 
@@ -290,18 +318,27 @@ def test_the_owner_s_access_to_member_sessions_is_capped_like_anyone_s(db_uri: s
 
 
 @pytest.mark.parametrize("cap", [None, _uncapped], ids=["capped", "uncapped"])
-@pytest.mark.parametrize("mode", ["on", "read_only", "restricted_read_only"])
-def test_an_unknown_project_level_gives_nothing_in_any_mode(
+@pytest.mark.parametrize("mode", ["on", "read_only", "restricted_read_only", "off"])
+def test_project_policy_refuses_non_owner_levels_without_capping_the_owner(
     db_uri: str, mode: str, cap: Callable[[], Any] | None
 ) -> None:
-    """Levels compare as ints, so a level outside READ, EDIT and MANAGE never passes as one."""
+    """Unknown levels confer nothing; sharing off skips even an unavailable grant lookup."""
     project, sessions = _project_with_sessions(db_uri, [SHAREABLE])
-    policy = _policy(db_uri, _UnknownLevelProvider(project), MODES[mode], cap=cap)
+    inner = _UnavailableShareProvider(db_uri) if mode == "off" else _UnknownLevelProvider(project)
+    policy = _policy(db_uri, inner, MODES[mode], cap=cap)
 
+    if mode == "off":
+        with pytest.raises(RuntimeError, match="project share lookup unavailable"):
+            inner.level(project, BOB)
+        with pytest.raises(RuntimeError, match="project share lookup unavailable"):
+            inner.cleanup_level(project, BOB)
     assert policy.level(project, BOB) is None
+    assert policy.cleanup_level(project, BOB) is None
     assert policy.level_for_active_project(project, BOB) is None
     assert policy.levels([project.id], BOB) == {}
     assert policy.level(project, ALICE) == LEVEL_MANAGE
+    assert policy.cleanup_level(project, ALICE) == LEVEL_MANAGE
+    assert policy.level_for_active_project(project, ALICE) == LEVEL_MANAGE
     with SqlProjectShareProvider(db_uri)._session_immediate(
         "check_locked_project_access"
     ) as session:

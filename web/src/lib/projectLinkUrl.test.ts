@@ -1,5 +1,5 @@
-import { expect, it } from "vitest";
-import { projectLinkName, safeProjectLinkUrl } from "./projectLinkUrl";
+import { afterEach, expect, it, vi } from "vitest";
+import { openProjectLinkViewer, projectLinkName, safeProjectLinkUrl } from "./projectLinkUrl";
 
 it.each([
   null,
@@ -33,4 +33,21 @@ it.each([
   "https://example.com/文書",
 ])("preserves safe stored destination %s", (destination) => {
   expect(safeProjectLinkUrl(destination)).toBe(destination);
+});
+
+afterEach(() => vi.restoreAllMocks());
+
+it.each([
+  "https://example.com/document",
+  `${window.location.origin}/v1/projects/project/files/other/content?download=1`,
+  `${window.location.origin}/projects/project?projectId=project&artifact=other`,
+  "https://example.com:invalid/document",
+])("keeps native navigation for %s", (destination) => {
+  const opened = vi.spyOn(window, "open").mockReturnValue(null);
+  const event = new MouseEvent("click", { cancelable: true });
+  const preventDefault = vi.spyOn(event, "preventDefault");
+  openProjectLinkViewer(event, destination, (path) => path);
+  expect(preventDefault).not.toHaveBeenCalled();
+  expect(event.defaultPrevented).toBe(false);
+  expect(opened).not.toHaveBeenCalled();
 });

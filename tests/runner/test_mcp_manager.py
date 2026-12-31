@@ -207,6 +207,22 @@ async def test_partial_failure_surfaces_healthy_servers(
 
 
 @pytest.mark.asyncio
+async def test_exception_group_failure_names_leaf_errors(patch_connection: dict[str, Any]) -> None:
+    """A TaskGroup failure reports the error inside it, not the opaque group text."""
+    patch_connection["__raise_for__"]["glean"] = ExceptionGroup(
+        "unhandled errors in a TaskGroup", [RuntimeError("Connection closed")]
+    )
+
+    manager = RunnerMcpManager()
+    try:
+        result = await manager.schemas_for(_make_spec(_make_config("glean")))
+    finally:
+        await manager.shutdown()
+
+    assert result.failures["glean"] == "ExceptionGroup: RuntimeError: Connection closed"
+
+
+@pytest.mark.asyncio
 async def test_pool_reuses_connection_for_same_spec(
     patch_connection: dict[str, Any],
     connection_metrics: InMemoryMetricReader,
