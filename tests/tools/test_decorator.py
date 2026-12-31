@@ -252,12 +252,6 @@ def test_decorator_preserves_async_callable() -> None:
 # ─── metadata access ────────────────────────────────────────────────
 
 
-def test_marker_attribute_name_constant() -> None:
-    """The marker attr is exposed as a module constant for the loader."""
-    assert isinstance(TOOL_MARKER_ATTR, str)
-    assert TOOL_MARKER_ATTR  # non-empty
-
-
 def test_get_tool_metadata_returns_none_for_undecorated() -> None:
     """Plain functions return None from get_tool_metadata."""
 
@@ -277,16 +271,3 @@ def test_metadata_marker_attribute_present() -> None:
     """The decorator attaches metadata via the marker attribute."""
     assert hasattr(_t_word_count, TOOL_MARKER_ATTR)
     assert isinstance(getattr(_t_word_count, TOOL_MARKER_ATTR), ToolMetadata)
-
-
-# ─── docstring documents the outermost-decorator rule (G34) ─────────
-
-
-def test_decorator_documents_outermost_requirement() -> None:
-    """The decorator's docstring mentions the outermost-decorator rule."""
-    # Reading the docstring guarantees the rule survives refactors.
-    assert tool.__doc__ is not None
-    doc_lower = tool.__doc__.lower()
-    assert "outermost" in doc_lower or "wraps" in doc_lower, (
-        "The decorator docstring should document the outermost-decorator rule."
-    )

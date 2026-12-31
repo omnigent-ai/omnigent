@@ -912,16 +912,17 @@ describe("Composer Escape interrupt", () => {
     },
   );
 
-  it.each([{ permissionLevel: 1 }, { readOnlyReason: "Session is read-only" }])(
-    "does not interrupt a read-only session: %j",
-    (overrides) => {
-      const props = composerProps({ status: "streaming", isWorking: true, ...overrides });
-      render(<Composer {...props} />);
-      expect(screen.getByRole("button", { name: "Interrupt" })).toBeDisabled();
-      fireEvent.keyDown(textarea(), { key: "Escape" });
-      expect(props.onStop).not.toHaveBeenCalled();
-    },
-  );
+  it.each([
+    { permissionLevel: 1 },
+    { permissionLevel: 5 },
+    { readOnlyReason: "Session is read-only" },
+  ])("does not interrupt a read-only session: %j", (overrides) => {
+    const props = composerProps({ status: "streaming", isWorking: true, ...overrides });
+    render(<Composer {...props} />);
+    expect(screen.getByRole("button", { name: "Interrupt" })).toBeDisabled();
+    fireEvent.keyDown(textarea(), { key: "Escape" });
+    expect(props.onStop).not.toHaveBeenCalled();
+  });
 
   it("dismisses slash suggestions before interrupting", () => {
     const props = composerProps({ isWorking: true });
@@ -7567,6 +7568,19 @@ describe("Composer placeholder", () => {
     expect(input).toHaveValue("queue this next");
   });
 
+  it.each([
+    [1, "You have read-only access to this session"],
+    [5, "You have comment-only access to this session"],
+  ])("locks the composer for below-edit level %d", (permissionLevel, placeholder) => {
+    // Comment-only collaborators review files but must not message the agent.
+    const props = composerProps({ permissionLevel });
+    render(<Composer {...props} />);
+    expect(textarea().placeholder).toBe(placeholder);
+    fireEvent.change(textarea(), { target: { value: "hello agent" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(props.onSend).not.toHaveBeenCalled();
+  });
+
   it("a structural read-only reason wins over the normal placeholder", () => {
     // readOnlyReason captures a session that can't take input at all, so it
     // must not be overridden by the default prompt.
@@ -9428,7 +9442,7 @@ describe("Composer side-chat entry points", () => {
         />,
       );
 
-      fireEvent.focus(textarea());
+      act(() => textarea().focus());
       fireEvent.change(textarea(), { target: { value: "/side" } });
       expect(screen.getByTestId("slash-menu-item-side")).toBeInTheDocument();
       fireEvent.keyDown(textarea(), { key: "Enter" });
@@ -9442,6 +9456,7 @@ describe("Composer side-chat entry points", () => {
         parentId: "conv_test",
       });
       expect(sideChatComposers[sideChatToOpen!.childId]).toMatchObject({ autoFocus: true });
+      expect(textarea()).not.toHaveFocus();
       expect(textarea()).toHaveValue("");
       expect(onSend).not.toHaveBeenCalled();
       expect(createSideChat).not.toHaveBeenCalled();
@@ -9467,6 +9482,46 @@ describe("Composer side-chat entry points", () => {
     expect(textarea()).toHaveValue("");
     expect(onSend).not.toHaveBeenCalled();
     expect(createSideChat).not.toHaveBeenCalled();
+  });
+
+  it("moves focus from the composer to the side chat a /side question opens", async () => {
+    composerSessionSnapshot.sideChatAllowed = true;
+    vi.spyOn(sessionsApi, "createSideChat").mockResolvedValue({ childSessionId: "conv_side" });
+    renderWithTooltips(<Composer {...composerProps({ permissionLevel: 4 })} />);
+    act(() => textarea().focus());
+
+    fireEvent.change(textarea(), { target: { value: "/side why this one?" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() => expect(useChatStore.getState().sideChatToOpen).not.toBeNull());
+
+    expect(useChatStore.getState().sideChatComposers.conv_side).toMatchObject({ autoFocus: true });
+    expect(textarea()).not.toHaveFocus();
+    expect(textarea()).toHaveValue("");
+  });
+
+  it("keeps focus in the composer when the user types while a /side question opens", async () => {
+    composerSessionSnapshot.sideChatAllowed = true;
+    let finishCreate = () => {};
+    vi.spyOn(sessionsApi, "createSideChat").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishCreate = () => resolve({ childSessionId: "conv_side" });
+        }),
+    );
+    renderWithTooltips(<Composer {...composerProps({ permissionLevel: 4 })} />);
+    act(() => textarea().focus());
+
+    fireEvent.change(textarea(), { target: { value: "/side why this one?" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    fireEvent.change(textarea(), { target: { value: "A new thought" } });
+    await act(async () => finishCreate());
+
+    expect(useChatStore.getState().sideChatToOpen).toEqual({
+      childId: "conv_side",
+      parentId: "conv_test",
+    });
+    expect(useChatStore.getState().sideChatComposers.conv_side).toBeUndefined();
+    expect(textarea()).toHaveFocus();
   });
 
   it.each(["slash menu", "add menu"])(
@@ -10135,6 +10190,25 @@ describe("Composer file-attachment focus", () => {
     return el;
   }
 
+  it("keeps the file input laid out inside the + trigger's wrapper, invisible and out of the way", async () => {
+    render(<Composer {...composerProps()} />);
+    const trigger = screen.getByRole("button", { name: "Add" });
+    const input = fileInput();
+    expect(input).not.toHaveClass("hidden");
+    expect(input).not.toHaveAttribute("hidden");
+    expect(input).toHaveClass("absolute", "inset-0", "opacity-0", "pointer-events-none");
+    expect(input).toHaveAttribute("tabindex", "-1");
+    expect(input).toHaveAttribute("aria-hidden", "true");
+    expect(input.parentElement).toHaveClass("relative");
+    expect(input.parentElement).toContainElement(trigger);
+
+    const clicked = vi.fn();
+    input.addEventListener("click", clicked);
+    fireEvent.pointerDown(trigger, { button: 0 });
+    fireEvent.click(await screen.findByText("Files and images"));
+    expect(clicked).toHaveBeenCalledTimes(1);
+  });
+
   it("offers and accepts any file when the server delivers all types as files", () => {
     render(
       <CapabilitiesProvider
@@ -10601,11 +10675,13 @@ describe("Composer Factory question tray", () => {
     expect(screen.getByTestId("composer-subagent-tray").querySelector(".truncate")).not.toBeNull();
   });
 
-  it("pre-fills the suggested answer, marked, without saving it as a draft", () => {
+  it("pre-fills the suggested answer as normal editable text without saving it as a draft", () => {
     const props = renderLead();
     expect(textarea()).toHaveValue("Billing");
     expect(suggestionNote()).toBeVisible();
-    expect(composerCard()).toHaveClass(COMPOSER_SUGGESTION_TEXT_CLASS);
+    expect(composerCard()).toHaveClass("[&_.composer-input-text]:text-foreground");
+    expect(textarea()).toBeEnabled();
+    expect(textarea()).not.toHaveAttribute("readonly");
     expect(getSessionDraft("conv_test")).toBeUndefined();
 
     // Enter sends it as it is.

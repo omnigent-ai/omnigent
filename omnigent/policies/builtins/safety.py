@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import hashlib as _hashlib
 import json as _json
+import logging as _logging
 import re as _re
-from typing import Literal
+from collections.abc import Callable
+from typing import Any, Literal
 
 from omnigent.entities.scheduled_task import (
     DEFAULT_AUTOMATION_PROJECT_NAME,
@@ -24,6 +26,7 @@ from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
 )
+from omnigent.native.unprompted_tools import POLICY_REVIEWED_AUTOMATION_TOOLS
 from omnigent.policies.schema import (
     PolicyCallable,
     PolicyEvent,
@@ -640,21 +643,28 @@ def ask_on_add_policy(event: PolicyEvent) -> PolicyResponse:
     }
 
 
-# Agent tools that create or reshape unattended work. The builder injects
+# Agent tools that change unattended work. The builder injects
 # ``ask_on_scheduled_task_change`` into every engine and exempts these names
-# from its no-policy fast path; both read this set so they cannot drift.
+# from its no-policy fast path, except delete's narrowly gated role review.
 # ``sys_trigger_subscription_update`` is excluded: the server lets it only mute and narrow
 # the calling session's own trigger.
 SCHEDULED_TASK_APPROVAL_TOOLS: frozenset[str] = frozenset(
-    {"sys_scheduled_task_create", "sys_scheduled_task_update", "sys_reminder_set", "sys_watch_set"}
+    {
+        *POLICY_REVIEWED_AUTOMATION_TOOLS,
+        "sys_reminder_set",
+        "sys_watch_set",
+    }
 )
 
 # Bridged tools a Pi session in ``ask`` mode sends only to the server's ask-only path, so
 # an older server can't run them unasked. ``sys_call_async`` is there because its inner
 # call is checked by the session's engine, which on an older server lacks the Pi guard.
 # Keep aligned with ``PI_ASK_ONLY_TOOLS`` in omnigent_pi_native_extension.js.
+# Deletes keep mandatory review but do not use Pi's ask-only path.
 PI_NATIVE_ASK_ONLY_PATH_TOOLS: frozenset[str] = (
-    PI_NATIVE_ASK_BRIDGED_TOOLS | SCHEDULED_TASK_APPROVAL_TOOLS | {"sys_call_async"}
+    PI_NATIVE_ASK_BRIDGED_TOOLS
+    | (SCHEDULED_TASK_APPROVAL_TOOLS - {"sys_scheduled_task_delete"})
+    | {"sys_call_async"}
 )
 
 
@@ -912,15 +922,41 @@ def _reminder_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
     }
 
 
-def _watch_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
-    """Validate a ``sys_watch_set`` call and ask for one-time approval of its command."""
+# Watches a session may run before another one needs a person's approval again.
+MAX_UNREVIEWED_WATCHES = 5
+
+
+def _watch_review(
+    args: dict[str, object],
+    *,
+    ask: bool,
+    active_watches: int | None = None,
+    require_count: bool = False,
+) -> PolicyResponse:
+    """Validate a ``sys_watch_set`` call and ask for one-time approval of its command.
+
+    With *ask* false a valid watch is allowed, until the session already runs
+    :data:`MAX_UNREVIEWED_WATCHES` of them by its runner's count. With
+    *require_count* a missing count asks too; otherwise the runner's hard limit applies.
+    """
     from omnigent.tools.builtins.watch import validate_watch_set_args
 
     validated = validate_watch_set_args(args)
     if isinstance(validated, str):
         return {"result": "DENY", "reason": f"Cannot set a session watcher. {validated}"}
-    if not ask:
+    over_cap = (
+        require_count if active_watches is None else active_watches >= MAX_UNREVIEWED_WATCHES
+    )
+    if not ask and not over_cap:
         return _ALLOW
+    if not over_cap:
+        cap_line = ""
+    elif active_watches is None:
+        cap_line = "The runner did not report how many watchers this session runs.\n"
+    else:
+        cap_line = (
+            f"This session already runs {active_watches} watchers, so another needs approval.\n"
+        )
     quoted_cmd = "\n".join(f"> {line}" for line in validated.command.splitlines())
     note_line = f"Note: {_clip(validated.note)}\n" if validated.note else ""
     return {
@@ -929,6 +965,7 @@ def _watch_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
             f"Agent wants to attach a background watcher to this session "
             f"(mode={validated.mode}, interval={validated.interval_seconds:g}s, "
             f"ttl={validated.ttl_seconds:g}s, repeat={validated.repeat}).\n"
+            f"{cap_line}"
             f"{note_line}"
             "The runner will execute this command on the unsandboxed host (including an "
             "immediate baseline run when mode='on_change' and no baseline is given) "
@@ -941,13 +978,12 @@ def _watch_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
 
 
 def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
-    """ASK for user approval before an agent creates or updates a scheduled task,
+    """ASK before an agent creates or updates a scheduled task,
     or sets a reminder (a one-time task that continues the session).
 
     Matches ``event["target"]`` (the dispatched tool identity) rather than
-    ``data["name"]``, which an earlier policy may have transformed. Reads
-    and ``sys_scheduled_task_delete`` are not gated here: deleting a task
-    only removes future runs instead of scheduling new unattended work.
+    ``data["name"]``, which an earlier policy may have transformed. Reads and
+    deletes pass through; Factory role deletes use :func:`role_automation_review`.
 
     :param event: Policy event dict.
     :returns: ASK if a scheduled task is being created or updated, ALLOW
@@ -972,9 +1008,10 @@ def check_scheduled_task_change(
         in a mode no person picked, ALLOW otherwise.
     """
     if (config or {}).get("require_sdk_preapproval") == "true":
+        # The bound runner reports the count with the mode; a call without it came another way.
         relaxed = bool((event.get("context") or {}).get("claude_sdk_preapproved"))
         return _scheduled_task_change_verdict(
-            event, ask=not relaxed, allow_routine_changes=relaxed
+            event, ask=not relaxed, allow_routine_changes=relaxed, require_watch_count=True
         )
     return _scheduled_task_change_verdict(
         event,
@@ -996,7 +1033,8 @@ def ask_on_scheduled_task_change_except_reminders(event: PolicyEvent) -> PolicyR
     return _scheduled_task_change_verdict(event, ask=True, ask_reminders=False)
 
 
-# Changes to services or event subscriptions still require a full review.
+# Routine-change review: a service or event-subscription change still asks. A role's own
+# Factory automation is decided by role_automation_review instead.
 _ROUTINE_TASK_UPDATE_FIELDS = frozenset(
     {
         "scheduled_task_id",
@@ -1027,6 +1065,9 @@ _TASK_AUTHORITY_FIELDS = frozenset(
         "permission_mode",
         "max_cost_usd",
     }
+)
+_STORED_SKIP_ROUTINE_UPDATE_FIELDS = frozenset(
+    {"scheduled_task_id", "state", "prompt", "name", "rrule", "timezone"}
 )
 
 
@@ -1078,6 +1119,7 @@ def _scheduled_task_change_verdict(
     *,
     ask: bool,
     ask_reminders: bool = True,
+    require_watch_count: bool = False,
     allow_routine_changes: bool = False,
 ) -> PolicyResponse:
     """The verdict on a scheduled-task change or reminder.
@@ -1087,21 +1129,29 @@ def _scheduled_task_change_verdict(
         runs could skip approval in a mode no person picked (``False``).
     :param allow_routine_changes: Allow routine edits with a known or guarded target.
     :param ask_reminders: ``False`` allows a valid reminder even when *ask* is ``True``.
+    :param require_watch_count: Ask for a watch whose runner reported no running count.
     :returns: DENY for a malformed change, ASK or ALLOW for a valid one, ALLOW otherwise.
     """
     if event.get("type") != "tool_call":
         return _ALLOW
     tool = event.get("target")
-    if tool not in SCHEDULED_TASK_APPROVAL_TOOLS:
+    if tool not in SCHEDULED_TASK_APPROVAL_TOOLS and tool not in POLICY_REVIEWED_AUTOMATION_TOOLS:
         return _ALLOW
     data = event.get("data")
     args = data.get("arguments") if isinstance(data, dict) else None
     if not isinstance(args, dict):
         args = {}
+    if tool == "sys_scheduled_task_delete":
+        return _ALLOW
     if tool == "sys_reminder_set":
         return _reminder_review(args, ask=ask and ask_reminders)
     if tool == "sys_watch_set":
-        return _watch_review(args, ask=ask)
+        return _watch_review(
+            args,
+            ask=ask,
+            active_watches=_reported_watch_count(event),
+            require_count=require_watch_count,
+        )
     action = "create" if tool == "sys_scheduled_task_create" else "update"
     # Older runners expose optional review fields. The runner requires complete
     # review values unless the write will check the effective settings itself.
@@ -1149,6 +1199,260 @@ def _scheduled_task_change_verdict(
         "result": "ASK",
         "reason": review,
     }
+
+
+def _reported_watch_count(event: PolicyEvent) -> int | None:
+    """How many watchers the session's runner reported it already runs, if it did."""
+    reported = (event.get("context") or {}).get("active_watch_count")
+    return reported if isinstance(reported, int) else None
+
+
+def watcher_approval_skip(
+    fallback: Callable[[PolicyEvent], PolicyResponse],
+    wakeups_skip: Callable[[], bool],
+    task_review: Callable[[], str] | None = None,
+) -> Callable[[PolicyEvent], PolicyResponse]:
+    """Let a call *fallback* would ask about run under a worker's chain checks.
+
+    A watch or reminder runs once *wakeups_skip* says so. A watch still asks once the
+    session runs :data:`MAX_UNREVIEWED_WATCHES` by its runner's count. A scheduled-task
+    create or update gets the review *task_review* names, as
+    :func:`check_scheduled_task_change` applies it. Each check is called only for its
+    calls, so other calls read nothing.
+
+    :param fallback: The ordinary consent rule for the session.
+    :param wakeups_skip: Zero-argument check that the session's chain qualifies.
+    :param task_review: Zero-argument check naming the review of the session's task
+        changes: ``"ask"``, ``"check"`` or ``"check_updates"``. ``None`` keeps *fallback*.
+    :returns: A policy callable for :class:`FunctionPolicy`.
+    """
+
+    def review(event: PolicyEvent) -> PolicyResponse:
+        verdict = fallback(event)
+        target = event.get("target")
+        if verdict.get("result") != "ASK" or event.get("type") != "tool_call":
+            return verdict
+        if target in ("sys_scheduled_task_create", "sys_scheduled_task_update"):
+            chosen = task_review() if task_review is not None else "ask"
+            if chosen == "check_updates":
+                return check_scheduled_task_change(event, {"allow_routine_changes": "true"})
+            return check_scheduled_task_change(event) if chosen == "check" else verdict
+        if target not in ("sys_watch_set", "sys_reminder_set") or not wakeups_skip():
+            return verdict
+        data = event.get("data")
+        args = data.get("arguments") if isinstance(data, dict) else None
+        args = args if isinstance(args, dict) else {}
+        if target == "sys_reminder_set":
+            return _reminder_review(args, ask=False)
+        return _watch_review(args, ask=False, active_watches=_reported_watch_count(event))
+
+    return review
+
+
+def role_automation_review(
+    *,
+    source: Any,
+    spec: Any,
+    factory: Any,
+    conversations: Any,
+    owner: str | None,
+    fallback: Callable[[PolicyEvent], PolicyResponse],
+    stored_task: Any = None,
+    active_project: Callable[[], Any] | None = None,
+    automation_delete_review: bool = False,
+) -> PolicyCallable:
+    """Combine live Factory role authorization with requested delete consent."""
+    from omnigent.automation_permissions import (
+        APPROVAL_SKIP_ERROR,
+        active_automation_project,
+        automation_target,
+        is_plain_automation_pause,
+        may_manage_automation,
+        resolve_automation_input,
+        role_automation_default_project,
+    )
+    from omnigent.server.agent_session_scope import AUTOMATION_SOURCE_LABEL_KEYS
+    from omnigent.server.routes.scheduled_task_permissions import (
+        owns_scheduled_task,
+        scheduled_task_owner_id,
+    )
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from omnigent.tools.builtins.scheduled_tasks import canonical_scheduled_task_id
+
+    delete_review: PolicyResponse = {
+        "result": "ASK",
+        "reason": "Approve deleting this scheduled task?",
+    }
+
+    def fallback_review(event: PolicyEvent) -> PolicyResponse:
+        if (
+            automation_delete_review
+            and event.get("type") == "tool_call"
+            and event.get("target") == "sys_scheduled_task_delete"
+        ):
+            return delete_review
+        return fallback(event)
+
+    def load_spec(agent_id: str) -> Any:
+        agent = factory.agent_store.get(agent_id) if factory.agent_store is not None else None
+        if agent is None or factory.agent_cache is None:
+            raise LookupError("Automation agent is unavailable")
+        return factory.agent_cache.load_spec(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        )
+
+    def review(event: PolicyEvent) -> PolicyResponse:
+        tool = event.get("target")
+        if (
+            event.get("type") != "tool_call"
+            or tool not in POLICY_REVIEWED_AUTOMATION_TOOLS
+            or not source.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+            or factory is None
+            or not factory.enabled_for(owner)
+        ):
+            return fallback_review(event)
+        try:
+            project = (
+                active_project()
+                if active_project is not None
+                else active_automation_project(factory, source)
+            )
+            if project is None:
+                return fallback_review(event)
+            data = event.get("data")
+            args = data.get("arguments") if isinstance(data, dict) else None
+            if not isinstance(args, dict):
+                return delete_review if tool == "sys_scheduled_task_delete" else fallback(event)
+            action = (
+                "create"
+                if tool == "sys_scheduled_task_create"
+                else "delete"
+                if tool == "sys_scheduled_task_delete"
+                else "update"
+            )
+            role_project = (
+                role_automation_default_project(source, args, lambda: project)
+                if action == "create"
+                else None
+            )
+            if role_project is not None:
+                # The MCP route files this create into the role's project before it runs.
+                args = {**args, "project_id": role_project}
+            recorded_actor = (event.get("context") or {}).get("actor")
+            actor = (
+                {"level_cap": recorded_actor["level_cap"]}
+                if recorded_actor and "level_cap" in recorded_actor
+                else None
+            )
+            if action == "delete":
+                if not canonical_scheduled_task_id(args.get("scheduled_task_id")):
+                    return delete_review
+            elif scheduled_task_review_error(args, action=action, require_complete=False):
+                return fallback(event)
+            stored = None
+            if action in {"update", "delete"}:
+                tasks = factory.scheduled_task_store
+                stored = (
+                    stored_task
+                    if stored_task is not None
+                    and stored_task.id == canonical_scheduled_task_id(args["scheduled_task_id"])
+                    else tasks.get(args["scheduled_task_id"])
+                    if tasks is not None
+                    else None
+                )
+                if stored is None or not owns_scheduled_task(
+                    stored, scheduled_task_owner_id(owner)
+                ):
+                    return (
+                        delete_review
+                        if action == "delete"
+                        else _scheduled_task_change_verdict(event, ask=True)
+                    )
+            harmless_pause = action == "update" and is_plain_automation_pause(args, stored)
+            if action == "delete" or harmless_pause:
+                assert stored is not None
+                target = automation_target(stored)
+                if (
+                    target["project_id"] is None
+                    and stored.session_mode == "continue"
+                    and stored.session_id is not None
+                ):
+                    continued = (
+                        source
+                        if stored.session_id == source.id
+                        else conversations.get_conversation(
+                            stored.session_id, label_keys=AUTOMATION_SOURCE_LABEL_KEYS
+                        )
+                    )
+                    if continued is not None:
+                        target["project_id"] = continued.project_id
+                copied_source = None
+                if (
+                    not may_manage_automation(
+                        source,
+                        target,
+                        active_project_id=project.id,
+                        verified=True,
+                        existing_target=True,
+                        actor=actor,
+                    )
+                    and stored.source_session_id
+                ):
+                    copied_source = conversations.get_conversation(
+                        stored.source_session_id, label_keys=AUTOMATION_SOURCE_LABEL_KEYS
+                    )
+                if may_manage_automation(
+                    source,
+                    target,
+                    active_project_id=project.id,
+                    verified=True,
+                    existing_target=True,
+                    copied_source=copied_source,
+                    actor=actor,
+                ):
+                    return _ALLOW
+                return delete_review if action == "delete" else fallback(event)
+            decision = resolve_automation_input(
+                source,
+                args,
+                stored=stored,
+                source_spec=spec,
+                load_session=lambda session_id: conversations.get_conversation(
+                    session_id, label_keys=AUTOMATION_SOURCE_LABEL_KEYS
+                ),
+                load_spec=load_spec,
+            )
+            current_role = False
+            if not decision.may_manage(source, project.id, actor=actor) and decision.may_manage(
+                source, project.id, current_role=True, actor=actor
+            ):
+                identity = factory.identities.get_identity(
+                    project.id, source.labels[PROJECT_IDENTITY_LABEL_KEY]
+                )
+                current_role = identity is not None and identity.active_session_id == source.id
+            if decision.may_manage(source, project.id, current_role=current_role, actor=actor):
+                if decision.refuses_mode:
+                    return {"result": "DENY", "reason": APPROVAL_SKIP_ERROR}
+                if (
+                    stored is not None
+                    and stored.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+                    and not args.keys() <= _STORED_SKIP_ROUTINE_UPDATE_FIELDS
+                ) or "project_name" in args:
+                    return _scheduled_task_change_verdict(event, ask=True)
+                return _ALLOW
+        except Exception as error:
+            # Missing or unavailable authority must retain the human review.
+            _logging.getLogger(__name__).exception(
+                "Could not resolve automation authority (%s)", type(error).__name__
+            )
+            return (
+                delete_review
+                if tool == "sys_scheduled_task_delete"
+                else _scheduled_task_change_verdict(event, ask=True)
+            )
+        return fallback(event)
+
+    return review
 
 
 # ── Skill blocking ──────────────────────────────────────────────────────────

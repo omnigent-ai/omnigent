@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import threading
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -26,9 +27,10 @@ from omnigent.runner import create_runner_app
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame, encode_frame
 from omnigent.runtime import get_artifact_store
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server import session_live_state
+from omnigent.server import disconnect_evidence, session_live_state, shutdown_state
 from omnigent.server.app import create_app
 from omnigent.server.bundles import bundle_location
+from omnigent.server.disconnect_evidence import DisconnectEvidence
 from omnigent.server.feature_flags import Feature
 from omnigent.server.routes import sessions
 from omnigent.server.routes._sessions import common, orchestration
@@ -396,6 +398,88 @@ async def test_fresh_runner_under_the_same_id_settles_only_a_turn_it_does_not_ru
     assert [(item.id, item.status) for item in store.list_pending_inputs(root.id)] == [
         (submitted.id, "incomplete")
     ]
+
+
+@pytest.mark.parametrize(
+    ("drop_age_s", "previous_connection_offset_s", "names_drop"),
+    [
+        pytest.param(2.0, None, True, id="no-earlier-connection-known"),
+        # A host hold kept the turn past the grace; the previous connection's drop still counts.
+        pytest.param(
+            orchestration.RUNNER_DISCONNECT_GRACE_S + 60.0,
+            -5.0,
+            True,
+            id="drop-older-than-the-grace",
+        ),
+        # The dropped tunnel's successor recovered the turn, then went away without a drop.
+        pytest.param(2.0, 1.0, False, id="drop-predates-the-previous-connection"),
+    ],
+)
+async def test_a_turn_lost_on_reconnect_names_the_drop_before_it(
+    budget_app: FastAPI,
+    caplog: pytest.LogCaptureFixture,
+    drop_age_s: float,
+    previous_connection_offset_s: float | None,
+    names_drop: bool,
+) -> None:
+    # The runner's tunnel dropped with 1006 before a fresh runner took its id.
+    root = _running_root(budget_app)
+    sessions._session_status_cache[root.id] = "running"
+    dropped_at = time.time() - drop_age_s
+    disconnect_evidence.remember_runner_drop(
+        _RUNNER,
+        DisconnectEvidence(
+            disconnected_at=dropped_at,
+            close_code=1006,
+            close_reason_category="abnormal",
+            connection_age_s=7.25,
+        ),
+    )
+    if previous_connection_offset_s is not None:
+        disconnect_evidence.record_runner_connection(
+            _RUNNER, dropped_at + previous_connection_offset_s
+        )
+    async with _reconnect(budget_app, caplog, fake_init=True, turn_running=False):
+        pass
+    [failure] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "session_turn_failed"
+        and getattr(record, "session_id", None) == root.id
+    ]
+    assert failure.attributes["origin"] == "runner_disconnected_mid_turn"
+    if names_drop:
+        assert failure.attributes["drop_close_code"] == "1006"
+        assert failure.attributes["drop_connection_age_s"] == "7.25"
+    else:
+        assert not [key for key in failure.attributes if key.startswith("drop_")]
+
+
+async def test_a_return_after_a_handoff_does_not_name_the_handoff_close(
+    budget_app: FastAPI, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The runner leaves this replica in a handoff and runs the turn elsewhere, then a
+    # fresh runtime comes back here without it.
+    root = _running_root(budget_app)
+    sessions._session_status_cache[root.id] = "running"
+    try:
+        async with _reconnect(budget_app, caplog, fake_init=True, turn_running=True):
+            shutdown_state.mark_runner_handed_off(_RUNNER, reason="rebalance")
+        handoff = disconnect_evidence.recent_runner_drop(_RUNNER, since=0.0)
+        assert handoff is not None, "the handoff close should still be remembered for the relay"
+        caplog.clear()
+        async with _reconnect(budget_app, caplog, fake_init=True, turn_running=False):
+            pass
+    finally:
+        shutdown_state.clear_runner_handoff(_RUNNER)
+    [failure] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "session_turn_failed"
+        and getattr(record, "session_id", None) == root.id
+    ]
+    assert failure.attributes["origin"] == "runner_disconnected_mid_turn"
+    assert not [key for key in failure.attributes if key.startswith("drop_")]
 
 
 async def test_a_turn_started_after_the_reconnect_is_not_failed(

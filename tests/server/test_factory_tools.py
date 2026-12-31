@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from omnigent.db.db_models import workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import project_settings
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING
@@ -24,8 +25,16 @@ from omnigent.factory.identity_store import (
     SqlAlchemyProjectIdentityStore,
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.role_agents import native_copy_id
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.factory.tools import TOOLS, FactoryTools, _Call, _set_stages, parse_tool_arguments
+from omnigent.factory.tools import (
+    TOOLS,
+    FactoryTools,
+    _Call,
+    _project,
+    _set_stages,
+    parse_tool_arguments,
+)
 from omnigent.harnesses.claude_native.bridge import (
     _TOOL_RELAY_FILE,
     _read_json_file,
@@ -37,7 +46,16 @@ from omnigent.harnesses.pi_native.bridge import (
     write_extension_files,
 )
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
+from omnigent.native.native_coding_agents import (
+    CLAUDE_NATIVE_AGENT_NAME,
+    CLAUDE_NATIVE_CODING_AGENT,
+    CODEX_NATIVE_AGENT_NAME,
+)
 from omnigent.planes.routes import iter_effective_routes
+from omnigent.planes.session_harness import (
+    resolve_continuation_harness,
+    resolve_session_harness,
+)
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -63,14 +81,19 @@ from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher, create_test_agent, session_create_request
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 from tests.server.routes.test_factory_identity_sessions import (
+    AGENT_SPECS,
     ALICE,
     HEADERS,
     IDENTITY_AGENT_ID,
     NATIVE_AGENT_ID,
+    NATIVE_PARENT_AGENT_ID,
     PROJECT_AGENT_ID,
+    SDK_BYPASS_AGENT_ID,
     _agent_in,
     _message,
+    _online_host,
     _project_with_identity,
+    _project_without_agents,
     _start,
     _use_role_form,
     client_for,  # noqa: F401
@@ -173,6 +196,119 @@ async def test_tool_names_fit_native_harnesses_and_leave_owner_actions_out() -> 
             assert "project-specific instructions" in text.lower(), tool.name
 
 
+@pytest.mark.parametrize("grant_count", [100, 101])
+async def test_gateway_owner_read_uses_one_bounded_select(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    grant_count: int,
+) -> None:
+    """A returned-row limit alone must not leave the owner's input scan unbounded."""
+    import sqlalchemy as sa
+    from fastapi import Request
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.server.mcp_policy_adapter import McpPolicyAdapter
+
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    session_id, _ = _session_of(agent)
+    app = client._transport.app
+    for index in range(grant_count - 1):
+        app.state.permission_store.grant(f"reader-{index:03}@example.test", session_id, LEVEL_READ)
+    store = app.state.factory.conversation_store
+    source = store.get_conversation(session_id)
+    assert source is not None
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b'{"method":"tools/list"}'}
+
+    request = Request(
+        {
+            "type": "http",
+            "app": app,
+            "headers": [(key.lower(), value) for key, value in httpx.Headers(agent).raw],
+        },
+        receive=receive,
+    )
+    adapter = McpPolicyAdapter(
+        store,
+        app.state.agent_store,
+        None,
+        app.state.permission_store,
+    )
+    bounds: list[tuple[int, int]] = []
+
+    def record_bound(_connection, _cursor, statement, parameters, *_args):
+        if "FROM session_permissions" in statement and "deleted_at" in statement:
+            limit_index = statement[: statement.index("LIMIT ? OFFSET ?")].count("?")
+            bounds.append(tuple(parameters[limit_index : limit_index + 2]))
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record_bound)
+    try:
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            if grant_count > 100:
+                with pytest.raises(OmnigentError, match="within the grant limit") as refused:
+                    await adapter._authorize_factory(request, source, ALICE)
+                assert refused.value.code == ErrorCode.FORBIDDEN
+            else:
+                context = await adapter._authorize_factory(request, source, ALICE)
+                assert context.tool_error is None
+                assert request.state.factory_credential_owner == ALICE
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_bound)
+
+    selects = [sql for sql in statements if sql.lstrip().startswith("SELECT")]
+    owner_reads = [sql for sql in selects if "FROM session_permissions" in sql]
+    assert len(owner_reads) == 1, statements
+    assert "FROM (SELECT session_permissions.user_id AS user_id" in owner_reads[0]
+    assert "ORDER BY session_permissions.user_id" in owner_reads[0]
+    assert "LIMIT ? OFFSET ?" in owner_reads[0]
+    assert "CASE" not in owner_reads[0]
+    assert bounds == [(101, 0)]
+    if grant_count > 100:
+        assert len(selects) == 1, statements
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/factory/mcp", f"/v1/mcp/{FACTORY_MCP_SERVICE}"])
+async def test_gateway_denies_a_child_when_its_root_exceeds_the_owner_grant_limit(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    endpoint: str,
+) -> None:
+    """Both MCP routes must refuse oversized root grants before a child can write."""
+    from tests._helpers.statements import is_write_statement
+
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    parent = _agent_in(db_uri, project_id)
+    root_id, _ = _session_of(parent)
+    child = _agent_in(db_uri, project_id, parent_session_id=root_id, sub_agent_name="worker")
+    permissions = client._transport.app.state.permission_store
+    for index in range(100):
+        permissions.grant(f"reader-{index:03}@example.test", root_id, LEVEL_READ)
+
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        response = await _rpc(
+            client,
+            child,
+            "tools/call",
+            {"name": "ticket_create", "arguments": {"title": "Must be refused"}},
+            endpoint=endpoint,
+        )
+    assert response.status_code == 403, response.text
+    assert response.json() == {
+        "error": {
+            "code": "forbidden",
+            "message": "The session owner cannot be resolved within the grant limit",
+        },
+    }
+    assert not any(map(is_write_statement, statements)), statements
+
+
 @pytest.mark.parametrize(
     ("features", "factory_on"),
     [("", True), ("factory", False)],
@@ -205,6 +341,7 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
             ("file_view", {"file_id": "0" * 32}),
             ("file_comments", {"action": "list", "file_id": "0" * 32}),
             ("home_space_set", {"space_id": "overview_1"}),
+            ("home_space_suggest", {"space_id": "overview_1"}),
         ):
             called = await _rpc(
                 client, agent, "tools/call", {"name": name, "arguments": arguments}
@@ -245,11 +382,120 @@ async def test_a_gateway_mounted_with_factory_off_still_refuses_every_call(
     assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
 
 
+@pytest.mark.parametrize(
+    "availability", ["beta-not-ready", "read-error", "gate-refresh-error", "overflow"]
+)
+async def test_project_get_preserves_mandate_when_proposals_are_unavailable(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    availability: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proposal reads preserve the mandate and add no queries while beta storage is closed."""
+    import sqlalchemy as sa
+
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    headers = _agent_in(db_uri, project_id)
+    app = client._transport.app
+    app.state.factory.settings.update(
+        project_id, actor_user_id=ALICE, changes={"mandate": "Ship the release."}
+    )
+    if availability == "overflow":
+        from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+        from omnigent.db.utils import get_or_create_engine
+        from omnigent.factory.beta.kinds import DOC_KINDS
+
+        spec = DOC_KINDS["mandate_proposal"]
+        # Direct rows model storage that no longer satisfies the write cap.
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.insert(SqlBetaFactoryDoc),
+                [
+                    {
+                        "project_id": project_id,
+                        "kind": spec.code,
+                        "doc_key": uuid.uuid4().hex.encode(),
+                        "payload": {"v": 1, "text": "Ship weekly."},
+                        "updated_at": int(time.time()),
+                    }
+                    for _ in range(spec.cap + 1)
+                ],
+            )
+        failed, result = await _call(client, headers, "project_get")
+        assert not failed, result
+        assert result["mandate"] == "Ship the release."
+        assert result["open_mandate_proposals"] is None
+        return
+    if availability == "gate-refresh-error":
+        from omnigent.db.utils import get_or_create_engine
+        from omnigent.factory.runtime import BETA_GATE_TTL_SECONDS
+
+        factory = app.state.factory
+        session_id, _ = _session_of(headers)
+        conversation = factory.conversation_store.get_conversation(session_id)
+        assert conversation is not None
+        caller = FactoryTools(factory)._caller(conversation, {"run_as": ALICE})
+        arguments = parse_tool_arguments("project_get", {})
+        assert arguments is not None
+        assert factory.beta_open(project_id)
+        expired = factory._monotonic() + BETA_GATE_TTL_SECONDS
+        monkeypatch.setattr(factory, "_monotonic", lambda: expired)
+
+        def gate_unavailable(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            if re.search(r"\bprojects\b", statement):
+                raise sa.exc.OperationalError(statement, None, RuntimeError("Storage unavailable"))
+
+        engine = get_or_create_engine(db_uri)
+        sa.event.listen(engine, "before_cursor_execute", gate_unavailable)
+        try:
+            result = await _project(_Call(factory, caller, conversation, None), arguments)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", gate_unavailable)
+        assert result["mandate"] == "Ship the release."
+        assert result["open_mandate_proposals"] is None
+        return
+    if availability == "read-error":
+
+        def unavailable(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            if "beta_factory_docs" in statement:
+                raise sa.exc.OperationalError(statement, None, RuntimeError("Storage unavailable"))
+
+        engine = app.state.factory.beta._engine
+        sa.event.listen(engine, "before_cursor_execute", unavailable)
+        try:
+            failed, result = await _call(client, headers, "project_get")
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", unavailable)
+        assert not failed, result
+        assert result["mandate"] == "Ship the release."
+        assert result["open_mandate_proposals"] is None
+        return
+    app.state.factory_beta_ready = lambda: False
+    failed, result = await _call(client, headers, "project_get")
+    assert not failed, result
+    assert result["mandate"] == "Ship the release."
+    assert result["open_mandate_proposals"] == []
+
+    factory = app.state.factory
+    session_id, _ = _session_of(headers)
+    conversation = factory.conversation_store.get_conversation(session_id)
+    assert conversation is not None
+    caller = FactoryTools(factory)._caller(conversation, {"run_as": ALICE})
+    arguments = parse_tool_arguments("project_get", {})
+    assert arguments is not None
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        await _project(_Call(factory, caller, conversation, None), arguments)
+    assert statements == []
+
+
 async def test_tools_call_the_board_in_process_as_the_session(
     client_for: Any,  # noqa: F811
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Guard MCP discovery, caller identity and ticket round trips through the real board."""
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
@@ -307,6 +553,8 @@ async def test_tools_call_the_board_in_process_as_the_session(
         "slack_thread_reply_slot",
         "slack_thread_reply_record",
         "line_stats_record",
+        "work_rules_get",
+        "work_rules_set",
         "kpis_get",
         "kpi_values_get",
         "spend_attribution_get",
@@ -315,6 +563,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
         "project_telemetry",
         "memory_read",
         "memory_write",
+        "memory_edit",
         "memory_delete",
         "memory_list",
         "memory_search",
@@ -379,6 +628,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
         "title",
         "description",
         "stage_id",
+        "priority",
         "labels",
         "related_ids",
         "external_ref",
@@ -631,6 +881,7 @@ async def test_write_tools_return_a_receipt_without_the_ticket_body(
         assert {"id", "position"} <= result["comment"].keys(), result
     failed, full = await _call(client, agent, "ticket_get", ticket_id=receipt["id"])
     assert not failed and full["description"] == body, full
+    assert "ticket_url" not in receipt and "ticket_url" not in full
     # Update receipts expose routing from the write without returning the question text.
     if tool == "ticket_update":
         if "add_labels" in arguments:
@@ -638,6 +889,72 @@ async def test_write_tools_return_a_receipt_without_the_ticket_body(
             assert receipt["ask"] == {key: full["ask"][key] for key in ("reason", "responders")}
         else:
             assert receipt["ask"] is None
+
+
+@pytest.mark.parametrize("workspace", [0, 123])
+async def test_runner_completes_authorized_factory_ticket_link(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    workspace: int,
+) -> None:
+    """The real MCP boundary supplies workspace coordinates; the runner builds the link."""
+    with workspace_scope(workspace):
+        client = client_for("factory")
+        _with_tools(client, db_uri)
+        project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+        agent = _agent_in(db_uri, project_id)
+        failed, ticket = await _call(client, agent, "ticket_create", title="Linked ticket")
+        assert not failed, ticket
+        failed, coordinates = await _call(client, agent, "ticket_get_url", ticket_id=ticket["id"])
+        assert not failed and coordinates == {
+            "ticket_url": None,
+            "workspace_id": workspace,
+            "project_id": project_id,
+            "number": ticket["number"],
+        }
+        if workspace:
+            failed, injected = await _call(
+                client, agent, "ticket_get_url", ticket_id=ticket["id"], workspace_id=workspace
+            )
+            assert failed, injected
+        session_id, token = _session_of(agent)
+        spec = AgentSpec(
+            spec_version=1,
+            name="links",
+            mcp_servers=[MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry")],
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(
+                app=client._transport.app, root_path="/api/2.0/omnigent"
+            ),
+            base_url="https://accounts.cloud.databricks.com/api/2.0/omnigent",
+            headers={**HEADERS, RUNNER_TUNNEL_TOKEN_HEADER: token},
+        ) as runner:
+            for _ in range(2):
+                result = json.loads(
+                    await ProxyMcpManager(session_id, runner).call_tool(
+                        spec, f"{FACTORY_MCP_SERVICE}__ticket_get_url", {"ticket_id": ticket["id"]}
+                    )
+                )
+                expected = (
+                    f"https://accounts.cloud.databricks.com/omnigent/projects/{project_id}/T-{ticket['number']}?o={workspace}"
+                    if workspace
+                    else None
+                )
+                assert result == {"ticket_url": expected}
+            # Revoking Factory authority must take effect even with a warm browser-base cache.
+            disabled = await client.put(
+                f"/v1/projects/{project_id}/factory",
+                json={"enabled": False},
+                headers=HEADERS,
+            )
+            assert disabled.status_code == 200, disabled.text
+            assert disabled.json()["enabled"] is False
+            with pytest.raises(RuntimeError, match="403 Forbidden"):
+                await ProxyMcpManager(session_id, runner).call_tool(
+                    spec, f"{FACTORY_MCP_SERVICE}__ticket_get_url", {"ticket_id": ticket["id"]}
+                )
+            assert runner.headers[RUNNER_TUNNEL_TOKEN_HEADER] == token
 
 
 @pytest.mark.parametrize(
@@ -755,6 +1072,7 @@ async def test_tools_use_session_authority_independently_of_the_askers_grant(
         "ticket_search": {"query": "Plan"},
         "ticket_summary": {},
         "ticket_get": {"ticket_id": ticket["id"]},
+        "ticket_get_url": {"ticket_id": ticket["id"]},
         "ticket_events": {"ticket_id": ticket["id"]},
         "ticket_sessions": {"ticket_id": ticket["id"]},
         "ticket_related": {"ticket_id": ticket["id"], "limit": 1},
@@ -1254,7 +1572,7 @@ async def test_starts_share_a_flight_while_replacement_waits_for_exclusive_use(
 
 
 @pytest.fixture
-def restart_case(client_for: Any, db_uri: str):  # noqa: F811
+def restart_case(client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch):  # noqa: F811
     """Real Factory stores/lifecycle; only runner HTTP and host frames are simulated."""
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
@@ -1272,13 +1590,36 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
         token: str | None = None,
         accounts: Any = None,
         unconfirmed_runner_status: str | None = None,
+        model: str | None = None,
+        harness: str | None = None,
+        agent_id: str | None = None,
+        automatic_copy: bool = False,
+        host_harnesses: dict[str, Any] | None = None,
     ):
         client = client_for("factory", auth_provider=auth, account_store=accounts)
         if token:
             client.headers["Authorization"] = f"Bearer {token}"
         _with_tools(client, db_uri)
         app = client._transport.app
-        project, role = await _project_with_identity(client, db_uri, factory_on=True)
+        if automatic_copy:
+            project, role = await _project_without_agents(client, db_uri)
+        else:
+            project, role = await _project_with_identity(client, db_uri, factory_on=True)
+        if model is not None or harness is not None or agent_id is not None:
+            identity = app.state.factory.identities.get_identity(project, role)
+            response = await client.patch(
+                f"/v1/projects/{project}/identities/{role}",
+                json={
+                    **({"agent_id": agent_id} if agent_id is not None else {}),
+                    "session_overrides": {
+                        **identity.session_overrides,
+                        **({"model": model} if model is not None else {}),
+                        **({"harness": harness} if harness is not None else {}),
+                    },
+                },
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
         lead = _agent_in(db_uri, project)
         source_lead, _ = _session_of(lead)
         store = SqlAlchemyConversationStore(db_uri)
@@ -1287,7 +1628,18 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
         assert identities.set_active_session(
             project, LEAD_IDENTITY_UUID, source_lead, expected=None
         )
-        failed, started = await _call(client, lead, "identity_session", identity_id=role)
+        with monkeypatch.context() as launch_patches:
+            if automatic_copy:
+                host_id = _online_host(app, launch_patches)
+                if host_harnesses is not None:
+                    app.state.host_store.update_harness_readiness(host_id, host_harnesses)
+                    current_project = app.state.factory.project(project)
+                    SqlAlchemyProjectStore(db_uri).update(
+                        project,
+                        user_id=ALICE,
+                        config={**current_project.config, "host_id": host_id},
+                    )
+            failed, started = await _call(client, lead, "identity_session", identity_id=role)
         assert not failed, started
         source = started["session_id"]
         _share(db_uri, project, LEVEL_MANAGE)
@@ -1368,7 +1720,16 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
                 transport=httpx.MockTransport(handle), base_url="http://runner"
             ) as runner,
         ):
-            register_test_runner(app, _RUNNER_ID, harnesses=["claude-sdk"], owner=ALICE)
+            register_test_runner(
+                app,
+                _RUNNER_ID,
+                harnesses=[
+                    "claude-sdk",
+                    "claude-native",
+                    *([harness] if harness else []),
+                ],
+                owner=ALICE,
+            )
             app.state.runner_router._clients[_RUNNER_ID] = runner
             try:
                 yield case
@@ -1393,7 +1754,7 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
 
 @pytest.mark.parametrize("asker_level", [LEVEL_EDIT, LEVEL_MANAGE], ids=["editor", "manager"])
 async def test_restart_preserves_work_and_owner_before_archiving(
-    restart_case, db_uri: str, asker_level: int
+    restart_case, db_uri: str, asker_level: int, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Editor and Manager asks keep the Lead's owner authority through real Stop/fork."""
     from omnigent.factory.identity_sessions import _identity_lifecycle_lock
@@ -1422,6 +1783,8 @@ async def test_restart_preserves_work_and_owner_before_archiving(
             await resume.wait()
 
         case.on_stop = stop
+        caplog.set_level("INFO")
+        caplog.clear()
         replacing = asyncio.create_task(case.replace())
         await poll_until_async(
             lambda: stopped.is_set() or replacing.done(), timeout_s=5, interval_s=0.01
@@ -1475,10 +1838,477 @@ async def test_restart_preserves_work_and_owner_before_archiving(
         )
         paths = [path for path, _ in case.wire]
         assert paths.index(f"/v1/sessions/{old.id}/events") < paths.index("/v1/sessions")
+        # The restart reports its successor once; the Start that waited for it resumes it.
+        assert sorted(
+            (record.event_name, getattr(record, "session_id", None))
+            for record in caplog.records
+            if getattr(record, "event_name", "").startswith("factory_role_session_")
+        ) == [
+            ("factory_role_session_resumed", successor.id),
+            ("factory_role_session_started", successor.id),
+        ]
+        caplog.clear()
         failed, error = await case.replace()
         assert (
             failed and "current session ID" in error and case.ids() - case.before == {successor.id}
         )
+        # A refused restart never reports the caller's unvalidated session id.
+        [record] = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", "").startswith("factory_role_session_")
+        ]
+        assert record.event_name == "factory_role_session_start_failed"
+        assert getattr(record, "session_id", None) is None
+
+
+async def test_restarted_role_takes_its_source_place_beside_its_workers(restart_case) -> None:
+    """The replacement joins the role's family, so no worker stands for it in the project."""
+    from omnigent.server.session_families import project_families
+
+    async with restart_case() as case:
+        source = case.store.get_conversation(case.source)
+        worker = case.store.create_conversation(
+            title="Worker",
+            project_id=source.project_id,
+            labels={CREATED_BY_SESSION_LABEL_KEY: case.source},
+        )
+        case.store.add_new_sibling(case.source, worker.id, user_id=ALICE)
+        case.app.state.permission_store.grant(ALICE, worker.id, LEVEL_OWNER)
+
+        failed, result = await case.replace()
+
+        assert not failed, result
+        old = case.store.get_conversation(case.source)
+        successor = case.store.get_conversation(result["session_id"])
+        assert old.archived and successor.family_id == old.family_id == case.source
+        rows = [case.store.get_conversation(worker.id), successor]
+        _, families = project_families(case.store, None, rows, None)
+        assert families[worker.id].representative_id == successor.id
+        # The head moves and pins its family by the same rule; a worker can't.
+        moves = [
+            await case.client.patch(
+                f"/v1/sessions/{session_id}",
+                json={"project_id": source.project_id},
+                headers=HEADERS,
+            )
+            for session_id in (worker.id, successor.id)
+        ]
+        assert [response.status_code for response in moves] == [409, 200], moves[0].text
+        pinned = await case.client.patch(
+            f"/v1/sessions/{successor.id}",
+            json={"labels": {"omnigent.pinned": "1721760000000"}},
+            headers=HEADERS,
+        )
+        assert pinned.status_code == 200, pinned.text
+        assert pinned.json()["family"]["pinned"] is True
+
+
+async def test_restart_completes_when_the_replacement_cannot_join_the_family(
+    restart_case,
+) -> None:
+    """The replacement keeps the work and lists on its own; the worker marks the role's family."""
+    from omnigent.server.session_families import project_families
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+
+    async with restart_case() as case:
+        source = case.store.get_conversation(case.source)
+        # A family full of active workers has no room to admit the replacement.
+        workers = [
+            case.store.create_conversation(
+                title="Worker",
+                project_id=source.project_id,
+                labels={CREATED_BY_SESSION_LABEL_KEY: case.source},
+            )
+            for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1)
+        ]
+        for worker in workers:
+            case.store.add_new_sibling(case.source, worker.id, user_id=ALICE)
+        failed, result = await case.replace()
+
+        assert not failed, result
+        successor = case.store.get_conversation(result["session_id"])
+        assert case.store.get_conversation(case.source).archived
+        assert successor.family_id is None
+        rows = [case.store.get_conversation(worker.id) for worker in workers]
+        _, families = project_families(case.store, None, rows, None)
+        (family,) = {info.representative_id: info for info in families.values()}.values()
+        assert family.representative_id in {worker.id for worker in workers}
+        assert family.role_created is True
+
+
+@pytest.mark.parametrize(
+    "model_source",
+    [
+        "role",
+        "role-null",
+        "project",
+        "inherit",
+        "harness-change",
+        "automatic-copy",
+        "managed-automatic",
+        "legacy-wrapper",
+        "own-claude-codex-project",
+        "own-claude-saved-codex",
+    ],
+)
+async def test_restart_uses_current_model(
+    restart_case, model_source: str, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    managed = model_source == "managed-automatic"
+    if model_source == "legacy-wrapper":
+        monkeypatch.delitem(AGENT_SPECS, NATIVE_AGENT_ID)
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            IDENTITY_AGENT_ID,
+            (CLAUDE_NATIVE_AGENT_NAME, "harness: claude-sdk\n    permission_mode: default"),
+        )
+    own_claude = model_source.startswith("own-claude")
+    if model_source == "automatic-copy" or own_claude:
+        codex_agent_id = uuid.uuid4().hex
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            codex_agent_id,
+            ("example-codex-agent", "harness: codex-native\n    permission_mode: read-only"),
+        )
+    if managed:
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            uuid.uuid4().hex,
+            (CODEX_NATIVE_AGENT_NAME, "harness: codex-native\n    permission_mode: read-only"),
+        )
+    async with restart_case(
+        model="example-model-b" if model_source.startswith("role") else None,
+        harness="claude-native" if model_source == "harness-change" else None,
+        agent_id=NATIVE_PARENT_AGENT_ID if own_claude else None,
+        automatic_copy=model_source == "automatic-copy" or managed,
+        host_harnesses={"claude-native": False, "codex-native": True} if managed else None,
+    ) as case:
+        if model_source.startswith("role"):
+            assert case.store.get_conversation(case.source).model_override == "example-model-b"
+        unset_source_model = model_source in {"role-null", "own-claude-codex-project"}
+        case.store.update_conversation(
+            case.source,
+            model_override=None if unset_source_model else "example-model-b",
+            _unset_model_override=unset_source_model,
+        )
+        if own_claude:
+            project = case.app.state.factory.project(case.project)
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}",
+                json={
+                    "config": {
+                        **project.config,
+                        "agent_id": codex_agent_id,
+                        "model": "example-project-model",
+                        **(
+                            {"harness": "codex-native"}
+                            if model_source == "own-claude-saved-codex"
+                            else {}
+                        ),
+                    }
+                },
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
+        if model_source == "legacy-wrapper":
+            source = case.store.get_conversation(case.source)
+            assert source.harness_override is None
+            assert source.labels["omnigent.wrapper"] == CLAUDE_NATIVE_CODING_AGENT.wrapper_label
+        if managed:
+            source = case.store.get_conversation(case.source)
+            assert source.agent_id == native_copy_id(
+                case.project, case.role, CODEX_NATIVE_AGENT_NAME
+            )
+            fake = _configure_managed_project(case, db_uri)
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}",
+                json={"config": {"host_id": "__sandbox__", "host_type": "managed"}},
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
+            hosts = case.app.state.host_store
+            hosts.bind_sandbox(
+                source.host_id, provider=fake.provider, sandbox_id="example-sandbox"
+            )
+            hosts.update_harness_readiness(
+                source.host_id, {"claude-native": False, "codex-native": True}
+            )
+            case.store.set_host_id(
+                _session_of(case.lead)[0], source.host_id, source.workspace, source.git_branch
+            )
+            identities = case.app.state.factory.identities
+            router = identities.create_identity(
+                case.project, actor_user_id=ALICE, name="Coordinator", agent_id=IDENTITY_AGENT_ID
+            )
+            SqlAlchemyFactorySettingsStore(db_uri).update(
+                case.project, actor_user_id=ALICE, changes={ROUTER_SETTING: router.id}
+            )
+            router_session_id = _session_of(case.lead)[0]
+            case.store.set_labels(router_session_id, {PROJECT_IDENTITY_LABEL_KEY: router.id})
+            assert identities.set_active_session(
+                case.project, router.id, router_session_id, expected=None
+            )
+        if model_source == "automatic-copy":
+            source = case.store.get_conversation(case.source)
+            assert source.agent_id == native_copy_id(
+                case.project, case.role, CLAUDE_NATIVE_AGENT_NAME
+            )
+            assert source.harness_override is None
+            # The newly selected project default is distinct from the retained source copy.
+            project = case.app.state.factory.project(case.project)
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}",
+                json={"config": {**project.config, "agent_id": codex_agent_id}},
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
+        if model_source in {"harness-change", "automatic-copy"}:
+            identities = case.app.state.factory.identities
+            identity = identities.get_identity(case.project, case.role)
+            identities.update_identity(
+                case.project,
+                case.role,
+                actor_user_id=ALICE,
+                session_overrides={
+                    **identity.session_overrides,
+                    **({"harness": "codex"} if model_source == "harness-change" else {}),
+                    "model": "example-codex-model",
+                },
+            )
+        elif (
+            model_source.startswith("role")
+            or model_source in {"legacy-wrapper", "own-claude-saved-codex"}
+            or managed
+        ):
+            identity = case.app.state.factory.identities.get_identity(case.project, case.role)
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}/identities/{case.role}",
+                json={
+                    "session_overrides": {
+                        **identity.session_overrides,
+                        "model": "example-model-c",
+                        **(
+                            {"harness": "claude-native"}
+                            if model_source == "legacy-wrapper"
+                            else {}
+                        ),
+                    }
+                },
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
+        elif model_source == "project":
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}/factory/session-defaults",
+                json={
+                    "model": "example-model-c",
+                    "expected": {"model": None, "effort": None},
+                },
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
+
+            ordinary = await case.client.post(
+                "/v1/sessions",
+                json={
+                    "agent_id": IDENTITY_AGENT_ID,
+                    "project_id": case.project,
+                    "model_override": "example-model-b",
+                },
+                headers=HEADERS,
+            )
+            assert ordinary.status_code == 201, ordinary.text
+            fork = await case.client.post(
+                f"/v1/sessions/{ordinary.json()['id']}/fork", json={}, headers=HEADERS
+            )
+            assert fork.status_code == 201, fork.text
+            assert fork.json()["model_override"] == "example-model-b"
+
+        launch_statements: list[str] = []
+        if managed:
+            replace_session = case.app.state.role_session_replace
+
+            async def record_launch_resolution(*args: Any, **kwargs: Any) -> Any:
+                resolve_launch = args[-1]
+
+                async def resolve_with_recording(source: Any) -> Any:
+                    start = len(statements)
+                    try:
+                        return await resolve_launch(source)
+                    finally:
+                        launch_statements.extend(statements[start:])
+
+                return await replace_session(*args[:-1], resolve_with_recording, **kwargs)
+
+            monkeypatch.setattr(case.app.state, "role_session_replace", record_launch_resolution)
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            failed, result = await case.replace()
+        assert not failed, result
+        successor = case.store.get_conversation(result["session_id"])
+        expected_model = (
+            None
+            if model_source == "own-claude-codex-project"
+            else "example-model-b"
+            if model_source in {"inherit", "harness-change", "automatic-copy"}
+            else "example-model-c"
+        )
+        assert successor.model_override == expected_model
+        if managed:
+            assert successor.agent_id == source.agent_id
+            assert resolve_continuation_harness(successor) == "codex-native"
+            launch_row_reads = (
+                sum("FROM project_identities" in sql for sql in launch_statements),
+                sum("FROM conversations" in sql for sql in launch_statements),
+            )
+            # The agent copy still resolves its own root session, without rereading the router.
+            assert launch_row_reads == (0, 1), launch_statements
+        if model_source == "legacy-wrapper":
+            assert successor.agent_id == source.agent_id
+            assert successor.harness_override is None
+            assert resolve_continuation_harness(successor) == "claude-native"
+        if model_source in {"harness-change", "automatic-copy"}:
+            source = case.store.get_conversation(case.source)
+            assert successor.agent_id == source.agent_id
+            assert successor.harness_override == source.harness_override
+            assert (
+                resolve_session_harness(
+                    successor,
+                    agent_store=case.app.state.factory.agent_store,
+                    agent_cache=case.app.state.factory.agent_cache,
+                )
+                == "claude-native"
+            )
+
+
+@pytest.mark.parametrize("change", ["approval", "role-model"])
+async def test_restart_rechecks_launch_after_claim(restart_case, change: str) -> None:
+    from omnigent.factory.identity_sessions import _identity_lifecycle_lock
+    from omnigent.host.frames import HostStopRunnerFrame
+
+    async with restart_case(model="example-model-b") as case:
+        agents = case.app.state.agent_store
+        source = case.store.get_conversation(case.source)
+        lifecycle = _identity_lifecycle_lock(case.project, case.role)
+        async with lifecycle.start():
+            replacing = asyncio.create_task(case.replace())
+            await poll_until_async(lifecycle._exclusive.locked, timeout_s=5, interval_s=0.01)
+            if change == "approval":
+                unsafe_bundle = agents.get(SDK_BYPASS_AGENT_ID).bundle_location
+                agents.update(source.agent_id, unsafe_bundle)
+            else:
+                identity = case.app.state.factory.identities.get_identity(case.project, case.role)
+                response = await case.client.patch(
+                    f"/v1/projects/{case.project}/identities/{case.role}",
+                    json={
+                        "session_overrides": {
+                            **identity.session_overrides,
+                            "model": "example-model-c",
+                        }
+                    },
+                    headers=HEADERS,
+                )
+                assert response.status_code == 200, response.text
+        failed, result = await replacing
+        if change == "approval":
+            assert failed and "skipping approval" in result, result
+            assert not any(isinstance(frame, HostStopRunnerFrame) for frame in case.host_frames)
+            assert case.store.get_conversation(case.source).live_status == "running"
+            assert case.ids() == case.before
+        else:
+            assert not failed, result
+            successor = case.store.get_conversation(result["session_id"])
+            assert successor.model_override == "example-model-c"
+
+
+async def test_restart_preserves_source_on_named_acp_agent_reassignment(
+    restart_case, monkeypatch: pytest.MonkeyPatch, tmp_path, db_uri: str
+) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.models.model_catalog import validate_acp_model
+    from tests._helpers.providers import isolate_provider_resolution
+
+    config_home = isolate_provider_resolution(monkeypatch, tmp_path / "providers")
+    providers = {
+        name: {
+            "kind": "gateway",
+            "openai": {
+                "base_url": "https://gateway.example.com/v1",
+                "api_key": "example-key",
+                "models": {
+                    "default": f"example-{name}-model",
+                    "alternate": f"example-{name}-alternate",
+                },
+            },
+        }
+        for name in ("first", "second")
+    }
+    (config_home / "config.yaml").write_text(json.dumps({"providers": providers}))
+    first_agent_id = uuid.uuid4().hex
+    second_agent_id = uuid.uuid4().hex
+    for agent_id, name in ((first_agent_id, "first"), (second_agent_id, "second")):
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            agent_id,
+            (
+                f"{name}-agent",
+                f"harness: acp:{name}\n  auth:\n    type: provider\n    name: {name}",
+            ),
+        )
+    async with restart_case(model="example-first-model", agent_id=first_agent_id) as case:
+        source = case.store.get_conversation(case.source)
+        assert source.harness_override is None
+        factory = case.app.state.factory
+        for agent_id, name in ((source.agent_id, "first"), (second_agent_id, "second")):
+            agent = factory.agent_store.get(agent_id)
+            spec = factory.agent_cache.load_spec(agent.id, agent.bundle_location)
+            assert spec.executor.config["harness"] == f"acp:{name}"
+            validate_acp_model(spec, f"example-{name}-model")
+            if name == "first":
+                with pytest.raises(OmnigentError, match="configured model list"):
+                    validate_acp_model(spec, "example-second-model")
+        identity = factory.identities.get_identity(case.project, case.role)
+        factory.identities.update_identity(
+            case.project,
+            case.role,
+            actor_user_id=ALICE,
+            agent_id=second_agent_id,
+            session_overrides={**identity.session_overrides, "model": "example-second-model"},
+        )
+        source_reads: list[str] = []
+        source_agent_key = uuid.UUID(source.agent_id).bytes
+        stopped = False
+
+        def record_source_read(_connection, _cursor, statement, parameters, *_args):
+            if not stopped and "FROM agents" in statement and source_agent_key in parameters:
+                source_reads.append(statement)
+
+        stop_session = case.app.state.role_session_stop
+
+        async def record_stop(*args: Any, **kwargs: Any) -> Any:
+            nonlocal stopped
+            stopped = True
+            return await stop_session(*args, **kwargs)
+
+        monkeypatch.setattr(case.app.state, "role_session_stop", record_stop)
+        engine = get_or_create_engine(db_uri)
+        sa.event.listen(engine, "before_cursor_execute", record_source_read)
+        try:
+            failed, result = await case.replace()
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", record_source_read)
+        assert not failed, result
+        successor = case.store.get_conversation(result["session_id"])
+        assert (successor.agent_id, successor.harness_override, successor.model_override) == (
+            source.agent_id,
+            source.harness_override,
+            source.model_override,
+        )
+        assert stopped
+        print(f"Reassigned role: {len(source_reads)} source-agent reads before Stop")
+        assert len(source_reads) == 1, source_reads
 
 
 def _configure_managed_project(case: Any, db_uri: str) -> FakeSandboxLauncher:
@@ -1505,7 +2335,7 @@ def _configure_managed_project(case: Any, db_uri: str) -> FakeSandboxLauncher:
     return fake
 
 
-@pytest.mark.parametrize("state", ["pending", "failed"])
+@pytest.mark.parametrize("state", ["pending", "failed", "inflight-only", "startup-only"])
 async def test_restart_before_managed_role_binds(
     restart_case, db_uri: str, monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
@@ -1567,7 +2397,14 @@ async def test_restart_before_managed_role_binds(
                     await asyncio.wait_for(launches[1], timeout=5)
                     next_launch.clear()
             labels = case.store.get_conversation(source).labels
-            assert labels[STARTUP_LABEL] == state
+            assert labels[STARTUP_LABEL] == ("failed" if state == "failed" else "pending")
+            if state == "inflight-only":
+                case.store.delete_label(source, STARTUP_LABEL)
+            elif state == "startup-only":
+                # A different replica has the persisted startup label but no local launch.
+                monkeypatch.setattr(
+                    case.app.state, "managed_launches", managed_hosts.ManagedLaunchTracker()
+                )
             assert not launches[0].done()
             failed, result = await asyncio.wait_for(
                 _call(
@@ -1606,6 +2443,7 @@ async def test_restart_before_managed_role_binds(
             assert old.labels[STARTUP_LABEL] == "failed"
             assert old.labels[STARTUP_SETTLED_BY_LABEL] == labels[STARTUP_SETTLED_BY_LABEL]
         else:
+            # Archiving the replaced session withdraws its startup unless it failed.
             assert old.labels[STARTUP_LABEL] == STARTUP_WITHDRAWN
 
 
@@ -1928,7 +2766,9 @@ async def test_restart_reports_failure_without_partial_successor(
 
 
 @pytest.mark.parametrize("binding", ["bound", "unbound"])
-async def test_cancelled_restart_finishes_once(restart_case, db_uri: str, binding: str) -> None:
+async def test_cancelled_restart_finishes_once(
+    restart_case, db_uri: str, binding: str, caplog: pytest.LogCaptureFixture
+) -> None:
     """A cancelled caller cannot abandon replacement or make a stale retry replace it again."""
     import threading
 
@@ -1940,6 +2780,8 @@ async def test_cancelled_restart_finishes_once(restart_case, db_uri: str, bindin
 
     async with restart_case() as case:
         before = routes_core._unattended_work.copy()
+        caplog.set_level("INFO")
+        caplog.clear()
         fake = None
         if binding == "unbound":
             fake = _configure_managed_project(case, db_uri)
@@ -1984,6 +2826,12 @@ async def test_cancelled_restart_finishes_once(restart_case, db_uri: str, bindin
             case.project, case.role
         ).active_session_id
         assert case.ids() - case.before == {active} and active != case.source
+        # The restart outlives its cancelled caller and reports its replacement once.
+        assert [
+            (record.event_name, record.session_id)
+            for record in caplog.records
+            if getattr(record, "event_name", "").startswith("factory_role_session_")
+        ] == [("factory_role_session_started", active)]
         if fake is not None:
             launch = case.app.state.managed_launches.get(active)
             if launch is not None:
@@ -2450,3 +3298,62 @@ async def test_clients_cant_set_or_clear_a_sessions_cap(
         )
         assert created.status_code == 201, created.text
         assert _cap_label(db_uri, created.json()["id"]) is None
+
+
+async def test_priority_tools_round_trip_and_order(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """Guard MCP validation and priority retention through compact write receipts and reads."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project)
+    rows = []
+    for fields in ({}, {"priority": 1}, {"priority": 4}, {"priority": 0}):
+        failed, receipt = await _call(client, agent, "ticket_create", title="Queue", **fields)
+        assert not failed, receipt
+        failed, row = await _call(client, agent, "ticket_get", ticket_id=receipt["id"])
+        assert not failed and row["priority"] == fields.get("priority", 0), row
+        rows.append(row)
+    ticket_id = rows[1]["id"]
+    for fields, expected in (
+        ({"title": "Renamed"}, 1),
+        ({"priority": 2}, 2),
+        ({"priority": 0}, 0),
+    ):
+        failed, result = await _call(client, agent, "ticket_update", ticket_id=ticket_id, **fields)
+        assert not failed, result
+        failed, row = await _call(client, agent, "ticket_get", ticket_id=ticket_id)
+        assert not failed and row["priority"] == expected, row
+    for invalid in (-1, 5):
+        for tool, fields in (
+            ("ticket_create", {"title": "Invalid"}),
+            ("ticket_update", {"ticket_id": ticket_id}),
+        ):
+            failed, error = await _call(client, agent, tool, priority=invalid, **fields)
+            assert failed and error.startswith("Invalid arguments"), error
+    failed, error = await _call(client, agent, "ticket_list", order="priority")
+    assert failed and "stage_id" in error, error
+    failed, error = await _call(
+        client, agent, "ticket_list", stage_id=rows[0]["stage_id"], order="priority", owner=""
+    )
+    assert failed, error
+    failed, page = await _call(
+        client, agent, "ticket_list", order="priority", stage_id=rows[0]["stage_id"], limit=2
+    )
+    assert not failed and [row["priority"] for row in page["data"]] == [4, 0], page
+    cursor = page["next_cursor"]
+    failed, page = await _call(
+        client,
+        agent,
+        "ticket_list",
+        order="priority",
+        stage_id=rows[0]["stage_id"],
+        limit=2,
+        after=cursor,
+    )
+    assert not failed and [row["priority"] for row in page["data"]] == [0, 0], page
+    assert page["next_cursor"] is None
+    failed, error = await _call(client, agent, "ticket_list", after=cursor)
+    assert failed and "cursor" in error, error

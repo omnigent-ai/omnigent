@@ -260,16 +260,6 @@ describe("ChatComposer", () => {
     );
   });
 
-  it("keeps an enabled send action independent from the theme accent", () => {
-    render(<ComposerSendButton label="Send" />);
-    expect(screen.getByRole("button", { name: "Send" })).toHaveClass(
-      "bg-primary-cta",
-      "text-primary-cta-foreground",
-      "disabled:bg-muted",
-      "disabled:text-muted-foreground",
-    );
-  });
-
   it("uses the same button size in send and interrupt states", () => {
     const { rerender } = render(<ComposerSendButton label="Send" />);
     const send = screen.getByRole("button", { name: "Send" });

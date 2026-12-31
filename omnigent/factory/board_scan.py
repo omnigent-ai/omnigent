@@ -21,9 +21,16 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
+from omnigent.debug_logging import debug_event
 from omnigent.entities import Conversation, Project
+from omnigent.factory.asks import Ask, is_merge_ask_for
 from omnigent.factory.assignees import Roles, project_roles
-from omnigent.factory.background import OwnedProjects, ResolveProjects, background_scope
+from omnigent.factory.background import (
+    OwnedProjects,
+    ResolveProjects,
+    background_scope,
+    project_owner_scope,
+)
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages
@@ -77,6 +84,31 @@ def reminder_id(
     return uuid.uuid5(
         uuid.NAMESPACE_URL, f"board-{kind}-v1:{workspace}:{project}:{ticket}:{generation}"
     ).hex
+
+
+def _log_merged(project_id: str, ticket_id: str, url: str, merged_at: object) -> None:
+    """Log a merge once, when its reminder's fixed id first saves, keyed like KPIs' PRs."""
+    try:
+        # Imported here so loading the server doesn't load the beta package.
+        from omnigent.factory.beta.pr_metrics import pr_key
+
+        key = pr_key(url)
+    except (ImportError, ValueError) as exc:
+        # Telemetry never stops the scan's remaining reminders; the error type keeps the URL out.
+        _logger.warning(
+            "Board scan couldn't key a merged PR for telemetry: %s", type(exc).__name__
+        )
+        return
+    _logger.info(
+        "Factory ticket PR merged",
+        extra=debug_event(
+            "factory_pr_merged",
+            project_id=project_id,
+            ticket_id=ticket_id,
+            pr_key=key,
+            merged_at=merged_at,
+        ),
+    )
 
 
 async def _public_credential(_user_id: str | None) -> tuple[str, str | None]:
@@ -233,7 +265,7 @@ class BoardScan:
     def __init__(
         self,
         runtime: FactoryRuntime,
-        owner_scope: Callable[[str | None], AbstractContextManager[object]],
+        owner_scope: Callable[[str | None], AbstractContextManager[object]] | None,
         digest_writes: Callable[[], bool],
         router: Callable[[Project], Conversation | None],
         *,
@@ -362,11 +394,16 @@ class BoardScan:
                         project_id,
                         type(exc).__name__,
                         exc_info=self._delivery is None,
+                        extra=debug_event("factory_stall_scan_deferred", project_id=project_id),
                     )
             if len(keys) <= 4:
                 self._project_after = None
         except (SQLAlchemyError, ValueError, EnvelopeCipherUnavailableError):
-            _logger.warning("Board stall scan unavailable", exc_info=True)
+            _logger.warning(
+                "Board stall scan unavailable",
+                exc_info=True,
+                extra=debug_event("factory_stall_scan_unavailable"),
+            )
 
     async def _project(
         self, workspace: int, project_id: str, deadline: float, budget: _ReminderBudget
@@ -376,7 +413,8 @@ class BoardScan:
             self._cycles.pop((workspace, project_id), None)
             self._finished_after.pop((workspace, project_id), None)
             return
-        scope = await asyncio.to_thread(self._owner_scope, project.user_id)
+        # The owner hook if supplied, else the owner's tickets-store generation, as the outbox.
+        scope = await project_owner_scope(self._runtime, project, self._owner_scope)
         with scope:
             if not await asyncio.to_thread(self._runtime.project_active, project):
                 return
@@ -871,6 +909,7 @@ class BoardScan:
         now = self._monotonic()
         pending: dict[str, list[Ticket]] = {}
         reused: dict[str, list[Ticket]] = {}
+        ticket_links: dict[str, list[str]] = {}
 
         def read_at(url: str) -> float:
             return self._merge_read.get((credential, url), (float("-inf"), None))[0]
@@ -892,10 +931,16 @@ class BoardScan:
             except EnvelopeDecodeError:
                 _logger.warning("Board scan skipped unreadable links on T-%s", ticket.number)
                 continue
+            urls = [
+                url
+                for url, _ in linked_pull_requests(
+                    ((event.position, event.payload) for event in outputs), 20
+                )
+            ]
+            # A full output page cannot establish a bare number's repository.
+            ticket_links[ticket.id] = urls if len(outputs) < 20 else []
             due = []
-            for url, _ in linked_pull_requests(
-                ((event.position, event.payload) for event in outputs), 20
-            ):
+            for url in urls:
                 if (
                     not github_pr_status.is_github_pull_request(url)
                     or github_pr_status.is_settled(url)
@@ -989,8 +1034,13 @@ class BoardScan:
                     "still open on the ticket. This reminder doesn't move or accept the ticket.",
                     recipient=target,
                     remote=self._delivery is not None,
+                    clear_ask=lambda event, url=url, ticket_id=ticket.id: is_merge_ask_for(
+                        Ask.from_event(event), url, linked_urls=ticket_links[ticket_id]
+                    ),
                 )
                 budget.remaining -= 1
+                if saved:
+                    _log_merged(project.id, ticket.id, url, status.get("merged_at"))
                 if (
                     saved
                     and links[ticket.id] > 1

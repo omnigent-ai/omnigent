@@ -30,7 +30,7 @@ import unicodedata
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 from urllib.parse import unquote
 
 from sqlalchemy.orm import Session
@@ -91,6 +91,7 @@ from omnigent.factory.signoffs import (
     RISK_LABEL,
     SIGN_OFFS,
     given_sign_offs,
+    label_values,
     pending_sign_offs,
 )
 from omnigent.factory.stages import (
@@ -104,8 +105,10 @@ from omnigent.factory.stages import (
 from omnigent.factory.ticket_outputs import (
     OUTPUT_EVENT,
     OUTPUT_URL_MAX_CHARS,
+    PULL_REQUEST_OUTPUT,
     linked_pull_requests,
     output_events,
+    pull_request_url,
 )
 from omnigent.factory.ticket_store import (
     EVENT_PAGE_MAX,
@@ -132,7 +135,7 @@ from omnigent.factory.ticket_store import (
     ticket_cursor,
     ticket_filter,
 )
-from omnigent.factory.work_rules import project_work_rules
+from omnigent.factory.work_rules import InvalidWorkRules, WorkRules, project_work_rules
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
 logger = logging.getLogger(__name__)
@@ -547,6 +550,7 @@ def ticket_view(ticket: Ticket, roles: Roles) -> dict[str, Any]:
         "title": ticket.title,
         "description": ticket.description,
         "stage_id": ticket.stage_id,
+        "priority": ticket.priority,
         "labels": shown_labels(ticket.labels, roles),
         "related_ids": list(ticket.related_ids),
         "latest_update": ticket.latest_update,
@@ -692,6 +696,8 @@ def _with_ask(
     caller: FactoryCaller,
     ticket: Ticket,
     raised: TicketEvent | None = None,
+    *,
+    previous_stage_id: str | None = None,
 ) -> dict[str, Any]:
     """*ticket* with its open ask, why, who it's routed to and its question, and when it
     finished (see :func:`completed_at`).
@@ -706,12 +712,14 @@ def _with_ask(
             ticket.labels,
             latest,
             requested_by=ticket.requested_by,
+            stage_id=ticket.stage_id,
+            previous_stage_id=previous_stage_id,
             owner=caller.project.user_id,
             settings=factory_settings(caller.project.config),
         )
     return {
         **_shown(factory, caller.project, ticket),
-        "ask": ask.view() if ask is not None else None,
+        "ask": ask.view(owner=caller.project.user_id) if ask is not None else None,
         "completed_at": completed_at(factory, ticket, _stages(caller.project)),
     }
 
@@ -822,9 +830,12 @@ def _settle(
     before: Sequence[Mapping[str, Any]],
     after: list[dict[str, str]],
     requested_by: str | None,
+    stage_id: str,
+    previous_stage_id: str | None = None,
     latest_ask: TicketEvent | None,
     comment: str | None,
     explicit: bool,
+    choice_question: bool = False,
     original_comment: str | None = None,
     original_labels: Sequence[Mapping[str, Any]] | None = None,
     filing: bool = False,
@@ -845,7 +856,13 @@ def _settle(
     )
     settings = factory_settings(caller.project.config)
     current = open_ask(
-        before, latest_ask, requested_by=requested_by, owner=owner, settings=settings
+        before,
+        latest_ask,
+        requested_by=requested_by,
+        owner=owner,
+        stage_id=stage_id,
+        previous_stage_id=previous_stage_id,
+        settings=settings,
     )
     routing_labels = original_labels if original_labels is not None else after
     # Raw secret equality is not stored, so resubmitting a redacted question refreshes routing.
@@ -860,7 +877,10 @@ def _settle(
             question=routing_question
             if routing_question is not None
             else needs_human(routing_labels),
+            choice_question=choice_question,
             roles=reads.role_names,
+            stage_id=stage_id,
+            previous_stage_id=previous_stage_id,
             settings=settings,
         )
         stored_question = comment if comment is not None else needs_human(after)
@@ -882,12 +902,31 @@ def _settle(
     acted = current is not None and answers(caller, current)
     if explicit or not acted:
         return _Settled(after, previous=current, acted=acted)
-    signed = [key for key in given if key in GATE_LABELS]
+    signed = [
+        key
+        for key in given
+        if key in GATE_LABELS or (key == APPROVED_LABEL and current.reason == APPROVED_LABEL)
+    ]
     if comment is not None:
         cleared_by = "comment"
-    elif signed and not pending_sign_offs(
-        after, requested_by=requested_by, owner=owner, settings=settings
-    ):
+    elif signed:
+        owed = set(
+            pending_sign_offs(
+                after,
+                requested_by=requested_by,
+                owner=owner,
+                stage_id=stage_id,
+                previous_stage_id=previous_stage_id,
+                agent_ask=current.asker is None,
+                settings=settings,
+            )
+        )
+        if current.reason != APPROVED_LABEL:
+            owed.discard(APPROVED_LABEL)
+        if current.reason in SIGN_OFFS and current.reason not in label_values(after):
+            owed.add(current.reason)
+        if owed:
+            return _Settled(after, previous=current, acted=True)
         cleared_by = signed[-1]
     else:
         return _Settled(after, previous=current, acted=True)
@@ -938,6 +977,7 @@ def create_ticket(
     title: str,
     description: str = "",
     stage_id: str | None = None,
+    priority: int = 0,
     labels: Sequence[Mapping[str, Any]] = (),
     related_ids: Sequence[str] = (),
     external_ref: str | None = None,
@@ -962,6 +1002,13 @@ def create_ticket(
                     "The external link cannot be stored because it matched the secret scan"
                 )
         linked.append((OUTPUT_EVENT, {"type": "link", "url": url}))
+        try:
+            pull_request_url(url)
+        except OmnigentError:
+            pass
+        else:
+            # A pull request also lists among the ticket's pull requests, as a linked output does.
+            linked.extend(_outputs(caller, [{"type": PULL_REQUEST_OUTPUT, "url": url}]))
     found: list[dict[str, Any]] = []
     title = _scanned(
         caller, "title", _text(title, "title", TITLE_MAX_CHARS), TITLE_MAX_CHARS, found
@@ -972,6 +1019,8 @@ def create_ticket(
     validated_labels = _labels(factory, caller.project, labels)
     stored = _scanned_labels(caller, validated_labels, found)
     created: dict[str, Any] = {"title": title, "description": description, "labels": stored}
+    if priority:
+        created["priority"] = priority
     if found:
         created["redacted"] = found
     related = _related(None, related_ids)
@@ -999,6 +1048,7 @@ def create_ticket(
             after=stored,
             filing=True,
             requested_by=requester,
+            stage_id=stage_id or _stages(current.project).initial.id,
             latest_ask=None,
             comment=None,
             explicit=True,
@@ -1053,6 +1103,7 @@ def create_ticket(
             caller.project.id,
             title=title,
             description=description,
+            priority=priority,
             choose_stage=choose,
             check_project=check_project
             if source_id is not None or any(label["key"] in SIGN_OFFS for label in stored)
@@ -1072,9 +1123,42 @@ def create_ticket(
         project_id=caller.project.id,
         user_id=None if caller.source_session_id else caller.user_id,
         session_id=caller.source_session_id,
+        author=caller.author_kind,
         subject_id=ticket.id,
     )
+    for event in recorded:
+        if event.kind == ASK_EVENT:
+            name, properties = "ticket.asked", {"reason": event.payload["reason"]}
+        elif event.kind == "comment":
+            name, properties = "ticket.commented", {"audience": event.payload["audience"]}
+        else:
+            continue
+        factory.queue_usage(
+            name,
+            project_id=caller.project.id,
+            user_id=None if caller.source_session_id else caller.user_id,
+            session_id=caller.source_session_id,
+            author=caller.author_kind,
+            subject_id=ticket.id,
+            props=properties,
+        )
     return _with_ask(factory, current, ticket)
+
+
+def _outcome_change(events: Sequence[TicketEvent]) -> str | None:
+    """The outcome a stage move gave the ticket, ``reopened`` if it left its end stage, or
+    ``None`` if its outcome didn't change, as when it moves between two done stages."""
+    move = next((e.payload for e in events if e.kind == "updated" and "stage" in e.payload), None)
+    if move is None:
+        return None
+    before = move.get("previous_stage", {}).get("outcome")
+    after = move["stage"].get("outcome")
+    return None if after == before else after or "reopened"
+
+
+def _check_position(ticket: Ticket, expected: int | None) -> None:
+    if expected is not None and ticket.next_event_position - 1 != expected:
+        raise OmnigentError("Ticket changed; reload before writing", code=ErrorCode.CONFLICT)
 
 
 def update_ticket(
@@ -1085,6 +1169,8 @@ def update_ticket(
     title: str | None = None,
     description: str | None = None,
     stage_id: str | None = None,
+    priority: int | None = None,
+    expected_last_position: int | None = None,
     add_labels: Sequence[Mapping[str, Any]] = (),
     remove_labels: Sequence[str] = (),
     related_ids: Sequence[str] | None = None,
@@ -1144,8 +1230,11 @@ def update_ticket(
     )
     comment = _text(comment, "comment", COMMENT_MAX_CHARS) if comment is not None else None
     posted = _comment(caller, comment, audience or default, final) if comment is not None else None
-    requested = (new_title, new_description, stage_id, related, posted)
-    if all(value is None for value in requested) and not (added or removed or linked or options):
+    requested = (new_title, new_description, stage_id, priority, related, posted)
+    no_changes = all(value is None for value in requested) and not (
+        added or removed or linked or options
+    )
+    if no_changes and expected_last_position is None:
         return get_ticket(factory, caller, ticket_key)
     reads = _reads(factory, caller, added, removed)
     current, current_reads = caller, reads
@@ -1168,6 +1257,9 @@ def update_ticket(
     )
 
     def edit(project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
+        _check_position(ticket, expected_last_position)
+        if no_changes:
+            return TicketChange()
         stages = _stages(project) if project is not None else None
         previous = stages.get(ticket.stage_id) if stages is not None else None
         target = _stage(stages, stage_id) if stages is not None and stage_id is not None else None
@@ -1180,9 +1272,12 @@ def update_ticket(
             before=ticket.labels,
             after=labels_after(ticket.labels, added, sorted(removed)),
             requested_by=ticket.requested_by,
+            stage_id=moved_to.id if moved_to else ticket.stage_id,
+            previous_stage_id=ticket.stage_id if moved_to else None,
             latest_ask=latest,
             comment=posted["text"] if posted is not None else None,
             explicit=explicit,
+            choice_question=bool(options),
             original_comment=comment,
             original_labels=labels_after(ticket.labels, validated_labels, sorted(removed)),
         )
@@ -1215,6 +1310,8 @@ def update_ticket(
             )
             if value is not None and value != previous_value
         }
+        if priority is not None and priority != ticket.priority:
+            changes["priority"] = {"before": ticket.priority, "after": priority}
         payload: dict[str, Any] = {"changes": changes}
         if settled.cleared_by is not None:
             payload["cleared_by"] = settled.cleared_by
@@ -1233,6 +1330,7 @@ def update_ticket(
         return TicketChange(
             title=new_title,
             description=new_description,
+            priority=priority,
             stage_id=changes.get("stage_id"),
             labels=labels,
             related_ids=related,
@@ -1257,9 +1355,56 @@ def update_ticket(
     if written is None:
         raise _ticket_not_found()
     ticket, events = written
+    if no_changes:
+        return _with_ask(factory, caller, ticket)
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
     factory.ticket_events_written(ticket, events)
-    return _with_ask(factory, current, ticket, asked)
+    if any(event.kind == "updated" for event in events):
+        changes = {
+            {"stage_id": "stage", "related_ids": "related"}.get(field, field)
+            for event in events
+            if event.kind == "updated"
+            for field in event.payload.get("changes", {})
+        }
+        factory.queue_usage(
+            "ticket.updated",
+            project_id=caller.project.id,
+            user_id=None if caller.source_session_id else caller.user_id,
+            session_id=caller.source_session_id,
+            author=caller.author_kind,
+            subject_id=ticket.id,
+            props={"changes": sorted(changes), "outcome": _outcome_change(events)},
+        )
+    commented = next((event for event in events if event.kind == "comment"), None)
+    if commented is not None:
+        factory.queue_usage(
+            "ticket.commented",
+            project_id=caller.project.id,
+            user_id=None if caller.source_session_id else caller.user_id,
+            session_id=caller.source_session_id,
+            author=caller.author_kind,
+            subject_id=ticket.id,
+            props={"audience": commented.payload["audience"]},
+        )
+    if asked is not None:
+        factory.queue_usage(
+            "ticket.asked",
+            project_id=caller.project.id,
+            user_id=None if caller.source_session_id else caller.user_id,
+            session_id=caller.source_session_id,
+            author=caller.author_kind,
+            subject_id=ticket.id,
+            props={"reason": asked.payload["reason"]},
+        )
+    previous_stage_id = next(
+        (
+            event.payload["previous_stage"]["id"]
+            for event in events
+            if event.kind == "updated" and "previous_stage" in event.payload
+        ),
+        None,
+    )
+    return _with_ask(factory, current, ticket, asked, previous_stage_id=previous_stage_id)
 
 
 def comment_on_ticket(
@@ -1271,6 +1416,7 @@ def comment_on_ticket(
     audience: str | None = None,
     final: bool = False,
     outputs: Sequence[Mapping[str, Any]] = (),
+    expected_last_position: int | None = None,
 ) -> dict[str, Any]:
     """Comment on a ticket (Editor), adding any *outputs* it reports; *final* posts its
     final update for the human.
@@ -1285,6 +1431,7 @@ def comment_on_ticket(
     posted = _comment(caller, text, audience or default, final)
 
     def edit(project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
+        _check_position(ticket, expected_last_position)
         if final:
             _require_complete(_stages(project).get(ticket.stage_id))
         settled = _settle(
@@ -1293,6 +1440,7 @@ def comment_on_ticket(
             before=ticket.labels,
             after=[dict(label) for label in ticket.labels],
             requested_by=ticket.requested_by,
+            stage_id=ticket.stage_id,
             latest_ask=latest,
             comment=posted["text"],
             explicit=False,
@@ -1330,6 +1478,15 @@ def comment_on_ticket(
     ticket, events = written
     [event] = [event for event in events if event.kind == "comment"]
     factory.ticket_events_written(ticket, events)
+    factory.queue_usage(
+        "ticket.commented",
+        project_id=caller.project.id,
+        user_id=None if caller.source_session_id else caller.user_id,
+        session_id=caller.source_session_id,
+        author=caller.author_kind,
+        subject_id=ticket.id,
+        props={"audience": event.payload["audience"]},
+    )
     return {
         "ticket": _with_ask(factory, caller, ticket),
         "comment": _event_views(factory, caller, ticket, [event])[0],
@@ -1647,6 +1804,20 @@ def final_result(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str)
     return {**response, "state": "absent"}
 
 
+def get_ticket_url(
+    factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str
+) -> dict[str, Any]:
+    """Return authorized coordinates; only the connected client can supply a browser base."""
+    require_level(caller, LEVEL_READ)
+    ticket = _found(factory, caller, ticket_id)
+    return {
+        "ticket_url": None,
+        "workspace_id": current_workspace_id(),
+        "project_id": caller.project.id,
+        "number": ticket.number,
+    }
+
+
 def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> dict[str, Any]:
     """A ticket, with its open ask and when it finished (see :func:`completed_at`)."""
     require_level(caller, LEVEL_READ)
@@ -1664,6 +1835,7 @@ def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -
             ticket.labels,
             latest,
             requested_by=ticket.requested_by,
+            stage_id=ticket.stage_id,
             owner=caller.project.user_id,
             settings=factory_settings(caller.project.config),
         )
@@ -1672,7 +1844,7 @@ def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -
     )
     return {
         **ticket_view(ticket, _view_roles(caller.project, names, [ticket.labels])),
-        "ask": ask.view() if ask is not None else None,
+        "ask": ask.view(owner=caller.project.user_id) if ask is not None else None,
         "completed_at": completed_at(factory, ticket, _stages(caller.project)),
     }
 
@@ -1841,18 +2013,25 @@ def _board_hit(
     caller: FactoryCaller,
     selected: _BoardFilter,
     asks: dict[str, TicketEvent],
+    settings: Mapping[str, Any],
+    rules: WorkRules | InvalidWorkRules | None = None,
 ) -> dict[str, str] | None:
     if selected.needs is not None:
         ask = open_ask(
             ticket.labels,
             asks.get(ticket.id),
             requested_by=ticket.requested_by,
+            stage_id=ticket.stage_id,
             owner=caller.project.user_id,
+            settings=settings,
+            rules=rules,
         )
         if ask is None:
             return None
         if selected.needs == "you" and (
-            caller.user_id not in ask.responders or caller.user_id == ask.asker
+            not answers(caller, ask)
+            if ask.reason == APPROVED_LABEL
+            else caller.user_id not in ask.responders or caller.user_id == ask.asker
         ):
             return None
     return _query_match(ticket, list(selected.terms), selected.number) if selected.terms else {}
@@ -1876,6 +2055,8 @@ def _board_scan(
     Charge prefetched rows and the store's lookahead against the shared budget,
     including rows after a match cap. Sparse pages can be empty with a cursor.
     """
+    settings = factory_settings(caller.project.config) if selected.needs is not None else {}
+    rules: WorkRules | InvalidWorkRules | None = None
     found: list[tuple[Ticket, dict[str, str]]] = []
     cursor, more = after, True
     while budget[0] > 1 and more:
@@ -1907,7 +2088,14 @@ def _board_scan(
                 continue
             if skip_number is not None and ticket.number == skip_number:
                 continue
-            hit = _board_hit(ticket, caller, selected, asks)
+            if (
+                rules is None
+                and selected.needs is not None
+                and ticket.id not in asks
+                and needs_human(ticket.labels) is not None
+            ):
+                rules = project_work_rules(settings)
+            hit = _board_hit(ticket, caller, selected, asks, settings, rules)
             if hit is not None:
                 found.append((ticket, hit))
                 if len(found) == limit:
@@ -1939,7 +2127,8 @@ def _named_board_hit(
             if selected.needs == "you"
             else {}
         )
-    hit = _board_hit(ticket, caller, selected, asks)
+    settings = factory_settings(caller.project.config) if selected.needs is not None else {}
+    hit = _board_hit(ticket, caller, selected, asks, settings)
     return (ticket, hit) if hit is not None else None
 
 
@@ -2055,6 +2244,7 @@ def list_tickets(
     caller: FactoryCaller,
     *,
     stage_id: str | None = None,
+    order: Literal["newest", "priority"] = "newest",
     owner: OwnerSelection = None,
     kind: str | None = None,
     after: str | None = None,
@@ -2064,6 +2254,10 @@ def list_tickets(
 ) -> dict[str, Any]:
     """One page of the project's tickets, newest first, optionally in one stage and
     either finished since *completed_since* or narrowed by owner or kind.
+
+    With ``order="priority"``, a stage is required and other filters are refused.
+    Levels 1 through 4 precede 0, newest first within each level. Its cursor cannot
+    resume a newest-first listing, or vice versa.
 
     With *completed_since*, only tickets that finished at or after it (see
     :func:`completed_at`), each with its ``completed_at``, still newest filed first. A
@@ -2083,6 +2277,16 @@ def list_tickets(
         ``CONFLICT`` where this database can't compare owner ids exactly.
     """
     require_level(caller, LEVEL_READ)
+    if order not in ("newest", "priority"):
+        raise _invalid("Choose newest or priority order")
+    if order == "priority" and (
+        stage_id is None
+        or owner is not None
+        or kind is not None
+        or needs is not None
+        or completed_since is not None
+    ):
+        raise _invalid("priority order requires stage_id and cannot combine with other filters")
     selected = _board_filter(caller, needs)
     if completed_since is not None:
         if selected.active:
@@ -2117,6 +2321,7 @@ def list_tickets(
     with _store_errors():
         query: dict[str, Any] = {
             "stage_id": stage_id,
+            "order": order,
             "owner": owner,
             "kind": kind,
             "stage_ids": stage_ids,

@@ -56,6 +56,8 @@ class ActorContext(TypedDict, total=False):
 
     run_as: str
     client_id: str
+    # The server-recorded maximum authority of this input.
+    level_cap: str
 
 
 class UsageContext(TypedDict, total=False):
@@ -245,6 +247,7 @@ class EventContext(TypedDict, total=False):
     path_pass: bool
     guarded_task_change: bool
     claude_sdk_preapproved: bool
+    active_watch_count: int
 
 
 class PolicyEvent(TypedDict, total=False):
