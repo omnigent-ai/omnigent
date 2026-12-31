@@ -583,6 +583,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    TIMER_WAKE_FAILURE_LABEL_PREFIX,
     CleanupArchivedLaunchError,
     ConversationNotFoundError,
     NameAlreadyExistsError,
@@ -1648,6 +1649,7 @@ _VIEWER_FILTERED_LABEL_KEYS = frozenset(
 _VIEWER_FILTERED_LABEL_PREFIXES = (
     FAMILY_PIN_LABEL_PREFIX,
     LOOP_TIMER_LABEL_PREFIX,  # Server-owned and per user; clients must not copy these.
+    TIMER_WAKE_FAILURE_LABEL_PREFIX,
     PROFILE_LABEL_PREFIX,
     f"{PINNED_LABEL_KEY}.",
     f"{MUTED_LABEL_KEY}.",
@@ -5132,7 +5134,7 @@ async def _persist_external_conversation_item_unlocked(
                 _logger,
                 "native_input_settled",
                 session_id=session_id,
-                attributes=pending_inputs.delivery_attributes(skipped),
+                attributes=pending_inputs.missing_native_record_attributes(skipped),
                 outcome="skipped_without_native_record",
                 item_id=persisted_user.id,
                 error_item_id=persisted_error.id,
@@ -8131,6 +8133,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     app_state: Any,
     conversation_store: ConversationStore,
     request: Any = None,
+    keyed_wake: bool | None = None,
     request_driven: bool | None = None,
     unattended: bool = False,
     launch_wait_s: float | None = None,
@@ -8162,6 +8165,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     :param app_state: ``request.app.state`` — supplies stores and registries.
     :param conversation_store: Store holding the session row.
     :param request: The client request that triggered the wake, or ``None``.
+    :param keyed_wake: Route by the host's own id; ``None`` decides from labels and request.
     :param request_driven: Whether a client request started this wake, when a caller
         already decided it; see :func:`_maybe_relaunch_managed_sandbox`.
     :param unattended: Whether no user is waiting on the wake; see
@@ -8273,11 +8277,12 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
 
     if expected_host_id is not None:
         await _check_wake_host_binding(session_id, conversation_store, expected_host_id)
-    if host_registry is not None:
-        host_registry.deregister(conv.host_id)
-    if tunnel_registry is not None and conv.runner_id is not None:
+    # A reconnect during the awaits must keep its new tunnel.
+    if host_registry is not None and host_conn is not None:
+        host_registry.deregister(conv.host_id, conn=host_conn)
+    if tunnel_registry is not None and conv.runner_id is not None and runner_session is not None:
         # A stale tunnel is torn down, not handed to another replica.
-        tunnel_registry.deregister(conv.runner_id, retire=False)
+        tunnel_registry.deregister(conv.runner_id, runner_session, retire=False)
 
     _logger.info(
         "Managed host %s for session %s needs wake before reusing tunnels "
@@ -8298,7 +8303,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         conv=conv,
         app_state=app_state,
         conversation_store=conversation_store,
-        keyed_wake=_managed_wake_is_keyed(conv, request),
+        keyed_wake=(_managed_wake_is_keyed(conv, request) if keyed_wake is None else keyed_wake),
         request_driven=isinstance(request, Request) if request_driven is None else request_driven,
         unattended=unattended,
         launch_wait_s=launch_wait_s,
@@ -8317,6 +8322,7 @@ async def ensure_runner_connected(
     runner_router: RunnerRouter | None,
     raise_host_refusal: bool = False,
     request: Any = None,
+    keyed_wake: bool | None = None,
     request_driven: bool | None = None,
     unattended: bool = False,
     runner_only: bool = False,
@@ -8368,6 +8374,7 @@ async def ensure_runner_connected(
     :param request: The client's HTTP request, or ``None`` for server-internal
         callers. A request's routing key guards any wake (see
         :func:`_raise_if_managed_wake_misses_host_tunnel`).
+    :param keyed_wake: Route by the host's own id; ``None`` decides from labels and request.
     :param request_driven: Whether a client request started any wake, for a caller
         that has one but passes no *request*; ``None`` decides it from *request*.
     :param unattended: Whether no user is waiting, e.g. an automation run;
@@ -8463,6 +8470,7 @@ async def ensure_runner_connected(
                 app_state=app_state,
                 conversation_store=conversation_store,
                 request=request,
+                keyed_wake=keyed_wake,
                 request_driven=request_driven,
                 unattended=unattended,
                 expected_host_id=expected_host_id,
@@ -8605,6 +8613,7 @@ async def ensure_runner_connected(
                     app_state=app_state,
                     conversation_store=conversation_store,
                     request=request,
+                    keyed_wake=keyed_wake,
                     request_driven=request_driven,
                     unattended=unattended,
                     expected_host_id=expected_host_id,
@@ -12250,12 +12259,21 @@ async def _dispatch_session_event_to_runner_impl(
                 stable_id=web_stable_id,
                 background_titles_enabled=background_titles_enabled,
                 origin=message_origin,
+                state_at_submit=(
+                    "startup"
+                    if startup_input is not None
+                    else "turn_running"
+                    if _session_active_response_cache.get(session_id)
+                    else "idle"
+                ),
             )
             if queues_message
             else None
         )
         input_delivery = (
-            pending_inputs.delivery_attributes_for(session_id, pending_id)
+            pending_inputs.delivery_attributes_for(
+                session_id, pending_id, with_submit_context=True
+            )
             if pending_id is not None
             else {}
         )
@@ -16256,12 +16274,51 @@ def agent_home_factory_active(request: Request) -> bool:
     )
 
 
+def _runs_on_users_host(
+    creator_host_id: str | None,
+    body: SessionCreateInput,
+    destination: Host | None,
+    host_store: HostStore | None,
+) -> bool:
+    """
+    Whether *body* runs on the creator's host or moves between hosts its user connected.
+
+    A managed sandbox is never the user's choice for a mode another host runs in.
+
+    :param creator_host_id: The creator's host, or ``None`` when it has none.
+    :param body: The create request, after its placement was resolved.
+    :param destination: The owned host the create already loaded for ``body.host_id``.
+    :param host_store: Persistent host registrations, or ``None`` when unavailable.
+    :returns: ``True`` when the creator's mode was chosen for where *body* runs.
+    """
+    if creator_host_id is None or body.host_id is None:
+        return False
+    if body.host_id == creator_host_id:
+        return True
+    if (
+        host_store is None
+        or body.host_type != "external"
+        or destination is None
+        or destination.host_id != body.host_id
+    ):
+        return False
+    creator_host = host_store.get_host(creator_host_id)
+    return (
+        creator_host is not None
+        and creator_host.sandbox_provider is None
+        and destination.sandbox_provider is None
+        and creator_host.user_id == destination.user_id
+    )
+
+
 def _creator_permission_launch_options(
     creator: Conversation,
     body: SessionCreateInput,
     *,
     harness: str | None,
     conversation_store: ConversationStore,
+    destination: Host | None,
+    host_store: HostStore | None,
     agent_store: AgentStore,
     agent_cache: AgentCache | None,
 ) -> tuple[list[str] | None, dict[str, str]] | None:
@@ -16272,6 +16329,8 @@ def _creator_permission_launch_options(
     :param body: The create request, after its placement was resolved.
     :param harness: The new session's harness, e.g. ``"codex-native"``.
     :param conversation_store: Store used to find the creator's host.
+    :param destination: The owned host the create already loaded for ``body.host_id``.
+    :param host_store: Store used to tell the user's hosts from managed sandboxes.
     :param agent_store: Store used to resolve the creator's harness.
     :param agent_cache: Cache used to load the creator's spec.
     :returns: Launch args and labels, or ``None`` for the new session's agent default.
@@ -16290,7 +16349,7 @@ def _creator_permission_launch_options(
         creator_harness=_resolve_harness(
             creator, agent_store=agent_store, agent_cache=agent_cache
         ),
-        on_creator_host=creator_host_id is not None and body.host_id == creator_host_id,
+        on_users_host=_runs_on_users_host(creator_host_id, body, destination, host_store),
     )
 
 
@@ -17036,7 +17095,7 @@ async def _create_session_from_existing_agent(
             approval_spec, "an identity's session", harness_override=selected_harness
         )
     validate_sandbox_profile_harness(harness=selected_harness, sandbox_profile=sandbox_profile)
-    await validate_create_harness_readiness(
+    placement_host = await validate_create_harness_readiness(
         harness=selected_harness,
         host_id=body.host_id,
         parent_session_id=body.parent_session_id,
@@ -17205,6 +17264,8 @@ async def _create_session_from_existing_agent(
             body,
             harness=selected_harness,
             conversation_store=conversation_store,
+            destination=placement_host,
+            host_store=getattr(request.app.state, "host_store", None),
             agent_store=agent_store,
             agent_cache=agent_cache,
         )

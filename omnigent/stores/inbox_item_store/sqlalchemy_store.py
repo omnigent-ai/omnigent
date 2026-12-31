@@ -204,30 +204,40 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
     def _insert(self, item: NewInboxItem, retire_item_id: str | None) -> InboxItemCreateResult:
         item_id = uuid.uuid4().hex
         created_at = now_epoch()
-        # Counting stops at the cap, so a session's row count never grows the query.
+        cap = INBOX_ITEMS_PER_SESSION
+        cutoff = created_at - 86_400
+        # Seek this session's history (agent posts grow by at most the daily cap). Each row
+        # counts for at least one limit, so 2 * cap - 1 matches prove one is full.
         posted = (
-            select(SqlInboxItem.id)
+            select(SqlInboxItem.status, SqlInboxItem.created_at)
             .where(
                 SqlInboxItem.workspace_id == current_workspace_id(),
                 SqlInboxItem.user_id == item.user_id,
                 SqlInboxItem.source_session_id == item.source_session_id,
+                or_(SqlInboxItem.status.in_(_OPEN_STATUS_CODES), SqlInboxItem.created_at > cutoff),
             )
-            .limit(INBOX_ITEMS_PER_SESSION)
-            .subquery()
+            .limit(2 * cap - 1)
         )
-        count_posted = select(func.count()).select_from(posted)
 
         def write(session: Session) -> InboxItemCreateResult:
             require_active_account(session, item.user_id)
-            if (
-                not is_server_card_key(item.dedupe_key)
-                and session.execute(count_posted).scalar_one() >= INBOX_ITEMS_PER_SESSION
-            ):
-                raise InboxSessionCapError(item.source_session_id)
+            if not is_server_card_key(item.dedupe_key):
+                rows = session.execute(posted).all()
+                if sum(status in _OPEN_STATUS_CODES for status, _ in rows) >= cap:
+                    raise InboxSessionCapError(item.source_session_id)
+                recent = [stamp for _, stamp in rows if stamp > cutoff]
+                if len(recent) >= cap:
+                    raise InboxSessionCapError(
+                        item.source_session_id, retry_after_s=min(recent) - cutoff
+                    )
             replaced_expired = False
             if retire_item_id is not None:
                 retired = self._owned_row(session, retire_item_id, item.user_id, for_update=True)
                 if retired is not None and retired.dedupe_key == item.dedupe_key:
+                    # An answer after the preflight can make a withdrawn item live again.
+                    expired = retired.expires_at is not None and retired.expires_at <= created_at
+                    if not expired and _answer(retired.resolution)[0] != "withdrawn":
+                        raise DuplicateInboxItemError(item.dedupe_key)
                     retired.dedupe_key = f"{item.dedupe_key}#{retired.id}"
                     session.flush()
                     replaced_expired = True
@@ -542,6 +552,29 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             )
         next_cursor = (read[-1].created_at, read[-1].id) if len(rows) > limit else None
         return ids, next_cursor
+
+    def withdraw(
+        self, item_id: str, user_id: str, *, source_session_id: str, now: int
+    ) -> tuple[InboxItem, bool] | None:
+        """See base class."""
+
+        def write(session: Session) -> tuple[InboxItem, bool] | None:
+            require_active_account(session, user_id)
+            row = self._owned_row(session, item_id, user_id, for_update=True)
+            if (
+                row is None
+                or row.source_session_id != source_session_id
+                or is_server_card_key(row.dedupe_key)
+            ):
+                return None
+            if row.status not in _OPEN_STATUS_CODES:
+                return _to_entity(row), False
+            row.status = encode_inbox_item_status("dismissed")
+            row.resolution = _resolution_envelope("withdrawn", None, _answer(row.resolution)[2])
+            row.resolved_at = now
+            return _to_entity(row), True
+
+        return run_write_transaction(self._session_immediate, "withdraw_inbox_item", write)
 
     def update(
         self,

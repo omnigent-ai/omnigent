@@ -69,6 +69,11 @@ def test_caller_settings_error_guidance_does_not_use_exception_text(
     message = error.client_message
     assert error.reason is reason
     assert str(error) == message
+    if reason is validation.CallerSettingsErrorReason.SANDBOX_REQUIRED:
+        assert message == (
+            "Cannot validate caller settings through this opaque wrapper. "
+            "Use a command that resolves to claude, or use the default launch."
+        )
     error.args = ("private-diagnostic /private/example/settings.json",)
     assert error.client_message == message
     assert "private-diagnostic" not in error.client_message
@@ -522,17 +527,6 @@ async def test_validator_refuses_unavailable_launch_context_without_starting_it(
         }
         else validation.CallerSettingsErrorReason.VALIDATION_UNAVAILABLE
     )
-    if mode in {
-        "unknown-wrapper",
-        "wrapped-unknown-command",
-        "unselected-renamed",
-        "selected-opaque-wrapper",
-        "selected-shell",
-    }:
-        assert error.value.client_message == (
-            "Cannot validate caller settings through this opaque wrapper. "
-            "Use a command that resolves to claude, or use the default launch."
-        )
     doctor.assert_not_awaited()
 
 

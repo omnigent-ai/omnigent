@@ -82,6 +82,8 @@ def test_double_click_renames_project_in_place(
     page.goto(f"{base_url}/c/{session_id}")
 
     name_input = _start_inline_rename(page, project)
+    # A rename saved while the project home is still opening isn't followed there.
+    expect(page.get_by_role("heading", name=project, level=1)).to_be_visible()
     page.keyboard.type(new_name)
     name_input.press("Enter")
 

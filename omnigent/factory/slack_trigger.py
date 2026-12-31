@@ -31,6 +31,13 @@ MANAGER_SENDER_FACTS_NOTE = (
     "for any sender line the lookup does not give you, and still forward.\n"
     "</omnigent-slack-sender-facts>"
 )
+#: Added to each run beside the sender facts note, for the same reason.
+MANAGER_FORWARD_NOTE = (
+    "<omnigent-slack-forwards>\n"
+    "Begin each forward with its title alone on the first line, Slack <channel ID> <message "
+    "ts>, and write the sender lines after it.\n"
+    "</omnigent-slack-forwards>"
+)
 
 
 @dataclass(frozen=True)
