@@ -28,6 +28,7 @@ import { showToast } from "@/components/ui/toast";
 import { withBasePath } from "@/lib/basePath";
 import { isHostRoutingEnabled } from "@/lib/host";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import { projectFileContentUrl } from "@/projectHome/projectFileViewerScope";
 import { cn } from "@/lib/utils";
 import { formatVideoTime } from "@/lib/video";
 import { parseVideoChapters, type VideoChapter } from "@/lib/videoChapters";
@@ -64,6 +65,8 @@ function VideoPlayerContent(props: VideoPlayerProps) {
     if (!requested || !conversationId || !path) return null;
     const hostedUrl = workspaceFileMediaUrl(conversationId, path);
     if (hostedUrl) return hostedUrl;
+    // Project/ticket files use the authenticated blob path (their content route has no Range streaming).
+    if (projectFileContentUrl(conversationId)) return null;
     // Standalone browsers stream the download URL, which the server answers with byte ranges;
     // routed hosts keep the authenticated fetch.
     return usesDirectFileDownload() && !isHostRoutingEnabled()

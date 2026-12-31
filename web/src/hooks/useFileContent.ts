@@ -289,6 +289,8 @@ export async function fetchWorkspaceFileBytes(
  * Build the uncapped download URL for a workspace-relative or host-absolute file.
  */
 export function workspaceFileDownloadUrl(conversationId: string, path: string): string {
+  const projectUrl = projectFileContentUrl(conversationId);
+  if (projectUrl) return `${projectUrl}${projectUrl.includes("?") ? "&" : "?"}download=true`;
   return workspaceFileUrl(conversationId, path, { download: "true" });
 }
 
