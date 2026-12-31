@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p2_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -1394,30 +1397,77 @@ def _oldest_archived(labels_session: Session, member_ids: list[str], count: int)
     """Return the members archived longest ago, breaking timestamp ties by ID."""
     if not member_ids:
         return []
-    rows = (
-        labels_session.execute(
-            select(SqlConversation.id, SqlConversation.updated_at)
-            .where(
-                SqlConversation.workspace_id == current_workspace_id(),
-                SqlConversation.id.in_(member_ids),
-                SqlConversation.archived.is_(True),
+    if bounded_store_reads_p2_enabled():
+        workspace_id = current_workspace_id()
+        sorted_members = sorted(set(member_ids))
+        dialect_name = labels_session.bind.dialect.name if labels_session.bind is not None else ""
+        # D1 caps binds at 100 (workspace_id + archived(False) + <=98 IDs).
+        chunk_size = 98 if dialect_name == "cloudflare_d1" else 200
+        bounded_rows: list[tuple[str, int]] = []
+        for start in range(0, len(sorted_members), chunk_size):
+            chunk = sorted_members[start : start + chunk_size]
+            bounded_rows.extend(
+                labels_session.execute(
+                    select(SqlConversation.id, SqlConversation.updated_at)
+                    .with_hint(SqlConversation, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    .where(
+                        SqlConversation.workspace_id == workspace_id,
+                        SqlConversation.id.in_(chunk),
+                        SqlConversation.archived != False,  # noqa: E712
+                    )
+                    .with_for_update()
+                )
+                .tuples()
+                .all()
             )
-            .with_for_update()
-        )
-        .tuples()
-        .all()
-    )
-    archived_at = dict(
-        labels_session.execute(
-            select(SqlConversationLabel.conversation_id, SqlConversationLabel.value).where(
-                SqlConversationLabel.workspace_id == current_workspace_id(),
-                SqlConversationLabel.conversation_id.in_([row[0] for row in rows]),
-                SqlConversationLabel.key == ARCHIVED_AT_LABEL_KEY,
+        rows: Sequence[tuple[str, int]] = bounded_rows
+        archived_ids = sorted(row[0] for row in rows)
+        archived_at: dict[str, str] = {}
+        label_chunk_size = 98 if dialect_name == "cloudflare_d1" else 200
+        for start in range(0, len(archived_ids), label_chunk_size):
+            chunk = archived_ids[start : start + label_chunk_size]
+            for conv_id, val in (
+                labels_session.execute(
+                    select(SqlConversationLabel.conversation_id, SqlConversationLabel.value)
+                    .with_hint(SqlConversationLabel, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    .where(
+                        SqlConversationLabel.workspace_id == workspace_id,
+                        SqlConversationLabel.conversation_id.in_(chunk),
+                        SqlConversationLabel.key == ARCHIVED_AT_LABEL_KEY,
+                    )
+                )
+                .tuples()
+                .all()
+            ):
+                if val is not None:
+                    archived_at[conv_id] = val
+    else:
+        rows = (
+            labels_session.execute(
+                select(SqlConversation.id, SqlConversation.updated_at)
+                .where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id.in_(member_ids),
+                    SqlConversation.archived.is_(True),
+                )
+                .with_for_update()
             )
+            .tuples()
+            .all()
         )
-        .tuples()
-        .all()
-    )
+        archived_at = {
+            conv_id: val
+            for conv_id, val in labels_session.execute(
+                select(SqlConversationLabel.conversation_id, SqlConversationLabel.value).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id.in_([row[0] for row in rows]),
+                    SqlConversationLabel.key == ARCHIVED_AT_LABEL_KEY,
+                )
+            )
+            .tuples()
+            .all()
+            if val is not None
+        }
 
     def archived_since(row: tuple[str, int]) -> tuple[int, str]:
         stamp = archived_at.get(row[0], "")

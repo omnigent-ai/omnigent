@@ -15597,3 +15597,316 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+def test_oldest_archived_workspace_and_timestamp_parity(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.db.db_models import SqlConversation, SqlConversationLabel, workspace_scope
+    from omnigent.stores.conversation_store.sqlalchemy_store import _oldest_archived
+
+    labeled, missing, malformed, recent, live, foreign, unknown = [
+        f"{i:032x}" for i in range(1, 8)
+    ]
+    with conversation_store._conv_session("test_setup") as session:
+        for workspace, member, archived, updated, stamp in [
+            (7, labeled, True, 900, "10"),
+            (7, missing, True, 10, None),
+            (7, malformed, True, 9, "bad"),
+            (7, recent, True, 1, "100"),
+            (7, live, False, 2, "2"),
+            (8, live, True, 1, "1"),
+            (8, foreign, True, 1, "1"),
+            (8, missing, True, 1, "1"),
+        ]:
+            session.add(
+                SqlConversation(
+                    workspace_id=workspace,
+                    id=member,
+                    root_conversation_id=member,
+                    created_at=1,
+                    updated_at=updated,
+                    archived=archived,
+                )
+            )
+            if stamp is not None:
+                session.add(
+                    SqlConversationLabel(
+                        workspace_id=workspace,
+                        conversation_id=member,
+                        key=ARCHIVED_AT_LABEL_KEY,
+                        value=stamp,
+                        updated_at=1,
+                    )
+                )
+
+    candidates = [foreign, recent, missing, live, unknown, malformed, labeled, malformed]
+    for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+        with serving_features(features), Session(conversation_store._conv_engine) as session:
+            with workspace_scope(7):
+                with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+                    assert _oldest_archived(session, [], 1) == []
+                assert statements == []
+                assert _oldest_archived(session, [live, unknown, foreign], 1) == []
+                assert _oldest_archived(session, candidates, 0) == []
+                assert _oldest_archived(session, candidates, 2) == [malformed, labeled]
+                assert _oldest_archived(session, candidates, 10) == [
+                    malformed,
+                    labeled,
+                    missing,
+                    recent,
+                ]
+            with workspace_scope(8):
+                assert _oldest_archived(session, candidates, 10) == [missing, live, foreign]
+
+
+def test_oldest_archived_global_order_and_mysql_sql(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.db.db_models import SqlConversation, SqlConversationLabel
+    from omnigent.stores.conversation_store.sqlalchemy_store import _oldest_archived
+
+    ids = [f"{i:032x}" for i in range(1, 206)]
+    engine = conversation_store._conv_engine
+    with conversation_store._conv_session("test_setup") as session:
+        for i, member in enumerate(ids):
+            session.add(
+                SqlConversation(
+                    id=member,
+                    root_conversation_id=member,
+                    created_at=1,
+                    updated_at=i + 1,
+                    archived=True,
+                )
+            )
+            # The oldest is in the last chunk, and a tie straddles the boundary.
+            stamp = 5 if i == 199 else 205 - i
+            session.add(
+                SqlConversationLabel(
+                    conversation_id=member,
+                    key=ARCHIVED_AT_LABEL_KEY,
+                    value=str(stamp),
+                    updated_at=1,
+                )
+            )
+
+    candidates = [ids[-1], *reversed(ids), ids[0]]
+    expected = [*reversed(ids[201:]), ids[199], ids[200]]
+    compiled: list[str] = []
+
+    def capture_mysql(state):
+        compiled.append(str(state.statement.compile(dialect=mysql.dialect())))
+
+    with Session(engine) as session, serving_features(set()) as active:
+        event.listen(session, "do_orm_execute", capture_mysql)
+        session.connection()
+        with recorded_statements(engines=[engine]) as statements:
+            off = _oldest_archived(session, candidates, 6)
+        assert off == expected
+        assert len(statements) == 2
+        assert all("FORCE INDEX" not in sql for sql in statements)
+        conversations, labels = compiled
+        assert "conversations.archived IS true" in conversations
+        assert "archived != false" not in conversations
+        assert "FOR UPDATE" in conversations
+        assert "FROM conversation_labels" in labels
+        assert all("FORCE INDEX" not in sql for sql in compiled)
+
+        compiled.clear()
+        active.add(Feature.BOUNDED_STORE_READS_P2)
+        with _capture_sql_with_params(engine) as reads:
+            assert _oldest_archived(session, candidates, 6) == off
+        assert len(compiled) == len(reads) == 4
+        for sql in compiled[:2]:
+            assert "FROM conversations FORCE INDEX (PRIMARY)" in sql
+            assert "conversations.archived != false" in sql
+            assert "FOR UPDATE" in sql
+        for sql in compiled[2:]:
+            assert "FROM conversation_labels FORCE INDEX (PRIMARY)" in sql
+        # Boolean constants compile inline. Labels also bind the archive key.
+        assert [len(params) for _, params in reads] == [201, 6, 202, 7]
+
+
+@pytest.mark.parametrize("bounded", [False, True], ids=["off", "on"])
+def test_create_sibling_membership_full_family_parity(
+    conversation_store: SqlAlchemyConversationStore,
+    bounded: bool,
+) -> None:
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        workspace_scope,
+    )
+    from omnigent.errors import ErrorCode
+    from omnigent.stores.conversation_store import (
+        MAX_SESSION_FAMILY_MEMBERS,
+        family_pinned_label_key,
+    )
+
+    store = conversation_store
+    members = [f"{i:032x}" for i in range(1, MAX_SESSION_FAMILY_MEMBERS + 1)]
+    root, source, labeled, fallback, newest = members[:5]
+    stamps = {root: "1", labeled: "10", newest: "20"}
+    pin = family_pinned_label_key("alice")
+    with store._session("test_setup") as session:
+        for member in members:
+            session.add(SqlConversationMetadata(id=member, family_id=root))
+            session.add(
+                SqlConversation(
+                    id=member,
+                    root_conversation_id=member,
+                    created_at=1,
+                    updated_at=10 if member == fallback else 900,
+                    archived=member in stamps or member == fallback,
+                )
+            )
+            if member in stamps:
+                session.add(
+                    SqlConversationLabel(
+                        conversation_id=member,
+                        key=ARCHIVED_AT_LABEL_KEY,
+                        value=stamps[member],
+                        updated_at=1,
+                    )
+                )
+        session.add(
+            SqlConversationLabel(
+                conversation_id=labeled,
+                key=pin,
+                value="123",
+                updated_at=1,
+            )
+        )
+
+    # A different workspace's archive stamp must not break the local tie.
+    with workspace_scope(7):
+        store.create_conversation(conversation_id=fallback)
+        store.update_conversation(fallback, archived=True)
+        store.set_labels(fallback, {ARCHIVED_AT_LABEL_KEY: "2"})
+        with store._conv_session("test_setup") as session:
+            session.add(
+                SqlConversationLabel(conversation_id=fallback, key=pin, value="456", updated_at=1)
+            )
+
+    retained = set(members)
+    with serving_features({Feature.BOUNDED_STORE_READS_P2} if bounded else set()):
+        for departing in (labeled, fallback, newest):
+            newcomer = store.create_conversation()
+            with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+                store.add_new_sibling(source, newcomer.id, user_id="alice")
+            if not bounded and departing == labeled:
+                sql = [s for s in statements if not s.startswith(("PRAGMA", "BEGIN"))]
+                assert len(sql) == 17, sql
+                assert all("FORCE INDEX" not in s for s in statements)
+                predicate = "IS 1" if store._engine.dialect.name == "sqlite" else "IS true"
+                assert sum(f"conversations.archived {predicate}" in s for s in sql) == 1
+            retained.remove(departing)
+            retained.add(newcomer.id)
+            assert {m.id for m in store.get_session_family(source)} == retained
+            detached = store.get_conversation(departing)
+            assert detached.archived and detached.family_id is None
+            assert pin not in detached.labels
+
+        # The archived representative cannot make room for one more sibling.
+        rejected = store.create_conversation()
+        with pytest.raises(OmnigentError, match="Archive finished sessions") as error:
+            store.add_new_sibling(source, rejected.id, user_id="alice")
+        assert error.value.code == ErrorCode.INVALID_INPUT
+        assert store.get_conversation(rejected.id).family_id is None
+        assert {m.id for m in store.get_session_family(source)} == retained
+
+    with workspace_scope(7):
+        shadow = store.get_conversation(fallback)
+        assert shadow.archived and shadow.labels[pin] == "456"
+
+
+def test_oldest_archived_d1_raw_bind_budget(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine, insert
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlConversation, SqlConversationLabel
+    from omnigent.stores.conversation_store.sqlalchemy_store import _oldest_archived
+
+    ids = [f"{i:032x}" for i in range(1, 106)]
+    base = "http://d1.test/db"
+    monkeypatch.setenv("CF_D1_BASE_URL", base)
+    chunks: dict[str, list[int]] = {"conversations": [], "conversation_labels": []}
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100, sql
+        for table in chunks:
+            if f"FROM {table} " in sql:
+                in_list = sql.split(" IN (", 1)[1].split(")", 1)[0]
+                chunks[table].append(in_list.count("?"))
+        cursor = backing.execute(sql, params)
+        columns = [col[0] for col in cursor.description or ()]
+        results = {"columns": columns, "rows": cursor.fetchall()}
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "result": [{"success": True, "results": results, "meta": {}}],
+            },
+        )
+
+    def seed(session: Session) -> None:
+        # Keep setup within the same D1 limit, including the UUID binds.
+        for start in range(0, len(ids), 10):
+            batch = list(enumerate(ids[start : start + 10], start))
+            conversations = [
+                {
+                    "id": member,
+                    "root_conversation_id": member,
+                    "created_at": 1,
+                    "updated_at": i + 1,
+                    "archived": True,
+                }
+                for i, member in batch
+            ]
+            labels = [
+                {
+                    "conversation_id": member,
+                    "key": ARCHIVED_AT_LABEL_KEY,
+                    "value": str(max(2, len(ids) - i)),
+                    "updated_at": 1,
+                }
+                for i, member in batch
+            ]
+            session.execute(insert(SqlConversation).values(conversations))
+            session.execute(insert(SqlConversationLabel).values(labels))
+
+    # The unbounded reference read would exceed D1's request limit.
+    with serving_features(set()), Session(conversation_store._conv_engine) as session:
+        seed(session)
+        off = _oldest_archived(session, ids, len(ids))
+        assert off == [*ids[-2:], *reversed(ids[:-2])]
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+        serving_features({Feature.BOUNDED_STORE_READS_P2}),
+    ):
+        # Deliver the two oldest tied rows in descending ID order.
+        backing.execute("PRAGMA reverse_unordered_selects = ON")
+        router.post(f"{base}/raw").mock(side_effect=raw)
+        engine = create_engine("cloudflare_d1://acct:token@db")
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            SqlConversation.__table__.create(engine)
+            SqlConversationLabel.__table__.create(engine)
+            with Session(engine) as session:
+                seed(session)
+                assert _oldest_archived(session, ids, len(ids)) == off
+        finally:
+            engine.dispose()
+    assert chunks == {"conversations": [98, 7], "conversation_labels": [98, 7]}
