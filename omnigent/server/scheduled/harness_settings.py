@@ -820,20 +820,21 @@ def creator_session_launch_options(
     *,
     harness: str | None,
     creator_harness: str | None,
-    on_creator_host: bool,
+    on_users_host: bool,
 ) -> tuple[list[str] | None, dict[str, str]] | None:
     """The creator's permission mode for a session that *creator* starts.
 
     A session another session starts can do without asking what its creator can.
     ``None`` keeps the new session's agent default: the harness isn't Claude Code,
     Codex or Genie, the two run different harnesses, the creator's mode cannot be told,
-    or it skips approval and the new session runs Genie or runs off the creator's host,
-    where the user never chose that mode.
+    or it skips approval and the new session runs Genie or runs where the user never
+    chose that mode, such as a managed sandbox the creator doesn't run in.
 
     :param creator: The session that starts the new one.
     :param harness: The new session's harness, e.g. ``"codex-native"``.
     :param creator_harness: The creator's harness.
-    :param on_creator_host: Whether the new session runs on the creator's host.
+    :param on_users_host: Whether the new session runs on the creator's host, or moves
+        from a host the creator's user connected onto another one they connected.
     :returns: Launch args and labels, as :func:`permission_mode_launch_options` returns.
     """
     harness = canonicalize_harness(harness) or harness
@@ -852,7 +853,7 @@ def creator_session_launch_options(
         # An unreadable Claude Code pane inherits the approval-asking default, not the
         # agent default that could be more permissive.
         mode = "default"
-    if mode is None or (mode in APPROVAL_SKIPPING_PERMISSION_MODES and not on_creator_host):
+    if mode is None or (mode in APPROVAL_SKIPPING_PERMISSION_MODES and not on_users_host):
         return None
     if harness == "genie" and mode in APPROVAL_SKIPPING_PERMISSION_MODES:
         # An agent-created Genie session asks instead (see genie_agent_created_launch_args).

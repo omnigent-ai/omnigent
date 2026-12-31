@@ -1,8 +1,8 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { useEffect } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { CachedSpaceFrame, SpaceFrameCacheHost } from "./CachedSpaceFrame";
+import { CachedSpaceFrame, LazySpaceFrame, SpaceFrameCacheHost } from "./CachedSpaceFrame";
 import type { SpaceFrameProps } from "./SpaceFrame";
 import { cachedSpaceFrames, resetSpaceFrameCache } from "./spaceFrameCache";
 import { installMoveBefore } from "./spaceFrameCacheTestUtils";
@@ -59,6 +59,11 @@ function App({ page }: { page: React.ReactNode }) {
 
 describe("CachedSpaceFrame", () => {
   let uninstall: () => void;
+  beforeAll(async () => {
+    render(<LazySpaceFrame app={APP} content={CONTENT} onRevisionChanged={() => {}} preview />);
+    await screen.findByTestId("frame");
+    cleanup();
+  });
   beforeEach(() => {
     frameMounts.count = 0;
     frameMounts.fail = false;
@@ -70,9 +75,9 @@ describe("CachedSpaceFrame", () => {
     uninstall();
   });
 
-  it("keeps the frame running when its page goes, and shows the same one when the page is back", () => {
+  it("keeps the frame running when its page goes, and shows the same one when the page is back", async () => {
     const view = render(<App page={<Page sessionId="session-1" />} />);
-    const frame = screen.getByTestId("frame");
+    const frame = await screen.findByTestId("frame");
     expect(screen.getByTestId("page").contains(frame)).toBe(true);
     expect(frame.dataset.parked).toBe("false");
 

@@ -491,6 +491,14 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
         ),
     }
 
+    if call.factory.may_be_enabled():
+        from omnigent.factory.beta.mandates import open_proposals_for_agent
+
+        result["open_mandate_proposals"] = await to_thread_joined(
+            open_proposals_for_agent, call.factory, project.id, call.conversation.id
+        )
+    else:
+        result["open_mandate_proposals"] = []
     rules = project_work_rules(settings)
     result["work_rules"] = rules.api_document()
     if rules.error:
@@ -920,7 +928,10 @@ TOOLS: tuple[_Tool, ...] = (
         "project_get",
         "Read this project's mandate, its ordered stages with the end stages (done or "
         "cancelled) last, its max_concurrent_helpers limit, and the identity this session "
-        "works as with its project-specific instructions. Re-read it when they may have "
+        "works as with its project-specific instructions. open_mandate_proposals lists "
+        "waiting proposal ids and proposed_at times, newest first; yours says whether "
+        "this session proposed each one. null means the proposals couldn't be read. "
+        "Re-read it when they may have "
         "changed: the newest text wins over what you were started with." + _SCOPE,
         _NoArguments,
         _project,
@@ -967,6 +978,14 @@ TOOLS: tuple[_Tool, ...] = (
         "cancelled end stages. A ticket counts by the stage it's in now." + _SCOPE,
         _NoArguments,
         _in_thread(tickets.ticket_summary),
+    ),
+    _Tool(
+        "ticket_get_url",
+        "Get a ticket's browser link on demand. ticket_url is null when this client "
+        "or deployment has no trusted browser base or stable ticket number. "
+        "Use the returned URL in connection replies; never construct a host yourself." + _SCOPE,
+        _TicketRef,
+        _in_thread(tickets.get_ticket_url, "ticket_id"),
     ),
     _Tool(
         "ticket_get",
@@ -1187,10 +1206,9 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "session_prompt_answer",
         "Answer one pending prompt in this Factory project. Router only. Use its generation "
-        "from pending_elicitations. Approving an action or permission prompt follows your "
-        "project's rules; the tool doesn't check them. Never retry an accept after "
-        "delivery_unknown. Mode changes, saved approvals, Pi confirmations and "
-        "turn-scoped permission grants cannot be accepted.",
+        "from pending_elicitations. Decline or cancel a prompt, or answer a plain question. "
+        "The server refuses any other accept, and some prompts can't be answered by the "
+        "router at all; a person must answer those. Never retry an accept after delivery_unknown.",
         SessionPromptAnswer,
         None,
     ),

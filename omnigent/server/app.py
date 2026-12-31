@@ -174,6 +174,7 @@ from omnigent.server.openapi_request_bodies import (
     register_component_models,
 )
 from omnigent.server.openapi_stream_events import install_stream_event_schemas
+from omnigent.server.owner_system_prompt import OwnerSystemPromptProvider
 from omnigent.server.performance_metrics import (
     ServerMetricsOtelPublisher,
     ServerPerformanceMetrics,
@@ -3832,6 +3833,20 @@ def create_app(
         unregister_fork_environment_instructions = register_session_instructions_provider(
             ForkEnvironmentInstructionsProvider(conversation_store)
         )
+        # Saved prompts exist only where user settings do; the flag is read per session.
+        unregister_owner_system_prompt = (
+            register_session_instructions_provider(
+                OwnerSystemPromptProvider(
+                    user_settings_store,
+                    conversation_store,
+                    project_store,
+                    single_user=auth_provider is None,
+                    feature_flags=lambda: app_inst.state.feature_flags,
+                )
+            )
+            if user_settings_store is not None
+            else None
+        )
         # Gated per project inside the provider; it reads nothing with the flag off.
         unregister_factory_instructions = (
             register_session_instructions_provider(
@@ -3898,6 +3913,8 @@ def create_app(
             if unregister_factory_instructions is not None:
                 unregister_factory_instructions()
             unregister_fork_environment_instructions()
+            if unregister_owner_system_prompt is not None:
+                unregister_owner_system_prompt()
             if unregister_factory_tools is not None:
                 unregister_factory_tools()
             install_background_title_coordinator(None)
