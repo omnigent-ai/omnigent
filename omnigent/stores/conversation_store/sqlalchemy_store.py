@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p2_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -12003,6 +12006,82 @@ class SqlAlchemyConversationStore(ConversationStore):
                     # SQLite LIKE ignores ASCII case even for case-sensitive POSIX paths.
                     func.substr(workspace_column, 1, len(prefix)) == prefix,
                 )
+        if bounded_store_reads_p2_enabled():
+            workspace_id = current_workspace_id()
+            meta_dialect = self._engine.dialect.name
+            page_size = 500
+            release_shared_read_session(self._engine)
+            matched_ids: list[str] = []
+            scanned_candidates = 0
+            posix_prefix = workspace.rstrip("/") + "/"
+            after_meta_id: str | None = None
+            while scanned_candidates < _WORKSPACE_SHARER_SCAN_LIMIT:
+                meta_stmt = (
+                    select(SqlConversationMetadata.id, workspace_column)
+                    .with_hint(
+                        SqlConversationMetadata,
+                        "FORCE INDEX (ix_conversation_metadata_host_id)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlConversationMetadata.workspace_id == workspace_id,
+                        SqlConversationMetadata.host_id == host_id,
+                    )
+                    .order_by(SqlConversationMetadata.id.asc())
+                    .limit(page_size)
+                )
+                if after_meta_id is not None:
+                    meta_stmt = meta_stmt.where(
+                        keyset_after(meta_dialect, (SqlConversationMetadata.id,), (after_meta_id,))
+                    )
+                with self._unshared_session("check_workspace_used_by_other_session") as meta_sess:
+                    page = list(meta_sess.execute(meta_stmt).all())
+                for cand_id, cand_ws in page:
+                    if cand_id == exclude_conversation_id or cand_ws is None:
+                        continue
+                    if include_subdirectories and windows_workspace:
+                        # Preserve legacy Windows ceiling: count every non-null host
+                        # workspace row toward _WORKSPACE_SHARER_SCAN_LIMIT before
+                        # path matching so hitting the scan bound fails safe (True).
+                        scanned_candidates += 1
+                        normalized = cand_ws.replace("\\", "/").lower()
+                        if normalized == workspace or normalized.startswith(posix_prefix):
+                            matched_ids.append(cand_id)
+                        if scanned_candidates >= _WORKSPACE_SHARER_SCAN_LIMIT:
+                            break
+                    else:
+                        if include_subdirectories:
+                            is_match = cand_ws == workspace or cand_ws.startswith(posix_prefix)
+                        else:
+                            is_match = cand_ws == workspace
+                        if is_match:
+                            matched_ids.append(cand_id)
+                            scanned_candidates += 1
+                            if scanned_candidates >= _WORKSPACE_SHARER_SCAN_LIMIT:
+                                break
+                if len(page) < page_size:
+                    break
+                after_meta_id = page[-1][0]
+            if scanned_candidates >= _WORKSPACE_SHARER_SCAN_LIMIT:
+                return True
+            if not matched_ids:
+                return False
+            if include_archived:
+                return True
+            with self._conv_session("check_workspace_sharers_are_archived") as conv_sess:
+                return (
+                    conv_sess.scalar(
+                        select(SqlConversation.id)
+                        .where(
+                            SqlConversation.workspace_id == workspace_id,
+                            SqlConversation.id.in_(matched_ids),
+                            SqlConversation.archived.is_(False),
+                        )
+                        .limit(1)
+                    )
+                    is not None
+                )
+
         with self._session("check_workspace_used_by_other_session") as meta_sess:
             candidates = list(
                 meta_sess.execute(

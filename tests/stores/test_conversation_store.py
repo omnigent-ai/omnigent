@@ -15597,3 +15597,314 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize(
+    ("root", "other", "descendants", "matches"),
+    [
+        ("/repo", "/repo", False, True),
+        ("/repo", "/repo/sub", False, False),
+        ("/repo", "/repo", True, True),
+        ("/repo", "/repo/sub", True, True),
+        ("/repo/", "/repo/sub/deep", True, True),
+        ("/repo", "/repo2", True, False),
+        ("/repo", "/repo2/sub", True, False),
+        ("/repo", "/Repo/sub", True, False),
+        ("/repo_%", "/repo-ab/sub", True, False),
+        (r"C:\Users\Dev\Proj", "c:/users/dev/proj/sub", True, True),
+        (r"C:\Users\Dev\Proj", "c:/users/dev/proj2/sub", True, False),
+        ("C:/Wörk/Ärger", r"c:\wörk\ärger", True, True),
+    ],
+)
+def test_workspace_used_path_and_archive_parity(
+    conversation_store: SqlAlchemyConversationStore,
+    root: str,
+    other: str,
+    descendants: bool,
+    matches: bool,
+) -> None:
+    store = conversation_store
+    host_id = "a" * 32
+    mine = store.create_conversation(host_id=host_id, workspace=root)
+    store.create_conversation(host_id="b" * 32, workspace=root)
+
+    def check(expected: bool, *, include_archived: bool = False) -> None:
+        for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+            with serving_features(features):
+                used = store.has_other_live_session_in_workspace(
+                    host_id=host_id,
+                    workspace=root,
+                    exclude_conversation_id=mine.id,
+                    include_subdirectories=descendants,
+                    include_archived=include_archived,
+                )
+                assert used is expected, features
+
+    check(False, include_archived=True)
+    sibling = store.create_conversation(host_id=host_id, workspace=other)
+    check(matches)
+    store.update_conversation(sibling.id, archived=True)
+    check(False)
+    check(matches, include_archived=True)
+
+
+def test_workspace_used_split_store_tenant_parity_and_off_budget(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+
+    store = split_db_conversation_store
+    workspace_id = current_workspace_id()
+    host_id = "a" * 32
+    mine = store.create_conversation(host_id=host_id, workspace="/repo")
+    with workspace_scope(workspace_id + 1):
+        foreign = store.create_conversation(host_id=host_id, workspace="/repo")
+
+    def check(expected: bool, budget: int, *, include_archived: bool = False) -> None:
+        for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+            with (
+                serving_features(features),
+                recorded_statements(engines=[store._engine, store._conv_engine]) as statements,
+            ):
+                used = store.has_other_live_session_in_workspace(
+                    host_id=host_id,
+                    workspace="/repo",
+                    exclude_conversation_id=mine.id,
+                    include_archived=include_archived,
+                )
+            assert used is expected, features
+            if not features:
+                queries = [
+                    sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")
+                ]
+                assert len(queries) == budget, queries
+                assert all("FORCE INDEX" not in sql.upper() for sql in queries)
+                where = queries[0].split("WHERE")[1]
+                assert "omnigent_conversation_metadata.workspace =" in where
+                if budget == 2:
+                    assert "FROM conversations" in queries[1]
+
+    check(False, 1, include_archived=True)
+    check(False, 1)
+    with workspace_scope(workspace_id + 1):
+        check(True, 2)
+    local = store.create_conversation(
+        host_id=host_id, workspace="/repo", conversation_id=foreign.id
+    )
+    store.update_conversation(local.id, archived=True)
+    check(False, 2)
+    check(True, 1, include_archived=True)
+    with workspace_scope(workspace_id + 1):
+        check(True, 2)
+
+
+def test_workspace_used_windows_unrelated_candidate_ceiling_parity(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.stores.conversation_store.sqlalchemy_store import _WORKSPACE_SHARER_SCAN_LIMIT
+
+    store = conversation_store
+    host_id = "a" * 32
+    root = r"C:\Users\Dev\Proj"
+    mine = store.create_conversation(host_id=host_id, workspace=root)
+    for index in range(_WORKSPACE_SHARER_SCAN_LIMIT - 1):
+        store.create_conversation(host_id=host_id, workspace=f"C:/elsewhere/{index}")
+
+    for at_limit in (False, True):
+        if at_limit:
+            store.create_conversation(host_id=host_id, workspace="C:/unrelated")
+        for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+            with serving_features(features):
+                used = store.has_other_live_session_in_workspace(
+                    host_id=host_id,
+                    workspace=root,
+                    exclude_conversation_id=mine.id,
+                    include_subdirectories=True,
+                )
+            assert used is at_limit, features
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected", "archive_reads"),
+    [("live", True, 1), ("below_limit", False, 1), ("at_limit", True, 0)],
+)
+def test_workspace_used_dense_host_parity_and_page_plans_in_single_connection_pool(
+    db_uri: str, scenario: str, expected: bool, archive_reads: int
+) -> None:
+    from sqlalchemy import insert
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.stores.conversation_store.sqlalchemy_store import _WORKSPACE_SHARER_SCAN_LIMIT
+
+    host_id = "a" * 32
+    count = {"live": 1, "below_limit": _WORKSPACE_SHARER_SCAN_LIMIT - 1}.get(
+        scenario, _WORKSPACE_SHARER_SCAN_LIMIT
+    )
+    paths: list[str | None] = [f"/repo2/{index}" for index in range(550)]
+    paths.extend(["/repo/sub"] * count)
+    ids = [f"{index + 1:032x}" for index in range(len(paths))]
+    mysql_sql: list[str] = []
+
+    def compile_mysql(_conn, clause, *_args) -> None:
+        mysql_sql.append(str(clause.compile(dialect=mysql.dialect())))
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(engine.dispose)
+        cleanup.enter_context(patch.dict(db_utils._engine_cache, {db_uri: engine}))
+        store = SqlAlchemyConversationStore(db_uri)
+        assert store._engine is store._conv_engine is engine
+        with engine.begin() as conn:
+            conn.execute(
+                insert(SqlConversation),
+                [
+                    {
+                        "id": cid,
+                        "root_conversation_id": cid,
+                        "created_at": 1,
+                        "updated_at": 1,
+                        "archived": index >= 550 and scenario != "live",
+                    }
+                    for index, cid in enumerate(ids)
+                ],
+            )
+            if engine.dialect.name == "sqlite":
+                paths[0] = paths[499] = paths[549] = None
+                conn.exec_driver_sql("PRAGMA ignore_check_constraints = ON")
+            try:
+                conn.execute(
+                    insert(SqlConversationMetadata),
+                    [
+                        {"id": cid, "host_id": host_id, "workspace": path}
+                        for cid, path in zip(ids, paths, strict=True)
+                    ],
+                )
+            finally:
+                if engine.dialect.name == "sqlite":
+                    conn.exec_driver_sql("PRAGMA ignore_check_constraints = OFF")
+
+        for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+            with serving_features(features), shared_read_scope():
+                assert store.get_conversation(ids[0]) is not None
+                assert engine.pool.checkedout() == 1
+                mysql_sql.clear()
+                with _capture_sql_with_params(engine) as statements:
+                    event.listen(engine, "before_execute", compile_mysql)
+                    try:
+                        used = store.has_other_live_session_in_workspace(
+                            host_id=host_id,
+                            workspace="/repo",
+                            exclude_conversation_id="f" * 32,
+                            include_subdirectories=True,
+                        )
+                    finally:
+                        event.remove(engine, "before_execute", compile_mysql)
+                assert used is expected, features
+                assert store.get_conversation(ids[-1]) is not None
+            assert engine.pool.checkedout() == 0
+            pages = [
+                entry for entry in statements if "FROM omnigent_conversation_metadata" in entry[0]
+            ]
+            assert sum("FROM conversations" in sql for sql, _ in statements) == archive_reads
+            if not features:
+                assert len(pages) == 1
+                assert "substr(" in pages[0][0].split("WHERE")[1].lower()
+                assert mysql_sql and all("FORCE INDEX" not in sql for sql in mysql_sql)
+                continue
+
+            assert len(pages) == 2
+            hint = "FORCE INDEX (ix_conversation_metadata_host_id)"
+            assert sum(hint in sql for sql in mysql_sql) == len(pages)
+            for sql, params in pages:
+                (limit,) = _extract_sql_limits(sql, params)
+                assert 0 < limit <= 500
+                assert not re.search(r"\bworkspace\b", sql.split("WHERE")[1], re.IGNORECASE)
+                assert "ORDER BY omnigent_conversation_metadata.id ASC" in sql
+                if engine.dialect.name == "sqlite":
+                    with engine.connect() as conn:
+                        plan = str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all())
+                    assert "ix_conversation_metadata_host_id" in plan, plan
+                    assert "TEMP B-TREE" not in plan.upper(), plan
+            assert re.search(r"omnigent_conversation_metadata\.id\)?\s*>(?!=)", pages[1][0])
+            if engine.dialect.name == "sqlite":
+                (first_limit,) = _extract_sql_limits(*pages[0])
+                assert bytes.fromhex(ids[first_limit - 1]) in pages[1][1]
+
+
+def test_workspace_used_d1_paged_archive_probe_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.stores.conversation_store.sqlalchemy_store import _WORKSPACE_SHARER_SCAN_LIMIT
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    def encoded(cid: str) -> str:
+        return base64.b64encode(bytes.fromhex(cid)).decode("ascii")
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100, sql
+        if sql.strip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    host_id = "a" * 32
+    workspace_id = current_workspace_id()
+    matches = [encoded(f"10{index:030x}") for index in range(_WORKSPACE_SHARER_SCAN_LIMIT - 1)]
+    with contextlib.ExitStack() as cleanup:
+        backing = cleanup.enter_context(
+            contextlib.closing(sqlite3.connect(":memory:", isolation_level=None))
+        )
+        backing.executescript(
+            "CREATE TABLE omnigent_conversation_metadata (workspace_id, id, host_id, workspace);"
+            "CREATE TABLE conversations (workspace_id, id, archived);"
+        )
+        backing.executemany(
+            "INSERT INTO omnigent_conversation_metadata VALUES (?, ?, ?, ?)",
+            [
+                (workspace_id, encoded(f"{index:032x}"), encoded(host_id), "/repo2")
+                for index in range(550)
+            ]
+            + [(workspace_id, cid, encoded(host_id), "/repo") for cid in matches],
+        )
+        backing.executemany(
+            "INSERT INTO conversations VALUES (?, ?, 1)", [(workspace_id, cid) for cid in matches]
+        )
+        router = cleanup.enter_context(respx.mock())
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle)
+        engine = create_engine(uri)
+        cleanup.callback(engine.dispose)
+        assert isinstance(engine.dialect, CloudflareD1Dialect)
+        cleanup.enter_context(patch.dict(db_utils._engine_cache, {uri: engine}))
+        store = SqlAlchemyConversationStore(uri)
+        for live in (False, True):
+            if live:
+                backing.execute(
+                    "UPDATE conversations SET archived = 0 WHERE id = ?", (matches[-1],)
+                )
+            for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+                with serving_features(features), _capture_sql_with_params(engine) as statements:
+                    used = store.has_other_live_session_in_workspace(
+                        host_id=host_id, workspace="/repo", exclude_conversation_id="f" * 32
+                    )
+                assert used is live, features
+                pages = [
+                    sql for sql, _ in statements if "FROM omnigent_conversation_metadata" in sql
+                ]
+                assert len(pages) == (2 if features else 1)
+                (probe,) = [params for sql, params in statements if "FROM conversations" in sql]
+                assert len(matches) <= len(probe) <= 100
