@@ -62,6 +62,7 @@ import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
 import {
   projectFileLinkWithoutSliceKey,
+  projectFileContentViewerUrl,
   projectViewerLinkWithoutSliceKey,
   withProjectSliceKey,
 } from "@/lib/projectUrl";
@@ -541,11 +542,15 @@ export function WorkspaceFileLink({
   ...props
 }: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
   const marked = (props as Record<string, unknown>)[WORKSPACE_FILE_LINK_ATTR];
+  const rebasePath = useRebasePath();
+  const download = props.download != null && props.download !== false;
   // Bare project URLs also arrive marked as workspace paths.
   const target = typeof marked === "string" ? marked : href;
   const projectHref = target
     ? (projectViewerLinkWithoutSliceKey(target) ??
-      projectFileLinkWithoutSliceKey(target, "navigation"))
+      (download
+        ? projectFileLinkWithoutSliceKey(target, "navigation")
+        : (projectFileContentViewerUrl(target, rebasePath)?.href ?? null)))
     : null;
   const path = typeof marked === "string" && projectHref === null ? marked : "";
   const {
@@ -562,7 +567,6 @@ export function WorkspaceFileLink({
   const displayedTranscriptId = useDisplayedTranscriptId();
   const pinConversationId =
     displayedTranscriptId === undefined ? conversationId : (displayedTranscriptId ?? undefined);
-  const rebasePath = useRebasePath();
   const inRouter = useInRouterContext();
   const { root, home } = useChatLinkWorkspacePaths();
 
@@ -594,14 +598,15 @@ export function WorkspaceFileLink({
     // markdown anchors, so they are prefixed here.
     const destination = projectHref ?? href;
     const rebased = typeof destination === "string" ? withBasePath(destination) : destination;
-    const download = props.download != null && props.download !== false;
+    const pinDestination = projectFileLinkWithoutSliceKey(target ?? "", "navigation");
+    const pinHref = pinDestination ? withBasePath(pinDestination) : rebased;
     const spacePath =
       inRouter && !download && typeof rebased === "string"
         ? sameServerSpacePath(rebased, rebasePath)
         : null;
     if (spacePath) {
       return (
-        <ChatLinkPin href={rebased} conversationId={pinConversationId} label={children}>
+        <ChatLinkPin href={pinHref} conversationId={pinConversationId} label={children}>
           <ServerSpaceLink
             href={rebased}
             path={spacePath}
@@ -631,6 +636,7 @@ export function WorkspaceFileLink({
         ? props.onClick
         : (event) => {
             props.onClick?.(event);
+            if (event.currentTarget.hasAttribute("download")) return;
             followLinkWithPopupFallback(event, blankHref, conversationId);
           };
     const label = pullRequest ? (
@@ -652,7 +658,7 @@ export function WorkspaceFileLink({
     );
     if (!video) {
       return (
-        <ChatLinkPin href={rebased} conversationId={pinConversationId} label={children}>
+        <ChatLinkPin href={pinHref} conversationId={pinConversationId} label={children}>
           <WithChatPullRequestMenu
             href={rebased}
             reference={
@@ -677,7 +683,7 @@ export function WorkspaceFileLink({
     }
     return (
       <>
-        <ChatLinkPin href={rebased} conversationId={pinConversationId} label={children}>
+        <ChatLinkPin href={pinHref} conversationId={pinConversationId} label={children}>
           {link}
         </ChatLinkPin>
         <MessageVideo

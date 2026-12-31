@@ -45,7 +45,7 @@ import type { PersonMentionForm, RoleMentionForm } from "@/lib/mentionPills";
 import type { LoadedTicketPullRequests } from "./FactoryTicketPullRequests";
 import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
 import { ActivityMediaOpensViewer, FactoryTicketMedia } from "./FactoryTicketMedia";
-import { TEXT_ATTACHMENT_TITLE, ticketMediaDocuments } from "./factoryTicketMediaFormat";
+import { ticketMediaDocuments } from "./factoryTicketMediaFormat";
 
 const NEVER_CHANGED = () => false;
 /** Text longer than either bound folds to an excerpt behind "Show more". */
@@ -146,7 +146,7 @@ function TicketMarkdownImage({
   );
 }
 function TicketMarkdownLink({
-  openProjectFiles = false,
+  openProjectFiles = true,
   ...props
 }: ComponentProps<"a"> & { openProjectFiles?: boolean }) {
   const projectId = useContext(TicketMediaProjectContext);
@@ -172,34 +172,31 @@ function TicketMarkdownLink({
   const match = /^\/v1\/projects\/([0-9a-f]{32})\/files\/([0-9a-f]{32})\/content$/.exec(
     fileHref ?? "",
   );
-  return projectId &&
-    match?.[1] === projectId &&
-    (props.title === TEXT_ATTACHMENT_TITLE || openProjectFiles) ? (
+  return projectId && match?.[1] === projectId && openProjectFiles ? (
     <FactoryTicketFileLink
       projectId={projectId}
       fileId={match[2]}
-      renderTrigger={
-        props.title === TEXT_ATTACHMENT_TITLE
-          ? undefined
-          : (open) => (
-              <MarkdownLink
-                {...props}
-                onClick={(event) => {
-                  if (pullRequests) event.stopPropagation();
-                  if (
-                    event.button !== 0 ||
-                    event.ctrlKey ||
-                    event.metaKey ||
-                    event.shiftKey ||
-                    event.altKey
-                  )
-                    return;
-                  event.preventDefault();
-                  open();
-                }}
-              />
+      renderTrigger={(open) => (
+        <MarkdownLink
+          {...props}
+          onClick={(event) => {
+            props.onClick?.(event);
+            if (pullRequests) event.stopPropagation();
+            if (
+              event.defaultPrevented ||
+              event.currentTarget.hasAttribute("download") ||
+              event.button !== 0 ||
+              event.ctrlKey ||
+              event.metaKey ||
+              event.shiftKey ||
+              event.altKey
             )
-      }
+              return;
+            event.preventDefault();
+            open();
+          }}
+        />
+      )}
     >
       {props.children}
     </FactoryTicketFileLink>
@@ -218,14 +215,13 @@ function containsMarkdownMedia(node: ElementContent): boolean {
       node.children.some(containsMarkdownMedia))
   );
 }
-// Linked previews keep their author's link; other same-project file links in activity open the viewer.
+// Linked previews keep their author's action without nesting a viewer trigger.
 function TicketMediaLink(props: ComponentProps<"a"> & { node?: Element }) {
-  const opensViewer = useContext(ActivityMediaOpensViewer);
   return (
     <ActivityMediaOpensViewer.Provider value={false}>
       <TicketMarkdownLink
         {...props}
-        openProjectFiles={opensViewer && !props.node?.children.some(containsMarkdownMedia)}
+        openProjectFiles={!props.node?.children.some(containsMarkdownMedia)}
       />
     </ActivityMediaOpensViewer.Provider>
   );

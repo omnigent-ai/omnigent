@@ -1,3 +1,4 @@
+import { useRebasePath } from "@/lib/routing";
 import { ExternalLinkIcon, LinkIcon } from "lucide-react";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { projectLinkHref } from "@/lib/projectLinkUrl";
@@ -13,6 +14,7 @@ export function FactoryTicketOutputLink({
   payload: Record<string, unknown>;
   projectId?: string;
 }) {
+  const rebasePath = useRebasePath();
   if (
     projectId &&
     payload.type === "file" &&
@@ -48,7 +50,7 @@ export function FactoryTicketOutputLink({
   if (typeof payload.url !== "string") return null;
   const url = payload.url;
   if (payload.type === "link") {
-    const destination = projectLinkHref(url);
+    const destination = projectLinkHref(url, rebasePath);
     if (!destination) return null;
     const parsed = new URL(destination);
     return (

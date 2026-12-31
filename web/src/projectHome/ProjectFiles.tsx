@@ -36,7 +36,7 @@ import {
   type Page,
   type ProjectFile,
 } from "@/lib/factoryApi";
-import { Link, useSearchParams } from "@/lib/routing";
+import { Link, useRebasePath, useSearchParams } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
 import { projectLinkHref, projectLinkName } from "@/lib/projectLinkUrl";
 import {
@@ -425,8 +425,9 @@ export function ProjectFileRow({
   const ticketSearch = new URLSearchParams(search);
   if (file.ticket_id) ticketSearch.set("ticket", file.ticket_id);
   const isLink = file.type === "link";
+  const rebasePath = useRebasePath();
   const name = isLink ? projectLinkName(file.link_url, file.title) : file.title || file.filename;
-  const destination = isLink ? projectLinkHref(file.link_url) : null;
+  const destination = isLink ? projectLinkHref(file.link_url, rebasePath) : null;
   return (
     <li data-file-list-row className="flex items-center gap-3 p-3">
       {destination ? (
