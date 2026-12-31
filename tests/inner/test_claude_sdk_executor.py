@@ -393,6 +393,106 @@ class TestPromptExtraction(unittest.TestCase):
         text = self._text_of(prompt)
         self.assertNotIn(file_payload, text)
         self.assertIn("What does this document say?", text)
+        self.assertIn("[Previously shared file: doc.pdf]", text)
+
+    def test_cold_reload_keeps_only_the_most_recent_historical_attachments(self):
+        executor = self._make_executor()
+        messages = []
+        for index in range(4):
+            payload = base64.b64encode(f"image-{index}".encode()).decode("ascii")
+            messages.extend(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_image",
+                                "image_url": f"data:image/png;base64,{payload}",
+                                "filename": f"history-{index}.png",
+                            }
+                        ],
+                    },
+                    {"role": "assistant", "content": f"Saw image {index}."},
+                ]
+            )
+        current_payload = base64.b64encode(b"current image").decode("ascii")
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_image",
+                        "image_url": f"data:image/png;base64,{current_payload}",
+                        "filename": "current.png",
+                    }
+                ],
+            }
+        )
+
+        prompt = executor._build_prompt(messages, resume_session=False)
+
+        self.assertIsInstance(prompt, list)
+        images = [block for block in prompt if block.get("type") == "image"]
+        self.assertEqual(len(images), 4)  # Three historical and the current image.
+        text = self._text_of(prompt)
+        self.assertIn("[image previously shared: history-0.png]", text)
+        for index in (1, 2, 3):
+            self.assertIn(f"[Previously shared image: history-{index}.png]", text)
+        self.assertEqual(images[-1]["source"]["data"], current_payload)
+
+    def test_cold_reload_enforces_historical_attachment_byte_budget_only(self):
+        executor = self._make_executor()
+        older_payload = base64.b64encode(b"old").decode("ascii")
+        newer_payload = base64.b64encode(b"new").decode("ascii")
+        current_payload = base64.b64encode(b"current attachment exceeds budget").decode("ascii")
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_file",
+                        "file_data": f"data:application/pdf;base64,{older_payload}",
+                        "filename": "older.pdf",
+                    }
+                ],
+            },
+            {"role": "assistant", "content": "Read the old file."},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_image",
+                        "image_url": f"data:image/png;base64,{newer_payload}",
+                        "filename": "newer.png",
+                    }
+                ],
+            },
+            {"role": "assistant", "content": "Saw the newer image."},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_file",
+                        "file_data": f"data:application/pdf;base64,{current_payload}",
+                        "filename": "current.pdf",
+                    }
+                ],
+            },
+        ]
+
+        with patch(
+            "omnigent.inner.claude_sdk_executor._MAX_REPLAYED_HISTORICAL_ATTACHMENT_BYTES", 4
+        ):
+            prompt = executor._build_prompt(messages, resume_session=False)
+
+        self.assertIsInstance(prompt, list)
+        self.assertEqual(len([block for block in prompt if block.get("type") == "image"]), 1)
+        documents = [block for block in prompt if block.get("type") == "document"]
+        self.assertEqual(len(documents), 1)
+        self.assertEqual(documents[0]["source"]["data"], current_payload)
+        text = self._text_of(prompt)
+        self.assertIn("[file previously shared: older.pdf]", text)
+        self.assertIn("[Previously shared image: newer.png]", text)
 
     def test_cold_reload_keeps_unresolved_history_attachment_visible(self):
         # A resolved and an unresolved attachment in the same history: the
@@ -457,6 +557,68 @@ class TestPromptExtraction(unittest.TestCase):
             rendered,
         )
 
+    def test_prior_render_preserves_unconvertible_fallback_and_marks_capped_blocks(self):
+        from omnigent.inner.claude_sdk_executor import _render_prior_content_blocks
+
+        payload = base64.b64encode(b"synthetic image").decode("ascii")
+        valid = {
+            "type": "input_image",
+            "image_url": f"data:image/png;base64,{payload}",
+            "filename": "capped.png",
+        }
+        unsupported = {
+            "type": "input_audio",
+            "audio_url": "data:audio/wav;base64,QUJD",
+            "filename": "unsupported.wav",
+        }
+
+        rendered = _render_prior_content_blocks(
+            [valid, unsupported], live_attachment_indexes=set()
+        )
+        text = self._text_of(rendered)
+
+        self.assertIn("[image previously shared: capped.png]", text)
+        self.assertIn("[attachment: unsupported.wav, audio/wav, 4 base64 chars]", text)
+
+    def test_historical_attachment_selection_stops_at_count_cap(self):
+        from omnigent.inner import claude_sdk_executor
+
+        payload = base64.b64encode(b"img").decode("ascii")
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_image",
+                        "image_url": f"data:image/png;base64,{payload}",
+                        "filename": f"old-{index}.png",
+                    }
+                ],
+            }
+            for index in range(4)
+        ]
+        messages.append({"role": "user", "content": "latest"})
+
+        with (
+            patch.object(claude_sdk_executor, "_MAX_REPLAYED_HISTORICAL_ATTACHMENTS", 1),
+            patch.object(
+                claude_sdk_executor,
+                "_historical_attachment_payload_bytes",
+                wraps=claude_sdk_executor._historical_attachment_payload_bytes,
+            ) as payload_size,
+        ):
+            selected = claude_sdk_executor._select_replayed_historical_attachments(messages, 4)
+
+        self.assertEqual(selected, {(3, 0)})
+        self.assertEqual(payload_size.call_count, 1)
+
+    def test_estimated_replay_tokens_handles_invalid_base64_payload(self):
+        from omnigent.inner.claude_sdk_executor import _estimated_replay_tokens
+
+        blocks = [{"type": "image", "source": {"type": "base64", "data": "not-base64!"}}]
+
+        self.assertGreaterEqual(_estimated_replay_tokens(blocks), 2_000)
+
     def test_budgeted_fresh_replay_keeps_the_newest_history(self):
         executor = self._make_executor()
         messages = [*_long_prior_messages(), {"role": "user", "content": "What next?"}]
@@ -481,7 +643,7 @@ class TestPromptExtraction(unittest.TestCase):
         self.assertNotIn("turn-", prompt)
         self.assertTrue(prompt.endswith("user: What next?"))
 
-    def test_budgeted_replay_counts_an_image_by_estimate_not_encoded_size(self):
+    def test_budgeted_replay_counts_large_image_payload_toward_history_budget(self):
         executor = self._make_executor()
         image_payload = base64.b64encode(b"\0" * 300_000).decode("ascii")
         messages = [
@@ -498,10 +660,10 @@ class TestPromptExtraction(unittest.TestCase):
 
         prompt = executor._build_prompt(messages, resume_session=False, history_token_budget=2_100)
 
-        self.assertEqual(len([block for block in prompt if block.get("type") == "image"]), 1)
-        text = self._text_of(prompt)
-        self.assertIn("Keep this image.", text)
-        self.assertNotIn("omitted", text)
+        self.assertIsInstance(prompt, str)
+        self.assertNotIn("Keep this image.", prompt)
+        self.assertIn("omitted to fit the model's context window", prompt)
+        self.assertTrue(prompt.endswith("user: What next?"))
 
     def test_budgeted_replay_counts_a_pdf_by_its_encoded_size(self):
         executor = self._make_executor()
