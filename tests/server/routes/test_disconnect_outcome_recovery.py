@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from omnigent.server import session_live_state
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.debug_log_helpers import capture_debug_rows
 
@@ -38,6 +39,7 @@ async def test_disconnect_failure_outcome_after_reconnect(
     sessions_module._session_status_cache[session_id] = "running"
     snapshot = store.get_conversation(session_id)
     assert snapshot is not None
+    session_live_state.configure(store)
     try:
         await sessions_module._mark_runner_sessions_offline(
             [snapshot],
@@ -75,6 +77,7 @@ async def test_disconnect_failure_outcome_after_reconnect(
         disconnect_outcome.reset_for_tests()
         sessions_module._session_status_cache.pop(session_id, None)
         session_stream.close(session_id)
+        session_live_state.configure(None)
 
 
 @pytest.mark.asyncio
@@ -94,6 +97,7 @@ async def test_passive_reconnect_keeps_genuine_failure_unwatched(db_uri: str) ->
         },
     )
     sessions_module._session_status_cache[conv.id] = "failed"
+    session_live_state.configure(store)
     try:
         with capture_debug_rows("server") as rows:
             await sessions_module._publish_runner_recovered_status(
@@ -109,3 +113,4 @@ async def test_passive_reconnect_keeps_genuine_failure_unwatched(db_uri: str) ->
         disconnect_outcome.reset_for_tests()
         sessions_module._session_status_cache.pop(conv.id, None)
         session_stream.close(conv.id)
+        session_live_state.configure(None)

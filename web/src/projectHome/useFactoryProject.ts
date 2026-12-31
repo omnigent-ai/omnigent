@@ -7,6 +7,7 @@ import {
   factoryKeys,
   getFactorySettings,
   listSharedFactoryProjects,
+  type FactorySettings,
   type FactoryStage,
 } from "@/lib/factoryApi";
 import { useSearchParams } from "@/lib/routing";
@@ -88,6 +89,14 @@ export async function readFactorySettings(projectId: string) {
   }
 }
 
+/** Whether the caller has the creator's controls: the owner always, else the server's answer. */
+export function creatorControlsFor(
+  settings: FactorySettings | null | undefined,
+  owner: boolean,
+): boolean {
+  return owner || settings?.creator_controls === true;
+}
+
 /** Resolve the name-based project route, then let the server decide its Factory opt-in. */
 export function useFactoryProject(projectName: string): {
   projectId: string | null;
@@ -102,8 +111,11 @@ export function useFactoryProject(projectName: string): {
   permissionLevel: number | null;
   /** Review stage from the existing settings observer, withheld when access is refused. */
   reviewStage?: string | null;
+  /** Mandate from the same settings observer, withheld when access is refused. */
+  mandate?: string;
   canCreateSession: boolean;
   owner: boolean;
+  creatorControls: boolean;
   pending: boolean;
   error: Error | null;
   retry: () => void;
@@ -146,6 +158,7 @@ export function useFactoryProject(projectName: string): {
   const denied = isLastingRefusal(settings.error);
   return {
     owner: ownProject !== undefined,
+    creatorControls: creatorControlsFor(settings.data, ownProject !== undefined),
     betaAvailable: featureOn && !denied && settings.data?.beta_available === true,
     homeSpaceSupported:
       featureOn && !denied && settings.data !== undefined && "home_space_id" in settings.data,
@@ -169,6 +182,7 @@ export function useFactoryProject(projectName: string): {
     permissionLevel:
       featureOn && !denied && settings.data !== undefined ? settings.data.permission_level : null,
     reviewStage: featureOn && !denied ? settings.data?.review_stage : undefined,
+    mandate: featureOn && !denied ? settings.data?.mandate : undefined,
     pending:
       serverInfo === "loading" ||
       (featureOn &&

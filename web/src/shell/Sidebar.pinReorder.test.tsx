@@ -578,9 +578,15 @@ describe("unpinning from a sidebar row", () => {
     expect(mocks.pinFn).not.toHaveBeenCalled();
   });
 
-  // Sonner keeps toasts in module state across mounts.
+  beforeEach(() => {
+    vi.spyOn(globalThis, "setTimeout");
+  });
+
+  // Sonner keeps toasts in module state across mounts. The pill's close timer outlasts the
+  // test, and must not fire once the page is gone.
   afterEach(() => {
     toast.dismiss();
+    for (const { value } of vi.mocked(setTimeout).mock.results) clearTimeout(value);
   });
 
   it.each([

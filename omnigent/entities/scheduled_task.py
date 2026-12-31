@@ -19,7 +19,7 @@ comments, and schema on "scheduled task"; only presentation strings say
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict
@@ -176,6 +176,9 @@ class ScheduledTask:
         agent set for its own session, or ``"timer"`` for a wake an agent set with
         ``sys_timer_set``. Clients list both apart from automations, and only a
         timer is scheduled and fired differently.
+    :param owner_team: The team that owns the task, e.g. ``"platform"``, while ``user_id``
+        stays the person who created it. Set only when the task is created. ``None`` for a
+        personal task and for every task saved before the field existed.
     """
 
     id: str
@@ -214,6 +217,7 @@ class ScheduledTask:
     project_id: str | None = None
     delegation_ref: str | None = None
     trigger_config: dict[str, Any] | None = None
+    owner_team: str | None = None
 
     @property
     def continues_session(self) -> bool:
@@ -248,6 +252,9 @@ class ScheduledTaskRun:
         prompt is about to leave its executor, then ``"started"``. ``None`` on a
         run that was never claimed, or was claimed by a release that doesn't
         record it.
+    :param follows_hand_back: Set by a timer's claim when its previous firing was handed
+        back to another route (``timer_host_moved``), or deferred after one; never stored.
+    :param paused_task: Set when recording this run's failure also paused its task; never stored.
     """
 
     id: str
@@ -264,3 +271,35 @@ class ScheduledTaskRun:
     host_id: str | None = None
     lease_expires_at: int | None = None
     prompt_dispatch: str | None = None
+    follows_hand_back: bool = field(default=False, compare=False)
+    paused_task: bool = field(default=False, compare=False)
+
+
+# The error codes a run gets when its agent reports it blocked or failed.
+AGENT_REPORTED_ERROR_CODES: dict[str, str] = {
+    "blocked": "agent_reported_blocked",
+    "failed": "agent_reported_failed",
+}
+# Fits a 256-character label value after the run id and outcome.
+AGENT_REPORTED_REASON_MAX_CHARS = 200
+
+
+def encode_agent_reported_outcome(run_id: str, outcome: str, reason: str) -> str:
+    """The label value for a run's reported outcome, e.g. ``"<run id> blocked <reason>"``."""
+    return f"{run_id} {outcome} {reason}"
+
+
+def agent_reported_failure(value: str | None, run_id: str) -> tuple[str, str] | None:
+    """The ``(error_code, reason)`` a label value reports for *run_id*, if any."""
+    parts = (value or "").split(" ", 2)
+    if len(parts) != 3 or parts[0] != run_id or parts[1] not in AGENT_REPORTED_ERROR_CODES:
+        return None
+    reason = parts[2]
+    if (
+        not reason.strip()
+        or len(reason) > AGENT_REPORTED_REASON_MAX_CHARS
+        or "\r" in reason
+        or "\n" in reason
+    ):
+        return None
+    return AGENT_REPORTED_ERROR_CODES[parts[1]], reason

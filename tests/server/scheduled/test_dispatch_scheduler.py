@@ -21,6 +21,7 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     StartupLeaseLost,
 )
 from omnigent.server.scheduled.schedule import (
+    fire_offset_seconds,
     next_scheduled_time,
     occurrence_host_id,
     sandbox_host_id,
@@ -29,6 +30,7 @@ from omnigent.server.scheduled.schedule import (
 )
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import recorded_statements
 from tests.server.scheduled.test_scheduler import FakeClock
 
 _SCHEDULER_LOGGER = "omnigent.server.scheduled.dispatch_scheduler"
@@ -309,7 +311,7 @@ async def test_scan_pages_past_unowned_tasks_and_ownership_errors(
     assert store.list_runs(own.id)[0][0].status == "running"
     assert store.list_runs(ordered[0].id)[0] == []
     observed = _events(caplog, "scheduled_run_occurrence_observed")
-    assert {event["task_id"] for event in observed} == {task.id for task in tasks}
+    assert [event["task_id"] for event in observed] == [own.id]
     assert all(event["observed_at"] == int(clock.now()) for event in observed)
     assert all(event["rrule"] == tasks[0].rrule for event in observed)
     created_at_by_task_id = {task.id: task.created_at for task in tasks}
@@ -331,7 +333,49 @@ async def test_scan_pages_past_unowned_tasks_and_ownership_errors(
     )
 
 
-async def test_startup_limit_leaves_unclaimed_work_for_next_poll(store) -> None:
+async def test_replicas_observe_only_owned_staggered_occurrences(store, caplog, monkeypatch):
+    _create_tasks_half_past_the_hour(monkeypatch)
+    tasks = [_task(store, str(i), host_id=uuid.uuid4().hex) for i in range(2)]
+    due = tasks[0].next_run_at
+    assert {task.next_run_at for task in tasks} == {due}
+    assert all(fire_offset_seconds(task.id, 120) > 0 for task in tasks)
+    clock = FakeClock(due)
+    caplog.set_level(logging.INFO)
+
+    async def fire(task, lease):
+        await lease.finish("running")
+
+    schedulers = [
+        PersistentTaskScheduler(
+            store,
+            fire,
+            AsyncMock(),
+            owned_hosts=AsyncMock(side_effect=lambda keys, host=task.host_id: [host]),
+            fire_stagger=lambda: 120,
+            now=clock.now,
+        )
+        for task in tasks
+    ]
+    for index, scheduler in enumerate(schedulers):
+        await scheduler.poll_once()
+        observed = _events(caplog, "scheduled_run_occurrence_observed")
+        assert [event["task_id"] for event in observed] == [task.id for task in tasks[: index + 1]]
+        assert all(event["observed_at"] == due for event in observed)
+    assert all(store.list_runs(task.id)[0] == [] for task in tasks)
+
+    for scheduler in schedulers:
+        await scheduler.poll_once()
+    assert len(_events(caplog, "scheduled_run_occurrence_observed")) == 2
+    clock.advance(120)
+    for scheduler in schedulers:
+        await scheduler.poll_once()
+        await _drain(scheduler)
+    assert len(_events(caplog, "scheduled_run_occurrence_observed")) == 2
+    assert all(len(store.list_runs(task.id)[0]) == 1 for task in tasks)
+
+
+async def test_startup_limit_leaves_unclaimed_work_for_next_poll(store, caplog) -> None:
+    caplog.set_level(logging.INFO)
     tasks = [_task(store, str(i)) for i in range(2)]
     clock = FakeClock(max(task.next_run_at for task in tasks))
     started = asyncio.Event()
@@ -345,12 +389,22 @@ async def test_startup_limit_leaves_unclaimed_work_for_next_poll(store) -> None:
     scheduler = PersistentTaskScheduler(store, fire, AsyncMock(), now=clock.now, max_startups=1)
     await scheduler.poll_once()
     await asyncio.wait_for(started.wait(), 10)
-    assert len(store.list_due_tasks(int(clock.now()))) == 1
+    [waiting] = store.list_due_tasks(int(clock.now()))
+    observed = _events(caplog, "scheduled_run_occurrence_observed")
+    assert {event["task_id"] for event in observed} == {task.id for task in tasks}
+    assert any(
+        event["task_id"] == waiting.id and event["observed_at"] == int(clock.now())
+        for event in observed
+    )
+    clock.advance(15)
+    await scheduler.poll_once()
+    assert _events(caplog, "scheduled_run_occurrence_observed") == observed
     release.set()
     await _drain(scheduler)
     await scheduler.poll_once()
     await _drain(scheduler)
     assert store.list_due_tasks(int(clock.now())) == []
+    assert _events(caplog, "scheduled_run_occurrence_observed") == observed
 
 
 @pytest.mark.parametrize("transient_failure", [False, True])
@@ -4160,3 +4214,56 @@ async def test_wakes_do_not_put_off_the_periodic_poll(store) -> None:
     finally:
         await scheduler.stop()
     assert len([at for at in due_reads if at >= started]) >= 2
+
+
+async def _failing_polls(
+    store, db_uri, task, failure_backoff, *, count, error_code="launch_failed"
+) -> list[tuple[int, int]]:
+    """Fail the task's next *count* runs; return each one's gap to the next and its statements."""
+    clock = FakeClock(task.next_run_at)
+
+    async def fire(_task, lease):
+        await lease.finish("failed", error_code=error_code)
+
+    scheduler = PersistentTaskScheduler(
+        store,
+        fire,
+        AsyncMock(),
+        now=clock.now,
+        busy_until=AsyncMock(return_value=None),
+        failure_backoff=failure_backoff,
+    )
+    polls = []
+    for _ in range(count):
+        due = store.get(task.id).next_run_at
+        clock.advance(due - clock.now())
+        with recorded_statements(db_uri) as statements:
+            await scheduler.poll_once()
+            await _drain(scheduler)
+        polls.append((store.get(task.id).next_run_at - due, len(statements)))
+    assert [run.status for run in store.list_runs(task.id)[0]] == ["failed"] * count
+    return polls
+
+
+async def test_failing_automations_slow_down_only_while_the_feature_is_on(store, db_uri) -> None:
+    # The server checks a trigger every two minutes, so a wait shows in its next check.
+    task = _task(store, prompt=_TRIGGER_PROMPT, session_mode="continue")
+    # Read at each failure: off, unreadable, on, off again.
+    answers = Mock(side_effect=[False, RuntimeError("flag service down"), True, False])
+    polls = await _failing_polls(store, db_uri, task, answers, count=4)
+    assert [gap for gap, _ in polls] == [120, 120, 5 * 60 + 120, 120]
+    # The first poll also does start-up work, so compare the later ones.
+    _, unreadable, on, off = (statements for _, statements in polls)
+    assert unreadable == off < on
+
+
+async def test_a_proactive_task_is_never_slowed_or_paused(store, db_uri) -> None:
+    from omnigent.server.proactive_agent import PROACTIVE_AGENT_ID
+
+    created = store.create(
+        uuid.uuid4().hex, "t", "p", "FREQ=MINUTELY;INTERVAL=10", None, PROACTIVE_AGENT_ID, "UTC"
+    )
+    polls = await _failing_polls(
+        store, db_uri, store.get(created.id), lambda: True, count=8, error_code="host_not_found"
+    )
+    assert [gap for gap, _ in polls] == [600] * 8

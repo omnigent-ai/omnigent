@@ -24,7 +24,16 @@ import urllib.parse
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableMapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TypeGuard
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    NamedTuple,
+    NotRequired,
+    Protocol,
+    TypedDict,
+    TypeGuard,
+)
 
 from omnigent.util.claude_launch_args import (
     claude_legacy_launch_prompt,
@@ -50,6 +59,7 @@ if TYPE_CHECKING:
     from omnigent.harnesses.opencode_native.client import OpenCodeClient
     from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+    from omnigent.inner.sandbox import SandboxPolicy
     from omnigent.inner.terminal import TerminalInstance
     from omnigent.runner.subagent_routing import SubagentRouter
     from omnigent.runner.turn_routing import TurnRouter
@@ -134,6 +144,7 @@ from omnigent.runner.session_instructions import (
     claim_instructions_publication,
     latest_session_instructions,
     latest_session_skills,
+    latest_session_update_instructions,
     remember_given_instructions,
 )
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
@@ -483,7 +494,10 @@ async def _refresh_claude_permission_hook_auth(
     :param refresh_interval_s: Delay between snapshot refreshes.
     """
     from omnigent.cli_auth import databricks_request_headers
-    from omnigent.harnesses.claude_native.bridge import update_permission_hook_auth_headers
+    from omnigent.harnesses.claude_native.bridge import (
+        permission_hook_generation,
+        update_permission_hook_auth_headers,
+    )
 
     last_token: str | None = None
     while True:
@@ -492,7 +506,15 @@ async def _refresh_claude_permission_hook_auth(
             token = await asyncio.to_thread(auth_token_factory)
             if token and token != last_token:
                 headers = databricks_request_headers(server_url, bearer_token=token)
-                if update_permission_hook_auth_headers(bridge_dir, headers):
+                # Read on the loop before the worker starts: if this refresh is cancelled
+                # and its worker resumes after a relaunch, the newer write wins.
+                generation = permission_hook_generation(bridge_dir)
+                if await asyncio.to_thread(
+                    update_permission_hook_auth_headers,
+                    bridge_dir,
+                    headers,
+                    expected_generation=generation,
+                ):
                     last_token = token
         except asyncio.CancelledError:
             raise
@@ -519,6 +541,9 @@ _TERMINAL_INTERACTIVE_POLL_INTERVAL_S = 0.15
 _CODEX_LOGIN_EXIT_POLL_INTERVAL_S = 1.0
 # How often a starting pane is read for a launcher sign-in prompt.
 _CODEX_SIGN_IN_POLL_INTERVAL_S = 2.0
+# A starting pane whose liveness probes the host refuses (EAGAIN) this long fails
+# with the host's process limit rather than waiting on a pane it can't check.
+_CODEX_STARTUP_LIVENESS_REFUSED_LIMIT_S = 30.0
 
 # Background Codex app-server instances for host-spawned codex-native
 # runners, kept referenced so they aren't garbage-collected mid-run.
@@ -2115,6 +2140,7 @@ async def _auto_create_opencode_terminal(
         clear_bridge_state,
         connect_env_provider_keys,
         prepare_bridge_dir,
+        restore_user_api_keys,
         seed_opencode_auth,
         seeded_provider_ids,
         write_bridge_state,
@@ -2123,6 +2149,7 @@ async def _auto_create_opencode_terminal(
     )
     from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+    from omnigent.onboarding.opencode_auth import user_opencode_credentials
 
     launch_config = await _opencode_native_launch_config(
         session_id=session_id,
@@ -2146,6 +2173,11 @@ async def _auto_create_opencode_terminal(
     await to_thread_joined(clear_bridge_state, bridge_dir)
 
     model_override = launch_config.model_override or _opencode_native_model_from_spec(agent_spec)
+    # executor.variant pins the bundle's own model, so a session/CLI override drops it.
+    spec_variant = (
+        None if launch_config.model_override else _opencode_native_variant_from_spec(agent_spec)
+    )
+    spec_model = model_override
     # opencode reads providers, MCP, plugins and permissions only from its config
     # file, so always write the per-session opencode.json before the server boots.
     from omnigent.harnesses.opencode_native.bridge import xdg_config_home_for_bridge_dir
@@ -2297,15 +2329,26 @@ async def _auto_create_opencode_terminal(
     # servers. The agent spec plus the Omnigent relay above are the complete
     # task-scoped tool allowlist for this bridge-owned session.
     config = maybe_merge_user_provider_config(config, include_user_mcp_servers=False)
+    # The variant pins the bundle's model, or the configured default when the bundle
+    # names none; a gateway or managed-connect model that replaced it drops the pin.
+    if spec_variant and model_override == spec_model:
+        base_model = model_override or config.get("model")
+        model_override = _pin_opencode_variant(
+            base_model if isinstance(base_model, str) else None,
+            spec_variant,
+            session_id=session_id,
+        )
+        if model_override and config.get("model") == base_model:
+            config["model"] = model_override
     write_opencode_provider_config(
         xdg_config_home,
         config,
         client_surface=resource_registry.client_surface(session_id),
     )
 
-    # The per-session DB imports $XDG_DATA_HOME/opencode/auth.json once when it is
-    # created; seed it with the user's auth.json and v2 SQLite credentials.
-    seed_opencode_auth(bridge_dir)
+    # Use one snapshot for OpenCode's auth.json import and the fresh DB restore.
+    credentials = await asyncio.to_thread(user_opencode_credentials)
+    await to_thread_joined(seed_opencode_auth, bridge_dir, auth=credentials.auth)
 
     # Start the Omnigent builtin-tool relay BEFORE opencode boots, so
     # ``tool_relay.json`` exists when opencode launches the ``serve-mcp`` MCP
@@ -2343,10 +2386,31 @@ async def _auto_create_opencode_terminal(
     try:
         client = server.client()
         try:
-            # Keys that live only in the runner's environment reach the
-            # per-session server through its integration API (best effort).
+            # A fresh per-session DB skips the seeded auth.json import, so restore the
+            # user's API keys (best effort). Keep it before the env keys: connect/key
+            # 404s on a fresh server until the restore's GET /api/integration ran.
+            session_credentials: frozenset[str] | None = None
             try:
-                await connect_env_provider_keys(client, stored=seeded_provider_ids(bridge_dir))
+                session_credentials = await restore_user_api_keys(
+                    client, api_keys=credentials.api_keys
+                )
+            except Exception:
+                _logger.warning(
+                    "opencode launch: API key restore failed for %s",
+                    session_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+            # Keys that live only in the runner's environment reach the per-session
+            # server through its integration API (best effort). They skip integrations
+            # the session holds, so an OAuth-only provider (not copied) can use one.
+            stored_ids = (
+                await asyncio.to_thread(seeded_provider_ids, bridge_dir)
+                if session_credentials is None
+                else session_credentials
+            )
+            try:
+                await connect_env_provider_keys(client, stored=stored_ids)
             except Exception:
                 _logger.warning(
                     "opencode launch: env provider key hand-off failed for %s",
@@ -2649,6 +2713,57 @@ def _opencode_native_model_from_spec(
         return _resolve_spec_model(spec)
     except Exception:  # noqa: BLE001 - model resolution is best effort.
         return None
+
+
+def _opencode_native_variant_from_spec(
+    agent_spec: AgentSpec | ResolvedSpec | None,
+) -> str | None:
+    """
+    Resolve the OpenCode variant pin from a resolved agent spec.
+
+    :param agent_spec: Optional resolved agent spec.
+    :returns: The spec's ``executor.variant``, e.g. ``"max"``, or ``None``.
+    """
+    if agent_spec is None:
+        return None
+    spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
+    return spec.executor.variant
+
+
+def _pin_opencode_variant(model: str | None, variant: str, *, session_id: str) -> str | None:
+    """
+    Pin *variant* on *model* as its ``#variant`` suffix.
+
+    OpenCode applies a variant only together with a model (``POST
+    /api/session/{id}/model``), so the pin rides the ``provider/model#variant``
+    id. An explicit variant replaces a different suffix on *model* (logged).
+
+    :param model: Qualified model id, e.g. ``"openai/gpt-5"``, or ``None``.
+    :param variant: The ``executor.variant`` pin, e.g. ``"max"``.
+    :param session_id: Conversation id, used only for log lines.
+    :returns: e.g. ``"openai/gpt-5#max"``, or ``None`` (logged) when there is
+        no model to pin the variant on.
+    """
+    if not model:
+        _logger.warning(
+            "opencode launch for session %s: executor.variant %r is not applied because "
+            "no default model is configured.",
+            session_id,
+            variant,
+        )
+        return None
+    base, sep, suffix = model.rpartition("#")
+    if not sep:
+        base = model
+    elif suffix and suffix != variant:
+        _logger.warning(
+            "opencode launch for session %s: executor.variant %r overrides the "
+            "model-id suffix variant %r.",
+            session_id,
+            variant,
+            suffix,
+        )
+    return f"{base}#{variant}"
 
 
 def _opencode_model_ref(model: str | None) -> dict[str, str] | None:
@@ -5951,6 +6066,22 @@ async def _link_codex_framework_skills(
         )
 
 
+def _one_model_listing_per_launch(
+    launch: Callable[..., Awaitable[SessionResourceView]],
+) -> Callable[..., Awaitable[SessionResourceView]]:
+    """Run a Codex launch so it asks each workspace for its model list at most once."""
+
+    @functools.wraps(launch)
+    async def scoped(*args: Any, **kwargs: Any) -> SessionResourceView:
+        from omnigent.harnesses.codex_native.app_server import codex_launch_listing_scope
+
+        with codex_launch_listing_scope():
+            return await launch(*args, **kwargs)
+
+    return scoped
+
+
+@_one_model_listing_per_launch
 async def _auto_create_codex_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -6945,6 +7076,7 @@ async def _auto_create_codex_terminal(
             session_id=session_id,
             server_client=server_client,
             terminal_instance=terminal_instance,
+            retrust=app_server.retrust_plugin_hooks,
         ),
         name=f"codex-forwarder-{session_id}",
     )
@@ -7009,6 +7141,18 @@ class _CodexTerminalExited(RuntimeError):
         super().__init__(_terminal_exit_summary(instance, "Codex", before_thread=True))
 
 
+class _CodexLivenessRefused(RuntimeError):
+    """The host kept refusing the processes that check the starting TUI's pane."""
+
+    def __init__(self, instance: TerminalInstance, refused_seconds: float) -> None:
+        self.instance = instance
+        self.refused_seconds = refused_seconds
+        super().__init__(
+            "Codex never started a thread, and the host refused the runner new "
+            f"processes for {refused_seconds:.0f}s, so it couldn't check on Codex's terminal."
+        )
+
+
 class _CodexSignInPromptSeen(RuntimeError):
     """The live pane shows a stable launcher sign-in prompt before any thread started."""
 
@@ -7051,6 +7195,9 @@ async def _wait_for_codex_thread_or_terminal_exit(
 
     async def wait_for_exit() -> None:
         while await instance.is_alive():
+            refused_seconds = instance.liveness_refused_seconds()
+            if refused_seconds >= _CODEX_STARTUP_LIVENESS_REFUSED_LIMIT_S:
+                raise _CodexLivenessRefused(instance, refused_seconds)
             await asyncio.sleep(poll_interval_s)
 
     async def wait_for_sign_in_prompt() -> None:
@@ -7217,6 +7364,7 @@ async def _run_codex_forwarder_with_hook_review(
     session_id: str,
     server_client: httpx.AsyncClient | None,
     terminal_instance: TerminalInstance | None,
+    retrust: Callable[[int | None], Awaitable[list[str] | None]] | None = None,
 ) -> None:
     """Keep startup hook approval mirrored for as long as the Codex forwarder runs."""
     review_task: asyncio.Task[None] | None = None
@@ -7228,6 +7376,7 @@ async def _run_codex_forwarder_with_hook_review(
                 client=server_client,
                 session_id=session_id,
                 terminal=terminal_instance,
+                retrust=retrust,
             ),
             name=f"codex-hook-review-{session_id}",
         )
@@ -7463,7 +7612,13 @@ async def _codex_discover_thread_and_forward(
                 # exit itself rather than the generic TimeoutError.
                 exit_attribution: dict[str, object] = {}
                 exit_diagnosis = None
-                if isinstance(exc, _CodexTerminalExited) or diagnostics.get(
+                if isinstance(exc, _CodexLivenessRefused):
+                    from omnigent.runner.launch_failure import HOST_PROCESS_LIMIT
+
+                    exit_diagnosis = HOST_PROCESS_LIMIT
+                    exit_attribution["error_category"] = HOST_PROCESS_LIMIT.category.value
+                    exit_attribution["error_code"] = HOST_PROCESS_LIMIT.error_code
+                elif isinstance(exc, _CodexTerminalExited) or diagnostics.get(
                     "terminal_exited_undetected"
                 ):
                     from omnigent.inner.terminal import process_start_refused_recently
@@ -7490,7 +7645,9 @@ async def _codex_discover_thread_and_forward(
                     "harness": "codex-native",
                     "phase": "thread_discovery",
                     "reason": (
-                        "terminal_exited"
+                        "liveness_refused"
+                        if isinstance(exc, _CodexLivenessRefused)
+                        else "terminal_exited"
                         if isinstance(exc, _CodexTerminalExited)
                         else "timeout"
                         if isinstance(exc, TimeoutError)
@@ -7532,6 +7689,8 @@ async def _codex_discover_thread_and_forward(
                     # The app-server stayed healthy; lead with the TUI's actual
                     # failure instead of the generic thread-discovery wrapper.
                     summary = _terminal_exit_summary(exc.instance, "Codex", before_thread=True)
+                elif isinstance(exc, _CodexLivenessRefused):
+                    summary = str(exc)
                 else:
                     if isinstance(exc, TimeoutError):
                         timeout_seconds = (
@@ -7882,6 +8041,8 @@ async def _auto_create_antigravity_terminal(
     :raises RuntimeError: If the session snapshot or required runner env is
         unavailable.
     """
+    from omnigent.config import load_effective_config
+    from omnigent.harness_startup_config import resolve_harness_command
     from omnigent.harnesses.antigravity_native.bridge import (
         ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
         AntigravityNativeBridgeState,
@@ -8040,7 +8201,10 @@ async def _auto_create_antigravity_terminal(
         agy_home_dir(bridge_dir),
         launch_env={**os.environ, **env_overrides},
     )
-    argv = [argv[0], f"--gemini_dir={agy_gemini_dir(bridge_dir)}", *argv[1:]]
+    command = resolve_harness_command(
+        "antigravity-native", default=argv[0], cfg=load_effective_config(workspace=workspace)
+    )
+    argv = [command, f"--gemini_dir={agy_gemini_dir(bridge_dir)}", *argv[1:]]
     from omnigent.harnesses.antigravity_native.gateway import wrap_agy_gateway_launch
 
     argv = wrap_agy_gateway_launch(argv, env_overrides)
@@ -9469,7 +9633,11 @@ def _claude_terminal_env_unset(
     ]
 
 
-def _claude_terminal_launch_cwd(spec: TerminalEnvSpec, parent_os_env: OSEnvSpec | None) -> Path:
+def _claude_terminal_launch_cwd(
+    spec: TerminalEnvSpec,
+    parent_os_env: OSEnvSpec | None,
+    sandbox_policy: SandboxPolicy | None = None,
+) -> Path:
     """
     Return the directory the native Claude terminal pane starts in.
 
@@ -9480,6 +9648,7 @@ def _claude_terminal_launch_cwd(spec: TerminalEnvSpec, parent_os_env: OSEnvSpec 
     :param spec: The Claude terminal launch spec.
     :param parent_os_env: The agent's os_env the terminal inherits from, or
         ``None``.
+    :param sandbox_policy: The pane's active sandbox policy, or ``None``.
     :returns: The resolved Claude cwd, e.g. ``Path("/home/user/repo")``.
     :raises OmnigentError: If an ``env --chdir`` target is not an existing
         directory the runner can enter; the real ``env`` would refuse to
@@ -9488,7 +9657,9 @@ def _claude_terminal_launch_cwd(spec: TerminalEnvSpec, parent_os_env: OSEnvSpec 
     effective = build_terminal_os_env_spec(spec, parent_os_env_spec=parent_os_env)
     cwd = Path(effective.cwd or os.getcwd()).resolve()
     chdir = env_wrapper_chdir(
-        spec.command or "", list(spec.args), _claude_terminal_pre_wrapper_env(spec)
+        spec.command or "",
+        list(spec.args),
+        _claude_terminal_pre_wrapper_env(spec, sandbox_policy),
     )
     if chdir is None:
         return cwd
@@ -9502,7 +9673,147 @@ def _claude_terminal_launch_cwd(spec: TerminalEnvSpec, parent_os_env: OSEnvSpec 
     return target
 
 
-def _claude_terminal_pre_wrapper_env(spec: TerminalEnvSpec) -> dict[str, str]:
+def _pin_sandboxed_claude_transcript_root(
+    bridge_dir: Path,
+    spec: TerminalEnvSpec,
+    parent_os_env: OSEnvSpec | None,
+    launch_cwd: Path,
+    launch_env: Mapping[str, str],
+    launch_env_resolved: bool,
+    sandbox_policy: SandboxPolicy | None,
+) -> Path:
+    """
+    Pin the project folder a sandboxed Claude launch keeps its transcripts in.
+
+    :param bridge_dir: The session's bridge directory.
+    :param spec: The Claude terminal launch spec.
+    :param parent_os_env: The agent's os_env the terminal inherits from.
+    :param launch_cwd: Claude's resolved launch cwd.
+    :param launch_env: Claude's resolved launch environment.
+    :param launch_env_resolved: Whether the launch command was fully modeled.
+    :param sandbox_policy: The pane's active sandbox policy, whose masks a symlinked
+        transcript folder may not reach.
+    :returns: The project folder pinned for this launch and its resume lookup.
+    :raises OmnigentError: When the wrapper hides Claude's cwd or config dir, or
+        the sandbox may write the records that hold each session's folder.
+    """
+    from omnigent.harnesses.claude_native.bridge import (
+        set_sandboxed_transcript_root,
+        transcript_root_records_writable,
+    )
+    from omnigent.inner.sandbox import _resolve_grant_root
+
+    if not launch_env_resolved:
+        # An unmodeled wrapper may change Claude's cwd or config dir out of sight.
+        raise OmnigentError(
+            "Cannot resolve this sandboxed Claude terminal's launch command to Claude. "
+            "Use a command that resolves to claude, or use the default launch.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    effective = build_terminal_os_env_spec(spec, parent_os_env_spec=parent_os_env)
+    terminal_cwd = Path(effective.cwd or os.getcwd()).resolve()
+    sandbox = effective.sandbox
+    # The cwd is read-only unless a write grant names it, as ``"."`` does.
+    directory_grants = [
+        _resolve_grant_root(terminal_cwd, grant.path)
+        for grant in (sandbox.write_path_specs if sandbox is not None else ())
+    ]
+    grants = [
+        *directory_grants,
+        *(
+            _resolve_grant_root(terminal_cwd, path)
+            for path in ((sandbox.write_files or []) if sandbox is not None else ())
+        ),
+    ]
+    if transcript_root_records_writable(bridge_dir, grants):
+        raise OmnigentError(
+            "A sandboxed Claude terminal's write grants must not include the host's "
+            "Claude bridge folder.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    # Its transcripts, and its sub-agents', live in the project folder its launch
+    # cwd and config dir select.
+    project_dir = _claude_launch_project_dir(launch_cwd, launch_env)
+    # Exact-file grants authorize no folder beneath them, so only directory grants count.
+    masked_roots = (sandbox_policy.mask_paths or []) if sandbox_policy is not None else []
+    try:
+        set_sandboxed_transcript_root(
+            bridge_dir,
+            project_dir,
+            write_roots=directory_grants,
+            masked_roots=masked_roots,
+            allow_hidden=(sandbox_policy.cwd_allow_hidden or [])
+            if sandbox_policy is not None
+            else [],
+        )
+    except RuntimeError as refusal:
+        raise OmnigentError(str(refusal), code=ErrorCode.INVALID_INPUT) from refusal
+    return project_dir
+
+
+def _claude_launch_project_dir(cwd: Path, env: Mapping[str, str]) -> Path:
+    """
+    Return the folder a Claude launched in *cwd* with *env* keeps its transcripts in.
+
+    :param cwd: Claude's resolved launch cwd, e.g. ``Path("/home/user/repo/sub")``.
+    :param env: Claude's launch environment, e.g. ``{"HOME": "/home/user"}``.
+    :returns: ``<config dir>/projects/<sanitized cwd>``, where the config dir is
+        ``CLAUDE_CONFIG_DIR`` (relative to *cwd*) or ``$HOME/.claude``.
+    """
+    import re
+    import unicodedata
+
+    from omnigent.claude_paths import (
+        claude_account_home_dir,
+        claude_joined_path,
+        claude_project_folder_name,
+    )
+
+    config_dir = env.get("CLAUDE_CONFIG_DIR")
+    project_name = env.get("CLAUDE_CODE_PROJECT_DIR_NAME") if config_dir else None
+    if project_name is not None:
+        # Claude also excludes Windows device names from this portable folder name.
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", project_name) or re.fullmatch(
+            r"con|prn|aux|nul|com[0-9]|lpt[0-9]", project_name, re.IGNORECASE
+        ):
+            raise OmnigentError(
+                "Invalid CLAUDE_CODE_PROJECT_DIR_NAME: use 1-64 ASCII letters, digits, "
+                "underscores or hyphens, excluding Windows device names.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+    if config_dir is None:
+        config_dir = os.path.join(env.get("HOME") or str(claude_account_home_dir()), ".claude")
+    projects = claude_joined_path(cwd, unicodedata.normalize("NFC", config_dir), "projects")
+    return projects / (
+        project_name if project_name is not None else claude_project_folder_name(str(cwd))
+    )
+
+
+def _claude_terminal_sandbox_policy(
+    spec: TerminalEnvSpec, parent_os_env: OSEnvSpec | None
+) -> SandboxPolicy | None:
+    """
+    Return the sandbox policy the native Claude terminal pane runs under.
+
+    Resolves it from the spec as terminal creation does, so the environment derived
+    from the pane filters inherited variables the same way the pane does.
+
+    :param spec: The Claude terminal launch spec.
+    :param parent_os_env: The agent's os_env the terminal inherits from, or ``None``.
+    :returns: The active policy, or ``None`` when the pane is not sandboxed.
+    """
+    from omnigent.inner.sandbox import resolve_sandbox
+
+    effective = build_terminal_os_env_spec(spec, parent_os_env_spec=parent_os_env)
+    if effective.sandbox is None or effective.sandbox.type == "none":
+        return None
+    policy = resolve_sandbox(effective, Path(effective.cwd or os.getcwd()).resolve())
+    return policy if policy.active else None
+
+
+def _claude_terminal_pre_wrapper_env(
+    spec: TerminalEnvSpec, sandbox_policy: SandboxPolicy | None = None
+) -> dict[str, str]:
     """
     Return the environment a Claude launch command starts with.
 
@@ -9512,10 +9823,15 @@ def _claude_terminal_pre_wrapper_env(spec: TerminalEnvSpec) -> dict[str, str]:
     changes; ``env -S`` expands ``${NAME}`` from it.
 
     :param spec: The Claude terminal launch spec.
+    :param sandbox_policy: The pane's active sandbox policy, whose allowlist filters
+        inherited variables, or ``None`` when the pane is not sandboxed.
     :returns: The pre-wrapper environment, e.g. ``{"HOME": "/home/user"}``.
     """
     return terminal_pane_environment(
-        inherit_env=spec.inherit_env, env=spec.env, env_unset=spec.env_unset
+        inherit_env=spec.inherit_env,
+        env=spec.env,
+        env_unset=spec.env_unset,
+        sandbox_policy=sandbox_policy,
     )
 
 
@@ -9535,7 +9851,10 @@ def _claude_terminal_launch_env(
 
 
 def _resolve_claude_terminal_launch_env(
-    spec: TerminalEnvSpec, *, require_resolved: bool = False
+    spec: TerminalEnvSpec,
+    *,
+    require_resolved: bool = False,
+    sandbox_policy: SandboxPolicy | None = None,
 ) -> tuple[dict[str, str], bool]:
     """
     Return the environment the native Claude terminal process starts with.
@@ -9548,11 +9867,12 @@ def _resolve_claude_terminal_launch_env(
     :param spec: The Claude terminal launch spec, e.g. one with
         ``command="env"`` and ``args=["CLAUDE_CONFIG_DIR=/srv/claude", "claude"]``.
     :param require_resolved: Refuse unmodeled wrappers for strict MCP discovery.
+    :param sandbox_policy: The pane's active sandbox policy, or ``None``.
     :returns: The effective environment, e.g.
         ``{"HOME": "/home/user", "CLAUDE_CONFIG_DIR": "/srv/claude"}``, and
         ``True`` only when the command is Claude or a modeled ``env`` wrapper of it.
     """
-    env = _claude_terminal_pre_wrapper_env(spec)
+    env = _claude_terminal_pre_wrapper_env(spec, sandbox_policy)
     wrapper = env_wrapper_environment(spec.command or "", list(spec.args), env)
     if wrapper is None and Path(spec.command or "").name == "env":
         if require_resolved:
@@ -9582,7 +9902,9 @@ def _resolve_claude_terminal_launch_env(
     # is positively resolved; other wrappers may change the environment.
     target = (
         env_wrapper_command(
-            spec.command or "", list(spec.args), _claude_terminal_pre_wrapper_env(spec)
+            spec.command or "",
+            list(spec.args),
+            _claude_terminal_pre_wrapper_env(spec, sandbox_policy),
         )
         if wrapper is not None
         else (spec.command or "", [])
@@ -9622,7 +9944,7 @@ def _publish_terminal_pending(
     )
 
 
-def _measured_prefix_bytes(transcript_path: Path) -> int | None:
+def _measured_prefix_bytes(transcript_path: Path, transcript_root: Path | None) -> int | None:
     """
     Measure a just-written resume transcript so the forwarder can skip exactly it.
 
@@ -9632,10 +9954,13 @@ def _measured_prefix_bytes(transcript_path: Path) -> int | None:
 
     :param transcript_path: Resume transcript this launch wrote, e.g.
         ``Path("~/.claude/projects/-Users-me-repo/<sid>.jsonl")``.
+    :param transcript_root: A sandboxed session's pinned transcript root, or ``None``.
     :returns: File size in bytes, or ``None`` when it cannot be measured.
     """
+    from omnigent.harnesses.claude_native.bridge import stat_transcript
+
     try:
-        return transcript_path.stat().st_size
+        return stat_transcript(transcript_path, transcript_root).st_size
     except OSError:
         _logger.warning(
             "Could not measure synthesized Claude resume transcript; "
@@ -10245,6 +10570,28 @@ def _routed_spawn_launch_args(
     return smart_routing_spawn_note("claude-native"), _ROUTED_SPAWN_ALLOWED_TOOLS
 
 
+class _ClaudeResumeTranscriptArgs(TypedDict):
+    """Arguments shared by the confined and legacy resume readers."""
+
+    session_id: str
+    external_session_id: str
+    workspace: Path
+    bridge_dir: Path
+    resume_copy: NotRequired[bool]
+    resume_cost_usd: NotRequired[float | None]
+    reference_boundary: str | None
+
+
+class _ClaudeTerminalLaunch(NamedTuple):
+    """Resolved sandboxed launch values reused after resume preparation."""
+
+    policy: SandboxPolicy | None
+    cwd: Path
+    env: dict[str, str]
+    env_resolved: bool
+    terminal_env: dict[str, str]
+
+
 @dataclasses.dataclass(frozen=True)
 class _ClaudeSessionLaunchMetadata:
     """Persisted values consumed by Claude terminal launch."""
@@ -10686,10 +11033,17 @@ async def _auto_create_claude_terminal(
         _bridge_dir_for_bridge_id(bridge_id),
         publication=claim_instructions_publication(),
     )
+    agent_sandbox = agent_os_env.sandbox if agent_os_env is not None else None
+    sandboxed = agent_sandbox is not None and agent_sandbox.type != "none"
+    from omnigent.harnesses.claude_native.bridge import REFUSE_TRANSCRIPT_READS
+
     bridge_dir = prepare_bridge_dir(
         session_id,
         bridge_id=bridge_id,
         workspace=Path(workspace),
+        # A sandboxed terminal reads no transcript until its launch pins its own
+        # project folder below.
+        sandboxed_transcript_root=REFUSE_TRANSCRIPT_READS if sandboxed else None,
     )
     # Cancel any surviving forwarder BEFORE wiping its cursor/seen state, else it
     # re-posts with fresh dedup state alongside the forwarder spawned below.
@@ -10805,102 +11159,194 @@ async def _auto_create_claude_terminal(
 
     # A side chat's copied parent history is reference context only.
     reference_boundary = SIDE_REFERENCE_ONLY_INSTRUCTIONS if launch_metadata.side_chat else None
-    if server_client is not None and session_external_id is not None:
-        from omnigent.harnesses.claude_native.main import (
-            _claude_resume_session_id,
-            _ensure_local_claude_resume_transcript,
-        )
 
-        try:
-            # If a background Claude job still holds this session, resume a copy under a fresh id.
-            resume_session_id = _claude_resume_session_id(
-                session_external_id, session_id=session_id
-            )
-            _transcript = await _ensure_local_claude_resume_transcript(
-                server_client,
-                session_id=session_id,
-                external_session_id=resume_session_id,
-                workspace=Path(workspace).resolve(),
-                bridge_dir=bridge_dir,
-                resume_copy=resume_session_id != session_external_id,
-                resume_cost_usd=launch_metadata.resume_cost_usd,
-                reference_boundary=reference_boundary,
-            )
-            if _transcript is not None:
-                resume_external_session_id = resume_session_id
-                resume_prefix_bytes = _measured_prefix_bytes(_transcript)
-        except Exception:  # best-effort; launch fresh on failure
-            _logger.warning(
-                "Could not synthesize Claude resume transcript for %s; launching without --resume",
-                session_id,
-                exc_info=True,
-            )
-    elif session_external_id is None and fork_source_external_id is not None:
-        # Forked clone with no native session yet: clone the SOURCE's
-        # local Claude transcript into the clone's OWN project dir under a
-        # uuid we assign — rewriting per-record sessionId/cwd — then launch
-        # plain ``--resume <our_uuid>``. Writing the file ourselves before
-        # launch means the forwarder's ``start_at_end`` seeks past the
-        # copied prefix (no double-render), and placing it in the clone's
-        # own project dir means cwd-scoped ``--resume`` finds it in any
-        # dir/worktree. Only viable when the source transcript exists on
-        # THIS host; otherwise the stored-item fallback below rebuilds it.
-        # See designs/FORK_SESSION_UX.md.
-        from omnigent.harnesses.claude_native.main import (
-            _clone_claude_transcript,
-            _SideChatCloneBoundary,
-        )
+    async def prepare_resume(
+        *, launch_workspace: Path | None = None, project_dir: Path | None = None
+    ) -> None:
+        """Prepare history using a sandboxed launch's pinned folder when supplied."""
+        nonlocal resume_external_session_id, resume_prefix_bytes
+        from omnigent.harnesses.claude_native.bridge import sandboxed_transcript_root
 
-        our_uuid = str(uuid.uuid4())
-        _clone_workspace = Path(workspace).resolve()
-        try:
-            _cloned = _clone_claude_transcript(
-                source_external_session_id=fork_source_external_id,
-                target_external_session_id=our_uuid,
-                clone_workspace=_clone_workspace,
-                # The clone carries the boundary record itself, written before
-                # the file is published. When it cannot be placed the clone is
-                # not written, so the item-history rebuild below takes over and
-                # inherited history is never resumed unfenced.
-                side_chat_boundary=(
-                    _SideChatCloneBoundary(
-                        omnigent_session_id=session_id,
-                        text=reference_boundary,
-                        bridge_dir=bridge_dir,
+        # A sandboxed launch pinned its root before this; measures stay under it.
+        transcript_root = sandboxed_transcript_root(bridge_dir)
+        if server_client is not None and session_external_id is not None:
+            from omnigent.harnesses.claude_native.main import (
+                _claude_resume_session_id,
+                _ensure_local_claude_resume_transcript,
+            )
+
+            try:
+                # A background job holding this session requires a copy under a fresh id.
+                resume_session_id = _claude_resume_session_id(
+                    session_external_id, session_id=session_id
+                )
+                resume_args: _ClaudeResumeTranscriptArgs = {
+                    "session_id": session_id,
+                    "external_session_id": resume_session_id,
+                    "workspace": launch_workspace
+                    if launch_workspace is not None
+                    else Path(workspace).resolve(),
+                    "bridge_dir": bridge_dir,
+                    "resume_copy": resume_session_id != session_external_id,
+                    "resume_cost_usd": launch_metadata.resume_cost_usd,
+                    "reference_boundary": reference_boundary,
+                }
+                _transcript = (
+                    await _ensure_local_claude_resume_transcript(
+                        server_client, transcript_project_dir=project_dir, **resume_args
                     )
-                    if reference_boundary
-                    else None
-                ),
+                    if project_dir is not None
+                    else await _ensure_local_claude_resume_transcript(server_client, **resume_args)
+                )
+                if _transcript is not None:
+                    resume_external_session_id = resume_session_id
+                    resume_prefix_bytes = _measured_prefix_bytes(_transcript, transcript_root)
+            except Exception:  # best-effort; launch fresh on failure
+                _logger.warning(
+                    "Could not synthesize Claude resume transcript for %s; "
+                    "launching without --resume",
+                    session_id,
+                    exc_info=True,
+                )
+        elif session_external_id is None and fork_source_external_id is not None:
+            # Forked clone with no native session yet: clone the SOURCE's
+            # local Claude transcript into the clone's OWN project dir under a
+            # uuid we assign — rewriting per-record sessionId/cwd — then launch
+            # plain ``--resume <our_uuid>``. Writing the file ourselves before
+            # launch means the forwarder's ``start_at_end`` seeks past the
+            # copied prefix (no double-render), and placing it in the clone's
+            # own project dir means cwd-scoped ``--resume`` finds it in any
+            # dir/worktree. Only viable when the source transcript exists on
+            # THIS host; otherwise the stored-item fallback below rebuilds it.
+            # See designs/FORK_SESSION_UX.md.
+            from omnigent.harnesses.claude_native.main import (
+                _clone_claude_transcript,
+                _SideChatCloneBoundary,
             )
-        except Exception:  # best-effort; fall back to stored items
-            _cloned = None
-            _logger.warning(
-                "Could not clone source transcript for forked clone %s; "
-                "trying item-history fallback",
+
+            our_uuid = str(uuid.uuid4())
+            _clone_workspace = (
+                launch_workspace if launch_workspace is not None else Path(workspace).resolve()
+            )
+            try:
+                _cloned = _clone_claude_transcript(
+                    source_external_session_id=fork_source_external_id,
+                    target_external_session_id=our_uuid,
+                    clone_workspace=_clone_workspace,
+                    # The clone carries the boundary record itself, written before
+                    # the file is published. When it cannot be placed the clone is
+                    # not written, so the item-history rebuild below takes over and
+                    # inherited history is never resumed unfenced.
+                    side_chat_boundary=(
+                        _SideChatCloneBoundary(
+                            omnigent_session_id=session_id,
+                            text=reference_boundary,
+                            bridge_dir=bridge_dir,
+                        )
+                        if reference_boundary
+                        else None
+                    ),
+                )
+            except Exception:  # best-effort; fall back to stored items
+                _cloned = None
+                _logger.warning(
+                    "Could not clone source transcript for forked clone %s; "
+                    "trying item-history fallback",
+                    session_id,
+                    exc_info=True,
+                )
+            _logger.info(
+                "Claude terminal fork-resume decision: session=%s source_ext=%s "
+                "our_uuid=%s clone_workspace=%s cloned_transcript=%s",
                 session_id,
-                exc_info=True,
+                fork_source_external_id,
+                our_uuid,
+                _clone_workspace,
+                str(_cloned) if _cloned is not None else None,
+                extra={"session_id": session_id},
             )
-        _logger.info(
-            "Claude terminal fork-resume decision: session=%s source_ext=%s "
-            "our_uuid=%s clone_workspace=%s cloned_transcript=%s",
-            session_id,
-            fork_source_external_id,
-            our_uuid,
-            _clone_workspace,
-            str(_cloned) if _cloned is not None else None,
-            extra={"session_id": session_id},
-        )
-        if _cloned is not None:
-            # Resume our OWN clone (plain --resume, no --fork-session).
-            resume_external_session_id = our_uuid
-            # Measured with the boundary already inside the clone, so the
-            # forwarder starts past it and never posts it back as a new item.
-            resume_prefix_bytes = _measured_prefix_bytes(_cloned)
-            # Record the assigned id now so Omnigent reflects the clone's own
-            # Claude session immediately, and a later relaunch resumes it
-            # via the normal cold-resume path (this branch is gated on
-            # external_session_id being unset). Best-effort.
-            if server_client is not None:
+            if _cloned is not None:
+                # Resume our OWN clone (plain --resume, no --fork-session).
+                resume_external_session_id = our_uuid
+                # Measured with the boundary already inside the clone, so the
+                # forwarder starts past it and never posts it back as a new item.
+                resume_prefix_bytes = _measured_prefix_bytes(_cloned, transcript_root)
+                # Record the assigned id now so Omnigent reflects the clone's own
+                # Claude session immediately, and a later relaunch resumes it
+                # via the normal cold-resume path (this branch is gated on
+                # external_session_id being unset). Best-effort.
+                if server_client is not None:
+                    try:
+                        await server_client.patch(
+                            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                            json={"external_session_id": our_uuid},
+                            params={"include_usage": "false"},
+                            timeout=10.0,
+                        )
+                    except httpx.HTTPError:
+                        _logger.warning(
+                            "Could not pre-set external_session_id for forked clone %s; "
+                            "relying on hook capture",
+                            session_id,
+                            exc_info=True,
+                        )
+        if (
+            server_client is not None
+            and fork_carry_history
+            and session_external_id is None
+            and resume_external_session_id is None
+        ):
+            # A missing local transcript or cross-family source needs the fork's
+            # copied Omnigent items rebuilt into a resumable Claude transcript.
+            # The chosen workspace supplies its project directory and cwd fields.
+            from omnigent.harnesses.claude_native.main import (
+                _ensure_local_claude_resume_transcript,
+            )
+
+            our_uuid = str(uuid.uuid4())
+            _clone_workspace = (
+                launch_workspace if launch_workspace is not None else Path(workspace).resolve()
+            )
+            try:
+                rebuild_args: _ClaudeResumeTranscriptArgs = {
+                    "session_id": session_id,
+                    "external_session_id": our_uuid,
+                    "workspace": _clone_workspace,
+                    "bridge_dir": bridge_dir,
+                    "reference_boundary": reference_boundary,
+                }
+                _built = (
+                    await _ensure_local_claude_resume_transcript(
+                        server_client, transcript_project_dir=project_dir, **rebuild_args
+                    )
+                    if project_dir is not None
+                    else await _ensure_local_claude_resume_transcript(
+                        server_client, **rebuild_args
+                    )
+                )
+            except Exception:  # best-effort; launch fresh on failure
+                _built = None
+                _logger.warning(
+                    "Could not build native transcript from items for forked clone %s; "
+                    "launching fresh",
+                    session_id,
+                    exc_info=True,
+                )
+            _logger.info(
+                "Claude terminal fork-rebuild decision: session=%s our_uuid=%s "
+                "clone_workspace=%s built_transcript=%s",
+                session_id,
+                our_uuid,
+                _clone_workspace,
+                str(_built) if _built is not None else None,
+                extra={"session_id": session_id},
+            )
+            if _built is not None:
+                resume_external_session_id = our_uuid
+                resume_prefix_bytes = _measured_prefix_bytes(_built, transcript_root)
+                # Record the assigned id so Omnigent reflects the clone's own Claude
+                # session and a later relaunch resumes it via the cold-resume
+                # path above. Best-effort, mirroring the clone branch.
                 try:
                     await server_client.patch(
                         f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
@@ -10915,74 +11361,18 @@ async def _auto_create_claude_terminal(
                         session_id,
                         exc_info=True,
                     )
-    if (
-        server_client is not None
-        and fork_carry_history
-        and session_external_id is None
-        and resume_external_session_id is None
-    ):
-        # A missing local transcript or cross-family source needs the fork's
-        # copied Omnigent items rebuilt into a resumable Claude transcript.
-        # The chosen workspace supplies its project directory and cwd fields.
-        from omnigent.harnesses.claude_native.main import _ensure_local_claude_resume_transcript
-
-        our_uuid = str(uuid.uuid4())
-        _clone_workspace = Path(workspace).resolve()
-        try:
-            _built = await _ensure_local_claude_resume_transcript(
-                server_client,
-                session_id=session_id,
-                external_session_id=our_uuid,
-                workspace=_clone_workspace,
-                bridge_dir=bridge_dir,
-                reference_boundary=reference_boundary,
-            )
-        except Exception:  # best-effort; launch fresh on failure
-            _built = None
-            _logger.warning(
-                "Could not build native transcript from items for forked clone %s; "
-                "launching fresh",
-                session_id,
-                exc_info=True,
-            )
         _logger.info(
-            "Claude terminal fork-rebuild decision: session=%s our_uuid=%s "
-            "clone_workspace=%s built_transcript=%s",
+            "Claude terminal cold-resume decision: session=%s external_session_id_set=%s "
+            "fork_source_set=%s resume_enabled=%s",
             session_id,
-            our_uuid,
-            _clone_workspace,
-            str(_built) if _built is not None else None,
+            session_external_id is not None,
+            fork_source_external_id is not None,
+            resume_external_session_id is not None,
             extra={"session_id": session_id},
         )
-        if _built is not None:
-            resume_external_session_id = our_uuid
-            resume_prefix_bytes = _measured_prefix_bytes(_built)
-            # Record the assigned id so Omnigent reflects the clone's own Claude
-            # session and a later relaunch resumes it via the cold-resume
-            # path above. Best-effort, mirroring the clone branch.
-            try:
-                await server_client.patch(
-                    f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                    json={"external_session_id": our_uuid},
-                    params={"include_usage": "false"},
-                    timeout=10.0,
-                )
-            except httpx.HTTPError:
-                _logger.warning(
-                    "Could not pre-set external_session_id for forked clone %s; "
-                    "relying on hook capture",
-                    session_id,
-                    exc_info=True,
-                )
-    _logger.info(
-        "Claude terminal cold-resume decision: session=%s external_session_id_set=%s "
-        "fork_source_set=%s resume_enabled=%s",
-        session_id,
-        session_external_id is not None,
-        fork_source_external_id is not None,
-        resume_external_session_id is not None,
-        extra={"session_id": session_id},
-    )
+
+    if not sandboxed:
+        await prepare_resume()
 
     # Derive the ucode (Databricks gateway) launch config from the
     # runner's own profile so a daemon / web-UI-launched Claude
@@ -11363,6 +11753,156 @@ async def _auto_create_claude_terminal(
         launch_model,
         extra={"session_id": session_id},
     )
+
+    async def prepare_terminal_launch(
+        opted_out: bool | None,
+    ) -> tuple[dict[str, str], Mapping[str, object], str, Callable[..., TerminalEnvSpec]]:
+        """Load the terminal's startup configuration and retain its spec builder."""
+        claude_auto_memory_env = await _claude_auto_memory_env(
+            agent_spec, server_client, opted_out=opted_out
+        )
+
+        # Apply the per-harness startup command/args override from config
+        # (``harness.claude-native.{command,args}`` in ~/.omnigent/config.yaml) so a
+        # downstream integration can wrap this managed-host launch — e.g. a wrapper
+        # sets ``command: my-wrapper`` + ``args: ["--"]`` to run
+        # ``my-wrapper -- <augmented args>`` (the config args prepend, and augmentation
+        # appends below, so the ``--`` stays first). Identity by default. This is
+        # the same resolver the local-CLI native launch uses (see cli_native.py), so
+        # both terminal-creation paths honour one config surface.
+        from omnigent.config import load_effective_config  # noqa: FlagLocalImports
+        from omnigent.harness_startup_config import (  # noqa: FlagLocalImports
+            resolve_harness_command,
+        )
+
+        _harness_cfg = load_effective_config(workspace=workspace)
+        launch_command = resolve_harness_command(
+            "claude-native", default="claude", cfg=_harness_cfg
+        )
+        claude_terminal_env_unset = _claude_terminal_env_unset(claude_config)
+
+        def claude_terminal_spec(
+            args: Sequence[str], env: dict[str, str], **extra: Any
+        ) -> TerminalEnvSpec:
+            # Inherit the agent's os_env so its sandbox (e.g. ``type: none``),
+            # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
+            # and ``parent_os_env`` at launch, launch_terminal falls back to
+            # _default_sandbox_for_platform (linux_bwrap), overriding the YAML config.
+            return TerminalEnvSpec(
+                os_env=OSEnvSpec(
+                    type="caller_process",
+                    cwd=workspace,
+                    sandbox=(agent_os_env.sandbox if agent_os_env is not None else None),
+                ),
+                command=launch_command,
+                args=list(args),
+                env=env,
+                # Names to strip (see ``_claude_terminal_env_unset``). Dropping
+                # ``DATABRICKS_CONFIG_PROFILE`` matters because Claude's MCP servers
+                # inherit this env and several build ``WorkspaceClient`` without pinning
+                # ``auth_type``: a set profile makes the SDK prefer that profile's cached
+                # OAuth token over the MCP's explicit token, 400ing against the wrong
+                # workspace. Claude itself ignores the var (routing is
+                # ``ANTHROPIC_BASE_URL`` / ``apiKeyHelper``), so this affects only MCPs;
+                # ones needing a specific profile must set it in their own per-MCP env.
+                env_unset=claude_terminal_env_unset,
+                **extra,
+            )
+
+        return claude_auto_memory_env, _harness_cfg, launch_command, claude_terminal_spec
+
+    def claude_launch_window() -> int | None:
+        # The labels come from the init envelope, or from the launch metadata's own read.
+        claude_labels = (
+            session_init.snapshot.labels if session_init is not None else launch_metadata.labels
+        )
+        return auto_compact_window_for_launch(
+            claude_labels,
+            requested_window=auto_compact_window,
+            requested_off=auto_compact_disabled,
+        )
+
+    skip_initial_prompt = await _claude_legacy_prompt_consumed(
+        server_client=server_client,
+        session_id=session_id,
+        terminal_launch_args=session_launch_args,
+        has_prior_history=(
+            session_external_id is not None
+            or fork_source_external_id is not None
+            or fork_carry_history
+        ),
+    )
+    terminal_setup: (
+        tuple[dict[str, str], Mapping[str, object], str, Callable[..., TerminalEnvSpec]] | None
+    ) = None
+    sandboxed_launch: _ClaudeTerminalLaunch | None = None
+    # A sandboxed launch reads the memory choice first: the env it resolves depends on it.
+    memory_opted_out = (
+        await _session_memory_opted_out(agent_spec, server_client, session_id)
+        if sandboxed
+        else None
+    )
+    if sandboxed:
+        # Resume and the terminal share this resolved launch context.
+        from omnigent.harness_startup_config import resolve_harness_args
+
+        terminal_setup = await prepare_terminal_launch(memory_opted_out)
+        (
+            claude_auto_memory_env,
+            _harness_cfg,
+            launch_command,
+            claude_terminal_spec,
+        ) = terminal_setup
+        preview_args = _build_claude_native_base_args(
+            reasoning_effort=session_effort,
+            model_override=launch_model,
+            terminal_launch_args=session_launch_args,
+            skip_initial_prompt=skip_initial_prompt,
+        )
+        sandboxed_terminal_env = {
+            **build_native_claude_terminal_env(
+                claude_config,
+                client_surface=resource_registry.client_surface(session_id),
+                auto_compact_window=claude_launch_window(),
+            ),
+            **claude_terminal_relay_env(bridge_dir),
+            **claude_auto_memory_env,
+        }
+        preview_spec = claude_terminal_spec(
+            resolve_harness_args("claude-native", tuple(preview_args), cfg=_harness_cfg),
+            sandboxed_terminal_env,
+        )
+        from omnigent.mcp_inheritance import resolve_mcp_inheritance
+
+        terminal_policy = _claude_terminal_sandbox_policy(preview_spec, agent_os_env)
+        launch_cwd = _claude_terminal_launch_cwd(preview_spec, agent_os_env, terminal_policy)
+        launch_env, launch_env_resolved = _resolve_claude_terminal_launch_env(
+            preview_spec,
+            require_resolved=not resolve_mcp_inheritance("claude-native").inherit,
+            sandbox_policy=terminal_policy,
+        )
+        # The pin writes the session's root record, so it runs off the loop like other settings.
+        project_dir = await _run_claude_settings_step(
+            functools.partial(
+                _pin_sandboxed_claude_transcript_root,
+                bridge_dir,
+                preview_spec,
+                agent_os_env,
+                launch_cwd,
+                launch_env,
+                launch_env_resolved,
+                terminal_policy,
+            )
+        )
+        sandboxed_launch = _ClaudeTerminalLaunch(
+            policy=terminal_policy,
+            cwd=launch_cwd,
+            env=launch_env,
+            env_resolved=launch_env_resolved,
+            terminal_env=sandboxed_terminal_env,
+        )
+        await prepare_resume(launch_workspace=launch_cwd, project_dir=project_dir)
+
     base_claude_args = _build_claude_native_base_args(
         reasoning_effort=session_effort,
         # Precedence: per-session ``/model`` override > agent-spec pin
@@ -11372,16 +11912,7 @@ async def _auto_create_claude_terminal(
         model_override=launch_model,
         terminal_launch_args=session_launch_args,
         resume_external_session_id=resume_external_session_id,
-        skip_initial_prompt=await _claude_legacy_prompt_consumed(
-            server_client=server_client,
-            session_id=session_id,
-            terminal_launch_args=session_launch_args,
-            has_prior_history=(
-                session_external_id is not None
-                or fork_source_external_id is not None
-                or fork_carry_history
-            ),
-        ),
+        skip_initial_prompt=skip_initial_prompt,
     )
     # Stale Default resumes deliberately leave model selection to the CLI.
     if claude_config is not None and claude_config.require_model and not defer_to_cli_default:
@@ -11450,7 +11981,8 @@ async def _auto_create_claude_terminal(
         # Its dead-owner cleanup also reclaims these generated skill links.
         bundle_dir = bridge_dir / "skill-bundle"
     spec = _unwrap_resolved_spec(agent_spec)
-    memory_opted_out = await _session_memory_opted_out(agent_spec, server_client, session_id)
+    if not sandboxed:
+        memory_opted_out = await _session_memory_opted_out(agent_spec, server_client, session_id)
     memory_guidance_task = _start_memory_guidance_prefetch(
         agent_spec,
         server_client,
@@ -11476,9 +12008,14 @@ async def _auto_create_claude_terminal(
             ),
             session_skills=latest_session_skills(session_id),
         )
-        claude_auto_memory_env = await _claude_auto_memory_env(
-            agent_spec, server_client, opted_out=memory_opted_out
-        )
+        if terminal_setup is None:
+            terminal_setup = await prepare_terminal_launch(memory_opted_out)
+        (
+            claude_auto_memory_env,
+            _harness_cfg,
+            launch_command,
+            claude_terminal_spec,
+        ) = terminal_setup
         if ensure_comment_relay is not None and (
             memory_opted_out is not False
             or (spec is not None and spec.memory_preference_available)
@@ -11488,54 +12025,7 @@ async def _auto_create_claude_terminal(
                 explicit_bridge_dir=bridge_dir,
                 memory_suppressed=memory_opted_out is not False,
             )
-
-        # Apply the per-harness startup command/args override from config
-        # (``harness.claude-native.{command,args}`` in ~/.omnigent/config.yaml) so a
-        # downstream integration can wrap this managed-host launch — e.g. a wrapper
-        # sets ``command: my-wrapper`` + ``args: ["--"]`` to run
-        # ``my-wrapper -- <augmented args>`` (the config args prepend, and augmentation
-        # appends below, so the ``--`` stays first). Identity by default. This is
-        # the same resolver the local-CLI native launch uses (see cli_native.py), so
-        # both terminal-creation paths honour one config surface.
-        from omnigent.config import load_effective_config  # noqa: FlagLocalImports
-        from omnigent.harness_startup_config import (  # noqa: FlagLocalImports
-            resolve_harness_args,
-            resolve_harness_command,
-        )
-
-        _harness_cfg = load_effective_config(workspace=workspace)
-        launch_command = resolve_harness_command(
-            "claude-native", default="claude", cfg=_harness_cfg
-        )
-        claude_terminal_env_unset = _claude_terminal_env_unset(claude_config)
-
-        def claude_terminal_spec(
-            args: Sequence[str], env: dict[str, str], **extra: Any
-        ) -> TerminalEnvSpec:
-            # Inherit the agent's os_env so its sandbox (e.g. ``type: none``),
-            # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
-            # and ``parent_os_env`` at launch, launch_terminal falls back to
-            # _default_sandbox_for_platform (linux_bwrap), overriding the YAML config.
-            return TerminalEnvSpec(
-                os_env=OSEnvSpec(
-                    type="caller_process",
-                    cwd=workspace,
-                    sandbox=(agent_os_env.sandbox if agent_os_env is not None else None),
-                ),
-                command=launch_command,
-                args=list(args),
-                env=env,
-                # Names to strip (see ``_claude_terminal_env_unset``). Dropping
-                # ``DATABRICKS_CONFIG_PROFILE`` matters because Claude's MCP servers
-                # inherit this env and several build ``WorkspaceClient`` without pinning
-                # ``auth_type``: a set profile makes the SDK prefer that profile's cached
-                # OAuth token over the MCP's explicit token, 400ing against the wrong
-                # workspace. Claude itself ignores the var (routing is
-                # ``ANTHROPIC_BASE_URL`` / ``apiKeyHelper``), so this affects only MCPs;
-                # ones needing a specific profile must set it in their own per-MCP env.
-                env_unset=claude_terminal_env_unset,
-                **extra,
-            )
+        from omnigent.harness_startup_config import resolve_harness_args
 
         # Resolve the wrapped launch's env and cwd before composing the instructions,
         # since the offer goes into them. Base args already give the wrapper's shape.
@@ -11547,16 +12037,21 @@ async def _auto_create_claude_terminal(
             and _CLAUDE_AUTO_MEMORY_OFF_ENV in claude_auto_memory_env
             and not launch_metadata.has_parent
         ):
-            offer_spec = claude_terminal_spec(
-                resolve_harness_args("claude-native", tuple(base_claude_args), cfg=_harness_cfg),
-                dict(claude_auto_memory_env),
-            )
-            offer_env = _claude_terminal_launch_env(offer_spec)
-            try:
-                offer_cwd = _claude_terminal_launch_cwd(offer_spec, agent_os_env)
-            except OmnigentError:
-                # The launch itself will refuse below; make no offer.
-                offer_cwd = None
+            if sandboxed_launch is not None:
+                offer_env, offer_cwd = sandboxed_launch.env, sandboxed_launch.cwd
+            else:
+                offer_spec = claude_terminal_spec(
+                    resolve_harness_args(
+                        "claude-native", tuple(base_claude_args), cfg=_harness_cfg
+                    ),
+                    dict(claude_auto_memory_env),
+                )
+                offer_env = _claude_terminal_launch_env(offer_spec)
+                try:
+                    offer_cwd = _claude_terminal_launch_cwd(offer_spec, agent_os_env)
+                except OmnigentError:
+                    # The launch itself will refuse below; make no offer.
+                    offer_cwd = None
             # A wrapper can unset or change the variable, leaving auto memory on.
             if offer_cwd is not None and offer_env.get(_CLAUDE_AUTO_MEMORY_OFF_ENV) == "1":
                 claude_memory_import = await claude_memory_import_note(offer_cwd, offer_env)
@@ -11568,15 +12063,7 @@ async def _auto_create_claude_terminal(
             if offer_claim is not None:
                 release_claude_memory_import_offer(*offer_claim)
 
-        # The labels come from the init envelope, or from the launch metadata's own read.
-        claude_labels = (
-            session_init.snapshot.labels if session_init is not None else launch_metadata.labels
-        )
-        claude_window = auto_compact_window_for_launch(
-            claude_labels,
-            requested_window=auto_compact_window,
-            requested_off=auto_compact_disabled,
-        )
+        claude_window = claude_launch_window()
     except BaseException:
         await _discard_memory_guidance_prefetch(memory_guidance_task)
         raise
@@ -11590,7 +12077,7 @@ async def _auto_create_claude_terminal(
         memory_suppressed=memory_opted_out is not False,
         memory_guidance_task=memory_guidance_task,
     )
-    given_project_instructions = latest_session_instructions(session_id)
+    given_project_instructions = latest_session_update_instructions(session_id)
     # A project config that changed since the check above can still refuse the launch here.
     try:
         # Settings writes are drained on cancellation so a retry's files are not overwritten.
@@ -11648,7 +12135,9 @@ async def _auto_create_claude_terminal(
         # Tool Search env plus model gateway env (ANTHROPIC_BASE_URL etc.) when
         # derived. Empty provider config still forces ENABLE_TOOL_SEARCH=true so
         # MCP schemas are loaded on demand.
-        {
+        sandboxed_launch.terminal_env
+        if sandboxed_launch is not None
+        else {
             **build_native_claude_terminal_env(
                 claude_config,
                 client_surface=resource_registry.client_surface(session_id),
@@ -11672,12 +12161,24 @@ async def _auto_create_claude_terminal(
         from omnigent.mcp_inheritance import resolve_mcp_inheritance
         from omnigent.server.feature_flags import Feature, resolve_feature_flags
 
-        launch_cwd = _claude_terminal_launch_cwd(env_spec, agent_os_env)
-        launch_env, launch_env_resolved = _resolve_claude_terminal_launch_env(
-            env_spec, require_resolved=not resolve_mcp_inheritance("claude-native").inherit
-        )
+        # Claude's launch env must be filtered by the pane's sandbox, as the pane is.
+        if sandboxed_launch is None:
+            terminal_policy = _claude_terminal_sandbox_policy(env_spec, agent_os_env)
+            launch_cwd = _claude_terminal_launch_cwd(env_spec, agent_os_env, terminal_policy)
+            launch_env, launch_env_resolved = _resolve_claude_terminal_launch_env(
+                env_spec,
+                require_resolved=not resolve_mcp_inheritance("claude-native").inherit,
+                sandbox_policy=terminal_policy,
+            )
+        else:
+            terminal_policy = sandboxed_launch.policy
+            launch_cwd = sandboxed_launch.cwd
+            launch_env = sandboxed_launch.env
+            launch_env_resolved = sandboxed_launch.env_resolved
         wrapped_command = env_wrapper_command(
-            env_spec.command or "", list(env_spec.args), _claude_terminal_pre_wrapper_env(env_spec)
+            env_spec.command or "",
+            list(env_spec.args),
+            _claude_terminal_pre_wrapper_env(env_spec, terminal_policy),
         )
         shell_launch_env = (
             launch_env
@@ -11775,7 +12276,7 @@ async def _auto_create_claude_terminal(
         env_spec.command or "",
         list(env_spec.args),
         len(launch_args) - len(claude_args),
-        _claude_terminal_pre_wrapper_env(env_spec),
+        _claude_terminal_pre_wrapper_env(env_spec, terminal_policy),
         selected_command=launch_command,
     )
 
@@ -12557,7 +13058,10 @@ async def _launch_codex(ctx: NativeLaunchContext) -> SessionResourceView:
     replaced runner's launch racing this one) is retried once: the retry's
     same-session cleanup reaps that app-server before resuming again.
     """
-    from omnigent.harnesses.codex_native.app_server import is_active_writer_error
+    from omnigent.harnesses.codex_native.app_server import (
+        codex_launch_listing_scope,
+        is_active_writer_error,
+    )
 
     async def launch() -> SessionResourceView:
         return await _auto_create_codex_terminal(
@@ -12574,16 +13078,18 @@ async def _launch_codex(ctx: NativeLaunchContext) -> SessionResourceView:
             auto_compact_disabled=ctx.auto_compact_disabled,
         )
 
-    try:
-        return await launch()
-    except Exception as exc:
-        if not is_active_writer_error(exc):
-            raise
-        _logger.warning(
-            "Codex thread for session=%s still has another writer; reaping it and retrying",
-            ctx.session_id,
-        )
-        return await launch()
+    # One launch, retry included, asks each workspace for its model list at most once.
+    with codex_launch_listing_scope():
+        try:
+            return await launch()
+        except Exception as exc:
+            if not is_active_writer_error(exc):
+                raise
+            _logger.warning(
+                "Codex thread for session=%s still has another writer; reaping it and retrying",
+                ctx.session_id,
+            )
+            return await launch()
 
 
 async def _launch_antigravity(ctx: NativeLaunchContext) -> SessionResourceView:
