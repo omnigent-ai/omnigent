@@ -159,12 +159,7 @@ async def test_tool_exception_is_flagged(call: Any) -> None:
 
 
 async def test_cancellation_inside_a_tool_keeps_the_server_serving() -> None:
-    """A tool's own cancelled await fails that call only.
-
-    Escaping the handler, the ``CancelledError`` ends the SDK server's session
-    (``SdkMcpBridge``, 0.2.173 and later), and every later call is answered
-    "SDK MCP server 'omnigent' stopped: its run() returned".
-    """
+    """A tool's own cancelled await fails only that call, not the SDK server's session."""
     calls = 0
 
     async def executor(name: str, args: dict[str, Any]) -> dict[str, Any]:

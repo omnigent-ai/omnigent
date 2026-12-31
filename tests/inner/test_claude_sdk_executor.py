@@ -9218,31 +9218,51 @@ async def test_effort_changes_rebuild_client_with_history(initial_effort, compac
     assert [call.args[0] for call in close.await_args_list] == fake_sdk.created_clients[:2]
 
 
+_STOPPED = "SDK MCP server 'omnigent' stopped: its run() returned"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "content",
+    ("tool_name", "content", "rebuilt"),
     [
-        "MCP error -32603: SDK MCP server 'omnigent' stopped: its run() returned",
-        [{"type": "text", "text": "SDK MCP server 'omnigent' stopped: its run() returned"}],
+        ("mcp__omnigent__sys_os_shell", f"MCP error -32603: {_STOPPED}", True),
+        ("mcp__omnigent__sys_os_shell", [{"type": "text", "text": _STOPPED}], True),
+        # Another tool's output quoting the text says nothing about Omnigent's server.
+        ("Bash", f"grep: {_STOPPED}", False),
     ],
+    ids=["text", "blocks", "other-tool"],
 )
-async def test_stopped_omnigent_mcp_server_rebuilds_client_next_turn(content) -> None:
+async def test_stopped_omnigent_mcp_server_rebuilds_client_next_turn(
+    tool_name, content, rebuilt
+) -> None:
     """A stopped Omnigent MCP server stays down for its client, so the next turn replaces it."""
+    from claude_agent_sdk.types import AssistantMessage as SDKAssistantMessage
+    from claude_agent_sdk.types import TextBlock as SDKTextBlock
+    from claude_agent_sdk.types import ThinkingBlock as SDKThinkingBlock
     from claude_agent_sdk.types import ToolResultBlock as SDKToolResultBlock
+    from claude_agent_sdk.types import ToolUseBlock as SDKToolUseBlock
     from claude_agent_sdk.types import UserMessage as SDKUserMessage
 
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 
     fake_sdk = _make_recovery_fake_sdk()
+    fake_sdk.AssistantMessage = SDKAssistantMessage
+    fake_sdk.TextBlock = SDKTextBlock
+    fake_sdk.ThinkingBlock = SDKThinkingBlock
+    fake_sdk.ToolUseBlock = SDKToolUseBlock
     fake_sdk.UserMessage = SDKUserMessage
     fake_sdk.ToolResultBlock = SDKToolResultBlock
     finished = fake_sdk.ClaudeSDKClient.receive_response
+    tool_call = SDKAssistantMessage(
+        content=[SDKToolUseBlock(id="call-1", name=tool_name, input={})], model="model"
+    )
     stopped_result = SDKUserMessage(
         content=[SDKToolResultBlock(tool_use_id="call-1", content=content, is_error=True)]
     )
 
     async def receive_stopped_then_finish(self):
-        if self is fake_sdk.created_clients[0]:
+        if self is fake_sdk.created_clients[0] and not self.prompts[1:]:
+            yield tool_call
             yield stopped_result
         async for message in finished(self):
             yield message
@@ -9262,13 +9282,14 @@ async def test_stopped_omnigent_mcp_server_rebuilds_client_next_turn(content) ->
                 {"role": "user", "content": f"question {index + 1}", "session_id": "stopped"},
             ]
 
-    first, second = fake_sdk.created_clients
-    assert executor._clients["stopped"].client is second
+    *replaced, current = fake_sdk.created_clients
+    assert len(replaced) == int(rebuilt)
+    assert executor._clients["stopped"].client is current
     assert not executor._clients["stopped"].omnigent_mcp_stopped
-    assert [call.args[0] for call in close.await_args_list] == [first]
-    # The replacement starts from the history; the turn after reuses it.
-    assert "question 0" in second.prompts[0] and "answer 0" in second.prompts[0]
-    assert second.prompts[1] == "question 2"
+    assert [call.args[0] for call in close.await_args_list] == replaced
+    # A replacement starts from the history; the turns after reuse it.
+    assert ("answer 0" in current.prompts[0]) is rebuilt
+    assert current.prompts[-1] == "question 2"
 
 
 def test_tool_call_metadata_marks_only_omnigent_mcp_tools_as_dispatched() -> None:

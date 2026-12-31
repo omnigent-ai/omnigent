@@ -4719,10 +4719,8 @@ class ClaudeSDKExecutor(Executor):
             yield ExecutorError(message=_MCP_BUSY_COMPACT_MESSAGE)
             return
         if state is not None and prompt != "/compact":
-            # Effort is a launch option, a CLI busy with a timed-out MCP reconnect holds
-            # the prompt, and a stopped Omnigent MCP server stays down for the client.
-            # Rebuild with history for conversational turns, but let /compact operate on
-            # the existing client's context.
+            # Effort, a CLI held by a timed-out MCP reconnect, or a stopped Omnigent MCP
+            # server needs a client rebuilt with history; /compact keeps the existing one.
             rebuild = (
                 state.effort != reasoning_effort
                 or state.mcp_control_timed_out
@@ -5415,6 +5413,7 @@ class ClaudeSDKExecutor(Executor):
                                         client_state is not None
                                         and not client_state.omnigent_mcp_stopped
                                         and result_block.is_error
+                                        and tool_name.startswith(_OMNIGENT_MCP_PREFIX)
                                         and _reports_omnigent_mcp_stopped(result_block.content)
                                     ):
                                         logger.warning(
