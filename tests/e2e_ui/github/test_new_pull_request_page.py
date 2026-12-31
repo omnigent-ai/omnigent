@@ -1931,3 +1931,45 @@ def test_an_empty_list_links_a_pasted_pr_in_place(
 def _no_live_github(page: Page) -> None:
     """Nothing in these journeys may reach github.com from the browser."""
     page.context.route(re.compile(r"^https://(api\.)?github\.com/"), lambda route: route.abort())
+
+
+_LAYERS = """() => [...document.querySelectorAll(
+  '[data-radix-popper-content-wrapper] > *, [role=menu], [role=dialog]'
+)].map((layer) => `${layer.dataset.slot || layer.getAttribute('role')}:${layer.dataset.state}`)
+.concat(`focus=${document.activeElement?.tagName}`)"""
+
+
+@pytest.mark.parametrize("mouse_on_link", [True, False])
+def test_diagnose_menu_escape(
+    page: Page, pull_request_session: PullRequestSession, mouse_on_link: bool
+) -> None:
+    """Reopens the menu at growing delays after focus came back, and lists where Escape is lost."""
+    link = _open_chat_pull_request_link(page, pull_request_session)
+    menu = page.get_by_test_id("chat-pull-request-link-menu")
+    link.click(button="right")
+    expect(menu).to_be_visible(timeout=30_000)
+    expect(menu.get_by_role("menuitem").last).to_have_accessible_name(
+        "Remove from this session", timeout=30_000
+    )
+    page.keyboard.press("Escape")
+    expect(menu).to_have_count(0)
+    if not mouse_on_link:
+        page.mouse.move(2, 2)
+    lost = []
+    for delay in [*range(0, 200, 50), *range(200, 480, 10), *range(500, 900, 100)] * 2:
+        page.evaluate("document.activeElement?.blur()")
+        page.wait_for_timeout(300)
+        link.focus()
+        page.wait_for_timeout(delay)
+        before = page.evaluate(_LAYERS)
+        page.keyboard.press("Shift+F10")
+        expect(menu).to_be_visible(timeout=10_000)
+        opened = page.evaluate(_LAYERS) if delay % 20 else None
+        page.keyboard.press("Escape")
+        try:
+            expect(menu).to_have_count(0, timeout=1_500)
+        except AssertionError:
+            lost.append((delay, before, opened, page.evaluate(_LAYERS)))
+            page.keyboard.press("Escape")
+            expect(menu).to_have_count(0, timeout=5_000)
+    assert not lost, "LOST " + "\n".join(map(str, lost))
