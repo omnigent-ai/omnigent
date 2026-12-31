@@ -574,6 +574,63 @@ async def test_golden_requests_and_replies(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+async def test_both_planes_carry_a_persons_flag_to_the_held_turn_wake(
+    runtime_init: None, db_uri: str, tmp_path: Path, form: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only a person's new turn reaches the wake flagged; automatic turns keep the old wire bytes.
+    from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
+    from omnigent.server import startup_inputs
+
+    wakes: list[bool] = []
+    monkeypatch.setattr(
+        startup_inputs,
+        "start_held_turn_wake",
+        lambda *_args, person_authored, **_kwargs: wakes.append(person_authored),
+    )
+    with workspace_scope(WORKSPACE):
+        store = SqlAlchemyConversationStore(db_uri)
+        conv = store.create_conversation(project_id=PROJECT, agent_id=uuid.uuid4().hex)
+        store.set_host_id(conv.id, "b" * 32, workspace="/held")
+        inputs = ManagedStartupInputs(store, HostRegistry())
+        app = _app(db_uri, tmp_path, "factory,factory_digest_writes")
+        app.state.session_inputs = inputs
+        SqlAlchemyProjectStore(db_uri).create(PROJECT, "Held project", None)
+        app.state.factory.settings.update(PROJECT, actor_user_id=None, changes={"enabled": True})
+        person = TurnDeliveryRequest(
+            workspace_id=WORKSPACE,
+            project_id=PROJECT,
+            stable_id="c" * 32,
+            text="Wake from the board",
+            user_id=None,
+            person_authored=True,
+        )
+        automatic = person.model_copy(update={"stable_id": "e" * 32, "person_authored": False})
+        assert person.model_dump()["person_authored"] is True
+        assert "person_authored" not in automatic.model_dump()
+        delivery = (
+            HttpTurnDelivery(
+                token=TOKEN,
+                transport=httpx.ASGITransport(
+                    app=create_session_plane_app(app, auth=SharedTokenAuth(TOKEN))
+                ),
+            )
+            if form == "http"
+            else InProcessTurnDelivery(app, inputs)
+        )
+        try:
+            for request in (person, person, automatic):
+                assert await delivery.deliver(conv.id, request) is None
+            assert [item.id for item in store.list_pending_inputs(conv.id)] == ["c" * 32, "e" * 32]
+        finally:
+            if isinstance(delivery, HttpTurnDelivery):
+                await delivery.aclose()
+            await inputs.shutdown()
+    # The HTTP client resends a held turn's 503 once, as a duplicate of the saved turn.
+    assert wakes == [True] + [False] * (2 if form == "inprocess" else 5)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure,expected,budget",
     [

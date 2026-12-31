@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
@@ -1621,6 +1622,64 @@ async def test_held_turn_connect_then_drop_keeps_one_wake_per_gap(
             assert len(env.provider.host_starts) == 3
             assert env.hosts.resolve_launch_token(env.host_id, token) is None
             assert [item.id for item in env.store.list_pending_inputs(env.conv.id)] == [second]
+            # A person's new turn wakes inside the gap and starts the next one; its retry waits.
+            env.disconnect_host_and_runner()
+            third = "3" * 32
+            wake_time.now = 1000
+            assert (
+                await deliver_turn_result(
+                    app,
+                    inputs,
+                    env.conv,
+                    "Third",
+                    user_id=None,
+                    stable_id=third,
+                    person_authored=True,
+                )
+                is None
+            )
+            task = session_wake.wake_starts.get(env.conv.id)
+            assert task is not None
+            assert await asyncio.wait_for(task, 10) == "launched"
+            assert len(env.provider.resumed) == 3
+            env.disconnect_host_and_runner()
+            before = env.provider.calls.copy()
+            for instant, stable_id, person in ((1100, third, True), (1850, second, False)):
+                wake_time.now = instant
+                result = await deliver_turn_result(
+                    app,
+                    inputs,
+                    env.conv,
+                    "Third" if person else "Second",
+                    user_id=None,
+                    stable_id=stable_id,
+                    person_authored=person,
+                )
+                assert result is None
+                pending = session_wake.wake_starts.get(env.conv.id)
+                if pending is not None:
+                    await asyncio.wait_for(pending, 10)
+                assert env.provider.calls == before
+            # A concurrent retry reads before the first save, so only its save sees the duplicate.
+            with patch.object(inputs.conversations, "get_item", return_value=None):
+                assert (
+                    await deliver_turn_result(
+                        app,
+                        inputs,
+                        env.conv,
+                        "Third",
+                        user_id=None,
+                        stable_id=third,
+                        person_authored=True,
+                    )
+                    is None
+                )
+            pending = session_wake.wake_starts.get(env.conv.id)
+            if pending is not None:
+                await asyncio.wait_for(pending, 10)
+            assert env.provider.calls == before
+            pending_ids = [item.id for item in env.store.list_pending_inputs(env.conv.id)]
+            assert pending_ids.count(third) == 1
         finally:
             await inputs.shutdown()
             if runner is not None:
@@ -1674,6 +1733,83 @@ async def test_unscheduled_held_wake_sets_no_gap(
             assert session_wake.wake_start_failures.get(env.conv.id) is None
         finally:
             await inputs.shutdown()
+
+
+@pytest.mark.parametrize("minutes_since_held_wake", [20, 10])
+async def test_board_wake_resumes_the_leads_stopped_sandbox(
+    db_uri: str,
+    wake_time: SimpleNamespace,
+    tmp_path: Path,
+    runtime_init: None,
+    minutes_since_held_wake: int,
+) -> None:
+    """A person's Wake from a stalled card resumes the Lead even inside the held-turn gap."""
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    owner = "alice@example.com"
+
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    artifacts.put("test/bundle", build_agent_bundle("lead"))
+    agents = SqlAlchemyAgentStore(db_uri)
+    agent = agents.create(uuid4().hex, "lead", "test/bundle")
+    app = create_app(
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}),
+        agent_store=agents,
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifacts,
+        agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+        host_store=HostStore(db_uri),
+        project_store=SqlAlchemyProjectStore(db_uri),
+        permission_store=(permissions := SqlAlchemyPermissionStore(db_uri)),
+        auth_provider=UnifiedAuthProvider(source="header"),
+    )
+    async with (
+        wake_environment(db_uri, agent_id=agent.id, app=app, owner=owner) as env,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://server",
+            headers={"X-Forwarded-Email": owner},
+        ) as client,
+    ):
+        permissions.ensure_user(owner)
+        permissions.grant(owner, env.conv.id, LEVEL_OWNER)
+        project_id = (await client.post("/v1/projects", json={"name": "Board"})).json()["id"]
+        app.state.factory.settings.update(
+            project_id, actor_user_id=owner, changes={"enabled": True}
+        )
+        filed = await client.patch(f"/v1/sessions/{env.conv.id}", json={"project_id": project_id})
+        assert filed.status_code == 200, filed.text
+        lead = app.state.factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
+        env.store.set_labels(env.conv.id, {PROJECT_IDENTITY_LABEL_KEY: lead.id})
+        assert app.state.factory.identities.set_active_session(project_id, lead.id, env.conv.id)
+
+        env.disconnect_host_and_runner()
+        tickets = f"/v1/projects/{project_id}/tickets"
+        ticket = await client.post(tickets, json={"title": "Stalled work"})
+        assert ticket.status_code < 300, ticket.text
+        earlier = session_wake.wake_starts.get(env.conv.id)
+        assert earlier is not None and await asyncio.wait_for(earlier, 10) == "launched"
+        await poll_until_async(lambda: env.hosts.is_online(env.host_id))
+        env.disconnect_host_and_runner()
+        wake_time.now = minutes_since_held_wake * 60
+
+        wake = await client.post(
+            f"{tickets}/{ticket.json()['id']}/comments",
+            json={
+                "text": "@Lead\nWake from the board: this ticket has had no one on it for 30m. "
+                "Please find out why and get it moving."
+            },
+        )
+        assert wake.status_code == 200, wake.text
+        await poll_until_async(
+            lambda: len(env.provider.resumed) == 2 and env.hosts.is_online(env.host_id),
+            timeout_s=15,
+        )
 
 
 async def test_held_wake_gap_isolates_sessions_workspaces_and_ordinary_starts(

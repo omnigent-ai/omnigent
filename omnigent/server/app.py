@@ -4075,6 +4075,7 @@ def create_app(
                 stable_id=stable_id,
                 automatic=automatic,
                 project_id=session.project_id,
+                person_authored=actor.person_authored,
             ),
         )
 

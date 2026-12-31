@@ -133,6 +133,7 @@ class _Turn:
     account: str | None
     user_id: str | None
     level_cap: int | None = None
+    person_authored: bool = False
 
 
 class _Sessions:
@@ -160,6 +161,7 @@ class _Sessions:
                 current_account_user(),
                 options["actor"].user_id,
                 options["actor"].level_cap,
+                options["actor"].person_authored,
             )
         )
         return True
@@ -2269,6 +2271,8 @@ async def test_wake_comment_reaches_a_custom_router_by_name(board: _Board) -> No
     assert board.sent.to() == [router_session]
     assert MENTIONED in board.sent.turns[0].text
     assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+    # A person's Wake may start the router's sleeping host inside its held-turn gap.
+    assert board.sent.turns[0].person_authored
 
 
 @pytest.mark.asyncio
@@ -2668,6 +2672,7 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
     assert "Ready: commit abc1234." in to_reviewer.text
     assert to_worker.session_id == worker and "One blocking finding." in to_worker.text
     assert [turn.user_id for turn in board.sent.turns] == [EDITOR, EDITOR, OWNER]
+    assert not any(turn.person_authored for turn in board.sent.turns)
 
     # The deferred retry below waits out the lookup's backoff when hooked, so only the base run
     # checks the relay budget.

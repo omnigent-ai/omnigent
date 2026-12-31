@@ -292,10 +292,13 @@ class TurnActor:
     :param level_cap: The most the turn may do in the project, one of :data:`LEVEL_CAPS`,
         such as ``LEVEL_EDIT`` for a message from someone outside it; ``None`` leaves the
         author's input-trust level unchanged.
+    :param person_authored: Whether the person *user_id* wrote the turn's text, as in a
+        ticket comment, rather than an agent or an automatic update.
     """
 
     user_id: str | None
     level_cap: int | None = None
+    person_authored: bool = False
 
 
 def turn_level(runtime: FactoryRuntime, project: Project, actor: TurnActor) -> int | None:
@@ -447,6 +450,11 @@ def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
 def _agent_authored(event: TicketEvent) -> bool:
     """Whether an agent session, not a person or the board scanner, wrote *event*."""
     return event.actor.session_id is not None and event.actor.agent_id != SYSTEM_ACTOR
+
+
+def _person_authored(event: TicketEvent | PendingNotification) -> bool:
+    """Whether a person, not an agent session or the board scanner, wrote *event*."""
+    return event.actor.session_id is None and event.actor.agent_id is None
 
 
 def _routine_stage(settings: Mapping[str, Any], stage_id: object, previous_stage: object) -> bool:
@@ -1685,8 +1693,7 @@ class FactoryNotifications:
     @staticmethod
     def _digest_window(event: TicketEvent | PendingNotification) -> tuple[int, bool]:
         """The grouping window and whether the event can be delivered immediately."""
-        person = event.actor.session_id is None and event.actor.agent_id is None
-        if person:
+        if _person_authored(event):
             return PERSON_UPDATE_SECONDS, event.kind == "created"
         return BACKGROUND_DIGEST_SECONDS, False
 
@@ -2315,7 +2322,10 @@ class FactoryNotifications:
             plan = await asyncio.to_thread(self._plan, project, event, roles, decision)
         if isinstance(plan, int):
             return event, NOTIFICATION_QUEUED if any(route.get("done", {}).values()) else plan
-        actor = TurnActor(event.actor.user_id)
+        actor = TurnActor(
+            event.actor.user_id,
+            person_authored=event.kind == "comment" and _person_authored(event),
+        )
         if await asyncio.to_thread(turn_level, self._runtime, project, actor) is None:
             decision.reason = "lost_access"
             decision.missed.clear()
