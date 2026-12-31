@@ -51,6 +51,7 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.stores.project_store import (
     APPROVAL_MEMBERSHIP,
     FACTORY_CONFIG_KEY,
@@ -783,7 +784,51 @@ class SqlAlchemyProjectStore(ProjectStore):
 
         def write(session: Session) -> Project:
             require_active_account(session, user_id)
-            if self._name_taken(session, user_id=user_id, name=name, exclude_id=None):
+            if bounded_store_reads_p2_enabled():
+                workspace_id = current_workspace_id()
+                dialect_name = session.bind.dialect.name if session.bind is not None else ""
+                user_filter = (
+                    SqlProject.user_id.is_(None)
+                    if user_id is None
+                    else (SqlProject.user_id == user_id)
+                )
+                after_cursor: tuple[int, str] | None = None
+                taken = False
+                while not taken:
+                    stmt = (
+                        select(
+                            SqlProject.created_at,
+                            SqlProject.id,
+                            (SqlProject.name == name).label("name_matches"),
+                        )
+                        .with_hint(
+                            SqlProject, "FORCE INDEX (ix_projects_user_id)", dialect_name="mysql"
+                        )
+                        .where(SqlProject.workspace_id == workspace_id, user_filter)
+                        .order_by(SqlProject.created_at.asc(), SqlProject.id.asc())
+                        .limit(500)
+                    )
+                    if after_cursor is not None:
+                        stmt = stmt.where(
+                            keyset_after(
+                                dialect_name,
+                                (SqlProject.created_at, SqlProject.id),
+                                after_cursor,
+                            )
+                        )
+                    page = list(session.execute(stmt).all())
+                    if any(matched for _, _, matched in page):
+                        taken = True
+                        break
+                    if len(page) < 500:
+                        break
+                    after_cursor = (page[-1][0], page[-1][1])
+                if taken:
+                    raise OmnigentError(
+                        f"A project named {name!r} already exists",
+                        code=ErrorCode.ALREADY_EXISTS,
+                    )
+            elif self._name_taken(session, user_id=user_id, name=name, exclude_id=None):
                 raise OmnigentError(
                     f"A project named {name!r} already exists",
                     code=ErrorCode.ALREADY_EXISTS,
