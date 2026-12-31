@@ -22,6 +22,7 @@ from omnigent.db.enum_codecs import (
     encode_policy_scope,
     encode_policy_type,
 )
+from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
     SchemaPolicy,
     get_or_create_engine,
@@ -31,6 +32,7 @@ from omnigent.db.utils import (
     schema_options,
 )
 from omnigent.entities import Policy
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.stores import policy_store as policy_store_module
 from omnigent.stores.policy_store import (
     ManagedSessionPolicy,
@@ -252,9 +254,46 @@ class SqlAlchemyPolicyStore(PolicyStore):
                 # Session-name uniqueness is enforced here in the application
                 # layer (no unique constraint on the table), so this check is
                 # the guard, not just a nicer error.
-                conflict = session.scalar(
-                    _name_taken_query(name, session_id=session_id, exclude_policy_id=policy_id)
-                )
+                if bounded_store_reads_p2_enabled():
+                    workspace_id = current_workspace_id()
+                    session_scope = encode_policy_scope("session")
+                    target_cksum = policy_name_cksum(name)
+                    excluded_id = normalize_uuid(policy_id) or policy_id
+                    dialect_name = session.bind.dialect.name if session.bind is not None else ""
+                    conflict: str | None = None
+                    after_id: str | None = None
+                    while conflict is None:
+                        stmt = (
+                            select(SqlPolicy.id, SqlPolicy.name_cksum)
+                            .with_hint(
+                                SqlPolicy,
+                                "FORCE INDEX (ix_policies_scope_session)",
+                                dialect_name="mysql",
+                            )
+                            .where(
+                                SqlPolicy.workspace_id == workspace_id,
+                                SqlPolicy.scope == session_scope,
+                                SqlPolicy.session_id == session_id,
+                            )
+                            .order_by(asc(SqlPolicy.id))
+                            .limit(200)
+                        )
+                        if after_id is not None:
+                            stmt = stmt.where(
+                                keyset_after(dialect_name, (SqlPolicy.id,), (after_id,))
+                            )
+                        page = list(session.execute(stmt).all())
+                        for row_id, row_cksum in page:
+                            if row_cksum == target_cksum and row_id != excluded_id:
+                                conflict = row_id
+                                break
+                        if len(page) < 200:
+                            break
+                        after_id = page[-1][0]
+                else:
+                    conflict = session.scalar(
+                        _name_taken_query(name, session_id=session_id, exclude_policy_id=policy_id)
+                    )
                 if conflict is not None:
                     raise IntegrityError(
                         "Duplicate session policy name",
