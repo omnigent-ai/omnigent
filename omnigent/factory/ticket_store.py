@@ -81,12 +81,14 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
 )
 from omnigent.entities import Project
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
 from omnigent.factory.stages import STAGES_MAX
 from omnigent.factory.ticket_kinds import is_kind_id, project_kinds
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.uuid import parse_uuid as parse_id
 
@@ -924,6 +926,11 @@ class SqlAlchemyProjectTicketStore:
         self._engine = get_or_create_engine(storage_location)
         self._session = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.factory.ticket_store"
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.factory.ticket_store",
+            reuse_shared_reads=False,
         )
         self._session_immediate = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.factory.ticket_store", immediate=True
@@ -2015,6 +2022,56 @@ class SqlAlchemyProjectTicketStore:
         """
         project_id = _require_id(project_id, "project")
         counts: dict[str, int] = {}
+        if bounded_store_reads_p2_enabled():
+            workspace_id = current_workspace_id()
+            unique_stages = list(dict.fromkeys(stage_ids))
+            target = max(0, cap + 1)
+            page_cap = 1_000
+            multi_read = len(unique_stages) > 1 or target > page_cap
+            if multi_read:
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_read else self._session
+            for stage_id in unique_stages:
+                if target == 0:
+                    counts[stage_id] = 0
+                    continue
+                counted = 0
+                cursor: tuple[int, str] | None = None
+                while counted < target:
+                    page_limit = min(page_cap, target - counted)
+                    stmt = (
+                        select(SqlProjectTicket.created_at, SqlProjectTicket.id)
+                        .with_hint(
+                            SqlProjectTicket,
+                            "FORCE INDEX (ix_project_tickets_stage)",
+                            dialect_name="mysql",
+                        )
+                        .where(
+                            SqlProjectTicket.workspace_id == workspace_id,
+                            SqlProjectTicket.project_id == project_id,
+                            SqlProjectTicket.stage_id == stage_id,
+                        )
+                        .order_by(SqlProjectTicket.created_at.desc(), SqlProjectTicket.id.desc())
+                        .limit(page_limit)
+                    )
+                    if cursor is not None:
+                        stmt = stmt.where(
+                            keyset_after(
+                                self._dialect,
+                                (SqlProjectTicket.created_at, SqlProjectTicket.id),
+                                cursor,
+                                descending=True,
+                            )
+                        )
+                    with session_maker("count_tickets_by_stage") as session:
+                        page = list(session.execute(stmt).all())
+                    counted += len(page)
+                    if len(page) < page_limit:
+                        break
+                    cursor = (page[-1][0], page[-1][1])
+                counts[stage_id] = counted
+            return counts
+
         with self._session("count_tickets_by_stage") as session:
             for stage_id in dict.fromkeys(stage_ids):
                 in_stage = (

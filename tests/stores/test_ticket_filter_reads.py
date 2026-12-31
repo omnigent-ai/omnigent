@@ -749,3 +749,233 @@ def test_priority_pages_use_bounded_index_ranges(
     for filters in ({}, {"stage_id": "open", "owner": ""}, {"stage_id": "open", "kind": ""}):
         with pytest.raises(TicketStoreError, match="requires stage_id"):
             store.list_tickets(project, order="priority", **filters)
+
+
+@pytest.mark.parametrize("count", [0, 1, 999, 1_000, 1_001, 1_050])
+def test_stage_counts_match_across_page_boundaries_and_tenants(
+    store: SqlAlchemyProjectTicketStore, monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    project, other = uuid.uuid4().hex, uuid.uuid4().hex
+    workspace = current_workspace_id()
+    _seed(store, other, monkeypatch, count=3)
+    with workspace_scope(workspace + 1):
+        _seed(store, project, monkeypatch, count=6)
+    _ensure_project(store, project)
+    rows = [
+        {
+            "workspace_id": workspace,
+            "project_id": project,
+            "id": f"{index + 1:032x}",
+            "stage_id": "open" if index < count else "review",
+            "created_at": 3 if index < 999 else 2 if index < 1_001 else 1,
+            "updated_at": 3,
+            "title": "Ticket",
+            "description": "",
+            "tags": [],
+            "latest_update": "",
+            "comment_count": 0,
+            "next_event_position": 1,
+        }
+        for index in range(count + 2)
+    ]
+    with store._engine.begin() as connection:
+        connection.execute(sa.insert(SqlProjectTicket), rows)
+
+    def check(stages: list[str], cap: int, expected: dict[str, int]) -> None:
+        with serving_features(set()) as active:
+            legacy = store.stage_counts(project, stages, cap=cap)
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            bounded = store.stage_counts(project, stages, cap=cap)
+        assert bounded == legacy == expected, (stages, cap)
+        assert list(bounded) == list(legacy) == list(dict.fromkeys(stages))
+
+    check([], 1_020, {})
+    stages = ["review", "open", "review", "done", "empty", "open"]
+    for cap in sorted({-1, 0, 998, 999, 1_000, 1_020, count - 1, count, count + 1}):
+        check(
+            stages,
+            cap,
+            {"review": min(2, cap + 1), "open": min(count, cap + 1), "done": 0, "empty": 0},
+        )
+    with workspace_scope(workspace + 1):
+        check(stages, 1_020, {"review": 2, "open": 2, "done": 2, "empty": 0})
+
+
+def test_stage_counts_sql_budget_keyset_plans_and_single_connection(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    monkeypatch.setattr(ticket_store, "get_or_create_engine", lambda uri: engine)
+    project = uuid.uuid4().hex
+    stages = ["open", "empty", "open", "review"]
+    captured: list[tuple[str, Any, Any]] = []
+    checkouts: list[int] = []
+
+    def checkout(*_args: Any) -> None:
+        checkouts.append(len(captured))
+
+    def capture(
+        _conn: Any, _cursor: Any, statement: str, parameters: Any, context: Any, _many: Any
+    ) -> None:
+        if "project_tickets" in statement:
+            captured.append((statement, parameters, context.invoked_statement))
+
+    def queries(statements: list[str]) -> list[str]:
+        return [
+            " ".join(statement.lower().split())
+            for statement in statements
+            if statement not in ("PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000")
+        ]
+
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(engine.dispose)
+        store = SqlAlchemyProjectTicketStore(db_uri)
+        _ensure_project(store, project)
+        with engine.begin() as connection:
+            connection.execute(
+                sa.insert(SqlProjectTicket).values(
+                    workspace_id=current_workspace_id(),
+                    project_id=project,
+                    title="Ticket",
+                    description="",
+                    tags=[],
+                    latest_update="",
+                    created_at=10,
+                    updated_at=10,
+                    comment_count=0,
+                    next_event_position=1,
+                ),
+                [
+                    {"id": f"{index:032x}", "stage_id": "open" if index <= 1_050 else "review"}
+                    for index in range(1, 2_051)
+                ],
+            )
+        sa.event.listen(engine, "before_cursor_execute", capture)
+        cleanup.callback(sa.event.remove, engine, "before_cursor_execute", capture)
+        sa.event.listen(engine, "checkout", checkout)
+        cleanup.callback(sa.event.remove, engine, "checkout", checkout)
+        assert isinstance(engine.pool, sa.pool.QueuePool)
+        with serving_features(set()) as active, shared_read_scope():
+            with recorded_statements(engines=[engine]) as off:
+                legacy = store.stage_counts(project, stages, cap=1_020)
+            assert len(queries(off)) == len(captured) == 3
+            assert checkouts == [0]
+            for sql in queries(off):
+                assert "select count(*)" in sql and "from (select project_tickets.id" in sql
+                assert sql.count(" limit ") == 1 and "order by" not in sql
+            if store._dialect == "sqlite":
+                assert all(params[-2:] == (1_021, 0) for _, params, _ in captured)
+            assert engine.pool.checkedout() == 1
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            captured.clear()
+            checkouts.clear()
+            with recorded_statements(engines=[engine]) as on:
+                bounded = store.stage_counts(project, stages, cap=1_020)
+            assert bounded == legacy == {"open": 1_021, "empty": 0, "review": 1_000}
+            assert engine.pool.checkedout() == 0
+            assert len(queries(on)) == len(captured) == 5
+            assert checkouts == [0, 1, 2, 3, 4]
+            for sql in queries(on):
+                assert "count(" not in sql and sql.count(" limit ") == 1
+                assert "order by project_tickets.created_at desc, project_tickets.id desc" in sql
+            pages = captured.copy()
+            for selected, cap, expected in [
+                (["open"], 1_020, {"open": 1_021}),
+                (stages, 1, {"open": 2, "empty": 0, "review": 2}),
+            ]:
+                assert store.stage_counts(project, ["open"], cap=0) == {"open": 1}
+                assert engine.pool.checkedout() == 1
+                assert store.stage_counts(project, selected, cap=cap) == expected
+                assert engine.pool.checkedout() == 0
+        for (statement, parameters, expression), limit in zip(
+            pages, [1_000, 21, 1_000, 1_000, 21], strict=True
+        ):
+            compiled = str(expression.compile(dialect=mysql.dialect()))
+            assert "FORCE INDEX (ix_project_tickets_stage)" in compiled
+            if store._dialect == "sqlite":
+                assert "FORCE INDEX" not in statement
+                assert parameters[-2:] == (limit, 0)
+                if limit == 21:
+                    assert "(project_tickets.created_at, project_tickets.id) < (?, ?)" in statement
+                with engine.connect() as connection:
+                    plan = connection.exec_driver_sql(
+                        "EXPLAIN QUERY PLAN " + statement, parameters
+                    )
+                    assert not _plan_problems("sqlite", plan.all(), "ix_project_tickets_stage")
+
+
+def test_stage_counts_cloudflare_d1_parity_and_bind_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    project = uuid.uuid4()
+    reads: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        if "project_tickets" in sql:
+            reads.append(sql)
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or []]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing:
+        backing.execute(
+            "CREATE TABLE project_tickets (workspace_id INTEGER, project_id TEXT, "
+            "stage_id TEXT, created_at INTEGER, id TEXT)"
+        )
+        backing.executemany(
+            "INSERT INTO project_tickets VALUES (?, ?, ?, ?, ?)",
+            [
+                (
+                    current_workspace_id(),
+                    base64.b64encode(project.bytes).decode(),
+                    "open",
+                    10,
+                    base64.b64encode(uuid.UUID(int=index).bytes).decode(),
+                )
+                for index in range(1, 1_002)
+            ],
+        )
+        with respx.mock() as router, serving_features(set()) as active:
+            router.post(f"{_D1_BASE}/raw").mock(side_effect=handler)
+            uri = "cloudflare_d1://acct:token@db"
+            engine = sa.create_engine(uri)
+            try:
+                assert isinstance(engine.dialect, CloudflareD1Dialect)
+                monkeypatch.setattr(ticket_store, "get_or_create_engine", lambda uri: engine)
+                store = SqlAlchemyProjectTicketStore(uri)
+                stages = ["open", "empty", "open"]
+                legacy = store.stage_counts(project.hex, stages, cap=1_020)
+                assert len(reads) == 2 and all("count(*)" in sql.lower() for sql in reads)
+                reads.clear()
+                active.add(Feature.BOUNDED_STORE_READS_P2)
+                bounded = store.stage_counts(project.hex, stages, cap=1_020)
+                assert bounded == legacy == {"open": 1_001, "empty": 0}
+                assert len(reads) == 3 and all("count(" not in sql.lower() for sql in reads)
+            finally:
+                engine.dispose()
