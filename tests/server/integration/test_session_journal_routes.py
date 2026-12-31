@@ -598,7 +598,7 @@ async def test_reading_needs_read_access_and_writing_needs_edit(
                 "k",
             ),
             400,
-            "stored bytes; the limit is 2000",
+            "stored bytes after compression and any storage envelope; the limit is 2000",
         ),
         (_write("dispatch", {"dispatch_id": "x"}, "k"), 422, "kind"),
         (

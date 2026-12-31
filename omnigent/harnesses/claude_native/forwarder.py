@@ -1181,6 +1181,16 @@ class _ForwardDedupeState:
     api_retry_interrupted: bool = False
     api_retry_prompt_cursor: int | None = None
     api_retry_observed_hooks: HookForwardState | None = None
+    # The report id of the latest prompt's API-retry failure: that turn's own Stop or
+    # StopFailure posts under the same id, so the parent takes the turn once.
+    api_retry_report_id: str | None = None
+    # Source ids of the latest turn's output in the latest read, mirrored yet or not. Prompts
+    # and local commands are no turn's output, though they are read after the turn ends.
+    turn_output_sources: frozenset[str] = frozenset()
+    # That output and the report id of the latest turn end whose post failed, as one refused
+    # for want of a dispatch: an item of it dropped later reports under the same id, so the
+    # parent takes the turn once.
+    refused_turn_report: tuple[frozenset[str], str] | None = None
     # Session already logged as moved off this runner, so the notice is not
     # repeated for every item dropped afterwards.
     session_not_bound_logged_for: str | None = None
@@ -6045,6 +6055,7 @@ async def _forward_available_status_events(
                 record, parent_claude_session_ids=parent_claude_session_ids
             ):
                 dedupe.prompt_submit_cursor = record.event_cursor
+                dedupe.api_retry_report_id = None
                 with contextlib.suppress(Exception):
                     # This proves Claude saw a submit; later hooks can still block the turn.
                     _logger.info(
@@ -6413,12 +6424,19 @@ async def _forward_available_status_events(
                 sandboxed_transcript_root(bridge_dir),
             )
             observe(session_id, "claude_boundary", boundary)
+        # A failed post re-reads this hook record, so its retries share this id; a
+        # turn whose API-retry failure was posted first ends as that report again.
+        report_id = (
+            dedupe.api_retry_report_id
+            or f"hook:{record.event_cursor}:{record.byte_offset}:{record.recorded_at}"
+        )
         try:
             await post_external_session_status(
                 client,
                 session_id=session_id,
                 status=status,
                 response_id=status_response_id,
+                report_id=report_id,
                 # The ``Stop`` hook fires exactly once per finished turn and
                 # never on an interrupt, so its ``idle`` edge is a confirmed
                 # turn completion, unlike quiescence-derived idles.
@@ -6446,6 +6464,12 @@ async def _forward_available_status_events(
                 output=record.completion_output if status == "idle" else None,
             )
         except httpx.HTTPError as exc:
+            turn = dedupe.turn_output_sources
+            refused = dedupe.refused_turn_report
+            # Any failure: a refusal whose answer is lost still left its record on the runner.
+            if turn and (refused is None or refused[1] != report_id):
+                # Its retries come after later reads: keep the turn it ended.
+                dedupe.refused_turn_report = (turn, report_id)
             # A hook status is retried until it lands: it has no dead letter to keep it in.
             decision = retry_tracker.record_failure(
                 retry_key, exc, session_id=session_id, give_up_after_budget=False
@@ -7015,6 +7039,18 @@ async def _forward_available_items(
                 await _write_forward_state_async(bridge_dir, state)
             return state
     current_response_id = result.current_response_id
+    turn_output = [
+        item
+        for item in items
+        if item.item_type not in ("slash_command", "terminal_command")
+        and not (item.item_type == "message" and item.data.get("role") == "user")
+    ]
+    if turn_output:
+        # By source: a later read can give an unmirrored item a later group's response id.
+        latest = turn_output[-1].response_id
+        dedupe.turn_output_sources = frozenset(
+            item.source_id for item in turn_output if item.response_id == latest
+        )
     seen_source_ids = list(state.seen_source_ids)
     seen = set(seen_source_ids)
     # This function publishes no session status. Claude's own
@@ -7294,6 +7330,7 @@ async def _forward_available_items(
                         dedupe, session_id=session_id, source_id=item.source_id
                     )
                 else:
+                    refused = dedupe.refused_turn_report
                     await _post_forwarder_failed_status(
                         client,
                         session_id=session_id,
@@ -7305,6 +7342,10 @@ async def _forward_available_items(
                         source_id=retry_key,
                         http_error=exc,
                         response_id=current_response_id,
+                        # An item of a turn whose end was refused reports as that turn's end.
+                        report_id=refused[1]
+                        if refused is not None and item.source_id in refused[0]
+                        else None,
                     )
                 seen.add(item.source_id)
                 seen_source_ids.append(item.source_id)
@@ -8321,6 +8362,10 @@ async def _stop_rejected_api_retry(
             f"rejected request (attempt {retry.attempt} of {retry.max_retries}).",
             is_api_error=True,
         )
+        failure_id = native_failure_id(
+            "claude_api_retry", session_id, dedupe.api_retry_prompt_cursor, response_id
+        )
+        dedupe.api_retry_report_id = failure_id
         try:
             await post_external_session_status(
                 client,
@@ -8328,10 +8373,10 @@ async def _stop_rejected_api_retry(
                 status="failed",
                 response_id=response_id,
                 failure_detail=detail,
+                # Until it lands, this report is posted again on each poll, with this id.
+                report_id=failure_id,
                 failure_context={
-                    "failure_id": native_failure_id(
-                        "claude_api_retry", session_id, dedupe.api_retry_prompt_cursor, response_id
-                    ),
+                    "failure_id": failure_id,
                     "failure_source": "claude_api_retry",
                     "native_harness": "claude-native",
                     "detail_source": "pane_retry_status",
@@ -9314,6 +9359,7 @@ async def _post_forwarder_failed_status(
     source_id: str,
     http_error: httpx.HTTPError,
     response_id: str | None = None,
+    report_id: str | None = None,
 ) -> None:
     """
     Best-effort publish a failed status after dropping a poison event.
@@ -9328,6 +9374,8 @@ async def _post_forwarder_failed_status(
         edge closes the streaming ``activeResponse`` for the matching
         turn rather than leaving its tool cards spinning. ``None`` when
         no turn id is known.
+    :param report_id: The report id of the turn end this failure stands for, so the
+        parent takes that turn once; ``None`` when it stands for none.
     :returns: None.
     """
     try:
@@ -9337,6 +9385,7 @@ async def _post_forwarder_failed_status(
             status="failed",
             output=reason,
             response_id=response_id,
+            report_id=report_id,
             failure_context={
                 "failure_id": native_failure_id("forwarder_delivery", session_id, source_id),
                 "failure_source": "forwarder_delivery",
