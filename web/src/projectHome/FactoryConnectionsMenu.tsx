@@ -115,8 +115,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   };
   const pageAvailable = (candidate: ConnectionPage) =>
     factoryOn && (candidate === "slack" ? props.slackAvailable : !props.owner || sourcesAvailable);
-  const pageReadOnly = (candidate: ConnectionPage) =>
-    candidate === "slack" ? !props.creatorControls : !props.owner;
+  const pageReadOnly = !props.creatorControls;
   const openPage = (nextPage: ConnectionPage) => {
     setOpen(false);
     setPage(nextPage);
@@ -189,7 +188,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
               pending={connections.isPending}
               error={connections.isError}
               retry={() => void connections.refetch()}
-              readOnly={CONNECTION_PAGES.filter(pageAvailable).every(pageReadOnly)}
+              readOnly={pageReadOnly}
               pageAvailable={pageAvailable}
               onOpenPage={openPage}
             />
@@ -215,7 +214,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             <DialogHeader>
               <DialogTitle>{`Connections · ${triggerServiceName(page)}`}</DialogTitle>
             </DialogHeader>
-            {pageReadOnly(page) && (
+            {pageReadOnly && (
               <p className="text-sm text-muted-foreground">{CONNECTIONS_READ_ONLY}</p>
             )}
             {page === "slack" ? (
@@ -233,7 +232,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
                   provider={page}
                   selectedId={selectedId}
                 />
-                {props.owner && sourcesAvailable && (
+                {props.creatorControls && sourcesAvailable && (
                   <RuleSetup
                     provider={page}
                     initialStage={props.initialStage}
@@ -248,7 +247,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
           </DialogContent>
         </Dialog>
       )}
-      {props.owner && sourcesAvailable && source !== null && preset && (
+      {props.creatorControls && sourcesAvailable && source !== null && preset && (
         <Suspense fallback={<Spinner aria-label="Loading automation setup" />}>
           <CreateScheduledTaskDialog
             open
