@@ -8914,6 +8914,7 @@ def _make_recovery_fake_sdk():
                 self.prompts = []
                 self._query = None
                 self._transport = _make_transport_with_process(None)
+                self.cli_process = self._transport._process
                 _FakeSDK.created_clients.append(self)
 
             async def connect(self):
@@ -9270,10 +9271,7 @@ async def test_stopped_omnigent_mcp_server_rebuilds_client_next_turn(
     fake_sdk.ClaudeSDKClient.receive_response = receive_stopped_then_finish
     executor = ClaudeSDKExecutor()
     messages = [{"role": "user", "content": "question 0", "session_id": "stopped"}]
-    with (
-        patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk),
-        patch.object(executor, "_force_close_client", new_callable=AsyncMock) as close,
-    ):
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
         for index in range(3):
             events = [event async for event in executor.run_turn(messages, [], "")]
             assert any(isinstance(event, TurnComplete) for event in events)
@@ -9286,7 +9284,8 @@ async def test_stopped_omnigent_mcp_server_rebuilds_client_next_turn(
     assert len(replaced) == int(rebuilt)
     assert executor._clients["stopped"].client is current
     assert not executor._clients["stopped"].omnigent_mcp_stopped
-    assert [call.args[0] for call in close.await_args_list] == replaced
+    assert all(client.cli_process.terminate.called for client in replaced)
+    assert not current.cli_process.terminate.called
     # A replacement starts from the history; the turns after reuse it.
     assert ("answer 0" in current.prompts[0]) is rebuilt
     assert current.prompts[-1] == "question 2"
