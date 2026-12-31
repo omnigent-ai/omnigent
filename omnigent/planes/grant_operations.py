@@ -84,10 +84,11 @@ def _clock_refusal(host_bound_us: int | None, project_bound_us: int | None) -> s
 
 
 def _clock_tolerance(host_bound_us: int | None, project_bound_us: int | None) -> int | None:
+    """Total shortening in microseconds, including one rounding allowance."""
     if _clock_refusal(host_bound_us, project_bound_us):
         return None
     assert host_bound_us is not None and project_bound_us is not None
-    return min(MAX_EXPIRY_SHORTENING_US, 2 * (host_bound_us + project_bound_us))
+    return min(MAX_EXPIRY_SHORTENING_US, 2 * (host_bound_us + project_bound_us) + 1)
 
 
 def compare_grant_expiry(
