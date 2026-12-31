@@ -751,3 +751,263 @@ def test_bounded_summaries_chunks_pk_lookups_and_isolates_transactions(
             else:
                 db_utils._engine_cache[finite_uri] = prev_engine
             finite_engine.dispose()
+
+
+@pytest.mark.parametrize("count", [0, 1, 199, 200, 201, 450])
+def test_summaries_workspace_parity_and_whole_operation_budget(
+    store: SessionPullRequestStore, count: int
+) -> None:
+    from uuid import UUID
+
+    from omnigent.db.db_models import (
+        SqlConversationMetadata,
+        current_workspace_id,
+        workspace_scope,
+    )
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.session_pull_request_store import (
+        SessionSummary,
+        _Document,
+        _encode,
+        _new_entry,
+    )
+    from tests._helpers.import_host_harness import serving_features
+    from tests._helpers.statements import recorded_statements
+    from tests.stores.test_mysql_index_hints import _mysql_reads
+
+    ws = current_workspace_id()
+    keys = [f"abc{index:029x}" for index in range(count)]
+    ids = [str(UUID(key)).upper() if index % 2 else key.upper() for index, key in enumerate(keys)]
+    ids.reverse()
+    first = _new_entry(_report(B, last_seen_at=300.0, title="Ready"))
+    second = _new_entry(_report(A))
+    third = _new_entry(_report("https://github.com/example/one/pull/3", relationship="inferred"))
+    documents = [
+        (
+            _encode(_Document(synced_at=0.0, prs=(first, second, third))),
+            SessionSummary(first, True, (42, 3)),
+        ),
+        (_encode(_Document(prs=(second,))), SessionSummary(second, False)),
+        (None, SessionSummary(None, False)),
+    ]
+    expected: dict[str, SessionSummary] = {}
+    neighbor: dict[str, SessionSummary] = {}
+    rows = []
+    for index, key in enumerate(keys):
+        kind = index % 5
+        if kind < len(documents):
+            document, expected[key] = documents[kind]
+            rows.append({"workspace_id": ws, "id": key, "pull_requests": document})
+        if kind in (0, 3):
+            neighbor[key] = SessionSummary(first, False)
+            rows.append(
+                {
+                    "workspace_id": ws + 1,
+                    "id": key,
+                    "pull_requests": _encode(_Document(prs=(first,))),
+                }
+            )
+    if rows:
+        with store._engine.begin() as connection:
+            connection.execute(sa.insert(SqlConversationMetadata), rows)
+
+    for workspace, wanted in ((ws, expected), (ws + 1, neighbor)):
+        with workspace_scope(workspace), serving_features(set()) as active:
+            with (
+                recorded_statements(engines=[sa.Engine], own_work_only=True) as sql,
+                _mysql_reads(store._engine) as off_mysql,
+            ):
+                off = store.summaries(ids)
+            setup = (
+                ["PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000"]
+                if count and store._engine.dialect.name == "sqlite"
+                else []
+            )
+            assert sql[: len(setup)] == setup
+            assert len(sql) - len(setup) == len(off_mysql) == (1 if count else 0)
+            assert all("FORCE INDEX" not in statement for statement in sql + off_mysql)
+            active.add(Feature.BOUNDED_STORE_READS)
+            with _mysql_reads(store._engine) as on_mysql:
+                on = store.summaries(ids)
+            assert on == off == wanted
+            assert len(on_mysql) == (count + 199) // 200
+            assert all(
+                "FROM omnigent_conversation_metadata FORCE INDEX (PRIMARY)" in statement
+                for statement in on_mysql
+            )
+
+
+def test_summaries_aliases_and_unlinked_prs_at_chunk_boundary(
+    store: SessionPullRequestStore,
+) -> None:
+    from uuid import UUID
+
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.session_pull_request_store import SessionSummary
+    from tests._helpers.import_host_harness import serving_features
+    from tests._helpers.statements import recorded_statements
+
+    store.apply_report(SESSION, [_report(A), _report(B)], complete=True)
+    store.apply_report(OTHER, [_report(B)], complete=True)
+    assert store.remove(SESSION, A)
+    assert store.remove(OTHER, B)
+    store.apply_report(SESSION, [_report(A, last_seen_at=500.0)])
+    ids = [SESSION.upper(), str(UUID(OTHER)), *[f"{index:032x}" for index in range(198)]]
+    ids.extend([SESSION.upper(), f"conv_{OTHER}", str(UUID(SESSION)).upper(), OTHER, SESSION])
+    with serving_features(set()) as active:
+        off = store.summaries(ids)
+        active.add(Feature.BOUNDED_STORE_READS)
+        with recorded_statements(store.storage_location) as sql:
+            on = store.summaries(ids)
+    assert len([statement for statement in sql if not statement.startswith("PRAGMA")]) == 1
+    assert on == off
+    assert set(on) == {SESSION, OTHER}
+    assert on[SESSION].primary is not None and on[SESSION].primary.url == B
+    assert on[SESSION].synced and on[SESSION].additional_numbers == ()
+    assert on[OTHER] == SessionSummary(None, True)
+
+
+@pytest.mark.parametrize("invalid", ["", "g" * 32, SESSION[:-1], f"unknown_{SESSION}"])
+def test_summaries_invalid_uuid_parity_after_full_chunk(
+    store: SessionPullRequestStore, invalid: str
+) -> None:
+    from omnigent.server.feature_flags import Feature
+    from omnigent.util.uuid import InvalidUuidError
+    from tests._helpers.import_host_harness import serving_features
+
+    ids = [SESSION, *[f"{index:032x}" for index in range(199)], invalid, invalid, OTHER]
+    with serving_features(set()) as active:
+        with pytest.raises(sa.exc.StatementError) as off:
+            store.summaries(ids)
+        active.add(Feature.BOUNDED_STORE_READS)
+        with pytest.raises(sa.exc.StatementError) as on:
+            store.summaries(ids)
+    assert isinstance(off.value.orig, InvalidUuidError)
+    assert isinstance(on.value.orig, InvalidUuidError)
+    assert on.value.orig.args == off.value.orig.args
+
+
+def test_summaries_warmed_single_checkout_parity(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db import utils
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    ids = [f"{index:032x}" for index in range(450)]
+    engine = utils.create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setitem(utils._engine_cache, utils.normalize_database_url(db_uri), engine)
+            store = SessionPullRequestStore(db_uri)
+        assert isinstance(engine.pool, sa.pool.QueuePool)
+        with engine.begin() as connection:
+            connection.execute(sa.insert(SqlConversationMetadata), [{"id": key} for key in ids])
+        with utils.shared_read_scope(), serving_features(set()) as active:
+            before = store.read(ids[0])
+            assert before is not None and engine.pool.checkedout() == 1
+            off = store.summaries(ids)
+            assert set(off) == set(ids) and engine.pool.checkedout() == 1
+            active.add(Feature.BOUNDED_STORE_READS)
+            assert store.summaries(ids) == off
+            assert engine.pool.checkedout() == 0
+            assert store.read(ids[0]) == before
+            assert engine.pool.checkedout() == 1
+        assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+def test_summaries_d1_raw_bind_budget_and_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.session_pull_request_store import (
+        SessionSummary,
+        _Document,
+        _encode,
+        _new_entry,
+    )
+    from tests._helpers.import_host_harness import serving_features
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    ids = [f"abc{index:029x}" for index in range(105)]
+    primary = _new_entry(_report(A))
+    document = _encode(_Document(prs=(primary,), synced_at=1.0))
+    reads: list[int] = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql = body["sql"]
+        params = body.get("params") or []
+        assert len(params) <= 100, sql
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        if cursor.description and "FROM omnigent_conversation_metadata" in sql:
+            reads.append(len(params))
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        engine = sa.create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            monkeypatch.setitem(utils._engine_cache, uri, engine)
+            SqlConversationMetadata.__table__.create(engine)
+            with engine.begin() as connection:
+                connection.execute(
+                    sa.insert(SqlConversationMetadata),
+                    [{"id": key, "pull_requests": document} for key in ids],
+                )
+            store = SessionPullRequestStore(uri)
+            with serving_features(set()) as active:
+                off = store.summaries(ids[:50]) | store.summaries(ids[50:])
+                assert reads == [51, 56]
+                reads.clear()
+                active.add(Feature.BOUNDED_STORE_READS)
+                on = store.summaries(ids)
+            assert reads == [100, 7]
+            assert on == off == dict.fromkeys(ids, SessionSummary(primary, True))
+        finally:
+            engine.dispose()
+
+
+def test_summaries_sqlite_seeks_both_primary_key_columns(store: SessionPullRequestStore) -> None:
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests.stores.test_conversation_store import _capture_sql_with_params
+
+    engine = store._engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("SQLite query plan")
+    ids = [SESSION, *[f"{index:032x}" for index in range(199)], OTHER]
+    with serving_features(set()) as active:
+        off = store.summaries(ids)
+        active.add(Feature.BOUNDED_STORE_READS)
+        with _capture_sql_with_params(engine) as reads:
+            assert store.summaries(ids) == off
+    reads = [(sql, params) for sql, params in reads if not sql.startswith("PRAGMA")]
+    assert [len(params) for _, params in reads] == [201, 2]
+    with engine.connect() as connection:
+        for sql, params in reads:
+            plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()
+            assert any(
+                "SEARCH omnigent_conversation_metadata" in row[-1]
+                and "(workspace_id=? AND id=?)" in row[-1]
+                for row in plan
+            ), plan
