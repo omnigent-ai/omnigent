@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { cloneElement, useEffect, useRef, type ReactElement, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { watcherStateLabel, watcherActionLabel, type WatcherAction } from "@/lib/factoryApi";
 
@@ -21,7 +21,9 @@ export function ConnectionRow({
   action,
   actions,
   children,
+  selected,
 }: {
+  selected?: boolean;
   label: string;
   state: string;
   health?: string;
@@ -33,7 +35,11 @@ export function ConnectionRow({
   const stateLabel = connectionStateLabel(state);
   const healthLabel = health ? connectionStateLabel(health) : stateLabel;
   return (
-    <li className="space-y-1 rounded-md px-2 py-1.5 text-sm">
+    <li
+      data-selected={selected || undefined}
+      aria-current={selected || undefined}
+      className="space-y-1 rounded-md px-2 py-1.5 text-sm data-[selected=true]:ring-2 data-[selected=true]:ring-primary"
+    >
       <p className="font-medium break-words">{label}</p>
       <p className="text-muted-foreground">
         {health && health !== "healthy" && stateLabel !== healthLabel
@@ -57,7 +63,9 @@ export function ConnectionListState({
   incomplete,
   retry,
   fetching,
+  missingSelection,
 }: {
+  missingSelection?: boolean;
   pending?: boolean;
   error?: boolean;
   empty?: boolean;
@@ -77,6 +85,7 @@ export function ConnectionListState({
         </div>
       )}
       {!pending && !error && empty && <p>No connections configured.</p>}
+      {missingSelection && <p>This connection isn’t in the loaded list.</p>}
       {incomplete && <p className="text-xs text-muted-foreground">More connections may exist.</p>}
     </>
   );
@@ -98,21 +107,30 @@ export function ConnectionList({
   rows,
   label,
   errorHelp,
+  selectedId,
 }: {
+  selectedId?: string;
   query: ConnectionQuery;
-  rows: ReactNode[];
+  rows: ReactElement<{ selected?: boolean }>[];
   label?: string;
   errorHelp?: ReactNode;
 }) {
+  const list = useRef<HTMLUListElement>(null);
+  const found = !!selectedId && rows.some((row) => row.key === selectedId);
+  useEffect(() => {
+    if (found)
+      list.current?.querySelector("[data-selected=true]")?.scrollIntoView?.({ block: "nearest" });
+  }, [found, selectedId]);
   return (
     <>
-      <ul className="space-y-2" aria-label={label}>
-        {rows}
+      <ul ref={list} className="space-y-2" aria-label={label}>
+        {rows.map((row) => cloneElement(row, { selected: !!selectedId && row.key === selectedId }))}
       </ul>
       <ConnectionListState
         pending={query.isPending}
         error={query.isError}
         empty={query.isSuccess && rows.length === 0}
+        missingSelection={!!selectedId && query.isSuccess && !found}
         incomplete={query.hasNextPage}
         fetching={query.isFetching}
         retry={() => void (query.isFetchNextPageError ? query.fetchNextPage() : query.refetch())}

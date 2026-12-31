@@ -6,8 +6,9 @@ import { apiErrorFromResponse } from "@/lib/sessionsApi";
 
 export type SuggestionKind = "followup" | "info" | "reminder";
 export type SuggestionStatus = "unread" | "read" | "done" | "dismissed";
-export type SuggestionResolution =
+type UserResolution =
   "none" | "action_taken" | "already_done" | "useful" | "not_relevant" | "incorrect" | "not_now";
+export type SuggestionResolution = UserResolution | "withdrawn";
 
 export interface SuggestionLink {
   type: "session" | "pr" | "url";
@@ -15,10 +16,16 @@ export interface SuggestionLink {
   label?: string;
 }
 
-/** An agent-defined button that opens a new session prefilled with `prompt`. */
+/**
+ * An agent-defined button carrying `prompt`. It opens a new session prefilled
+ * with the prompt, or, with `target: "source_session"`, sends the prompt as the
+ * viewer's message to the session that posted the item.
+ */
 export interface SuggestionAction {
   label: string;
   prompt: string;
+  /** Present only for "source_session"; absent, or any other value, means a new session. */
+  target?: "source_session";
 }
 
 /** One suggestion an agent posted to the viewer's Inbox. Times are epoch seconds. */
@@ -55,7 +62,7 @@ interface SuggestionWire {
   title: string;
   body_md: string;
   links?: SuggestionLink[];
-  actions?: SuggestionAction[];
+  actions?: (Omit<SuggestionAction, "target"> & { target?: unknown })[];
   media?: unknown;
   source_session_id: string;
   agent_id?: string;
@@ -88,7 +95,7 @@ export const PROACTIVE_INBOX_QUERY_ROOT = "proactive-inbox";
 
 /** Reasons the Dismiss menu offers, in menu order. */
 export const DISMISS_REASONS: readonly {
-  resolution: Exclude<SuggestionResolution, "none" | "action_taken">;
+  resolution: Exclude<UserResolution, "none" | "action_taken">;
   label: string;
 }[] = [
   { resolution: "already_done", label: "Already done" },
@@ -108,8 +115,17 @@ export function suggestionFromWire(wire: SuggestionWire): Suggestion {
     title: wire.title,
     bodyMd: wire.body_md,
     links: wire.links ?? [],
-    actions: (wire.actions ?? []).filter(
-      (action) => typeof action?.label === "string" && typeof action?.prompt === "string",
+    actions: (wire.actions ?? []).flatMap((action) =>
+      typeof action?.label === "string" && typeof action?.prompt === "string"
+        ? [
+            {
+              label: action.label,
+              prompt: action.prompt,
+              // A value this client doesn't know falls back to a new session.
+              ...(action.target === "source_session" ? { target: "source_session" as const } : {}),
+            },
+          ]
+        : [],
     ),
     media: Array.isArray(wire.media)
       ? wire.media.filter(
@@ -154,7 +170,7 @@ export async function listSuggestions(
 export type SuggestionUpdate =
   | { status: "read" | "unread" }
   | { resolution: "action_taken"; resolutionAction: number }
-  | { resolution: Exclude<SuggestionResolution, "action_taken"> };
+  | { resolution: Exclude<UserResolution, "action_taken"> };
 
 /** The server's reply to an update: the item, and the viewer's unread total after it. */
 export interface SuggestionUpdateResult {

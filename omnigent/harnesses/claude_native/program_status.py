@@ -62,6 +62,8 @@ class ClaudeProgramStatusPoller:
         # Claude reports working for a background agent that outlives its turn.
         self._background_agents_after_turn = background_agents_after_turn
         self._holding_background_agents = False
+        # Claude also reports working while a background shell outlives its turn.
+        self._idle_with_shells = False
         self._omnigent_session_id = omnigent_session_id
         self._terminal_instance_id = terminal_instance_id
         self._terminal_launch_id = terminal_launch_id
@@ -114,6 +116,15 @@ class ClaudeProgramStatusPoller:
         return self._fallback.holding_background_agents
 
     @property
+    def idle_with_shells(self) -> bool:
+        """Whether a working report reads idle because only background shells remain.
+
+        The file's ``shell`` cannot tell which turn it ended, so the runner decides
+        whether that idle may end its current turn.
+        """
+        return self._idle_with_shells and not self._retired
+
+    @property
     def reports_idle(self) -> bool:
         """Whether the current report maps Claude to idle, so pane polling may back off."""
         if self._retired:
@@ -121,7 +132,9 @@ class ClaudeProgramStatusPoller:
         report = self._reader.status
         if report is None:
             return self._fallback.reports_idle
-        return report.state not in _RUNNING_STATES
+        return report.state not in _RUNNING_STATES or (
+            report.state == "working" and self._idle_with_shells
+        )
 
     def tick(self) -> None:
         """Publish changed reports; never interpret silence as completion."""
@@ -150,28 +163,37 @@ class ClaudeProgramStatusPoller:
         self._error_observed = is_error
         if report is not None:
             self._using_osc = True
+            # Only the file says ``shell`` once a turn ends with a background shell running.
+            self._fallback.observe()
             holding = (
                 report.state == "working"
                 and self._background_agents_after_turn is not None
                 and self._background_agents_after_turn()
             )
-            changed = report != self._last or holding != self._holding_background_agents
+            idle_with_shells = (
+                report.state == "working"
+                and not holding
+                and self._fallback.reports_background_shells
+            )
+            changed = (
+                report != self._last
+                or holding != self._holding_background_agents
+                or idle_with_shells != self._idle_with_shells
+            )
             if changed:
                 self._observation_version += 1
             if changed or requested:
                 self._last = report
                 self._holding_background_agents = holding
+                self._idle_with_shells = idle_with_shells
                 # The StopFailure hook owns the failed edge and carries the API
                 # error text; an error report here would fail the turn first, bare.
                 if not is_error:
-                    working = report.state in _RUNNING_STATES
+                    working = report.state in _RUNNING_STATES and not idle_with_shells
                     status = "waiting" if holding else "running" if working else "idle"
                     publish = self._on_status if changed else self._on_replay
                     publish(status, blocked_reason(report))
             self._fail_if_hook_overdue(report)
-            # OSC reports ``done`` while a background shell still runs; only the
-            # file says ``shell``, so keep reading it for that one signal.
-            self._fallback.observe()
         else:
             if self._last is not None:
                 self._observation_version += 1
@@ -179,6 +201,7 @@ class ClaudeProgramStatusPoller:
                 self._fallback.resync()
             self._using_osc = False
             self._holding_background_agents = False
+            self._idle_with_shells = False
             self._last = None
             self._fail_if_hook_overdue(None)
             self._fallback.tick()

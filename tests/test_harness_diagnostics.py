@@ -365,6 +365,30 @@ def test_detect_sign_in_prompt_accepts_a_link_printed_again_after_a_trailer() ->
     assert prompt.url == url
 
 
+def _manual_open_prompt(state: str) -> str:
+    return (
+        "launcher: waiting for the companion app to finish installing a browser; "
+        "start it on your laptop if needed\n"
+        "launcher: The companion app is not ready. Open this URL manually:\n"
+        f"{_AUTHORIZE_URL.replace('state=abc123', f'state={state}')}\n"
+    )
+
+
+def test_detect_sign_in_prompt_takes_a_manual_open_prompt_printed_again() -> None:
+    """A launcher that re-prints its manual-open prompt still waits on the newest link."""
+    prompt = detect_sign_in_prompt(_manual_open_prompt("first") + _manual_open_prompt("second"))
+    assert prompt is not None
+    assert prompt.url == _AUTHORIZE_URL.replace("state=abc123", "state=second")
+
+
+def test_detect_sign_in_prompt_ignores_a_reprinted_link_the_launcher_moved_past() -> None:
+    """Retry wording between two links keeps the prompt live only until other output follows."""
+    reprinted = _manual_open_prompt("first") + _manual_open_prompt("second")
+    assert detect_sign_in_prompt(reprinted) is not None
+    screen = reprinted + "Credentials written\n╭── Agent v1.0 ──╮\n❯ \n"
+    assert detect_sign_in_prompt(screen) is None
+
+
 def test_detect_sign_in_prompt_does_not_treat_an_auth_shaped_hostname_as_the_endpoint() -> None:
     """Only the path, query, or fragment marks an endpoint, never the workspace host."""
     authorize_url = "https://sso.corp.example.com/oidc/v1/authorize?response_type=code&state=x"

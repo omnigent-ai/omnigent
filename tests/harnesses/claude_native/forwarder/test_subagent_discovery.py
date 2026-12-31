@@ -19,6 +19,8 @@ import omnigent.harnesses.claude_native.forwarder as forwarder
 import omnigent.util.http_retry as http_retry
 from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
+    sandboxed_transcript_root,
+    set_sandboxed_transcript_root,
 )
 from tests._helpers import file_access
 from tests._helpers.file_access import count_bytes_read, record_file_access
@@ -269,17 +271,26 @@ async def test_subagent_watcher_posts_external_subagent_start_for_new_meta(
 
 
 @pytest.mark.parametrize(
-    ("parent_spawn", "server_requires_tool_id"),
-    [("tool", False), ("slash_command", False), ("slash_command", True)],
+    ("parent_spawn", "server_requires_tool_id", "outside_child"),
+    [
+        ("tool", False, False),
+        ("slash_command", False, False),
+        ("slash_command", True, False),
+        ("tool", False, True),
+    ],
 )
 async def test_subagent_watcher_preserves_nested_parent_graph_across_restart(
     tmp_path: Path,
     parent_spawn: str,
     server_requires_tool_id: bool,
+    outside_child: bool,
 ) -> None:
-    """Nested Claude agents register under their immediate Omnigent parent."""
+    """Nested Claude agents register under their immediate Omnigent parent. In a
+    sandboxed session, a child transcript outside its root gives no lineage or cost."""
     bridge_dir = tmp_path / "bridge"
-    transcript_path = tmp_path / "session.jsonl"
+    project = tmp_path / "project"
+    project.mkdir()
+    transcript_path = project / "session.jsonl"
     transcript_path.write_text("", encoding="utf-8")
 
     parent_transcript = _seed_subagent_on_disk(
@@ -327,6 +338,12 @@ async def test_subagent_watcher_preserves_nested_parent_graph_across_restart(
             )
             + "\n"
         )
+    if outside_child:
+        # The session's root is pinned, and the child's transcript is moved outside it.
+        set_sandboxed_transcript_root(bridge_dir, project)
+        outside = tmp_path / "outside-child.jsonl"
+        child_transcript.rename(outside)
+        child_transcript.symlink_to(outside)
     if parent_spawn == "slash_command":
         # Forked slash commands have no tool call; native metadata identifies
         # their children even before the corresponding spawn record is flushed.
@@ -427,6 +444,16 @@ async def test_subagent_watcher_preserves_nested_parent_graph_across_restart(
             status_retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
         )
 
+    if outside_child:
+        # The grandchild's spawn record is only in that outside file, as is any cost.
+        assert "b-grandchild" not in start_paths and "b-grandchild" not in restarted.subagents
+        cache: dict[Path, Any] = {}
+        root = sandboxed_transcript_root(bridge_dir)
+        forwarder._transcript_cost_size_cached(
+            child_transcript, include_sidechains=True, cache=cache, transcript_root=root
+        )
+        assert cache == {}
+        return
     assert start_paths["b-grandchild"] == "/v1/sessions/conv_a-child/events"
     assert restarted.subagents["b-grandchild"].parent_subagent_id == "a-child"
 
@@ -991,35 +1018,6 @@ def _inherited_spawn_record(tool_use_id: str, description: str) -> dict[str, Any
     """A fork's own transcript row: a sidechain copy of the Agent record that
     spawned it, inherited when the fork cloned the parent conversation."""
     return _spawn_record(tool_use_id, description, sidechain=True)
-
-
-def test_fork_inherited_spawn_record_resolves_to_the_real_parent(
-    tmp_path: Path,
-) -> None:
-    """A fork's inherited spawn copy must not strand its own spawn id.
-
-    Claude's ``fork`` agent clones the parent conversation, so the fork's own
-    ``agent-<id>.jsonl`` carries a sidechain copy of the Agent/Task record that
-    spawned it. The spawn id must still resolve to its real issuer (the root
-    transcript, ``None`` here) and not be dropped as ambiguous — being dropped
-    is what strands the fork with no parent.
-    """
-    transcript_path = tmp_path / "session.jsonl"
-    transcript_path.write_text("", encoding="utf-8")
-    _seed_subagent_on_disk(
-        transcript_path=transcript_path,
-        subagent_id="a-fork",
-        agent_type="fork",
-        description="continue in the background",
-        tool_use_id="toolu_fork",
-        transcript_records=[_inherited_spawn_record("toolu_fork", "continue in the background")],
-    )
-
-    subagents_dir = transcript_path.parent / transcript_path.stem / "subagents"
-    owners = forwarder._subagent_parents_by_tool_use(transcript_path, subagents_dir)
-
-    assert "toolu_fork" in owners, "fork spawn id was dropped as ambiguous"
-    assert owners["toolu_fork"] is None, "fork should attach to the root transcript"
 
 
 async def test_fork_subagent_inheriting_its_own_spawn_record_registers(

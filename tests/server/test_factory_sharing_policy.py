@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from sqlalchemy.orm import Session
 
 from omnigent.entities import Conversation, Project
 from omnigent.errors import OmnigentError
@@ -270,6 +271,12 @@ class _UnknownLevelProvider(_InjectedProvider):
         return dict.fromkeys(session_ids, LEGACY_COMMENT_LEVEL)
 
 
+class _UnavailableShareProvider(SqlProjectShareProvider):
+    @staticmethod
+    def _stored_level(session: Session, project: Project, user_id: str) -> int | None:
+        raise RuntimeError("project share lookup unavailable")
+
+
 @pytest.mark.parametrize("kind", ["default", "injected"])
 @pytest.mark.parametrize("mode", ["read_only", "restricted_read_only"])
 def test_lifting_the_cap_leaves_project_session_access_as_it_was(
@@ -311,18 +318,27 @@ def test_the_owner_s_access_to_member_sessions_is_capped_like_anyone_s(db_uri: s
 
 
 @pytest.mark.parametrize("cap", [None, _uncapped], ids=["capped", "uncapped"])
-@pytest.mark.parametrize("mode", ["on", "read_only", "restricted_read_only"])
-def test_an_unknown_project_level_gives_nothing_in_any_mode(
+@pytest.mark.parametrize("mode", ["on", "read_only", "restricted_read_only", "off"])
+def test_project_policy_refuses_non_owner_levels_without_capping_the_owner(
     db_uri: str, mode: str, cap: Callable[[], Any] | None
 ) -> None:
-    """Levels compare as ints, so a level outside READ, EDIT and MANAGE never passes as one."""
+    """Unknown levels confer nothing; sharing off skips even an unavailable grant lookup."""
     project, sessions = _project_with_sessions(db_uri, [SHAREABLE])
-    policy = _policy(db_uri, _UnknownLevelProvider(project), MODES[mode], cap=cap)
+    inner = _UnavailableShareProvider(db_uri) if mode == "off" else _UnknownLevelProvider(project)
+    policy = _policy(db_uri, inner, MODES[mode], cap=cap)
 
+    if mode == "off":
+        with pytest.raises(RuntimeError, match="project share lookup unavailable"):
+            inner.level(project, BOB)
+        with pytest.raises(RuntimeError, match="project share lookup unavailable"):
+            inner.cleanup_level(project, BOB)
     assert policy.level(project, BOB) is None
+    assert policy.cleanup_level(project, BOB) is None
     assert policy.level_for_active_project(project, BOB) is None
     assert policy.levels([project.id], BOB) == {}
     assert policy.level(project, ALICE) == LEVEL_MANAGE
+    assert policy.cleanup_level(project, ALICE) == LEVEL_MANAGE
+    assert policy.level_for_active_project(project, ALICE) == LEVEL_MANAGE
     with SqlProjectShareProvider(db_uri)._session_immediate(
         "check_locked_project_access"
     ) as session:
