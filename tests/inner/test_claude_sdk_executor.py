@@ -483,6 +483,32 @@ class TestPromptExtraction(unittest.TestCase):
         self.assertNotIn("turn-", prompt)
         self.assertTrue(prompt.endswith("user: What next?"))
 
+    def test_budgeted_fresh_replay_never_keeps_a_tool_result_without_its_call(self):
+        executor = self._make_executor()
+        messages = [
+            {"role": "user", "content": "Look up the release notes."},
+            {
+                "role": "tool_call",
+                "content": {
+                    "tool": "read_file",
+                    "args": {"path": "NOTES.md", "query": "x" * 3_000},
+                },
+                "metadata": {"call_id": "call-notes"},
+            },
+            {
+                "role": "tool_result",
+                "content": "release notes body",
+                "metadata": {"call_id": "call-notes"},
+            },
+            {"role": "assistant", "content": "Found them."},
+            {"role": "user", "content": "What next?"},
+        ]
+
+        prompt = executor._build_prompt(messages, resume_session=False, history_token_budget=200)
+
+        if "release notes body" in prompt:
+            self.assertIn("read_file", prompt)
+
     def test_budgeted_replay_counts_an_image_by_estimate_not_encoded_size(self):
         executor = self._make_executor()
         image_payload = base64.b64encode(b"\0" * 300_000).decode("ascii")
@@ -8886,9 +8912,11 @@ def _make_recovery_fake_sdk(summaries=()):
     :param summaries: Reply scripts for restored-history summarizer clients, in
         creation order: a result text, result fields to override (a ``model``
         field instead precedes the result with an assistant message from that
-        model), an exception the response stream raises, or an
-        :class:`asyncio.Event` the stream waits on. Other clients, and
-        summarizers past the script, reply ``"recovered"``.
+        model), an exception the response stream raises, an
+        :class:`asyncio.Event` the stream waits on, or a list of messages to
+        stream, where an exception is raised, an event is waited on and a
+        string is a result text.
+        Other clients, and summarizers past the script, reply ``"recovered"``.
     """
     from claude_agent_sdk.types import AssistantMessage as SDKAssistantMessage
     from claude_agent_sdk.types import (
@@ -8959,6 +8987,15 @@ def _make_recovery_fake_sdk(summaries=()):
                     await self.reply.wait()
                 if isinstance(self.reply, str):
                     yield replace(sdk_result, result=self.reply)
+                    return
+                if isinstance(self.reply, list):
+                    for item in self.reply:
+                        if isinstance(item, BaseException):
+                            raise item
+                        if isinstance(item, asyncio.Event):
+                            await item.wait()
+                            continue
+                        yield replace(sdk_result, result=item) if isinstance(item, str) else item
                     return
                 if isinstance(self.reply, dict):
                     fields = dict(self.reply)
@@ -9350,9 +9387,13 @@ class _StoredSessionServer:
         import httpx
 
         assert url.endswith("/items")
+        params = kwargs.get("params") or {}
+        items = self.items[::-1] if params.get("order") == "desc" else self.items
+        if "limit" in params:
+            items = items[: int(params["limit"])]
         return httpx.Response(
             200,
-            json={"data": self.items, "has_more": False},
+            json={"data": items, "has_more": False},
             request=httpx.Request("GET", url),
         )
 
@@ -9369,8 +9410,11 @@ class _StoredSessionServer:
 
 
 @pytest.mark.asyncio
-async def test_message_sent_while_restored_history_is_summarized_survives_reload() -> None:
-    """A follow-up stored mid-summary replays once after the checkpoint on a cold reload."""
+@pytest.mark.parametrize("follow_up", [True, False], ids=["follow-up-mid-summary", "no-follow-up"])
+async def test_message_sent_while_restored_history_is_summarized_survives_reload(
+    follow_up: bool,
+) -> None:
+    """A follow-up stored mid-summary replays once on a cold reload, by any runner version."""
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
     from omnigent.inner.executor import CompactionStarted
     from omnigent.runner.session_history import build_session_history
@@ -9406,8 +9450,9 @@ async def test_message_sent_while_restored_history_is_summarized_survives_reload
         async for event in executor.run_turn(messages, [], ""):
             events.append(event)
             if isinstance(event, CompactionStarted):
-                # The server stores a follow-up while the runner holds it for the next turn.
-                server.items.append(stored("msg_follow", "user", "Also, who owns it?"))
+                if follow_up:
+                    # The server stores a follow-up while the runner holds it for the next turn.
+                    server.items.append(stored("msg_follow", "user", "Also, who owns it?"))
                 summary_paused.set()
     assert isinstance(events[-1], TurnComplete)
     [completed] = [
@@ -9419,14 +9464,26 @@ async def test_message_sent_while_restored_history_is_summarized_survives_reload
     assert await history.handle_harness_compaction("conv_1", completed.model_dump())
     server.items.append(stored("msg_answer", "assistant", "It is BLUEHERON."))
 
+    # Every runner version replays a compaction row's messages, then only later items,
+    # so a row stored after the follow-up would hide it.
+    rows = [item for item in server.items if item["type"] == "compaction"]
+    if follow_up:
+        assert rows == []
+    else:
+        [row] = rows
+        assert row["last_item_id"] == "msg_ask" and row.get("covered_item_id") is None
+        assert server.items[-2] is row
+
     reloaded = await history.load_history_as_input("conv_1")
     texts = [item["content"] for item in reloaded]
-    assert texts[-3:] == [
-        "What is the project code name?",
-        "Also, who owns it?",
-        "It is BLUEHERON.",
-    ]
-    assert texts.count("Also, who owns it?") == 1
+    expected_tail = ["What is the project code name?", "It is BLUEHERON."]
+    if follow_up:
+        expected_tail.insert(1, "Also, who owns it?")
+    assert texts[-len(expected_tail) :] == expected_tail
+    assert texts.count("Also, who owns it?") == int(follow_up)
+    if not follow_up:
+        assert texts[:-1] == [item["content"] for item in completed.compacted_messages]
+        return
 
     # A cold claude-sdk client sends the follow-up from the reloaded history exactly once.
     cold_sdk = _make_recovery_fake_sdk()
@@ -9563,11 +9620,18 @@ async def test_restored_history_attachments_survive_the_stored_checkpoint(kind, 
         {"result": "cut off", "stop_reason": "max_tokens"},
         {"result": "overloaded", "is_error": True, "subtype": "error_during_execution"},
         "deadline",
+        "partial-then-eof",
+        "partial-then-error",
+        "truncated-assistant",
+        "assistant-error",
     ],
 )
 async def test_restored_history_summarizer_failure_falls_back_to_trimming(
     summarizer_reply, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from claude_agent_sdk.types import AssistantMessage as SDKAssistantMessage
+    from claude_agent_sdk.types import TextBlock as SDKTextBlock
+
     from omnigent.inner import claude_sdk_executor
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
     from omnigent.inner.executor import CompactionComplete
@@ -9578,6 +9642,28 @@ async def test_restored_history_summarizer_failure_falls_back_to_trimming(
         # The summarizer never answers; the total deadline ends the wait.
         monkeypatch.setattr(claude_sdk_executor, "_REPLAY_COMPACTION_TIMEOUT_SECONDS", 1.0)
         summarizer_reply = asyncio.Event()
+    # Calls that end before a successful result; the CLI repeats usage on each block.
+    partial_call = {
+        "partial-then-eof": ({}, []),
+        "partial-then-error": ({}, [_SUMMARIZER_DOWN]),
+        "truncated-assistant": ({"stop_reason": "max_tokens"}, ["cut off"]),
+        "assistant-error": ({"error": "rate_limit"}, ["rate limited"]),
+    }.get(summarizer_reply if isinstance(summarizer_reply, str) else "")
+    if partial_call is not None:
+        fields, tail = partial_call
+        summarizer_reply = [
+            *(
+                SDKAssistantMessage(
+                    content=[SDKTextBlock(text=text)],
+                    model="claude-sonnet-4-5",
+                    usage={"input_tokens": 7, "output_tokens": 3},
+                    message_id="msg_partial",
+                    **fields,
+                )
+                for text in ("partial ", "summary")
+            ),
+            *tail,
+        ]
     fake_sdk = _make_recovery_fake_sdk([summarizer_reply])
     executor = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=4_200)
     messages = [*_long_prior_messages(), {"role": "user", "content": "What next?"}]
@@ -9600,6 +9686,8 @@ async def test_restored_history_summarizer_failure_falls_back_to_trimming(
     assert "turn-1" not in prompt and "turn-2" in prompt
     # A summarizer call that returned before failing is still billed; window fill is not.
     billed = 10 + (10 if isinstance(summarizer_reply, (str, dict)) else 0)
+    if partial_call is not None:
+        billed = 10 + 7
     assert events[-1].usage["input_tokens"] == billed
     assert events[-1].usage["context_tokens"] == 15
     await executor.close()
@@ -9885,7 +9973,9 @@ async def test_interrupt_stops_a_restored_history_summary(stop) -> None:
 async def test_watchdog_failure_bills_the_summary_chunks_already_made(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A summary the harness watchdog fails still bills its completed requests."""
+    """A summary the harness watchdog fails still bills its requests, the active one too."""
+    from claude_agent_sdk.types import AssistantMessage as SDKAssistantMessage
+
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
     from omnigent.runtime.harnesses import _scaffold
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
@@ -9893,9 +9983,15 @@ async def test_watchdog_failure_bills_the_summary_chunks_already_made(
     from omnigent.server.schemas import CreateResponseRequest
 
     monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", 0.5)
-    # The second summary request never answers.
+    # The second summary request reports its usage, then never finishes.
+    active_call = SDKAssistantMessage(
+        content=[], model="claude-sonnet-4-5", usage={"input_tokens": 7, "output_tokens": 3}
+    )
     fake_sdk = _make_recovery_fake_sdk(
-        [{"result": "a", "usage": {"input_tokens": 120, "output_tokens": 9}}, asyncio.Event()]
+        [
+            {"result": "a", "usage": {"input_tokens": 120, "output_tokens": 9}},
+            [active_call, asyncio.Event()],
+        ]
     )
     executor = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=4_200)
 
@@ -9926,7 +10022,7 @@ async def test_watchdog_failure_bills_the_summary_chunks_already_made(
     assert len(fake_sdk.summarizers) == 2 and fake_sdk.turn_clients[0].prompts == []
     assert terminal.type == "response.failed"
     usage = terminal.response.usage
-    assert (usage.input_tokens, usage.output_tokens) == (120, 9)
+    assert (usage.input_tokens, usage.output_tokens) == (127, 12)
     assert usage.model == "claude-sonnet-4-5"
 
 

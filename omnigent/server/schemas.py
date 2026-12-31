@@ -6295,7 +6295,8 @@ class CompactionCompletedEvent(_SSEEventBase):
     :param summary_model: Model used for summarization, or ``None``
         if truncation-based or server-side.
     :param covered_item_id: Stored item id of the last input the
-        ``compacted_messages`` cover, or ``None`` when they cover
+        ``compacted_messages`` cover; the runner stores the checkpoint only
+        while it is the session's newest item. ``None`` when they cover
         everything stored before the compaction.
     """
 

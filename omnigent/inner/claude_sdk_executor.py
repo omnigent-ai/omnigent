@@ -129,6 +129,7 @@ from .executor import (
     classify_tool_result,
     describe_exception,
     is_interruption_marker,
+    recorded_call_id,
     unterminated_turn_usage_reporter,
     without_tool_history,
 )
@@ -833,8 +834,36 @@ def _replay_omitted_count(prior: list[Message], budget: int | None) -> int:
     for kept, message in enumerate(reversed(prior)):
         remaining_tokens -= _estimated_replay_tokens(_render_prior_message(message))
         if remaining_tokens < 0:
-            return len(prior) - kept
+            return _cut_past_omitted_tool_calls(prior, len(prior) - kept)
     return 0
+
+
+def _cut_past_omitted_tool_calls(prior: list[Message], cut: int) -> int:
+    """
+    Move a replay cut past every tool result whose call it would omit.
+
+    :param prior: Prior messages in transcript order.
+    :param cut: How many of the oldest messages the budget omits.
+    :returns: The cut, raised so no kept tool result lacks its call.
+    """
+    while True:
+        omitted_calls = {
+            recorded_call_id(message)
+            for message in prior[:cut]
+            if message.get("role") == "tool_call"
+        }
+        omitted_calls.discard(None)
+        raised = cut
+        for index in range(cut, len(prior)):
+            if prior[index].get("role") != "tool_result":
+                continue
+            call_id = recorded_call_id(prior[index])
+            # A result without an id belongs to the call before it.
+            if call_id in omitted_calls or (call_id is None and index == raised):
+                raised = index + 1
+        if raised == cut:
+            return cut
+        cut = raised
 
 
 def _split_replayed_history(
@@ -4227,10 +4256,12 @@ class ClaudeSDKExecutor(Executor):
         :param request: Prompt from :func:`_replay_summary_request`.
         :param session_key: The session whose history is summarized.
         :param options: Options from :func:`_replay_summary_options`.
-        :param billing: Receives the call's usage, even when the summary is rejected.
+        :param billing: Receives the call's usage, even when the summary is rejected
+            or the call fails before its result.
         :returns: The summary text.
         :raises RuntimeError: If a policy rejects the request or response, or the
-            CLI reports an error or returns no text.
+            CLI reports an error, truncates the reply, ends without a result or
+            returns no text.
         """
         if self._closed:
             raise RuntimeError("Claude SDK executor closed before summarizing")
@@ -4248,8 +4279,10 @@ class ClaudeSDKExecutor(Executor):
         )
         key = f"{session_key}{_REPLAY_SUMMARY_KEY_SUFFIX}"
         texts: list[str] = []
-        result_text = ""
+        result_text: str | None = None
         call_usage = _SummaryBilling()
+        # Per assistant message id: the CLI repeats a message's usage on each content block.
+        observed_usage: dict[object, object] = {}
         # Unset when no model is pinned; the CLI reports the one it chose.
         call_model = model
         try:
@@ -4274,14 +4307,20 @@ class ClaudeSDKExecutor(Executor):
                     call_model = (
                         concrete_reported_model(getattr(message, "model", None)) or call_model
                     )
+                    usage = getattr(message, "usage", None)
+                    if usage is not None:
+                        message_id = getattr(message, "message_id", None)
+                        observed_usage[message_id or len(observed_usage)] = usage
+                    error = getattr(message, "error", None)
+                    if error or getattr(message, "stop_reason", None) == "max_tokens":
+                        raise RuntimeError(f"Claude summarizer failed: {error or 'max_tokens'}")
                     texts.extend(
                         block.text for block in message.content if isinstance(block, sdk.TextBlock)
                     )
                 elif isinstance(message, sdk.ResultMessage):
-                    # Spent tokens count even when the summary is then rejected.
-                    billing.add(message.usage, call_model)
-                    call_usage.add(message.usage, call_model)
-                    _notify_usage_from_dict(model=call_model, usage=call_usage.merged_into(None))
+                    # The result's usage covers the call; spent tokens count even when
+                    # the summary is then rejected.
+                    observed_usage = {"result": message.usage}
                     stop_reason = getattr(message, "stop_reason", None)
                     if message.is_error or stop_reason == "max_tokens":
                         raise RuntimeError(
@@ -4293,7 +4332,14 @@ class ClaudeSDKExecutor(Executor):
             self._evict_client_on_cancel(key)
             raise
         finally:
+            for usage in observed_usage.values():
+                billing.add(usage, call_model)
+                call_usage.add(usage, call_model)
+            if call_usage.usage:
+                _notify_usage_from_dict(model=call_model, usage=call_usage.merged_into(None))
             await self._close_live_client(key)
+        if result_text is None:
+            raise RuntimeError("Claude summarizer ended without a result")
         summary = (result_text or "".join(texts)).strip()
         if not summary:
             raise RuntimeError("Claude summarizer returned no text")
@@ -6069,7 +6115,7 @@ class ClaudeSDKExecutor(Executor):
                                         _checkpoint_item(message)
                                         for message in compaction.messages
                                     ],
-                                    # Messages sent while the summary ran replay after it.
+                                    # Not stored if a message arrived while the summary ran.
                                     covered_item_id=_input_item_id(latest_user),
                                 )
                                 prompt = self._build_prompt(

@@ -352,9 +352,9 @@ class CompactionComplete(ExecutorEvent):
         ``None`` when the harness cannot export its compacted state
         (e.g. claude-sdk where compaction is internal to the CLI).
     :param covered_item_id: Stored item id of the last input the compacted
-        messages cover, e.g. ``"msg_abc123"``. Items stored after it, such as a
-        message sent while the summary ran, replay after the checkpoint.
-        ``None`` when the compaction covers everything stored before it.
+        messages cover, e.g. ``"msg_abc123"``. The runner stores the checkpoint
+        only while this is the session's newest item. ``None`` when the
+        compaction covers everything stored before it.
     """
 
     summary: str
@@ -595,6 +595,13 @@ class MessageSplit:
 def without_tool_history(messages: list[Message]) -> list[Message]:
     """Drop ``tool_call`` / ``tool_result`` items, which only a fresh-session replay uses."""
     return [msg for msg in messages if msg.get("role") not in ("tool_call", "tool_result")]
+
+
+def recorded_call_id(message: Message) -> str | None:
+    """Return the ``call_id`` a tool history message recorded, if any."""
+    metadata = message.get("metadata")
+    call_id = metadata.get("call_id") if isinstance(metadata, dict) else None
+    return call_id if isinstance(call_id, str) and call_id else None
 
 
 # The user message the runner appends to history after an interrupted turn.
