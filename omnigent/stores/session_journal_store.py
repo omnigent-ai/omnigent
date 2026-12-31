@@ -63,7 +63,8 @@ from omnigent.entities.session_journal import (
     normalize_step_id,
 )
 from omnigent.errors import StaleCursorError
-from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
+from omnigent.util.uuid import InvalidUuidError, parse_uuid, uuid_to_bytes
 
 _PLAN_KIND = encode_journal_entry_kind("plan")
 _STATUS_KIND = encode_journal_entry_kind("status")
@@ -1328,6 +1329,32 @@ def delete_journal_heads(session: Session, conversation_ids: Sequence[str]) -> N
     Runs before :func:`delete_journal_entries_batch`: an append that starts
     afterwards finds the session gone and writes nothing.
     """
+    if bounded_store_reads_p2_enabled():
+        if not conversation_ids:
+            return
+        workspace_id = current_workspace_id()
+        canonical_ids: set[str] = set()
+        passthrough_ids: list[str] = []
+        for cid in dict.fromkeys(conversation_ids):
+            parsed = parse_uuid(cid)
+            if parsed is not None:
+                canonical_ids.add(parsed)
+            else:
+                passthrough_ids.append(cid)
+        query_ids = sorted(canonical_ids) + passthrough_ids
+        dialect_name = session.bind.dialect.name if session.bind is not None else ""
+        chunk_size = 99 if dialect_name == "cloudflare_d1" else 200
+        for chunk in batched(query_ids, chunk_size):
+            session.execute(
+                delete(SqlSessionJournalHead)
+                .prefix_with("/*+ INDEX(session_journal_heads PRIMARY) */", dialect="mysql")
+                .where(
+                    SqlSessionJournalHead.workspace_id == workspace_id,
+                    SqlSessionJournalHead.conversation_id.in_(chunk),
+                )
+            )
+        return
+
     session.execute(
         delete(SqlSessionJournalHead).where(
             SqlSessionJournalHead.workspace_id == current_workspace_id(),

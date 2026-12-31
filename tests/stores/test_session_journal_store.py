@@ -1353,3 +1353,178 @@ def test_a_full_journal_refuses_new_entries_but_returns_retried_ones(
     )
     assert next_run.entry.position == 5
     assert retry.entry == next_run.entry and not retry.created
+
+
+@pytest.mark.parametrize(
+    ("count", "duplicates", "chunk_sizes"),
+    [
+        (0, False, []),
+        (1, False, [1]),
+        (199, False, [199]),
+        (200, False, [200]),
+        (201, False, [200, 1]),
+        (450, False, [200, 200, 50]),
+        (200, True, [200]),
+        (450, True, [200, 200, 50]),
+    ],
+)
+def test_delete_journal_heads_parity_and_sql_budget(
+    db_uri: str, count: int, duplicates: bool, chunk_sizes: list[int]
+) -> None:
+    from uuid import UUID
+
+    from omnigent.db.db_models import SqlSessionJournalHead, current_workspace_id, workspace_scope
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests._helpers.statements import recorded_statements
+
+    engine = get_or_create_engine(db_uri)
+    heads = SqlSessionJournalHead.__table__
+    ws = current_workspace_id()
+    ids = [f"abcdef{index:026x}" for index in range(count)]
+    requested = [str(UUID(cid)).upper() for cid in reversed(ids)]
+    if duplicates:
+        requested.extend([requested[0], ids[0], ids[-1].upper(), f"conv_{ids[1]}"])
+
+    # Leave holes in the target workspace, including IDs present only in its neighbor.
+    rows = [
+        (workspace, cid, index + 1)
+        for workspace in (ws, ws + 1)
+        for index, cid in enumerate([*ids, SESSION, OTHER])
+        if workspace == ws or index >= count or index % 7 != 3
+    ]
+    with engine.begin() as connection:
+        connection.execute(
+            heads.insert(),
+            [
+                {"workspace_id": workspace, "conversation_id": cid, "next_position": position}
+                for workspace, cid, position in rows
+            ],
+        )
+    expected = {row for row in rows if row[0] == ws or row[1] in (SESSION, OTHER)}
+
+    def run_delete(enabled: bool) -> set[tuple[int, str, int]]:
+        features = {Feature.BOUNDED_STORE_READS_P2} if enabled else set()
+        # Closing each uncommitted session restores the same heads for the next flag state.
+        with (
+            workspace_scope(ws + 1),
+            serving_features(features),
+            sa.orm.Session(engine) as session,
+        ):
+            sizes = []
+
+            @sa.event.listens_for(session.connection(), "before_cursor_execute")
+            def capture_sizes(_conn, _cursor, sql, parameters, _context, _many):
+                if sql.startswith("DELETE"):
+                    sizes.append(len(parameters) - 1)  # One bind is the workspace.
+
+            with recorded_statements(engines=[engine]) as statements:
+                assert session_journal_store.delete_journal_heads(session, requested) is None
+            assert len(statements) == (len(chunk_sizes) if enabled else 1)
+            assert all(sql.startswith("DELETE") for sql in statements)
+            if enabled:
+                assert sizes == chunk_sizes
+            else:
+                assert "/*+ INDEX" not in statements[0]
+                assert sizes == [len(requested)]
+            return set(session.execute(sa.select(heads)).tuples())
+
+    off = run_delete(False)
+    assert run_delete(True) == off == expected
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_delete_journal_heads_rejects_malformed_ids(db_uri: str, enabled: bool) -> None:
+    from omnigent.server.feature_flags import Feature
+    from omnigent.util.uuid import InvalidUuidError
+    from tests._helpers.import_host_harness import serving_features
+
+    features = {Feature.BOUNDED_STORE_READS_P2} if enabled else set()
+    with serving_features(features), sa.orm.Session(get_or_create_engine(db_uri)) as session:
+        with pytest.raises(sa.exc.StatementError) as error:
+            session_journal_store.delete_journal_heads(session, [SESSION, "not-a-uuid", SESSION])
+        assert isinstance(error.value.orig, InvalidUuidError)
+
+
+def test_delete_journal_heads_d1_raw_bind_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlSessionJournalHead, current_workspace_id
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    ids = [f"{index + 1:032x}" for index in range(105)]
+    heads = SqlSessionJournalHead.__table__
+    bind_counts = []
+    deleted = []
+
+    def handle_raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params", [])
+        assert len(params) <= 100, sql
+        operation = sql.split()[0].upper()
+        if operation in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        if operation == "DELETE":
+            assert params[0] == current_workspace_id()
+            bind_counts.append(len(params))
+            deleted.append(cursor.rowcount)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle_raw)
+        engine = sa.create_engine("cloudflare_d1://acct:token@db")
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            heads.create(engine)
+            with sa.orm.Session(engine) as session:
+                session.execute(
+                    heads.insert(),
+                    [{"conversation_id": cid, "next_position": 1} for cid in [*ids, OTHER]],
+                )
+                with serving_features({Feature.BOUNDED_STORE_READS_P2}):
+                    session_journal_store.delete_journal_heads(session, ids)
+                assert deleted == [99, 6]
+                assert bind_counts == [100, 7]
+                assert session.scalars(sa.select(heads.c.conversation_id)).all() == [OTHER]
+        finally:
+            engine.dispose()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_delete_journal_heads_mysql_primary_hint(db_uri: str, enabled: bool) -> None:
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    features = {Feature.BOUNDED_STORE_READS_P2} if enabled else set()
+    compiled = []
+    with serving_features(features), sa.orm.Session(get_or_create_engine(db_uri)) as session:
+
+        @sa.event.listens_for(session, "do_orm_execute")
+        def compile_mysql(state):
+            compiled.append(str(state.statement.compile(dialect=mysql.dialect())))
+
+        session_journal_store.delete_journal_heads(session, [f"{i:032x}" for i in range(201)])
+
+    assert len(compiled) == (2 if enabled else 1)
+    for sql in compiled:
+        assert "FORCE INDEX" not in sql.upper()
+        if enabled:
+            assert sql.startswith("DELETE /*+ INDEX(session_journal_heads PRIMARY) */ FROM ")
+        else:
+            assert sql.startswith("DELETE FROM session_journal_heads ")
