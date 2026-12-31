@@ -453,6 +453,17 @@ export function sdkCodingAgentIdFor(
   return key === undefined ? undefined : SDK_CODING_AGENT_IDS[key];
 }
 
+/** Whether an agent is a custom agent on a native harness, not the harness's stock wrapper. */
+export function isNamedAgentOnNativeHarness(
+  agent: Pick<AvailableAgent, "name" | "harness"> | null | undefined,
+): boolean {
+  if (agent == null) return false;
+  return (
+    nativeCodingAgentForHarness(agent.harness) !== undefined &&
+    nativeCodingAgentForAgentName(agent.name) === undefined
+  );
+}
+
 export function isNativeCodingAgent(
   agent: Pick<AvailableAgent, "name" | "harness"> | null | undefined,
 ): boolean {

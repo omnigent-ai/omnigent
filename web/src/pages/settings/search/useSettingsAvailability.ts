@@ -63,6 +63,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   const projectKanban = isFeatureEnabled(info, "project_kanban");
   const sessionTitleInstructions = loaded?.session_title_instructions === true;
   const codingAgentMode = loaded?.coding_agent_mode === true;
+  const defaultSystemPrompt = isFeatureEnabled(info, "default_system_prompt");
   const proactiveAgent = loaded?.proactive_agent_available === true;
   const memory = loaded?.memory === true;
   const pullRequestsV2 = usePullRequestsV2();
@@ -84,6 +85,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       projectKanban,
       sessionTitleInstructions,
       codingAgentMode,
+      defaultSystemPrompt,
       proactiveAgent,
       memory,
       pullRequestsV2,
@@ -106,6 +108,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       projectKanban,
       sessionTitleInstructions,
       codingAgentMode,
+      defaultSystemPrompt,
       proactiveAgent,
       memory,
       pullRequestsV2,

@@ -3,25 +3,40 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { MemoryRouter } from "react-router-dom";
 
-import { SessionTitleInstructionsControl } from "./SessionTitleInstructionsControl";
+import {
+  DefaultSystemPromptControl,
+  SessionTitleInstructionsControl,
+} from "./SessionTitleInstructionsControl";
 import { supersededWriteError } from "@/lib/supersededWrite";
 import {
+  getDefaultSystemPrompt,
   getSessionTitleInstructions,
+  saveDefaultSystemPrompt,
   saveSessionTitleInstructions,
 } from "@/lib/sessionTitleInstructionsApi";
 
 vi.mock("@/lib/sessionTitleInstructionsApi", () => ({
   getSessionTitleInstructions: vi.fn(),
   saveSessionTitleInstructions: vi.fn(),
+  getDefaultSystemPrompt: vi.fn(),
+  saveDefaultSystemPrompt: vi.fn(),
 }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 const getMock = vi.mocked(getSessionTitleInstructions);
 const saveMock = vi.mocked(saveSessionTitleInstructions);
+const promptGetMock = vi.mocked(getDefaultSystemPrompt);
+const promptSaveMock = vi.mocked(saveDefaultSystemPrompt);
 
 function renderControl() {
   // The row reveals itself from the URL hash, so it renders under a router.
   return render(<SessionTitleInstructionsControl />, {
+    wrapper: ({ children }) => <MemoryRouter>{children}</MemoryRouter>,
+  });
+}
+
+function renderPromptControl() {
+  return render(<DefaultSystemPromptControl />, {
     wrapper: ({ children }) => <MemoryRouter>{children}</MemoryRouter>,
   });
 }
@@ -37,6 +52,11 @@ beforeEach(() => {
   saveMock.mockImplementation(async (instructions) => ({
     instructions: instructions?.trim() || null,
     max_chars: 4000,
+  }));
+  promptGetMock.mockResolvedValue({ instructions: null, max_chars: 8000 });
+  promptSaveMock.mockImplementation(async (instructions) => ({
+    instructions: instructions?.trim() || null,
+    max_chars: 8000,
   }));
 });
 
@@ -194,5 +214,25 @@ describe("SessionTitleInstructionsControl", () => {
     await waitFor(() =>
       expect(vi.mocked(toast.success)).toHaveBeenCalledWith("Title instructions saved"),
     );
+  });
+});
+
+describe("DefaultSystemPromptControl", () => {
+  it("loads and saves through the default system prompt's own endpoints", async () => {
+    promptGetMock.mockResolvedValue({ instructions: "Run the tests.", max_chars: 8000 });
+    renderPromptControl();
+
+    const input = (await screen.findByTestId("default-system-prompt-input")) as HTMLTextAreaElement;
+    await waitFor(() => expect(input).toBeEnabled());
+    expect(input).toHaveValue("Run the tests.");
+
+    fireEvent.change(input, { target: { value: "  Check the types.  " } });
+    fireEvent.click(screen.getByTestId("default-system-prompt-save"));
+
+    await waitFor(() => expect(promptSaveMock).toHaveBeenCalledWith("Check the types."));
+    await waitFor(() => expect(input).toHaveValue("Check the types."));
+    expect(toast.success).toHaveBeenCalledWith("Default system prompt saved");
+    expect(getMock).not.toHaveBeenCalled();
+    expect(saveMock).not.toHaveBeenCalled();
   });
 });

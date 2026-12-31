@@ -9,6 +9,8 @@ import pexpect
 import pytest
 import yaml
 
+from omnigent.cli import _resolve_auto_open_conversation_setting
+from omnigent.config import load_global_config
 from tests.e2e.omnigent._pexpect_harness import ensure_repl_test_theme_env, wait_for_ready
 
 
@@ -65,6 +67,18 @@ def test_ensure_repl_test_theme_env_uses_config_home_and_preserves_config(
         "auth": {"type": "api_key"},
         "tui": {"theme": "light"},
     }
+
+
+def test_mock_credentials_env_opts_out_of_conversation_auto_open(
+    mock_credentials_env: dict[str, str],
+) -> None:
+    """Interactive runs on the shared mock config never open conversation tabs.
+
+    :param mock_credentials_env: Shared mock-LLM subprocess environment.
+    """
+    config_path = Path(mock_credentials_env["OMNIGENT_CONFIG_HOME"]) / "config.yaml"
+
+    assert _resolve_auto_open_conversation_setting(load_global_config(config_path)) is False
 
 
 def test_ensure_repl_test_theme_env_does_not_write_real_home(

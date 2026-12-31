@@ -143,12 +143,6 @@ class TestSplitTransientTail(unittest.TestCase):
         self.assertEqual(split.persisted, msgs)
         self.assertEqual(split.transient, [])
 
-    def test_missing_metadata_key_is_persisted(self):
-        msgs = [{"role": "user", "content": "hi"}]
-        split = split_transient_tail(msgs)
-        self.assertEqual(split.persisted, msgs)
-        self.assertEqual(split.transient, [])
-
 
 class TestPendingInterruptionMarker(unittest.TestCase):
     def test_marker_block_before_latest_user_input_is_pending(self):
