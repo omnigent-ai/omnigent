@@ -562,6 +562,11 @@ def test_embedded_browser_guidance_included_for_every_agent() -> None:
     assert build_instructions(authored, None, []) == (
         f"Agent prompt\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}"
     )
+    assert "embedded browser pane" in EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
+    assert "so the user sees the page as you work" in EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
+    assert "which the user can watch alongside the chat" not in (
+        EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
+    )
 
 
 def test_embedded_browser_guidance_names_registered_tools() -> None:
