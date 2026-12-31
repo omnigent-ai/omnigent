@@ -367,6 +367,41 @@ def test_builder_relay_carries_the_agent_filter(
     assert seen == [("/allowed/layer", "Bearer example-secret")] * 2
 
 
+def test_relay_ends_both_directions_when_upstream_resets(tmp_path: Path) -> None:
+    """An upstream that resets mid-request must not leave the build client waiting."""
+    endpoint = tmp_path / "endpoint.sock"
+    upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    upstream.bind(str(endpoint))
+    upstream.listen(1)
+
+    def reset_with_unread_body() -> None:
+        connection, _ = upstream.accept()
+        connection.recv(1)
+        connection.close()  # Closing with unread bytes resets the relay's side.
+
+    threading.Thread(target=reset_with_unread_body, daemon=True).start()
+    client, relay_side = socket.socketpair()
+    relay = threading.Thread(
+        target=build_bootstrap._relay_connection,
+        args=(relay_side, str(endpoint), b"Basic example"),
+        daemon=True,
+    )
+    try:
+        relay.start()
+        # The client stays mid-body, so only the reset can end the relay's client pump.
+        client.sendall(
+            b"POST http://registry.example.com/blobs HTTP/1.1\r\nContent-Length: 1000000\r\n\r\n"
+            + b"x" * 100
+        )
+        client.settimeout(10)
+        assert client.recv(1) == b""
+        relay.join(10)
+        assert not relay.is_alive()
+    finally:
+        client.close()
+        upstream.close()
+
+
 @pytest.fixture
 def copied_interpreter(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """Run preparation from a copy of this interpreter whose ancestry is ours.

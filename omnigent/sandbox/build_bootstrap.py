@@ -76,10 +76,15 @@ def require_loopback_only(devices: str) -> None:
 
 
 def _forward(source: socket.socket, target: socket.socket) -> None:
-    with suppress(OSError):
+    try:
         while data := source.recv(65536):
             target.sendall(data)
         target.shutdown(socket.SHUT_WR)
+    except OSError:
+        # A failed pump ends both directions so the opposite pump wakes instead of waiting.
+        for side in (source, target):
+            with suppress(OSError):
+                side.shutdown(socket.SHUT_RDWR)
 
 
 def _relay_connection(client: socket.socket, endpoint: str, authorization: bytes) -> None:
