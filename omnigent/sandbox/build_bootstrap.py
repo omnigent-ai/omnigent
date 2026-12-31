@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import json
 import os
@@ -12,9 +13,13 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 from contextlib import suppress
 from pathlib import Path
+
+_RELAY_HEAD_LIMIT = 65536
+_RELAY_CONNECTION_LIMIT = 64
 
 
 def _call(name: str, *arguments: object) -> None:
@@ -63,6 +68,97 @@ def network_identity() -> list[int]:
 def require_network(actual: list[int], agent: list[int], runner: list[int]) -> None:
     if actual != agent or actual == runner:
         raise ValueError("Builder does not share the isolated agent network")
+
+
+def require_loopback_only(devices: str) -> None:
+    """Refuse any interface besides loopback, so the relay is the only way out."""
+    if {line.partition(":")[0].strip() for line in devices.splitlines()[2:]} != {"lo"}:
+        raise ValueError("Builder network has an interface besides loopback")
+
+
+def _forward(
+    source: socket.socket, target: socket.socket, *, ends_connection: bool = False
+) -> None:
+    try:
+        while data := source.recv(65536):
+            target.sendall(data)
+        target.shutdown(socket.SHUT_WR)
+        if not ends_connection:
+            return
+    except OSError:
+        pass
+    # A failure, or the upstream finishing, ends both directions so the opposite pump wakes.
+    for side in (source, target):
+        with suppress(OSError):
+            side.shutdown(socket.SHUT_RDWR)
+
+
+def _relay_connection(client: socket.socket, endpoint: str, authorization: bytes) -> None:
+    upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        client.settimeout(30)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = client.recv(4096)
+            if not chunk or len(head) + len(chunk) > _RELAY_HEAD_LIMIT:
+                return
+            head += chunk
+        header, _, rest = head.partition(b"\r\n\r\n")
+        line, *fields = header.split(b"\r\n")
+        # Build processes hold only the tokenless URL; this relay alone adds the token.
+        kept = [field for field in fields if not field.lower().startswith(b"proxy-authorization:")]
+        client.settimeout(None)
+        upstream.connect(endpoint)
+        upstream.sendall(
+            b"\r\n".join([line, *kept, b"Proxy-Authorization: " + authorization])
+            + b"\r\n\r\n"
+            + rest
+        )
+        reply = threading.Thread(
+            target=_forward, args=(upstream, client), kwargs={"ends_connection": True}, daemon=True
+        )
+        reply.start()
+        _forward(client, upstream)
+        reply.join()
+    except OSError:
+        pass
+    finally:
+        upstream.close()
+        client.close()
+
+
+def start_egress_relay(port: int, endpoint: str, token: str) -> socket.socket:
+    """Forward the builder's loopback proxy port to the parent's authenticated endpoint."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.bind(("127.0.0.1", port))
+        listener.listen(_RELAY_CONNECTION_LIMIT)
+    except BaseException:
+        listener.close()
+        raise
+    authorization = b"Basic " + base64.b64encode(f"omnigent:{token}".encode())
+
+    # Each connection holds a thread and two sockets, so wait for a free slot before accepting.
+    slots = threading.BoundedSemaphore(_RELAY_CONNECTION_LIMIT)
+
+    def serve(client: socket.socket) -> None:
+        try:
+            _relay_connection(client, endpoint, authorization)
+        finally:
+            slots.release()
+
+    def accept() -> None:
+        while True:
+            slots.acquire()
+            try:
+                client, _ = listener.accept()
+            except OSError:
+                slots.release()
+                return
+            threading.Thread(target=serve, args=(client,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    return listener
 
 
 def mapping_count(text: str) -> int:
@@ -307,6 +403,7 @@ def _supervise(config: dict, owner: socket.socket) -> None:
     owner.settimeout(30)
     config["agent_network"] = json.loads(owner.recv(1024))["network"]
     require_network(network_identity(), config["agent_network"], config["runner_network"])
+    require_loopback_only(Path("/proc/self/net/dev").read_text())
     owner.settimeout(None)
     count = min(
         mapping_count(Path("/proc/self/uid_map").read_text()),
@@ -343,6 +440,14 @@ def _supervise(config: dict, owner: socket.socket) -> None:
             connection.setblocking(True)
             _call("prctl", 4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
             _restrict_capabilities({5})  # CAP_KILL only, for the owned builder.
+            # Read after the fork so the builder never holds the token, and after the
+            # capability drop because relay threads inherit this thread's capabilities.
+            owner.settimeout(30)
+            token = json.loads(owner.recv(1024))["proxy_token"]
+            owner.settimeout(None)
+            if type(token) is not str or not token:
+                raise ValueError("Builder requires its egress endpoint token")
+            start_egress_relay(config["egress"]["port"], config["egress"]["socket"], token)
             send_descriptor(
                 owner,
                 {

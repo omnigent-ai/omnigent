@@ -25,7 +25,7 @@ import math
 import os
 import random
 import time
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -91,7 +91,12 @@ from omnigent.spaces.service import (
     SpaceViewer,
     canonical_bytes,
 )
-from omnigent.spaces.telemetry import note
+from omnigent.spaces.telemetry import (
+    BUILTIN_SPACE_TEMPLATES,
+    VIEWER_CREATE_SOURCES,
+    note,
+    record_space_created,
+)
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
@@ -847,7 +852,7 @@ def _require_space_source(
         return input_checks[session.id]
 
     try:
-        require_private_bound_source(
+        source = require_private_bound_source(
             request,
             user_id,
             conversations,
@@ -859,6 +864,7 @@ def _require_space_source(
             editor_cache=editors_read,
             project_input_check=shares_input,
         )
+        request.state.space_source_conversation = source
         return None
     except OmnigentError as exc:
         if exc.code != ErrorCode.FORBIDDEN:
@@ -949,6 +955,7 @@ def _require_space_source(
         project_input_check=shares_input,
     )
     request.state.home_space_restricted = checked_project_id is not None
+    request.state.space_source_conversation = source
     return build
 
 
@@ -990,6 +997,42 @@ def viewer_can_read_session(
 def _caller(request: Request) -> str:
     """``agent`` for a call from an agent's runner, else ``viewer``."""
     return "agent" if ORCHESTRATION_SOURCE_HEADER in request.headers else "viewer"
+
+
+def _is_factory_lead_session(source: Conversation | None) -> bool:
+    """Whether *source* is a project's top-level Factory Lead session."""
+    from omnigent.planes.home_spaces import is_factory_lead_session
+
+    return is_factory_lead_session(source)
+
+
+def _resolve_create_source(request: Request, body: Mapping[str, Any]) -> tuple[str, str | None]:
+    """Derive bounded creation source and built-in template ID for ``POST /spaces``.
+
+    Agent calls ignore client-supplied source fields and derive ``factory_lead`` vs
+    ``session_agent`` from the server-resolved source session. Viewer calls only accept
+    explicit viewer UI sources; unrecognized or spoofed values map to ``viewer_api``.
+    """
+    if _caller(request) == "agent":
+        if getattr(
+            request.state, "home_space_build", None
+        ) is not None or _is_factory_lead_session(
+            getattr(request.state, "space_source_conversation", None)
+        ):
+            return ("factory_lead", None)
+        return ("session_agent", None)
+    raw_source = body.get("source")
+    if isinstance(raw_source, str) and raw_source in VIEWER_CREATE_SOURCES:
+        if raw_source == "new_dialog_builtin_template":
+            raw_template = body.get("builtin_template")
+            template = (
+                raw_template
+                if isinstance(raw_template, str) and raw_template in BUILTIN_SPACE_TEMPLATES
+                else "other"
+            )
+            return ("new_dialog_builtin_template", template)
+        return (raw_source, None)
+    return ("viewer_api", None)
 
 
 def _emit_space_event(make_event: Callable[[str | None, str | None], Any]) -> None:
@@ -1998,6 +2041,7 @@ def create_spaces_router(
         creating_home: bool = False,
         building_home: bool = False,
         maintaining_home: bool = False,
+        resolve_source: bool = False,
     ) -> Any:
         user_id = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         # The one space the request was admitted for: its cache and fence are that space's.
@@ -2032,6 +2076,7 @@ def create_spaces_router(
                 )
             )
             viewer = _viewer(user_id)
+            request.state.space_source_conversation = None
             request.state.home_space_build = _require_space_source(
                 request,
                 None if auth_provider is None else viewer.user_id,
@@ -2042,6 +2087,24 @@ def create_spaces_router(
                 building_home=building_home,
                 maintaining_home=maintaining_home,
             )
+            if resolve_source and request.state.space_source_conversation is None:
+                raw_source = request.headers.get(ORCHESTRATION_SOURCE_HEADER)
+                if raw_source:
+                    try:
+                        source_id = uuid_to_bytes(raw_source.strip()).hex()
+                    except InvalidUuidError:
+                        source_id = None
+                    if source_id is not None:
+                        request.state.space_source_conversation = (
+                            conversation_store.get_conversation(
+                                source_id,
+                                label_keys=(
+                                    PROJECT_IDENTITY_LABEL_KEY,
+                                    SIDE_CHAT_LABEL_KEY,
+                                    SIDE_CHAT_SOURCE_LABEL_KEY,
+                                ),
+                            )
+                        )
             _bind_agent_source_session(request)
 
             def push(space_id: str, scope: str, change: dict[str, Any], viewer_key: str) -> None:
@@ -2156,7 +2219,13 @@ def create_spaces_router(
         "/spaces",
         status_code=201,
         openapi_extra=_json_body(
-            {"name": _STRING, "description": _STRING, "as_template": {"type": "boolean"}},
+            {
+                "name": _STRING,
+                "description": _STRING,
+                "as_template": {"type": "boolean"},
+                "source": {"type": "string", "enum": sorted(VIEWER_CREATE_SOURCES)},
+                "builtin_template": _STRING,
+            },
             ["name"],
         ),
     )
@@ -2189,9 +2258,27 @@ def create_spaces_router(
                 initialize=initialize,
             ),
             creating_home=body.get("as_template", False) is False,
+            resolve_source=True,
         )
         draft = result.get("draft")
-        note(space_id=result.get("id"), space_draft=draft is not None)
+        as_template = body.get("as_template", False) is True
+        caller = _caller(request)
+        create_source, builtin_template = _resolve_create_source(request, body)
+        audit_fields: dict[str, object] = {
+            "space_id": result.get("id"),
+            "space_draft": draft is not None,
+            "space_as_template": as_template,
+            "space_create_source": create_source,
+        }
+        if builtin_template is not None:
+            audit_fields["space_builtin_template"] = builtin_template
+        note(**audit_fields)
+        record_space_created(
+            source=create_source,
+            caller=caller,
+            as_template=as_template,
+            builtin_template=builtin_template,
+        )
         # Every unbuilt space is a draft; only one given a build description counts as drafted.
         source = "draft" if draft and draft.get("description") else "blank"
         _emit_space_event(
@@ -2238,7 +2325,16 @@ def create_spaces_router(
         false. Answers the new space with 201."""
         body = await _body(request)
         result = await run(request, lambda service: service.use_template(template_id, body))
-        note(space_id=result.get("id"))
+        note(
+            space_id=result.get("id"),
+            space_as_template=False,
+            space_create_source="shared_template",
+        )
+        record_space_created(
+            source="shared_template",
+            caller=_caller(request),
+            as_template=False,
+        )
         _emit_space_event(
             lambda installation_id, anon: _TelSpaceCreatedEvent(
                 installation_id=installation_id, anon_user_id=anon, source="template"
@@ -2306,7 +2402,9 @@ def create_spaces_router(
         body = await _body(request)
         result = await run(
             request,
-            lambda service: service.link_session(app_id, session_id, body),
+            lambda service: service.link_session(
+                app_id, session_id, body, caller=_caller(request)
+            ),
             building_home=True,
         )
         if getattr(request.state, "home_space_restricted", False):
@@ -2360,7 +2458,16 @@ def create_spaces_router(
         Answers the copy with 201."""
         body = await _body(request)
         result = await run(request, lambda service: service.copy(app_id, body))
-        note(space_id=result.get("id"))
+        note(
+            space_id=result.get("id"),
+            space_as_template=False,
+            space_create_source="copy",
+        )
+        record_space_created(
+            source="copy",
+            caller=_caller(request),
+            as_template=False,
+        )
         _emit_space_event(
             lambda installation_id, anon: _TelSpaceCreatedEvent(
                 installation_id=installation_id, anon_user_id=anon, source="copy"
@@ -2469,7 +2576,9 @@ def create_spaces_router(
         return _json(
             await run(
                 request,
-                lambda service: service.list_comments(app_id, status, limit, cursor),
+                lambda service: service.list_comments(
+                    app_id, status, limit, cursor, for_agent=request_from_agent(request)
+                ),
                 maintaining_home=True,
             )
         )
@@ -2491,7 +2600,9 @@ def create_spaces_router(
         return _json(
             await run(
                 request,
-                lambda service: service.update_comment(app_id, comment_id, body),
+                lambda service: service.update_comment(
+                    app_id, comment_id, body, for_agent=request_from_agent(request)
+                ),
                 maintaining_home=True,
             )
         )
@@ -2684,7 +2795,13 @@ def create_spaces_router(
         try:
             result = await run(
                 request,
-                lambda service: service.rpc(app_id, body.get("revision_id"), method, params),
+                lambda service: service.rpc(
+                    app_id,
+                    body.get("revision_id"),
+                    method,
+                    params,
+                    for_agent=request_from_agent(request),
+                ),
                 maintaining_home=True,
             )
             payload: dict[str, Any] = {"result": result}

@@ -126,6 +126,15 @@ def ticket_store_engine(previous_revision_engine: sa.Engine) -> sa.Engine:
             conn.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
             metadata.create_all(conn)
             conn.commit()
+    else:
+        # The store reads priority, which a later revision adds; CockroachDB's
+        # metadata-built table already has it.
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    "ALTER TABLE project_tickets ADD COLUMN priority SMALLINT DEFAULT 0 NOT NULL"
+                )
+            )
     return engine
 
 

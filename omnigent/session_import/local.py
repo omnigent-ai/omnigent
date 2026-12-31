@@ -459,20 +459,19 @@ _CLAUDE_SUMMARY_MARKER = re.compile(rb'"isCompactSummary":\s*true')
 _CODEX_COMPACTION_MARKER = re.compile(rb'"type":\s*"compacted"')
 # The Claude records a budgeted import reads its title and workspace from.
 _CLAUDE_TITLE_MARKER = re.compile(rb'"type":\s*"(?:custom-title|ai-title)"')
-_CLAUDE_CWD_MARKER = re.compile(rb'"cwd":\s*"')
+# The key "cwd" can contain JSON escapes, e.g. "c\u0077d".
+_CLAUDE_CWD_MARKER = re.compile(rb'"(?:c|\\u0063)(?:w|\\u0077)(?:d|\\u0064)"[ \t]*:[ \t]*"')
 
 
 def _marked_lines(
-    path: Path, marker: re.Pattern[bytes], *, last_first: bool, end: int | None = None
+    path: Path, marker: re.Pattern[bytes], *, end: int | None = None
 ) -> tuple[list[tuple[int, int]], bool]:
     """``(start, length)`` of each line ``marker`` matches that a budgeted read may check.
 
     A regex runs over a memory map of the file, before byte ``end`` when given, and keeps
-    only offsets, so finding the lines copies none. They come in file order, or last
-    first. A line longer than the read budget is skipped, and the lines stop where their
-    total would pass the budget: the first ones in file order, the last ones last first,
-    so the offsets kept never outgrow the budget. The flag says whether a matched line was
-    left out. Without a budget there are none.
+    only offsets, so finding the lines copies none. Skip lines larger than the budget
+    and keep the newest matches that fit, newest first. The flag says whether a matched
+    line was left out. Without a budget there are none.
     """
     budget = IMPORT_READ_BUDGET_BYTES
     if budget is None:
@@ -495,22 +494,33 @@ def _marked_lines(
                 if length > budget:
                     left_out = True
                     continue
-                if not last_first and total + length > budget:
-                    return list(kept), True
                 kept.append((start, length))
                 total += length
                 while total > budget:
                     total -= kept.popleft()[1]
                     left_out = True
-    return (list(reversed(kept)) if last_first else list(kept)), left_out
+    return list(reversed(kept)), left_out
 
 
-def _line_texts(path: Path, lines: Iterable[tuple[int, int]]) -> Iterator[str]:
-    """The text of each ``(start, length)`` line of ``path``, decoded with replacement."""
+def _line_bytes(path: Path, lines: Iterable[tuple[int, int]]) -> Iterator[bytes]:
+    """Read each ``(start, length)`` line of ``path``."""
     with path.open("rb") as handle:
         for start, length in lines:
             handle.seek(start)
-            yield handle.read(length).decode("utf-8", errors="replace")
+            yield handle.read(length)
+
+
+def _lines_from_end(path: Path) -> Iterator[bytes]:
+    """Read the newest lines first without loading the entire transcript into memory."""
+    with path.open("rb") as handle:
+        if not os.fstat(handle.fileno()).st_size:
+            return
+        with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as view:
+            end = len(view)
+            while end:
+                start = view.rfind(b"\n", 0, end - 1) + 1
+                yield view[start:end]
+                end = start
 
 
 def _last_start_offset(
@@ -523,7 +533,7 @@ def _last_start_offset(
     since the budgeted read couldn't hold it. When none is confirmed within the budget,
     the read starts at the beginning, as without a compaction.
     """
-    lines, _ = _marked_lines(path, marker, last_first=True)
+    lines, _ = _marked_lines(path, marker)
     return next((start for start, length in lines if starts_at(path, start, length)), 0)
 
 
@@ -977,34 +987,22 @@ def list_recent_sessions_across_harnesses(*, limit: int) -> RecentLocalSessions:
 
 
 def _claude_workspace(transcript_path: Path, *, budgeted: bool = False) -> str | None:
-    """Read the first usable cwd recorded in a Claude transcript.
+    """Use the last usable cwd, since a session can continue on another machine.
 
-    A budgeted import reads only the lines that name a cwd, from the first, within the
-    read budget (see :func:`_marked_lines`); when the budget runs out first there is none.
+    A budgeted import checks only the newest matching lines that fit the read budget.
     """
     if budgeted:
-        lines, _ = _marked_lines(transcript_path, _CLAUDE_CWD_MARKER, last_first=False)
-        for line in _line_texts(transcript_path, lines):
-            if (cwd := _claude_line_cwd(line)) is not None:
-                return cwd
-        return None
-    with transcript_path.open(encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            if (cwd := _claude_line_cwd(line)) is not None:
-                return cwd
-    return None
-
-
-def _claude_line_cwd(line: str) -> str | None:
-    """The usable cwd one transcript line records, if any."""
-    try:
-        record = json.loads(line)
-    except json.JSONDecodeError:
-        return None
-    cwd_value = record.get("cwd") if isinstance(record, dict) else None
-    if isinstance(cwd_value, str):
-        cwd = cwd_value.strip()
-        if cwd:
+        lines, _ = _marked_lines(transcript_path, _CLAUDE_CWD_MARKER)
+        candidates = _line_bytes(transcript_path, lines)
+    else:
+        candidates = _lines_from_end(transcript_path)
+    for line in candidates:
+        try:
+            record = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        value = record.get("cwd") if isinstance(record, dict) else None
+        if isinstance(value, str) and (cwd := value.strip()):
             return cwd
     return None
 
@@ -1022,11 +1020,11 @@ def _claude_native_title(transcript_path: Path, *, budgeted: bool = False) -> st
     ai: str | None = None
     try:
         if budgeted:
-            lines, left_out = _marked_lines(transcript_path, _CLAUDE_TITLE_MARKER, last_first=True)
+            lines, left_out = _marked_lines(transcript_path, _CLAUDE_TITLE_MARKER)
             if left_out:
                 return None
-            for line in _line_texts(transcript_path, lines):
-                title = _claude_line_title(line)
+            for line in _line_bytes(transcript_path, lines):
+                title = _claude_line_title(line.decode("utf-8", errors="replace"))
                 if title is not None and title[0]:
                     return title[1]
                 if title is not None and ai is None:
@@ -1908,7 +1906,7 @@ def _codex_last_record_before(
     Only the lines :func:`_marked_lines` finds within the read budget are read, from the
     last; ``None`` when none of them is one.
     """
-    lines, _ = _marked_lines(rollout_path, marker, last_first=True, end=offset)
+    lines, _ = _marked_lines(rollout_path, marker, end=offset)
     for start, length in lines:
         found = next(
             _codex_rollout_records(

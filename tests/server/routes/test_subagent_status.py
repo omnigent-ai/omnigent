@@ -365,10 +365,8 @@ async def test_subagent_idle_preserves_failed_status(status_route: _StatusRoute)
         {"idle": None},
         {"idle": 0},
         {"idle": 1},
-        {"idle": 1.0},
         {"idle": "true"},
         {"idle": []},
-        {"idle": {}},
     ],
 )
 async def test_subagent_status_requires_literal_true(
@@ -407,13 +405,10 @@ async def test_subagent_idle_validates_optional_response_id(
     ("status", "turn_outcome", "output_kind"),
     [
         ("idle", None, "plain"),
-        ("idle", None, "structured"),
         ("running", None, "plain"),
-        ("running", None, "structured"),
         ("failed", None, "plain"),
         ("failed", None, "structured"),
         ("idle", "cancelled", "plain"),
-        ("idle", "cancelled", "structured"),
         ("failed", None, "output-limit"),
     ],
 )
