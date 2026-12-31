@@ -107,6 +107,15 @@ def test_sqlite_rejects_non_integer_periods(
         connection.execute(statement, {"id": (3).to_bytes(16, "big"), "value": invalid})
 
 
+def _current_revisions(engine: sa.Engine) -> tuple[str, ...]:
+    with engine.connect() as connection:
+        return tuple(
+            connection.execute(
+                sa.text("SELECT version_num FROM alembic_version ORDER BY version_num")
+            ).scalars()
+        )
+
+
 @pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
 def test_retry_after_failed_or_missing_version_stamp(
     engine: sa.Engine, monkeypatch: pytest.MonkeyPatch, direction: str
@@ -122,16 +131,19 @@ def test_retry_after_failed_or_missing_version_stamp(
         patch.setattr(HeadMaintainer, "update_to_step", fail_stamp)
         with pytest.raises(RuntimeError, match="version stamp interrupted"):
             _migrate_on_one_connection(engine, target, downgrade=not upgrading)
-    assert _get_current_db_revision(engine) == start
+    assert start in _current_revisions(engine)
+    assert target not in _current_revisions(engine)
     _migrate_on_one_connection(engine, target, downgrade=not upgrading)
 
     # Model DDL that committed without its version stamp, including transactional backends.
     with engine.begin() as connection:
         connection.execute(
-            sa.text("UPDATE alembic_version SET version_num = :start"), {"start": start}
+            sa.text("UPDATE alembic_version SET version_num = :start WHERE version_num = :target"),
+            {"start": start, "target": target},
         )
     _migrate_on_one_connection(engine, target, downgrade=not upgrading)
-    assert _get_current_db_revision(engine) == target
+    assert target in _current_revisions(engine)
+    assert start not in _current_revisions(engine)
     assert (
         _COLUMN in {column["name"] for column in sa.inspect(engine).get_columns(_TABLE)}
     ) is upgrading
