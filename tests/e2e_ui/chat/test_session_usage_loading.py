@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 from playwright.sync_api import Locator, Page, Request, Response, Route, expect
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from tests.e2e_ui.chat.test_working_indicator_snapshot_reconcile import (
     _install_heartbeat_only_stream,
@@ -456,3 +457,49 @@ def test_legacy_snapshot_usage_needs_no_separate_fetch(
         # Drop the snapshot route before teardown so a late background refetch
         # cannot enter the handler while the context is closing.
         page.unroute_all(behavior="ignoreErrors")
+
+
+_PROBE = """
+(() => {
+  const log = (window.__log = []);
+  const note = (what) => log.push(Math.round(performance.now()) + " " + what);
+  const label = (e) => e.getAttribute("data-testid") || e.getAttribute("aria-label") || "";
+  const name = (e) => !e ? "none" : e.tagName + "." + label(e);
+  document.addEventListener("focusin", (e) => note("focusin " + name(e.target)), true);
+  document.addEventListener("focusout", (e) => note("focusout " + name(e.target)), true);
+  const focus = HTMLElement.prototype.focus;
+  HTMLElement.prototype.focus = function (...a) {
+    note("focus() " + name(this) + " active=" + name(document.activeElement));
+    return focus.apply(this, a);
+  };
+  let panel = false, trigger = null;
+  new MutationObserver(() => {
+    const p = !!document.querySelector("[data-testid=agent-info-panel]");
+    if (p !== panel) note("panel " + (panel = p));
+    const t = document.querySelector("[data-testid=agent-info-trigger]");
+    if (t !== trigger) note("trigger " + (trigger ? "replaced" : "mounted"));
+    trigger = t;
+  }).observe(document, { childList: true, subtree: true });
+})();
+"""
+
+
+@pytest.mark.parametrize("rate", [1, 4, 8])
+@pytest.mark.parametrize("turn", range(6))
+def test_probe(page: Page, seeded_session: tuple[str, str], rate: int, turn: int) -> None:
+    base_url, session_id = seeded_session
+    _publish_usage(base_url, session_id, 2.75, "legacy-model")
+    page.add_init_script(_PROBE)
+    page.context.new_cdp_session(page).send("Emulation.setCPUThrottlingRate", {"rate": rate})
+    page.goto(f"{base_url}/c/{session_id}")
+    panel = _usage_panel(page)
+    expect(panel.get_by_test_id("agent-info-session-cost")).to_have_text("$2.75")
+    closed = False
+    try:
+        panel.wait_for(state="hidden", timeout=2500)
+        closed = True
+    except PlaywrightTimeout:
+        pass
+    print("PROBE", rate, turn, "CLOSED" if closed else "kept")
+    print(page.evaluate("window.__log.slice(-25)"))
+    assert not closed
