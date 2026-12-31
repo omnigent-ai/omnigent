@@ -5,6 +5,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -15,10 +16,81 @@ from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from tests._helpers.native_session import create_native_session
 from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
-from tests._helpers.session import bundle_files, post_session_bundle
-from tests.e2e.conftest import configure_mock_llm, get_mock_requests, set_fallback_mock_llm
+from tests._helpers.session import (
+    bind_session_runner,
+    bundle_files,
+    create_sub_agent_sessions,
+    post_session_bundle,
+    send_user_text,
+)
+from tests.e2e.conftest import (
+    configure_mock_llm,
+    create_runner_bound_session,
+    get_mock_requests,
+    lookup_agent_id,
+    register_inline_agent,
+    set_fallback_mock_llm,
+)
 
 _REPO = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.min_runner_version("0.28.0")
+def test_sibling_requests_a_direct_reply(http_client, live_runner_id, mock_llm_server_url):
+    """A worker asks its sibling a question, and the sibling explicitly messages it back."""
+    marker = uuid4().hex
+    agent = register_inline_agent(
+        http_client,
+        name=f"peer-{marker[:8]}",
+        harness="openai-agents",
+        model=f"mock-peer-{marker}",
+        profile="",
+        prompt="Share relevant findings with the requesting worker.",
+        mock_llm_base_url=f"{mock_llm_server_url}/v1",
+    )
+    parent = create_runner_bound_session(http_client, agent_name=agent, runner_id=live_runner_id)
+    asker, peer = create_sub_agent_sessions(
+        http_client, agent_id=lookup_agent_id(http_client, agent), parent_id=parent, count=2
+    )
+    for session in (asker, peer):
+        bind_session_runner(http_client.patch, "", session, live_runner_id)
+
+    question = f"Which endpoint serves orders? {marker}"
+    answer = f"Use /orders. {marker}"
+    for trigger, args in [
+        (f"Ask {marker}", {"session_id": peer, "message": question, "request_reply": True}),
+        (question, {"session_id": asker, "message": answer}),
+    ]:
+        call = {
+            "name": "sys_session_message",
+            "arguments": json.dumps(args),
+            "call_id": uuid4().hex,
+        }
+        configure_mock_llm(
+            mock_llm_server_url,
+            [{"tool_calls": [call]}, {"text": "Sent"}],
+            match=trigger,
+            required_tools=["sys_session_message"],
+        )
+    configure_mock_llm(mock_llm_server_url, [{"text": "Received"}], match=answer)
+    send_user_text(http_client, session_id=asker, text=f"Ask {marker}")
+
+    def incoming(session, sender):
+        response = http_client.get(f"/v1/sessions/{session}/items")
+        response.raise_for_status()
+        for item in response.json()["data"]:
+            if item.get("role") != "user":
+                continue
+            for block in item["content"]:
+                text = block.get("text", "")
+                if text.startswith(f"[Message from session {sender}]\n"):
+                    return text
+        return None
+
+    poll_until(lambda: incoming(asker, peer), timeout_s=45)
+    asked = incoming(peer, asker)
+    assert asked and question in asked and f'session_id="{asker}"' in asked
+    assert incoming(asker, peer) == f"[Message from session {peer}]\n{answer}"
 
 
 def _tool_output_payload(output, harness):

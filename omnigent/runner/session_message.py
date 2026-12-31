@@ -116,6 +116,29 @@ async def execute_message_tool(
     if not peer_session_messaging_enabled():
         return _failed_send("Messaging other sessions is disabled on this runner", "refused")
 
+    request_reply = args.get("request_reply", False)
+    if not isinstance(request_reply, bool):
+        return _failed_send("request_reply must be a boolean", "refused")
+    if request_reply:
+        if alias:
+            return _failed_send("request_reply requires a destination session ID", "refused")
+        try:
+            reply_to = normalize_session_id(source_id)
+        except ValueError:
+            return _failed_send("request_reply requires a valid sending session ID", "refused")
+        # Keep the request in the sender's text so older servers deliver it too.
+        hint = (
+            "\n\n[Direct reply requested. If permitted, send one answer with "
+            f'sys_session_message using session_id="{reply_to}" and omit request_reply.]'
+        )
+        capacity = SESSION_MESSAGE_MAX_CHARS - len(hint)
+        if len(message) > capacity:
+            return _failed_send(
+                f"With request_reply, provide a message of at most {capacity} characters",
+                "refused",
+            )
+        message += hint
+
     last_refusal: list[httpx.HTTPStatusError] = []
     refusal_is_final = False
 

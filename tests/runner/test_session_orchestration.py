@@ -44,6 +44,7 @@ def test_native_message_schema(spec, runner_features, monkeypatch):
     schema = next(s for s in schemas if s["name"] == "sys_session_message")
     assert schema["parameters"]["required"] == ["session_id", "message"]
     assert schema["parameters"]["properties"]["message"]["maxLength"] == SESSION_MESSAGE_MAX_CHARS
+    assert schema["parameters"]["properties"]["request_reply"]["type"] == "boolean"
 
 
 def test_hosts_advertise_long_session_messages():
@@ -921,6 +922,57 @@ async def test_message_destination_accepts_supported_session_ids(spelling):
             "delivery": "refused",
         }
         assert requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["8676435e-52a1-4fd7-8d32-68c3ec6c0ae6", "1234567890123456"])
+async def test_reply_request_uses_the_sending_session_and_counts_toward_the_limit(source):
+    messages = []
+
+    def respond(request):
+        assert request.headers[ORCHESTRATION_SOURCE_HEADER] == source
+        messages.append(json.loads(request.content)["data"]["message"])
+        return httpx.Response(202, json={"queued": True})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        args = {"session_id": uuid4().hex, "message": "Which route?", "request_reply": True}
+        result = json.loads(await execute_message_tool(args, client, source))
+        assert result == {"queued": True}
+        question = messages[0]
+        assert question.startswith("Which route?\n\n")
+        assert f'session_id="{source.replace("-", "")}"' in question
+        assert "sys_session_message" in question and "omit request_reply" in question
+        capacity = SESSION_MESSAGE_MAX_CHARS - (len(question) - len(args["message"]))
+        args["message"] = "x" * capacity
+        assert json.loads(await execute_message_tool(args, client, source)) == {"queued": True}
+        assert len(messages[1]) == SESSION_MESSAGE_MAX_CHARS
+        args["message"] += "x"
+        refused = json.loads(await execute_message_tool(args, client, source))
+        assert refused["delivery"] == "refused" and str(capacity) in refused["error"]
+        assert len(messages) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "target", "request_reply"),
+    [
+        ("12345", "67890", "false"),
+        ("12345", "lead", True),
+        ("invalid", "67890", True),
+    ],
+)
+async def test_invalid_reply_requests_are_refused_before_sending(source, target, request_reply):
+    def unexpected(request):
+        pytest.fail("Invalid reply request reached the server")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(unexpected), base_url="http://server"
+    ) as client:
+        args = {"session_id": target, "message": "Which route?", "request_reply": request_reply}
+        result = json.loads(await execute_message_tool(args, client, source))
+    assert result["delivery"] == "refused" and "request_reply" in result["error"]
 
 
 @pytest.mark.asyncio
