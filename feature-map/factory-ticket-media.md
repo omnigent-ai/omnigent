@@ -61,8 +61,15 @@ a file ID, URL and image Markdown for a description or comment. Uploading alone
 records the image as a ticket output.
 An agent's non-image file output or saved link shows in the ticket's activity as a
 row named by its title, or its filename, that opens the file in the shared viewer.
-In ticket activity, a comment's ordinary Markdown link to one of the project's files
-opens the same viewer. Modified and middle clicks keep the browser default; links in descriptions are unchanged.
+In descriptions, asks, final updates and comments, an ordinary Markdown link to one of
+the project's files opens the same viewer. Modified clicks, middle clicks and download links
+keep the browser default. Linked media previews keep their authored action. File-content
+anchors target the project viewer page, including in chat and embedded deployments,
+and retain linked comments. Downloads using a `download` query keep their content URL.
+In the project's Files view, a saved-link row's Open link action and the saved link's
+detail view keep the saved destination, with legacy routing keys removed. Links inside
+a file's Markdown Preview retain their authored content paths and navigate within the
+active viewer, including to a specific comment, while protecting unsent drafts.
 
 ### Ticket priority
 

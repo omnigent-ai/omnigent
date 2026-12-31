@@ -89,18 +89,17 @@ def _granted(level: int | None, owner_id: str | None, user_id: str, turned_on: b
     return level if turned_on else None
 
 
-def delete_project_shares_batch(session: Session, project_id: str) -> int:
-    """Delete one indexed batch inside the caller's transaction."""
-    users = list(
-        session.scalars(
-            select(SqlProjectShare.user_id)
-            .where(
-                SqlProjectShare.workspace_id == current_workspace_id(),
-                SqlProjectShare.project_id == project_id,
-            )
-            .limit(DELETE_BATCH)
-        )
+def delete_project_shares_batch(
+    session: Session, project_id: str, *, preserve_user_id: str | None = None
+) -> int:
+    """Delete one indexed batch, retaining a deleting Manager's grant across retries."""
+    query = select(SqlProjectShare.user_id).where(
+        SqlProjectShare.workspace_id == current_workspace_id(),
+        SqlProjectShare.project_id == project_id,
     )
+    if preserve_user_id is not None:
+        query = query.where(SqlProjectShare.user_id != preserve_user_id)
+    users = list(session.scalars(query.limit(DELETE_BATCH)))
     if users:
         session.execute(
             delete(SqlPreference).where(
@@ -158,6 +157,9 @@ class SqlProjectShareProvider:
 
     :param storage_location: SQLAlchemy database URI, e.g. ``"sqlite:///omnigent.db"``.
     """
+
+    # session_levels takes its caller's loaded rows, so a wrapping policy passes them on.
+    accepts_session_rows = True
 
     def __init__(self, storage_location: str) -> None:
         self._storage_location = storage_location

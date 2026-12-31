@@ -4,6 +4,9 @@ Omnigent extensions are operator-installed Python distributions that contribute
 validated application metadata. V1 supports namespaced browser pages and links
 in the primary sidebar.
 
+Components built into the web app itself use a separate interface. See
+[UI slots](ui_slots.md).
+
 ## Trust model
 
 Installing a Python distribution is a full-code-trust operation: Python entry

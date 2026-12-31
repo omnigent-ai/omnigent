@@ -55,7 +55,13 @@ from omnigent.inner.egress.grant_lifecycle import (
     GrantAdmission,
     ProxyGrantLifecycle,
 )
-from omnigent.inner.egress.grants import SandboxNetworkGrants
+from omnigent.inner.egress.grant_traffic import ProxyGrantTraffic
+from omnigent.inner.egress.grants import (
+    GrantEnforcementStatus,
+    GrantSnapshot,
+    SandboxNetworkGrants,
+    _destination,
+)
 from omnigent.inner.egress.http2 import (
     HostPolicyCheck,
     forward_http2_tunnel,
@@ -421,6 +427,7 @@ class EgressProxy:
         self._grant_lifecycle = (
             ProxyGrantLifecycle(network_grants) if network_grants is not None else None
         )
+        self._grant_traffic = ProxyGrantTraffic() if network_grants is not None else None
 
     def _register_mtls_identities(
         self,
@@ -447,6 +454,48 @@ class EgressProxy:
                 # Host identity declared no private CIDRs: keep it public-only even
                 # when a bundle enables egress_allow_private_destinations globally.
                 self._public_only_targets.add(target_key)
+
+    @property
+    def network_grants(self) -> SandboxNetworkGrants | None:
+        """Return the state owned by this lifetime for trusted in-process binding."""
+        return self._grant_lifecycle.grants if self._grant_lifecycle is not None else None
+
+    @property
+    def network_control_available(self) -> bool:
+        """Require owned enforcement running on this caller's event loop."""
+        lifecycle = self._grant_lifecycle
+        if lifecycle is None or lifecycle._closed or not self._servers:
+            return False
+        try:
+            return lifecycle._loop is asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+    def network_grant_status(
+        self, host: str, port: int, grant: GrantSnapshot | None = None
+    ) -> GrantEnforcementStatus | None:
+        """Observe affected work and transport closure on the serving loop.
+
+        Admission retirement schedules cancellation; handlers and their upstream
+        cleanup must finish before a withdrawal can be confirmed.
+        """
+        lifecycle = self._grant_lifecycle
+        if lifecycle is None or lifecycle._loop is not asyncio.get_running_loop():
+            return None
+        assert self._grant_traffic is not None
+        enforcing = self.network_control_available
+        policy_allows = self._host_policy_check is None or host_policy_allows(
+            self._host_policy_check, host, port
+        )
+        return GrantEnforcementStatus(
+            enforcing=enforcing,
+            optional=check_host(self._optional_rules, host, port=port) and policy_allows,
+            baseline=enforcing and check_host(self._rules, host, port=port) and policy_allows,
+            traffic_stopped=grant is not None
+            and self._grant_traffic.stopped(
+                _destination(host, port), grant.access_epoch + int(grant.closed)
+            ),
+        )
 
     @property
     def port(self) -> int:
@@ -521,14 +570,16 @@ class EgressProxy:
         logger.info("Egress proxy stopped")
 
     def _grant_scope(
-        self, host: str, port: int, *, baseline: bool
+        self, host: str, port: int, *, baseline: bool, writer: asyncio.StreamWriter | None = None
     ) -> AbstractContextManager[None]:
         if self._grant_lifecycle is None or baseline:
             return _BASELINE_SCOPE
-        return self._optional_grant_scope(host, port)
+        return self._optional_grant_scope(host, port, writer=writer)
 
     @contextmanager
-    def _optional_grant_scope(self, host: str, port: int) -> Iterator[None]:
+    def _optional_grant_scope(
+        self, host: str, port: int, *, writer: asyncio.StreamWriter | None = None
+    ) -> Iterator[None]:
         task = asyncio.current_task()
         assert (
             task is not None
@@ -540,6 +591,10 @@ class EgressProxy:
             task.cancel()
 
         admission = self._grant_lifecycle.admit(host, port, retire_request)
+        assert self._grant_traffic is not None
+        self._grant_traffic.track_task(admission.destination, task, admission.access_epoch)
+        if writer is not None:
+            self._grant_traffic.track_admission_writer(admission, writer)
         previous = self._grant_scopes.get(task)
         self._grant_scopes[task] = admission
         try:
@@ -567,7 +622,13 @@ class EgressProxy:
         async def open_checked() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
             if admission is not None:
                 admission.require_active()
+                assert self._grant_traffic is not None
+                task = asyncio.current_task()
+                assert task is not None
+                self._grant_traffic.track_task(admission.destination, task, admission.access_epoch)
             reader, writer = await _open_upstream(host, connect_host, port, ssl_ctx)
+            if self._grant_traffic is not None and admission is not None:
+                self._grant_traffic.track_admission_writer(admission, writer)
             try:
                 if admission is not None:
                     admission.require_active()
@@ -779,6 +840,7 @@ class EgressProxy:
             await self._send_forbidden(writer, str(exc))
             return
 
+        admission = None
         if self._grant_scopes is not None:
             task = asyncio.current_task()
             admission = self._grant_scopes.get(task) if task is not None else None
@@ -850,6 +912,8 @@ class EgressProxy:
             return
 
         tls_writer = asyncio.StreamWriter(tls_transport, tls_protocol, tls_reader, loop)
+        if self._grant_traffic is not None and admission is not None:
+            self._grant_traffic.track_admission_writer(admission, tls_writer)
         self._tls_handshake_completed(tls_writer)
 
         try:
@@ -934,7 +998,7 @@ class EgressProxy:
                     )
                     return
 
-                with self._grant_scope(host, port, baseline=baseline):
+                with self._grant_scope(host, port, baseline=baseline, writer=tls_writer):
                     body = b""
                     if content_length > 0:
                         body = await asyncio.wait_for(
@@ -1150,6 +1214,9 @@ class EgressProxy:
             host_policy_check=self._host_policy_check,
             grant_lifecycle=self._grant_lifecycle,
             optional_rules=self._optional_rules,
+            grant_transport_used=self._grant_traffic.track_admission_writer
+            if self._grant_traffic is not None
+            else None,
         )
 
     async def _forward_https(
@@ -1343,7 +1410,7 @@ class EgressProxy:
             return
 
         try:
-            with self._grant_scope(host, port, baseline=baseline):
+            with self._grant_scope(host, port, baseline=baseline, writer=writer):
                 await self._forward_http(writer, reader, method, host, port, path, headers_raw)
         except GrantAccessDenied as exc:
             await self._send_forbidden(writer, str(exc))

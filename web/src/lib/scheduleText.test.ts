@@ -598,6 +598,8 @@ describe("describeRunFailure", () => {
     expect(describeRunFailure("runner_start_failed", "failed").stage).toBe("Runner");
     expect(describeRunFailure("startup_expired", "failed").stage).toBe("Startup");
     expect(describeRunFailure("incomplete", "failed").stage).toBe("Running");
+    expect(describeRunFailure("agent_reported_blocked", "failed").stage).toBe("Blocked");
+    expect(describeRunFailure("agent_reported_failed", "failed").stage).toBe("Agent");
   });
 
   it("says why a retry never started", () => {

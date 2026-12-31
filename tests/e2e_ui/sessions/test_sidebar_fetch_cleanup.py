@@ -264,7 +264,8 @@ def test_shared_loading_keeps_pins_and_projects_mounted(
                 held.append(route)
                 return
             if fail_shared:
-                route.fulfill(status=503, body="Shared unavailable")
+                # JSON, because the app takes a plain 503 for a restart and reloads by itself.
+                route.fulfill(status=503, json={"error": {"message": "Shared unavailable"}})
                 return
             rows = [shared]
         else:
