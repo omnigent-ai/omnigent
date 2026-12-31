@@ -315,6 +315,9 @@ _provisional_cancelled_subagent_work: dict[str, _SubagentWorkEntry] = {}
 # scans that both pass the registry check and queue one result twice.
 _subagent_recovery_done: set[str] = set()
 _subagent_recovery_locks: dict[str, asyncio.Lock] = {}
+# Interrupted parents whose sub-agent results reach the inbox without waking them,
+# keyed to the monotonic times of the interrupts not withdrawn.
+_subagent_wake_fences: dict[str, list[float]] = {}
 
 # Per-(parent, agent_type) monotonic ordinal counter for structured
 # sub-agent names (e.g. "researcher-1", "researcher-2").
@@ -1031,6 +1034,7 @@ def unregister_subagent_work_for_session(session_id: str) -> None:
         if session_id in (retry.parent_session_id, retry.child_session_id):
             del _undrained_refused_retries[work_id]
     _subagent_work_by_parent.pop(session_id, None)
+    _subagent_wake_fences.pop(session_id, None)
 
 
 def list_subagent_work(parent_session_id: str) -> list[_SubagentWorkEntry]:
@@ -1082,6 +1086,54 @@ def subagent_needs_inbox_wake(entry: _SubagentWorkEntry) -> bool:
         # agy resumes its own parent when a native child cascade completes.
         return entry.status != "completed"
     return not is_codex_native_subagent_wrapper(entry.wrapper_label)
+
+
+def fence_subagent_wakes(parent_session_id: str) -> Callable[[], None]:
+    """
+    Stop sub-agent results from waking an interrupted parent.
+
+    The results still reach the parent's inbox. The fence lifts once the parent
+    sends a sub-agent new work (:func:`lift_subagent_wake_fence`).
+
+    :param parent_session_id: Interrupted parent session id, e.g. ``"conv_parent123"``.
+    :returns: A call that withdraws this fence, for an interrupt the runner could
+        not carry out. Other interrupts' fences stay.
+    """
+    fenced_at = time.monotonic()
+    _subagent_wake_fences.setdefault(parent_session_id, []).append(fenced_at)
+
+    def withdraw() -> None:
+        fences = _subagent_wake_fences.get(parent_session_id)
+        if fences is None or fenced_at not in fences:
+            return
+        fences.remove(fenced_at)
+        if not fences:
+            del _subagent_wake_fences[parent_session_id]
+
+    return withdraw
+
+
+def lift_subagent_wake_fence(parent_session_id: str, *, sent_at: float) -> None:
+    """
+    Let sub-agent results wake the parent again after it sends new work.
+
+    :param parent_session_id: Parent session id, e.g. ``"conv_parent123"``.
+    :param sent_at: ``time.monotonic()`` when the successful send started. A send
+        that started before the latest interrupt leaves the fence in place.
+    """
+    fences = _subagent_wake_fences.get(parent_session_id)
+    if fences and sent_at > max(fences):
+        del _subagent_wake_fences[parent_session_id]
+
+
+def subagent_wakes_fenced(parent_session_id: str) -> bool:
+    """
+    Whether an interrupt has fenced the parent off from sub-agent wakes.
+
+    :param parent_session_id: Parent session id, e.g. ``"conv_parent123"``.
+    :returns: ``True`` until the parent sends a sub-agent new work.
+    """
+    return parent_session_id in _subagent_wake_fences
 
 
 def latest_wake_eligible_subagent_work(

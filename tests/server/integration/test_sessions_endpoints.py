@@ -12244,6 +12244,7 @@ async def _post_interrupt_with_runner(
     handler: Callable[[httpx.Request], httpx.Response] | None,
     *,
     stopped_turn_id: str | None = None,
+    before_interrupt: Callable[[str, str], None] | None = None,
 ) -> tuple[str, httpx.Response]:
     """
     Create a session and POST an interrupt that is forwarded to a fake runner.
@@ -12252,6 +12253,8 @@ async def _post_interrupt_with_runner(
         runner client resolves at all.
     :param stopped_turn_id: Response id of the turn running when Stop is pressed,
         e.g. ``"resp_turn_a"``, or ``None`` when no turn has been named.
+    :param before_interrupt: Called with the agent id and session id before the
+        interrupt is posted, e.g. to add sub-agents.
     :returns: The session id and the server's response.
     """
     from omnigent.server.routes import sessions as sessions_module
@@ -12283,6 +12286,8 @@ async def _post_interrupt_with_runner(
         agent = await create_test_agent(client)
         session = await _create_session(client, agent["id"])
         _publish_status(session["id"], "running", response_id=stopped_turn_id)
+        if before_interrupt is not None:
+            before_interrupt(agent["id"], session["id"])
         resp = await client.post(
             f"/v1/sessions/{session['id']}/events",
             json={"type": "interrupt", "data": {}},
@@ -12320,13 +12325,66 @@ async def test_interrupt_confirmed_by_runner_publishes_interrupted(
     try:
         assert resp.status_code == 202, resp.text
         assert [body for body in forwarded if body.get("type") == "interrupt"] == [
-            {"type": "interrupt"}
+            {"type": "interrupt", "fence_subagent_wakes": True}
         ]
         assert interrupted == [(session_id, "resp_turn_a")]
         # The fence stays up to drop the cancelled turn's remaining output.
         assert session_id in _interrupt_fenced_sessions
     finally:
         _forget_turn_state(session_id)
+
+
+async def test_interrupt_stops_running_sub_agents_parents_first(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """
+    Interrupting a session interrupts its running sub-agents at every depth.
+
+    Each is fenced off from its own sub-agents' wakes before they are
+    interrupted, and an idle sub-agent is left alone.
+    """
+    from omnigent.server.routes._sessions.helpers import _publish_status
+
+    forwarded: list[tuple[str, dict[str, Any]]] = []
+    sub_agents: dict[str, str] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.content:
+            forwarded.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(204)
+
+    def _add_sub_agents(agent_id: str, session_id: str) -> None:
+        store = SqlAlchemyConversationStore(db_uri)
+        for name, parent, status in (
+            ("running", session_id, "running"),
+            ("idle", session_id, "idle"),
+            ("grandchild", "running", "waiting"),
+        ):
+            sub_agents[name] = store.create_conversation(
+                kind="sub_agent",
+                title=f"researcher:{name}",
+                parent_conversation_id=sub_agents.get(parent, session_id),
+                agent_id=agent_id,
+            ).id
+            _publish_status(sub_agents[name], status)
+
+    session_id, resp = await _post_interrupt_with_runner(
+        client, monkeypatch, _handler, before_interrupt=_add_sub_agents
+    )
+    try:
+        assert resp.status_code == 202, resp.text
+        assert [(path, body) for path, body in forwarded if body.get("type") == "interrupt"] == [
+            (
+                f"/v1/sessions/{interrupted}/events",
+                {"type": "interrupt", "fence_subagent_wakes": True},
+            )
+            for interrupted in (session_id, sub_agents["running"], sub_agents["grandchild"])
+        ]
+    finally:
+        for interrupted in (session_id, *sub_agents.values()):
+            _forget_turn_state(interrupted)
 
 
 async def test_interrupt_without_a_named_turn_publishes_without_response_id(

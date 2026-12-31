@@ -31,6 +31,7 @@ from omnigent.runner import app as runner_app
 from omnigent.runner import create_runner_app, subagent_work
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from tests.runner.conftest import (
+    _drain_session_event_queue,
     _FakeProcessManager,
     _runner_client,
     _ScriptedHarnessClient,
@@ -62,6 +63,7 @@ def _clean_subagent_registry() -> Iterator[None]:
         dict(subagent_work._children_reporting_start),
         dict(subagent_work._children_accepted_turns),
         {k: set(v) for k, v in subagent_work._pending_child_acceptances.items()},
+        dict(subagent_work._subagent_wake_fences),
     )
     subagent_work._subagent_work_by_child.clear()
     subagent_work._subagent_work_by_parent.clear()
@@ -72,6 +74,7 @@ def _clean_subagent_registry() -> Iterator[None]:
     subagent_work._children_reporting_start.clear()
     subagent_work._children_accepted_turns.clear()
     subagent_work._pending_child_acceptances.clear()
+    subagent_work._subagent_wake_fences.clear()
     try:
         yield
     finally:
@@ -93,6 +96,8 @@ def _clean_subagent_registry() -> Iterator[None]:
         subagent_work._children_accepted_turns.update(saved[7])
         subagent_work._pending_child_acceptances.clear()
         subagent_work._pending_child_acceptances.update(saved[8])
+        subagent_work._subagent_wake_fences.clear()
+        subagent_work._subagent_wake_fences.update(saved[9])
 
 
 class _SnapshotServerClient(NullServerClient):
@@ -311,6 +316,140 @@ async def _post_native_idle(
     return resp.status_code, items
 
 
+class _WakeClient(_SnapshotServerClient):
+    """Record wake messages while serving persisted child identity and results."""
+
+    def __init__(
+        self, child_body: dict[str, Any], *, origin: str, restart_status: str = "completed"
+    ) -> None:
+        """
+        Serve ``child_body`` for the child and its result for every origin.
+
+        :param origin: How the child's work registers, e.g. ``"restart"`` to list it
+            among the parent's children for restart recovery.
+        :param restart_status: The listed child's ``current_task_status``, e.g.
+            ``"in_progress"`` for a child still running when the runner restarted.
+        """
+        super().__init__(child_body)
+        self.origin = origin
+        self.restart_status = restart_status
+        self.wakes: list[dict[str, Any]] = []
+
+    async def get(self, url: str, **kwargs: Any) -> Any:
+        if url.endswith("/child_sessions"):
+            labels = self._child_body["labels"]
+            children = (
+                [_child_summary(labels=labels, current_task_status=self.restart_status)]
+                if self.origin == "restart"
+                else []
+            )
+            return self._Resp({"data": children, "has_more": False})
+        if url.endswith("/items"):
+            return self._Resp({"data": [_CHILD_RESULT_ITEM], "has_more": False})
+        return await super().get(url, **kwargs)
+
+    async def post(self, url: str, **kwargs: Any) -> Any:
+        if url == f"/v1/sessions/{PARENT_SESSION_ID}/events":
+            self.wakes.append(kwargs["json"])
+        return await super().post(url, **kwargs)
+
+
+def _wake_test_app(parent_harness: str, server: _WakeClient) -> Any:
+    """
+    Build a runner whose parent runs ``parent_harness`` and whose child is native.
+
+    :param parent_harness: The parent's harness, e.g. ``"claude-native"``.
+    :param server: Fake server client the runner reports to.
+    :returns: The runner app.
+    """
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del session_id
+        child_harness = (
+            "antigravity-native" if parent_harness == "antigravity-native" else "codex-native"
+        )
+        is_parent = agent_id == "ag_orchestrator"
+        return AgentSpec(
+            spec_version=1,
+            name="orchestrator" if is_parent else "reviewer",
+            executor=ExecutorSpec(
+                type="omnigent",
+                config={"harness": parent_harness if is_parent else child_harness},
+            ),
+        )
+
+    return create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=resolver,
+        server_client=server,  # type: ignore[arg-type]
+    )
+
+
+async def _register_child_work(
+    client: httpx.AsyncClient, *, origin: str, labels: dict[str, str], wrapper: str | None
+) -> None:
+    """
+    Register the child's work with the parent along one registration path.
+
+    :param origin: ``"dispatch"``, ``"init-envelope"``, or ``"snapshot"`` and
+        ``"restart"``, which the child's completion registers on its own.
+    :param labels: Child session labels, carrying its dispatch id.
+    :param wrapper: Child wrapper label, e.g. ``"codex-native-ui"``.
+    """
+    if origin == "init-envelope":
+        from omnigent.runner.session_init_protocol import (
+            SESSION_INIT_PAYLOAD_KEY,
+            SESSION_INIT_PROTOCOL_VERSION,
+            RunnerSessionInitEnvelope,
+            RunnerSessionInitSnapshot,
+        )
+
+        envelope = RunnerSessionInitEnvelope(
+            protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+            server_version="0.16.0",
+            session_id=CHILD_SESSION_ID,
+            agent_id="ag_reviewer",
+            snapshot=RunnerSessionInitSnapshot(
+                created_at=1,
+                updated_at=1,
+                parent_session_id=PARENT_SESSION_ID,
+                labels=labels,
+            ),
+        )
+        response = await client.post(
+            "/v1/sessions",
+            json={
+                "session_id": CHILD_SESSION_ID,
+                "agent_id": "ag_reviewer",
+                SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(mode="json"),
+            },
+        )
+        assert response.status_code == 201, response.text
+    if origin == "dispatch":
+        subagent_work.register_subagent_work(
+            parent_session_id=PARENT_SESSION_ID,
+            child_session_id=CHILD_SESSION_ID,
+            agent="reviewer",
+            title="review",
+            wrapper_label=wrapper,
+        )
+
+
+async def _post_child_idles(client: httpx.AsyncClient) -> None:
+    """Report the child's finished turn twice; the duplicate must not deliver again."""
+    for _ in range(2):
+        response = await client.post(
+            f"/v1/sessions/{CHILD_SESSION_ID}/events",
+            json={
+                "type": "external_session_status",
+                "data": {"status": "idle", "output": "review complete: LGTM"},
+            },
+        )
+        assert response.status_code == 204, response.text
+    # Yield to the scheduled wake POST, which completes against the in-memory client.
+    await asyncio.sleep(0)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("origin", ["dispatch", "snapshot", "init-envelope", "restart"])
 @pytest.mark.parametrize(
@@ -342,101 +481,16 @@ async def test_parent_wake_follows_child_ownership(
     child_body = _child_snapshot(sub_agent_name="reviewer", parent_session_id=PARENT_SESSION_ID)
     child_body["labels"] = labels
 
-    class WakeClient(_SnapshotServerClient):
-        """Record wake messages while serving persisted child identity and results."""
-
-        def __init__(self) -> None:
-            super().__init__(child_body)
-            self.wakes: list[dict[str, Any]] = []
-
-        async def get(self, url: str, **kwargs: Any) -> Any:
-            if url.endswith("/child_sessions"):
-                children = [_child_summary(labels=labels)] if origin == "restart" else []
-                return self._Resp({"data": children, "has_more": False})
-            if url.endswith("/items"):
-                return self._Resp({"data": [_CHILD_RESULT_ITEM], "has_more": False})
-            return await super().get(url, **kwargs)
-
-        async def post(self, url: str, **kwargs: Any) -> Any:
-            if url == f"/v1/sessions/{PARENT_SESSION_ID}/events":
-                self.wakes.append(kwargs["json"])
-            return await super().post(url, **kwargs)
-
-    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
-        child_harness = (
-            "antigravity-native" if parent_harness == "antigravity-native" else "codex-native"
-        )
-        is_parent = agent_id == "ag_orchestrator"
-        return AgentSpec(
-            spec_version=1,
-            name="orchestrator" if is_parent else "reviewer",
-            executor=ExecutorSpec(
-                type="omnigent",
-                config={"harness": parent_harness if is_parent else child_harness},
-            ),
-        )
-
-    server = WakeClient()
-    app = create_runner_app(
-        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
-        spec_resolver=resolver,
-        server_client=server,  # type: ignore[arg-type]
-    )
+    server = _WakeClient(child_body, origin=origin)
+    app = _wake_test_app(parent_harness, server)
     async with _runner_client(app) as client:
         response = await client.post(
             "/v1/sessions",
             json={"session_id": PARENT_SESSION_ID, "agent_id": "ag_orchestrator"},
         )
         assert response.status_code == 201, response.text
-        if origin == "init-envelope":
-            from omnigent.runner.session_init_protocol import (
-                SESSION_INIT_PAYLOAD_KEY,
-                SESSION_INIT_PROTOCOL_VERSION,
-                RunnerSessionInitEnvelope,
-                RunnerSessionInitSnapshot,
-            )
-
-            envelope = RunnerSessionInitEnvelope(
-                protocol_version=SESSION_INIT_PROTOCOL_VERSION,
-                server_version="0.16.0",
-                session_id=CHILD_SESSION_ID,
-                agent_id="ag_reviewer",
-                snapshot=RunnerSessionInitSnapshot(
-                    created_at=1,
-                    updated_at=1,
-                    parent_session_id=PARENT_SESSION_ID,
-                    labels=labels,
-                ),
-            )
-            response = await client.post(
-                "/v1/sessions",
-                json={
-                    "session_id": CHILD_SESSION_ID,
-                    "agent_id": "ag_reviewer",
-                    SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(mode="json"),
-                },
-            )
-            assert response.status_code == 201, response.text
-        if origin == "dispatch":
-            subagent_work.register_subagent_work(
-                parent_session_id=PARENT_SESSION_ID,
-                child_session_id=CHILD_SESSION_ID,
-                agent="reviewer",
-                title="review",
-                wrapper_label=wrapper,
-            )
-        # The duplicate idle must not deliver or wake a second time.
-        for _ in range(2):
-            response = await client.post(
-                f"/v1/sessions/{CHILD_SESSION_ID}/events",
-                json={
-                    "type": "external_session_status",
-                    "data": {"status": "idle", "output": "review complete: LGTM"},
-                },
-            )
-            assert response.status_code == 204, response.text
-        # Yield to the scheduled wake POST, which completes against the in-memory client.
-        await asyncio.sleep(0)
+        await _register_child_work(client, origin=origin, labels=labels, wrapper=wrapper)
+        await _post_child_idles(client)
 
     entry = subagent_work.get_subagent_work(CHILD_SESSION_ID)
     assert entry is not None
@@ -449,6 +503,56 @@ async def test_parent_wake_follows_child_ownership(
         assert "sys_read_inbox" in server.wakes[0]["data"]["content"][0]["text"]
     else:
         assert server.wakes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["dispatch", "snapshot", "init-envelope", "restart"])
+@pytest.mark.parametrize(
+    ("parent_harness", "fenced", "accepted", "expects_wake"),
+    [
+        ("codex-native", True, True, False),
+        ("claude-sdk", True, True, False),
+        # An older server's interrupt carries no fence.
+        ("codex-native", False, True, True),
+        # With no terminal to stop, the parent's interrupt fails and leaves wakes on.
+        ("claude-native", True, False, True),
+    ],
+)
+async def test_interrupted_parent_keeps_sub_agent_results_without_waking(
+    _clean_subagent_registry: None,
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+    parent_harness: str,
+    fenced: bool,
+    accepted: bool,
+    expects_wake: bool,
+) -> None:
+    """A fenced interrupt keeps a sub-agent's result in the inbox without waking the parent."""
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", AsyncMock(return_value=True))
+    labels = {subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: DISPATCH_ID}
+    child_body = _child_snapshot(sub_agent_name="reviewer", parent_session_id=PARENT_SESSION_ID)
+    child_body["labels"] = labels
+
+    server = _WakeClient(child_body, origin=origin, restart_status="in_progress")
+    app = _wake_test_app(parent_harness, server)
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions",
+            json={"session_id": PARENT_SESSION_ID, "agent_id": "ag_orchestrator"},
+        )
+        assert response.status_code == 201, response.text
+        await _register_child_work(client, origin=origin, labels=labels, wrapper=None)
+        interrupt: dict[str, Any] = {"type": "interrupt"}
+        if fenced:
+            interrupt["fence_subagent_wakes"] = True
+        response = await client.post(f"/v1/sessions/{PARENT_SESSION_ID}/events", json=interrupt)
+        assert (response.status_code < 400) is accepted, response.text
+        await _post_child_idles(client)
+
+    inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
+    assert inbox.qsize() == 1
+    assert inbox.get_nowait()["output"] == "review complete: LGTM"
+    assert len(server.wakes) == int(expects_wake)
 
 
 @pytest.mark.asyncio
@@ -1599,3 +1703,144 @@ async def test_child_question_queues_and_wakes_without_completing_child(
             assert inbox.empty() and len(notices) == 1
         finally:
             release_resolver.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("fenced", "expected_status"), [(True, "idle"), (False, "waiting")])
+async def test_interrupted_parent_does_not_wait_on_its_sub_agents(
+    _clean_subagent_registry: None,
+    monkeypatch: pytest.MonkeyPatch,
+    fenced: bool,
+    expected_status: str,
+) -> None:
+    """After a fenced interrupt, the parent's turns end idle while a sub-agent still runs."""
+    monkeypatch.setattr(runner_app, "_server_version", "0.21.0")
+    subagent_work.register_subagent_work(
+        parent_session_id=PARENT_SESSION_ID,
+        child_session_id=CHILD_SESSION_ID,
+        agent="reviewer",
+        title="review",
+    )
+    harness_client = _ScriptedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+            _sse({"type": "response.output_text.delta", "delta": "Stopped."}),
+            _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+        ]
+    )
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return AgentSpec(
+            spec_version=1,
+            name="orchestrator",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "claude-sdk"}),
+        )
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness_client),  # type: ignore[arg-type]
+        spec_resolver=resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions",
+            json={"session_id": PARENT_SESSION_ID, "agent_id": "ag_orchestrator"},
+        )
+        assert response.status_code == 201, response.text
+        interrupt: dict[str, Any] = {"type": "interrupt"}
+        if fenced:
+            interrupt["fence_subagent_wakes"] = True
+        response = await client.post(f"/v1/sessions/{PARENT_SESSION_ID}/events", json=interrupt)
+        assert response.status_code < 400, response.text
+        queue = runner_app._session_event_queues_ref.get(PARENT_SESSION_ID)
+        _drain_session_event_queue(queue)
+        response = await client.post(
+            f"/v1/sessions/{PARENT_SESSION_ID}/events",
+            json={
+                "type": "message",
+                "agent_id": "ag_orchestrator",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "Stop."}]},
+            },
+        )
+        assert response.status_code in (200, 202), response.text
+        statuses: list[str] = []
+        for _ in range(200):
+            statuses += [
+                event["status"]
+                for event in _drain_session_event_queue(queue)
+                if event.get("type") == "session.status"
+            ]
+            if statuses and statuses[-1] != "running":
+                break
+            await asyncio.sleep(0.01)
+
+    assert statuses[-1] == expected_status, statuses
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "executor_name", "output", "lifts"),
+    [
+        ("sys_session_send", "_execute_subagent_tool", '{"session_id": "conv_child"}', True),
+        ("sys_session_message", "_execute_session_message", '{"status": "sent"}', True),
+        ("sys_session_create", "_execute_session_create", '{"session_id": "conv_child"}', True),
+        ("sys_session_send", "_execute_subagent_tool", "Error: unknown agent 'reviewer'", False),
+        ("sys_session_message", "_execute_session_message", '{"error": "refused"}', False),
+        ("sys_session_list", "_execute_session_query_tool", '{"data": []}', False),
+    ],
+)
+async def test_only_new_sub_agent_work_lifts_the_wake_fence(
+    _clean_subagent_registry: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    executor_name: str,
+    output: str,
+    lifts: bool,
+) -> None:
+    """A successful send of sub-agent work lifts an interrupt's fence; other calls keep it."""
+    from omnigent.runner import tool_dispatch
+
+    monkeypatch.setattr(tool_dispatch, executor_name, AsyncMock(return_value=output))
+    subagent_work.fence_subagent_wakes(PARENT_SESSION_ID)
+
+    await tool_dispatch.execute_tool(
+        tool_name=tool_name, arguments="{}", conversation_id=PARENT_SESSION_ID
+    )
+
+    assert subagent_work.subagent_wakes_fenced(PARENT_SESSION_ID) is not lifts
+
+
+@pytest.mark.asyncio
+async def test_send_overtaken_by_an_interrupt_keeps_the_wake_fence(
+    _clean_subagent_registry: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A send that started before the interrupt fenced the parent does not lift that fence."""
+    from omnigent.runner import tool_dispatch
+
+    async def send_interrupted_midway(*args: Any, **kwargs: Any) -> str:
+        del args, kwargs
+        subagent_work.fence_subagent_wakes(PARENT_SESSION_ID)
+        return '{"session_id": "conv_child"}'
+
+    monkeypatch.setattr(tool_dispatch, "_execute_subagent_tool", send_interrupted_midway)
+
+    await tool_dispatch.execute_tool(
+        tool_name="sys_session_send", arguments="{}", conversation_id=PARENT_SESSION_ID
+    )
+
+    assert subagent_work.subagent_wakes_fenced(PARENT_SESSION_ID)
+
+
+def test_withdrawing_one_interrupts_fence_keeps_the_others(
+    _clean_subagent_registry: None,
+) -> None:
+    """A failed interrupt withdraws only its own fence."""
+    withdraw_first = subagent_work.fence_subagent_wakes(PARENT_SESSION_ID)
+    withdraw_second = subagent_work.fence_subagent_wakes(PARENT_SESSION_ID)
+
+    withdraw_first()
+    withdraw_first()
+    assert subagent_work.subagent_wakes_fenced(PARENT_SESSION_ID)
+    withdraw_second()
+    assert not subagent_work.subagent_wakes_fenced(PARENT_SESSION_ID)

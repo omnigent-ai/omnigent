@@ -400,6 +400,9 @@ _TURN_ACTOR_LABEL = "omnigent.turn_actor"
 # as _execute_subagent_tool.
 _SESSION_CREATE_TOOLS = frozenset({"sys_session_create"})
 
+# Tools that can hand a sub-agent new work whose result wakes the caller.
+_SUBAGENT_WORK_TOOLS = _SUBAGENT_TOOLS | _SESSION_CREATE_TOOLS | {SysSessionMessageTool.name()}
+
 # Priority 5f.0: Session query tools — peek/list/close/get_info/share. The
 # runner has no in-process ConversationStore, so these read/mutate session
 # state via the Omnigent server's existing REST endpoints (GET /items, GET
@@ -9724,6 +9727,23 @@ async def _fetch_peek_meta(
     return _PeekMeta(agent=parsed.agent, title=parsed.title, pending_elicitations=pending)
 
 
+def _tool_call_succeeded(output: str) -> bool:
+    """
+    Whether a sub-agent work tool's result reports success.
+
+    :param output: Tool result, e.g. ``"Error: ..."`` or ``'{"error": "Session message refused"}'``
+        for a failure.
+    :returns: ``False`` for an ``Error:`` result or a JSON object with an ``error``.
+    """
+    if output.startswith("Error:"):
+        return False
+    try:
+        result = json.loads(output)
+    except ValueError:
+        return True
+    return not (isinstance(result, dict) and result.get("error"))
+
+
 async def execute_tool(
     *,
     tool_name: str,
@@ -9832,6 +9852,7 @@ async def execute_tool(
                 "use sys_os_* tools and an inherited terminal for filesystem operations"
             }
         )
+    dispatch_started_at = time.monotonic() if tool_name in _SUBAGENT_WORK_TOOLS else None
     try:
         if mcp_manager is not None:
             # All MCP tool calls are routed through the AP server's
@@ -10189,6 +10210,10 @@ async def execute_tool(
         )
         output = f"Error: {type(exc).__name__}: {exc}"
 
+    if dispatch_started_at is not None and conversation_id and _tool_call_succeeded(output):
+        from omnigent.runner.subagent_work import lift_subagent_wake_fence
+
+        lift_subagent_wake_fence(conversation_id, sent_at=dispatch_started_at)
     if conversation_id and tool_name == "sys_os_shell":
         from omnigent.runner.pr_observer import observe_tool_completion
 

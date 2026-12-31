@@ -257,6 +257,7 @@ from omnigent.runner.subagent_work import (
     _truncate_child_preview,
     arm_subagent_child_start_timeout,
     deliver_refused_retry,
+    fence_subagent_wakes,
     get_subagent_work,
     hold_turn_report,
     latest_wake_eligible_subagent_work,
@@ -275,6 +276,7 @@ from omnigent.runner.subagent_work import (
     settle_refused_retry,
     stale_message_turn_ack,
     subagent_needs_inbox_wake,
+    subagent_wakes_fenced,
     undrained_refused_retries,
     unregister_child_session,
     unregister_subagent_work_for_session,
@@ -6087,13 +6089,9 @@ def create_runner_app(
                 # An intermediate idle lets headless clients stop the runner early.
                 _rewake_parent_if_inbox_stranded(conv_id)
                 inbox_recovery_checked = True
-                children = _subagent_work_by_parent.get(conv_id, set())
-                has_running_children = any(
-                    (entry := _subagent_work_by_child.get(child_id)) is not None
-                    and entry.status in ("launching", "running", "waiting")
-                    for child_id in children
+                waiting = (
+                    _parent_awaits_running_children(conv_id) or conv_id in _subagent_wake_pending
                 )
-                waiting = has_running_children or conv_id in _subagent_wake_pending
                 _publish_turn_status(conv_id, "waiting" if waiting else "idle")
         if was_interrupted or cancelled:
             if conv_id in _desynced_sessions and not has_buffered:
@@ -6887,7 +6885,8 @@ def create_runner_app(
             _schedule_latest_inbox_wake(parent_id)
             if parent_id not in _active_turns:
                 waiting = (
-                    _parent_has_running_children(parent_id) or parent_id in _subagent_wake_pending
+                    _parent_awaits_running_children(parent_id)
+                    or parent_id in _subagent_wake_pending
                 )
                 _publish_turn_status(parent_id, "waiting" if waiting else "idle")
         elif outcome is not WakeOutcome.FAILED:
@@ -6996,7 +6995,7 @@ def create_runner_app(
     def _schedule_subagent_wake(entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None:
         if entry.parent_session_id == entry.child_session_id:
             return
-        if not subagent_needs_inbox_wake(entry):
+        if not subagent_needs_inbox_wake(entry) or subagent_wakes_fenced(entry.parent_session_id):
             return
         _schedule_inbox_wake(
             entry.parent_session_id,
@@ -7049,8 +7048,9 @@ def create_runner_app(
             )
         }
 
-    def _parent_has_running_children(session_id: str) -> bool:
-        return any(
+    def _parent_awaits_running_children(session_id: str) -> bool:
+        # A fenced parent is not woken by its children, so it is not waiting on them.
+        return not subagent_wakes_fenced(session_id) and any(
             (entry := _subagent_work_by_child.get(child_id)) is not None
             and entry.status in ("launching", "running", "waiting")
             for child_id in _subagent_work_by_parent.get(session_id, set())
@@ -7090,7 +7090,9 @@ def create_runner_app(
             if latest_async is not None:
                 _latest_async_results[session_id] = latest_async
         latest_work = latest_wake_eligible_subagent_work(
-            [
+            []
+            if subagent_wakes_fenced(session_id)
+            else [
                 entry
                 for entry in [
                     *list_subagent_work(session_id),
@@ -10441,6 +10443,18 @@ def create_runner_app(
                     _cond.notify_all()
 
         if body_type == "interrupt":
+            # Fenced before the turn is cancelled, so no result arriving meanwhile wakes it.
+            _withdraw_wake_fence = (
+                fence_subagent_wakes(conversation_id)
+                if body.get("fence_subagent_wakes") is True
+                else None
+            )
+
+            def _interrupt_answer(response: Response) -> Response:
+                if _withdraw_wake_fence is not None and response.status_code >= 400:
+                    _withdraw_wake_fence()
+                return response
+
             _interrupt_began = time.monotonic()
             with _interrupting_compaction(conversation_id):
                 await _cancel_session_compaction(conversation_id)
@@ -10462,16 +10476,18 @@ def create_runner_app(
                         had_live_turn=_had_live_turn,
                         epoch=_interrupt_epoch,
                     )
-                return _interrupt_resp
+                return _interrupt_answer(_interrupt_resp)
             if _harness == "antigravity-native" and (
                 not _had_live_turn or _turn_bind_epoch.get(conversation_id, 0) != _interrupt_epoch
             ):
-                return JSONResponse(
-                    status_code=503,
-                    content={
-                        "error": "antigravity_native_interrupt_failed",
-                        "detail": "The original turn was not confirmed stopped.",
-                    },
+                return _interrupt_answer(
+                    JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "antigravity_native_interrupt_failed",
+                            "detail": "The original turn was not confirmed stopped.",
+                        },
+                    )
                 )
             if _harness != "antigravity-native":
                 _had_live_turn = _has_live_turn(conversation_id)
@@ -10481,14 +10497,16 @@ def create_runner_app(
                 require_stop_confirmation=_harness == "antigravity-native",
             )
             if _cancel_response is not None:
-                return _cancel_response
+                return _interrupt_answer(_cancel_response)
             if _harness == "antigravity-native":
-                return JSONResponse(
-                    status_code=503,
-                    content={
-                        "error": "antigravity_native_interrupt_failed",
-                        "detail": "agy's turn was not confirmed stopped.",
-                    },
+                return _interrupt_answer(
+                    JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "antigravity_native_interrupt_failed",
+                            "detail": "agy's turn was not confirmed stopped.",
+                        },
+                    )
                 )
             if _had_live_turn and _harness != "antigravity-native":
                 # Other native handlers are best-effort; Antigravity's inner adapter
@@ -10497,7 +10515,7 @@ def create_runner_app(
                     _harness, conversation_id, began=_interrupt_began
                 )
                 if _still_running is not None:
-                    return _still_running
+                    return _interrupt_answer(_still_running)
             if not _had_live_turn:
                 _settle_stop_without_turn(conversation_id)
             else:
