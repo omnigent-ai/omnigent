@@ -34,10 +34,10 @@ class SysSessionMessageTool(Tool):
     def description(cls) -> str:
         return (
             "Send a message to another session the user owns or that was shared directly "
-            "with them with edit access or higher. Use it only when the user "
-            "explicitly asks, directly or in their instructions. For your own subagents, "
+            "with them with edit access or higher. For your own subagents, "
             "use sys_session_send. The server delivers it as a user message labeled with "
-            "your session ID, so make it self-contained. Replies are not forwarded; read "
+            "your session ID, so make it self-contained. Replies are not forwarded (a turn "
+            "it starts in your own sub-agent still reports to sys_read_inbox); read "
             "them with sys_session_get_history, or if you need an answer back, explicitly "
             "ask the receiver in the message to reply with sys_session_message (omit "
             "reply requests on FYIs, final replies, and one-way forwards to avoid "

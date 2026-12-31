@@ -96,6 +96,8 @@ if TYPE_CHECKING:
 class InProcessTicketWrites:
     """Reload caller provenance and dispatch a ticket write once through existing actions."""
 
+    supports_expected_last_position = True
+
     def __init__(self, runtime: "FactoryRuntime", *, app: Any | None = None) -> None:
         self._runtime = runtime
         self._app = app
