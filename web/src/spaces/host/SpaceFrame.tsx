@@ -574,12 +574,11 @@ export function SpaceFrame({
   const ticketsQueueRef = useRef<PendingTicketsAccess[]>([]);
   const ticketsAccessByProjectRef = useRef(new Map<string, Promise<boolean>>());
   const ticketsAskedProjectsRef = useRef(new Set<string>());
-  // The question on screen and when it appeared, so a press meant for the last one can't answer it.
-  const ticketsShownRef = useRef<{ question: PendingTicketsAccess; at: number } | null>(null);
+  // When the visible question appeared, so input waits for its arm delay.
+  const ticketsShownAtRef = useRef<number | null>(null);
   const shownTicketsAccess = !parked && ticketsActive === true ? ticketsAccess : null;
   useLayoutEffect(() => {
-    ticketsShownRef.current =
-      shownTicketsAccess === null ? null : { question: shownTicketsAccess, at: Date.now() };
+    ticketsShownAtRef.current = shownTicketsAccess === null ? null : Date.now();
   }, [shownTicketsAccess]);
   const declineTicketsAccessRef = useRef<HTMLButtonElement>(null);
   // The consent decisions open now; the calls they hold wait while any is open.
@@ -1270,14 +1269,14 @@ export function SpaceFrame({
   const settleTicketsAccess = useCallback(
     (shown: PendingTicketsAccess | null, allowed: boolean, remembered = false) => {
       const queue = ticketsQueueRef.current;
-      const visible = ticketsShownRef.current;
+      const shownAt = ticketsShownAtRef.current;
       if (
         shown === null ||
         queue[0] !== shown ||
-        visible === null ||
+        shownAt === null ||
         parkedRef.current ||
         latestRef.current.ticketsActive !== true ||
-        Date.now() - visible.at < SPACE_PENDING_INPUT_ARM_DELAY_MS
+        Date.now() - shownAt < SPACE_PENDING_INPUT_ARM_DELAY_MS
       )
         return;
       queue.shift();
@@ -1527,7 +1526,7 @@ export function SpaceFrame({
     ticketsQueueRef.current = [];
     ticketsAccessByProjectRef.current.clear();
     ticketsAskedProjectsRef.current.clear();
-    ticketsShownRef.current = null;
+    ticketsShownAtRef.current = null;
     setTicketsAccess(null);
     consentWaitsRef.current.clear();
     closePendingInput();
@@ -1812,6 +1811,15 @@ export function SpaceFrame({
         <DialogContent
           className="z-[51]"
           showCloseButton={false}
+          onEscapeKeyDown={(event) => {
+            if (event.repeat) event.preventDefault();
+          }}
+          // Pointer-down has no click count; dismiss on the overlay's click instead.
+          onPointerDownOutside={(event) => event.preventDefault()}
+          onOverlayClick={(event) => {
+            if (event.detail > 1) return;
+            settleTicketsAccess(shownTicketsAccess, false);
+          }}
           onOpenAutoFocus={(event) => {
             event.preventDefault();
             declineTicketsAccessRef.current?.focus();
@@ -1824,6 +1832,9 @@ export function SpaceFrame({
               className="absolute top-5 right-6 mobile-touch-target"
               aria-label="Not now"
               componentId="spaces.tickets_access.not_now"
+              onClick={(event) => {
+                if (event.detail > 1) event.preventDefault();
+              }}
             >
               <XIcon className="size-5 text-muted-foreground" />
             </Button>
