@@ -744,6 +744,44 @@ async def test_clear_recorded_during_a_poll_still_moves_the_open_chat(
 
 
 @pytest.mark.asyncio
+async def test_a_failed_clear_does_not_hold_back_later_hook_events(tmp_path: Path) -> None:
+    """The running loop forwards what Claude reports after a ``/clear`` that failed to move."""
+    bridge_dir = tmp_path / "bridge"
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("", encoding="utf-8")
+    hook = {"session_id": "claude-session", "transcript_path": str(transcript)}
+    record_hook_event(bridge_dir, {**hook, "hook_event_name": "SessionStart", "source": "clear"})
+    record_hook_event(bridge_dir, {**hook, "hook_event_name": "StopFailure"})
+    # The server refuses to read the old session, so the move to a new one fails.
+    server, thread, base_url = _start_recording_server()
+    task = asyncio.create_task(
+        forwarder.forward_claude_transcript_to_session(
+            base_url=base_url,
+            headers={},
+            session_id="conv_old",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        request = await _get_recorded_request(server)
+        while request["body"]["type"] != "external_session_status":
+            request = await _get_recorded_request(server)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+    assert request["path"] == "/v1/sessions/conv_old/events"
+    assert request["body"]["data"]["status"] == "failed"
+
+
+@pytest.mark.asyncio
 async def test_fork_hook_creates_omnigent_fork_and_consumes_hook(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
