@@ -50,12 +50,10 @@ def test_search_finds_an_archived_session_and_unarchives_it(
         expect(rows.filter(has_text=lunch)).to_have_count(0)
 
         # The search narrows within the picked project too.
-        page.get_by_test_id("archived-project-filter").click()
-        page.get_by_test_id(f"archived-project-option-{project}").click()
+        page.get_by_test_id("archived-project-filter").select_option(label=project)
         expect(rows.filter(has_text=deploy_in_project)).to_have_count(1)
         expect(rows).to_have_count(1)
-        page.get_by_test_id("archived-project-filter").click()
-        page.get_by_role("option", name="All projects", exact=True).click()
+        page.get_by_test_id("archived-project-filter").select_option(label="All projects")
 
         search.fill(f"checklist {uniq}")
         match = rows.filter(has_text=deploy)

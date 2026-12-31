@@ -18,6 +18,11 @@ interface ImportMetaEnv {
    * key on host-scoped traffic; see `isDatabricksWorkspace` in `host.ts`.
    */
   readonly VITE_DATABRICKS_WORKSPACE?: string;
+  /**
+   * `"true"` when `vite.config.ts` proxies this loopback-served UI to a server on
+   * another machine (`OMNIGENT_URL`); see `resolveThisMachineHostId` in `NewChatDialog.tsx`.
+   */
+  readonly VITE_OMNIGENT_REMOTE_DEV_PROXY?: string;
 }
 
 interface ImportMeta {
