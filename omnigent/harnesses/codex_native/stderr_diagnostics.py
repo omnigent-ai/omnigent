@@ -7,7 +7,7 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 
-from omnigent.harnesses.codex_native.bridge import read_bridge_state
+from omnigent.harnesses.codex_native.bridge import _STATE_FILE, read_bridge_state
 from omnigent.harnesses.diagnostics import (
     MAX_STDERR_RECORD_BYTES,
     STDERR_QUEUE_BYTES,
@@ -60,12 +60,14 @@ def report_capture_start_failure(*, session_id: str | None, pid: int, error_type
 
 
 class CodexStderrDiagnostics(HarnessStderrExporter):
-    """Codex app-server stderr export; the session id is re-read from bridge state."""
+    """Codex app-server stderr export with attribution from bridge state."""
 
     def __init__(self, *, session_id: str | None, bridge_dir: Path, pid: int) -> None:
-        def resolve_session_id() -> str | None:
-            state = read_bridge_state(bridge_dir)
-            return state.session_id if state is not None else session_id
+        self._fallback_session_id = session_id
+        self._bridge_session_id = session_id
+        self._state_signature: tuple[int, int, int, int] | None = None
+        self._bridge_dir = bridge_dir
+        self._state_path = bridge_dir / _STATE_FILE
 
         super().__init__(
             logger=_logger,
@@ -74,5 +76,21 @@ class CodexStderrDiagnostics(HarnessStderrExporter):
             source_kind=_SOURCE_KIND,
             thread_prefix=_THREAD_PREFIX,
             pid=pid,
-            session_id=resolve_session_id,
+            session_id=self._resolve_session_id,
         )
+
+    def _resolve_session_id(self) -> str | None:
+        """Avoid reparsing bridge state unless its atomically replaced file changed."""
+        try:
+            stat = self._state_path.stat()
+        except OSError:
+            return self._fallback_session_id
+        signature = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        if signature == self._state_signature:
+            return self._bridge_session_id
+        state = read_bridge_state(self._bridge_dir)
+        if state is None:
+            return self._fallback_session_id
+        self._state_signature = signature
+        self._bridge_session_id = state.session_id
+        return self._bridge_session_id
