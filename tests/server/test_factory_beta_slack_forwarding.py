@@ -1637,9 +1637,12 @@ async def test_removing_a_link_works_with_a_session_plane_that_cant_withdraw(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reply_permalink", [False, True], ids=["root", "reply"])
 async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limits(
-    manager: Any, reply_permalink: bool
+    manager: Any, reply_permalink: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Saved labels and caller roles must be rechecked when reserving, not just when filed."""
+    per_thread, per_project = 3, 7
+    monkeypatch.setenv("OMNIGENT_FACTORY_REPLIES_PER_THREAD_PER_HOUR", str(per_thread))
+    monkeypatch.setenv("OMNIGENT_FACTORY_REPLIES_PER_HOUR", str(per_project))
     from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
@@ -1744,7 +1747,7 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
     )
     assert failed and "try again after 1s" in waiting, waiting
     clock.now += 1
-    for number in range(10):
+    for number in range(per_thread):
         clock.now += 5
         message = text if number == 0 else f"Update {number}: {text}"
         failed, slot = await _call(
@@ -1778,10 +1781,11 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
             )
             assert failed and "Duplicate" in duplicate, duplicate
     failed, limited = await _call(
-        env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text="Eleventh update"
+        env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text="One more update"
     )
-    assert failed and "limit" in limited and "10" in limited and "20" in limited, limited
-    assert len(posts) == 10 and sum(post[2] == text for post in posts) == 1
+    expected = f"({per_thread} per thread and {per_project} per project each hour)"
+    assert failed and expected in limited, limited
+    assert len(posts) == per_thread and sum(post[2] == text for post in posts) == 1
     old_headers = {**_bind_runner(env.db_uri, previous), ORCHESTRATION_SOURCE_HEADER: previous}
     ordinary = (await create_test_session(env.client))["id"]
     env.conversations.set_conversation_project(ordinary, env.project)

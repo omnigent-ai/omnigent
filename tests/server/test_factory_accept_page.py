@@ -29,7 +29,6 @@ from omnigent.factory.beta.acceptance import (
     OVERLAP_SECONDS,
     PAGE_OCCURRENCE_LIMIT,
     PROJECT_BACKLOG_LIMIT,
-    PROJECT_WAKES_PER_HOUR,
     AcceptForwardedResult,
     DeliveryBacklog,
     DeliveryReason,
@@ -258,9 +257,11 @@ def test_a_receipt_pending_under_another_authority_is_not_returned(ready: Any) -
 
 
 def test_forwards_wake_a_project_at_most_hourly_limit_times(
-    ready: Any, request: pytest.FixtureRequest, db_uri: str
+    ready: Any, request: pytest.FixtureRequest, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Every rule's forwards share their project's hourly count; retries and pages add none."""
+    limit = 2
+    monkeypatch.setenv("OMNIGENT_FACTORY_FORWARDED_ITEMS_PER_HOUR", str(limit))
     _, rules, rule = ready
     tasks = request.getfixturevalue("connections")[3]
     other = replace(
@@ -270,23 +271,23 @@ def test_forwards_wake_a_project_at_most_hourly_limit_times(
     hour = int(time.time()) // 3600
     clock = [float(hour * 3600 + 60)]
     beta = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _: True, clock=lambda: clock[0])
-    for index in range(PROJECT_WAKES_PER_HOUR):
+    for index in range(limit):
         source = rule if index % 2 else other
         item = occurrence(str(index))
         assert beta.accept_forwarded(source, source.manager_task_id, item).receipt is not None
     refused = beta.accept_forwarded(rule, rule.manager_task_id, occurrence("over"))
     assert refused == AcceptForwardedResult(retry_after=3540)
-    assert len(receipts(beta, rule)) == PROJECT_WAKES_PER_HOUR
+    assert len(receipts(beta, rule)) == limit
     assert beta.accept_forwarded(rule, rule.manager_task_id, occurrence("1")).receipt is not None
     paged = beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence("paged"),)))
     assert paged.accepted == 1
     backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
-    assert (backlog["wake_hour"], backlog["wakes"]) == (hour, PROJECT_WAKES_PER_HOUR)
+    assert (backlog["wake_hour"], backlog["wakes"]) == (hour, limit)
     clock[0] += 3600
     assert beta.accept_forwarded(rule, rule.manager_task_id, occurrence("over")).receipt
     backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
     assert (backlog["wake_hour"], backlog["wakes"]) == (hour + 1, 1)
-    for index in range(PROJECT_WAKES_PER_HOUR - 1):
+    for index in range(limit - 1):
         later = occurrence(f"later {index}")
         assert beta.accept_forwarded(rule, rule.manager_task_id, later).receipt is not None
     # A request whose clock is still in the earlier hour counts in the newer, full one.
@@ -294,7 +295,7 @@ def test_forwards_wake_a_project_at_most_hourly_limit_times(
     late = beta.accept_forwarded(rule, rule.manager_task_id, occurrence("late"))
     assert late.retry_after is not None and late.receipt is None
     backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
-    assert (backlog["wake_hour"], backlog["wakes"]) == (hour + 1, PROJECT_WAKES_PER_HOUR)
+    assert (backlog["wake_hour"], backlog["wakes"]) == (hour + 1, limit)
     assert_backlog_matches_receipts(beta, rule)
 
 
@@ -918,7 +919,6 @@ def test_unknown_payload_keys_survive_all_writes(ready: Any) -> None:
 
 def test_receipt_cap_refuses_whole_page(ready: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     beta, rules, rule = ready
-    assert DOC_KINDS["pending_delivery"].cap == 10_000
     monkeypatch.setitem(
         DOC_KINDS, "pending_delivery", replace(DOC_KINDS["pending_delivery"], cap=3)
     )
@@ -1108,7 +1108,6 @@ def receipt_count(beta: Any, rule: Any) -> int:
 def test_recount_actual_receipt_cap_within_time_budget(ready: Any) -> None:
     beta, _, rule = ready
     cap = DOC_KINDS["pending_delivery"].cap
-    assert cap == 10_000
     seed_started = perf_counter()
     beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence("first"),)))
     base = receipts(beta, rule)[0].payload
@@ -1264,7 +1263,6 @@ def test_real_receipt_cap_refuses_page_and_changes_nothing(ready: Any) -> None:
     beta.transition_delivery(rule.project_id, old_key, "pending", "delivered", None)
     base = beta.get_doc(rule.project_id, "pending_delivery", old_key).payload
     cap = DOC_KINDS["pending_delivery"].cap
-    assert cap == 10_000
     today = day_of(beta.now())
     rows = []
     for index in range(cap - 1):
