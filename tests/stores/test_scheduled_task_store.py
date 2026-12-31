@@ -5800,3 +5800,290 @@ def test_a_failure_is_recorded_even_if_its_wait_cannot_be_worked_out(
     monkeypatch.setattr(sqlalchemy_store, "next_scheduled_time", out_of_time)
     assert _start(store, task.id, run=run).status == "failed"
     assert store.get(task.id).next_run_at == run.scheduled_at + 120
+
+
+@pytest.mark.parametrize("owner_user_id", [None, "alice@example.com"])
+@pytest.mark.parametrize("count", [0, 1, 499, 500, 501, 1050])
+def test_list_tasks_page_boundaries_and_sql_budget(
+    store: SqlAlchemyScheduledTaskStore, owner_user_id: str | None, count: int
+) -> None:
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    # Split the largest case into two tied groups in reverse creation order.
+    # Both scans cross a tie at 500, and the owner cursor must later accept smaller ids.
+    ids = [f"{i:032x}" for i in range(count)]
+    split = 525 if count == 1050 else 0
+    if ids:
+        with store._engine.begin() as connection:
+            connection.execute(
+                sa.insert(SqlScheduledTask).values(
+                    name="report",
+                    prompt="report",
+                    rrule="FREQ=DAILY",
+                    user_id="alice@example.com",
+                    agent_id=_uid("agent"),
+                ),
+                [
+                    {"id": task_id, "created_at": 101 if i < split else 100}
+                    for i, task_id in enumerate(ids)
+                ],
+            )
+
+    mysql_pages = []
+
+    def compile_mysql(_conn: Any, statement: Any, *_: Any) -> None:
+        if isinstance(statement, sa.Select):
+            mysql_pages.append(str(statement.compile(dialect=mysql.dialect())))
+
+    with serving_features(set()) as flags:
+        with recorded_statements(engines=[store._engine]) as statements:
+            legacy = store.list(owner_user_id=owner_user_id)
+        # Only SQLite's session setup PRAGMAs fall outside the operation's SQL budget.
+        sql = [statement.lstrip().upper() for statement in statements]
+        queries = [statement for statement in sql if not statement.startswith("PRAGMA")]
+        assert len(queries) == 1, statements
+        assert queries[0].startswith("SELECT") and "LIMIT" not in queries[0]
+        assert [task.id for task in legacy] == ids[split:] + ids[:split]
+
+        flags.add(Feature.BOUNDED_STORE_READS_P1)
+        sa.event.listen(store._engine, "before_execute", compile_mysql)
+        try:
+            with _task_selects(store) as pages:
+                assert store.list(owner_user_id=owner_user_id) == legacy
+        finally:
+            sa.event.remove(store._engine, "before_execute", compile_mysql)
+
+    # An exact multiple requires an empty final read.
+    assert len(pages) == len(mysql_pages) == count // 500 + 1
+    hint = "ix_scheduled_tasks_user_scope" if owner_user_id else "PRIMARY"
+    assert all(f"FORCE INDEX ({hint})" in sql for sql in mysql_pages)
+    if store._engine.dialect.name == "sqlite":
+        assert all(params[-2:] == (500, 0) for _, params in pages)
+    index = hint if owner_user_id else "sqlite_autoindex_scheduled_tasks"
+    _assert_sqlite_seeks(store, pages, index)
+
+
+@pytest.mark.parametrize("owner_user_id", [None, "alice@example.com"])
+@pytest.mark.parametrize("kinds", [None, [], ["timer"]])
+@pytest.mark.parametrize("exclude_agent", [False, True])
+def test_list_tasks_filters_across_a_full_page_and_workspaces(
+    store: SqlAlchemyScheduledTaskStore,
+    owner_user_id: str | None,
+    kinds: list[str] | None,
+    exclude_agent: bool,
+) -> None:
+    from omnigent.db.enum_codecs import encode_scheduled_task_kind, encode_scheduled_task_state
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    ws = current_workspace_id()
+    alice = "alice@example.com"
+    agent, excluded = _uid("visible"), _uid("excluded")
+    excluded_ids = frozenset({excluded}) if exclude_agent else frozenset()
+    timer = encode_scheduled_task_kind("timer")
+    automation = encode_scheduled_task_kind("automation")
+    active = encode_scheduled_task_state("active")
+    deleted = encode_scheduled_task_state("deleted")
+
+    # With all timestamps tied, the same 500 rows form page two in both index orders.
+    rows: list[dict[str, Any]] = [
+        {
+            "id": f"{i:032x}",
+            "workspace_id": ws,
+            "user_id": alice,
+            "agent_id": agent,
+            "kind": timer,
+            "state": active,
+        }
+        for i in range(1050)
+    ]
+    for i in range(500, 1000):
+        if i % 3 == 0:
+            rows[i]["state"] = deleted
+        elif i % 3 == 1:
+            rows[i]["agent_id"] = excluded
+        else:
+            rows[i]["kind"] = automation
+    rows[1000]["state"] = encode_scheduled_task_state("paused")
+    rows[1048]["user_id"] = "bob@example.com"
+    rows[1049]["user_id"] = None
+    # Reuse a deleted task's id in the other workspace, where it is visible.
+    other = dict(rows[501], workspace_id=ws + 1, state=active)
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlScheduledTask).values(
+                name="timer", prompt="wake", rrule=timer_rule(60, repeat=False), created_at=100
+            ),
+            [*rows, other],
+        )
+
+    def list_tasks():
+        return store.list(owner_user_id=owner_user_id, exclude_agent_ids=excluded_ids, kinds=kinds)
+
+    allowed = (
+        {timer, automation} if kinds is None else {encode_scheduled_task_kind(k) for k in kinds}
+    )
+    expected = [
+        row["id"]
+        for row in rows
+        if row["state"] != deleted
+        and row["agent_id"] not in excluded_ids
+        and row["kind"] in allowed
+        and (owner_user_id is None or row["user_id"] == owner_user_id)
+    ]
+    with serving_features(set()) as flags:
+        legacy = list_tasks()
+        assert [task.id for task in legacy] == expected
+        with workspace_scope(ws + 1):
+            legacy_other = list_tasks()
+            assert [task.id for task in legacy_other] == ([] if kinds == [] else [other["id"]])
+
+        flags.add(Feature.BOUNDED_STORE_READS_P1)
+        with _task_selects(store) as pages:
+            assert list_tasks() == legacy
+        if exclude_agent and kinds == ["timer"]:
+            assert len(pages) == 3
+        with workspace_scope(ws + 1):
+            assert list_tasks() == legacy_other
+
+
+@pytest.mark.parametrize("owner_user_id", [None, "alice@example.com"])
+def test_list_tasks_releases_warmed_single_connection_pool(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, owner_user_id: str | None
+) -> None:
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+    from tests._helpers.import_host_harness import serving_features
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        monkeypatch.setattr(sqlalchemy_store, "get_or_create_engine", lambda *a, **kw: engine)
+        store = SqlAlchemyScheduledTaskStore(db_uri)
+        with engine.begin() as connection:
+            connection.execute(
+                sa.insert(SqlScheduledTask).values(
+                    name="report",
+                    prompt="report",
+                    rrule="FREQ=DAILY",
+                    user_id="alice@example.com",
+                    agent_id=_uid("agent"),
+                    created_at=100,
+                ),
+                [{"id": f"{i:032x}"} for i in range(501)],
+            )
+
+        with serving_features(set()) as flags, shared_read_scope():
+            legacy = store.list(owner_user_id=owner_user_id)
+            assert len(legacy) == 501
+            assert engine.pool.checkedout() == 1
+
+            checkouts = 0
+
+            @sa.event.listens_for(engine, "checkout")
+            def record_checkout(*_: Any) -> None:
+                nonlocal checkouts
+                checkouts += 1
+
+            flags.add(Feature.BOUNDED_STORE_READS_P1)
+            with _task_selects(store) as pages:
+                assert store.list(owner_user_id=owner_user_id) == legacy
+            assert len(pages) == checkouts == 2
+            assert engine.pool.checkedout() == 0
+            assert store.get(legacy[-1].id) == legacy[-1]
+        assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("owner_user_id", [None, "alice@example.com"])
+def test_list_tasks_d1_base64_order_and_bind_limit(
+    monkeypatch: pytest.MonkeyPatch, owner_user_id: str | None
+) -> None:
+    import base64
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+    from tests._helpers.import_host_harness import serving_features
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    page_sizes = []
+
+    def serve_raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100
+        operation = sql.lstrip().split()[0].upper()
+        if operation in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [col[0] for col in cursor.description or ()]
+        rows = cursor.fetchall()
+        if operation == "SELECT":
+            page_sizes.append(len(rows))
+        return httpx.Response(200, json=_d1_response(columns, rows))
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=serve_raw)
+        uri = "cloudflare_d1://acct:token@db"
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            monkeypatch.setattr(sqlalchemy_store, "get_or_create_engine", lambda *a, **kw: engine)
+            store = SqlAlchemyScheduledTaskStore(uri)
+            SqlScheduledTask.__table__.create(engine)
+            alice = "alice@example.com"
+            ids = [_uid(f"d1-task-{i}") for i in range(503)]
+            agent, excluded = _uid("visible"), _uid("excluded")
+            with engine.begin() as connection:
+                connection.execute(
+                    sa.insert(SqlScheduledTask).values(
+                        name="report", prompt="report", rrule="FREQ=DAILY", created_at=100
+                    ),
+                    [
+                        {
+                            "id": task_id,
+                            "user_id": alice if i < 502 else "bob@example.com",
+                            "agent_id": excluded if i == 0 else agent,
+                        }
+                        for i, task_id in enumerate(ids)
+                    ],
+                )
+
+            # D1 compares the stored base64 strings, even across the cursor boundary.
+            visible = ids[1:502] if owner_user_id else ids[1:]
+            expected = sorted(
+                visible, key=lambda task_id: base64.b64encode(bytes.fromhex(task_id))
+            )
+            assert expected != sorted(visible)
+            with serving_features(set()) as flags:
+                legacy = store.list(
+                    owner_user_id=owner_user_id, exclude_agent_ids=frozenset({excluded})
+                )
+                assert [task.id for task in legacy] == expected
+
+                flags.add(Feature.BOUNDED_STORE_READS_P1)
+                # Extra absent agents must not consume D1 bind slots.
+                many = frozenset({excluded, *(_uid(f"absent-{i}") for i in range(120))})
+                for exclusions in (frozenset({excluded}), many):
+                    page_sizes.clear()
+                    assert (
+                        store.list(owner_user_id=owner_user_id, exclude_agent_ids=exclusions)
+                        == legacy
+                    )
+                    assert page_sizes == [500, 2 if owner_user_id else 3]
+        finally:
+            engine.dispose()
