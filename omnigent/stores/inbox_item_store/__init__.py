@@ -55,6 +55,7 @@ class NewInboxItem:
     :param topic: Normalized topic slug.
     :param dedupe_key: Versioned duplicate-detection key.
     :param expires_at: Unix epoch seconds after which the key may be reused.
+    :param show_at: Unix epoch seconds until which the item starts out snoozed.
     """
 
     user_id: str
@@ -70,6 +71,7 @@ class NewInboxItem:
     topic: str
     dedupe_key: str
     expires_at: int | None = None
+    show_at: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)

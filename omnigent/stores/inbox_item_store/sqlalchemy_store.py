@@ -268,7 +268,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                     "primary_link": item.primary_link,
                     "media": item.media,
                 },
-                created_at=created_at,
+                created_at=max(created_at, item.show_at or 0),
                 expires_at=item.expires_at,
             )
             session.add(row)

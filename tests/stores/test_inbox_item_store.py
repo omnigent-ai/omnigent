@@ -382,6 +382,21 @@ def test_bringing_back_or_closing_a_snoozed_item_ends_the_snooze(
     assert store.snooze(back.id, "bob", until=9_000) is None
 
 
+def test_a_scheduled_item_starts_snoozed_and_can_be_withdrawn(
+    store: SqlAlchemyInboxItemStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_000
+    monkeypatch.setattr("omnigent.stores.inbox_item_store.sqlalchemy_store.now_epoch", lambda: now)
+    item = store.create(_new(show_at=2_000))
+    dropped = store.create(_new("v1:dropped", show_at=2_000))
+    assert (item.status, item.created_at) == ("snoozed", 2_000)
+    assert _listed(store, "unread") == []
+    store.withdraw(dropped.id, "alice", source_session_id=_SESSION, now=now)
+
+    now = 2_000
+    assert _listed(store, "unread") == [item.id]
+
+
 def _status(store: SqlAlchemyInboxItemStore, item_id: str, user_id: str = "alice") -> str:
     item = store.get(item_id, user_id)
     assert item is not None

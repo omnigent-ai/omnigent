@@ -8,6 +8,7 @@ import logging
 import threading
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -930,6 +931,31 @@ async def test_a_snoozed_item_leaves_the_open_list_until_it_is_brought_back(
     for body in ({"snoozed_until": until, "status": "read"}, {"snoozed_until": -1}):
         assert (await client.patch(url, json=body)).status_code == 422
     assert (await client.get("/v1/info")).json()["inbox_snooze"] is True
+
+
+async def test_an_agent_schedules_an_item_for_later(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    source = _from(_session(stores))
+    due = (datetime.now(UTC) + timedelta(days=3)).replace(microsecond=0)
+    local = due.astimezone(timezone(timedelta(hours=-8))).isoformat()
+
+    async def post(show_at: str) -> httpx.Response:
+        return await client.post("/v1/inbox/items", json=_body(show_at=show_at), headers=source)
+
+    posted = (await post(local)).json()
+    assert (posted["item"]["status"], posted["duplicate"]) == ("snoozed", False)
+    assert posted["item"]["created_at"] == due.timestamp()
+    assert (await post(local)).json() == {"item": posted["item"], "duplicate": True}
+    page = (await client.get("/v1/inbox/items", params={"status": ["unread", "read"]})).json()
+    assert (page["data"], page["unread_count"]) == ([], 0)
+
+    for days in (-1, 91):
+        refused = await post((due + timedelta(days=days - 3)).isoformat())
+        assert refused.status_code == 400
+        assert "at most 90 days ahead" in refused.json()["error"]["message"]
+    # A time without an offset could mean any time zone.
+    assert (await post(due.replace(tzinfo=None).isoformat())).status_code == 422
 
 
 async def test_response_event_records_bounded_fields_without_feedback(
