@@ -25231,6 +25231,17 @@
               "title": "Visibility",
               "type": "string"
             }
+          },
+          {
+            "description": "Populate bound sessions' `runner_online` from this replica's in-memory tunnels, with the same caller and workspace visibility as `GET /v1/runners/{id}/status`. Does not query cross-replica or database liveness.",
+            "in": "query",
+            "name": "include_runner_online",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Runner Online",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {

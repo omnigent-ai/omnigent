@@ -328,6 +328,7 @@ from omnigent.server.routes._sessions.orchestration import (
     agent_home_factory_active,
     ensure_runner_connected,
 )
+from omnigent.server.routes.runner_tunnel import runner_online_for_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.runner_session_init import complete_session_init
 from omnigent.server.sandbox_profile_launch import prepare_profile, record_profile
@@ -4193,6 +4194,7 @@ def register_core_routes(
         pinned: bool = Query(default=False),
         expand_families: bool = Query(default=False),
         visibility: str = Query(default="all", pattern="^(all|mine|shared|archived)$"),
+        include_runner_online: bool = Query(default=False),
     ) -> Response:
         """
         List sessions with cursor-based pagination.
@@ -4264,6 +4266,10 @@ def register_core_routes(
             ``"all"`` (default) returns all accessible non-archived
             sessions, matching the legacy behaviour. ``include_archived``
             adds archived rows to ``"mine"``, ``"shared"`` and ``"all"``.
+        :param include_runner_online: Populate bound sessions' ``runner_online``
+            from this replica's in-memory tunnels, with the same caller and
+            workspace visibility as ``GET /v1/runners/{id}/status``.
+            Does not query cross-replica or database liveness.
         :returns: A :class:`PaginatedList` of
             :class:`SessionListItem`.
         """
@@ -4802,9 +4808,7 @@ def register_core_routes(
             item.family = family_info.get(item.id)
             if item.family and item.family.pinned and item.family.representative_id == item.id:
                 item.labels[PINNED_LABEL_KEY] = item.family.pinned_at or "1"
-        # Skip per-item liveness (runner_online / host_online) to keep connectivity
-        # and host queries off GET /v1/sessions; web clients get liveness from WS
-        # /v1/sessions/updates (preserved across HTTP refreshes) and /health.
+        # Full liveness stays on WS /sessions/updates and /health.
         hidden: set[str] = set()
         if agent_scope_enabled(request):
             # An agent lists only its own project's sessions, ones it started, and unfiled ones.
@@ -4815,6 +4819,14 @@ def register_core_routes(
                 request.app.state.agent_session_scope.hidden_ids, request, listed
             )
             items = [item for item in items if item.id not in hidden]
+        if include_runner_online:
+            registry = getattr(request.app.state, "tunnel_registry", None)
+            if registry is not None:
+                for item in items:
+                    if item.runner_id is not None:
+                        item.runner_online = runner_online_for_user(
+                            registry, item.runner_id, user_id
+                        )
         visible_ids = {item.id for item in items}
         side_ids = {row.id for row in reads.side_boundaries}
         denied_ids = reads.denied_side_boundaries | hidden
