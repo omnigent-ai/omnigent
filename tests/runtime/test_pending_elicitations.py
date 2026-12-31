@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import KeysView
 from typing import Any
 
 import pytest
@@ -506,6 +507,86 @@ def test_project_for_peek_form_mode_surfaces_prompt_and_fields() -> None:
     assert item["fields"] == ["q1", "q2"]
 
 
+@pytest.mark.parametrize("message_chars", [2000, 2001])
+def test_project_for_peek_bounds_message_without_changing_pending_prompt(
+    message_chars: int,
+) -> None:
+    from omnigent.tools.builtins.spawn import _ACTIVITY_MAX_CHARS
+
+    message = "m" * message_chars
+    event = {
+        **_elicit_event("elicit_long"),
+        "params": {"message": message},
+    }
+    pending_elicitations.record_publish("conv_long", event)
+    snapshot = pending_elicitations.snapshot_for("conv_long")[0]
+    item = pending_elicitations.project_for_peek(snapshot)
+
+    assert len(item["prompt"]) <= _ACTIVITY_MAX_CHARS + len(" [truncated]")
+    expected = message[:_ACTIVITY_MAX_CHARS]
+    if message_chars > _ACTIVITY_MAX_CHARS:
+        expected += " [truncated]"
+    assert item == {
+        "type": "pending_elicitation",
+        "elicitation_id": "elicit_long",
+        "prompt": expected,
+    }
+    assert snapshot == event
+    assert pending_elicitations.lookup("elicit_long") == ("conv_long", event)
+
+
+@pytest.mark.parametrize("field_count", [16, 17])
+def test_project_for_peek_bounds_field_iteration_and_marks_omissions(field_count: int) -> None:
+    inspected = []
+
+    class CountedProperties(dict):
+        def __iter__(self):
+            for name in super().__iter__():
+                inspected.append(name)
+                assert len(inspected) <= 16, "peek must not materialize every property key"
+                yield name
+
+        def keys(self):
+            return KeysView(self)
+
+    properties = CountedProperties({f"field_{index}": {} for index in range(field_count)})
+    item = pending_elicitations.project_for_peek(
+        {"params": {"message": "Fill in the form", "requestedSchema": {"properties": properties}}}
+    )
+
+    assert item["fields"] == [f"field_{index}" for index in range(16)]
+    assert item.get("fields_omitted", 0) == field_count - 16
+    if field_count == 16:
+        assert "fields_omitted" not in item
+    assert len(properties) == field_count
+
+
+def test_project_for_peek_omits_long_or_invalid_field_identifiers() -> None:
+    complete_name = "n" * 120
+    properties = {"name": {}, complete_name: {}, complete_name + "tail": {}, "": {}, 7: {}}
+    event = {
+        "params": {"message": "Fill in the form", "requestedSchema": {"properties": properties}}
+    }
+
+    item = pending_elicitations.project_for_peek(event)
+
+    assert item["fields"] == ["name", complete_name, ""]
+    assert item["fields_omitted"] == 2
+    assert list(properties) == ["name", complete_name, complete_name + "tail", "", 7]
+
+
+@pytest.mark.parametrize("message", [None, {"nested": ["x" * 10000]}, ["text"]])
+def test_project_for_peek_omits_non_text_messages(message: Any) -> None:
+    item = pending_elicitations.project_for_peek({"params": {"message": message}})
+
+    assert item == {
+        "type": "pending_elicitation",
+        "elicitation_id": None,
+        "prompt": None,
+        **({"prompt_omitted": True} if message is not None else {}),
+    }
+
+
 @pytest.mark.parametrize(
     "params",
     [
@@ -515,6 +596,8 @@ def test_project_for_peek_form_mode_surfaces_prompt_and_fields() -> None:
         {"mode": "form", "message": "Confirm?", "requestedSchema": {"type": "object"}},
         # form mode with an empty properties dict.
         {"mode": "form", "message": "Confirm?", "requestedSchema": {"properties": {}}},
+        {"message": "Confirm?", "requestedSchema": []},
+        {"message": "Confirm?", "requestedSchema": {"properties": ["name"]}},
     ],
 )
 def test_project_for_peek_omits_fields_when_no_properties(params: dict[str, Any]) -> None:
@@ -580,7 +663,8 @@ def test_project_for_peek_says_what_is_asked(
     }
 
 
-def test_project_for_peek_tolerates_missing_params() -> None:
+@pytest.mark.parametrize("extra", [{}, {"params": []}])
+def test_project_for_peek_tolerates_missing_params(extra: dict[str, Any]) -> None:
     """
     An event with no ``params`` block projects to ``prompt=None`` and
     no ``fields``, without raising.
@@ -590,7 +674,7 @@ def test_project_for_peek_tolerates_missing_params() -> None:
     detail" rather than throwing and failing the whole peek.
     """
     item = pending_elicitations.project_for_peek(
-        {"type": "response.elicitation_request", "elicitation_id": "elicit_bare"}
+        {"type": "response.elicitation_request", "elicitation_id": "elicit_bare", **extra}
     )
     assert item == {
         "type": "pending_elicitation",
