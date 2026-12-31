@@ -1304,6 +1304,31 @@ class HostStore:
         # Two point lookups, one per key: the primary key for host_id and the
         # (user_id, name) unique key. One WHERE that ORs the keys can seek only
         # the workspace prefix, so MySQL reads every host row in the workspace.
+        if bounded_store_reads_enabled():
+            with self._session("select_host_identity_taken") as session:
+                if (
+                    session.scalar(
+                        select(SqlHost.host_id)
+                        .with_hint(SqlHost, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(in_workspace, SqlHost.host_id == host_id)
+                        .limit(1)
+                    )
+                    is not None
+                ):
+                    return True
+                return (
+                    session.scalar(
+                        select(SqlHost.host_id)
+                        .with_hint(
+                            SqlHost,
+                            "FORCE INDEX (uq_hosts_workspace_user_id_name)",
+                            dialect_name="mysql",
+                        )
+                        .where(in_workspace, SqlHost.user_id == user_id, SqlHost.name == name)
+                        .limit(1)
+                    )
+                    is not None
+                )
         with self._session("select_host_identity_taken") as session:
             return bool(
                 session.scalar(
