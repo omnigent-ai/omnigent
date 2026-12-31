@@ -49,7 +49,7 @@ from omnigent.factory.memory_layout import (
 if TYPE_CHECKING:
     from omnigent.entities import Project
     from omnigent.factory.identity_store import ProjectIdentity
-    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.runtime import FactoryRuntime, RoleMemoryGuidance
 
 _logger = logging.getLogger(__name__)
 MAX_PATH_BYTES = 512
@@ -115,13 +115,15 @@ def working_state_guidance(
 
 def role_memory_guidance(
     runtime: FactoryRuntime, project: Project, identity: ProjectIdentity
-) -> str | None:
+) -> RoleMemoryGuidance:
     """A role's checkpoint, then the project's shared memory index, read once per refresh pass.
 
     The index page is read first, and the checkpoint comes from it when it's there. Later
     sessions in a pass reuse only the index, so they read their checkpoint by its key.
     A failed read is logged and leaves out only its own block.
     """
+    from omnigent.factory.runtime import RoleMemoryGuidance
+
     listed: dict[str, Doc] = {}
     index = read_once_per_pass(
         ("project_memory_index", project.id),
@@ -137,7 +139,7 @@ def role_memory_guidance(
             type(error).__name__,
         )
         state = None
-    return "\n\n".join(block for block in (state, index) if block) or None
+    return RoleMemoryGuidance(state, index)
 
 
 def _memory_index_or_none(

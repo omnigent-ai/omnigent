@@ -10,14 +10,17 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import click
 import httpx
+import psutil
 import pytest
 
 import omnigent
@@ -1137,6 +1140,220 @@ def test_spawn_local_server_preserves_runtime_and_workspace(
     assert Path(observed["data"]) == local_server._local_data_dir()
 
 
+def test_stop_local_omnigent_server_reports_a_terminated_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stop reports ``True`` only when it terminated a live recorded server."""
+    pid_file = tmp_path / "local_server.pid"
+    pid_file.write_text("4242\n6767\n")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
+    monkeypatch.setattr(local_server, "_pid_is_local_server", lambda pid, port: pid == 4242)
+    terminated: list[int] = []
+    monkeypatch.setattr(local_server, "_terminate_pid", lambda pid: terminated.append(pid) or True)
+
+    assert local_server.stop_local_omnigent_server() is True
+    assert terminated == [4242]
+    assert not pid_file.exists()
+
+
+def test_stop_local_omnigent_server_false_when_the_process_outlives_sigkill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An attempted stop is not a stop: an unconfirmed exit reports ``False``."""
+    pid_file = tmp_path / "local_server.pid"
+    pid_file.write_text("4242\n6767\n")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
+    monkeypatch.setattr(local_server, "_pid_is_local_server", lambda pid, port: True)
+    monkeypatch.setattr(local_server, "_terminate_pid", lambda pid: False)
+
+    assert local_server.stop_local_omnigent_server() is False
+    assert pid_file.exists(), "a live server's record must survive a failed stop"
+
+
+@pytest.mark.parametrize(
+    ("alive_sequence", "expected"),
+    [([False], True), ([True, True, False], True), ([True] * 400, False)],
+)
+def test_terminate_pid_reports_a_confirmed_exit(
+    monkeypatch: pytest.MonkeyPatch, alive_sequence: list[bool], expected: bool
+) -> None:
+    """``_terminate_pid`` is ``True`` only once the process is observed gone."""
+    answers = iter(alive_sequence)
+    monkeypatch.setattr(local_server, "_pid_alive", lambda pid: next(answers, alive_sequence[-1]))
+    monkeypatch.setattr(local_server.os, "kill", lambda pid, sig: None)
+    monkeypatch.setattr(local_server.time, "sleep", lambda _s: None)
+    clock = iter(float(t) for t in range(100_000))
+    monkeypatch.setattr(local_server.time, "monotonic", lambda: next(clock))
+
+    assert local_server._terminate_pid(4242) is expected
+
+
+def test_stop_local_omnigent_server_leaves_a_recycled_pid_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recorded pid that no longer names the server is not signalled; only its record goes."""
+    pid_file = tmp_path / "local_server.pid"
+    pid_file.write_text("4242\n6767\n")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
+    monkeypatch.setattr(local_server, "_pid_is_local_server", lambda pid, port: False)
+    monkeypatch.setattr(
+        local_server, "_terminate_pid", lambda pid: pytest.fail(f"signalled recycled pid {pid}")
+    )
+
+    assert local_server.stop_local_omnigent_server() is False
+    assert not pid_file.exists()
+
+
+def test_stop_local_omnigent_server_drops_a_pid_another_user_owns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unreadable recycled pid that refuses SIGTERM loses its record, uncounted and unwaited."""
+    pid_file = tmp_path / "local_server.pid"
+    pid_file.write_text("4242\n6767\n")
+    sig_file = tmp_path / "local_server.sig"
+    sig_file.write_text("sig\n")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_SIG_PATH", sig_file)
+
+    class _OtherUsersProcess:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def status(self) -> str:
+            raise psutil.AccessDenied(self.pid)
+
+        def cmdline(self) -> list[str]:
+            raise psutil.AccessDenied(self.pid)
+
+    monkeypatch.setattr(
+        local_server,
+        "psutil",
+        SimpleNamespace(
+            Process=_OtherUsersProcess,
+            AccessDenied=psutil.AccessDenied,
+            NoSuchProcess=psutil.NoSuchProcess,
+            Error=psutil.Error,
+            STATUS_ZOMBIE=psutil.STATUS_ZOMBIE,
+        ),
+    )
+    signals: list[tuple[int, int]] = []
+
+    def _refuse(pid: int, sig: int) -> None:
+        signals.append((pid, sig))
+        raise PermissionError("Operation not permitted")
+
+    monkeypatch.setattr(local_server.os, "kill", _refuse)
+    monkeypatch.setattr(
+        local_server.time, "sleep", lambda _s: pytest.fail("waited on a pid it cannot signal")
+    )
+
+    assert local_server.stop_local_omnigent_server() is False
+    assert signals == [(4242, signal.SIGTERM)]
+    assert not pid_file.exists()
+    assert not sig_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("pair_outcome", "supervisor_alive", "expected"),
+    [(True, False, True), (True, True, False), ("managed-survivors", False, False)],
+)
+def test_stop_local_omnigent_server_reports_a_pair_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pair_outcome: object,
+    supervisor_alive: bool,
+    expected: bool,
+) -> None:
+    """A pair stop counts once the supervisor is gone and no recorded process survived."""
+    from omnigent.planes import supervisor
+
+    pid_file = tmp_path / "local_server.pid"
+    pid_file.write_text("4242\n6767\n")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
+    monkeypatch.setattr(local_server, "_pid_is_local_server", lambda pid, port: True)
+    monkeypatch.setattr(local_server, "_pid_alive", lambda pid: supervisor_alive)
+    monkeypatch.setattr(
+        local_server, "_terminate_pid", lambda pid: pytest.fail("the pair stop owns the signals")
+    )
+
+    def _stop_pair(root: Path, pid: int, *, managed_signature: str | None) -> bool:
+        if pair_outcome == "managed-survivors":
+            survivors = supervisor.PairSurvivors([4243])
+            survivors.managed_pair = True
+            raise survivors
+        return bool(pair_outcome)
+
+    monkeypatch.setattr(supervisor, "stop_recorded_pair", _stop_pair)
+
+    assert local_server.stop_local_omnigent_server() is expected
+    assert not pid_file.exists()
+
+
+def test_stop_local_omnigent_server_false_without_a_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", tmp_path / "absent.pid")
+
+    assert local_server.stop_local_omnigent_server() is False
+
+
+@pytest.mark.parametrize(
+    ("alive", "cmdline", "expected"),
+    [
+        (False, ["python", "-m", "omnigent.cli", "server"], False),
+        (True, ["python", "-m", "omnigent.cli", "server"], True),
+        (
+            True,
+            [
+                "python",
+                "-P",
+                "-m",
+                "omnigent.cli",
+                "server",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "6767",
+            ],
+            True,
+        ),
+        (True, ["python", "-m", "omnigent.cli", "server", "--port=6767"], True),
+        (True, ["python", "-m", "omnigent.cli", "server", "--port", "8123"], False),
+        (True, ["python", "-m", "omnigent.cli", "host", "status"], False),
+        (True, ["/venv/bin/python", "/home/u/.local/bin/omni", "server", "--background"], True),
+        (True, ["/venv/bin/python", "/home/u/.local/bin/omnigent", "server"], True),
+        (True, ["/c/Users/u/Scripts/omni.exe", "server"], True),
+        (True, ["sshd: user@pts/0"], False),
+        (True, ["less", "omni-notes.txt"], False),
+        (True, ["tail", "-f", "/home/u/.omnigent/logs/server.log"], False),
+        (True, [], False),
+        (True, psutil.AccessDenied(4242), True),
+        (True, psutil.NoSuchProcess(4242), False),
+    ],
+)
+def test_pid_is_local_server_requires_a_server_launch_on_the_recorded_port(
+    monkeypatch: pytest.MonkeyPatch, alive: bool, cmdline: object, expected: bool
+) -> None:
+    monkeypatch.setattr(local_server, "_pid_alive", lambda pid: alive)
+
+    class _Proc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def cmdline(self) -> list[str]:
+            if isinstance(cmdline, Exception):
+                raise cmdline
+            return list(cmdline)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(
+        local_server,
+        "psutil",
+        SimpleNamespace(Process=_Proc, NoSuchProcess=psutil.NoSuchProcess, Error=psutil.Error),
+    )
+
+    assert local_server._pid_is_local_server(4242, 6767) is expected
+
+
 @pytest.mark.posix_only
 @pytest.mark.parametrize("operation", ["stop", "stop-without-budget", "recover"])
 def test_legacy_pair_refusal_preserves_live_records_without_signalling(
@@ -1180,6 +1397,41 @@ def test_legacy_pair_refusal_preserves_live_records_without_signalling(
     assert (tmp_path / "local_server.pid").exists()
 
 
+@pytest.mark.parametrize(
+    ("record_kind", "supervisor_running", "process_running"),
+    [
+        ("live", True, True),
+        ("unsigned", False, False),
+        ("reused-pid", False, False),
+        ("surviving-child", False, True),
+        ("absent", False, False),
+    ],
+)
+def test_local_pair_liveness_requires_a_signed_record_with_live_identities(
+    tmp_path: Path, record_kind: str, supervisor_running: bool, process_running: bool
+) -> None:
+    from omnigent.planes.supervisor import (
+        _identity,
+        local_pair_has_live_process,
+        local_pair_is_running,
+    )
+
+    parent = _identity(os.getpid())
+    children = []
+    if record_kind in ("reused-pid", "surviving-child"):
+        parent["started"] -= 1
+    if record_kind == "surviving-child":
+        children.append(_identity(os.getpid()))
+    record = {"parent": parent, "children": children, "local_signature": "sig"}
+    if record_kind == "unsigned":
+        del record["local_signature"]
+    if record_kind != "absent":
+        (tmp_path / "plane-pair.json").write_text(json.dumps(record))
+
+    assert local_pair_is_running(tmp_path) is supervisor_running
+    assert local_pair_has_live_process(tmp_path) is process_running
+
+
 @pytest.mark.posix_only
 @pytest.mark.parametrize(
     "record_kind",
@@ -1219,6 +1471,10 @@ def test_managed_stop_respects_recorded_pair_identities(
         ("_LOCAL_SERVER_LOG_REF_PATH", "local_server.logpath"),
     ):
         monkeypatch.setattr(local_server, attr, tmp_path / name)
+    # The stand-ins are not server launches; the command-line guard has its own tests.
+    monkeypatch.setattr(
+        local_server, "_pid_is_local_server", lambda pid, port: local_server._pid_alive(pid)
+    )
     processes = []
 
     def launch(ignore_term=False, drain_s=0):
@@ -1432,6 +1688,7 @@ def test_stop_local_omnigent_server_waits_for_process_exit(
         return alive_calls <= 2
 
     monkeypatch.setattr(local_server, "_pid_alive", _fake_pid_alive)
+    monkeypatch.setattr(local_server, "_pid_is_local_server", lambda pid, port: True)
     # Eliminate real sleeps — the poll interval is irrelevant in the test.
     monkeypatch.setattr(local_server.time, "sleep", lambda _s: None)
 
@@ -1490,6 +1747,7 @@ def test_stop_local_omnigent_server_escalates_to_sigkill(
         return signal_mod.SIGKILL not in kill_signals
 
     monkeypatch.setattr(local_server, "_pid_alive", _fake_pid_alive)
+    monkeypatch.setattr(local_server, "_pid_is_local_server", lambda pid, port: True)
 
     # Fast-forward time so the grace period expires immediately.
     clock = [0.0]
@@ -1873,13 +2131,26 @@ def test_stop_untracked_local_server_kills_orphan_on_default_port(
     monkeypatch.setattr(local_server, "_pid_alive", lambda pid: True)
     monkeypatch.setattr(local_server, "_process_uses_local_data_dir", lambda pid: True)
     terminated: list[int] = []
-    monkeypatch.setattr(local_server, "_terminate_pid", terminated.append)
+    monkeypatch.setattr(local_server, "_terminate_pid", lambda pid: terminated.append(pid) or True)
 
     result = local_server.stop_untracked_local_server(port=8000)
 
     # The first lsof PID is the listener; it must actually be terminated.
     assert result == 93359
     assert terminated == [93359]
+
+
+def test_stop_untracked_local_server_none_when_the_orphan_outlives_sigkill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An orphan that will not die is not reported as stopped."""
+    monkeypatch.setattr(local_server, "_local_server_health_ok", lambda url: True)
+    monkeypatch.setattr(local_server, "_pid_listening_on_port", lambda port: 93359)
+    monkeypatch.setattr(local_server, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(local_server, "_process_uses_local_data_dir", lambda pid: True)
+    monkeypatch.setattr(local_server, "_terminate_pid", lambda pid: False)
+
+    assert local_server.stop_untracked_local_server() is None
 
 
 def test_stop_untracked_local_server_preserves_other_runtime(
