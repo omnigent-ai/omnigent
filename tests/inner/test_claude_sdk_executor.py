@@ -9228,10 +9228,11 @@ _STOPPED = "SDK MCP server 'omnigent' stopped: its run() returned"
     [
         ("mcp__omnigent__sys_os_shell", f"MCP error -32603: {_STOPPED}", True),
         ("mcp__omnigent__sys_os_shell", [{"type": "text", "text": _STOPPED}], True),
-        # Another tool's output quoting the text says nothing about Omnigent's server.
+        # Output quoting the text, from another tool or an Omnigent tool, is not the SDK's error.
         ("Bash", f"grep: {_STOPPED}", False),
+        ("mcp__omnigent__sys_os_shell", json.dumps({"stdout": _STOPPED, "exit_code": 1}), False),
     ],
-    ids=["text", "blocks", "other-tool"],
+    ids=["text", "blocks", "other-tool", "quoted-by-omnigent-tool"],
 )
 async def test_stopped_omnigent_mcp_server_rebuilds_client_next_turn(
     tool_name, content, rebuilt

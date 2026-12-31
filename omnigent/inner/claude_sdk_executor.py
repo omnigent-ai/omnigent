@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import sys
@@ -1498,20 +1499,23 @@ def _inventory_mcp_server_name(live_name: str) -> str:
 # Omnigent's own tool server, which the /mcp panel does not list.
 _OMNIGENT_MCP_SERVER_NAME = "omnigent"
 
-# What the SDK answers every call once the server's session has ended under the CLI.
-_OMNIGENT_MCP_STOPPED_TEXT = f"SDK MCP server {_OMNIGENT_MCP_SERVER_NAME!r} stopped"
+# The SDK's error for every call once the server's session has ended under the CLI, which
+# may prefix its JSON-RPC code. Omnigent's own tool results are JSON, so they never match.
+_OMNIGENT_MCP_STOPPED = re.compile(
+    rf"(?:MCP error -?\d+: )?SDK MCP server {re.escape(repr(_OMNIGENT_MCP_SERVER_NAME))} stopped: "
+)
 
 
 def _reports_omnigent_mcp_stopped(content: object) -> bool:
-    """Whether a tool result's content says Omnigent's SDK MCP server has stopped."""
+    """Whether a tool result is the SDK's error for a stopped Omnigent MCP server."""
     if isinstance(content, str):
-        return _OMNIGENT_MCP_STOPPED_TEXT in content
+        return _OMNIGENT_MCP_STOPPED.match(content.lstrip()) is not None
     if not isinstance(content, list):
         return False
     return any(
         isinstance(block, Mapping)
         and isinstance(text := block.get("text"), str)
-        and _OMNIGENT_MCP_STOPPED_TEXT in text
+        and _OMNIGENT_MCP_STOPPED.match(text.lstrip()) is not None
         for block in content
     )
 
