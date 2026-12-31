@@ -947,7 +947,9 @@ async def test_system_prompt_must_be_text_within_limit(
 
     assert refused_create.status_code == 400
     assert refused_patch.status_code == 400
-    assert (await project_client.get(f"/v1/projects/{created['id']}")).json()["config"] == {}
+    assert (await project_client.get(f"/v1/projects/{created['id']}")).json()["config"] == created[
+        "config"
+    ]
 
 
 async def test_an_agent_cannot_create_or_change_a_system_prompt(
@@ -992,4 +994,4 @@ async def test_null_system_prompt_is_unset(project_client: httpx.AsyncClient) ->
     )
 
     assert created.status_code == 200
-    assert created.json()["config"] == {PROJECT_SYSTEM_PROMPT_KEY: None}
+    assert created.json()["config"] == {PROJECT_SYSTEM_PROMPT_KEY: None, "color": "omni"}
