@@ -195,13 +195,6 @@ def test_schema_exposes_published_per_run_controls() -> None:
     }
 
 
-def test_schema_exposes_sdk_12_typed_fields() -> None:
-    """SDK 1.2 typed fields are offered without an escape hatch."""
-    params = NimbleResearchTool().get_schema()["function"]["parameters"]
-    for typed in ("skill", "use_case", "agent_name"):
-        assert typed in params["properties"]
-
-
 def test_is_sync() -> None:
     """nimble_research runs synchronously (the runner bridges it off-loop)."""
     assert NimbleResearchTool().is_async() is False

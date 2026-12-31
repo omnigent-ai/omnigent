@@ -10,11 +10,16 @@ def issue_source_id(issue: dict[str, Any]) -> str:
     return str(issue["fields"]["project"]["id"])
 
 
+def browse_url(browse_base_url: str, key: str) -> str:
+    """The browse page of the issue *key* on the Jira site *browse_base_url*."""
+    return f"{browse_base_url.rstrip('/')}/browse/{key}"
+
+
 def issue_item(issue: dict[str, Any], *, browse_base_url: str) -> Item:
     fields = issue["fields"]
     return Item(
         title=fields["summary"],
-        url=f"{browse_base_url.rstrip('/')}/browse/{issue['key']}",
+        url=browse_url(browse_base_url, issue["key"]),
         attributes={
             "label": tuple(fields.get("labels", [])),
             "assignee_id": (str(fields["assignee"]["accountId"]),)

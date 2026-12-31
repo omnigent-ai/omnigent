@@ -11,7 +11,12 @@ from omnigent.factory.project_settings import (
     factory_settings,
     home_space_id_or_none,
 )
-from omnigent.stores.conversation_store import ConversationStore
+from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    ConversationStore,
+)
 from omnigent.stores.space_store import NotFound, SpaceStore
 
 # Written only by the server when a shared project's Lead creates its Home candidate.
@@ -38,6 +43,19 @@ class HomeSpaceReads:
         if project_id not in self.projects:
             self.projects[project_id] = load(project_id)
         return self.projects[project_id]
+
+
+def is_factory_lead_session(source: Conversation | None) -> bool:
+    """Whether *source* is a project's top-level Factory Lead session."""
+    return (
+        source is not None
+        and source.project_id is not None
+        and source.parent_conversation_id is None
+        and not source.side_chat_parent_id
+        and source.labels.get(SIDE_CHAT_LABEL_KEY) != "1"
+        and not source.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
+        and source.labels.get(PROJECT_IDENTITY_LABEL_KEY) == LEAD_IDENTITY_UUID
+    )
 
 
 def home_space_configuration(project: Project, identity_id: str | None) -> tuple[str | None, bool]:

@@ -1,7 +1,7 @@
 """Owner-authorized orchestration with same-project Factory peer messaging."""
 
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import Request
 
@@ -24,7 +24,6 @@ from omnigent.server.auth import (
 from omnigent.server.feature_flags import Feature
 from omnigent.server.permissions import project_shares_input
 from omnigent.server.schemas import SessionStartupInput
-from omnigent.server.sharing_settings import peer_session_messaging_enabled
 from omnigent.stores.conversation_store import (
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
@@ -36,6 +35,9 @@ from omnigent.tools.builtins.session_message import (
     SESSION_MESSAGE_MAX_CHARS,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
+
+if TYPE_CHECKING:
+    from omnigent.factory.session_messaging import ForwardingDestination, ResolvedForwards
 
 
 def _shared_with_editors(
@@ -331,9 +333,7 @@ def require_orchestration_source(
     """
     if not request.app.state.feature_flags.enabled(Feature.SESSION_ORCHESTRATION):
         raise OmnigentError("Session orchestration is disabled", code=ErrorCode.FORBIDDEN)
-    if target_id is not None and not peer_session_messaging_enabled(
-        request.app.state.feature_flags
-    ):
+    if target_id is not None and not request.app.state.peer_session_messaging():
         raise OmnigentError("Messaging other sessions is disabled", code=ErrorCode.FORBIDDEN)
     if not user_id or permissions is None:
         raise OmnigentError("Session orchestration requires ownership", code=ErrorCode.FORBIDDEN)
@@ -414,12 +414,14 @@ def require_orchestration_source(
 
         if source.labels.get(MANAGER_TARGET_LABEL) and not manager_alias:
             raise OmnigentError(
-                "Associated Slack managers must message lead or orchestrator",
+                "Associated connection watchers must message lead or orchestrator",
                 code=ErrorCode.FORBIDDEN,
             )
         # Resolve the manager's live router before checking a stale destination,
         # so a stopped router produces the dedicated, retryable refusal.
-        peer_message_context(request.app.state, source, target_id)
+        peer_message_context(
+            request.app.state, source, target_id, resolved=resolved_forwards(request)
+        )
         target = destination_root()
         if source.id == normalize_uuid(target_id):
             raise OmnigentError("Choose another session", code=ErrorCode.INVALID_INPUT)
@@ -432,10 +434,11 @@ def require_orchestration_source(
     return source
 
 
-def orchestration_message(
-    source_id: str, message: object, *, context: str | None = None
-) -> SessionStartupInput:
-    """Build a text-only task with a display label, not proof of message origin."""
+def session_message_text(message: object) -> str:
+    """A session message's text, refused unless it has 1 to the limit's characters.
+
+    Checked before anything reads or rebuilds the message.
+    """
     if (
         not isinstance(message, str)
         or not message.strip()
@@ -445,6 +448,19 @@ def orchestration_message(
             f"Provide a message of 1–{SESSION_MESSAGE_MAX_CHARS} characters",
             code=ErrorCode.INVALID_INPUT,
         )
+    return message
+
+
+def session_message_from(source_id: str, text: str) -> str:
+    """A session message's text as its recipient reads it, after a display label."""
+    return f"[Message from session {source_id}]\n{text}"
+
+
+def orchestration_message(
+    source_id: str, message: object, *, context: str | None = None
+) -> SessionStartupInput:
+    """Build a text-only task with a display label, not proof of message origin."""
+    message = session_message_text(message)
     if context is not None:
         from omnigent.factory.session_messaging import forwarded_message
 
@@ -453,22 +469,29 @@ def orchestration_message(
         type="message",
         data={
             "role": "user",
-            "content": [
-                {"type": "input_text", "text": f"[Message from session {source_id}]\n{message}"}
-            ],
+            "content": [{"type": "input_text", "text": session_message_from(source_id, message)}],
         },
     )
 
 
 def peer_message_context(
-    state: Any, source: Conversation, target_id: str, *, input_available: bool = True
-) -> str | None:
-    """Apply the associated manager's restriction after ordinary source verification."""
+    state: Any,
+    source: Conversation,
+    target_id: str,
+    *,
+    input_available: bool = True,
+    message: object = None,
+    resolved: "ResolvedForwards | None" = None,
+) -> "ForwardingDestination | None":
+    """Apply the associated manager's restriction after ordinary source verification.
+
+    :param resolved: The request's resolved rule forwards, which its later checks reuse.
+    """
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL, forwarding_context
 
     if source.labels.get(MANAGER_TARGET_LABEL) and (
         not state.feature_flags.enabled(Feature.SESSION_ORCHESTRATION)
-        or not peer_session_messaging_enabled(state.feature_flags)
+        or not state.peer_session_messaging()
     ):
         raise OmnigentError("Messaging other sessions is disabled", code=ErrorCode.FORBIDDEN)
 
@@ -478,7 +501,17 @@ def peer_message_context(
         source,
         target_id,
         input_available=input_available,
+        message=message,
+        resolved=resolved,
     )
+
+
+def resolved_forwards(request: Request) -> "ResolvedForwards":
+    """The rule forwards one request resolved, so its later checks don't resolve them again."""
+    resolved = getattr(request.state, "resolved_forwards", None)
+    if resolved is None:
+        resolved = request.state.resolved_forwards = {}
+    return resolved
 
 
 def resolve_manager_router_alias(
@@ -490,12 +523,15 @@ def resolve_manager_router_alias(
     """Resolve the messaging alias only for a verified, associated private manager."""
     from omnigent.factory.session_messaging import forwarding_destination
 
-    if not peer_session_messaging_enabled(request.app.state.feature_flags):
+    if not request.app.state.peer_session_messaging():
         raise OmnigentError("Messaging other sessions is disabled", code=ErrorCode.FORBIDDEN)
     source = require_orchestration_source(request, user_id, conversations, permissions)
     state = request.app.state
     destination = forwarding_destination(
-        getattr(state, "factory", None), getattr(state, "scheduled_task_store", None), source
+        getattr(state, "factory", None),
+        getattr(state, "scheduled_task_store", None),
+        source,
+        resolved=resolved_forwards(request),
     )
     if destination is None:
         raise OmnigentError(INVALID_SESSION_MESSAGE_TARGET, code=ErrorCode.INVALID_INPUT)
