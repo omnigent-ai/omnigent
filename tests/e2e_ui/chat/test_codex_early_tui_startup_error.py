@@ -465,10 +465,8 @@ def test_codex_startup_the_runner_cannot_check_fails_with_host_cause(
 
     _send(page, "Run a harmless command and report the result.")
     deadline = time.monotonic() + _HEALTH_TIMEOUT_S
-    while (
-        _client.get(f"{base_url}/v1/sessions/{session_id}", timeout=10.0).json().get("status")
-        != "running"
-    ):
+    # Until this event the runner is still setting up the turn, which needs new threads.
+    while "native_input_execution_started" not in runner_log.read_text(errors="replace"):
         assert time.monotonic() < deadline, "the turn never started"
         time.sleep(0.2)
     refuse_runner_processes()
