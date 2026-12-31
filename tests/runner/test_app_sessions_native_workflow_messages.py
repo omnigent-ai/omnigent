@@ -1704,7 +1704,7 @@ async def test_cancelled_turn_publishes_idle_so_client_unsticks() -> None:
 class _FakeServerClient:
     """Fake server_client that returns paginated history items.
 
-    Items must have an ``"id"`` field. Supports ``after`` cursor
+    Items must have an ``"id"`` field. Supports ``order``, ``after`` cursor
     and ``limit`` params, returns ``has_more`` when more pages
     exist. Tracks GET calls for assertion.
     """
@@ -1737,16 +1737,17 @@ class _FakeServerClient:
 
         after = params.get("after")
         limit = int(params.get("limit", "100"))
+        items = self._items if params.get("order", "asc") == "asc" else self._items[::-1]
 
         # Find start index based on after cursor.
         start = 0
         if after:
-            for i, item in enumerate(self._items):
+            for i, item in enumerate(items):
                 if item.get("id") == after:
                     start = i + 1
                     break
-        page = self._items[start : start + limit]
-        has_more = (start + limit) < len(self._items)
+        page = items[start : start + limit]
+        has_more = (start + limit) < len(items)
 
         class _Resp:
             status_code = 200
@@ -1860,18 +1861,19 @@ async def test_history_load_prunes_to_latest_retained_compaction(
 
     assert loaded == expected
     assert last_server_item_id == {"history": "item_349"}
+    page_count = (349 - latest_compaction) // 100 + 1 if latest_compaction >= 0 else 4
     assert server_client.get_calls == [
         {
             "limit": "100",
-            "order": "asc",
-            **({"after": f"item_{100 * page_index - 1}"} if page_index else {}),
+            "order": "desc",
+            **({"after": f"item_{350 - 100 * page_index}"} if page_index else {}),
         }
-        for page_index in range(4)
+        for page_index in range(page_count)
     ]
 
 
 @pytest.mark.asyncio
-async def test_history_load_releases_compacted_pages_while_paginating() -> None:
+async def test_history_load_stops_reading_older_pages_at_compaction() -> None:
     class TrackedItem(dict[str, Any]):
         pass
 
@@ -1915,8 +1917,8 @@ async def test_history_load_releases_compacted_pages_while_paginating() -> None:
         history
     )
     assert last_server_item_id == {"history": "item_999"}
-    assert len(server_client.get_calls) == 10
-    assert len(seen_items) == 1000
+    assert len(server_client.get_calls) == 2
+    assert len(seen_items) == 200
     assert max(live_item_counts) <= 200
 
 
@@ -1928,7 +1930,7 @@ async def test_history_load_empty_preserves_existing_anchor() -> None:
 
     assert await helpers.load_history_as_input("history") == []
     assert last_server_item_id == {"history": "previous_anchor"}
-    assert server_client.get_calls == [{"limit": "100", "order": "asc"}]
+    assert server_client.get_calls == [{"limit": "100", "order": "desc"}]
 
 
 @pytest.mark.asyncio
@@ -1962,7 +1964,8 @@ async def test_history_load_http_failure_keeps_chronological_prefix(
             self, url: str, *, params: dict[str, str] | None = None, timeout: float = 10.0
         ) -> Any:
             assert params is not None
-            if len(self.get_calls) + 1 == failure_page:
+            page_number = 1 + sum(call["order"] == params["order"] for call in self.get_calls)
+            if page_number == failure_page:
                 self.get_calls.append(dict(params))
                 if failure == "connection":
                     raise httpx.ConnectError("history endpoint unavailable")
@@ -1972,7 +1975,8 @@ async def test_history_load_http_failure_keeps_chronological_prefix(
     server_client = FailingServerClient(history)
     last_server_item_id = {"history": "previous_anchor"}
     helpers = _build_history_helpers(server_client, last_server_item_id)
-    expected_count = (failure_page - 1) * 100
+    complete = compacted and failure_page == 3
+    expected_count = len(history) if complete else (failure_page - 1) * 100
     expected = helpers.convert_raw_items_to_input(
         [item for item in history[:expected_count] if item["id"] != "item_150"]
     )
@@ -1981,14 +1985,100 @@ async def test_history_load_http_failure_keeps_chronological_prefix(
     assert last_server_item_id == {
         "history": f"item_{expected_count - 1}" if expected_count else "previous_anchor"
     }
-    assert server_client.get_calls == [
+    # A retained compaction on page two makes a later failing page irrelevant.
+    page_count = min(failure_page, 2) if compacted else failure_page
+    expected_calls = [
         {
             "limit": "100",
-            "order": "asc",
-            **({"after": f"item_{100 * page_index - 1}"} if page_index else {}),
+            "order": "desc",
+            **({"after": f"item_{250 - 100 * page_index}"} if page_index else {}),
         }
-        for page_index in range(failure_page)
+        for page_index in range(page_count)
     ]
+    if failure_page > 1 and not complete:
+        expected_calls.extend(
+            {
+                "limit": "100",
+                "order": "asc",
+                **({"after": f"item_{100 * page_index - 1}"} if page_index else {}),
+            }
+            for page_index in range(failure_page)
+        )
+    assert server_client.get_calls == expected_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [503, "connection"])
+@pytest.mark.parametrize("fallback_failure_page", [None, 1, 2])
+@pytest.mark.parametrize("previous_anchor", [None, "previous_anchor"])
+async def test_history_load_failed_suffix_falls_back_without_orphan_tool_output(
+    failure: int | str,
+    fallback_failure_page: int | None,
+    previous_anchor: str | None,
+) -> None:
+    history: list[dict[str, Any]] = [
+        {
+            "id": f"item_{index}",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": f"instruction {index}"}],
+        }
+        for index in range(150)
+    ]
+    history[49] = {
+        "id": "item_49",
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "lookup",
+        "arguments": "{}",
+    }
+    history[50] = {
+        "id": "item_50",
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": "result",
+    }
+
+    class FailingServerClient(_FakeServerClient):
+        async def get(
+            self, url: str, *, params: dict[str, str] | None = None, timeout: float = 10.0
+        ) -> Any:
+            assert params is not None
+            page_number = 1 + sum(call["order"] == params["order"] for call in self.get_calls)
+            failure_page = 2 if params["order"] == "desc" else fallback_failure_page
+            if page_number == failure_page:
+                self.get_calls.append(dict(params))
+                if failure == "connection":
+                    raise httpx.ConnectError("history endpoint unavailable")
+                return httpx.Response(cast(int, failure))
+            return await super().get(url, params=params, timeout=timeout)
+
+    server_client = FailingServerClient(history)
+    initial_anchor = {"history": previous_anchor} if previous_anchor is not None else {}
+    last_server_item_id = dict(initial_anchor)
+    helpers = _build_history_helpers(server_client, last_server_item_id)
+    loaded = await helpers.load_history_as_input("history")
+    expected_count = 150 if fallback_failure_page is None else (fallback_failure_page - 1) * 100
+
+    assert loaded == helpers.convert_raw_items_to_input(history[:expected_count])
+    if expected_count:
+        assert loaded[0]["id"] == "item_0"
+        assert [item["type"] for item in loaded[49:51]] == [
+            "function_call",
+            "function_call_output",
+        ]
+        assert loaded[49]["call_id"] == loaded[50]["call_id"] == "call_1"
+    expected_anchor = (
+        {"history": f"item_{expected_count - 1}"} if expected_count else initial_anchor
+    )
+    assert last_server_item_id == expected_anchor
+    expected_calls = [
+        {"limit": "100", "order": "desc"},
+        {"limit": "100", "order": "desc", "after": "item_50"},
+        {"limit": "100", "order": "asc"},
+        {"limit": "100", "order": "asc", "after": "item_99"},
+    ]
+    assert server_client.get_calls == expected_calls[: 3 if fallback_failure_page == 1 else 4]
 
 
 @pytest.mark.asyncio
@@ -2013,7 +2103,7 @@ async def test_history_load_invalid_json_is_not_retried(invalid_page: int) -> No
             await helpers.load_history_as_input("history")
 
     assert len(calls) == invalid_page
-    assert all(call["order"] == "asc" for call in calls)
+    assert all(call["order"] == "desc" for call in calls)
 
 
 def _build_recovery_app(
@@ -2267,7 +2357,7 @@ async def test_codex_native_message_does_not_reload_server_history(
     finally:
         runner_app_mod._session_histories_ref.pop(session_id, None)
 
-    history_page_reads = [call for call in server_client.get_calls if call.get("order") == "asc"]
+    history_page_reads = [call for call in server_client.get_calls if call.get("limit") == "100"]
     assert history_page_reads == [], (
         f"Codex-native message intake paged stored history: {history_page_reads}"
     )
@@ -2565,7 +2655,7 @@ async def test_history_load_paginates_beyond_100_items() -> None:
     # The server_client should have been called multiple times
     # (pagination). 2 pages for 150 items at limit=100.
     # get_calls[0] has no after cursor (first page).
-    # get_calls[1] has after=item_99 (second page).
+    # get_calls[1] has after=item_50 (second page, descending order).
     assert len(server_client.get_calls) >= 2, (
         f"Expected at least 2 GET calls (pagination), "
         f"got {len(server_client.get_calls)}. "

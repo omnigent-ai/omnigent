@@ -1311,7 +1311,10 @@ class _HistoryFileServerClient(_FakeFileServerClient):
             raise httpx.ConnectError("file resource endpoint unreachable")
         response = await super().get(url, **kwargs)
         if url.endswith("/items"):
-            response.json = lambda: self._items_payload
+            items = self._items_payload["data"]
+            if kwargs.get("params", {}).get("order") == "desc":
+                items = items[::-1]
+            response.json = lambda: {**self._items_payload, "data": items}
         return response
 
 

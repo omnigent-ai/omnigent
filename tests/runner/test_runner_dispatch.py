@@ -972,9 +972,9 @@ async def test_runner_reloads_full_history_on_cold_cache_after_restart() -> None
                             "role": "user",
                             "content": [{"type": "input_text", "text": new_user}],
                         },
-                    ],
-                    "first_id": "item_1",
-                    "last_id": "item_3",
+                    ][::-1],
+                    "first_id": "item_3",
+                    "last_id": "item_1",
                     "has_more": False,
                 },
             )
@@ -1110,9 +1110,9 @@ async def test_runner_cold_cache_appends_message_when_store_lacks_it() -> None:
                         },
                         # No item for ``new_user`` — the forward did not
                         # persist it before reaching the runner.
-                    ],
-                    "first_id": "item_1",
-                    "last_id": "item_2",
+                    ][::-1],
+                    "first_id": "item_2",
+                    "last_id": "item_1",
                     "has_more": False,
                 },
             )
@@ -1383,9 +1383,9 @@ async def test_runner_cold_cache_uses_resolved_message_not_stored_file_id() -> N
                                 {"type": "input_text", "text": prompt_text},
                             ],
                         },
-                    ],
-                    "first_id": "item_1",
-                    "last_id": "item_3",
+                    ][::-1],
+                    "first_id": "item_3",
+                    "last_id": "item_1",
                     "has_more": False,
                 },
             )
@@ -1802,8 +1802,8 @@ async def test_runner_post_refuses_message_when_history_load_lacks_credentials(
         "content": [{"type": "output_text", "text": "second"}],
     }
     history_pages = {
-        None: {"data": [first_item], "has_more": True},
-        "item_1": {"data": [second_item], "has_more": False},
+        None: {"data": [second_item], "has_more": True},
+        "item_2": {"data": [first_item], "has_more": False},
     }
 
     def _host_credential_service() -> str:
@@ -1859,7 +1859,7 @@ async def test_runner_post_refuses_message_when_history_load_lacks_credentials(
             f"{pinned_runner_log}"
         ),
     }
-    assert history_cursors == [None, None, "item_1"]
+    assert history_cursors == [None, None, "item_2"]
     assert retried.json()["error"] == "spec_resolver_failed"
     assert [item["id"] for item in cached] == ["item_1", "item_2", None]
 

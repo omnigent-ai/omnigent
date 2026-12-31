@@ -119,27 +119,22 @@ def build_session_history(
     ) -> list[_JsonObject]:
         all_items: list[_JsonObject] = []
         after_cursor: str | None = None
+        order = "desc"
+        previous_anchor = _last_server_item_id.get(session_id)
         while True:
             params: dict[str, str] = {
                 "limit": "100",
-                "order": "asc",
+                "order": order,
             }
             if after_cursor is not None:
                 params["after"] = after_cursor
+            resp: httpx.Response | None
             try:
                 resp = await server_client.get(
                     f"/v1/sessions/{session_id}/items",
                     params=params,
                     timeout=10.0,
                 )
-                if resp.status_code != 200:
-                    _logger.warning(
-                        "History load returned %d for session=%s",
-                        resp.status_code,
-                        session_id,
-                        extra={"session_id": session_id},
-                    )
-                    break
             except httpx.HTTPError:
                 _logger.warning(
                     "History load failed for session=%s",
@@ -147,28 +142,61 @@ def build_session_history(
                     exc_info=True,
                     extra={"session_id": session_id},
                 )
+                resp = None
+            if resp is None or resp.status_code != 200:
+                if resp is not None:
+                    _logger.warning(
+                        "History load returned %d for session=%s",
+                        resp.status_code,
+                        session_id,
+                        extra={"session_id": session_id},
+                    )
+                if order == "desc" and all_items:
+                    # A partial suffix can start with tool output whose call is missing.
+                    # Fall back once to the original chronological-prefix behavior.
+                    order = "asc"
+                    all_items.clear()
+                    after_cursor = None
+                    if previous_anchor is None:
+                        _last_server_item_id.pop(session_id, None)
+                    else:
+                        _last_server_item_id[session_id] = previous_anchor
+                    continue
                 break
             page = resp.json()
             page_items = page.get("data", [])
             if not page_items:
                 break
+            if order == "desc" and not all_items:
+                newest_id = page_items[0].get("id")
+                if newest_id:
+                    _last_server_item_id[session_id] = newest_id
             compaction_idx: int | None = None
             for index, item in enumerate(page_items):
                 if item.get("type") == "compaction" and (
                     drop_item_id is None or item.get("id") != drop_item_id
                 ):
                     compaction_idx = index
+                    if order == "desc":
+                        break
             if compaction_idx is not None:
-                all_items.clear()
-                page_items = page_items[compaction_idx:]
+                if order == "desc":
+                    page_items = page_items[: compaction_idx + 1]
+                else:
+                    all_items.clear()
+                    page_items = page_items[compaction_idx:]
             all_items.extend(page_items)
-            last_id = page_items[-1].get("id")
-            if last_id:
-                _last_server_item_id[session_id] = last_id
-            if not page.get("has_more", False):
+            if order == "asc":
+                last_id = page_items[-1].get("id")
+                if last_id:
+                    _last_server_item_id[session_id] = last_id
+            if (order == "desc" and compaction_idx is not None) or not page.get("has_more", False):
                 break
-            after_cursor = last_id
+            # "after" follows the requested sort order.
+            after_cursor = page_items[-1].get("id")
 
+        if order == "desc":
+            all_items.reverse()
         if drop_item_id is not None:
             all_items = [it for it in all_items if it.get("id") != drop_item_id]
 
