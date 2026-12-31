@@ -1527,3 +1527,242 @@ def test_apply_order_deduplicates_and_appends_unranked_projects() -> None:
     assert apply_project_order(
         ["b", "c", "a"], ["a", "deleted", "a"], project_id=str, project_name=str
     ) == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("user_id", ["alice@example.com", None])
+@pytest.mark.parametrize("count", [0, 1, 199, 200, 201, 450])
+def test_save_order_batch_and_reset_parity(
+    store: SqlAlchemyProjectStore, user_id: str | None, count: int
+) -> None:
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    ids = sorted((_uid(f"order-{i}") for i in range(count)), reverse=True)
+    if ids:
+        with store._engine.begin() as connection:
+            connection.execute(
+                sa.insert(SqlProject),
+                [{"id": pid, "name": pid, "user_id": user_id, "created_at": 0} for pid in ids],
+            )
+
+    for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+        with serving_features(features):
+            # Start each save in alphabetical mode so a skipped write cannot pass.
+            assert store.get_order(user_id=user_id) is None
+            with _bound_project_ids(store) as batches:
+                saved = store.save_order(ids.copy(), user_id=user_id)
+            size = 200 if features else project_store_module._ID_BATCH_SIZE
+            assert batches == [set(ids[i : i + size]) for i in range(0, count, size)]
+            assert saved == {"sort_mode": "manual", "ordered_project_ids": ids}
+            assert store.get_order_preference(user_id=user_id) == saved
+            assert store.get_order(user_id=user_id) == ids
+
+            with _project_reads(store) as reads:
+                reset = store.save_order(None, user_id=user_id)
+            assert reads == []
+            assert reset == {"sort_mode": "alphabetical", "ordered_project_ids": ids}
+            assert store.get_order_preference(user_id=user_id) == reset
+            assert store.get_order(user_id=user_id) is None
+
+
+@pytest.mark.parametrize("user_id", ["alice@example.com", None])
+def test_save_order_invalid_second_batch_preserves_preference(
+    store: SqlAlchemyProjectStore, user_id: str | None
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    ids = [_uid(f"valid-{i}") for i in range(200)]
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlProject),
+            [{"id": pid, "name": pid, "user_id": user_id, "created_at": 0} for pid in ids],
+        )
+    foreign = store.create(_uid("foreign"), "Foreign", "bob@example.com")
+    with workspace_scope(current_workspace_id() + 1):
+        elsewhere = store.create(_uid("elsewhere"), "Elsewhere", user_id)
+
+    invalid = [foreign.id, elsewhere.id, _uid("missing"), ids[0], "f" * 31 + "g"]
+    if user_id is not None:
+        # Equality with a NULL owner produces SQL NULL, not a boolean false.
+        invalid.append(store.create(_uid("local"), "Local", None).id)
+    previous = store.save_order([ids[1], ids[0]], user_id=user_id)
+    for last_id in invalid:
+        for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+            with serving_features(features), pytest.raises(OmnigentError) as error:
+                store.save_order([*ids, last_id], user_id=user_id)
+            assert error.value.code == ErrorCode.INVALID_INPUT
+            assert error.value.message == "Invalid project order"
+            assert store.get_order_preference(user_id=user_id) == previous
+
+
+@pytest.mark.parametrize("user_id", ["alice@example.com", None])
+def test_save_order_sqlite_primary_key_without_statistics(
+    store: SqlAlchemyProjectStore, user_id: str | None
+) -> None:
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    if store._engine.dialect.name != "sqlite":
+        pytest.skip("SQLite query plan")
+    ids = [_uid(f"plan-{i}") for i in range(550)]
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlProject),
+            [{"id": pid, "name": pid, "user_id": user_id, "created_at": 0} for pid in ids],
+        )
+    with serving_features({Feature.BOUNDED_STORE_READS_P2}), _project_reads(store) as reads:
+        store.save_order(ids[:450], user_id=user_id)
+
+    assert len(reads) == 3
+    with store._engine.connect() as connection:
+        assert not sa.inspect(connection).has_table("sqlite_stat1")
+        for (sql, params), chunk in zip(
+            reads, [ids[:200], ids[200:400], ids[400:450]], strict=True
+        ):
+            assert [
+                bytes(p).hex() for p in params if isinstance(p, (bytes, memoryview))
+            ] == sorted(chunk)
+            plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()
+            details = " ".join(row[3] for row in plan)
+            assert "SEARCH projects USING INDEX sqlite_autoindex_projects_1" in details
+            assert "workspace_id=? AND id=?" in details
+            assert "ix_projects_workspace_user_name" not in details
+            assert "ix_projects_user_id" not in details
+            assert "SCAN projects" not in details
+
+
+@pytest.mark.parametrize("user_id", ["alice@example.com", None])
+def test_save_order_flag_off_sql_budget(
+    store: SqlAlchemyProjectStore, user_id: str | None
+) -> None:
+    from tests._helpers.import_host_harness import serving_features
+
+    size = project_store_module._ID_BATCH_SIZE
+    assert size == 500
+    ids = [_uid(f"legacy-{i}") for i in range(size + 1)]
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlProject),
+            [{"id": pid, "name": pid, "user_id": user_id, "created_at": 0} for pid in ids],
+        )
+
+    with serving_features(set()), recorded_statements(engines=[store._engine]) as statements:
+        store.save_order(ids, user_id=user_id)
+
+    assert all("FORCE INDEX" not in sql.upper() for sql in statements)
+    sql = [
+        " ".join(re.sub(r"%\([^)]+\)s(?:::[A-Z]+)?|%s", "?", statement).split())
+        for statement in statements
+    ]
+    if store._engine.dialect.name == "sqlite":
+        assert sql[:3] == [
+            "PRAGMA foreign_keys = ON",
+            "PRAGMA busy_timeout = 20000",
+            "BEGIN IMMEDIATE",
+        ]
+        sql = sql[3:]
+    if user_id is not None:
+        assert "FROM users WHERE users.workspace_id = ? AND users.id = ?" in sql[0]
+        sql = sql[1:]
+    owner = "IS NULL" if user_id is None else "= ?"
+    assert sql[:-1] == [
+        "SELECT projects.id FROM projects WHERE projects.workspace_id = ? "
+        f"AND projects.id IN ({', '.join(['?'] * count)}) AND projects.user_id {owner}"
+        for count in (size, 1)
+    ]
+    assert sql[-1].startswith("INSERT INTO preferences ")
+    assert store.get_order(user_id=user_id) == ids
+
+
+def test_save_order_mysql_primary_index_hint_only_when_enabled(
+    store: SqlAlchemyProjectStore,
+) -> None:
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    user_id = "alice@example.com"
+    project = store.create(_uid("hint"), "Hint", user_id)
+    queries: list[str] = []
+
+    def compile_mysql(_connection: Any, clause: Any, *_args: Any) -> None:
+        if isinstance(clause, sa.sql.Select):
+            sql = str(clause.compile(dialect=mysql.dialect()))
+            if "FROM projects" in sql:
+                queries.append(" ".join(sql.split()))
+
+    sa.event.listen(store._engine, "before_execute", compile_mysql)
+    try:
+        with serving_features(set()) as active:
+            store.save_order([project.id], user_id=user_id)
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            store.save_order([project.id], user_id=user_id)
+    finally:
+        sa.event.remove(store._engine, "before_execute", compile_mysql)
+    legacy, bounded = queries
+    assert "FORCE INDEX" not in legacy
+    assert "FROM projects FORCE INDEX (PRIMARY) WHERE" in bounded
+
+
+def test_save_order_d1_raw_bind_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlPreference, SqlUser
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    user_id = "alice@example.com"
+    ids = [_uid(f"d1-{i}") for i in range(105)]
+    chunks: list[int] = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql = body["sql"]
+        params = body.get("params") or []
+        assert len(params) <= 100, sql
+        if "FROM projects" in sql:
+            assert user_id in params and 0 in params
+            chunks.append(len(params) - 2)
+        if sql.split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        engine = sa.create_engine("cloudflare_d1://acct:token@db")
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            for model in (SqlProject, SqlPreference, SqlUser):
+                model.__table__.create(engine)
+            with engine.begin() as connection:
+                connection.execute(
+                    sa.insert(SqlProject),
+                    [{"id": pid, "name": pid, "user_id": user_id, "created_at": 0} for pid in ids],
+                )
+
+            # Use the HTTP-backed engine without running unrelated schema migrations.
+            monkeypatch.setattr(
+                project_store_module, "get_or_create_engine", lambda *a, **kw: engine
+            )
+            store = SqlAlchemyProjectStore(str(engine.url))
+            with serving_features({Feature.BOUNDED_STORE_READS_P2}):
+                saved = store.save_order(ids.copy(), user_id=user_id)
+            assert chunks == [98, 7]
+            assert saved == {"sort_mode": "manual", "ordered_project_ids": ids}
+            assert store.get_order_preference(user_id=user_id) == saved
+        finally:
+            engine.dispose()

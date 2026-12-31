@@ -51,6 +51,7 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.stores.project_store import (
     APPROVAL_MEMBERSHIP,
     FACTORY_CONFIG_KEY,
@@ -1098,17 +1099,42 @@ class SqlAlchemyProjectStore(ProjectStore):
             ):
                 raise OmnigentError("Invalid project order", code=ErrorCode.INVALID_INPUT)
             # Primary-key reads of only the submitted ids, not the owner's whole set.
-            owned_count = 0
-            for start in range(0, len(ids), _ID_BATCH_SIZE):
-                owned_count += len(
-                    session.scalars(
-                        select(SqlProject.id).where(
+            if bounded_store_reads_p2_enabled():
+                dialect_name = session.bind.dialect.name if session.bind is not None else ""
+                # D1 caps binds at 100 (workspace_id + optional user_id + <=98 IDs).
+                batch_size = 98 if dialect_name == "cloudflare_d1" else 200
+                owner_expr = (
+                    SqlProject.user_id.is_(None)
+                    if user_id is None
+                    else (SqlProject.user_id == user_id)
+                )
+                owned_count = 0
+                for start in range(0, len(ids), batch_size):
+                    chunk = sorted(ids[start : start + batch_size])
+                    # Selecting ``updated_at`` prevents SQLite without ANALYZE from
+                    # preferring covering index ``ix_projects_user_id (workspace_id=?)``
+                    # over primary-key IN seeks.
+                    matches = session.execute(
+                        select(owner_expr.label("owner_matches"), SqlProject.updated_at)
+                        .with_hint(SqlProject, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(
                             SqlProject.workspace_id == workspace_id,
-                            SqlProject.id.in_(ids[start : start + _ID_BATCH_SIZE]),
-                            SqlProject.user_id == user_id,
+                            SqlProject.id.in_(chunk),
                         )
                     ).all()
-                )
+                    owned_count += sum(1 for matched, _ in matches if matched)
+            else:
+                owned_count = 0
+                for start in range(0, len(ids), _ID_BATCH_SIZE):
+                    owned_count += len(
+                        session.scalars(
+                            select(SqlProject.id).where(
+                                SqlProject.workspace_id == workspace_id,
+                                SqlProject.id.in_(ids[start : start + _ID_BATCH_SIZE]),
+                                SqlProject.user_id == user_id,
+                            )
+                        ).all()
+                    )
             if owned_count != len(ids):
                 raise OmnigentError("Invalid project order", code=ErrorCode.INVALID_INPUT)
             preference: ProjectOrderPreference = {
