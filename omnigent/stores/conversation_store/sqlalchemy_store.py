@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p1_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -6391,10 +6394,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlConversationItem.id == item_id,
             )
             if reject_ambiguous:
+                if bounded_store_reads_p1_enabled():
+                    query = query.with_hint(
+                        SqlConversationItem, "FORCE INDEX (PRIMARY)", dialect_name="mysql"
+                    )
                 rows = session.scalars(
                     query.order_by(SqlConversationItem.created_at).limit(2)
                 ).all()
                 row = rows[0] if len(rows) == 1 else None
+            elif bounded_store_reads_p1_enabled():
+                row = session.execute(
+                    query.with_hint(
+                        SqlConversationItem, "FORCE INDEX (PRIMARY)", dialect_name="mysql"
+                    )
+                    .order_by(SqlConversationItem.created_at)
+                    .limit(2)
+                ).scalar_one_or_none()
             else:
                 row = session.execute(query).scalar_one_or_none()
         if row is None:
