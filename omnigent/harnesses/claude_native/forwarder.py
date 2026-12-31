@@ -1760,6 +1760,7 @@ async def forward_claude_transcript_to_session(
                         session_id=current_session_id,
                         bridge_dir=bridge_dir,
                         state=hook_state,
+                        hooks_cutoff_byte_offset=moves_checked_end,
                     )
                     if rotation is not None:
                         await _cancel_subagent_forward_task(subagent_task)
@@ -1822,6 +1823,7 @@ async def forward_claude_transcript_to_session(
                         session_id=current_session_id,
                         bridge_dir=bridge_dir,
                         state=hook_state,
+                        hooks_cutoff_byte_offset=moves_checked_end,
                     )
                     if rotation is not None:
                         await _cancel_subagent_forward_task(subagent_task)
@@ -4496,6 +4498,7 @@ async def _maybe_rotate_session_on_clear(
     session_id: str,
     bridge_dir: Path,
     state: HookForwardState,
+    hooks_cutoff_byte_offset: int | None = None,
 ) -> str | None:
     """
     Rotate the active Omnigent session when Claude reports ``/clear``.
@@ -4505,11 +4508,15 @@ async def _maybe_rotate_session_on_clear(
         ``"conv_old"``.
     :param bridge_dir: Native Claude bridge directory.
     :param state: Current hook cursor state.
+    :param hooks_cutoff_byte_offset: Records ending past this offset wait for
+        the next poll. ``None`` looks at every record.
     :returns: New active session id when rotation succeeded, otherwise
         ``None`` (no clear pending, or the rotation failed and was consumed
         to avoid a re-rotation loop).
     """
-    result = await asyncio.to_thread(_read_hook_events_for_state, bridge_dir, state)
+    result = await asyncio.to_thread(
+        _read_hook_events_for_state, bridge_dir, state, hooks_cutoff_byte_offset
+    )
     clear_record = next(
         (
             record
@@ -4701,6 +4708,7 @@ async def _maybe_rotate_session_on_fork(
     session_id: str,
     bridge_dir: Path,
     state: HookForwardState,
+    hooks_cutoff_byte_offset: int | None = None,
 ) -> str | None:
     """
     Fork the active Omnigent session when Claude reports ``/fork``/``/branch``.
@@ -4715,11 +4723,15 @@ async def _maybe_rotate_session_on_fork(
         ``"conv_old"``.
     :param bridge_dir: Native Claude bridge directory.
     :param state: Current hook cursor state.
+    :param hooks_cutoff_byte_offset: Records ending past this offset wait for
+        the next poll. ``None`` looks at every record.
     :returns: New active session id when fork rotation succeeded, otherwise
         ``None`` (no fork pending, or the rotation failed and was consumed to
         avoid a re-rotation loop).
     """
-    result = await asyncio.to_thread(_read_hook_events_for_state, bridge_dir, state)
+    result = await asyncio.to_thread(
+        _read_hook_events_for_state, bridge_dir, state, hooks_cutoff_byte_offset
+    )
     transcript_root = sandboxed_transcript_root(bridge_dir)
     fork_record = next(
         (record for record in result.records if _is_fork_hook_record(record, transcript_root)),
@@ -5947,18 +5959,13 @@ async def _forward_available_status_events(
     """
     if compaction_retry_tracker is None:
         compaction_retry_tracker = retry_tracker
-    result = await asyncio.to_thread(_read_hook_events_for_state, bridge_dir, state)
+    result = await asyncio.to_thread(
+        _read_hook_events_for_state, bridge_dir, state, hooks_cutoff_byte_offset
+    )
     # Read all session ids ever pinned to this bridge so a rotation race
     # (batch spans the old id's StopFailure and the new SessionStart)
     # does not drop the parent's own failure as a subagent event.
     parent_claude_session_ids = read_seen_claude_session_ids(bridge_dir)
-    # Hold records written after the transcript read for the next poll.
-    if hooks_cutoff_byte_offset is not None:
-        filtered = [r for r in result.records if (r.byte_offset or 0) <= hooks_cutoff_byte_offset]
-        if filtered != result.records:
-            cursor = filtered[-1].event_cursor if filtered else state.event_cursor
-            offset = filtered[-1].byte_offset if filtered else (state.byte_offset or 0)
-            result = replace(result, records=filtered, event_cursor=cursor, byte_offset=offset)
     if not result.records:
         if result.event_cursor == state.event_cursor and result.byte_offset == (
             state.byte_offset or 0
@@ -7581,22 +7588,33 @@ async def _forward_available_items(
 def _read_hook_events_for_state(
     bridge_dir: Path,
     state: HookForwardState,
+    cutoff_byte_offset: int | None = None,
 ) -> HookReadResult:
     """
     Read hook events using the best cursor available in ``state``.
 
     :param bridge_dir: Native Claude bridge directory.
     :param state: Current hook forwarder state.
+    :param cutoff_byte_offset: Leave records that end past this offset for the
+        next poll. ``None`` reads to the end.
     :returns: Hook records and updated cursors. States without a
         byte offset are migrated by one line-cursor compatibility scan.
     """
     if state.byte_offset is None:
-        return read_hook_events_since_with_position(bridge_dir, state.event_cursor)
-    return read_hook_events_from_offset(
-        bridge_dir,
-        state.byte_offset,
-        start_event_count=state.event_cursor,
-    )
+        result = read_hook_events_since_with_position(bridge_dir, state.event_cursor)
+    else:
+        result = read_hook_events_from_offset(
+            bridge_dir,
+            state.byte_offset,
+            start_event_count=state.event_cursor,
+        )
+    if cutoff_byte_offset is not None:
+        filtered = [r for r in result.records if (r.byte_offset or 0) <= cutoff_byte_offset]
+        if filtered != result.records:
+            cursor = filtered[-1].event_cursor if filtered else state.event_cursor
+            offset = filtered[-1].byte_offset if filtered else (state.byte_offset or 0)
+            result = replace(result, records=filtered, event_cursor=cursor, byte_offset=offset)
+    return result
 
 
 async def _prescan_precompact_edges(
