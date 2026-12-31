@@ -159,7 +159,7 @@ def slot_tool(call: BetaToolCall) -> str:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
     value = label_values(ticket.labels).get(THREAD_LABEL, "")
     destination = resolve_thread(call.runtime, call.project, value)
-    # Only a reply reads the team, so checking a ticket's thread label makes no hook call.
+    # The team decides the reply's settings and its sender; a failing hook fails the reply.
     team = factory_team(call.runtime, call.project)
     reply = reply_settings(SLACK, destination.binding, team=team)
     if not reply.allow_lead_reply:
