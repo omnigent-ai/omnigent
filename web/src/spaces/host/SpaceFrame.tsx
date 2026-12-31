@@ -2,6 +2,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -148,6 +149,9 @@ export const SPACE_CONTENT_SECURITY_POLICY = [
   "form-action 'none'",
   "manifest-src 'none'",
   "base-uri 'none'",
+  // For browsers that add this directive. As of December 2026 Chromium, Firefox and WebKit ignore
+  // it, so WebRTC in a nested document stays a way out (`designs/SPACES.md`).
+  "webrtc 'block'",
 ].join("; ");
 
 /** Scripts only: an opaque origin, no forms, pop-ups, top navigation, or same-origin access. */
@@ -498,6 +502,8 @@ function elicitationKey(raw: Record<string, unknown>): string {
 const PENDING_INPUT_KINDS_WAIT_MS = 5_000;
 // How long the space gets to re-render the control that opened an answer sheet before focus returns.
 const PENDING_INPUT_FOCUS_RETURN_MS = 100;
+// Extra time after that for the frame to get the focus event and take focus.
+const PENDING_INPUT_FOCUS_IGNORE_MS = 400;
 
 interface FrameMount {
   frameId: string;
@@ -569,10 +575,12 @@ export function SpaceFrame({
   const ticketsAccessByProjectRef = useRef(new Map<string, Promise<boolean>>());
   const ticketsAskedProjectsRef = useRef(new Set<string>());
   // The question on screen and when it appeared, so a press meant for the last one can't answer it.
-  const ticketsShownRef = useRef<{ question: PendingTicketsAccess | null; at: number }>({
-    question: null,
-    at: 0,
-  });
+  const ticketsShownRef = useRef<{ question: PendingTicketsAccess; at: number } | null>(null);
+  const shownTicketsAccess = !parked && ticketsActive === true ? ticketsAccess : null;
+  useLayoutEffect(() => {
+    ticketsShownRef.current =
+      shownTicketsAccess === null ? null : { question: shownTicketsAccess, at: Date.now() };
+  }, [shownTicketsAccess]);
   const declineTicketsAccessRef = useRef<HTMLButtonElement>(null);
   // The consent decisions open now; the calls they hold wait while any is open.
   const consentWaitsRef = useRef(new Set<"sessions" | "tickets">());
@@ -870,6 +878,7 @@ export function SpaceFrame({
         ...(kind === "tickets" ? { projectId } : {}),
         revisionId: latest.content.revision_id,
         ownsSpace: latest.app.owner_id === latest.app.viewer_id,
+        capabilities: latest.content.capabilities,
       };
     },
     [preview],
@@ -896,12 +905,9 @@ export function SpaceFrame({
   // the first one can show.
   const showNextTicketsAccess = useCallback(() => {
     const head = ticketsQueueRef.current[0];
-    const ready = head !== undefined && head.projectName !== null;
-    if (ready && ticketsShownRef.current.question !== head) {
-      ticketsShownRef.current = { question: head, at: Date.now() };
-    }
-    setTicketsAccess(ready ? head : null);
-    setConsentWaiting("tickets", ready);
+    const shown = head !== undefined && head.projectName !== null ? head : null;
+    setTicketsAccess(shown);
+    setConsentWaiting("tickets", shown !== null);
   }, [setConsentWaiting]);
 
   // Space code that reads a project's tickets could copy them where others who can reach the
@@ -1156,6 +1162,13 @@ export function SpaceFrame({
       if (!shown) return;
       shownPendingInputRef.current = null;
       setShownPendingInput(null);
+      // Focus returning to the space's frame here (the popover's, and the space's own after the
+      // event below) is not a gesture, so an old click must not let the next call through.
+      if (returnFocus) {
+        gateRef.current?.ignoreFrameFocusFor(
+          PENDING_INPUT_FOCUS_RETURN_MS + PENDING_INPUT_FOCUS_IGNORE_MS,
+        );
+      }
       // Answered only once the server's count says so: a failed answer still waits, and a session
       // no longer loaded may still wait.
       const answered = sessionState(shown.sessionId, { confirmed: true }) === "answered";
@@ -1255,10 +1268,20 @@ export function SpaceFrame({
   // The same semantics as the sessions decision, for each project's tickets. Settles the question
   // on screen; the next one in line opens after it.
   const settleTicketsAccess = useCallback(
-    (allowed: boolean, remembered = false) => {
+    (shown: PendingTicketsAccess | null, allowed: boolean, remembered = false) => {
       const queue = ticketsQueueRef.current;
-      const pending = queue.shift();
-      if (pending === undefined) return;
+      const visible = ticketsShownRef.current;
+      if (
+        shown === null ||
+        queue[0] !== shown ||
+        visible === null ||
+        parkedRef.current ||
+        latestRef.current.ticketsActive !== true ||
+        Date.now() - visible.at < SPACE_PENDING_INPUT_ARM_DELAY_MS
+      )
+        return;
+      queue.shift();
+      const pending = shown;
       if (!allowed) {
         reportFrameError("consent_declined", "tickets_read");
         if (!remembered) ticketsAccessByProjectRef.current.delete(pending.projectId);
@@ -1269,12 +1292,14 @@ export function SpaceFrame({
     },
     [reportFrameError, showNextTicketsAccess],
   );
-  // A pointer press within moments of a question appearing, or the later clicks of a
-  // multi-click, were meant for the question before it; keyboard answers (no detail) always count.
-  const answerTicketsAccess = (event: { detail: number }, allowed: boolean) => {
-    const soon = Date.now() - ticketsShownRef.current.at < SPACE_PENDING_INPUT_ARM_DELAY_MS;
-    if (event.detail > 1 || (event.detail !== 0 && soon)) return;
-    settleTicketsAccess(allowed, !allowed);
+  // Later clicks of a multi-click still belong to the previous question.
+  const answerTicketsAccess = (
+    shown: PendingTicketsAccess | null,
+    event: { detail: number },
+    allowed: boolean,
+  ) => {
+    if (event.detail > 1) return;
+    settleTicketsAccess(shown, allowed, !allowed);
   };
 
   const connect = useCallback(
@@ -1502,6 +1527,7 @@ export function SpaceFrame({
     ticketsQueueRef.current = [];
     ticketsAccessByProjectRef.current.clear();
     ticketsAskedProjectsRef.current.clear();
+    ticketsShownRef.current = null;
     setTicketsAccess(null);
     consentWaitsRef.current.clear();
     closePendingInput();
@@ -1780,8 +1806,8 @@ export function SpaceFrame({
       )}
       <Dialog
         // Away from a Home space's Home tab, or while parked, the question waits, as a session's does.
-        open={ticketsAccess !== null && !parked && ticketsActive === true}
-        onOpenChange={(open) => !open && settleTicketsAccess(false)}
+        open={shownTicketsAccess !== null}
+        onOpenChange={(open) => !open && settleTicketsAccess(shownTicketsAccess, false)}
       >
         <DialogContent
           className="z-[51]"
@@ -1821,14 +1847,14 @@ export function SpaceFrame({
               variant="outline"
               className="mobile-touch-target"
               componentId="spaces.tickets_access.decline"
-              onClick={(event) => answerTicketsAccess(event, false)}
+              onClick={(event) => answerTicketsAccess(shownTicketsAccess, event, false)}
             >
               Don’t allow
             </Button>
             <Button
               className="mobile-touch-target"
               componentId="spaces.tickets_access.allow"
-              onClick={(event) => answerTicketsAccess(event, true)}
+              onClick={(event) => answerTicketsAccess(shownTicketsAccess, event, true)}
             >
               Allow
             </Button>

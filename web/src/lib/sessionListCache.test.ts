@@ -1,6 +1,7 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
 import type { Conversation, ConversationsPage } from "@/hooks/useConversations";
+import { setOmnigentHostConfig } from "@/lib/host";
 import type { Session } from "@/lib/types";
 import {
   type ConversationsInfiniteData,
@@ -12,6 +13,8 @@ import {
   insertCreatedRowIntoCaches,
   parseProjectSessionsQueryKey,
   insertNewRowsIntoPages,
+  isMarkedNew,
+  markRecentlyCreated,
   mergeItemsIntoPages,
   nullsToUndefined,
   overlayArchivedIntoCaches,
@@ -20,6 +23,7 @@ import {
   recentlyCreatedSessions,
   removeIdsFromPages,
   settleOpenSessionRow,
+  unmarkRecentlyCreated,
 } from "./sessionListCache";
 
 function conv(id: string, overrides: Partial<Conversation> = {}): Conversation {
@@ -939,5 +943,125 @@ describe("insertCreatedRowIntoCaches", () => {
 
     insertCreatedRowIntoCaches(qc, row);
     expect(ids(qc, ["conversations", "", false])).toEqual(["fork", "old"]);
+  });
+});
+
+describe("markRecentlyCreated keep-alive window", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    clearRecentlyCreated();
+    setOmnigentHostConfig({});
+  });
+
+  const SECOND = 1_000;
+
+  /**
+   * Whether a row is kept. Above a window of 0, a row marked once counts as new exactly while
+   * it's kept.
+   */
+  function kept(id: string): boolean {
+    expect(isMarkedNew(id)).toBe(recentlyCreatedSessions.has(id));
+    return recentlyCreatedSessions.has(id);
+  }
+
+  /** Mark a row, then report whether it is still kept after `ms`. */
+  function keptAfter(ms: number): boolean {
+    vi.useFakeTimers();
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(ms);
+    return kept("new");
+  }
+
+  it.each<[number | undefined, number]>([
+    [undefined, 60],
+    [300, 300],
+    [24 * 60 * 60, 60 * 60],
+    [-5, 60],
+    [Number.NaN, 60],
+    [Number.POSITIVE_INFINITY, 60],
+  ])("with a host window of %s, keeps a row for %i seconds", (secs, windowSecs) => {
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: secs });
+    expect(keptAfter(windowSecs * SECOND - 1)).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(kept("new")).toBe(false);
+  });
+
+  it("keeps no new row at a window of 0; rows already kept keep their expiry", () => {
+    vi.useFakeTimers();
+    markRecentlyCreated(conv("before"));
+    vi.advanceTimersByTime(30 * SECOND);
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 0 });
+    markRecentlyCreated(conv("after"));
+    expect(recentlyCreatedSessions.has("after")).toBe(false);
+    vi.advanceTimersByTime(30 * SECOND - 1);
+    expect(recentlyCreatedSessions.has("before")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(recentlyCreatedSessions.has("before")).toBe(false);
+  });
+
+  it("still counts a row marked at a window of 0 as new, until unmarked, cleared or 60 seconds pass", () => {
+    vi.useFakeTimers();
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 0 });
+    markRecentlyCreated(conv("new"));
+    markRecentlyCreated(conv("undone"));
+    expect(recentlyCreatedSessions.size).toBe(0);
+    expect([isMarkedNew("new"), isMarkedNew("undone")]).toEqual([true, true]);
+    unmarkRecentlyCreated("undone");
+    expect(isMarkedNew("undone")).toBe(false);
+    vi.advanceTimersByTime(60 * SECOND - 1);
+    expect(isMarkedNew("new")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(isMarkedNew("new")).toBe(false);
+    markRecentlyCreated(conv("cleared"));
+    clearRecentlyCreated();
+    expect(isMarkedNew("cleared")).toBe(false);
+  });
+
+  it("reads the window on each create, so a new host value applies without a reload", () => {
+    vi.useFakeTimers();
+    markRecentlyCreated(conv("before"));
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 120 });
+    markRecentlyCreated(conv("after"));
+    vi.advanceTimersByTime(60 * SECOND);
+    expect(kept("before")).toBe(false);
+    expect(kept("after")).toBe(true);
+  });
+
+  it("keeps a row marked twice above a window of 0 new until its later mark ends", () => {
+    vi.useFakeTimers();
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 300 });
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(100 * SECOND);
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(300 * SECOND - 1);
+    expect(isMarkedNew("new")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(isMarkedNew("new")).toBe(false);
+  });
+
+  it("doesn't end a kept row's new mark early when it's marked again at a window of 0", () => {
+    vi.useFakeTimers();
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 300 });
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(100 * SECOND);
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 0 });
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(200 * SECOND - 1);
+    expect(kept("new")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(kept("new")).toBe(false);
+  });
+
+  it("doesn't let an earlier mark's timer end the row's next mark", () => {
+    vi.useFakeTimers();
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 0 });
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(30 * SECOND);
+    unmarkRecentlyCreated("new");
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(60 * SECOND - 1);
+    expect(isMarkedNew("new")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(isMarkedNew("new")).toBe(false);
   });
 });
