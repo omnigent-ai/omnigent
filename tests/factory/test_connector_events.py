@@ -287,7 +287,7 @@ def test_linear_rename_paging_and_graphql_denial() -> None:
 
 
 def test_github_pull_overlap_rerequest_and_snapshot() -> None:
-    """Issues and pulls use different ids; re-requests need distinct event identities."""
+    """Pulls are keyed by number, not id; re-requests need distinct event identities."""
     pull = {
         "id": 20,
         "number": 2,
@@ -313,13 +313,13 @@ def test_github_pull_overlap_rerequest_and_snapshot() -> None:
         "issues": [issue],
         "pulls": [pull],
     }
-    page = github.parse_page(**kwargs, review_events={20: events}, next_cursor="next")
+    page = github.parse_page(**kwargs, review_events={2: events}, next_cursor="next")
     assert [item.event for item in page.occurrences] == [
         "pr_opened",
         "review_requested",
         "review_requested",
     ]
-    assert {item.item_id for item in page.occurrences} == {"20"}
+    assert {item.item_id for item in page.occurrences} == {"2"}
     assert len({item.identity for item in page.occurrences}) == 3
     assert page.next_cursor == "next"
     snapshot = github.parse_page(**kwargs, outstanding_only=True)
@@ -333,17 +333,17 @@ def test_github_pull_overlap_rerequest_and_snapshot() -> None:
     assert len({item.identity for item in snapshot.occurrences}) == 3
     assert page.occurrences[1].attributes["reviewer_id"] == ("user:30",)
     team_event = dict(events[0], requested_reviewer=None, requested_team={"id": 30})
-    team_page = github.parse_page(**kwargs, review_events={20: [team_event]})
+    team_page = github.parse_page(**kwargs, review_events={2: [team_event]})
     assert team_page.occurrences[-1].attributes["reviewer_id"] == ("team:30",)
     for history in (None, {}, {99: []}):
         incomplete = github.parse_page(**kwargs, review_events=history)
         assert incomplete.coverage_gap == "missing_review_history"
         assert incomplete.confirmed_cursor("previous", durably_accepted=True) == "previous"
-    assert github.parse_page(**kwargs, review_events={20: []}).coverage_gap is None
+    assert github.parse_page(**kwargs, review_events={2: []}).coverage_gap is None
     assert snapshot.coverage_gap is None
     assert (
         unseen_occurrences(
-            github.parse_page(**kwargs, review_events={20: events}).occurrences,
+            github.parse_page(**kwargs, review_events={2: events}).occurrences,
             frozenset(item.identity for item in page.occurrences),
         )
         == ()

@@ -167,6 +167,20 @@ describe("getScheduledTask", () => {
     expect([older.overlapMode, current.overlapMode]).toEqual(["allow", "skip"]);
   });
 
+  it("reads the last run's error code, defaulting to none on older servers", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({
+        ...TASK_WIRE,
+        last_run_status: "skipped",
+        last_run_error_code: "host_offline",
+      }),
+    );
+    const older = await getScheduledTask("st_1");
+    const current = await getScheduledTask("st_1");
+    expect([older.lastRunErrorCode, current.lastRunErrorCode]).toEqual([null, "host_offline"]);
+  });
+
   it("GETs /v1/scheduled-tasks/{id} and encodes the id", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
     const task = await getScheduledTask("st 1");
@@ -866,6 +880,7 @@ it("requests bounded automation Inbox pages and preserves empty continuations", 
         scheduledAt: 100,
         finishedAt: null,
         errorCode: "host_offline",
+        reason: null,
       },
     ],
     nextCursor: null,
