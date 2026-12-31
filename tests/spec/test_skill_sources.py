@@ -2056,6 +2056,7 @@ def test_orchestrator_framework_skill_requires_flag_and_scheduled_tasks_group(
             "sys_scheduled_task_create",
             "sys_trigger_subscription_update",
             "sys_user_inbox_post",
+            "sys_user_inbox_withdraw",
             "sys_journal_write_note",
             "memory_write",
             "sys_session_message",

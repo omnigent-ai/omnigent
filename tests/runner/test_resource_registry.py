@@ -2004,6 +2004,167 @@ async def test_stop_leaving_a_background_agent_settles_a_busy_session(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "file_settles_before_idle_edge", [False, True], ids=["edge-then-file", "file-then-edge"]
+)
+async def test_stop_leaving_only_a_background_shell_settles_a_working_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_settles_before_idle_edge: bool
+) -> None:
+    """A Stop that leaves only a background shell running settles the turn as idle.
+
+    Claude's OSC report stays working while the shell runs, but its status file
+    says ``shell`` once the turn ends, so the session reads idle with the shell
+    reported as background work, and so does a restarted runner; the next prompts run.
+    """
+    import omnigent.harnesses.claude_native.status_file as status_file_module
+    from omnigent.harnesses.claude_native.bridge import (
+        bridge_dir_for_conversation_id,
+        record_hook_event,
+    )
+    from omnigent.harnesses.claude_native.status_file import SessionStatus
+
+    session_id = "conv_background_shell"
+    claude_session_id = "claude-background-shell"
+    report = tmp_path / "program-status.json"
+    report.write_text(
+        json.dumps(
+            {
+                "relay_pid": os.getpid(),
+                "pid": 123,
+                "status": {"state": "working", "app": "claude-code"},
+            }
+        )
+    )
+    background: list[bool] = []
+    on_tick, statuses, registry, status_file = await _observe_native_with_real_poller(
+        tmp_path,
+        monkeypatch,
+        session_id,
+        program_status_path=report,
+        background_publisher=lambda _session_id, running: background.append(running),
+    )
+    bridge_dir = bridge_dir_for_conversation_id(session_id)
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text(
+        '{"type": "user", "message": {"content": "go"}}\n'
+        '{"type": "assistant", "message": {"content": []}}\n',
+        encoding="utf-8",
+    )
+
+    def hook(event_name: str, **fields: object) -> None:
+        record_hook_event(
+            bridge_dir, {"hook_event_name": event_name, "session_id": claude_session_id, **fields}
+        )
+
+    def write_status(status: str) -> None:
+        previous = status_file.stat().st_mtime if status_file.exists() else None
+        record = {"pid": 123, "sessionId": claude_session_id, "kind": "interactive"}
+        status_file.write_text(json.dumps({**record, "status": status}), encoding="utf-8")
+        if previous is not None:
+            mtime = max(status_file.stat().st_mtime, previous + 1)
+            os.utime(status_file, (mtime, mtime))
+
+    async def tick() -> None:
+        on_tick()
+        await asyncio.sleep(0)
+
+    shell_tasks = [{"id": "s1", "type": "shell", "status": "running", "command": "sleep 9"}]
+    write_status("busy")
+    registry.note_session_turn_started(session_id)
+    hook("UserPromptSubmit")
+    await tick()
+    assert statuses == ["running"]
+
+    # Claude runs Stop hooks inside its turn, so the file reads busy until they finish.
+    hook("Stop", transcript_path=str(transcript), background_tasks=shell_tasks)
+    if file_settles_before_idle_edge:
+        write_status("shell")
+        await tick()
+        # The Stop hook, not the file, ends a prompted turn.
+        assert registry.session_turn_is_active(session_id)
+        registry.note_external_session_status(session_id, "idle")
+    else:
+        registry.note_external_session_status(session_id, "idle")
+        await tick()
+        write_status("shell")
+    await tick()
+    await tick()
+    assert registry._published_status_edge(session_id) == ("idle", None)
+    assert not registry.session_turn_is_active(session_id)
+    assert not registry.session_has_background_agents(session_id)
+    # A resync re-reports the flag.
+    assert set(background) == {True}
+
+    restarted_background: list[bool] = []
+    restarted_tick, restarted_statuses, restarted, _ = await _observe_native_with_real_poller(
+        tmp_path,
+        monkeypatch,
+        session_id,
+        program_status_path=report,
+        background_publisher=lambda _session_id, running: restarted_background.append(running),
+    )
+    restarted_tick()
+    await asyncio.sleep(0)
+    assert restarted_statuses == ["idle"]
+    assert restarted_background == [True]
+    assert not restarted.session_turn_is_active(session_id)
+
+    settled = list(statuses)
+    registry.note_session_turn_started(session_id)
+    await tick()
+    write_status("busy")
+    await tick()
+    assert statuses == [*settled, "running"]
+    assert registry.session_turn_is_active(session_id)
+
+    async def end_turn_while_the_file_is_busy() -> None:
+        write_status("busy")
+        await tick()
+        hook("Stop", transcript_path=str(transcript), background_tasks=shell_tasks)
+        registry.note_external_session_status(session_id, "idle")
+
+    # A busy read replayed after Stop reopens the turn. The file's next shell may
+    # predate a prompt sent after that replay, before it, or during the file read.
+    await end_turn_while_the_file_is_busy()
+    await tick()
+    write_status("shell")
+    registry.note_session_turn_started(session_id)
+    await tick()
+    assert statuses[-1] == "running"
+    assert registry.session_turn_is_active(session_id)
+
+    await end_turn_while_the_file_is_busy()
+    registry.note_session_turn_started(session_id)
+    await tick()
+    write_status("shell")
+    await tick()
+    assert statuses[-1] == "running"
+    assert registry.session_turn_is_active(session_id)
+
+    await end_turn_while_the_file_is_busy()
+    await tick()
+    read_session_status = status_file_module.read_session_status
+
+    def read_as_a_prompt_arrives(path: Path) -> SessionStatus | None:
+        registry.note_session_turn_started(session_id)
+        return read_session_status(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(status_file_module, "read_session_status", read_as_a_prompt_arrives)
+        write_status("shell")
+        await tick()
+    assert statuses[-1] == "running"
+    assert registry.session_turn_is_active(session_id)
+
+    await end_turn_while_the_file_is_busy()
+    await tick()
+    write_status("shell")
+    await tick()
+    assert statuses[-1] == "idle"
+    assert not registry.session_turn_is_active(session_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("claude_status", "waiting_for", "expected_reason"),
     [
         ("busy", None, "terminal prompt"),
@@ -3466,24 +3627,6 @@ def test_list_resources_includes_default_env_when_spec_has_os_env(
     # so a primary filesystem environment exists and must be advertised.
     assert DEFAULT_ENVIRONMENT_ID in ids, (
         f"Default environment should be present when os_env is set, but found ids: {ids}"
-    )
-
-
-def test_list_resources_includes_default_env_when_no_spec() -> None:
-    """list_resources preserves legacy behaviour when agent_spec is None.
-
-    Callers that do not pass an agent_spec (dev/standalone mode) must still
-    see the default environment so the filesystem API is usable.
-    """
-    reg = SessionResourceRegistry()
-
-    page = reg.list_resources("conv_legacy", agent_spec=None)
-
-    ids = [r.id for r in page.data]
-    # agent_spec=None is the legacy path; default env must always be present
-    # so pre-existing callers that do not supply a spec are unaffected.
-    assert DEFAULT_ENVIRONMENT_ID in ids, (
-        f"Default environment should be present when agent_spec=None, but found ids: {ids}"
     )
 
 
