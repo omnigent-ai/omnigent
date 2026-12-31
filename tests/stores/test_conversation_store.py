@@ -15597,3 +15597,255 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize("size", [0, 1, 199, 200, 201, 450])
+def test_get_conversations_boundary_parity_on_warmed_single_connection(
+    size: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import insert
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+    )
+
+    uri = f"sqlite:///{tmp_path / 'bounded-reads.db'}"
+    engine = db_utils.create_small_pool_engine(uri, pool_size=1, pool_timeout=1)
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(engine.dispose)
+        cleanup.enter_context(monkeypatch.context()).setitem(db_utils._engine_cache, uri, engine)
+        store = SqlAlchemyConversationStore(uri)
+        ids = [f"abcdef{index:026x}" for index in range(max(size, 1))]
+        with engine.begin() as conn:
+            conn.execute(
+                insert(SqlConversation).values(created_at=1, updated_at=2),
+                [{"id": cid, "root_conversation_id": cid, "title": cid} for cid in ids],
+            )
+            conn.execute(
+                insert(SqlConversationLabel).values(key="tag", updated_at=2),
+                [{"conversation_id": cid, "value": cid} for cid in ids],
+            )
+            conn.execute(
+                insert(SqlConversationMetadata),
+                [{"id": cid, "runner_id": f"runner-{cid}"} for cid in ids],
+            )
+
+        requested = [str(uuid.UUID(cid)).upper() for cid in reversed(ids[:size])]
+        with serving_features(set()) as flags:
+            with recorded_statements(engines=[engine]) as statements:
+                expected = store.get_conversations(requested)
+            reads = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
+            assert len(reads) == (3 if size else 0), statements
+            assert not any("FORCE INDEX" in sql.upper() for sql in statements)
+            assert set(expected) == set(ids[:size])
+            for cid, conversation in expected.items():
+                assert conversation.title == cid
+                assert conversation.labels == {"tag": cid}
+                assert conversation.runner_id == f"runner-{cid}"
+
+            with db_utils.shared_read_scope():
+                warm = store.get_conversation(ids[0])
+                assert warm is not None and engine.pool.checkedout() == 1
+                flags.add(Feature.BOUNDED_STORE_READS)
+                with _capture_sql_with_params(engine) as captured:
+                    assert store.get_conversations(requested) == expected
+                if not size:
+                    assert captured == []
+                else:
+                    assert engine.pool.checkedout() == 0
+                chunks = [min(200, size - start) for start in range(0, size, 200)]
+                for table in ("conversations", "omnigent_conversation_metadata"):
+                    assert [
+                        len(params) - 1 for sql, params in captured if f"FROM {table} " in sql
+                    ] == chunks
+                assert store.get_conversation(ids[0]) == warm
+            assert engine.pool.checkedout() == 0
+
+            if size:
+                mixed = [*requested, ids[0], requested[0], ids[-1].upper(), uuid.uuid4().hex]
+                flags.clear()
+                with recorded_statements(engines=[engine]) as statements:
+                    projected = store.get_conversations(mixed, label_keys=("tag",))
+                assert len([sql for sql in statements if not sql.startswith("PRAGMA")]) == 3
+                assert not any("FORCE INDEX" in sql.upper() for sql in statements)
+                assert projected == expected
+                flags.add(Feature.BOUNDED_STORE_READS)
+                assert store.get_conversations(mixed, label_keys=("tag",)) == projected
+
+
+@pytest.mark.parametrize("keys", [None, (), ("tag", "tag", "absent")])
+def test_get_conversations_split_workspace_alias_parity(
+    split_db_conversation_store: SqlAlchemyConversationStore, keys: tuple[str, ...] | None
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+
+    store = split_db_conversation_store
+    workspace = current_workspace_id()
+    parent, child, orphan = _seed_session_read_variants(store)
+    with workspace_scope(workspace + 1):
+        store.create_conversation(
+            conversation_id=parent, title="neighbor", runner_id="another", labels={"tag": "other"}
+        )
+        foreign = store.create_conversation(title="foreign only").id
+    ids = [parent.upper(), child, orphan, foreign, uuid.uuid4().hex, child]
+    ids.extend([str(uuid.UUID(parent)), f"conv_{parent}", parent])
+    for scope, visible in (
+        (workspace, {parent, child, orphan}),
+        (workspace + 1, {parent, foreign}),
+    ):
+        with workspace_scope(scope), serving_features(set()) as flags:
+            with recorded_statements(engines=[store._conv_engine, store._engine]) as statements:
+                expected = store.get_conversations(ids, label_keys=keys)
+            reads = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
+            assert len(reads) == (2 if keys == () else 3), statements
+            assert not any("FORCE INDEX" in sql.upper() for sql in statements)
+            assert set(expected) == visible
+            assert expected[parent] == _orm_loaded_conversation(store, parent, keys)
+            flags.add(Feature.BOUNDED_STORE_READS)
+            assert store.get_conversations(ids, label_keys=keys) == expected
+
+
+@pytest.mark.parametrize("invalid", ["not-a-uuid", "g" * 32, "ab" * 15])
+def test_get_conversations_invalid_uuid_after_full_chunk_parity(
+    conversation_store: SqlAlchemyConversationStore, invalid: str
+) -> None:
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.util.uuid import InvalidUuidError
+
+    known = conversation_store.create_conversation(labels={"tag": "kept"}).id
+    ids = [known, *[f"{index:032x}" for index in range(199)], invalid]
+    with serving_features(set()) as flags:
+        with pytest.raises(StatementError) as off:
+            conversation_store.get_conversations(ids)
+        flags.add(Feature.BOUNDED_STORE_READS)
+        with pytest.raises(StatementError) as on:
+            conversation_store.get_conversations(ids)
+    assert type(off.value.orig) is type(on.value.orig) is InvalidUuidError
+    assert str(on.value.orig) == str(off.value.orig)
+
+
+def test_get_conversations_real_d1_raw_bind_budget_and_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compare one bounded call with D1-safe legacy batches (two label ranges per ID)."""
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine, insert
+    from sqlalchemy.schema import CreateTable
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+    )
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    dialect = pytest.importorskip("sqlalchemy_cloudflare_d1.dialect")
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    ids = [f"abcdef{index:026x}" for index in range(105)]
+    requests: list[tuple[str, int]] = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        requests.append((sql, len(params)))
+        assert len(params) <= 100, (sql, len(params))
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+        contextlib.ExitStack() as cleanup,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        engine = create_engine(uri)
+        cleanup.callback(engine.dispose)
+        assert isinstance(engine.dialect, dialect.CloudflareD1Dialect)
+        cleanup.enter_context(monkeypatch.context()).setitem(db_utils._engine_cache, uri, engine)
+        store = SqlAlchemyConversationStore(uri)
+        with engine.begin() as conn:
+            for model in (SqlConversation, SqlConversationLabel, SqlConversationMetadata):
+                conn.execute(CreateTable(model.__table__))
+            conn.execute(
+                insert(SqlConversation).values(created_at=1, updated_at=2),
+                [{"id": cid, "root_conversation_id": cid} for cid in ids],
+            )
+            conn.execute(
+                insert(SqlConversationLabel).values(key="tag", updated_at=2),
+                [{"conversation_id": cid, "value": cid} for cid in ids],
+            )
+            conn.execute(
+                insert(SqlConversationMetadata), [{"id": cid, "runner_id": cid} for cid in ids]
+            )
+
+        for keys in (None, ("tag", "missing")):
+            with serving_features(set()) as flags:
+                expected = {}
+                for start in range(0, len(ids), 35):
+                    expected.update(
+                        store.get_conversations(ids[start : start + 35], label_keys=keys)
+                    )
+                flags.add(Feature.BOUNDED_STORE_READS)
+                before = len(requests)
+                actual = store.get_conversations(ids, label_keys=keys)
+            assert actual == expected
+            assert set(actual) == set(ids)
+            for cid, conversation in actual.items():
+                assert conversation.labels == {"tag": cid}
+                assert conversation.runner_id == cid
+            reads = requests[before:]
+            for table in ("conversations", "omnigent_conversation_metadata"):
+                assert [count for sql, count in reads if f"FROM {table} " in sql] == [100, 7]
+            assert any("FROM conversation_labels" in sql for sql, _ in reads)
+
+
+@pytest.mark.parametrize("keys", [None, ("tag",)])
+def test_get_conversations_mysql_hints_and_sqlite_query_plans(
+    tmp_path: Path, keys: tuple[str, ...] | None
+) -> None:
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'plans.db'}")
+    ids = _seed_session_read_variants(store)
+    engine = store._engine
+    mysql_sql: list[str] = []
+
+    def compile_mysql(_conn: Any, clause: Any, *_args: Any) -> None:
+        mysql_sql.append(str(clause.compile(dialect=mysql.dialect())))
+
+    tables = ("conversations", "conversation_labels", "omnigent_conversation_metadata")
+    event.listen(engine, "before_execute", compile_mysql)
+    try:
+        with serving_features(set()) as flags:
+            expected = store.get_conversations(ids, label_keys=keys)
+            assert all(any(f"FROM {table} " in sql for sql in mysql_sql) for table in tables)
+            assert not any("FORCE INDEX" in sql for sql in mysql_sql)
+            mysql_sql.clear()
+            flags.add(Feature.BOUNDED_STORE_READS)
+            with _capture_sql_with_params(engine) as captured:
+                assert store.get_conversations(ids, label_keys=keys) == expected
+    finally:
+        event.remove(engine, "before_execute", compile_mysql)
+
+    for table in tables:
+        source = f"FROM {table} "
+        references = sum(sql.count(source) for sql in mysql_sql)
+        assert references > 0
+        assert sum(sql.count(source + "FORCE INDEX (PRIMARY)") for sql in mysql_sql) == references
+        plans = [_explain_driver(store, sql, params) for sql, params in captured if source in sql]
+        assert plans
+        column = "conversation_id" if table == "conversation_labels" else "id"
+        for plan in plans:
+            assert f"SEARCH {table} USING INDEX" in plan, plan
+            assert f"workspace_id=? AND {column}=?" in plan, plan
+            assert f"SCAN {table}" not in plan, plan
