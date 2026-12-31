@@ -8727,9 +8727,10 @@ async def test_session_peek_rest_projects_tool_calls_and_unknown_items() -> None
             "type": "function_call",
             "tool": "search",
             "args": '{"query":"auth"}',
+            "id": "i1",
         },
-        {"type": "function_call_output", "output": '{"matches": 2}'},
-        {"type": "response.error"},
+        {"type": "function_call_output", "output": '{"matches": 2}', "id": "i2"},
+        {"type": "response.error", "id": "i3"},
     ]
 
 
@@ -8778,11 +8779,12 @@ async def test_session_peek_rest_keeps_error_code_and_truncated_message() -> Non
         )
 
     assert out["items"] == [
-        {"type": "error", "code": None, "message": None},
+        {"type": "error", "code": None, "message": None, "id": "i1"},
         {
             "type": "error",
             "code": "native_prompt_not_recorded",
             "message": "34567 [truncated]",
+            "id": "i2",
         },
     ]
 
@@ -8833,8 +8835,8 @@ async def test_session_peek_rest_handles_empty_and_mixed_message_content() -> No
         )
 
     assert out["items"] == [
-        {"type": "message", "role": "assistant", "text": ""},
-        {"type": "message", "role": "assistant", "text": "first second"},
+        {"type": "message", "role": "assistant", "text": "", "id": "i1"},
+        {"type": "message", "role": "assistant", "text": "first second", "id": "i2"},
     ]
 
 
@@ -8890,12 +8892,212 @@ async def test_session_peek_rest_truncates_tool_call_and_result_windows() -> Non
             "type": "function_call",
             "tool": "search",
             "args": "defgh [truncated]",
+            "id": "i1",
         },
         {
             "type": "function_call_output",
             "output": "34567 [truncated]",
+            "id": "i2",
         },
     ]
+
+
+@pytest.mark.asyncio
+async def test_session_peek_rest_cursor_order_filter_and_page_metadata() -> None:
+    """REST cursor pages use the matching direction and expose chronological IDs."""
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target/items":
+            requests.append(request)
+            if request.url.params.get("type") == "message":
+                assert request.url.params["order"] == "asc"
+                assert request.url.params["after"] == "item_004"
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": "item_005",
+                                "type": "message",
+                                "role": "assistant",
+                                "created_at": 5,
+                            },
+                            {
+                                "id": "item_006",
+                                "type": "message",
+                                "role": "assistant",
+                                "created_at": 6,
+                            },
+                        ],
+                        "has_more": True,
+                    },
+                )
+            assert request.url.params["order"] == "desc"
+            assert request.url.params["after"] == "item_004"
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "item_003",
+                            "type": "message",
+                            "role": "assistant",
+                            "created_at": 3,
+                        },
+                        {
+                            "id": "item_002",
+                            "type": "message",
+                            "role": "assistant",
+                            "created_at": 2,
+                        },
+                    ],
+                    "has_more": True,
+                },
+            )
+        if request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(200, json={"id": "conv_target", "title": "worker"})
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    async with _session_query_client(handler) as client:
+        older = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps(
+                    {"conversation_id": "conv_target", "tail_items": 2, "before": "item_004"}
+                ),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+        newer = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps(
+                    {
+                        "conversation_id": "conv_target",
+                        "tail_items": 2,
+                        "after": "item_004",
+                        "item_type": "message",
+                    }
+                ),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+
+    assert [item["id"] for item in older["items"]] == ["item_002", "item_003"]
+    assert [item["created_at"] for item in older["items"]] == [2, 3]
+    assert older["first_id"] == "item_002"
+    assert older["last_id"] == "item_003"
+    assert older["has_more"] is True
+    assert [item["id"] for item in newer["items"]] == ["item_005", "item_006"]
+    assert newer["first_id"] == "item_005"
+    assert newer["last_id"] == "item_006"
+    assert newer["has_more"] is True
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_session_peek_rest_projection_adds_ids_and_timestamps() -> None:
+    """Messages, calls, results and errors retain API IDs and timestamps."""
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    types = ["message", "function_call", "function_call_output", "error"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target/items":
+            items = [
+                {"id": f"item_00{index}", "type": item_type, "created_at": index}
+                for index, item_type in enumerate(types, start=1)
+            ]
+            return httpx.Response(200, json={"data": list(reversed(items)), "has_more": False})
+        if request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(200, json={"id": "conv_target", "title": "worker"})
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    async with _session_query_client(handler) as client:
+        payload = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps({"conversation_id": "conv_target", "tail_items": 4}),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+
+    assert [item["type"] for item in payload["items"]] == types
+    assert [item["id"] for item in payload["items"]] == [
+        "item_001",
+        "item_002",
+        "item_003",
+        "item_004",
+    ]
+    assert [item["created_at"] for item in payload["items"]] == [1, 2, 3, 4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        ({"before": ""}, "before must be a non-empty string"),
+        ({"after": 1}, "after must be a non-empty string"),
+        ({"before": "item_001", "after": "item_002"}, "before and after cannot be used together"),
+        ({"item_type": "invalid"}, "item_type must be one of:"),
+    ],
+)
+async def test_session_peek_rest_validates_cursor_and_type_arguments(
+    extra: dict[str, object], expected: str
+) -> None:
+    """Invalid cursor and type arguments fail before the REST request."""
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("REST request should not run for rejected arguments")
+
+    async with _session_query_client(handler) as client:
+        payload = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps({"conversation_id": "conv_target", **extra}),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+    assert expected in payload["error"]
+
+
+@pytest.mark.asyncio
+async def test_session_peek_rest_maps_stale_cursor() -> None:
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": "stale_cursor",
+                    "message": "pagination cursor item_001 no longer exists",
+                }
+            },
+        )
+
+    async with _session_query_client(handler) as client:
+        payload = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps({"conversation_id": "conv_target", "before": "item_001"}),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+    assert payload == {
+        "error": "stale_cursor",
+        "conversation_id": "conv_target",
+        "detail": "pagination cursor item_001 no longer exists",
+    }
 
 
 @pytest.mark.asyncio
@@ -9163,6 +9365,66 @@ async def test_session_peek_appends_pending_elicitation_from_snapshot() -> None:
     # Prompt + fields prove the snapshot payload reached the projector.
     assert elicit["prompt"] == "Answer 3 questions on human biology"
     assert elicit["fields"] == ["q1", "q2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra", "has_more", "expect_pending"),
+    [
+        ({"before": "item_001"}, False, False),
+        ({"item_type": "message"}, False, False),
+        ({"after": "item_001"}, True, False),
+        ({"after": "item_001"}, False, True),
+    ],
+    ids=["historical-page", "filtered-page", "after-page-has-more", "after-at-tip"],
+)
+async def test_session_peek_pending_elicitation_gating(
+    extra: dict[str, str], has_more: bool, expect_pending: bool
+) -> None:
+    """Pending prompts appear only on an unfiltered live page at the tip."""
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target/items":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [{"id": "item_001", "type": "message", "role": "user"}],
+                    "has_more": has_more,
+                },
+            )
+        if request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "conv_target",
+                    "title": "worker",
+                    "pending_elicitations": [
+                        {
+                            "type": "response.elicitation_request",
+                            "elicitation_id": "elicit_tip",
+                            "params": {
+                                "mode": "form",
+                                "message": "Waiting",
+                                "requestedSchema": {},
+                            },
+                        }
+                    ],
+                },
+            )
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    async with _session_query_client(handler) as client:
+        payload = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps({"conversation_id": "conv_target", **extra}),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+    found = any(item["type"] == "pending_elicitation" for item in payload["items"])
+    assert found is expect_pending
 
 
 @pytest.mark.asyncio

@@ -155,6 +155,7 @@ from omnigent.tools.builtins.spawn import (
     _clamp_history_content_chars,
     _clamp_history_offset_chars,
     _clamp_tail_items,
+    _validate_history_cursor_args,
 )
 from omnigent.tools.builtins.sys_terminal import (
     SysTerminalCloseTool,
@@ -7195,7 +7196,7 @@ def _project_api_item(
     """
     itype = _optional_string(item.get("type"))
     if itype == "function_call":
-        return {
+        projected: _JsonObject = {
             "type": "function_call",
             "tool": _optional_string(item.get("name")),
             "args": _truncate_activity(
@@ -7204,15 +7205,15 @@ def _project_api_item(
                 offset_chars=offset_chars,
             ),
         }
-    if itype == "function_call_output":
+    elif itype == "function_call_output":
         output = item.get("output")
         rendered = output if isinstance(output, str) else json.dumps(output)
-        return {
+        projected = {
             "type": "function_call_output",
             "output": _truncate_activity(rendered, max_chars=max_chars, offset_chars=offset_chars),
         }
-    if itype == "message":
-        return {
+    elif itype == "message":
+        projected = {
             "type": "message",
             "role": _optional_string(item.get("role")),
             "text": _truncate_activity(
@@ -7221,8 +7222,8 @@ def _project_api_item(
                 offset_chars=offset_chars,
             ),
         }
-    if itype == "error":
-        return {
+    elif itype == "error":
+        projected = {
             "type": "error",
             "code": _optional_string(item.get("code")),
             "message": _truncate_activity(
@@ -7231,7 +7232,15 @@ def _project_api_item(
                 offset_chars=offset_chars,
             ),
         }
-    return {"type": itype}
+    else:
+        projected = {"type": itype}
+    item_id = item.get("id")
+    if isinstance(item_id, str):
+        projected["id"] = item_id
+    created_at = item.get("created_at")
+    if isinstance(created_at, (int, float)) and not isinstance(created_at, bool):
+        projected["created_at"] = created_at
+    return projected
 
 
 async def _execute_session_query_tool(
@@ -9415,7 +9424,7 @@ async def _session_get_history_via_rest(
     server_client: httpx.AsyncClient,
 ) -> str:
     """
-    Read a target session's recent items via ``GET .../items``.
+    Read a target session's selected history page via ``GET .../items``.
 
     Mirrors :class:`SysSessionGetHistoryTool`: returns
     ``{"conversation_id", "agent", "title", "items"}`` with items in
@@ -9426,8 +9435,8 @@ async def _session_get_history_via_rest(
     may read).
 
     :param args: Parsed tool arguments; requires ``conversation_id``,
-        optional ``tail_items``, ``content_max_chars``, and
-        ``content_offset_chars``.
+        optional ``tail_items``, ``before``, ``after``, ``item_type``,
+        ``content_max_chars``, and ``content_offset_chars``.
     :param server_client: HTTP client pointed at the Omnigent server.
     :returns: JSON peek result, or a JSON error object.
     """
@@ -9436,6 +9445,10 @@ async def _session_get_history_via_rest(
         return json.dumps(
             {"error": "sys_session_get_history requires a non-empty 'conversation_id' string"}
         )
+    cursor_args = _validate_history_cursor_args(args)
+    if isinstance(cursor_args, str):
+        return json.dumps({"error": cursor_args})
+    before, after, item_type = cursor_args
     tail_items = _clamp_tail_items(args.get("tail_items", _HISTORY_DEFAULT_TAIL))
     if isinstance(tail_items, str):
         return tail_items
@@ -9452,9 +9465,20 @@ async def _session_get_history_via_rest(
     if isinstance(content_offset_chars, str):
         return content_offset_chars
     try:
+        # The store's descending ``after`` cursor walks to older positions;
+        # map the history tool's ``before`` cursor to that direction.
         resp = await server_client.get(
             f"{_session_url(target_id)}/items",
-            params={"limit": tail_items, "order": "desc"},
+            params={
+                "limit": tail_items,
+                "order": "asc" if after is not None else "desc",
+                **(
+                    {"after": after if after is not None else before}
+                    if after is not None or before is not None
+                    else {}
+                ),
+                **({"type": item_type} if item_type is not None else {}),
+            },
             timeout=30.0,
         )
     except Exception as exc:  # noqa: BLE001
@@ -9463,14 +9487,30 @@ async def _session_get_history_via_rest(
         return json.dumps({"error": "session_not_found", "conversation_id": target_id})
     if resp.status_code in (401, 403):
         return json.dumps({"error": "session_out_of_tree", "conversation_id": target_id})
+    if resp.status_code == 400:
+        try:
+            error_body = _string_object_dict(resp.json().get("error"))
+        except (ValueError, AttributeError):
+            error_body = None
+        if error_body is not None and error_body.get("code") == "stale_cursor":
+            detail = _optional_string(error_body.get("message")) or "pagination cursor is stale"
+            return json.dumps(
+                {
+                    "error": "stale_cursor",
+                    "conversation_id": target_id,
+                    "detail": detail,
+                }
+            )
     if resp.status_code != 200:
         return json.dumps({"error": f"sys_session_get_history returned {resp.status_code}"})
-    data: list[_JsonObject] = resp.json().get("data", [])
-    # ``order="desc"`` returns newest-first; reverse to chronological so
-    # the LLM reads top-to-bottom (matches the in-process peek).
+    response_body = _string_object_dict(resp.json()) or {}
+    data = _json_object_list(response_body.get("data"))
+    has_more = response_body.get("has_more") is True
+    # Descending pages need reversing; after pages are already chronological.
+    chronological_data = data if after is not None else list(reversed(data))
     items: list[_JsonObject] = [
         _project_api_item(it, max_chars=content_max_chars, offset_chars=content_offset_chars)
-        for it in reversed(data)
+        for it in chronological_data
     ]
     meta = await _fetch_peek_meta(target_id, server_client)
     # Load the server's pending-index helpers only when a history tool needs them.
@@ -9480,15 +9520,21 @@ async def _session_get_history_via_rest(
     # lives only in the Omnigent server's pending-elicitations index, replayed
     # on the snapshot), so append the snapshot's outstanding prompts
     # after the stored tail — they are the sub-agent's most recent act.
-    items.extend(
-        pending_elicitations.project_for_peek(event) for event in meta.pending_elicitations
-    )
+    if before is None and item_type is None and (after is None or not has_more):
+        items.extend(
+            pending_elicitations.project_for_peek(event) for event in meta.pending_elicitations
+        )
     return json.dumps(
         {
             "conversation_id": target_id,
             "agent": meta.agent,
             "title": meta.title,
             "items": items,
+            "has_more": has_more,
+            "first_id": items[0].get("id") if chronological_data else None,
+            "last_id": items[len(chronological_data) - 1].get("id")
+            if chronological_data
+            else None,
         }
     )
 

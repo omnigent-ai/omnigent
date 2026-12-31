@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 
 from omnigent.entities.conversation import (
+    ErrorData,
     FunctionCallData,
     FunctionCallOutputData,
     MessageData,
@@ -499,9 +500,25 @@ def test_peek_schema_required_fields_and_no_extra_props() -> None:
     assert set(params["properties"].keys()) == {
         "conversation_id",
         "tail_items",
+        "before",
+        "after",
+        "item_type",
         "content_max_chars",
         "content_offset_chars",
     }
+    assert params["properties"]["item_type"]["enum"] == [
+        "message",
+        "function_call",
+        "function_call_output",
+        "error",
+        "reasoning",
+        "compaction",
+        "native_tool",
+        "resource_event",
+        "routing_decision",
+        "slash_command",
+        "terminal_command",
+    ]
 
 
 def test_peek_schema_tail_items_bounds() -> None:
@@ -542,6 +559,283 @@ def test_peek_schema_content_offset_is_non_negative() -> None:
     assert offset_schema["minimum"] == 0
     # No maximum: an offset past the end just yields an empty field.
     assert "maximum" not in offset_schema
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected_error"),
+    [
+        ({"before": ""}, "before must be a non-empty string"),
+        ({"before": "   "}, "before must be a non-empty string"),
+        ({"before": 7}, "before must be a non-empty string"),
+        ({"after": ""}, "after must be a non-empty string"),
+        ({"after": None, "before": " item_001 "}, None),
+        ({"before": "item_001", "after": "item_002"}, "before and after cannot be used together"),
+        ({"item_type": "invalid"}, "item_type must be one of:"),
+        ({"item_type": 3}, "item_type must be one of:"),
+    ],
+)
+def test_peek_validates_cursor_and_type_arguments(
+    session_fixture: _Fixture,
+    arguments: dict[str, object],
+    expected_error: str | None,
+) -> None:
+    if expected_error is None and isinstance(arguments.get("before"), str):
+        cursor = session_fixture.conv_store.list_items(session_fixture.child_conv_id).last_id
+        assert cursor is not None
+        arguments = {**arguments, "before": f" {cursor} "}
+    payload = json.loads(
+        SysSessionGetHistoryTool().invoke(
+            json.dumps({"conversation_id": session_fixture.child_conv_id, **arguments}),
+            session_fixture.ctx,
+        )
+    )
+    if expected_error is not None:
+        assert expected_error in payload["error"]
+    else:
+        assert "error" not in payload
+
+
+def test_peek_pages_backwards_with_first_id_and_has_more(session_fixture: _Fixture) -> None:
+    """before pages walk older history, returning each page chronologically."""
+    session_fixture.conv_store.append(
+        session_fixture.child_conv_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_history_pages",
+                data=MessageData(
+                    role="assistant",
+                    agent="researcher",
+                    content=[{"type": "output_text", "text": str(i)}],
+                ),
+            )
+            for i in range(7)
+        ],
+    )
+    tool = SysSessionGetHistoryTool()
+
+    def read(**extra: object) -> dict[str, Any]:
+        return json.loads(
+            tool.invoke(
+                json.dumps(
+                    {
+                        "conversation_id": session_fixture.child_conv_id,
+                        "tail_items": 3,
+                        **extra,
+                    }
+                ),
+                session_fixture.ctx,
+            )
+        )
+
+    newest = read()
+    older = read(before=newest["first_id"])
+    oldest = read(before=older["first_id"])
+    assert newest["has_more"] is True
+    assert older["has_more"] is True
+    assert oldest["has_more"] is False
+    assert [item["content"] for item in oldest["items"] + older["items"] + newest["items"]] == [
+        "find the auth bug",
+        "looking at handlers.py",
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+    ]
+    assert oldest["first_id"] == oldest["items"][0]["id"]
+    assert newest["last_id"] == newest["items"][-1]["id"]
+
+
+def test_peek_pages_forward_and_filters_item_type(session_fixture: _Fixture) -> None:
+    """after pages are chronological, and type filtering skips other items."""
+    first = session_fixture.conv_store.list_items(session_fixture.child_conv_id, order="asc")
+    session_fixture.conv_store.append(
+        session_fixture.child_conv_id,
+        [
+            NewConversationItem(
+                type="function_call",
+                response_id="resp_forward_poll",
+                data=FunctionCallData(
+                    agent="researcher", name="search", arguments="{}", call_id="call_1"
+                ),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="resp_forward_poll",
+                data=MessageData(
+                    role="assistant",
+                    agent="researcher",
+                    content=[{"type": "output_text", "text": "new"}],
+                ),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="resp_forward_poll",
+                data=MessageData(
+                    role="assistant",
+                    agent="researcher",
+                    content=[{"type": "output_text", "text": "newer"}],
+                ),
+            ),
+        ],
+    )
+    tool = SysSessionGetHistoryTool()
+
+    def read(cursor: str) -> dict[str, Any]:
+        return json.loads(
+            tool.invoke(
+                json.dumps(
+                    {
+                        "conversation_id": session_fixture.child_conv_id,
+                        "tail_items": 1,
+                        "after": cursor,
+                        "item_type": "message",
+                    }
+                ),
+                session_fixture.ctx,
+            )
+        )
+
+    first_cursor = first.last_id
+    assert first_cursor is not None
+    first_poll = read(first_cursor)
+    second_poll = read(first_poll["last_id"])
+    assert [item["content"] for item in first_poll["items"]] == ["new"]
+    assert first_poll["has_more"] is True
+    assert [item["content"] for item in second_poll["items"]] == ["newer"]
+    assert second_poll["has_more"] is False
+    assert first_poll["first_id"] == first_poll["last_id"]
+
+
+def test_peek_maps_stale_cursor(session_fixture: _Fixture) -> None:
+    foreign_cursor = session_fixture.conv_store.append(
+        session_fixture.parent_conv_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_foreign_cursor",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "x"}]),
+            )
+        ],
+    )[0].id
+    payload = json.loads(
+        SysSessionGetHistoryTool().invoke(
+            json.dumps(
+                {
+                    "conversation_id": session_fixture.child_conv_id,
+                    "before": foreign_cursor,
+                }
+            ),
+            session_fixture.ctx,
+        )
+    )
+    assert payload["error"] == "stale_cursor"
+    assert payload["conversation_id"] == session_fixture.child_conv_id
+    assert "no longer exists" in payload["detail"]
+
+
+@pytest.mark.parametrize("filtered", [False, True], ids=["before-cursor", "item-type"])
+def test_peek_omits_pending_elicitation_on_historical_or_filtered_reads(
+    session_fixture: _Fixture, filtered: bool
+) -> None:
+    pending_elicitations.record_publish(
+        session_fixture.child_conv_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": "elicit_history",
+            "params": {"mode": "form", "message": "Waiting", "requestedSchema": {}},
+        },
+    )
+    if filtered:
+        read_args: dict[str, object] = {"item_type": "message"}
+    else:
+        cursor = session_fixture.conv_store.list_items(session_fixture.child_conv_id).last_id
+        assert cursor is not None
+        read_args = {"before": cursor}
+    payload = json.loads(
+        SysSessionGetHistoryTool().invoke(
+            json.dumps({"conversation_id": session_fixture.child_conv_id, **read_args}),
+            session_fixture.ctx,
+        )
+    )
+    assert all(item["type"] != "pending_elicitation" for item in payload["items"])
+
+
+def test_peek_error_projection_includes_id_and_timestamp(session_fixture: _Fixture) -> None:
+    stored = session_fixture.conv_store.append(
+        session_fixture.child_conv_id,
+        [
+            NewConversationItem(
+                type="error",
+                response_id="resp_error_history",
+                data=ErrorData(source="execution", code="run_failed", message="could not finish"),
+            )
+        ],
+    )[0]
+    payload = json.loads(
+        SysSessionGetHistoryTool().invoke(
+            json.dumps({"conversation_id": session_fixture.child_conv_id, "tail_items": 1}),
+            session_fixture.ctx,
+        )
+    )
+    assert payload["items"] == [
+        {
+            "type": "error",
+            "code": "run_failed",
+            "message": "could not finish",
+            "id": stored.id,
+            "created_at": stored.created_at,
+        }
+    ]
+
+
+def test_peek_appends_pending_only_at_after_cursor_tip(session_fixture: _Fixture) -> None:
+    pending_elicitations.record_publish(
+        session_fixture.child_conv_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": "elicit_after_tip",
+            "params": {"mode": "form", "message": "Waiting", "requestedSchema": {}},
+        },
+    )
+    cursor = session_fixture.conv_store.list_items(session_fixture.child_conv_id).last_id
+    assert cursor is not None
+    tool = SysSessionGetHistoryTool()
+
+    def read(**extra: object) -> dict[str, Any]:
+        return json.loads(
+            tool.invoke(
+                json.dumps(
+                    {"conversation_id": session_fixture.child_conv_id, "tail_items": 1, **extra}
+                ),
+                session_fixture.ctx,
+            )
+        )
+
+    at_tip = read(after=cursor)
+    assert at_tip["items"][0]["type"] == "pending_elicitation"
+    assert at_tip["first_id"] is None
+    assert at_tip["last_id"] is None
+
+    session_fixture.conv_store.append(
+        session_fixture.child_conv_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_after_more",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": f"new {index}"}]
+                ),
+            )
+            for index in range(2)
+        ],
+    )
+    more = read(after=cursor)
+    assert more["has_more"] is True
+    assert all(item["type"] != "pending_elicitation" for item in more["items"])
 
 
 def test_close_schema_required_fields_and_no_extra_props() -> None:
@@ -601,7 +895,7 @@ def test_peek_projects_tool_call_and_result_items(
     session_fixture: _Fixture,
 ) -> None:
     """History exposes tool calls and results in their original order."""
-    session_fixture.conv_store.append(
+    stored = session_fixture.conv_store.append(
         session_fixture.child_conv_id,
         [
             NewConversationItem(
@@ -643,12 +937,16 @@ def test_peek_projects_tool_call_and_result_items(
             "type": "tool_call",
             "name": "sys_os_shell",
             "args": '{"command":"pwd"}',
+            "id": stored[0].id,
+            "created_at": stored[0].created_at,
         },
         {
             "role": "tool",
             "type": "tool_result",
             "name": None,
             "content": "/workspace/project",
+            "id": stored[1].id,
+            "created_at": stored[1].created_at,
         },
     ]
 
@@ -703,7 +1001,7 @@ def test_peek_joins_text_blocks_and_ignores_non_text_blocks(
     session_fixture: _Fixture,
 ) -> None:
     """Message projection keeps textual blocks while ignoring images/metadata."""
-    session_fixture.conv_store.append(
+    stored = session_fixture.conv_store.append(
         session_fixture.child_conv_id,
         [
             NewConversationItem(
@@ -739,6 +1037,8 @@ def test_peek_joins_text_blocks_and_ignores_non_text_blocks(
             "role": "assistant",
             "type": "text",
             "content": "first\nsecond",
+            "id": stored[0].id,
+            "created_at": stored[0].created_at,
         }
     ]
 

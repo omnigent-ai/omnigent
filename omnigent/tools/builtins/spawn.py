@@ -16,6 +16,8 @@ from omnigent.entities import (
     Conversation,
     ConversationItem,
 )
+from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
+from omnigent.errors import StaleCursorError
 from omnigent.runtime.prompt import SUBAGENT_WAKE_NOTICE_SHAPE
 from omnigent.spec import AgentSpec
 from omnigent.stores import ConversationStore
@@ -58,6 +60,7 @@ _HISTORY_MAX_TAIL = 50
 # requested tail), so a narrow read can recover one long child result in
 # full; ``content_offset_chars`` pages beyond it for even longer items.
 _HISTORY_MAX_TOTAL_CHARS = _HISTORY_MAX_TAIL * _ACTIVITY_MAX_CHARS
+_HISTORY_ITEM_TYPES = tuple(ITEM_TYPE_TO_DATA_CLS)
 
 # sys_session_close still rewrites the stored title internally to free
 # the DB's ``(parent_conversation_id, title)`` unique slot. API display
@@ -1250,7 +1253,7 @@ def _project_activity_item(
     *,
     max_chars: int = _ACTIVITY_MAX_CHARS,
     offset_chars: int = 0,
-) -> dict[str, str | None]:
+) -> dict[str, Any]:
     """
     Project a conversation item into a compact dict.
 
@@ -1273,7 +1276,7 @@ def _project_activity_item(
     # across all data types (MessageData, FunctionCallData, etc.).
     data = item.data.model_dump()
     if item.type == "function_call":
-        return {
+        projected: dict[str, Any] = {
             "role": "assistant",
             "type": "tool_call",
             "name": data.get("name"),
@@ -1283,8 +1286,8 @@ def _project_activity_item(
                 offset_chars=offset_chars,
             ),
         }
-    if item.type == "function_call_output":
-        return {
+    elif item.type == "function_call_output":
+        projected = {
             "role": "tool",
             "type": "tool_result",
             "name": data.get("name"),
@@ -1294,25 +1297,64 @@ def _project_activity_item(
                 offset_chars=offset_chars,
             ),
         }
-    # Message item — extract role and text content.
-    role = data.get("role", "unknown")
-    text_parts: list[str] = []
-    for block in data.get("content", []):
-        if isinstance(block, dict):
-            text = block.get("text") or block.get("output_text")
-            if text:
-                text_parts.append(text)
-        elif isinstance(block, str):
-            text_parts.append(block)
-    return {
-        "role": role,
-        "type": "text",
-        "content": _truncate(
-            "\n".join(text_parts),
-            max_chars=max_chars,
-            offset_chars=offset_chars,
-        ),
-    }
+    elif item.type == "error":
+        projected = {
+            "type": "error",
+            "code": data.get("code"),
+            "message": _truncate(
+                data.get("message", ""),
+                max_chars=max_chars,
+                offset_chars=offset_chars,
+            ),
+        }
+    else:
+        # Message item — extract role and text content.
+        role = data.get("role", "unknown")
+        text_parts: list[str] = []
+        for block in data.get("content", []):
+            if isinstance(block, dict):
+                text = block.get("text") or block.get("output_text")
+                if text:
+                    text_parts.append(text)
+            elif isinstance(block, str):
+                text_parts.append(block)
+        projected = {
+            "role": role,
+            "type": "text",
+            "content": _truncate(
+                "\n".join(text_parts),
+                max_chars=max_chars,
+                offset_chars=offset_chars,
+            ),
+        }
+    projected["id"] = item.id
+    projected["created_at"] = item.created_at
+    return projected
+
+
+def _validate_history_cursor_args(
+    args: dict[str, Any],
+) -> tuple[str | None, str | None, str | None] | str:
+    """Validate and normalize the optional history cursor and type filter."""
+    cursors: list[str | None] = []
+    for name in ("before", "after"):
+        value = args.get(name)
+        if value is None:
+            cursors.append(None)
+        elif not isinstance(value, str) or not value.strip():
+            return f"{name} must be a non-empty string"
+        else:
+            cursors.append(value.strip())
+    before, after = cursors
+    if before is not None and after is not None:
+        return "before and after cannot be used together"
+    item_type = args.get("item_type")
+    if item_type is not None and (
+        not isinstance(item_type, str) or item_type not in _HISTORY_ITEM_TYPES
+    ):
+        allowed = ", ".join(_HISTORY_ITEM_TYPES)
+        return f"item_type must be one of: {allowed}"
+    return before, after, item_type
 
 
 def _truncate(
@@ -1742,14 +1784,16 @@ class SysSessionGetHistoryTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Read the most recent items from a session's conversation "
-            "without sending input. Global read — any session you can "
-            "access (not just sub-agents in your spawn tree), bounded "
-            "by the server's per-user permission model. Returns the "
-            "tail of conversation items (assistant/user messages, tool "
-            "calls, tool results) in chronological order. Returns "
+            "Read a session's conversation history without sending input. "
+            "Returns up to 50 items in chronological order, with item IDs, "
+            "timestamps, and page cursors. Use before to page toward older "
+            "items or after to poll for newer items; these cursors are "
+            "mutually exclusive. item_type can filter the returned items. "
+            "Global read — any session you can access, bounded by the "
+            "server's per-user permission model. Returns "
             "session_not_found if conversation_id is unknown, or "
-            "session_out_of_tree if the server denies read access."
+            "session_out_of_tree if the server denies read access, or "
+            "stale_cursor when a cursor item no longer exists."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -1788,6 +1832,25 @@ class SysSessionGetHistoryTool(Tool):
                                 f"clamped to {_HISTORY_MAX_TAIL} to keep "
                                 "prompt size bounded."
                             ),
+                        },
+                        "before": {
+                            "type": "string",
+                            "description": (
+                                "Return items strictly older than this item ID. Use the "
+                                "response's first_id to page backward through history."
+                            ),
+                        },
+                        "after": {
+                            "type": "string",
+                            "description": (
+                                "Return items strictly newer than this item ID. Use the "
+                                "response's last_id to poll incrementally."
+                            ),
+                        },
+                        "item_type": {
+                            "type": "string",
+                            "enum": list(_HISTORY_ITEM_TYPES),
+                            "description": "Return only items of this conversation item type.",
                         },
                         "content_max_chars": {
                             "type": "integer",
@@ -1839,6 +1902,10 @@ class SysSessionGetHistoryTool(Tool):
         )
         if isinstance(resolution, str):
             return resolution
+        cursor_args = _validate_history_cursor_args(resolution.args)
+        if isinstance(cursor_args, str):
+            return json.dumps({"error": cursor_args})
+        before, after, item_type = cursor_args
         tail_items = _clamp_tail_items(
             resolution.args.get("tail_items", _HISTORY_DEFAULT_TAIL),
         )
@@ -1858,20 +1925,34 @@ class SysSessionGetHistoryTool(Tool):
         )
         if isinstance(content_offset_chars, str):
             return content_offset_chars
-        page = resolution.conv_store.list_items(
-            resolution.child.id,
-            limit=tail_items,
-            order="desc",
-        )
-        # ``list_items(order="desc")`` returns newest-first; reverse
-        # to chronological order so the LLM reads top-to-bottom.
+        try:
+            # Store cursors follow the selected sort direction: descending
+            # ``after`` walks toward older positions, which is our ``before``.
+            store_after = before if before is not None else after
+            page = resolution.conv_store.list_items(
+                resolution.child.id,
+                limit=tail_items,
+                after=store_after,
+                order="asc" if after is not None else "desc",
+                type=item_type,
+            )
+        except StaleCursorError as exc:
+            return json.dumps(
+                {
+                    "error": "stale_cursor",
+                    "conversation_id": resolution.child.id,
+                    "detail": str(exc),
+                }
+            )
+        # Descending pages need reversing; after pages are already chronological.
+        stored_items = page.data if after is not None else list(reversed(page.data))
         items: list[dict[str, Any]] = [
             _project_activity_item(
                 item,
                 max_chars=content_max_chars,
                 offset_chars=content_offset_chars,
             )
-            for item in reversed(page.data)
+            for item in stored_items
         ]
         # The server's pending index imports ORM models for workspace scoping.
         from omnigent.runtime import pending_elicitations
@@ -1882,10 +1963,11 @@ class SysSessionGetHistoryTool(Tool):
         # show no sign it needs input. Append the index's outstanding
         # prompts after the stored tail — they are the most recent
         # thing the sub-agent did.
-        items.extend(
-            pending_elicitations.project_for_peek(event)
-            for event in pending_elicitations.snapshot_for(resolution.child.id)
-        )
+        if before is None and item_type is None and (after is None or not page.has_more):
+            items.extend(
+                pending_elicitations.project_for_peek(event)
+                for event in pending_elicitations.snapshot_for(resolution.child.id)
+            )
         labelled = _agent_title_from_conversation(resolution.child)
         return json.dumps(
             {
@@ -1893,6 +1975,9 @@ class SysSessionGetHistoryTool(Tool):
                 "agent": labelled.agent,
                 "title": labelled.title,
                 "items": items,
+                "has_more": page.has_more,
+                "first_id": items[0].get("id") if stored_items else None,
+                "last_id": items[len(stored_items) - 1].get("id") if stored_items else None,
             }
         )
 
