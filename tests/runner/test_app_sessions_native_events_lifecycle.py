@@ -1475,7 +1475,7 @@ async def test_opencode_model_switch_records_last_applied_model(
                 json={"type": "model_change", "model": "openai/gpt-5#high"},
             )
             assert response.status_code == 200, response.text
-            assert record.call_args.args[1] == "openai/gpt-5#high"
+            assert record.call_args.args[1:] == ("openai/gpt-5#high", "ses_live")
 
             record.reset_mock()
 

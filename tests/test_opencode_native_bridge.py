@@ -628,6 +628,16 @@ def test_update_last_applied_model(bridge_dir: Path) -> None:
     assert loaded is not None
     assert loaded.last_applied_model is None
 
+    assert update_last_applied_model(bridge_dir, "acme/model-a", "ses_other") is False
+    loaded = read_bridge_state(bridge_dir)
+    assert loaded is not None
+    assert loaded.last_applied_model is None
+
+    assert update_last_applied_model(bridge_dir, "acme/model-b", "ses_abc") is True
+    loaded = read_bridge_state(bridge_dir)
+    assert loaded is not None
+    assert loaded.last_applied_model == "acme/model-b"
+
 
 class _KeyClient:
     def __init__(self, *, fail: str | None = None) -> None:

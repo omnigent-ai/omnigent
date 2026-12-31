@@ -283,7 +283,7 @@ class OpenCodeHttpTransport:
         self._last_applied_model = model
         if self._bridge_dir is not None:
             # Joined: a cancelled turn must not let a later switch land before this write.
-            await to_thread_joined(update_last_applied_model, self._bridge_dir, model)
+            await to_thread_joined(update_last_applied_model, self._bridge_dir, model, session_id)
 
     async def abort(self, session_id: str) -> bool:
         """Interrupt active work via ``POST /api/session/{id}/interrupt``."""

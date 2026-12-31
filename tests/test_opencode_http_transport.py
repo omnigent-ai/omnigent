@@ -19,6 +19,7 @@ import pytest
 from omnigent.harnesses.opencode_native.bridge import (
     OpenCodeNativeBridgeState,
     read_bridge_state,
+    update_opencode_session_id,
     write_bridge_state,
 )
 from omnigent.harnesses.opencode_native.http_transport import (
@@ -310,4 +311,37 @@ async def test_cancelled_model_switch_finishes_its_cache_write_before_returning(
     assert [call[1] for call in client.calls if call[0] == "set_model"] == [
         ("ses_1", "acme", "model-a"),
         ("ses_1", "acme", "model-b"),
+    ]
+
+
+async def test_model_switch_racing_a_tui_session_switch_is_not_recorded(tmp_path: Path) -> None:
+    """A model applied to the session the TUI just left still reaches the new one."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    write_bridge_state(
+        bridge_dir,
+        OpenCodeNativeBridgeState(
+            session_id="conv_1", server_base_url="http://127.0.0.1:1", opencode_session_id="ses_1"
+        ),
+    )
+
+    class _SwitchingClient(_FakeClient):
+        async def set_model(self, session_id: str, **kwargs: Any) -> None:
+            await super().set_model(session_id, **kwargs)
+            if session_id == "ses_1":
+                update_opencode_session_id(bridge_dir, "ses_2")
+
+    client = _SwitchingClient()
+    transport = OpenCodeHttpTransport(bridge_dir=bridge_dir, client_factory=lambda: client)
+    await transport.send_prompt("ses_1", NativePrompt(text="a", model="acme/model-a"))
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert (state.opencode_session_id, state.last_applied_model) == ("ses_2", None)
+
+    await transport.send_prompt("ses_2", NativePrompt(text="b", model="acme/model-a"))
+    state = read_bridge_state(bridge_dir)
+    assert state is not None and state.last_applied_model == "acme/model-a"
+    assert [call[1] for call in client.calls if call[0] == "set_model"] == [
+        ("ses_1", "acme", "model-a"),
+        ("ses_2", "acme", "model-a"),
     ]

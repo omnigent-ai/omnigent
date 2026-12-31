@@ -1215,15 +1215,19 @@ def update_model_override(bridge_dir: Path, model_override: str | None) -> bool:
         return True
 
 
-def update_last_applied_model(bridge_dir: Path, model: str | None) -> bool:
+def update_last_applied_model(
+    bridge_dir: Path, model: str | None, opencode_session_id: str | None = None
+) -> bool:
     """
     Record the model most recently applied to the OpenCode session.
 
     :param bridge_dir: Native OpenCode bridge directory.
     :param model: Qualified model id that ``POST /api/session/{id}/model``
         accepted, e.g. ``"opencode/big-pickle"``, or ``None`` to clear.
+    :param opencode_session_id: Session the model was applied to. When the TUI
+        has since switched sessions, nothing is recorded.
     :returns: ``True`` when the state existed and was updated, ``False`` when
-        no bridge state is present.
+        no bridge state is present or it points at another session.
     """
     if not bridge_dir.is_dir():
         return False
@@ -1232,6 +1236,8 @@ def update_last_applied_model(bridge_dir: Path, model: str | None) -> bool:
     with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
         state = read_bridge_state(bridge_dir)
         if state is None:
+            return False
+        if opencode_session_id is not None and state.opencode_session_id != opencode_session_id:
             return False
         normalized = model.strip() if isinstance(model, str) else None
         _write_bridge_state_unlocked(
