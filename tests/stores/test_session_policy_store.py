@@ -957,3 +957,241 @@ def test_a_sync_reports_a_name_held_by_another_policy_apart_from_a_lost_race(
 
     assert conflict.value.name == "ask"
     assert [policy.id for policy in store.list_for_session(session_id)] == ["f" * 32]
+
+
+@pytest.mark.parametrize("bounded", [False, True], ids=["off", "on"])
+def test_create_policy_name_is_local_to_workspace_scope_and_session(
+    store: SqlAlchemyPolicyStore, session_id: str, other_session_id: str, bounded: bool
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    workspace = current_workspace_id()
+    with serving_features({Feature.BOUNDED_STORE_READS_P1} if bounded else set()):
+        default = store.create_default("a" * 32, "guard", "python", "mod.default")
+        other = store.create("b" * 32, other_session_id, "guard", "python", "mod.other")
+        with workspace_scope(workspace + 1):
+            foreign = store.create("c" * 32, session_id, "guard", "python", "mod.foreign")
+
+        created = store.create(
+            "d" * 32, session_id, "guard", "python", "mod.local", {"limit": 7}, enabled=False
+        )
+        assert created.workspace_id == workspace
+        assert created.scope == "session"
+        assert created.factory_params == {"limit": 7}
+        assert not created.enabled
+        with pytest.raises(IntegrityError, match="Duplicate session policy name") as error:
+            store.create("e" * 32, session_id, "guard", "python", "mod.replacement")
+        assert error.value.params == {"name": "guard"}
+
+        assert store.list_for_session(session_id) == [created]
+        assert store.list_for_session(other_session_id) == [other]
+        assert store.get_default(default.id) == default
+        with workspace_scope(workspace + 1):
+            assert store.list_for_session(session_id) == [foreign]
+
+
+@pytest.mark.parametrize("bounded", [False, True], ids=["off", "on"])
+@pytest.mark.parametrize(
+    ("existing", "duplicate_position", "pages"),
+    [
+        (499, None, 1),
+        (499, 499, 1),
+        (500, None, 2),  # An exact page needs an empty final read only on a miss.
+        (500, 500, 1),
+        (501, None, 2),
+        (501, 500, 1),
+        (501, 501, 2),
+        (1050, None, 3),
+        (1050, 1, 1),
+        (1050, 500, 1),
+        (1050, 501, 2),
+        (1050, 1000, 2),
+        (1050, 1001, 3),
+        (1050, 1050, 3),
+    ],
+)
+def test_create_policy_stops_at_first_matching_page_or_end_of_session(
+    db_uri: str,
+    store: SqlAlchemyPolicyStore,
+    session_id: str,
+    bounded: bool,
+    existing: int,
+    duplicate_position: int | None,
+    pages: int,
+) -> None:
+    from omnigent.db.db_models import SqlPolicy
+    from omnigent.db.enum_codecs import encode_policy_scope, encode_policy_type
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests._helpers.statements import recorded_statements
+
+    engine = get_or_create_engine(db_uri)
+    # Insert in reverse id order so storage order cannot stand in for keyset order.
+    with engine.begin() as conn:
+        conn.execute(
+            sa.insert(SqlPolicy),
+            [
+                {
+                    "id": f"{position:032x}",
+                    "name": f"guard-{position}",
+                    "session_id": session_id,
+                    "scope": encode_policy_scope("session"),
+                    "type": encode_policy_type("python"),
+                    "handler": "mod.original",
+                    "created_at": position,
+                }
+                for position in range(existing, 0, -1)
+            ],
+        )
+
+    reads: list[tuple[str, Any, sa.Select]] = []
+
+    def capture(_conn, _cursor, sql, params, context, _many) -> None:
+        if context.compiled is not None and isinstance(context.compiled.statement, sa.Select):
+            reads.append((sql, params, context.compiled.statement))
+
+    policy_id = "f" * 32
+    name = "guard-new" if duplicate_position is None else f"guard-{duplicate_position}"
+    sa.event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with serving_features({Feature.BOUNDED_STORE_READS_P1} if bounded else set()):
+            with recorded_statements(db_uri) as statements:
+                if duplicate_position is None:
+                    created = store.create(policy_id, session_id, name, "python", "mod.new")
+                else:
+                    with pytest.raises(
+                        IntegrityError, match="Duplicate session policy name"
+                    ) as error:
+                        store.create(policy_id, session_id, name, "python", "mod.new")
+                    assert error.value.params == {"name": name}
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", capture)
+
+    sqlite = engine.dialect.name == "sqlite"
+    expected_reads = pages if bounded else 1
+    budget = ["PRAGMA", "PRAGMA", "BEGIN"] if sqlite else []
+    budget.extend(["SELECT"] * expected_reads)
+    if duplicate_position is None:
+        budget.append("INSERT")
+        assert created.id == policy_id
+        assert created.name == name
+        assert store.get(policy_id, session_id) == created
+    else:
+        assert store.get(policy_id, session_id) is None
+        original = store.get(f"{duplicate_position:032x}", session_id)
+        assert (
+            original is not None and original.name == name and original.handler == "mod.original"
+        )
+    assert [sql.split()[0].upper() for sql in statements] == budget
+    assert len(reads) == expected_reads
+
+    for page, (sql, params, query) in enumerate(reads):
+        compiled = query.compile(dialect=mysql.dialect())
+        mysql_sql = " ".join(compiled.string.split())
+        limit = compiled.params[compiled.positiontup[-1]]
+        assert "policies.scope = %s" in mysql_sql
+        assert "policies.session_id = %s" in mysql_sql
+        assert "policies.workspace_id = %s" in mysql_sql
+        if not bounded:
+            assert all("FORCE INDEX" not in stmt.upper() for stmt in statements)
+            assert "FORCE INDEX" not in mysql_sql
+            assert mysql_sql.startswith("SELECT policies.id FROM policies WHERE ")
+            assert "policies.name_cksum = %s" in mysql_sql
+            assert limit == 1
+            continue
+
+        assert mysql_sql.startswith(
+            "SELECT policies.id, policies.name_cksum FROM policies "
+            "FORCE INDEX (ix_policies_scope_session)"
+        )
+        assert "ORDER BY policies.id ASC LIMIT %s" in mysql_sql
+        assert limit == 500
+        if sqlite:
+            assert params[-2:] == (500, 0)
+            if page:
+                assert bytes(params[-3]) == (page * 500).to_bytes(16, "big")
+            with engine.connect() as conn:
+                plan = str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all())
+            assert "SEARCH policies USING INDEX ix_policies_scope_session" in plan
+            assert "(workspace_id=? AND scope=? AND session_id=?" in plan
+            assert ("id>?" in plan) == (page > 0)
+            assert "TEMP B-TREE" not in plan
+
+
+@pytest.mark.parametrize("bounded", [False, True], ids=["off", "on"])
+def test_create_policy_d1_checks_second_page_within_bind_limit(
+    monkeypatch: pytest.MonkeyPatch, bounded: bool
+) -> None:
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlPolicy
+    from omnigent.db.enum_codecs import encode_policy_scope, encode_policy_type
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests.db.test_d1_fts_dialect import _d1_response
+
+    base_url = "http://d1.test/db"
+    monkeypatch.setenv("CF_D1_BASE_URL", base_url)
+    requests: list[str] = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params", [])
+        assert len(params) <= 100
+        requests.append(sql.split()[0].upper())
+        cursor = backing.execute(sql, params)
+        columns = [col[0] for col in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    uri = "cloudflare_d1://acct:token@db"
+    session_id = "1" * 32
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{base_url}/raw").mock(side_effect=raw)
+        engine = sa.create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            SqlPolicy.__table__.create(engine)
+            monkeypatch.setattr(sqlalchemy_store_module, "get_or_create_engine", lambda _: engine)
+            store = SqlAlchemyPolicyStore(uri)
+            # These ids start with AA in D1's base64 storage order, before the new id.
+            with engine.begin() as conn:
+                conn.execute(
+                    sa.insert(SqlPolicy),
+                    [
+                        {
+                            "id": f"{i:032x}",
+                            "name": f"guard-{i}",
+                            "session_id": session_id,
+                            "scope": encode_policy_scope("session"),
+                            "type": encode_policy_type("python"),
+                            "handler": "mod.original",
+                            "created_at": i,
+                        }
+                        for i in range(1, 501)
+                    ],
+                )
+            with serving_features({Feature.BOUNDED_STORE_READS_P1} if bounded else set()):
+                reads = ["SELECT"] * (2 if bounded else 1)
+                requests.clear()
+                created = store.create("6" * 32, session_id, "guard-new", "python", "mod.new")
+                assert requests == [*reads, "INSERT"]
+                requests.clear()
+                with pytest.raises(IntegrityError, match="Duplicate session policy name") as error:
+                    store.create("7" * 32, session_id, "guard-new", "python", "mod.duplicate")
+                assert error.value.params == {"name": "guard-new"}
+                assert requests == reads
+                assert store.get("6" * 32, session_id) == created
+                assert store.get("7" * 32, session_id) is None
+        finally:
+            engine.dispose()
