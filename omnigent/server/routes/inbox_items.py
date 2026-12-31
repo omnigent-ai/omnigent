@@ -295,10 +295,15 @@ async def _send_to_source(
     ):
         if app.state.host_sharded:
             await _raise_if_runner_on_another_replica(conv, app.state, conversation_store)
-        result = await deliver_turn_result(
-            app, inputs, conv, text, user_id=user_id, stable_id=input_id, user_authored=True
-        )
-    if conv is None or result is False:
+        away = not conv.archived and not inputs.drains_here(app, conv)
+        # With the feature off, nothing delivers an answer once its host is back.
+        if away and not app.state.inbox_decisions_available():
+            result = None
+        else:
+            result = await deliver_turn_result(
+                app, inputs, conv, text, user_id=user_id, stable_id=input_id, user_authored=True
+            )
+    if conv is None or inputs is None or result is False:
         raise OmnigentError(
             "The session that posted this is archived or closed, so it can't take your answer",
             code=ErrorCode.CONFLICT,
@@ -310,6 +315,9 @@ async def _send_to_source(
             "Try again later.",
             code=ErrorCode.RUNNER_UNAVAILABLE,
         )
+    # A host that came back during the save looked for saved answers before this one was there.
+    if result is None and await inputs.deliver_pending(app, conv.id):
+        result = "delivering"
     return (
         "sent" if result == "delivering" else "saved",
         text if saved is None else input_content(saved)[0]["text"],
@@ -342,7 +350,8 @@ def create_inbox_items_router(
     :param enabled: Whether Inbox items are on for the caller, given the caller's
         user id; every route returns 404 when it is false.
     :param decisions_enabled: Whether agents may post decisions and people may reply to
-        other items. A decision posted earlier can be answered either way.
+        other items. When off, a decision posted earlier takes an answer only while its
+        session's host is connected.
     :param conversation_store: Store used to load the posting session.
     :param agent_store: Store used to load that session's agent.
     :param agent_cache: Cache used to load the agent's spec.
