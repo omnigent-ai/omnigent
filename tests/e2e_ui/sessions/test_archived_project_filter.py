@@ -32,12 +32,16 @@ _PAGE_SIZE = 30
 
 
 def _pick_project(page: Page, option_name: str) -> None:
-    """Choose an option of the Project picker, a native select.
+    """Choose an option from the searchable Project combobox popover.
 
     :param option_name: A project name or the literal ``"All projects"``
         reset option, matched by the option's label.
     """
-    page.get_by_test_id("archived-project-filter").select_option(label=option_name)
+    page.get_by_test_id("archived-project-filter").click()
+    if option_name == "All projects":
+        page.get_by_role("option", name="All projects", exact=True).click()
+    else:
+        page.get_by_test_id(f"archived-project-option-{option_name}").click()
 
 
 def test_archived_project_filter_narrows_and_resets(
@@ -77,11 +81,12 @@ def test_archived_project_filter_narrows_and_resets(
         for title in titles.values():
             expect(rows.filter(has_text=title)).to_have_count(1)
 
-        # Both all-archived projects are offered as options.
+        # Both all-archived projects are offered as options in the opened popover.
         picker = page.get_by_test_id("archived-project-filter")
-        expect(picker.get_by_test_id(f"archived-project-option-{proj_a}")).to_be_attached()
-        expect(picker.get_by_test_id(f"archived-project-option-{proj_b}")).to_be_attached()
-        _pick_project(page, proj_a)
+        picker.click()
+        expect(page.get_by_test_id(f"archived-project-option-{proj_a}")).to_be_visible()
+        expect(page.get_by_test_id(f"archived-project-option-{proj_b}")).to_be_visible()
+        page.get_by_test_id(f"archived-project-option-{proj_a}").click()
 
         # Filtered to A: exactly A's rows; B's row is gone.
         expect(rows.filter(has_text=titles["a1"])).to_have_count(1)
