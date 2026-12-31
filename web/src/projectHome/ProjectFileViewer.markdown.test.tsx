@@ -115,10 +115,14 @@ it.each(["description", "ask card", "final result", "folded comment"])(
       );
     mount(<RoutingProvider value={basenamedRouting("/workspace/omnigent")}>{ui}</RoutingProvider>);
     const link = await screen.findByRole("link", { name: "report" });
+    const fileRequests = () =>
+      state.requests.filter(({ url }) => url.pathname.includes(`/files/${fileId}`));
+    expect(fileRequests()).toHaveLength(0);
     fireEvent.click(link);
     expect(await screen.findByRole("dialog")).toBeVisible();
     // The first viewer also loads the editor bundle lazily.
     expect(await screen.findByText(state.content as string, {}, { timeout: 5000 })).toBeVisible();
+    expect(fileRequests().length).toBeGreaterThan(0);
     for (const anchor of window.document.querySelectorAll("a[href]"))
       expect(new URL((anchor as HTMLAnchorElement).href).pathname).not.toMatch(/^\/v1\//);
     expect(new URL((link as HTMLAnchorElement).href).pathname).toBe(

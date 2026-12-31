@@ -45,7 +45,7 @@ import type { PersonMentionForm, RoleMentionForm } from "@/lib/mentionPills";
 import type { LoadedTicketPullRequests } from "./FactoryTicketPullRequests";
 import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
 import { ActivityMediaOpensViewer, FactoryTicketMedia } from "./FactoryTicketMedia";
-import { ticketMediaDocuments } from "./factoryTicketMediaFormat";
+import { TEXT_ATTACHMENT_TITLE, ticketMediaDocuments } from "./factoryTicketMediaFormat";
 
 const NEVER_CHANGED = () => false;
 /** Text longer than either bound folds to an excerpt behind "Show more". */
@@ -149,6 +149,7 @@ function TicketMarkdownLink({
   openProjectFiles = true,
   ...props
 }: ComponentProps<"a"> & { openProjectFiles?: boolean }) {
+  if (props.title === TEXT_ATTACHMENT_TITLE) delete props.title;
   const projectId = useContext(TicketMediaProjectContext);
   const pullRequests = useContext(TicketPullRequestsContext);
   const reference = pullRequests && parsePullRequestRefHref(props.href);

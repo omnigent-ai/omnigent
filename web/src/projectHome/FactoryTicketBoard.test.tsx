@@ -3278,7 +3278,7 @@ describe("Factory ticket board levels", () => {
         content_type: contentType,
       };
       const preview = `![${filename}](${filePath}/content)`;
-      const markdownFileLink = `[${filename}](${filePath}/content)`;
+      const markdownFileLink = `[${filename}](${filePath}/content "Project file")`;
       const textBySource: Record<string, string> = {
         image: `${preview} [![linked](${filePath}/content)](https://example.test/report) [**![file link](${filePath}/content)**](${filePath}/content)`,
         attachment: ticketMediaMarkdown(filename, `${filePath}/content`, true),
@@ -3369,6 +3369,8 @@ describe("Factory ticket board levels", () => {
               : filename,
         },
       );
+      if (source === "attachment") expect(opener).not.toHaveAttribute("title");
+      if (source === "link") expect(opener).toHaveAttribute("title", "Project file");
       if (isLink) {
         expect(opener.tagName).toBe("A");
         expect(opener).toHaveAttribute(
