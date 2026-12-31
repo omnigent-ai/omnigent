@@ -2674,10 +2674,13 @@ def test_agent_output_append_reads_conversation_and_run_labels_with_the_lock(
         conversation_store.append(conversation.id, [reply])
 
     reads = [
-        statement for statement in statements if statement.lstrip().upper().startswith("SELECT")
+        statement
+        for statement in statements
+        if statement.lstrip().upper().startswith(("SELECT", "WITH"))
     ]
     # Only the locking read loads the row; it also carries the run labels.
-    row_reads = [read for read in reads if re.search(r"\bFROM conversations\b", read)]
+    # CockroachDB locks with an UPDATE in a WITH clause.
+    row_reads = [read for read in reads if re.search(r"\b(FROM|UPDATE) conversations\b", read)]
     assert len(row_reads) == 1, reads
     assert "conversation_labels" in row_reads[0]
     # The only multi-key label read left is the latest-activity-error fold's.
@@ -2959,8 +2962,8 @@ def test_append_retry_reuses_prepared_id_and_encoded_payload(
         assert statements.count("BEGIN IMMEDIATE") == 2
     elif store._conv_engine.dialect.name == "cockroachdb":
         # Rows locked by SELECT … FOR UPDATE make concurrent appends abort here.
-        no_op_update = "UPDATE CONVERSATIONS SET UPDATED_AT = UPDATED_AT"
-        assert sum(statement.startswith(no_op_update) for statement in statements) == 2
+        no_op_update = "SET UPDATED_AT=CONVERSATIONS.UPDATED_AT"
+        assert sum(no_op_update in statement for statement in statements) == 2
         assert not any(statement.endswith("FOR UPDATE") for statement in statements)
     else:
         assert sum(statement.endswith("FOR UPDATE") for statement in statements) == 2
