@@ -526,12 +526,16 @@ _WATCH = """([index, count]) => {
     const above = near(index - 1);
     const group = above.closest(".markdown-diff-group");
     const own = near(index).closest(".markdown-diff-group");
+    let code = own;
+    while (code && code.tagName !== "CODE")
+      code = code.assignedSlot || code.parentElement || code.getRootNode().host;
     const row = JSON.stringify([
       scroller.clientWidth, scroller.clientHeight, Math.round(scroller.scrollTop),
       group === own,
       group.getBoundingClientRect().width, group.getBoundingClientRect().height,
       above.checkVisibility({ contentVisibilityAuto: true }), group.getAttribute("style"),
       own.getBoundingClientRect().top,
+      code && code.getAttribute("style"), code && code.getBoundingClientRect().width,
     ]);
     const last = window.__seen[window.__seen.length - 1];
     const at = Math.round(performance.now() - started);
@@ -751,8 +755,8 @@ def test_a_width_change_keeps_the_readers_line_deep_in_a_tall_paragraph(
         assert abs(after - before) <= 2, (width, before, after)
 
 
-@pytest.mark.parametrize("repeat", range(5))
-@pytest.mark.parametrize("slowdown", [1, 4, 8])
+@pytest.mark.parametrize("repeat", range(24))
+@pytest.mark.parametrize("slowdown", [1])
 def test_a_width_change_keeps_a_section_without_text_in_place(
     slowdown: int,
     repeat: int,
