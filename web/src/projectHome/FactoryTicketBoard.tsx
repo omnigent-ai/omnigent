@@ -790,7 +790,7 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
   if (
     rulesDialog !== null &&
     ((settings.data?.beta_available === false && rulesDialog !== "mandate") ||
-      (rulesDialog === "settings" && !owner) ||
+      (rulesDialog === "settings" && !creatorControls) ||
       (rulesDialog === "mandate" &&
         settings.data !== undefined &&
         !teamAccess(owner, settings.data.permission_level).canManage) ||
@@ -1378,7 +1378,7 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
                     onMandate={() => setRulesDialog("mandate")}
                     onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
-                    onSettings={owner ? () => setRulesDialog("settings") : undefined}
+                    onSettings={creatorControls ? () => setRulesDialog("settings") : undefined}
                     onBackToChat={() => {
                       chatReturnTakesFocus.current = true;
                     }}
@@ -1569,7 +1569,7 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
           }}
         />
       )}
-      {rulesDialog === "settings" && settings.data.beta_available === true && owner && (
+      {rulesDialog === "settings" && settings.data.beta_available === true && creatorControls && (
         <ProjectSettingsDialog
           open
           projectId={projectId}

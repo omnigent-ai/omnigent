@@ -2801,3 +2801,28 @@ it("keeps a non-owner creator's off switch disabled while settings are rechecked
     await act(async () => release());
   }
 });
+
+it.each([{}, { host_id: "h1", workspace: "/work/example" }])(
+  "protects an unreadable team's filtered config and saves readable shared settings (%j)",
+  async (config) => {
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", shared: true, config });
+    projectPatch.mockResolvedValue({ id: "p_1", name: "Work", shared: true, config });
+    renderDialog();
+    const save = await screen.findByTestId("project-settings-save");
+    await waitFor(() => expect(projectGet).toHaveBeenCalled());
+    if (Object.keys(config).length === 0) {
+      expect(
+        await screen.findByText(
+          "Only the project owner or a team project Manager can change these settings.",
+        ),
+      ).toBeInTheDocument();
+      expect(save).toBeDisabled();
+      fireEvent.submit(save.closest("form")!);
+      expect(projectPatch).not.toHaveBeenCalled();
+    } else {
+      await waitFor(() => expect(save).toBeEnabled());
+      fireEvent.click(save);
+      await waitFor(() => expect(projectPatch).toHaveBeenCalled());
+    }
+  },
+);

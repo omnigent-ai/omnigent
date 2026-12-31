@@ -57,6 +57,7 @@ import { FactoryAvatar } from "./FactoryAvatar";
 import { personName } from "./factoryTicketLabels";
 import {
   APPROVAL_SKIPPING_MODES,
+  OWNER_ONLY_OVERRIDE_KEYS,
   IdentitySessionSettings,
   sameOverrides,
   normalizedOverrides,
@@ -436,7 +437,7 @@ export function FactoryTeamEditor({
               {editorPane === NEW_ROLE && (
                 <NewMemberForm
                   projectId={projectId}
-                  owner={access.owner}
+                  creatorControls={creatorControls}
                   agentSelectionSupported={agentSelectionSupported}
                   onCreated={(id) => selectAfterWrite(id, NEW_ROLE)}
                 />
@@ -728,12 +729,12 @@ export function useTeamCache(projectId: string) {
 
 function NewMemberForm({
   projectId,
-  owner,
+  creatorControls,
   agentSelectionSupported,
   onCreated,
 }: {
   projectId: string;
-  owner: boolean;
+  creatorControls: boolean;
   agentSelectionSupported: boolean;
   onCreated: (identityId: string) => void;
 }) {
@@ -749,7 +750,9 @@ function NewMemberForm({
       createIdentity(projectId, {
         name: name.trim(),
         instructions,
-        ...(owner && agentSelectionSupported && agentId !== null && { agent_id: agentId }),
+        ...(creatorControls &&
+          agentSelectionSupported &&
+          agentId !== null && { agent_id: agentId }),
         ...(Object.keys(submittedOverrides).length > 0 && {
           session_overrides: submittedOverrides,
         }),
@@ -784,7 +787,7 @@ function NewMemberForm({
           onAgentChange={setAgentId}
           agentSelectionSupported={agentSelectionSupported}
           onChange={setOverrides}
-          owner={owner}
+          creatorControls={creatorControls}
           canEdit={!create.isPending}
           className="border-0 p-0"
         />
@@ -1064,14 +1067,20 @@ function IdentityPane({
     identity.agent_id === null || typeof identity.agent_id === "string";
   const [saved, setSaved] = useState<string | null>(null);
   const edit: IdentityEdit = {};
-  if (access.owner && agentSelectionSupported && agentId !== identity.agent_id)
+  if (creatorControls && agentSelectionSupported && agentId !== identity.agent_id)
     edit.agent_id = agentId;
   if (!identity.is_lead && name.trim() !== identity.name) edit.name = name.trim();
   if (instructions !== identity.instructions) edit.instructions = instructions;
-  // The overlay replaces the stored one, so it goes only when it changed.
+  // Send only changed overlays; non-owner restricted clears must be explicit.
   const submittedOverrides = normalizedOverrides(overrides);
   if (!sameOverrides(submittedOverrides, normalizedOverrides(identity.session_overrides)))
-    edit.session_overrides = submittedOverrides;
+    edit.session_overrides = { ...submittedOverrides };
+  if (edit.session_overrides && creatorControls && !access.owner) {
+    for (const key of OWNER_ONLY_OVERRIDE_KEYS) {
+      if (key in identity.session_overrides && !(key in submittedOverrides))
+        edit.session_overrides[key] = null;
+    }
+  }
   const blockedSettings =
     edit.session_overrides !== undefined &&
     typeof overrides.permission_mode === "string" &&
@@ -1090,12 +1099,21 @@ function IdentityPane({
   const customSettings =
     (agentId !== null && !fromProjectDefault) ||
     Object.keys(submittedOverrides).length > 0 ||
-    // Settings only the owner sees count for others; the owner's own draft speaks for itself.
-    (!access.owner && ownerSetKeys.length > 0);
+    // Hidden settings count for others; a creator-controls caller's draft speaks for itself.
+    (!creatorControls && ownerSetKeys.length > 0);
   const save = useMutation({
     mutationKey,
     mutationFn: (change: IdentityEdit) => updateIdentity(projectId, identity.id, change),
     onSuccess: async (next, change) => {
+      if (creatorControls && !access.owner) {
+        await refresh();
+        setSaved(
+          change.name !== undefined || change.instructions !== undefined
+            ? SNAPSHOT_NOTE
+            : SETTINGS_NOTE,
+        );
+        return;
+      }
       cacheIdentity(next);
       setName(next.name);
       setInstructions(next.instructions);
@@ -1148,7 +1166,7 @@ function IdentityPane({
             if (open) setSettingsOpened(true);
           }}
         >
-          {settingsOpened && access.canManage && !access.owner && (
+          {settingsOpened && access.canManage && !creatorControls && (
             <FactoryIdentityPlacement
               projectId={projectId}
               identityId={identity.id}
@@ -1164,7 +1182,7 @@ function IdentityPane({
             agentSelectionSupported={agentSelectionSupported}
             ownerSet={identity.owner_set ? ownerSetKeys : undefined}
             permission={
-              !access.owner ||
+              !creatorControls ||
               (overrides.harness === identity.session_overrides.harness &&
                 overrides.host_id === identity.session_overrides.host_id &&
                 overrides.model === identity.session_overrides.model &&
@@ -1180,7 +1198,7 @@ function IdentityPane({
               setOverrides(next);
               setSaved(null);
             }}
-            owner={access.owner}
+            creatorControls={creatorControls}
             canEdit={canEdit && !busy}
             className="border-0 p-0"
           />
@@ -1229,9 +1247,9 @@ function IdentityPane({
         )}
         {blockedSettings && !settingsOpen && (
           <p className="text-sm text-muted-foreground">
-            {access.owner
+            {creatorControls
               ? "Choose a supported permission mode under Agent & model to save these settings."
-              : "Ask the project owner to choose a supported permission mode before saving these settings."}
+              : "Ask the project owner or a team project Manager to choose a supported permission mode before saving these settings."}
           </p>
         )}
         {canEdit ? (
