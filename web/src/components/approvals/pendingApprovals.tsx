@@ -227,7 +227,7 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
       ...(meta === undefined ? {} : { _meta: meta }),
     }).then(
       (reply) => {
-        if (pendingSubmissions.current.get(elicitationId) !== verdict) return true;
+        if (pendingSubmissions.current.get(elicitationId) !== verdict) return !reply.alreadyAnswered;
         if (reply.alreadyAnswered) {
           // The competing answer can still fail, so keep this answer ready to retry.
           restorePending("in_flight");
