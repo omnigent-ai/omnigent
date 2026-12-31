@@ -560,9 +560,10 @@ class SysSessionListTool(Tool):
             "default; when more remain, pass page.next_cursor as cursor to continue. "
             "sub_agents stays complete. "
             "Pass needs_user true to find every session that needs the user, however old: "
-            "an unanswered question or approval (waiting_for says what it asks), a prompt "
-            "only its terminal shows (blocked_on), or a turn that failed in the last 7 "
-            "days. turn_state means the same as in sys_session_get_info."
+            "an unanswered question or approval, in the session or in the user's Inbox "
+            "(waiting_for says what it asks), a prompt only its terminal shows (blocked_on), "
+            "or a turn that failed in the last 7 days. turn_state means the same as in "
+            "sys_session_get_info."
         )
 
     def get_schema(self) -> dict[str, Any]:

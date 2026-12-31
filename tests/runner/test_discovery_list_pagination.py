@@ -1767,6 +1767,63 @@ async def test_sys_session_list_needs_user_finds_who_waits_on_the_user_and_for_w
 
 
 @pytest.mark.asyncio
+async def test_sys_session_list_needs_user_finds_questions_waiting_in_the_inbox() -> None:
+    """A session that asked in the Inbox and ended its turn looks idle, but needs the user."""
+    rows = _worker_rows(4, set())
+    for row in rows:
+        row["status"] = "idle"
+    rows[0].update(status="running", pending_elicitations_count=1)
+    prompting, _, asking, posting = (str(row["id"]) for row in rows)
+    question = {"question": "Which database?", "options": [{"label": "A"}, {"label": "B"}]}
+    asks = [{"type": "chart", "chart": {}}, {"type": "questions", "questions": [question]}]
+    items = [
+        {"id": f"item{index}", "source_session_id": session_id, "title": "Cart", "media": media}
+        for index, (session_id, media) in enumerate(
+            [(prompting, asks), *[(asking, asks)] * 4, (posting, [])]
+        )
+    ]
+    sessions, _ = _prompt_server(rows, {prompting: [{"message": "Allow Bash?"}]})
+    inbox: list[httpx.Request] = []
+    failure: int | None = None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/v1/inbox/items":
+            return sessions(request)
+        inbox.append(request)
+        if failure is not None:
+            return httpx.Response(failure)
+        # Two pages, so an old question behind newer items is found too.
+        first = "after" not in request.url.params
+        page = items[:2] if first else items[2:]
+        return httpx.Response(200, json={"data": page, "next_cursor": "1:a" if first else None})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        await _call_session(client, {})
+        assert inbox == [], "a plain listing doesn't read the Inbox"
+        result = await _call_session(client, {"needs_user": True})
+        failure = 404
+        without_inbox = await _call_session(client, {"needs_user": True})
+        failure = 503
+        unread = await _call_session(client, {"needs_user": True})
+
+    def asked(index: int) -> dict[str, object]:
+        questions = [{"question": "Which database?", "options": ["A", "B"]}]
+        return {"inbox_item_id": f"item{index}", "prompt": "Cart", "questions": questions}
+
+    assert inbox[0].url.params.get_list("status") == ["unread", "read"]
+    assert {row["session_id"]: row["waiting_for"] for row in result["sessions"]} == {
+        prompting: [{"elicitation_id": "e1", "prompt": "Allow Bash?"}, asked(0)],
+        asking: [asked(1), asked(2), asked(3)],
+    }
+    for other in (without_inbox, unread):
+        assert [row["session_id"] for row in other["sessions"]] == [prompting]
+    assert "note" not in result and "note" not in without_inbox
+    assert "couldn't be read in full" in unread["note"]
+
+
+@pytest.mark.asyncio
 async def test_sys_session_list_needs_user_bounds_prompt_reads_and_output() -> None:
     """Many long prompts cost at most 25 reads, and what doesn't fit continues by cursor."""
     rows = _worker_rows(40, set())

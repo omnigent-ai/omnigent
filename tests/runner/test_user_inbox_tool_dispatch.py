@@ -6,6 +6,7 @@ import json
 from dataclasses import replace
 from typing import Any
 
+import httpx
 import pytest
 
 from omnigent.automations_availability import with_inbox_decisions
@@ -32,6 +33,12 @@ class _Resp:
 
     def json(self) -> object:
         return self._body
+
+    def raise_for_status(self) -> _Resp:
+        if self.status_code >= 400:
+            request = httpx.Request("GET", "http://server")
+            raise httpx.HTTPStatusError("refused", request=request, response=self)  # type: ignore[arg-type]
+        return self
 
 
 class _RecordingClient:
