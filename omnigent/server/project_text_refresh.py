@@ -114,9 +114,13 @@ async def _run_project_refresh(
     on entry, so a disabled project stops at its next pass. Nothing runs between the last
     dirty check and the removal below, so no edit slips in unseen."""
     try:
+        from omnigent.factory.instructions import one_read_per_pass
+
         scope = identity_id
         while _enabled(app, owner_id):
-            await _refresh_project_sessions(app, project_id, owner_id, scope)
+            # The pass's sessions share project-wide reads, such as the memory index.
+            with one_read_per_pass():
+                await _refresh_project_sessions(app, project_id, owner_id, scope)
             if not refresh.dirty:
                 return
             # One dirty scope covers the next pass; several cover the whole project.
@@ -137,11 +141,14 @@ async def _push_text(
     envelope = await with_session_instructions({SESSION_INIT_PAYLOAD_KEY: {}}, conversation)
     init = envelope.get(SESSION_INIT_PAYLOAD_KEY)
     text = init.get("session_instructions") if isinstance(init, dict) else None
-    if not isinstance(text, str):
+    if not isinstance(init, dict) or not isinstance(text, str):
         return None
+    body = {"session_instructions": text}
+    if "session_update_instructions" in init:
+        body["session_update_instructions"] = init["session_update_instructions"]
     return await runner_client.post(
         f"/v1/sessions/{quote(conversation.id, safe='')}/instructions",
-        json={"session_instructions": text},
+        json=body,
         timeout=timeout,
         extensions={"runner_tunnel_generation": generation},
     )

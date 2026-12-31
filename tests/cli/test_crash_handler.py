@@ -175,14 +175,6 @@ def test_save_report_keeps_every_same_second_report(data_dir: Path) -> None:
     }
 
 
-def test_save_report_collision_disambiguates(data_dir: Path) -> None:
-    ch.install_crash_handler("omnigent", "omnigent-ai/omnigent")
-    a = ch._save_report("x\n")
-    b = ch._save_report("y\n")  # same second → pid-suffixed
-    assert a != b
-    assert a.exists() and b.exists()
-
-
 # --------------------------------------------------------------------------- #
 # Rendering: non-TTY is plain, TTY is header + copyable path (no box)
 # --------------------------------------------------------------------------- #
