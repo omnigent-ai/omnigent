@@ -5800,3 +5800,262 @@ def test_a_failure_is_recorded_even_if_its_wait_cannot_be_worked_out(
     monkeypatch.setattr(sqlalchemy_store, "next_scheduled_time", out_of_time)
     assert _start(store, task.id, run=run).status == "failed"
     assert store.get(task.id).next_run_at == run.scheduled_at + 120
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["off", "on"])
+@pytest.mark.parametrize(
+    ("count", "position", "status"),
+    [(1, 0, "failed"), (2, 0, "skipped"), (2, 1, "succeeded"), (3, 2, "failed")],
+)
+def test_finish_startup_purge_finished_deleted_task(
+    store, monkeypatch, enabled, count, position, status
+) -> None:
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.server import feature_flags
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+
+    # Neither an identically keyed task in another workspace nor another local
+    # task should keep the last claim's task alive.
+    with workspace_scope(31):
+        foreign = _due_task(store)
+        foreign_run = _claim_next(store, foreign.id)
+        foreign_task = store.get(foreign.id)
+    other = _due_task(store, "other")
+    other_run = _claim_next(store, other.id)
+    task = _due_task(store)
+    claims = [_claim_next(store, task.id) for _ in range(count)]
+    assert store.delete(task.id)
+    deleted = store.get(task.id)
+    assert deleted.state == "deleted"
+    assert store.list_runs(task.id)[0] == claims[::-1]
+    finishing = claims.pop(position)
+
+    features = frozenset({Feature.BOUNDED_STORE_READS_P1}) if enabled else frozenset()
+    flags = FeatureFlags(enabled_features=features)
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
+    probes = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if "FROM scheduled_task_runs" in statement and "LIMIT" in statement:
+            probes.append((statement, parameters, context.compiled.statement))
+
+    sa.event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        with recorded_statements(engines=[store._engine]) as statements:
+            result = store.transition_starting_run(
+                finishing,
+                now=lambda: finishing.fired_at + 1,
+                status=status,
+                conversation_id=_uid("delivered") if status == "succeeded" else None,
+            )
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", capture)
+
+    assert result.id == finishing.id and result.status == status
+    assert result.finished_at == finishing.fired_at + 1
+    assert store.get_run(finishing.id) is None
+    assert store.list_runs(task.id) == (claims[::-1], None)
+    assert store.get(task.id) == (deleted if claims else None)
+    assert store.get_run(other_run.id) == other_run
+    with workspace_scope(31):
+        assert store.get(task.id) == foreign_task
+        assert store.get_run(foreign_run.id) == foreign_run
+
+    [(sql, params, probe)] = probes
+    assert sql in statements
+    index = "ix_scheduled_task_runs_scheduled_task_id"
+    compiled = probe.compile(dialect=mysql.dialect())
+    mysql_sql = " ".join(str(compiled).split())
+    assert mysql_sql.endswith("FOR UPDATE")
+    limit = 2 if enabled else 1
+    assert compiled.params[compiled.positiontup[-1]] == limit
+    if store._engine.dialect.name == "sqlite":
+        assert params[-2:] == (limit, 0)
+    if enabled:
+        for statement in (sql, mysql_sql):
+            where = statement.split("WHERE", 1)[1].split("ORDER BY", 1)[0]
+            assert "!=" not in where and "<>" not in where
+            order = "ORDER BY scheduled_task_runs.scheduled_at ASC, scheduled_task_runs.id ASC"
+            assert f"{order} LIMIT" in " ".join(statement.split())
+        assert f"FORCE INDEX ({index})" in mysql_sql
+        _assert_sqlite_seeks(store, [(sql, params)], index)
+    else:
+        assert re.search(r"scheduled_task_runs\.id (?:!=|<>)", sql)
+        assert "ORDER BY" not in sql
+        assert "FORCE INDEX" not in mysql_sql
+        assert all("FORCE INDEX" not in statement for statement in statements)
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["off", "on"])
+@pytest.mark.parametrize("count,position", [(1, 0), (2, 0), (2, 1), (3, 2)])
+def test_purge_finished_deleted_task_before_delete_flushes(
+    store, monkeypatch, enabled, count, position
+) -> None:
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import encode_scheduled_task_run_status
+    from omnigent.server import feature_flags
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import _purge_finished_deleted_task
+
+    features = frozenset({Feature.BOUNDED_STORE_READS_P1}) if enabled else frozenset()
+    flags = FeatureFlags(enabled_features=features)
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
+    task = _due_task(store)
+    claims = [_claim_next(store, task.id) for _ in range(count)]
+    assert store.delete(task.id)
+    deleted = store.get(task.id)
+    # Tie the timestamps so only the ID determines which row the probe sees first.
+    with store._session_immediate("test_tied_claims") as session:
+        session.execute(
+            sa.update(SqlScheduledTaskRun)
+            .where(
+                SqlScheduledTaskRun.workspace_id == task.workspace_id,
+                SqlScheduledTaskRun.scheduled_task_id == task.id,
+            )
+            .values(scheduled_at=claims[0].scheduled_at)
+        )
+    remaining = store.list_runs(task.id)[0][::-1]
+    assert [run.id for run in remaining] == sorted(run.id for run in claims)
+    finishing = remaining.pop(position)
+    with store._session_immediate("test_deferred_delete") as session, session.no_autoflush:
+        parent = session.get(SqlScheduledTask, (task.workspace_id, task.id), with_for_update=True)
+        row = session.get(SqlScheduledTaskRun, (task.workspace_id, finishing.id))
+        row.status = encode_scheduled_task_run_status("failed")
+        _purge_finished_deleted_task(session, parent, row)
+    assert store.list_runs(task.id) == (remaining[::-1], None)
+    assert store.get(task.id) == (deleted if remaining else None)
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["off", "on"])
+@pytest.mark.parametrize(
+    ("deleted", "status", "wrong_workspace"),
+    [
+        (False, "failed", False),
+        (True, "starting", False),
+        (True, "running", False),
+        (True, "failed", True),
+    ],
+)
+def test_finish_startup_skips_purge_finished_deleted_task(
+    store, monkeypatch, enabled, deleted, status, wrong_workspace
+) -> None:
+    from omnigent.server import feature_flags
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+
+    features = frozenset({Feature.BOUNDED_STORE_READS_P1}) if enabled else frozenset()
+    flags = FeatureFlags(enabled_features=features)
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
+    task = _due_task(store)
+    run = _claim_next(store, task.id)
+    if deleted:
+        assert store.delete(task.id)
+    before = store.get(task.id)
+    assert before.state == ("deleted" if deleted else "active")
+    with workspace_scope(31 if wrong_workspace else task.workspace_id):
+        with recorded_statements(engines=[store._engine]) as statements:
+            result = store.transition_starting_run(
+                run,
+                now=lambda: run.fired_at + 1,
+                status=status,
+                conversation_id=_uid("attached") if status == "starting" else None,
+            )
+    assert store.get(task.id) == before
+    if wrong_workspace:
+        assert result is None
+        assert store.get_run(run.id) == run
+    else:
+        assert result.status == status
+        assert store.get_run(run.id) == result
+    assert not any(
+        "DELETE FROM" in sql or ("FROM scheduled_task_runs" in sql and "LIMIT" in sql)
+        for sql in statements
+    )
+
+
+@pytest.mark.parametrize("first", [0, 1], ids=["oldest-first", "newest-first"])
+def test_finish_startup_purge_finished_deleted_task_d1(store, monkeypatch, first) -> None:
+    import sqlite3
+    from contextlib import ExitStack, closing
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.server import feature_flags
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _d1_response
+
+    # D1 cannot claim atomically. Copy the same retained leases into each fresh D1 database.
+    task = _due_task(store)
+    runs = [_claim_next(store, task.id) for _ in range(2)]
+    assert store.delete(task.id)
+    deleted = store.get(task.id)
+    assert deleted.state == "deleted"
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+
+    def exercise(enabled: bool):
+        features = frozenset({Feature.BOUNDED_STORE_READS_P1}) if enabled else frozenset()
+        flags = FeatureFlags(enabled_features=features)
+        monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
+
+        probes = []
+
+        def raw(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            sql, params = body["sql"], body.get("params", [])
+            assert len(params) <= 100, sql
+            assert not sql.lstrip().upper().startswith("ANALYZE")
+            if "FROM scheduled_task_runs" in sql and "LIMIT" in sql:
+                probes.append((sql, params))
+            cursor = backing.execute(sql, params)
+            columns = [column[0] for column in cursor.description or ()]
+            response = _d1_response(columns, cursor.fetchall())
+            response["result"][0]["meta"]["changes"] = max(0, cursor.rowcount)
+            return httpx.Response(200, json=response)
+
+        with (
+            closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+            respx.mock() as router,
+            ExitStack() as cleanup,
+        ):
+            router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+            engine = create_engine(uri)
+            cleanup.callback(engine.dispose)
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            monkeypatch.setattr(sqlalchemy_store, "get_or_create_engine", lambda uri: engine)
+            with store._engine.connect() as source, engine.begin() as target:
+                for table in (SqlScheduledTask.__table__, SqlScheduledTaskRun.__table__):
+                    table.create(target)
+                    rows = source.execute(sa.select(table)).mappings().all()
+                    target.execute(table.insert(), [dict(row) for row in rows])
+            d1 = SqlAlchemyScheduledTaskStore(uri)
+            outcomes = []
+            remaining = runs.copy()
+            for position in (first, 0):
+                run = remaining.pop(position)
+                probes.clear()
+                result = d1.transition_starting_run(
+                    run, now=lambda run=run: run.fired_at + 1, status="failed"
+                )
+                assert result.id == run.id and result.status == "failed"
+                [(sql, params)] = probes
+                assert params[-1] == (2 if enabled else 1)
+                plan = backing.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+                _assert_seeks(
+                    str(plan),
+                    "ix_scheduled_task_runs_scheduled_task_id",
+                    "workspace_id=?",
+                    "scheduled_task_id=?",
+                )
+                parent = d1.get(task.id)
+                history = d1.list_runs(task.id)
+                assert parent == (deleted if remaining else None)
+                assert history == (remaining, None)
+                outcomes.append((result, parent, history))
+            return outcomes
+
+    assert exercise(False) == exercise(True)
