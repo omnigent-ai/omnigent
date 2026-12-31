@@ -112,15 +112,18 @@ window.fetch = async function(input, init) {
     window.__posted = true;
   const __late = window.__posted;
   const __mine = /\/v1\/sessions\?.*visibility=mine&expand_families=true$/.test(String(input));
-  if (__mine) window.__listArgs = [input, { ...init, signal: undefined }];
-  // The list as the server answers it just before the turn starts.
-  if (init && init.method === "POST" && String(input).endsWith("/events") && window.__listArgs)
-    window.__before = await __origFetch(...window.__listArgs);
+  const __id = window.location.pathname.split("/").pop();
+  const __early =
+    __mine && __late && !(window.__streamStatuses || []).some((s) => s.status === "running");
   let response = await __origFetch(input, init);
-  if (__mine && __late && window.__before) {
+  if (__early) {
+    // The answer of a server that read the list just before the turn started.
+    const text = await response.text();
+    const body = JSON.parse(text, (key, value) =>
+      value && value.id === __id && value.status ? { ...value, status: "idle" } : value,
+    );
     (window.__log = window.__log || []).push(`${__sent} EARLY LIST USED`);
-    response = window.__before;
-    window.__before = null;
+    response = new Response(JSON.stringify(body), { status: 200, headers: response.headers });
   }
   const __raw = typeof input === "string" ? input : input && input.url ? input.url : "";
   const __path = new URL(__raw, window.location.href);
