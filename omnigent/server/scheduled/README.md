@@ -531,7 +531,9 @@ scheduled runs keep failing to start slows down instead of repeating at full pac
   Run now, ends the wait.
 - **Pausing.** Five in a row over at least an hour pause the automation if the last one
   needs a person to fix it: `continued_session_archived`, `continued_session_context_full`,
-  `continued_session_incompatible` or `host_not_found`. If the automation was edited after
+  `continued_session_incompatible`, `host_not_found`, `sandbox_registration_timeout`, or
+  `continued_session_sandbox_failing` (the continued session's sandbox failed to start three
+  times in a row, such as when its host can no longer sign in). If the automation was edited after
   that run was claimed, it waits instead.
 - **Counting.** Any run that started ends the count, even if its turn failed later. Skipped
   runs, failed retries and failed Run now requests are passed over. A start that recovery

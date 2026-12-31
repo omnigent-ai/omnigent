@@ -175,6 +175,7 @@ from omnigent.server.scheduled.run_sharing import (
     sync_continued_session,
 )
 from omnigent.server.scheduled.schedule import (
+    CONTINUED_SANDBOX_FAILING_ERROR_CODE,
     DEFERRED_START_DEADLINE_S,
     DEFERRED_START_STEPS_S,
     HOST_OFFLINE_ERROR_CODES,
@@ -1858,7 +1859,13 @@ async def _continue_session(
             )
         # A retry wakes the same session, which the server refuses while it backs off.
         progress.retry_would_repeat = _relaunch_backing_off(deps, session_id)
-        await recorder.finish("failed", conversation_id=session_id, **_launch_failure(exc))
+        failing = _failing_sandbox_error(deps, session_id)
+        failure = (
+            {"error": failing, "error_code": CONTINUED_SANDBOX_FAILING_ERROR_CODE}
+            if failing is not None
+            else _launch_failure(exc)
+        )
+        await recorder.finish("failed", conversation_id=session_id, **failure)
         return
     else:
         await _settle_run_label(deps, session_id, recorder.run_id, stamp, sent=True)
@@ -4082,6 +4089,27 @@ def _relaunch_backing_off(deps: FireDeps, session_id: str) -> bool:
     """
     tracker = deps.managed_launches
     return tracker is not None and tracker.unattended_backoff(session_id) is not None
+
+
+# Failed launches in a row after which a session's sandbox needs its owner to fix it;
+# fewer may be a passing provider fault.
+_FAILING_SANDBOX_LAUNCHES = 3
+
+
+def _failing_sandbox_error(deps: FireDeps, session_id: str) -> str | None:
+    """Why the session's sandbox keeps failing to start, or ``None`` while it may recover.
+
+    Counts the launches that failed in a row while the server backs off from waking it.
+    """
+    tracker = deps.managed_launches
+    backoff = tracker.unattended_backoff(session_id) if tracker is not None else None
+    if backoff is None or backoff[0].failures < _FAILING_SANDBOX_LAUNCHES:
+        return None
+    streak = backoff[0]
+    return (
+        f"the session's sandbox failed to start {streak.failures} times in a row "
+        f"(last: {streak.error.rstrip('.')}). Fix that, then send a message in the session"
+    )
 
 
 async def _refuse_timer_wake_without_host_here(

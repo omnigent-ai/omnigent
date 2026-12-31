@@ -214,12 +214,17 @@ HOST_OFFLINE_ERROR_CODES = frozenset({"host_offline", "no_online_host"})
 
 # Failed starts that repeat until a person changes the session or host the automation uses,
 # so it is paused once they keep happening. Any other failure may clear by itself.
+# A continued session whose sandbox keeps failing to start, such as one whose host can no
+# longer sign in. Recorded only once several launches in a row have failed.
+CONTINUED_SANDBOX_FAILING_ERROR_CODE = "continued_session_sandbox_failing"
 PAUSING_STARTUP_ERROR_CODES = frozenset(
     {
         "continued_session_archived",
         "continued_session_context_full",
         "continued_session_incompatible",
+        CONTINUED_SANDBOX_FAILING_ERROR_CODE,
         "host_not_found",
+        "sandbox_registration_timeout",
     }
 )
 # From this many failed starts in a row, the next scheduled run waits.

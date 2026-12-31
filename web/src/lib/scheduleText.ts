@@ -287,6 +287,10 @@ const RUN_FAILURES: Readonly<Record<string, RunFailure>> = {
   },
   sandbox_create_failed: { stage: "Sandbox", reason: "Couldn't create the sandbox." },
   sandbox_registration_timeout: { stage: "Sandbox", reason: "The sandbox didn't connect in time." },
+  continued_session_sandbox_failing: {
+    stage: "Sandbox",
+    reason: "The session's sandbox keeps failing to start. Fix it, then send a message in the session.",
+  },
   runner_start_failed: { stage: "Runner", reason: "The agent didn't start." },
   launch_failed: { stage: "Launch", reason: "The agent session failed to launch." },
   startup_expired: { stage: "Startup", reason: "The run stopped before the agent started." },
