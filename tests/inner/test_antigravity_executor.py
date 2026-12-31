@@ -18,6 +18,7 @@ import collections
 import enum
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
@@ -1269,6 +1270,22 @@ async def test_open_agent_dials_the_local_harness_without_the_proxy_environment(
 
     assert [e.response for e in events if isinstance(e, TurnComplete)] == ["ready"]
     assert len(connections) == 1
+
+
+def test_dial_local_harness_directly_patches_the_installed_sdk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The patched module is the one holding the strategy ``LocalAgentConfig`` dials with."""
+    antigravity = pytest.importorskip("google.antigravity")
+    strategy = antigravity.LocalAgentConfig(save_dir=str(tmp_path)).create_strategy(
+        tool_runner=None, hook_runner=None
+    )
+    sdk_module = sys.modules[type(strategy).__module__]
+    monkeypatch.setattr(sdk_module, "websockets", websockets)
+
+    ag._dial_local_harness_directly()
+
+    assert isinstance(sdk_module.websockets, ag._DirectWebsockets)
 
 
 # ── Interrupt (cancellation) tests — real deterministic sync gates ──────

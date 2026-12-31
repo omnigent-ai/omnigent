@@ -8284,7 +8284,7 @@ def _websocket_connect(
             close_timeout=_CLAUDE_ATTACH_WS_CLOSE_TIMEOUT_S,
             ssl=ssl_ctx,
             user_agent_header=user_agent,
-            # A system proxy would also capture the loopback attach URL.
+            # Dial the server directly, as before websockets 15: ignore system proxies.
             proxy=None,
         ),
     )
