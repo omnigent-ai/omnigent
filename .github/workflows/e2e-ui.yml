@@ -1,7 +1,7 @@
 name: E2E UI Tests
 
 # Runs the Playwright UI suite against a freshly built web SPA, split across
-# a 15-shard matrix. The whole suite (including the native Claude/Codex/Cursor
+# a 20-shard matrix. The whole suite (including the native Claude/Codex/Cursor
 # render-parity tests) runs against the in-process mock LLM and needs NO
 # secrets, so it runs on ALL PRs -- same-repo AND fork -- directly, like ci.yml.
 # (The native_*_mock_session fixtures use the real gateway only when LLM_API_KEY
@@ -106,7 +106,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           IS_DRAFT: ${{ github.event.pull_request.draft }}
           RUN_TESTS: ${{ steps.scope.outputs.ui != 'none' }}
-          NUM_SHARDS: ${{ steps.scope.outputs.ui != 'full' && '2' || '15' }}
+          NUM_SHARDS: ${{ steps.scope.outputs.ui != 'full' && '2' || '20' }}
         run: bash .github/scripts/ci/e2e-shard-matrix.sh
 
   # Build the Codex-parity sidecar ONCE and publish the binary. The
@@ -114,7 +114,7 @@ jobs:
   # openai/codex's core_test_support (~1100 crates). Done lazily inside pytest
   # it lands ~4min (warm) to ~7min (cold) on whichever single shard collects
   # test_codex_goal_mode, leaving that shard less time for tests. Building
-  # here once and handing every shard the ~10MB binary (via the artifact +
+  # here once and handing every shard the ~30MB binary (via the artifact +
   # CODEX_PARITY_SIDECAR_BIN below) keeps the sidecar cost off the shard
   # critical path entirely. Skips on draft PRs (empty matrix -> no shards).
   build-sidecar:
@@ -151,6 +151,8 @@ jobs:
           cargo build --locked \
             --manifest-path tests/codex_parity/sidecar/Cargo.toml \
             --target-dir .tmp-codex-parity-target
+      - name: Strip debug symbols
+        run: strip .tmp-codex-parity-target/debug/codex-parity-sidecar
       - name: Upload sidecar binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -160,7 +162,7 @@ jobs:
           retention-days: 1
 
   browser-contract-shard:
-    name: Browser Contract UI (shard ${{ matrix.shard_id }}/3)
+    name: Browser Contract UI (shard ${{ matrix.shard_id }}/4)
     # It deliberately omits the server, runner, harness CLIs, bubblewrap, tmux,
     # and sidecar. The tests are CPU-bound rendering, so they split across
     # runners rather than xdist workers sharing one runner's CPUs.
@@ -171,7 +173,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard_id: [0, 1, 2]
+        shard_id: [0, 1, 2, 3]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -213,7 +215,7 @@ jobs:
             ${{ runner.os }}-playwright-
 
       - name: Install Playwright Chromium
-        run: uv run playwright install --with-deps chromium
+        run: uv run playwright install chromium
 
       - name: Build web SPA
         env:
@@ -228,7 +230,7 @@ jobs:
           SHARD_ID: ${{ matrix.shard_id }}
         run: |
           targets=(tests/browser_ui)
-          extra_args=(--shard-id="$SHARD_ID" --num-shards=3)
+          extra_args=(--shard-id="$SHARD_ID" --num-shards=4)
           if [[ "$UI_SCOPE" == "dependency" ]]; then
             # Both required smoke files stay on one shard so the check sees them.
             if [[ "$SHARD_ID" != 0 ]]; then
@@ -281,9 +283,9 @@ jobs:
       fail-fast: false
       # Matches NUM_SHARDS so all shards run concurrently (no serialized tail);
       # the suite is in-process mock LLM, so there's no gateway rate-limit cap.
-      max-parallel: 15
-      # Shards from `setup`; [] when skipped. Shard check names live in
-      # merge-ready/required.sh -- keep in sync with NUM_SHARDS above.
+      max-parallel: 20
+      # Shards from `setup`; [] when skipped. merge-ready/required.sh gates on
+      # `E2E UI result`, which fails unless every shard passes.
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
 
     steps:
@@ -320,8 +322,8 @@ jobs:
         # through a tmux pane, so `tmux` must be on PATH.
         # ripgrep: the runner's content search, which Go to File's Text tab journeys use.
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap ripgrep tmux
+          sudo apt-get install -y --no-upgrade bubblewrap ripgrep tmux \
+            || { sudo apt-get update; sudo apt-get install -y bubblewrap ripgrep tmux; }
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       # Fetch the prebuilt Codex-parity sidecar from the build-sidecar job
@@ -348,7 +350,7 @@ jobs:
 
       - name: Install Playwright Chromium
         run: |
-          uv run playwright install --with-deps chromium
+          uv run playwright install chromium
 
       - name: Build web SPA
         # Build BEFORE pytest: Vite's emptyOutDir clobbers the static dir,
@@ -385,12 +387,12 @@ jobs:
       # native render-parity tests boot a real Claude Code / Codex CLI. The
       # rest of the e2e-ui suite (openai-agents) ignores them.
       - name: Install Claude Code CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
         with:
           harness: claude
 
       - name: Install Codex CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
         with:
           harness: codex
 

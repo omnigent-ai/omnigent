@@ -28,6 +28,7 @@ cleared per test below.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import inspect
 import json
@@ -50,6 +51,8 @@ from omnigent.server._elicitation_registry import (
 )
 from omnigent.server.routes import sessions as sessions_route
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.conversation_store import RequestScopedStore
+from tests.server.helpers import start_session_stream_collector
 
 SESSION = "conv_test"
 
@@ -99,6 +102,49 @@ async def test_deferred_clear_closes_coroutine_when_task_factory_rejects(
         loop.set_task_factory(original_factory)
         for coroutine in rejected:
             coroutine.close()
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["runs", "cancelled-before-first-step"])
+async def test_deferred_clear_keeps_its_request_state_until_it_ends(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, cancelled: bool
+) -> None:
+    """
+    The clear holds the state of the request that scheduled it, so it still reaches the
+    child's and the parent's streams after that request has ended. The state closes when
+    the clear ends, also when the clear is cancelled before its first step.
+    """
+    store = RequestScopedStore(db_uri)
+    parent = store.create_conversation()
+    child = store.create_conversation(parent_conversation_id=parent.id)
+    monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0)
+    child_events = await start_session_stream_collector(child.id)
+    parent_events = await start_session_stream_collector(parent.id)
+    try:
+        before = set(sessions_route._deferred_elicitation_clear_tasks)
+        with store.request() as state:
+            sessions_route._schedule_deferred_elicitation_clear(child.id, "e_store", store)
+            [clear] = sessions_route._deferred_elicitation_clear_tasks - before
+            if cancelled:
+                clear.cancel()
+        assert state.holders == 1, "the request has ended; only the clear holds its state"
+
+        with contextlib.suppress(asyncio.CancelledError):
+            await clear
+        assert state.holders == 0
+        if cancelled:
+            await child_events.assert_no_event(within=0.2)
+            await parent_events.assert_no_event(within=0.2)
+        else:
+            resolved = {
+                "type": "response.elicitation_resolved",
+                "elicitation_id": "e_store",
+                "reason": "unanswered",
+            }
+            assert await child_events.next_event() == resolved
+            assert await parent_events.next_event() == resolved
+    finally:
+        await child_events.stop()
+        await parent_events.stop()
 
 
 @pytest.fixture(autouse=True)
@@ -316,6 +362,73 @@ def test_drive_output_without_known_call_id_is_noop() -> None:
     )
 
     assert not a.resolved_elsewhere.is_set()
+
+
+def test_re_mirrored_result_does_not_clear_a_later_prompt() -> None:
+    """
+    A call's result, mirrored while nothing was parked, is claimed once.
+
+    Mirroring it again after an identical prompt parks is a re-delivery of
+    that old result, so it must not resolve the new prompt.
+    """
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_item("toolu_done", "Bash", {"command": "ls"})
+    )
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_output_item("toolu_done")
+    )
+    parked = _park("e_a", "Bash", {"command": "ls"})
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_output_item("toolu_done")
+    )
+
+    assert not parked.resolved_elsewhere.is_set()
+
+
+def test_a_call_id_answered_in_another_session_still_clears_this_prompt() -> None:
+    """Each session claims its own call ids, so another session's answer doesn't consume one."""
+    for session_id in ("conv_other", SESSION):
+        sessions_route._drive_terminal_resolved_elicitation(
+            session_id, _function_call_item("toolu_same", "Bash", {"command": "ls"})
+        )
+    sessions_route._drive_terminal_resolved_elicitation(
+        "conv_other", _function_call_output_item("toolu_same")
+    )
+    parked = _park("e_a", "Bash", {"command": "ls"})
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_output_item("toolu_same")
+    )
+
+    assert parked.resolved_elsewhere.is_set()
+
+
+def test_identical_parked_prompts_clear_oldest_first_once_per_result() -> None:
+    """
+    With two identical prompts parked, each terminal result clears the oldest one left.
+
+    The terminal answers identical questions in call order, so oldest-first pairs
+    each result with its own prompt. A repeated result clears nothing more.
+    """
+    a = _park("e_a", "Bash", {"command": "ls"})
+    b = _park("e_b", "Bash", {"command": "ls"})
+    for call_id in ("toolu_a", "toolu_b"):
+        sessions_route._drive_terminal_resolved_elicitation(
+            SESSION, _function_call_item(call_id, "Bash", {"command": "ls"})
+        )
+
+    for _ in range(2):
+        sessions_route._drive_terminal_resolved_elicitation(
+            SESSION, _function_call_output_item("toolu_a")
+        )
+    assert a.resolved_elsewhere.is_set()
+    assert not b.resolved_elsewhere.is_set()
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_output_item("toolu_b")
+    )
+    assert b.resolved_elsewhere.is_set()
 
 
 def _store_with_mirrored_call(

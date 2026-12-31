@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import itertools
 import json
 import math
 import os
@@ -899,6 +900,46 @@ class _ClaudeRelay(_SignerRelay):
         await super()._handle_http(writer, reader, method, url, request_line, headers_raw)
 
 
+def _profile_launch_env(profile: str) -> dict[str, str]:
+    """Re-derive the gateway launch values the profile's own configuration yields."""
+    from omnigent.runtime.workflow import (
+        _synthesize_databricks_provider,
+        configure_agent_harness_with_provider,
+    )
+
+    # A model is preset so the derivation never consults the model catalog.
+    env = {"HARNESS_CLAUDE_SDK_MODEL": ""}
+    configure_agent_harness_with_provider(
+        env, _synthesize_databricks_provider(profile), harness_type="claude-sdk"
+    )
+    return env
+
+
+def _is_profile_launch_gateway(profile: str, base_url: str, helper: str) -> bool:
+    """Whether the profile's workspace setup recorded exactly this gateway and command.
+
+    A configured workspace launches with its recorded auth command, not the
+    generated one. The setup is recorded per workspace, not per profile, so the
+    command is accepted only when it names this profile and no other. The
+    recorded gateway must also sit on the profile's own workspace host, so an
+    edited record cannot send the profile's token anywhere else.
+    """
+    from omnigent.onboarding.databricks_config import get_workspace_url_for_profile
+
+    workspace_host = urlsplit(get_workspace_url_for_profile(profile) or "").hostname
+    if not workspace_host or urlsplit(base_url).hostname != workspace_host:
+        return False
+    launch_env = _profile_launch_env(profile)
+    if helper != launch_env.get(
+        "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND"
+    ) or base_url != launch_env.get("HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL"):
+        return False
+    words = shlex.split(helper)
+    named = [word.removeprefix("--profile=") for word in words if word.startswith("--profile=")]
+    named += [value for flag, value in itertools.pairwise(words) if flag == "--profile"]
+    return named == [profile]
+
+
 def resolve_claude_model_access(
     env: Mapping[str, str],
     *,
@@ -957,8 +998,20 @@ def resolve_claude_model_access(
                 source_env_names=source_env_names,
                 static_credential_value=token,
             )
-        if databricks_profile:
-            authority = f"https://{urlsplit(base_url).hostname}"
+        from .databricks_executor import databricks_bearer_token_command
+
+        authority = f"https://{urlsplit(base_url).hostname}"
+        # Mint the profile's token only for the profile's own command: any host or
+        # auth-command override names a different identity, so fail closed below.
+        # The helper embeds the profile host as written (case, explicit :443), so
+        # rebuild it from the base URL's origin as written, not the parsed hostname.
+        if databricks_profile and (
+            helper
+            == databricks_bearer_token_command(
+                base_url[: len(base_url) - len(endpoint.path)], databricks_profile
+            )
+            or _is_profile_launch_gateway(databricks_profile, base_url, helper)
+        ):
             executable = _pin_auth_python_runtime(_resolve_auth_executable())
             config_source = (
                 Path(env.get("DATABRICKS_CONFIG_FILE") or (Path.home() / ".databrickscfg"))

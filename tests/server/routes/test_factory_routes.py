@@ -975,7 +975,7 @@ async def test_factory_enable_requires_runtime_defaults_but_disable_recovers(
 async def test_board_readers_refuse_plain_additions_but_keep_saved_readers(
     server: Any, db_uri: str
 ) -> None:
-    """Only newly added projects owned by the caller must have Factory enabled."""
+    """Reader saves need current access, while saved owned plain readers stay removable."""
     client, _, app = await server("factory")
     project = await _project(client, db_uri)
     reader = await _project(client, db_uri, opted_in=False)
@@ -990,7 +990,9 @@ async def test_board_readers_refuse_plain_additions_but_keep_saved_readers(
     settings = app.state.factory.settings
     settings.update(reader, actor_user_id=ALICE, changes={"enabled": True})
     missing = uuid.uuid4().hex
-    saved = await client.patch(url, json={"board_readers": [reader, missing]}, headers=AS_ALICE)
+    refused = await client.patch(url, json={"board_readers": [missing]}, headers=AS_ALICE)
+    assert refused.status_code == 404, refused.text
+    saved = await client.patch(url, json={"board_readers": [reader]}, headers=AS_ALICE)
     assert saved.status_code == 200, saved.text
     settings.update(reader, actor_user_id=ALICE, changes={"enabled": False})
     retained = await client.patch(url, json={"board_readers": [reader]}, headers=AS_ALICE)
@@ -1001,10 +1003,28 @@ async def test_board_readers_refuse_plain_additions_but_keep_saved_readers(
     assert markers[project] is True and markers[reader] is False
     other = await client.post("/v1/projects", json={"name": "Other reader"}, headers=AS_BOB)
     assert other.status_code == 200, other.text
-    readers = [reader, other.json()["id"]]
+    shared_reader = other.json()["id"]
+    settings.update(shared_reader, actor_user_id=BOB, changes={"enabled": True})
+    readers = [reader, shared_reader]
+    refused = await client.patch(url, json={"board_readers": readers}, headers=AS_ALICE)
+    assert refused.status_code == 404, refused.text
+    assert (await client.get(f"/v1/projects/{project}/factory", headers=AS_ALICE)).json()[
+        "board_readers"
+    ] == [reader]
+    share_url = f"/v1/projects/{shared_reader}/factory/shares/{ALICE}"
+    granted = await client.put(share_url, json={"level": "viewer"}, headers=AS_BOB)
+    assert granted.status_code == 200, granted.text
     accepted = await client.patch(url, json={"board_readers": readers}, headers=AS_ALICE)
     assert accepted.status_code == 200, accepted.text
     assert accepted.json()["board_readers"] == readers
+    revoked = await client.delete(share_url, headers=AS_BOB)
+    assert revoked.status_code == 204, revoked.text
+    refused = await client.patch(url, json={"board_readers": readers}, headers=AS_ALICE)
+    assert refused.status_code == 404, refused.text
+    cleared = await client.patch(url, json={"board_readers": [reader]}, headers=AS_ALICE)
+    assert cleared.status_code == 200, cleared.text
+    refused = await client.patch(url, json={"board_readers": readers}, headers=AS_ALICE)
+    assert refused.status_code == 404, refused.text
 
 
 @pytest.mark.asyncio
@@ -1028,7 +1048,7 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     assert view["mandate"] == ("Ship weekly." if status == 200 else "")
     assert view["permission_level"] == level and "board_readers" not in view
     assert "home_space_id" not in view
-    other = uuid.uuid4().hex
+    other = await _project(client, db_uri)
     # The default stages' review stage, until the owner names another.
     assert view["review_stage"] == "review"
     # The helper limit defaults to ten until someone with the level sets it.
@@ -1074,19 +1094,21 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("current_id", "expectation", "status", "remaining_id"),
+    ("current_id", "target_id", "expectation", "status", "remaining_id"),
     [
-        ("overview_1", {"expected_home_space_id": "overview_1"}, 200, None),
-        ("ops_2", {"expected_home_space_id": "overview_1"}, 409, "ops_2"),
-        (None, {"expected_home_space_id": "overview_1"}, 409, None),
-        ("overview_1", {}, 200, None),
+        ("overview_1", None, {"expected_home_space_id": "overview_1"}, 200, None),
+        ("ops_2", None, {"expected_home_space_id": "overview_1"}, 409, "ops_2"),
+        (None, None, {"expected_home_space_id": "overview_1"}, 409, None),
+        ("overview_1", None, {}, 200, None),
+        ("ops_2", "overview_1", {"require_no_home_space": True}, 409, "ops_2"),
     ],
 )
-async def test_home_space_unlink_compares_the_expected_id(
+async def test_home_space_write_compares_the_expected_id(
     server: Any,
     db_uri: str,
     current_id: str | None,
-    expectation: dict[str, str],
+    target_id: str | None,
+    expectation: dict[str, str | bool | None],
     status: int,
     remaining_id: str | None,
 ) -> None:
@@ -1097,7 +1119,7 @@ async def test_home_space_unlink_compares_the_expected_id(
     assert linked.status_code == 200, linked.text
 
     unlinked = await client.patch(
-        url, json={"home_space_id": None, **expectation}, headers=AS_ALICE
+        url, json={"home_space_id": target_id, **expectation}, headers=AS_ALICE
     )
     assert unlinked.status_code == status, unlinked.text
     if status == 409:
@@ -1106,7 +1128,7 @@ async def test_home_space_unlink_compares_the_expected_id(
         assert error["message"] == "The Home space changed."
         assert error["details"] == {"home_space_id": current_id}
     else:
-        assert unlinked.json()["home_space_id"] is None
+        assert unlinked.json()["home_space_id"] == target_id
     settings = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)).json()
     assert settings["home_space_id"] == remaining_id
 
@@ -1986,9 +2008,10 @@ async def test_stage_condition_routes_panel_asks_and_stage_removal(
             # Source-stage Technical review stays owed in the recorded ask after the move.
             assert ask["reason"] == "approved" and set(ask["responders"]) == {ALICE, BOB}
             assert ask["deciders"] == [ALICE]
+            # A Manager in person answers an approved ask; their agent's reply doesn't.
             replied = await client.post(
                 ticket + "/comments",
-                headers=AS_BOB,
+                headers=_from_agent(db_uri, BOB),
                 json={"text": "The release looks good to me."},
             )
             assert replied.status_code == 200, replied.text

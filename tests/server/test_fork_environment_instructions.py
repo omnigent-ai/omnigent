@@ -193,6 +193,7 @@ async def test_the_server_sends_the_guidance_to_a_fork_s_native_launch(
 
     monkeypatch.setattr("omnigent.runner.native.orchestration.memory_startup_guidance", no_memory)
     monkeypatch.setattr(runner_instructions, "_latest", {})
+    monkeypatch.setattr(runner_instructions, "_latest_update", {})
     # The initializer needs the agent and runner a bound session has.
     moved, in_place = (
         dataclasses.replace(
@@ -211,6 +212,8 @@ async def test_the_server_sends_the_guidance_to_a_fork_s_native_launch(
 
     envelope = json.loads(moved_body)[SESSION_INIT_PAYLOAD_KEY]
     assert envelope["session_instructions"] == FORK_ENVIRONMENT_INSTRUCTIONS
+    # The note is for native launches; claude-sdk adds only the part sent for it.
+    assert "sdk_session_instructions" not in envelope
     assert json.loads(in_place_body)[SESSION_INIT_PAYLOAD_KEY]["session_instructions"] == ""
 
     # The runner adds the text it was sent to each native launch of the fork.

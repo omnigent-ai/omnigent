@@ -75,15 +75,16 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { BrowserPane } from "@/components/BrowserPane/BrowserPane";
-import { ChromeBrowserPane } from "@/components/ChromeBrowserPane/ChromeBrowserPane";
 import {
   CHROME_BROWSER_LABEL,
   type ChromeNewTabResult,
+  type ChromeRailTab,
+  deriveChromeRailTabs,
+  isHighlightedChromeRailTab,
   useChromeBrowserTab,
 } from "@/components/ChromeBrowserPane/useChromeBrowserTab";
 import { navigableStartUrl } from "@/components/ChromeBrowserPane/chromeBrowserProtocol";
 import { useChromeBrowserDrawing } from "@/components/ChromeBrowserPane/chromeBrowserDrawing";
-import { browserPageLabel } from "@/lib/browserPageLabel";
 import {
   effectiveDefaultBrowser,
   queueChromeBrowserLink,
@@ -130,11 +131,14 @@ import {
 import { FilesPanel } from "./FilesPanel";
 import { resolveWorkspaceActiveView } from "./workspaceActiveView";
 import { ContentSearchPanel } from "./ContentSearchPanel";
-import { FileViewer } from "./FileViewer";
 import { ResponsiveViewerSlot } from "./ResponsiveViewerSlot";
 import { TasksPanel } from "./TasksPanel";
-import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
-import { PullRequestPanel } from "./PullRequestPanel";
+import {
+  ChromeBrowserPane,
+  FileViewer,
+  PullRequestPanel,
+  SessionDescendantRuns,
+} from "./lazyWorkspaceViews";
 import type { ChangedSort } from "./FlatFileList";
 import { SubagentsPanel } from "./SubagentsPanel";
 import { useTerminalStatuses } from "./useTerminalStatuses";
@@ -1407,12 +1411,6 @@ interface WorkspacePanelProps {
   subagentPanelOpener?: SubagentPanelOpener;
 }
 
-/** A Chrome browser entry in the rail: a Chrome tab, a new one opening, or the single tab. */
-type ChromeRailTab =
-  | { kind: "tab"; key: string; id: string; label: string }
-  | { kind: "opening"; key: string; openingKey: string; label: string }
-  | { kind: "single"; key: "chrome-browser"; label: string };
-
 /** A closed tab that Reopen Closed Tab (⇧⌘T) can bring back. */
 type ClosedTab =
   | { kind: "file"; path: string }
@@ -1609,38 +1607,9 @@ function WorkspacePanelImpl({
   );
   const { browserSelected, chromeBrowserSelected, sideChatSelected, spaceSelected } = activeView;
   const chromeBrowserTabShown = chromeBrowserAllowed && chromeBrowser.open;
-  // Once the host lists them, each of the session's Chrome tabs is a rail tab, as Browser
-  // pages are, and so is each new tab until the host opens it. Until then, or with a host
-  // that can't open or close tabs, one tab stands for the Chrome browser.
-  const chromeOpeningTabs = chromeBrowser.opening.map((tab): ChromeRailTab => ({
-    kind: "opening",
-    key: `chrome-opening:${tab.key}`,
-    openingKey: tab.key,
-    label: tab.title.trim() || "New tab",
-  }));
-  const chromeRailTabs: ChromeRailTab[] = !chromeBrowserTabShown
-    ? []
-    : chromeBrowser.tabs && chromeBrowser.tabs.length > 0
-      ? [
-          ...chromeBrowser.tabs.map((tab): ChromeRailTab => ({
-            kind: "tab",
-            key: `chrome-tab:${tab.id}`,
-            id: tab.id,
-            label: browserPageLabel(tab, "New tab"),
-          })),
-          ...chromeOpeningTabs,
-        ]
-      : chromeOpeningTabs.length > 0 && chromeBrowser.tabs !== undefined
-        ? chromeOpeningTabs
-        : [
-            { kind: "single", key: "chrome-browser", label: CHROME_BROWSER_LABEL },
-            ...chromeOpeningTabs,
-          ];
+  const chromeRailTabs = deriveChromeRailTabs(chromeBrowser, chromeBrowserAllowed);
   const chromeRailTabActive = (tab: ChromeRailTab) =>
-    chromeBrowserSelected &&
-    ((tab.kind === "single" && chromeBrowser.selectedOpeningKey === null) ||
-      (tab.kind === "tab" && tab.id === chromeBrowser.selectedTabId) ||
-      (tab.kind === "opening" && tab.openingKey === chromeBrowser.selectedOpeningKey));
+    chromeBrowserSelected && isHighlightedChromeRailTab(tab, chromeBrowser);
   const openChromeBrowser = () => {
     chromeBrowser.setOpen(true);
     onRightRailTabChange("chrome-browser");
