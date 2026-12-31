@@ -1353,6 +1353,8 @@ async def _drive_keeps_offline_host_selected(
             )
             await expect(stale_row).to_have_attribute("aria-disabled", "true")
             # Keyboard activation must also keep the menu open.
+            # A mouse left over a disabled host row would take focus back to the menu.
+            await page.mouse.move(0, 0)
             more = page.get_by_role("menuitem", name="Show more (2 remaining)")
             await more.focus()
             await more.press("Enter")

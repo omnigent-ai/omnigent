@@ -7,9 +7,9 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import type { ConfigEnv, Plugin, ProxyOptions, UserConfig } from "vite";
 import { defineConfig } from "vitest/config";
+import { isLocalServerOrigin } from "./src/lib/serverOrigin";
 import { databricksProfileForWorkspace } from "./vite.databricksProfile";
-import { shikiManualChunk } from "./vite.shiki";
-import { streamdownManualChunk } from "./vite.streamdown";
+import { appChunkGroups } from "./vite.chunks";
 import { devServerWorkerExports, workerBuildOptions } from "./vite.workerExports";
 import { withReactOverride } from "./vite.reactOverride";
 
@@ -254,6 +254,11 @@ const useAuth =
 // turns it on.
 const isDatabricksWorkspaceEnv = parsed.pathname.replace(/\/$/, "") === WORKSPACE_API_PATH;
 if (isDatabricksWorkspaceEnv) process.env.VITE_DATABRICKS_WORKSPACE = "true";
+// The browser sees only this UI's origin, so say when the proxied server runs on another machine.
+// Builds see it too, for `omnidev ui --prod`; unit tests ignore the developer's OMNIGENT_URL.
+if (!process.env.VITEST && !isLocalServerOrigin(parsed.origin)) {
+  process.env.VITE_OMNIGENT_REMOTE_DEV_PROXY = "true";
+}
 
 // Only serving uses the proxy, so a build never reads credentials or stops for a missing token.
 function devProxyAuth(): Plugin {
@@ -403,6 +408,12 @@ const appConfig = ({ command, mode }: ConfigEnv): UserConfig => ({
     },
   },
   server: {
+    // Tailwind watches test sources for class names and requests a page reload when they change.
+    // Keep those edits in Vitest's watcher so saving a test preserves the open preview.
+    watch:
+      command === "serve" && mode !== "test" && !process.env.VITEST
+        ? { ignored: /\.(?:test|spec)\.[cm]?[jt]sx?$/ }
+        : undefined,
     // Set by `omnidev ui --https`. Vite 8 serves HTTP/2 whenever https is set, proxy included
     // (resolveHttpServer ignores the proxy; the "downgrades to TLS" note in its d.ts is stale).
     https:
@@ -418,7 +429,7 @@ const appConfig = ({ command, mode }: ConfigEnv): UserConfig => ({
     emptyOutDir: true,
     rollupOptions: {
       output: {
-        manualChunks: (id: string) => streamdownManualChunk(id) ?? shikiManualChunk(id),
+        codeSplitting: { groups: appChunkGroups },
       },
     },
   },

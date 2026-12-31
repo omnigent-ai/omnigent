@@ -157,6 +157,7 @@ vi.mock("@/lib/identity", async (importActual) => ({
   // request building and response parsing stay in the journey.
   authenticatedFetch: vi.fn(),
 }));
+const actualSessionsApi = await vi.importActual<typeof sessionsApi>("@/lib/sessionsApi");
 // Real exports (ApiError, codes) so failure handling sees genuine error types.
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
@@ -287,6 +288,8 @@ function proactiveInboxStub(overrides: Record<string, unknown> = {}) {
     fetchNextPage: vi.fn(),
     refetch: vi.fn(),
     update: vi.fn().mockResolvedValue(true),
+    replyStatus: vi.fn(),
+    setReplyStatus: vi.fn(),
     hasMarkAllContinuation: vi.fn().mockReturnValue(false),
     ...overrides,
   } as unknown as ReturnType<typeof proactiveInboxHook.useProactiveInbox>;
@@ -1343,6 +1346,33 @@ describe("interrupted runs", () => {
     expect(second![1]).toEqual(first![1]);
   });
 
+  it("keeps the card and shows the reason when the session rejects the resume", async () => {
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const row = interruptedConversation("sess_interrupted_rejected");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    // The rejection arrives as the events API's wire reply, through the real adapter.
+    vi.mocked(sessionsApi.postEvent).mockImplementation(actualSessionsApi.postEvent);
+    vi.mocked(identityModule.authenticatedFetch).mockImplementation(async (input) =>
+      String(input).endsWith("/events")
+        ? new Response(
+            JSON.stringify({ queued: true, rejected: true, reason: "Harness failed to start" }),
+            { headers: { "Content-Type": "application/json" } },
+          )
+        : new Response("{}", { status: 404 }),
+    );
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
+
+    expect(await within(item).findByRole("alert")).toHaveTextContent("Harness failed to start");
+    expect(screen.getByTestId("inbox-interrupted")).toBeInTheDocument();
+    expect(toasts).not.toContain("Resumed Migrate tables");
+  });
+
   it("reports a policy-denied resume, and drops that failure once a new interruption arrives", async () => {
     const row = interruptedConversation("sess_interrupted_denied");
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
@@ -1712,6 +1742,331 @@ describe("agent suggestions", () => {
     const token = new URLSearchParams(lastLocation.search).get(NEW_SESSION_HANDOFF_PARAM);
     expect(lastLocation.pathname).toBe("/");
     expect(peekNewSessionHandoff(token)).toEqual({ text: "Check the flag's metrics", files: [] });
+  });
+
+  // Real item ids are 32 hex, which the reply derives its stable id from.
+  const REPLY_ITEM_ID = "0123456789abcdef0123456789abcdef";
+  describe("reply actions", () => {
+    let view: ReturnType<typeof renderPage> | undefined;
+    const replyActions = [
+      {
+        label: "Approve",
+        prompt: "Yes, go ahead with the rollout",
+        target: "source_session" as const,
+      },
+      { label: "Hold off", prompt: "Wait until Monday", target: "source_session" as const },
+      { label: "Separate", prompt: "Look at the dashboards" },
+    ];
+    const replyItem = (overrides: Partial<Suggestion> = {}) =>
+      suggestion({
+        id: REPLY_ITEM_ID,
+        agentId: "agent_other",
+        status: "read",
+        actions: replyActions,
+        ...overrides,
+      });
+    const respond = (status: number, body: unknown) => () =>
+      Promise.resolve(
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    const accepted = respond(200, { queued: true });
+    /** Each events POST the page sent to a session, and the answers queued for the next ones. */
+    let posts: { sessionId: string; text: string; stableId: string }[] = [];
+    let answers: (() => Promise<Response>)[] = [];
+    const installEvents = () => {
+      posts = [];
+      answers = [];
+      vi.mocked(sessionsApi.postEvent).mockImplementation(actualSessionsApi.postEvent);
+      const fakeServer = vi.mocked(identityModule.authenticatedFetch).getMockImplementation()!;
+      vi.mocked(identityModule.authenticatedFetch).mockImplementation(async (input, init) => {
+        const sent = String(input).match(/^\/v1\/sessions\/([^/]+)\/events$/);
+        if (!sent || init?.method !== "POST") return fakeServer(input, init);
+        const { data } = JSON.parse(String(init.body)) as {
+          data: { content: { text: string }[]; stable_id: string };
+        };
+        posts.push({
+          sessionId: decodeURIComponent(sent[1]!),
+          text: data.content[0]!.text,
+          stableId: data.stable_id,
+        });
+        return (answers.shift() ?? accepted)();
+      });
+    };
+    /** Run the real Inbox hook against a fake server holding *items*. */
+    const useReplyPage = (items: Suggestion[] = [replyItem()], queryClient?: QueryClient) => {
+      useRealProactiveInbox();
+      vi.mocked(conversationsHook.useConversations).mockReturnValue(
+        conversationsStub([
+          conversation({ id: "sess_src", title: "Flag rollout", status: "idle" }),
+        ]),
+      );
+      const fake = fakeSuggestionServer(items, identityModule.authenticatedFetch);
+      installEvents();
+      view = renderPage(queryClient, false, {}, { inbox_items_available: true });
+      return fake;
+    };
+    /** Leave the Inbox and come back: the same client, or a new one for a full reload. */
+    const remount = (queryClient: QueryClient) => {
+      view!.unmount();
+      view = renderPage(queryClient, false, {}, { inbox_items_available: true });
+    };
+    const newQueryClient = () => new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const openCard = async () => {
+      await screen.findByTestId("inbox-suggestion");
+      fireEvent.click(screen.getByRole("button", { name: /Ramp up the flag/ }));
+    };
+    const closed = (index: number) => ({
+      id: REPLY_ITEM_ID,
+      body: { resolution: "action_taken", resolution_action: index },
+    });
+    const toastsDuringTest = () => {
+      const toasts: unknown[] = [];
+      const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+      window.addEventListener("omnigent:toast", onToast);
+      onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+      return toasts;
+    };
+    const handoffText = () =>
+      peekNewSessionHandoff(new URLSearchParams(lastLocation.search).get(NEW_SESSION_HANDOFF_PARAM))
+        ?.text;
+    beforeEach(() => {
+      window.localStorage.clear();
+    });
+
+    it("shows what each reply sends before any click, and keeps a new-session action on the composer", async () => {
+      const fake = useReplyPage();
+      await openCard();
+
+      const replies = screen.getByTestId("inbox-suggestion-replies");
+      expect(replies).toHaveTextContent("Sent as your message to Flag rollout");
+      expect(replies).toHaveTextContent("Yes, go ahead with the rollout");
+      expect(replies).toHaveTextContent("Wait until Monday");
+      // A new-session action sends nothing, so its prompt isn't listed.
+      expect(replies).not.toHaveTextContent("Look at the dashboards");
+      expect(screen.getByRole("button", { name: "Approve" })).toHaveAccessibleDescription(
+        "Yes, go ahead with the rollout",
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Separate" }));
+      await waitFor(() => expect(fake.patches).toEqual([closed(2)]));
+      expect(handoffText()).toBe("Look at the dashboards");
+      expect(posts).toEqual([]);
+    });
+
+    it("sends the prompt in place, then resolves the item and toasts", async () => {
+      const toasts = toastsDuringTest();
+      const fake = useReplyPage();
+      await openCard();
+
+      fireEvent.click(screen.getByRole("button", { name: "Hold off" }));
+
+      await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+      expect(fake.patches).toEqual([closed(1)]);
+      expect(fake.state.get(REPLY_ITEM_ID)).toMatchObject({ status: "done" });
+      expect(posts).toEqual([
+        { sessionId: "sess_src", text: "Wait until Monday", stableId: expect.any(String) },
+      ]);
+      expect(toasts).toContain("Sent to Flag rollout");
+      // Never navigates: the router stays where it started, with no composer handoff.
+      expect(lastLocation.pathname).toBe("/");
+      expect(handoffText()).toBeUndefined();
+    });
+
+    it("resolves only after the send is accepted, and sends once on a double click", async () => {
+      let accept: () => void = () => {};
+      const fake = useReplyPage();
+      answers.push(
+        () =>
+          new Promise<Response>((resolve) => {
+            accept = () => void accepted().then(resolve);
+          }),
+      );
+      await openCard();
+
+      const approve = screen.getByRole("button", { name: "Approve" });
+      fireEvent.click(approve);
+      fireEvent.click(approve);
+      fireEvent.click(screen.getByRole("button", { name: "Hold off" }));
+
+      expect(posts).toHaveLength(1);
+      expect(fake.patches).toEqual([]);
+      expect(screen.getByTestId("inbox-suggestion")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Hold off" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Dismiss" })).toBeDisabled();
+
+      accept();
+      await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+      expect(fake.patches).toEqual([closed(0)]);
+    });
+
+    it("keeps the card with the reason on failure, and a retry reuses the stable id", async () => {
+      const toasts = toastsDuringTest();
+      const fake = useReplyPage();
+      answers.push(
+        respond(503, { error: { code: "host_offline", message: "Not accepted yet." } }),
+        respond(404, { error: { code: "not_found", message: "Session not found" } }),
+        // Accepted by the server, but the session failed to start and won't run it.
+        respond(200, { queued: true, rejected: true, reason: "Harness failed to start" }),
+      );
+      await openCard();
+
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "The host for that session is still offline",
+      );
+      expect(fake.patches).toEqual([]);
+      expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await waitFor(() =>
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "That session was deleted or you can no longer reply to it.",
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await waitFor(() =>
+        expect(screen.getByRole("alert")).toHaveTextContent("Harness failed to start"),
+      );
+      expect(fake.patches).toEqual([]);
+      expect(toasts).not.toContain("Sent to Flag rollout");
+      expect(screen.getByTestId("inbox-suggestion")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+      expect(posts).toHaveLength(4);
+      expect(new Set(posts.map((post) => post.stableId)).size).toBe(1);
+      expect(fake.patches).toHaveLength(1);
+    });
+
+    it("keeps each action's stable id however many other sends failed in between", async () => {
+      const fake = useReplyPage();
+      answers.push(respond(500, { error: { message: "response lost" } }), respond(500, {}));
+      await openCard();
+
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await screen.findByRole("alert");
+      fireEvent.click(screen.getByRole("button", { name: "Hold off" }));
+      await waitFor(() => expect(posts).toHaveLength(2));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+
+      await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+      const [a1, b, a2] = posts;
+      expect([a1!.text, b!.text, a2!.text]).toEqual([
+        "Yes, go ahead with the rollout",
+        "Wait until Monday",
+        "Yes, go ahead with the rollout",
+      ]);
+      expect(b!.stableId).not.toEqual(a1!.stableId);
+      expect(a2!.stableId).toEqual(a1!.stableId);
+      expect(fake.patches).toEqual([closed(0)]);
+    });
+
+    it("never resends a delivered reply when closing the item fails", async () => {
+      const toasts = toastsDuringTest();
+      const fake = useReplyPage();
+      await openCard();
+      // The close PATCH fails at the HTTP boundary once.
+      fake.failures.patch = 1;
+
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent("Your reply was sent, but");
+      expect(fake.patches).toEqual([]);
+      // The other reply can't go out by accident; Dismiss still works.
+      expect(screen.getByRole("button", { name: "Hold off" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Dismiss" })).toBeEnabled();
+
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+      expect(fake.patches).toEqual([closed(0)]);
+      expect(posts).toHaveLength(1);
+      expect(toasts.filter((text) => text === "Sent to Flag rollout")).toHaveLength(1);
+    });
+
+    it("stays close-only after a full reload, even from a new client", async () => {
+      const first = newQueryClient();
+      const fake = useReplyPage(undefined, first);
+      await openCard();
+      fake.failures.patch = 1;
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Your reply was sent, but");
+
+      // A reload drops every in-memory client; only storage remembers the delivery.
+      remount(newQueryClient());
+      await openCard();
+
+      expect(screen.getByRole("alert")).toHaveTextContent("Your reply was sent, but");
+      expect(screen.getByRole("button", { name: "Hold off" })).toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+      expect(posts).toHaveLength(1);
+      expect(fake.patches).toEqual([closed(0)]);
+      expect(window.localStorage.getItem("omnigent:inbox-reply-delivered")).toBe("[]");
+    });
+
+    it("finishes a send that is still running when the Inbox is left, without a second send", async () => {
+      let accept: () => void = () => {};
+      const queryClient = newQueryClient();
+      const fake = useReplyPage(undefined, queryClient);
+      answers.push(
+        () =>
+          new Promise<Response>((resolve) => {
+            accept = () => void accepted().then(resolve);
+          }),
+      );
+      await openCard();
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+
+      remount(queryClient);
+      await openCard();
+      expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      expect(posts).toHaveLength(1);
+
+      accept();
+      await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+      expect(posts).toHaveLength(1);
+      expect(fake.patches).toEqual([closed(0)]);
+    });
+
+    it("sends a reply under the same stable id from a fresh page", async () => {
+      useReplyPage();
+      answers.push(respond(500, { error: { message: "response lost" } }));
+      await openCard();
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await screen.findByRole("alert");
+
+      remount(newQueryClient());
+      await openCard();
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+
+      await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+      expect(posts[1]!.stableId).toMatch(/^[0-9a-f]{32}$/);
+      expect(posts[1]!.stableId).toEqual(posts[0]!.stableId);
+    });
+
+    it("clears the delivered marker when the item is dismissed instead", async () => {
+      const fake = useReplyPage();
+      await openCard();
+      fake.failures.patch = 1;
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await screen.findByRole("alert");
+      expect(window.localStorage.getItem("omnigent:inbox-reply-delivered")).toContain(
+        REPLY_ITEM_ID,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+
+      await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+      await waitFor(() =>
+        expect(window.localStorage.getItem("omnigent:inbox-reply-delivered")).toBe("[]"),
+      );
+    });
   });
 
   it("dismisses at once from the plain Dismiss half of the split button", async () => {
@@ -2433,6 +2788,28 @@ describe("the Inbox in ⌘K", () => {
       "true",
     );
     expect(localStorage.getItem("omnigent:inbox-filter")).toBe("awaiting");
+  });
+
+  it("shows the reason an agent gave when it reported its run blocked", async () => {
+    vi.mocked(automationInboxHook.useAutomationInbox).mockReturnValue(
+      automationInboxStub({
+        items: [
+          {
+            taskId: "task",
+            taskName: "Daily report",
+            runId: "run",
+            scheduledAt: 1_700_000_000,
+            finishedAt: 1_700_000_010,
+            errorCode: "agent_reported_blocked",
+            reason: "No read access to the tracker",
+          },
+        ],
+      }),
+    );
+    renderPage();
+    expect(await screen.findByTestId("inbox-automation-item")).toHaveTextContent(
+      "Blocked · No read access to the tracker",
+    );
   });
 
   it("offers no commands for an unread session, which the Inbox doesn't list", async () => {

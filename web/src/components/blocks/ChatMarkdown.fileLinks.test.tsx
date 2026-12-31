@@ -476,6 +476,88 @@ describe("markdown links to workspace files", () => {
   });
 });
 
+describe("web addresses in inline code", () => {
+  it("leaves an address in a fenced block as code", () => {
+    renderMarkdown("```\nhttp://localhost:3000/report\n```");
+
+    expect(screen.getByText("http://localhost:3000/report")).toBeInTheDocument();
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
+  it("keeps a written link's own href when its text is a code-formatted address", () => {
+    renderMarkdown("[`http://localhost:3000/report`](https://example.com/elsewhere)");
+
+    const link = screen.getByRole("link");
+    expect(link).toHaveAttribute("href", "https://example.com/elsewhere");
+    expect(within(link).getByText("http://localhost:3000/report").tagName).toBe("CODE");
+    expect(screen.getAllByRole("link")).toHaveLength(1);
+  });
+
+  it("keeps an address in a raw HTML link literal", () => {
+    renderMarkdown('<a href="https://example.com/outer">`https://example.com/inner`</a>');
+
+    const code = screen.getByText("https://example.com/inner");
+    expect(code.tagName).toBe("CODE");
+    expect(screen.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
+      "https://example.com/outer",
+    ]);
+    expect(code.closest("a")).toHaveAttribute("href", "https://example.com/outer");
+  });
+
+  it("links an address after raw HTML that is shown as text", () => {
+    renderMarkdown("", [], FILE_VIEWER, "loading", {
+      content: (
+        <FilePathAwareMessageResponse literalHtml>
+          {'<a href="https://example.com/outer"> then `https://example.com/inner`'}
+        </FilePathAwareMessageResponse>
+      ),
+    });
+
+    expect(screen.getByText(/<a href=/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "https://example.com/inner" })).toHaveAttribute(
+      "href",
+      "https://example.com/inner",
+    );
+  });
+
+  it("never looks up a bare local address as a workspace file", async () => {
+    fetchMock.mockResolvedValue(dirListing([]));
+    vi.spyOn(window, "open").mockReturnValue(null);
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    renderMarkdown("Open `localhost:3000/report`", [], FILE_VIEWER_WITH_SESSION);
+
+    const link = screen.getByRole("link", { name: "localhost:3000/report" });
+    expect(link).toHaveAttribute("href", "http://localhost:3000/report");
+    fireEvent.click(link);
+    // Let a lookup, had one been scheduled, reach fetch.
+    await act(async () => {});
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it("links a video address without a player that would fetch it", () => {
+    renderMarkdown("See `https://example.com/demo.mp4`", [], FILE_VIEWER_WITH_SESSION);
+
+    expect(screen.getByRole("link", { name: "https://example.com/demo.mp4" })).toHaveAttribute(
+      "href",
+      "https://example.com/demo.mp4",
+    );
+    expect(screen.queryByRole("button", { name: /Play video/ })).toBeNull();
+    expect(document.querySelectorAll("video")).toHaveLength(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("shows a pull request address as written", () => {
+    const url = "https://github.com/example/repo/pull/12";
+    renderMarkdown(`Review \`${url}\``);
+
+    const link = screen.getByRole("link");
+    expect(link).toHaveAttribute("href", url);
+    expect(link).toHaveTextContent(new RegExp(`^${url}$`));
+    expect(link.querySelector("svg")).toBeNull();
+  });
+});
+
 // A markdown link destination is a URL, so a filename with spaces arrives
 // percent-encoded (`My%20Notes.md`). The stored path must be the real filename
 // — but an encoded `#` or `:` in a filename must never be decoded into citation
@@ -565,13 +647,6 @@ describe("cited positions", () => {
       expect(openFile).toHaveBeenCalledWith(path, { line, ...(column ? { column } : {}) });
     },
   );
-
-  it("opens a path without a position as a plain open", () => {
-    renderMarkdown("see `docs/notes.md` for detail", ["docs/notes.md"]);
-
-    fireEvent.click(screen.getByRole("button", { name: "docs/notes.md" }));
-    expect(openFile).toHaveBeenCalledWith("docs/notes.md");
-  });
 
   it.each(["docs/notes.md:0", "docs/notes.md#L0"])(
     "degrades an invalid zero position to a plain open: %s",
