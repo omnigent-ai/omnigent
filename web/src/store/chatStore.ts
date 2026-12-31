@@ -7754,8 +7754,11 @@ interface MissedEventRecovery {
   recycledTurnKeys: Set<string>;
   /** The latest reconnect backfill failed a read, so status reconciles retry it. */
   backfillOwed: boolean;
-  /** Run the reconnect backfill, with or without its status patch, recording `backfillOwed`. */
-  backfill: (settleStatus: boolean) => Promise<void>;
+  /**
+   * Run the reconnect backfill, with or without its status patch, recording `backfillOwed`.
+   * Recovered items can settle only `pendingBefore`, by default the sends pending as it starts.
+   */
+  backfill: (settleStatus: boolean, pendingBefore?: PendingUserMessage[]) => Promise<void>;
 }
 
 /**
@@ -7773,16 +7776,22 @@ async function recoverItemsMissedByFirstOpen(
   const bound = bindSessionReads.get(controller);
   const state = get();
   if (bound === undefined || !endsTurn(state.sessionStatus)) return;
-  bindSessionReads.delete(controller);
   const last = state.blocks.at(-1);
-  if (last === undefined || last.type === "text_done" || last.ctx.itemId === null) return;
-  if (!state.loadedItemIds.includes(last.ctx.itemId)) return;
-  if (endsTurn(bound.status)) {
+  const endsWithoutReply =
+    last !== undefined &&
+    last.type !== "text_done" &&
+    last.ctx.itemId !== null &&
+    state.loadedItemIds.includes(last.ctx.itemId);
+  let changed = endsWithoutReply;
+  if (endsWithoutReply && endsTurn(bound.status)) {
     const session = await readSession().catch(() => null);
-    if (session === null || session.updatedAt === bound.updatedAt) return;
+    // A failed read leaves the check to a later tick.
+    if (session === null) return;
+    changed = session.updatedAt !== bound.updatedAt;
   }
-  if (controller.signal.aborted || isConversationDisposed(id)) return;
-  await recovery.backfill(true);
+  bindSessionReads.delete(controller);
+  if (!changed || controller.signal.aborted || isConversationDisposed(id)) return;
+  await recovery.backfill(true, state.pendingUserMessages);
 }
 
 /**
@@ -8289,6 +8298,7 @@ async function reconcileOnReconnect(
   get: Getter,
   ignoredNativeMessageIds: Set<string> = new Set<string>(),
   settleStatus = true,
+  pendingBefore: PendingUserMessage[] = get().pendingUserMessages,
 ): Promise<ReconnectBackfill> {
   if (queryClient === null) return "skipped";
   const stateBeforeFetch = get();
@@ -8431,13 +8441,13 @@ async function reconcileOnReconnect(
     // the durable equivalent of its FIFO acknowledgement. A message no human
     // typed (a /loop run) settles its own replayed entry, never the FIFO head.
     let pending = shellSettlement.pendingUserMessages;
-    const pendingBeforeFetch = new Set(stateBeforeFetch.pendingUserMessages.map((p) => p.tempId));
+    const settleablePendingIds = new Set(pendingBefore.map((p) => p.tempId));
     for (const block of unseen) {
       if (block.type !== "user_message" || isSystemUserContent(block.content)) continue;
       if (block.origin === undefined) {
-        // A send made during this read isn't what an older recovered item answers.
+        // A send made during these reads isn't what an older recovered item answers.
         const humanIndex = pending.findIndex(
-          (p) => p.origin === undefined && pendingBeforeFetch.has(p.tempId),
+          (p) => p.origin === undefined && settleablePendingIds.has(p.tempId),
         );
         if (humanIndex !== -1) {
           pending = pending.filter((_, index) => index !== humanIndex);
@@ -8622,7 +8632,7 @@ export async function startStreamPump(
     revealedPendingIds: new Set<string>(),
     recycledTurnKeys: new Set<string>(),
     backfillOwed: false,
-    backfill: async (settleStatus) => {
+    backfill: async (settleStatus, pendingBefore) => {
       backfillRuns += 1;
       const run = backfillRuns;
       const outcome = await reconcileOnReconnect(
@@ -8631,6 +8641,7 @@ export async function startStreamPump(
         get,
         ignoredNativeMessageIds,
         settleStatus,
+        pendingBefore,
       );
       // A slower earlier run must not overwrite the latest run's outcome.
       if (run === backfillRuns) missedEventRecovery.backfillOwed = outcome === "failed";

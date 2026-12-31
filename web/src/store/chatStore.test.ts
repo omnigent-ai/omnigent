@@ -8124,6 +8124,11 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       let status = bound;
       let updatedAt = 1;
       let itemReads = 0;
+      const otherTab = userMessage("resp_1b", "from another tab");
+      const sentDuringCheck: PendingUserMessage = {
+        tempId: "pend_newer",
+        content: [{ type: "input_text", text: "sent just now" }],
+      };
       const sink = pushableStream();
       let openStream!: () => void;
       const streamOpen = new Promise<void>((resolve) => {
@@ -8138,6 +8143,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
         }
         if (path === `/v1/sessions/${id}/items`) itemReads += 1;
         if (path === `/v1/sessions/${id}` && !init?.method) {
+          if (updatedAt === 2) useChatStore.setState({ pendingUserMessages: [sentDuringCheck] });
           return mockResponse({
             id,
             agent_id: "agent_xyz",
@@ -8152,7 +8158,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       await vi.advanceTimersByTimeAsync(50);
       await bind;
       if (saved) {
-        seedSession(id, [prompt, assistantMessage("resp_1", "Done")]);
+        seedSession(id, [prompt, otherTab, assistantMessage("resp_1b", "Done")]);
         updatedAt = 2;
       }
       status = "idle";
@@ -8166,6 +8172,8 @@ describe("chatStore — startStreamPump reconnect loop", () => {
         saved ? { type: "text_done", fullText: "Done" } : { type: "user_message" },
       );
       expect(useChatStore.getState().sessionStatus).toBe("idle");
+      if (saved && bound === "idle")
+        expect(useChatStore.getState().pendingUserMessages).toEqual([sentDuringCheck]);
       await vi.advanceTimersByTimeAsync(20_000);
       expect(itemReads).toBe(saved ? 2 : 1);
     },
