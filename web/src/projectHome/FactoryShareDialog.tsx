@@ -11,13 +11,14 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { InfoIcon, Trash2Icon } from "lucide-react";
-import { UserSuggestionCombobox } from "@/components/PermissionsModal";
+import { ShareLinkCopyButton, UserSuggestionCombobox } from "@/components/PermissionsModal";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -43,8 +44,10 @@ import {
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import type { UserSuggestion } from "@/lib/host";
 import { ApiError } from "@/lib/sessionsApi";
+import { getShareableAppLink } from "@/lib/shareLink";
 import { FACTORY_SHARED_PROJECT_KEY } from "./useFactoryProject";
 import { FactoryAccessRow } from "./FactoryAccessRow";
+import { PROJECT_ID_PARAM, projectHomePath } from "./projectHomeNavigation";
 
 export const FACTORY_SHARE_LEVEL_LABELS: Record<FactoryShareLevel, string> = {
   viewer: "Viewer",
@@ -432,6 +435,21 @@ export function FactoryShareDialog({
             </Button>
           )}
         </div>
+        {/* The board link opens only for people on this list, as in the session dialog. */}
+        <DialogFooter className="shrink-0 sm:justify-start">
+          <ShareLinkCopyButton
+            link={(rebasePath) =>
+              getShareableAppLink(
+                projectHomePath(projectName),
+                rebasePath,
+                new URLSearchParams({ [PROJECT_ID_PARAM]: projectId }),
+              )
+            }
+            label="Copy link"
+            componentId="factory_share.copy_link"
+            onError={setError}
+          />
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );
