@@ -1206,16 +1206,18 @@ class SpaceService:
     def _reconciled_settings(self, space: Space, *, template_required: bool = False) -> dict:
         """The settings, first bringing their name in line with the metadata's (the one a
         rename writes first) when a rename stopped between the two, and, when the owner reads
-        them, the owner they name with the space's own. Best effort, unless *template_required*
-        and the space is a published template: then an owner repair that is due but can't be
-        made now (its lock is busy, or the write failed) raises :class:`Busy`, retryable,
-        rather than answer with settings naming someone else; under a fence admitted for
-        another space it is skipped, as otherwise."""
+        them, the owner they name with the space's own. Best effort. With *template_required*,
+        for the template list, only a template is repaired, and when it is published an owner
+        repair that is due but can't be made now (its lock is busy, or the write failed) raises
+        :class:`Busy`, retryable, rather than answer with settings naming someone else; under a
+        fence admitted for another space it is skipped, as otherwise."""
         # One read of the head serves the settings and both checks.
         stored = self._state(space).get("settings", "current")
         settings = self._settings_from(space, stored)
-        # Only a template's list needs its owner right; another space's repair can wait.
-        required = template_required and settings["mode"] == "template"
+        if template_required and settings["mode"] != "template":
+            # Left off the template list either way: its repair waits for a read that shows it.
+            return settings
+        required = template_required
         # The space's owner comes from the store, never from its settings, which others who may
         # publish can write. Only the owner's own read repairs it.
         owner_due = (
