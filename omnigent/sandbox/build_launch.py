@@ -489,7 +489,7 @@ def prepare_builder(
             )
         )
         for entry in templates.iterdir():
-            entry.chmod(0o500 if entry.suffix == ".py" else 0o400)
+            entry.chmod(0o500 if entry.suffix == ".py" else 0o444 if entry == ca else 0o400)
         command = (
             str(interpreter),
             "-I",

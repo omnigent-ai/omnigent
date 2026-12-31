@@ -559,12 +559,14 @@ def test_bootstrap_input_files(case: str, tmp_path: Path) -> None:
             _configuration(path, os.getuid())
 
 
-@pytest.mark.parametrize("case", ["socket-allocation", "removal-failure"])
+@pytest.mark.parametrize("case", ["socket-allocation", "removal-failure", "template-modes"])
 def test_preparation_cleans_partial_resources(
-    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    case: str,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    cache = tmp_path / "cache"
-    cache.mkdir(mode=0o700)
+    cache = tmp_path_factory.mktemp("builder")
     monkeypatch.setattr(build_launch, "interpreter_locations", set)
     monkeypatch.setattr(build_launch, "_interpreter_files", set)
     monkeypatch.setattr(build_launch, "trusted_path", lambda path, grants: path)
@@ -572,15 +574,28 @@ def test_preparation_cleans_partial_resources(
     monkeypatch.setattr(build_launch, "prepare_tool_cache", lambda *args, **kwargs: cache)
     original = OSError("preparation fault")
     sockets: list[socket.socket] = []
+    prepared: list[PreparedBuilder] = []
+    modes: dict[str, int] = {}
     socketpair = socket.socketpair
 
     def allocate(*args: int) -> tuple[socket.socket, ...]:
         if case == "socket-allocation":
             raise original
-        sockets.extend(socketpair(*args))
-        return tuple(sockets)
+        pair = socketpair(*args)
+        sockets.extend(pair)
+        return pair
 
     def fail_preparation(root: Path) -> None:
+        raise original
+
+    def fail_after_templates(*args, **kwargs) -> None:
+        launch = PreparedBuilder(*args, **kwargs)
+        prepared.append(launch)
+        modes.update(
+            (entry.name, entry.stat().st_mode & 0o777)
+            for entry in (launch.root / "templates").iterdir()
+        )
+        assert launch.egress is not None and launch.egress._thread.is_alive()
         raise original
 
     remove = shutil.rmtree
@@ -593,7 +608,12 @@ def test_preparation_cleans_partial_resources(
         remove(path)
 
     monkeypatch.setattr(build_launch.socket, "socketpair", allocate)
-    monkeypatch.setattr(build_launch, "builder_directories", fail_preparation)
+    if case == "template-modes":
+        prepare_isolated_egress_ca(tmp_path / "ca", monkeypatch)
+        monkeypatch.setattr(build_launch, "PINNED_RELEASES", (SimpleNamespace(files=()),))
+        monkeypatch.setattr(build_launch, "PreparedBuilder", fail_after_templates)
+    else:
+        monkeypatch.setattr(build_launch, "builder_directories", fail_preparation)
     monkeypatch.setattr(build_launch.shutil, "rmtree", remove_state)
     policy = SandboxPolicy("linux_bwrap", True, None, [], [], False)
     with pytest.raises(OSError, match="preparation fault") as failure:
@@ -609,6 +629,14 @@ def test_preparation_cleans_partial_resources(
     assert all(control.fileno() == -1 for control in sockets)
     if case == "socket-allocation":
         assert not list(cache.iterdir())
+    elif case == "template-modes":
+        assert len(attempts) == 3 and all(not path.exists() for path in attempts)
+        endpoint = prepared[0].egress
+        assert endpoint is not None and not endpoint._thread.is_alive()
+        assert not endpoint.socket_path.parent.exists()
+        assert modes["ca.pem"] == 0o444
+        assert modes["daemon.toml"] == modes["bootstrap.json"] == modes["policy.json"] == 0o400
+        assert modes["bootstrap.py"] == modes["guard.py"] == 0o500
     else:
         assert len(attempts) == 2 and not attempts[1].exists()
         assert any("removal fault" in note for note in original.__notes__)
