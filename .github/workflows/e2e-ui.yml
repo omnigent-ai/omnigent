@@ -1,7 +1,7 @@
 name: E2E UI Tests
 
 # Runs the Playwright UI suite against a freshly built web SPA, split across
-# a 15-shard matrix. The whole suite (including the native Claude/Codex/Cursor
+# a 20-shard matrix. The whole suite (including the native Claude/Codex/Cursor
 # render-parity tests) runs against the in-process mock LLM and needs NO
 # secrets, so it runs on ALL PRs -- same-repo AND fork -- directly, like ci.yml.
 # (The native_*_mock_session fixtures use the real gateway only when LLM_API_KEY
@@ -106,7 +106,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           IS_DRAFT: ${{ github.event.pull_request.draft }}
           RUN_TESTS: ${{ steps.scope.outputs.ui != 'none' }}
-          NUM_SHARDS: ${{ steps.scope.outputs.ui != 'full' && '2' || '15' }}
+          NUM_SHARDS: ${{ steps.scope.outputs.ui != 'full' && '2' || '20' }}
         run: bash .github/scripts/ci/e2e-shard-matrix.sh
 
   # Build the Codex-parity sidecar ONCE and publish the binary. The
@@ -160,7 +160,7 @@ jobs:
           retention-days: 1
 
   browser-contract-shard:
-    name: Browser Contract UI (shard ${{ matrix.shard_id }}/3)
+    name: Browser Contract UI (shard ${{ matrix.shard_id }}/4)
     # It deliberately omits the server, runner, harness CLIs, bubblewrap, tmux,
     # and sidecar. The tests are CPU-bound rendering, so they split across
     # runners rather than xdist workers sharing one runner's CPUs.
@@ -171,7 +171,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard_id: [0, 1, 2]
+        shard_id: [0, 1, 2, 3]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -213,7 +213,7 @@ jobs:
             ${{ runner.os }}-playwright-
 
       - name: Install Playwright Chromium
-        run: uv run playwright install --with-deps chromium
+        run: uv run playwright install chromium
 
       - name: Build web SPA
         env:
@@ -228,7 +228,7 @@ jobs:
           SHARD_ID: ${{ matrix.shard_id }}
         run: |
           targets=(tests/browser_ui)
-          extra_args=(--shard-id="$SHARD_ID" --num-shards=3)
+          extra_args=(--shard-id="$SHARD_ID" --num-shards=4)
           if [[ "$UI_SCOPE" == "dependency" ]]; then
             # Both required smoke files stay on one shard so the check sees them.
             if [[ "$SHARD_ID" != 0 ]]; then
@@ -281,9 +281,9 @@ jobs:
       fail-fast: false
       # Matches NUM_SHARDS so all shards run concurrently (no serialized tail);
       # the suite is in-process mock LLM, so there's no gateway rate-limit cap.
-      max-parallel: 15
-      # Shards from `setup`; [] when skipped. Shard check names live in
-      # merge-ready/required.sh -- keep in sync with NUM_SHARDS above.
+      max-parallel: 20
+      # Shards from `setup`; [] when skipped. merge-ready/required.sh gates on
+      # `E2E UI result`, which fails unless every shard passes.
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
 
     steps:
@@ -348,7 +348,7 @@ jobs:
 
       - name: Install Playwright Chromium
         run: |
-          uv run playwright install --with-deps chromium
+          uv run playwright install chromium
 
       - name: Build web SPA
         # Build BEFORE pytest: Vite's emptyOutDir clobbers the static dir,
@@ -385,12 +385,12 @@ jobs:
       # native render-parity tests boot a real Claude Code / Codex CLI. The
       # rest of the e2e-ui suite (openai-agents) ignores them.
       - name: Install Claude Code CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
         with:
           harness: claude
 
       - name: Install Codex CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
         with:
           harness: codex
 
