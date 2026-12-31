@@ -732,10 +732,9 @@ def test_terminal_clipboard_pending_selection_survives_a_cross_tab_grant(
     try:
         settings.goto(f"{ui.base_url}/settings/general")
         preference = settings.get_by_test_id("terminal-clipboard-preference-select")
-        expect(preference).to_contain_text("Ask before copying")
-        preference.click()
-        settings.get_by_role("option", name="Allow copying", exact=True).click()
-        expect(preference).to_contain_text("Allow copying")
+        expect(preference.locator("option:checked")).to_have_text("Ask before copying")
+        preference.select_option(label="Allow copying")
+        expect(preference.locator("option:checked")).to_have_text("Allow copying")
 
         ui.page.bring_to_front()
         expect(ui.consent).to_contain_text("Finish copying terminal text")
@@ -774,13 +773,12 @@ def test_terminal_clipboard_settings_revokes_a_mounted_terminals_permission(
     try:
         settings.goto(f"{ui.base_url}/settings/general")
         preference = settings.get_by_test_id("terminal-clipboard-preference-select")
-        expect(preference).to_contain_text("Allow copying")
+        expect(preference.locator("option:checked")).to_have_text("Allow copying")
 
         for option in ("Ask before copying", "Block copying", "Allow copying"):
             settings.bring_to_front()
-            preference.click()
-            settings.get_by_role("option", name=option, exact=True).click()
-            expect(preference).to_contain_text(option)
+            preference.select_option(label=option)
+            expect(preference.locator("option:checked")).to_have_text(option)
 
             if option == "Ask before copying" and (
                 screenshot_dir := os.environ.get("E2E_SCREENSHOT_DIR")
@@ -859,10 +857,11 @@ def test_terminal_clipboard_settings_blocks_selection_copying_after_returning_to
 
     ui.page.get_by_test_id("sidebar-profile-settings").click()
     preference = ui.page.get_by_test_id("terminal-clipboard-preference-select")
-    expect(preference).to_contain_text("Allow copying" if remember else "Ask before copying")
-    preference.click()
-    ui.page.get_by_role("option", name="Block copying", exact=True).click()
-    expect(preference).to_contain_text("Block copying")
+    expect(preference.locator("option:checked")).to_have_text(
+        "Allow copying" if remember else "Ask before copying"
+    )
+    preference.select_option(label="Block copying")
+    expect(preference.locator("option:checked")).to_have_text("Block copying")
     ui.page.get_by_role("link", name="Back", exact=True).click()
     expect(ui.terminal).to_have_attribute("data-state", "connected", timeout=20_000)
 

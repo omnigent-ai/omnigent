@@ -117,6 +117,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
+from cachetools import LRUCache
+
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities.conversation import message_label
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
@@ -263,6 +265,10 @@ class DrainedInput:
     recorded_at: float | None = None
     delivery_held_at: float | None = None
     retired: bool = False
+    # Submit-time context kept so a later miss can say what the input arrived behind.
+    predecessor_gap_ms: int | None = None
+    queued_behind: int = 0
+    state_at_submit: str | None = None
 
 
 @dataclass
@@ -352,6 +358,9 @@ class _Entry:
     lifecycle_response_id: str | None = None
     retired: bool = False
     delivery_held_at: float | None = None
+    predecessor_gap_ms: int | None = None
+    queued_behind: int = 0
+    state_at_submit: str | None = None
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -362,6 +371,11 @@ _pending: WorkspaceScopedCache[str, dict[str, _Entry]] = WorkspaceScopedCache()
 # Per conversation, entries the cap has dropped while its queue is non-empty.
 # Cleared with the queue by :func:`_evict_stale_locked`.
 _cap_drops: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+# Per conversation, when its latest input was recorded (epoch ms). Kept past the queue
+# emptying so the next input can tell how soon it followed one already settled.
+_last_recorded_ms: WorkspaceScopedCache[str, int] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=4096)
+)
 _lock = threading.Lock()
 
 
@@ -448,6 +462,7 @@ def record(
     *,
     background_titles_enabled: bool = True,
     origin: str | None = None,
+    state_at_submit: str | None = None,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -474,6 +489,11 @@ def record(
     :param origin: What sent the message when no human typed it, e.g. ``"loop"``
         for a ``/loop`` run, kept so the committed item carries it. A malformed
         one is dropped, as on a stored message.
+    :param state_at_submit: What the session was doing when the message was
+        queued, e.g. ``"turn_running"``; kept only to explain a later miss.
+        The gap and queue depth describe when this process recorded the entry, so
+        an input rebuilt after a restart reports its rebuild time, and the history
+        is process-local.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
     Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries the oldest
@@ -491,6 +511,9 @@ def record(
                 if existing.stable_id == stable_id:
                     return existing.pending_id
         pending_id = make_pending_id(conversation_id, stable_id)
+        recorded_ms = int(time.time() * 1000)
+        previous_ms = _last_recorded_ms.get(conversation_id)
+        _last_recorded_ms[conversation_id] = recorded_ms
         entry = _Entry(
             pending_id=pending_id,
             content=copy.deepcopy(content),
@@ -499,6 +522,17 @@ def record(
             origin=message_label(origin),
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
+            input_enqueued_at_ms=recorded_ms,
+            predecessor_gap_ms=(
+                max(0, recorded_ms - previous_ms) if previous_ms is not None else None
+            ),
+            # Interrupted entries stay for reconciliation but are no longer waiting.
+            queued_behind=sum(
+                1
+                for _, queued in _active_entries(_pending.get(conversation_id, {}), _now())
+                if not queued.interrupted
+            ),
+            state_at_submit=state_at_submit,
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
@@ -588,12 +622,70 @@ def delivery_attributes(entry: DrainedInput | _Entry) -> dict[str, object]:
     return attrs
 
 
-def delivery_attributes_for(conversation_id: str, pending_id: str) -> dict[str, object]:
+def submit_context_attributes(entry: DrainedInput | _Entry) -> dict[str, object]:
+    """Return what the input arrived behind: the gap since the previous one, queue depth, state."""
+    attrs: dict[str, object] = {
+        "queued_behind": entry.queued_behind,
+        "state_at_submit": entry.state_at_submit or "unknown",
+    }
+    if entry.predecessor_gap_ms is not None:
+        attrs["predecessor_gap_ms"] = entry.predecessor_gap_ms
+    return attrs
+
+
+_BACK_TO_BACK_GAP_MS = 10_000
+_PRE_START_STAGES = frozenset(
+    {"server_queued", "forward_requested", "forward_accepted", "unknown"}
+)
+_TURN_ENDED_STAGES = frozenset(
+    {
+        "native_turn_failed",
+        "native_turn_cancelled",
+        "native_turn_incomplete",
+        "rejected_before_handoff",
+    }
+)
+
+
+def missing_native_record_attributes(entry: DrainedInput) -> dict[str, object]:
+    """
+    Explain why a skipped input looks lost, without exposing its content.
+
+    Adds to :func:`delivery_attributes` what separates a back-to-back or startup
+    race from a one-off: how soon the input followed the previous one, what the
+    session was doing when it was queued, and which confirmation never arrived.
+
+    :param entry: An older entry a text-matched mirror jumped over.
+    :returns: Allow-listed attributes for ``log_input_event``.
+    """
+    attrs = {**delivery_attributes(entry), **submit_context_attributes(entry)}
+    gap = entry.predecessor_gap_ms
+    if entry.state_at_submit == "startup":
+        attrs["trigger"] = "startup"
+    elif entry.queued_behind > 0 or (gap is not None and gap < _BACK_TO_BACK_GAP_MS):
+        attrs["trigger"] = "back_to_back"
+    else:
+        attrs["trigger"] = "other"
+    if entry.last_delivery_stage in _PRE_START_STAGES:
+        attrs["missing_confirmation"] = "turn_start_and_record"
+    elif entry.last_delivery_stage in _TURN_ENDED_STAGES:
+        attrs["missing_confirmation"] = "record_turn_ended"
+    else:
+        attrs["missing_confirmation"] = "transcript_record"
+    return attrs
+
+
+def delivery_attributes_for(
+    conversation_id: str, pending_id: str, *, with_submit_context: bool = False
+) -> dict[str, object]:
     """Read one pending input's diagnostics without draining or changing its TTL."""
     with _lock:
         entry = _pending.get(conversation_id, {}).get(pending_id)
         snapshot = copy.copy(entry) if entry is not None else None
-    return delivery_attributes(snapshot) if snapshot is not None else {}
+    if snapshot is None:
+        return {}
+    attrs = delivery_attributes(snapshot)
+    return {**attrs, **submit_context_attributes(snapshot)} if with_submit_context else attrs
 
 
 def mark_delivery_stage(
@@ -706,6 +798,18 @@ def seconds_since_delivery_held(conversation_id: str, pending_id: str) -> float 
         entry = _pending.get(conversation_id, {}).get(pending_id)
         held_at = entry.delivery_held_at if entry is not None else None
     return None if held_at is None else _now() - held_at
+
+
+def seconds_since_receipt_renewed(conversation_id: str, pending_id: str) -> float | None:
+    """Age of the latest queue lease renewal or explicit runner hold."""
+    with _lock:
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        if entry is None:
+            return None
+        renewed_at = entry.created_at
+        if entry.delivery_held_at is not None:
+            renewed_at = max(renewed_at, entry.delivery_held_at)
+    return _now() - renewed_at
 
 
 def _identified_entry_locked(
@@ -992,6 +1096,9 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         recorded_at=drained.recorded_at if drained.recorded_at is not None else _now(),
         delivery_held_at=drained.delivery_held_at,
         retired=drained.retired,
+        predecessor_gap_ms=drained.predecessor_gap_ms,
+        queued_behind=drained.queued_behind,
+        state_at_submit=drained.state_at_submit,
     )
     with _lock:
         entries = _pending.get(conversation_id, {})
@@ -1296,6 +1403,9 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         recorded_at=entry.recorded_at,
         delivery_held_at=entry.delivery_held_at,
         retired=entry.retired,
+        predecessor_gap_ms=entry.predecessor_gap_ms,
+        queued_behind=entry.queued_behind,
+        state_at_submit=entry.state_at_submit,
     )
 
 
@@ -1445,3 +1555,4 @@ def reset_for_tests() -> None:
     with _lock:
         _pending.clear()
         _cap_drops.clear()
+        _last_recorded_ms.clear()

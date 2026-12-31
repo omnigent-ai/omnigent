@@ -200,7 +200,7 @@ async def _create(env: _Env, *, name: str = "startup-probe", **options: Any) -> 
     "case", ["failed", "cancelled", "settle", "retry", "ceiling", "snapshot", "flag_off"]
 )
 async def test_saved_queue_admission_matches_visible_waiting_inputs(
-    teardown_env: _Env, case: str
+    teardown_env: _Env, case: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # This real-store journey guards hidden leftovers filling admission while the view is empty.
     env = teardown_env
@@ -226,6 +226,10 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
 
     startup = env.app.state.startup_inputs
     if case == "flag_off":
+        updated_at = env.conv_store.get_conversation(session_id).updated_at
+        monkeypatch.setattr(
+            "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: updated_at
+        )
         with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:
             accepted = env.conv_store.append(session_id, [saved("in_progress")])[0]
         appends = [
