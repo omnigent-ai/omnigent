@@ -166,3 +166,66 @@ async def test_claude_sdk_starts_in_the_mode_the_owner_chose(
     env = manager.get_client_calls[0][2]
     assert env is not None
     assert env["HARNESS_CLAUDE_SDK_PERMISSION_MODE"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("launch_args", "labels", "config", "expected"),
+    [
+        (
+            ["--sandbox", "read-only", "--ask-for-approval", "on-request"],
+            {},
+            {"permission_mode": "default"},
+            {"approvalPolicy": "on-request", "sandbox": "read-only"},
+        ),
+        (
+            None,
+            {"omnigent.codex_native.bypass_sandbox": "1"},
+            {},
+            {"approvalPolicy": "never", "sandbox": "danger-full-access"},
+        ),
+        (None, {}, {"permission_mode": "default"}, {}),
+        (
+            None,
+            {},
+            {"permission_mode": "bypass"},
+            {"approvalPolicy": "never", "sandbox": "danger-full-access"},
+        ),
+        (None, {}, {}, None),
+    ],
+)
+async def test_codex_starts_in_the_approval_mode_the_owner_chose(
+    launch_args: list[str] | None,
+    labels: dict[str, str],
+    config: dict[str, str],
+    expected: dict[str, str] | None,
+) -> None:
+    conversation = Conversation(
+        id="sdk-session",
+        created_at=1,
+        updated_at=1,
+        agent_id="sdk-agent",
+        root_conversation_id="sdk-session",
+        terminal_launch_args=launch_args,
+        labels=labels,
+    )
+    manager = _FakeProcessManager(_ScriptedHarnessClient([]))
+    spec = AgentSpec(
+        spec_version=1,
+        name="sdk-agent",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "codex", **config}),
+    )
+    app = create_runner_app(
+        process_manager=manager,  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+        spec_resolver=await _spec_resolver_returning(spec),
+    )
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions",
+            json=build_runner_session_init_payload(conversation, server_version="0.6.0"),
+        )
+    assert response.status_code == 201, response.text
+    env = manager.get_client_calls[0][2]
+    assert env is not None
+    assert json.loads(env.get("HARNESS_CODEX_PERMISSIONS", "null")) == expected

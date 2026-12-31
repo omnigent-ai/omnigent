@@ -5879,6 +5879,37 @@ def _codex_resume_permission_params(terminal_launch_args: Sequence[str] | None) 
     return params
 
 
+_CODEX_PROFILE_SANDBOXES = {
+    ":read-only": "read-only",
+    ":workspace": "workspace-write",
+    ":danger-full-access": "danger-full-access",
+}
+
+
+def codex_permission_params(
+    terminal_launch_args: Sequence[str] | None, labels: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """The approval and sandbox ``thread/start`` params a session's launch args and labels name.
+
+    Conflicting args name none. The full-bypass label wins over the args.
+    """
+    from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
+
+    if (labels or {}).get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
+        return {"approvalPolicy": "never", "sandbox": "danger-full-access"}
+    try:
+        params = _codex_resume_permission_params(terminal_launch_args)
+    except ValueError:
+        return {}
+    if profile_sandbox := _CODEX_PROFILE_SANDBOXES.get(str(params.get("permissions"))):
+        params["sandbox"] = profile_sandbox
+    return {
+        key: value
+        for key in ("approvalPolicy", "approvalsReviewer", "sandbox")
+        if isinstance(value := params.get(key), str)
+    }
+
+
 _CODEX_RESUME_PERMISSION_CONFIG_FIELDS = {
     "approval_policy": "approvalPolicy",
     "approvals_reviewer": "approvalsReviewer",

@@ -3175,6 +3175,20 @@ def _latest_buffered_agent_message(message_buffers: dict[str, str]) -> str:
     return next(reversed(message_buffers.values()))
 
 
+# The agent's own sandbox policies that Omnigent runs uncontained. An approved escalation
+# would leave one of these, so a mode under one asks nothing.
+UNCONTAINED_POLICY_SANDBOXES = frozenset({"read-only", "workspace-write"})
+
+SANDBOX_RANK = {"read-only": 0, "workspace-write": 1, "danger-full-access": 2}
+
+
+def narrower_sandbox(mode_sandbox: str, policy_sandbox: str) -> str:
+    """The stricter of a mode's sandbox and the agent's own sandbox policy."""
+    if SANDBOX_RANK.get(policy_sandbox, 0) < SANDBOX_RANK.get(mode_sandbox, 0):
+        return policy_sandbox
+    return mode_sandbox
+
+
 def _sandbox_mode(spec: OSEnvSpec | None) -> str:
     if spec is None:
         return "read-only"
@@ -5473,6 +5487,7 @@ class CodexExecutor(Executor):
         home_env_var: str = _DEFAULT_HOME_ENV_VAR,
         home_dir_name: str = _DEFAULT_HOME_DIR_NAME,
         cli_owns_config: bool = False,
+        permissions: Mapping[str, str] | None = None,
     ) -> None:
         """Create a CodexExecutor.
 
@@ -5551,8 +5566,13 @@ class CodexExecutor(Executor):
             When set, the default session factory creates a fresh signer for
             each session and Codex is pinned to its endpoint and placeholder.
         :param skills_dir: Runtime-owned skills directory granted only to this session.
+        :param permissions: Approval and sandbox ``thread/start`` params, e.g.
+            ``{"approvalPolicy": "on-request", "sandbox": "read-only"}``. What they omit is
+            left to Codex. ``None`` never asks and uses the *os_env* sandbox.
         """
         self._cwd = cwd
+        self._permissions = permissions
+        self._form_elicitation_handler: CodexElicitationHandler | None = None
         self._os_env_spec = os_env
         self._model_override = model
         self._model_provider_override = model_provider_override
@@ -5931,12 +5951,17 @@ class CodexExecutor(Executor):
                 state.closing = False
             # Another waiter may have registered a replacement during cleanup.
             state = self._session_states.setdefault(session_key, _CodexSessionState())
+        config_overrides = list(self._codex_config_overrides)
+        if self._permissions is not None:
+            # Match codex-native: Codex defaults to read-only in an untrusted workspace.
+            project = json.dumps(os.path.realpath(effective_cwd))
+            config_overrides.append(f'projects={{{project}={{trust_level="trusted"}}}}')
         app_session = self._app_session_factory(
             codex_path=self._codex_path,
             cwd=effective_cwd,
             env=self._env,
             tool_executor=self._tool_executor,
-            codex_config_overrides=self._codex_config_overrides,
+            codex_config_overrides=config_overrides,
             retry_policy=self._retry_policy,
             disable_native_tools=self._disable_native_tools,
             bundle_dir=self._bundle_dir,
@@ -5948,13 +5973,50 @@ class CodexExecutor(Executor):
             cli_owns_config=self._cli_owns_config,
         )
         app_session.elicitation_handler = self._app_server_elicitation_handler()
+        if self._permissions is not None:
+            app_session.thread_start_settings = self._thread_start_permissions
         state.app_session = app_session
         state.signature = signature
         return app_session
 
+    async def _thread_start_permissions(
+        self, session: _CodexAppServerSession
+    ) -> dict[str, str | None]:
+        """The chosen approval and sandbox params, kept within the agent's own sandbox."""
+        settings: dict[str, str | None] = {
+            "approvalPolicy": None,
+            "sandbox": None,
+            **(self._permissions or {}),
+        }
+        policy_sandbox = session.policy_sandbox
+        if session._containment_confirmed:
+            # Codex can't nest its own sandbox here, so a narrower pick asks instead.
+            if settings["approvalPolicy"] != "never" or settings["sandbox"] in (
+                "read-only",
+                "workspace-write",
+            ):
+                settings["approvalPolicy"] = "untrusted"
+            settings["sandbox"] = "danger-full-access"
+        elif policy_sandbox is not None and policy_sandbox in UNCONTAINED_POLICY_SANDBOXES:
+            settings["sandbox"] = narrower_sandbox(
+                settings["sandbox"] or policy_sandbox, policy_sandbox
+            )
+            settings["approvalPolicy"] = "never"
+            settings.pop("approvalsReviewer", None)
+        return settings
+
     def _app_server_elicitation_handler(self) -> CodexElicitationHandler | None:
-        """Return the app-server approval handler; codex runs with ``approvalPolicy: never``."""
-        return None
+        """Return the app-server approval handler, or ``None`` when Codex never asks."""
+        return self._relay_approval if self._permissions is not None else None
+
+    async def _relay_approval(
+        self, elicitation_id: str, params: ElicitationRequestParams
+    ) -> ElicitationResult:
+        """Show one approval request in the web UI; decline when nobody can answer it."""
+        handler = self._form_elicitation_handler
+        if handler is None:
+            return ElicitationResult(action="decline")
+        return await handler(elicitation_id, params)
 
     async def run_turn(
         self,

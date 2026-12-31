@@ -106,7 +106,7 @@ def ev_failed(response_id: str, message: str) -> dict[str, Any]:
     }
 
 
-def executor(codex_bin: str, base_url: str, cwd: Path) -> CodexExecutor:
+def executor(codex_bin: str, base_url: str, cwd: Path, **options: Any) -> CodexExecutor:
     return CodexExecutor(
         codex_path=codex_bin,
         cwd=str(cwd),
@@ -117,6 +117,7 @@ def executor(codex_bin: str, base_url: str, cwd: Path) -> CodexExecutor:
         model="mock-model",
         enable_web_search=False,
         skills_filter="none",
+        **options,
     )
 
 

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
+from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
     ExecutorConfig,
     ExecutorError,
@@ -14,6 +16,7 @@ from omnigent.inner.executor import (
     ToolCallStatus,
     TurnComplete,
 )
+from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.types import RetryPolicy
 from tests.codex_parity.helpers import (
     assert_completed as _assert_completed,
@@ -346,3 +349,57 @@ async def test_real_codex_dynamic_tool_round_trip(
     assert len(requests) == 2
     assert call_id in str(requests[1]["body"]["input"])
     assert "42" in str(requests[1]["body"]["input"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["accept", "decline"])
+async def test_real_codex_asks_before_leaving_the_sandbox(
+    codex_responses_sidecar,
+    resolved_codex_bin: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: Literal["accept", "decline"],
+) -> None:
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "source-codex-home"))
+    (tmp_path / "source-codex-home").mkdir()
+    (tmp_path / "workspace").mkdir()
+    outside = tmp_path / "outside.txt"
+    command = {
+        "cmd": f"touch {outside}",
+        "sandbox_permissions": "require_escalated",
+        "justification": "Write outside the workspace?",
+    }
+    sidecar = codex_responses_sidecar(
+        [
+            [
+                ev_response_created("resp-1"),
+                ev_function_call("call-1", "exec_command", json.dumps(command)),
+                ev_completed("resp-1"),
+            ],
+            [
+                ev_response_created("resp-2"),
+                ev_assistant_message("msg-1", "done"),
+                ev_completed("resp-2"),
+            ],
+        ]
+    )
+    executor = _executor(
+        resolved_codex_bin,
+        sidecar.base_url,
+        tmp_path / "workspace",
+        os_env=OSEnvSpec(type="caller_process", sandbox=OSEnvSandboxSpec(type="none")),
+        permissions={"approvalPolicy": "on-request", "sandbox": "workspace-write"},
+    )
+    asked: list[ElicitationRequestParams] = []
+
+    async def answer(_elicitation_id: str, params: ElicitationRequestParams) -> ElicitationResult:
+        asked.append(params)
+        return ElicitationResult(action=action)
+
+    executor._form_elicitation_handler = answer
+    events = await _run_turn(executor, "write outside the workspace")
+    await executor.close()
+
+    assert len(asked) == 1, (events, sidecar.requests())
+    assert str(outside) in asked[0].model_dump_json()
+    assert outside.exists() is (action == "accept")
