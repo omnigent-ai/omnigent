@@ -1207,9 +1207,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         limit: int = Query(50, ge=1, le=PAGE_MAX),
     ) -> dict[str, Any]:
         """The project's link changes over the last *days* days, oldest first."""
-        factory = request.app.state.factory
-        team = await asyncio.to_thread(require_factory_team, factory, caller.project)
-        require_creator_controls(caller, team)
+        await require_creator_controls(request.app.state.factory, caller)
         today = day_of(time.time())
         page = await asyncio.to_thread(
             beta(request).read_events,
