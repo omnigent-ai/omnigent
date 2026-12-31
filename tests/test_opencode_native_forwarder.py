@@ -59,6 +59,8 @@ class _FakeOpenCodeClient:
         self.messages: list[dict[str, Any]] = []
         # session id -> its history; other sessions serve ``messages``.
         self.history: dict[str, list[dict[str, Any]]] = {}
+        # session id -> errors its upcoming history reads raise, in order.
+        self.history_errors: dict[str, list[Exception]] = {}
         self.after_ids: list[str | None] = []
         self.permission_replies: list[tuple[str, str, str]] = []
         self.form_replies: list[tuple[str, str, dict[str, Any]]] = []
@@ -81,6 +83,8 @@ class _FakeOpenCodeClient:
     async def list_messages(
         self, session_id: str, *, after_id: str | None = None
     ) -> list[dict[str, Any]]:
+        if self.history_errors.get(session_id):
+            raise self.history_errors[session_id].pop(0)
         self.after_ids.append(after_id)
         return self.history.get(session_id, self.messages)
 
@@ -1554,8 +1558,9 @@ async def test_usage_accumulates_across_tui_session_switches() -> None:
     assert usage["cumulative_output_tokens"] == 3
 
 
+@pytest.mark.parametrize("left_root_history", ["read", "reconnect", "late_usage", "deleted"])
 async def test_relaunch_after_a_tui_switch_keeps_the_usage_of_the_root_it_left(
-    tmp_path: Path,
+    tmp_path: Path, left_root_history: str
 ) -> None:
     """A relaunched forwarder on the root the TUI switched to still counts the root it left."""
     # The root left is the captured session; its history includes a billed compaction.
@@ -1573,13 +1578,26 @@ async def test_relaunch_after_a_tui_switch_keeps_the_usage_of_the_root_it_left(
             _assistant_message("msg_a2", cost=0.02, tokens=_tokens(20)),
         ],
     }
+    unavailable = httpx.ConnectError("history unavailable")
+    opencode.history_errors[_FIX_SESSION] = {
+        "read": [],
+        "reconnect": [unavailable],
+        "late_usage": [unavailable] * 9,
+        "deleted": [OpenCodeClientError("not found", status_code=404)],
+    }[left_root_history]
 
     relaunched_server = _RecordingServerClient()
     relaunched = _forwarder(
         relaunched_server, opencode, opencode_session_id="ses_2", bridge_dir=tmp_path
     )
     await relaunched.seed_dedupe_from_history()
+    if left_root_history == "reconnect":
+        await relaunched.catch_up_from_history()
     await _tui_turn(relaunched, "ses_2", "msg_u3", "msg_a3", cost=0.04, tokens=_tokens(3))
+    if left_root_history == "late_usage":
+        # Still unreadable, so nothing posted until the left root's own totals arrive.
+        assert _datas(relaunched_server.posts, "external_session_usage") == []
+        await relaunched.handle_event(final_usage)
 
     def cumulative(post: dict[str, Any]) -> tuple[float, int, int, int]:
         return (
@@ -1597,18 +1615,22 @@ async def test_relaunch_after_a_tui_switch_keeps_the_usage_of_the_root_it_left(
         tokens["output"] + 1,
         tokens["cache"]["read"],
     )
+    after_relaunch = (
+        round(totals["cost"] + 0.06, 6),
+        tokens["input"] + 23,
+        tokens["output"] + 2,
+        tokens["cache"]["read"],
+    )
+    expected = {
+        "read": [before_relaunch, after_relaunch],
+        "reconnect": [before_relaunch, after_relaunch],
+        "late_usage": [after_relaunch],
+        "deleted": [(0.02, 20, 1, 0), (0.06, 23, 2, 0)],
+    }[left_root_history]
     assert cumulative(_datas(server.posts, "external_session_usage")[-1]) == before_relaunch
-    assert [
-        cumulative(post) for post in _datas(relaunched_server.posts, "external_session_usage")
-    ] == [
-        before_relaunch,
-        (
-            round(totals["cost"] + 0.06, 6),
-            tokens["input"] + 23,
-            tokens["output"] + 2,
-            tokens["cache"]["read"],
-        ),
-    ]
+    relaunched_posts = _datas(relaunched_server.posts, "external_session_usage")
+    assert [cumulative(post) for post in relaunched_posts] == expected
+    assert relaunched_posts[-1]["context_tokens"] == 3
 
 
 # --- permissions ------------------------------------------------------------
@@ -2330,37 +2352,51 @@ async def test_form_cancelled_clears_card() -> None:
     assert _datas(server.posts, "external_elicitation_resolved") == [{"elicitation_id": "frm_9"}]
 
 
+@pytest.mark.parametrize("replayed_after_switch", [False, True])
 @pytest.mark.parametrize("resolution", ["permission.replied", "form.replied", "form.cancelled"])
-async def test_tui_answer_in_a_left_root_withdraws_its_parked_card(resolution: str) -> None:
+async def test_tui_answer_in_a_left_root_withdraws_its_parked_card(
+    resolution: str, replayed_after_switch: bool
+) -> None:
     """A request parked in the root the TUI left is withdrawn when the TUI answers it there."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     opencode.sessions["ses_2"] = OpenCodeSession(id="ses_2")
     record_post = server.post
+    handlers_started: list[str] = []
 
     async def park_hook(url: str, *, json: dict[str, Any]) -> httpx.Response:
         if url.endswith("/hooks/native-permission-request"):
+            handlers_started.append(url)
             await asyncio.Event().wait()
         return await record_post(url, json=json)
 
     async def parked(_normalized: Any) -> dict[str, Any]:
+        handlers_started.append("policy")
         await asyncio.Event().wait()
         return {"decision": "allow"}
 
     server.post = park_hook  # type: ignore[method-assign]
     fwd = _forwarder(server, opencode, policy_evaluator=parked)
     if resolution == "permission.replied":
-        await fwd.handle_event(_asked("per_a"))
+        request = _asked("per_a")
+        await fwd.handle_event(request)
         task, card = fwd._permission_tasks["per_a"], evaluate_elicitation_id("per_a")
+        opencode.pending_permissions[_SESSION] = [request.data]
         answer = _event(resolution, requestID="per_a", reply="once")
     else:
-        await fwd.handle_event(_form_event("frm_a", _SINGLE))
+        request = _form_event("frm_a", _SINGLE)
+        await fwd.handle_event(request)
         task, card = fwd._form_tasks["frm_a"], "frm_a"
+        opencode.pending_forms[_SESSION] = [request.data["form"]]
         answer = _event(resolution, id="frm_a")
     await asyncio.sleep(0)
 
     await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2")
+    if replayed_after_switch:
+        await fwd.replay_pending_requests()
+        await asyncio.sleep(0)
     await fwd.handle_event(answer)
 
+    assert len(handlers_started) == 1
     assert task.cancelled()
     assert _datas(server.posts, "external_elicitation_resolved") == [{"elicitation_id": card}]
     assert opencode.permission_replies == []

@@ -36,6 +36,7 @@ from omnigent.harnesses.opencode_native.bridge import (
 )
 from omnigent.harnesses.opencode_native.client import (
     OpenCodeClient,
+    OpenCodeClientError,
     OpenCodeEvent,
     OpenCodeListenerOwnershipError,
 )
@@ -659,6 +660,8 @@ class OpenCodeNativeForwarder:
         self._blocked_replies: dict[str, tuple[str, int]] = {}
         # Root session id -> its usage, including roots the TUI switched away from.
         self._usage_by_root: dict[str, _RootUsage] = {}
+        # Left roots whose history read failed; usage posts wait until they are restored.
+        self._unrestored_roots: set[str] = set()
         self._last_usage_signature: tuple[tuple[str, object], ...] | None = None
         # Last model mirrored to Omnigent (``provider/id``), to dedupe switches.
         self._last_model: str | None = None
@@ -911,6 +914,11 @@ class OpenCodeNativeForwarder:
         :returns: ``"opencode:<root sessionID>:<part>:..."``.
         """
         return "opencode:" + ":".join((self._opencode_session_id, *parts))
+
+    @staticmethod
+    def _request_key(kind: str, request_id: str) -> str:
+        """Dedupe key for a permission or form, unique by id and stable across root switches."""
+        return f"opencode:{kind}:{request_id}"
 
     async def _post_event(
         self,
@@ -1404,7 +1412,8 @@ class OpenCodeNativeForwarder:
 
     async def _count_left_root_usage(self, event: OpenCodeEvent) -> None:
         """Count usage a root the TUI left still bills, such as a reply it was finishing."""
-        usage = self._usage_by_root.get(_event_session_id(event) or "")
+        root_id = _event_session_id(event) or ""
+        usage = self._usage_by_root.get(root_id)
         if usage is None:
             return
         if event.type == "session.usage.updated":
@@ -1412,6 +1421,7 @@ class OpenCodeNativeForwarder:
             if totals is None:
                 return
             usage.totals = totals
+            self._unrestored_roots.discard(root_id)
         elif event.type in ("session.step.ended", "session.step.failed"):
             message_id = _str_field(event.data, "assistantMessageID")
             step = _step_usage(event.data, None)
@@ -1428,7 +1438,12 @@ class OpenCodeNativeForwarder:
         Cumulative fields come from ``session.usage.updated`` when seen, else
         the sum of per-step usage; the latest step's input + cache tokens drive
         the context ring. Deduped so repeated edges don't spam identical posts.
+        Withheld while a left root's usage is unknown, so a partial sum never posts.
         """
+        if self._unrestored_roots:
+            await self._restore_left_root_usage()
+            if self._unrestored_roots:
+                return
         if not any(
             usage.steps or usage.compactions or usage.totals is not None
             for usage in self._usage_by_root.values()
@@ -1701,7 +1716,7 @@ class OpenCodeNativeForwarder:
         request = parse_permission_request(event.data)
         if request is None:
             return
-        if not self.state.mark(self._key("perm", request.request_id)):
+        if not self.state.mark(self._request_key("perm", request.request_id)):
             return
         turn = self._turns.get(request.session_id or self._opencode_session_id)
         turn_generation = turn.generation if turn is not None else None
@@ -1730,7 +1745,7 @@ class OpenCodeNativeForwarder:
         # ``ask`` means no human resolution was obtained upstream: fail closed.
         reply = decision_to_reply(decision) or "reject"
         # Marked before replying so our own ``permission.replied`` echo is ignored.
-        self.state.mark(self._key("perm-replied", request.request_id))
+        self.state.mark(self._request_key("perm-replied", request.request_id))
         try:
             # No reply message: in v2 a reject message tells the model to continue.
             await self._opencode.reply_permission(
@@ -1820,7 +1835,7 @@ class OpenCodeNativeForwarder:
         request_id = _str_field(event.data, "requestID")
         if request_id is None:
             return
-        if not self.state.mark(self._key("perm-replied", request_id)):
+        if not self.state.mark(self._request_key("perm-replied", request_id)):
             await self._note_resolved_after_our_mark(request_id)
             return
         task = self._permission_tasks.pop(request_id, None)
@@ -1842,7 +1857,7 @@ class OpenCodeNativeForwarder:
         session_id = _str_field(form, "sessionID")
         if form_id is None or session_id is None:
             return
-        if not self.state.mark(self._key("form", form_id)):
+        if not self.state.mark(self._request_key("form", form_id)):
             return
         turn = self._turns.get(session_id)
         turn_generation = turn.generation if turn is not None else None
@@ -1880,7 +1895,7 @@ class OpenCodeNativeForwarder:
                 return
             if not questions:
                 # Marked before replying so our own form.replied echo is ignored.
-                self.state.mark(self._key("form-replied", form_id))
+                self.state.mark(self._request_key("form-replied", form_id))
                 await self._opencode.reply_form(session_id, form_id, {})
                 return
             title = _str_field(form, "title")
@@ -1900,7 +1915,7 @@ class OpenCodeNativeForwarder:
                 await self._cancel_form_quietly(session_id, form_id)
                 return
             # Marked before replying so our own form.replied echo is ignored.
-            self.state.mark(self._key("form-replied", form_id))
+            self.state.mark(self._request_key("form-replied", form_id))
             await self._opencode.reply_form(session_id, form_id, answer)
         except asyncio.CancelledError:
             raise
@@ -1925,7 +1940,7 @@ class OpenCodeNativeForwarder:
     async def _cancel_form_quietly(self, session_id: str, form_id: str) -> None:
         """Best-effort cancel a form; a TUI answer commonly makes this 404."""
         # Marked before cancelling so our own form.cancelled echo is ignored.
-        self.state.mark(self._key("form-replied", form_id))
+        self.state.mark(self._request_key("form-replied", form_id))
         try:
             await self._opencode.cancel_form(session_id, form_id)
         except asyncio.CancelledError:
@@ -1996,7 +2011,7 @@ class OpenCodeNativeForwarder:
         form_id = _str_field(event.data, "id")
         if form_id is None:
             return
-        if not self.state.mark(self._key("form-replied", form_id)):
+        if not self.state.mark(self._request_key("form-replied", form_id)):
             await self._note_resolved_after_our_mark(form_id)
             return
         task = self._form_tasks.pop(form_id, None)
@@ -2180,23 +2195,31 @@ class OpenCodeNativeForwarder:
             )
 
     async def _seed_prior_root_usage(self) -> None:
-        """Rebuild the usage of roots the TUI left before a relaunch from their history."""
+        """Remember the roots the TUI left before a relaunch; the next usage post restores them."""
         if self._bridge_dir is None:
             return
         state = await asyncio.to_thread(read_bridge_state, self._bridge_dir)
         for root_id in sessions_before(state, self._opencode_session_id) if state else ():
-            if root_id in self._usage_by_root:
-                continue
+            if root_id not in self._usage_by_root:
+                self._usage_by_root[root_id] = _RootUsage()
+                self._unrestored_roots.add(root_id)
+
+    async def _restore_left_root_usage(self) -> None:
+        """Merge left roots' history usage; a failed read is retried by the next usage post."""
+        for root_id in list(self._unrestored_roots):
             try:
                 messages = await self._opencode.list_messages(root_id)
             except OpenCodeListenerOwnershipError:
                 raise
-            except Exception:
+            except Exception as exc:
+                # A deleted session has no history left to restore.
+                if isinstance(exc, OpenCodeClientError) and exc.status_code == 404:
+                    self._unrestored_roots.discard(root_id)
                 _logger.debug(
                     "OpenCode forwarder could not read usage of session=%s", root_id, exc_info=True
                 )
                 continue
-            self._usage_by_root.setdefault(root_id, _RootUsage())
+            self._unrestored_roots.discard(root_id)
             for message in messages:
                 if isinstance(message, Mapping):
                     self._record_history_usage(root_id, message)
