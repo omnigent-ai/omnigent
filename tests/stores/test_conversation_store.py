@@ -15597,3 +15597,346 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+def test_profile_labels_empty_issues_no_sql(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.db.utils import shared_read_scope
+
+    store = split_db_conversation_store
+    for features in (set(), {Feature.BOUNDED_STORE_READS_P1}):
+        with serving_features(features), shared_read_scope():
+            # A cold legacy SQLite checkout runs two session setup PRAGMAs.
+            store.get_profile_labels([uuid.uuid4().hex])
+            with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+                assert store.get_profile_labels([]) == {}
+            assert statements == []
+
+    with serving_features({Feature.BOUNDED_STORE_READS_P1}):
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as cold:
+            assert store.get_profile_labels([]) == {}
+        assert cold == []
+
+
+@pytest.mark.parametrize("count", [1, 27, 28, 29, 56, 57, 100])
+def test_profile_labels_chunk_boundaries(
+    split_db_conversation_store: SqlAlchemyConversationStore, count: int
+) -> None:
+    from omnigent.db.db_models import SqlConversationLabel, current_workspace_id
+    from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_KEYS
+
+    store = split_db_conversation_store
+    keys = PROFILE_LABEL_KEYS
+    assert len(keys) == 7
+    ids = [uuid.UUID(int=i + 1).hex for i in range(count)]
+    expected = {}
+    rows = []
+    for index, cid in enumerate(ids):
+        if index % 4 == 3:
+            continue  # No rows at all.
+        selected = (keys, keys[::2], ())[index % 4]
+        labels = {key: f"{index}-{key}" for key in selected}
+        if labels:
+            expected[cid] = labels
+        stored = {**labels, "sandbox_profile:description:2": "ignored", "ui": "web"}
+        for key, value in stored.items():
+            rows.append({"conversation_id": cid, "key": key, "value": value, "updated_at": 1})
+    with store._conv_engine.begin() as conn:
+        conn.execute(SqlConversationLabel.__table__.insert(), rows)
+
+    requested = ids[::-1]
+    with serving_features(set()) as active:
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            off = store.get_profile_labels(requested)
+        [legacy] = [sql for sql in statements if not sql.startswith("PRAGMA ")]
+        assert legacy.lstrip().startswith("SELECT")
+        assert "FROM conversation_labels" in legacy
+        assert "FORCE INDEX" not in legacy
+
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        with _capture_sql_with_params(store._conv_engine) as captured:
+            assert store.get_profile_labels(requested) == off == expected
+
+    chunks = [(sql, params) for sql, params in captured if not sql.startswith("PRAGMA ")]
+    assert len(chunks) == (count + 27) // 28
+    for index, (statement, params) in enumerate(chunks):
+        chunk = ids[index * 28 : (index + 1) * 28]
+        assert len(chunk) * len(keys) <= 200
+        assert params[0] == current_workspace_id()
+        assert [bytes(value).hex() for value in params[1 : -len(keys)]] == chunk
+        assert params[-len(keys) :] == keys
+        plan = _explain_driver(store, statement, params)
+        assert "SEARCH conversation_labels" in plan, plan
+        assert "workspace_id=? AND conversation_id=? AND key=?" in plan, plan
+        assert "SCAN " not in plan, plan
+
+
+def test_profile_labels_uuid_spellings_and_short_binary_binds(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_KEYS
+
+    store = split_db_conversation_store
+    ids = [f"{0xABC0 + index:032x}" for index in range(26)]
+    expected = {cid: {PROFILE_LABEL_KEYS[0]: cid} for cid in ids[:4]}
+    with store._conv_engine.begin() as conn:
+        conn.execute(
+            SqlConversationLabel.__table__.insert(),
+            [
+                {
+                    "conversation_id": cid,
+                    "key": PROFILE_LABEL_KEYS[0],
+                    "value": cid,
+                    "updated_at": 1,
+                }
+                for cid in expected
+            ],
+        )
+
+    # Only aliases identify the first three rows. Duplicates would push a single chunk over 28.
+    requested = [
+        ids[0].upper(),
+        str(uuid.UUID(ids[1])),
+        f"conv_{ids[2]}",
+        *ids[3:],
+        ids[3],
+        ids[3].upper(),
+        str(uuid.UUID(ids[3])),
+        f"conv_{ids[3]}",
+        " " * 32,
+        " " * 30 + "ab",
+    ]
+    with serving_features(set()) as active:
+        off = store.get_profile_labels(requested)
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        with _capture_sql_with_params(store._conv_engine) as chunks:
+            assert store.get_profile_labels(requested) == off == expected
+
+    [params] = [values for sql, values in chunks if sql.lstrip().startswith("SELECT")]
+    # bytes.fromhex accepts whitespace. These short binds must survive without re-encoding.
+    bound = [bytes(value) for value in params[1 : -len(PROFILE_LABEL_KEYS)]]
+    assert bound == [*(bytes.fromhex(cid) for cid in ids), b"", b"\xab"]
+
+
+@pytest.mark.parametrize("valid_count", [0, 28])
+def test_profile_labels_invalid_uuid_raises_statement_error(
+    conversation_store: SqlAlchemyConversationStore, valid_count: int
+) -> None:
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.util.uuid import InvalidUuidError
+
+    requested = ["not-a-uuid", *(uuid.UUID(int=i).hex for i in range(valid_count))]
+    with serving_features(set()) as active:
+        with pytest.raises(StatementError) as off:
+            conversation_store.get_profile_labels(requested)
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        with pytest.raises(StatementError) as on:
+            conversation_store.get_profile_labels(requested)
+    assert type(on.value.orig) is type(off.value.orig) is InvalidUuidError
+    assert on.value.orig.args == off.value.orig.args
+    assert "not-a-uuid" in str(on.value.orig)
+
+
+def test_profile_labels_workspace_isolation(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.db.db_models import SqlConversationLabel, current_workspace_id, workspace_scope
+    from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_KEYS
+
+    store = conversation_store
+    ws = current_workspace_id()
+    ids = [uuid.UUID(int=i + 1).hex for i in range(30)]
+    key = PROFILE_LABEL_KEYS[0]
+    with store._conv_engine.begin() as conn:
+        for workspace_id, index, value in (
+            (ws, 0, "local"),
+            (ws, 28, "local only"),
+            (ws + 1, 0, "remote"),
+            (ws + 1, 29, "remote only"),
+        ):
+            conn.execute(
+                SqlConversationLabel.__table__.insert().values(
+                    workspace_id=workspace_id,
+                    conversation_id=ids[index],
+                    key=key,
+                    value=value,
+                    updated_at=1,
+                )
+            )
+
+    for features in (set(), {Feature.BOUNDED_STORE_READS_P1}):
+        with serving_features(features):
+            assert store.get_profile_labels(ids) == {
+                ids[0]: {key: "local"},
+                ids[28]: {key: "local only"},
+            }
+            with workspace_scope(ws + 1):
+                assert store.get_profile_labels(ids) == {
+                    ids[0]: {key: "remote"},
+                    ids[29]: {key: "remote only"},
+                }
+
+
+def test_profile_labels_independent_transactions_in_warmed_single_connection_pool(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.db.query_context import current_query_name
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_KEYS
+
+    ids = [uuid.UUID(int=i + 1).hex for i in range(57)]
+    expected = {cid: {PROFILE_LABEL_KEYS[0]: cid} for cid in ids[::28]}
+    transactions = []
+
+    def capture(conn, _cursor, sql, _params, _context, _many):
+        if sql.startswith("PRAGMA "):
+            return
+        assert current_query_name() == "omnigent.conversation_store.read_host_session_profiles"
+        transaction = conn.get_transaction()
+        assert transaction is not None and transaction.is_active
+        transactions.append(transaction)
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as patch_cache, contextlib.ExitStack() as cleanup:
+            patch_cache.setitem(db_utils._engine_cache, db_uri, engine)
+            store = SqlAlchemyConversationStore(db_uri)
+            assert store._conv_engine is engine
+            with engine.begin() as conn:
+                conn.execute(
+                    SqlConversationLabel.__table__.insert(),
+                    [
+                        {
+                            "conversation_id": cid,
+                            "key": PROFILE_LABEL_KEYS[0],
+                            "value": cid,
+                            "updated_at": 1,
+                        }
+                        for cid in expected
+                    ],
+                )
+
+            event.listen(engine, "before_cursor_execute", capture)
+            cleanup.callback(event.remove, engine, "before_cursor_execute", capture)
+            with serving_features(set()) as active, shared_read_scope():
+                first = {ids[0]: expected[ids[0]]}
+                assert store.get_profile_labels(ids[:1]) == first
+                off = store.get_profile_labels(ids)
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+                assert store.get_profile_labels(ids[:28]) == first
+                warm, legacy, single = transactions
+                assert warm is legacy is single and warm.is_active
+
+                assert store.get_profile_labels(ids) == off == expected
+                pages = transactions[3:]
+                assert len(pages) == len(set(pages)) == 3
+                assert warm not in pages
+                assert all(not txn.is_active for txn in transactions)
+
+                assert store.get_profile_labels(ids[:1]) == first
+                assert transactions[-1].is_active
+            assert not transactions[-1].is_active
+    finally:
+        engine.dispose()
+
+
+def test_profile_labels_mysql_primary_hint_only_when_enabled(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = conversation_store
+    ids = [uuid.UUID(int=i).hex for i in range(29)]
+    compiled = []
+
+    def compile_mysql(_conn, statement, *_args):
+        if statement.is_select:
+            compiled.append(str(statement.compile(dialect=mysql.dialect())))
+
+    event.listen(store._conv_engine, "before_execute", compile_mysql)
+    try:
+        with serving_features(set()) as active:
+            off = store.get_profile_labels(ids)
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            assert store.get_profile_labels(ids) == off == {}
+    finally:
+        event.remove(store._conv_engine, "before_execute", compile_mysql)
+    legacy, first, last = compiled
+    assert "FORCE INDEX" not in legacy
+    for statement in (first, last):
+        assert "FROM conversation_labels FORCE INDEX (PRIMARY)" in statement
+
+
+def test_profile_labels_d1_raw_bind_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_KEYS
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    ids = [uuid.UUID(int=i + 1).hex for i in range(65)]
+    key = PROFILE_LABEL_KEYS[0]
+    expected = {cid: {key: cid} for cid in ids}
+    chunks = []
+
+    def handle_raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql = body["sql"]
+        params = body.get("params") or []
+        assert len(params) <= 100, sql
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        if "FROM conversation_labels" in sql:
+            assert params[-len(PROFILE_LABEL_KEYS) :] == list(PROFILE_LABEL_KEYS)
+            chunks.append(len(params) - 1 - len(PROFILE_LABEL_KEYS))
+        cursor = backing.execute(sql, params)
+        columns = [col[0] for col in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    uri = "cloudflare_d1://acct:token@db"
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle_raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            monkeypatch.setitem(db_utils._engine_cache, uri, engine)
+            store = SqlAlchemyConversationStore(uri)
+            table = SqlConversationLabel.__table__
+            table.create(engine)
+            with engine.begin() as conn:
+                conn.execute(
+                    table.insert(),
+                    [
+                        {"conversation_id": cid, "key": key, "value": cid, "updated_at": 1}
+                        for cid in ids
+                    ],
+                )
+
+            with serving_features(set()) as active:
+                with recorded_statements(engines=[engine]) as empty_off:
+                    assert store.get_profile_labels([]) == {}
+                assert empty_off == []
+                off = store.get_profile_labels(ids)
+                assert chunks == [65]
+                chunks.clear()
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+                with recorded_statements(engines=[engine]) as empty_on:
+                    assert store.get_profile_labels([]) == {}
+                assert empty_on == []
+                assert store.get_profile_labels(ids) == off == expected
+                assert chunks == [28, 28, 9]
+        finally:
+            engine.dispose()
