@@ -288,9 +288,11 @@ class GooseExecutor(Executor):
         self._image_supported: bool = False
         self._system_prompt_sent: bool = False
 
-        # Context-window size (tokens) reported by Goose's ``usage_update``;
-        # surfaced via :meth:`max_context_tokens` so the UI context meter fills.
+        # Context-window size and fill (tokens) reported by Goose's ``usage_update``;
+        # surfaced via :meth:`max_context_tokens` and ``TurnComplete.usage``.
         self._context_window: int | None = None
+        self._context_tokens: int | None = None
+        self._turn_context_tokens: int | None = None
 
         # Bridges the ExecutorAdapter installs so Goose's mid-turn
         # ``session/request_permission`` routes through Omnigent's TOOL_CALL
@@ -320,6 +322,9 @@ class GooseExecutor(Executor):
         self._system_prompt_sent = False
         self._initialized = False
         self._image_supported = False
+        self._context_window = None
+        self._context_tokens = None
+        self._turn_context_tokens = None
 
     async def _start_process(self) -> None:
         """Start ``goose acp`` as an asyncio subprocess.
@@ -1075,6 +1080,17 @@ class GooseExecutor(Executor):
         """
         return self._context_window
 
+    def _note_usage_update(self, update: _AcpJsonObject, *, in_turn: bool = False) -> None:
+        """Record ``size`` (context window) and ``used`` (context fill) from ``usage_update``."""
+        size = update.get("size")
+        if type(size) is int and size > 0:
+            self._context_window = size
+        used = update.get("used")
+        if type(used) is int and used >= 0:
+            self._context_tokens = used
+            if in_turn:
+                self._turn_context_tokens = used
+
     @staticmethod
     def _usage_from_result(result: _AcpJsonObject) -> dict[str, int] | None:
         """Map Goose's final ``result.usage`` to Omnigent's usage keys.
@@ -1086,13 +1102,26 @@ class GooseExecutor(Executor):
         if not isinstance(usage, dict):
             return None
         out: dict[str, int] = {}
-        if isinstance(usage.get("inputTokens"), int):
+        if type(usage.get("inputTokens")) is int:
             out["input_tokens"] = usage["inputTokens"]
-        if isinstance(usage.get("outputTokens"), int):
+        if type(usage.get("outputTokens")) is int:
             out["output_tokens"] = usage["outputTokens"]
-        if isinstance(usage.get("totalTokens"), int):
+        if type(usage.get("totalTokens")) is int:
             out["total_tokens"] = usage["totalTokens"]
         return out or None
+
+    def _usage_with_context_tokens(self, result: _AcpJsonObject) -> dict[str, int] | None:
+        """Usage from ``result``, carrying ``usage_update.used`` as ``context_tokens``."""
+        usage = self._usage_from_result(result)
+        context_tokens = (
+            self._turn_context_tokens
+            if self._turn_context_tokens is not None
+            else self._context_tokens
+        )
+        if context_tokens is not None:
+            usage = dict(usage) if usage is not None else {}
+            usage.setdefault("context_tokens", context_tokens)
+        return usage
 
     async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002
         """Interrupt a running Goose turn, making the web Stop button functional.
@@ -1254,6 +1283,7 @@ class GooseExecutor(Executor):
         loop = asyncio.get_event_loop()
         fut: asyncio.Future[_AcpJsonObject] = loop.create_future()
         self._pending[req_id] = fut
+        self._turn_context_tokens = None
 
         await self._send(
             {
@@ -1296,7 +1326,9 @@ class GooseExecutor(Executor):
                     yield ExecutorError(message=error_msg, retryable=True)
                     return
                 result = response.get("result", {}) if isinstance(response, dict) else {}
-                usage = self._usage_from_result(result) if isinstance(result, dict) else None
+                usage = (
+                    self._usage_with_context_tokens(result) if isinstance(result, dict) else None
+                )
                 yield TurnComplete(response="".join(accumulated_text), usage=usage)
                 return
 
@@ -1321,9 +1353,7 @@ class GooseExecutor(Executor):
                         accumulated_text.append(text)
                         yield TextChunk(text=text)
                 elif update_type == _UPDATE_USAGE:
-                    size = update.get("size")
-                    if isinstance(size, int) and size > 0:
-                        self._context_window = size
+                    self._note_usage_update(update, in_turn=True)
                 elif update_type == _UPDATE_TOOL_CALL:
                     logger.debug("goose tool_call: %s", update.get("title", "tool_call"))
                 elif update_type == _UPDATE_TOOL_CALL_UPDATE:
