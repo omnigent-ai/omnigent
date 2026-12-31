@@ -517,15 +517,49 @@ def _hold_at_the_top(page: Page, index: int) -> float:
     return before
 
 
+_WATCH = """([index, count]) => {
+  const near = (at) => document.querySelector(`[data-markdown-diff-section="${at}"]`);
+  const scroller = document.querySelector("[data-perf-scroller]");
+  const started = performance.now();
+  window.__seen = [];
+  const look = () => {
+    const above = near(index - 1);
+    const group = above.closest(".markdown-diff-group");
+    const own = near(index).closest(".markdown-diff-group");
+    const row = JSON.stringify([
+      scroller.clientWidth, scroller.clientHeight, Math.round(scroller.scrollTop),
+      group === own,
+      group.getBoundingClientRect().width, group.getBoundingClientRect().height,
+      above.checkVisibility({ contentVisibilityAuto: true }), group.getAttribute("style"),
+      own.getBoundingClientRect().top,
+    ]);
+    const last = window.__seen[window.__seen.length - 1];
+    const at = Math.round(performance.now() - started);
+    if (!last || last[1] !== row) window.__seen.push([at, row]);
+    if (performance.now() - started < 60000) requestAnimationFrame(look);
+  };
+  look();
+}"""
+
+
 def _assert_place_kept_across_widths(page: Page, index: int) -> None:
     """Narrower then wider: what's above section ``index`` re-wraps each time, and the section
     stays where it was from the view's top."""
     before = _hold_at_the_top(page, index)
     previous = _height_above(page, index)
+    print("DIAG start", previous)
+    page.evaluate(_WATCH, [index, 10])
     for width in (_NARROWER, _WIDER):
         _set_review_width(page, width)
         offsets = _settled_offset(page, index)
         height = _height_above(page, index)
+        print("DIAG", width, previous, height, "SAME" if abs(height - previous) <= 10 else "ok")
+        for row in page.evaluate("window.__seen.splice(0)"):
+            print("DIAG  ", *row)
+        if abs(height - previous) <= 10:
+            page.wait_for_timeout(3_000)
+            print("DIAG first row", page.evaluate("window.__seen[0]"))
+            print("DIAG later", _height_above(page, index), page.evaluate("window.__seen"))
         assert abs(height - previous) > 10, ("no re-layout", width, previous, height)
         previous = height
         assert all(abs(offset - before) <= 2 for offset in offsets[-5:]), (width, offsets, before)
@@ -717,7 +751,11 @@ def test_a_width_change_keeps_the_readers_line_deep_in_a_tall_paragraph(
         assert abs(after - before) <= 2, (width, before, after)
 
 
+@pytest.mark.parametrize("repeat", range(5))
+@pytest.mark.parametrize("slowdown", [1, 4, 8])
 def test_a_width_change_keeps_a_section_without_text_in_place(
+    slowdown: int,
+    repeat: int,
     page: Page,
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
     tmp_path: Path,
@@ -726,6 +764,7 @@ def test_a_width_change_keeps_a_section_without_text_in_place(
     # Paragraphs that wrap sit just before the rule, so what's above it changes height.
     _open_mixed(page, git_session, tmp_path, wrapping=range(850, 901))
     rule = _section_index(page, 'document.querySelector("[data-markdown-diff-section] > hr")')
+    page.context.new_cdp_session(page).send("Emulation.setCPUThrottlingRate", {"rate": slowdown})
     _assert_place_kept_across_widths(page, rule)
 
 
