@@ -77,7 +77,7 @@ repos:
         name: web prettier
         language: system
         entry: bash -c 'test -x web/node_modules/.bin/prettier && web/node_modules/.bin/prettier --write "$@"' --
-        files: ^web/.*\.(css|html|js|jsx|json|md|mdx|ts|tsx|yaml|yml)$
+        files: ^web/.*\.(css|html|js|jsx|cjs|mjs|json|md|mdx|ts|tsx|mts|cts|yaml|yml)$
         # Exclude generated assets: web-ui build output, Xcode asset catalogs,
         # Apple Icon Composer `.icon` bundles (machine-formatted; prettier
         # fights the tooling), and protobuf bindings (gen_protobuf.py --check).

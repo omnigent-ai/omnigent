@@ -1891,7 +1891,7 @@ async def test_runner_disconnect_grace_spares_runner_live_on_another_replica(
     """
 
     from omnigent.runtime import get_conversation_store
-    from omnigent.server import session_live_state
+    from omnigent.server import disconnect_evidence, session_live_state
     from omnigent.server.routes import sessions as sessions_module
 
     ap_client = tunnel_three_layer_stack.ap_client
@@ -1960,15 +1960,21 @@ async def test_runner_disconnect_grace_spares_runner_live_on_another_replica(
         release_lookup.set()
         await asyncio.wait_for(asyncio.shield(grace_task), timeout=budget(5.0))
         cached = sessions_module._session_status_cache.get(session_id)
+        # A later return here must not blame a lost turn on the drop the runner recovered from.
+        reconnect_drop = disconnect_evidence.recent_runner_drop(
+            runner_id, since=0.0, include_handoffs=False
+        )
         if foreign_write:
             assert cached is None, (
                 f"a runner live on another replica left stale local state {cached!r}"
             )
             assert sessions_module._session_active_response_cache.get(session_id) is None
+            assert reconnect_drop is None
         else:
             # Control: with no foreign stamp the same setup must fail the turn,
             # proving the foreign write, not the setup, spares the session.
             assert cached == "failed", f"expected the grace timer to fail the turn, got {cached!r}"
+            assert reconnect_drop is not None
     finally:
         release_lookup.set()
         sessions_module._session_status_cache.pop(session_id, None)

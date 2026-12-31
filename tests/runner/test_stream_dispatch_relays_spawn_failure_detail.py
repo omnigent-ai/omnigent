@@ -34,8 +34,11 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.runner import create_runner_app
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+from omnigent.spec.types import AgentSpec, DatabricksAuth, ExecutorSpec
+from tests._helpers.providers import isolate_provider_resolution
 from tests.runner.conftest import _runner_client
 from tests.runner.helpers import NullServerClient
 
@@ -209,3 +212,62 @@ async def test_stream_spawn_failure_relays_error_detail(
     assert any("harness_spawn_failed" in line for line in error_lines), (
         f"no ERROR log line carries the decoded harness error body: {error_lines!r}"
     )
+
+
+@pytest.mark.asyncio
+async def test_stream_malformed_profile_fails_and_releases_turn(
+    spawn_failing_manager: HarnessProcessManager,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    profile = tmp_path / "profile.ini"
+    profile.write_text(
+        "[private-profile]\nhost=https://workspace.example.test\ntoken=fixture-secret\n"
+        "[private-profile]\nhost=https://workspace.example.test\n"
+    )
+    isolate_provider_resolution(monkeypatch, tmp_path / "config")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(profile))
+    monkeypatch.setattr("omnigent.onboarding.databricks_config._DATABRICKSCFG_PATH", profile)
+    spec = AgentSpec(
+        spec_version=1,
+        name="codex-agent",
+        executor=ExecutorSpec(
+            type="omnigent",
+            config={"harness": "codex"},
+            model="test-model",
+            auth=DatabricksAuth(profile="private-profile"),
+        ),
+        os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")),
+    )
+
+    async def resolve_spec(_agent_id: str, _session_id: str | None = None) -> AgentSpec:
+        return spec
+
+    app = create_runner_app(
+        process_manager=spawn_failing_manager,
+        spec_resolver=resolve_spec,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    conv = f"conv_invalid_profile_{uuid.uuid4().hex[:8]}"
+    message = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "ag_test",
+        "content": [{"type": "input_text", "text": "hello"}],
+    }
+    caplog.set_level(logging.DEBUG)
+    async with _runner_client(app) as http:
+        response = await http.post(f"/v1/sessions/{conv}/events?stream=true", json=message)
+        failed = await _failed_relay_event(app.state.session_event_queues, conv)
+        assert response.status_code == 400 and response.json()["error"]["code"] == "invalid_input"
+        assert failed is not None
+        assert all(
+            "profile configuration is malformed" in text
+            for text in (response.text, json.dumps(failed))
+        )
+        assert "fixture-secret" not in response.text + json.dumps(failed) + caplog.text
+        assert "private-profile" not in response.text + json.dumps(failed)
+        assert conv not in app.state.active_turns
+        retry = await http.post(f"/v1/sessions/{conv}/events?stream=true", json=message)
+        assert retry.status_code == 400 and conv not in app.state.active_turns

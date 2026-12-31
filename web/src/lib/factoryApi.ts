@@ -100,6 +100,10 @@ export interface FactorySettings {
   enabled: boolean;
   /** Older servers omit this: beta views must wait for explicit availability. */
   beta_available?: boolean;
+  /** Whether a new Slack connection is available for this project; older servers omit it. */
+  slack_connection_available?: boolean;
+  /** Whether the caller has the project creator's controls (the owner, or a Manager on a team project); older servers omit it. */
+  creator_controls?: boolean;
   /** Explicit deployment opt-in after all ticket writers preserve independent owners. */
   ticket_owner_handoffs?: boolean;
   mandate: string;
@@ -338,6 +342,8 @@ export interface TicketCardStatus {
 }
 
 export interface Ticket {
+  /** Older servers omit it: 0 none, 1 Urgent, 2 High, 3 Medium, 4 Low. */
+  priority?: number;
   id: string;
   /** Optional display number; older servers omit it. */
   number?: number | null;
@@ -441,6 +447,8 @@ export interface StageCount extends TicketCount {
 export interface TicketActions {
   needs?: "you" | "input";
   owner?: string | readonly string[];
+  /** Stage lists only; kind counts use group=kind and value instead. */
+  kind?: string;
   onUnsupportedOwnerFilter?: () => void;
 }
 
@@ -513,6 +521,7 @@ export interface TicketPullRequestOutput {
 }
 
 export interface TicketEdit {
+  priority?: 0 | 1 | 2 | 3 | 4;
   outputs?: TicketPullRequestOutput[];
   title?: string;
   description?: string;
@@ -555,6 +564,7 @@ export const factoryKeys = {
       viewer,
       actions.needs ?? null,
       actions.owner ?? null,
+      ...(actions.kind === undefined ? [] : ["kind", actions.kind]),
     ] as const,
   boardReadState: (projectId: string, viewer: string | null) =>
     [
@@ -610,8 +620,21 @@ export interface SlackManagerRecovery {
   failed: string[];
 }
 
-/** One Slack channel link; private watcher fields are present only for the project owner. */
-export interface SlackLink {
+/** A connection's Lead reply settings, as the server reads and saves them. */
+export interface ReplySettings {
+  allow_lead_reply: boolean;
+  ask_ticket_link: boolean;
+  /** Slack only. */
+  post_as_bot?: boolean;
+}
+
+/** Every Slack link and rule view carries its reply settings, for every reader. */
+export interface ReplySettingsView extends ReplySettings {
+  post_as_bot_available: boolean;
+}
+
+/** One Slack channel link; private watcher fields are present only for callers who may manage it. */
+export interface SlackLink extends ReplySettingsView {
   manager_task_id?: string;
   retiring_manager_task_id?: string;
   created_manager_task_id?: string | null;
@@ -680,7 +703,7 @@ export function watcherActionLabel(action: WatcherAction | null | undefined): st
 export const CONNECTION_RULE_PROVIDERS = ["jira", "linear", "github", "pagerduty"] as const;
 export type ConnectionRuleProvider = (typeof CONNECTION_RULE_PROVIDERS)[number];
 
-interface ConnectionRuleRead {
+interface ConnectionRuleRead extends ReplySettingsView {
   object: "project.connection_rule";
   id: string;
   project_id: string;
@@ -1011,7 +1034,7 @@ export async function getProjectConnections(projectId: string): Promise<ProjectC
   }
 }
 
-/** One page of Slack channels; watcher internals are returned only to the project owner. */
+/** One page of Slack channels; watcher internals are returned only to callers who may manage them. */
 export function listSlackLinks(
   projectId: string,
   after: string | null = null,
@@ -1065,7 +1088,35 @@ export async function listConnectionRules(
   return page;
 }
 
-/** Link a Slack channel to a Factory project (owner only). */
+/** Replace a rule's reply settings (owner only); rules have no Post as @omni. */
+export async function saveConnectionRuleReplySettings(
+  projectId: string,
+  ruleId: string,
+  { allow_lead_reply, ask_ticket_link }: ReplySettings,
+): Promise<ConnectionRule> {
+  return validateConnectionRule(
+    await send(
+      projectPath(projectId, `/connections/rules/${encodeURIComponent(ruleId)}/reply-settings`),
+      "PUT",
+      { allow_lead_reply, ask_ticket_link },
+    ),
+  );
+}
+
+/** Replace a Slack link's reply settings for an authorized caller. */
+export function saveSlackReplySettings(
+  projectId: string,
+  linkId: string,
+  { allow_lead_reply, ask_ticket_link, post_as_bot }: ReplySettings,
+): Promise<SlackLink> {
+  return send(
+    projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}/reply-settings`),
+    "PUT",
+    { allow_lead_reply, ask_ticket_link, post_as_bot },
+  );
+}
+
+/** Link a Slack channel to a Factory project for an authorized caller. */
 export function linkSlackChannel(projectId: string, link: SlackLinkInput): Promise<SlackLink> {
   return send(projectPath(projectId, "/slack/links"), "POST", link, true);
 }
@@ -1096,7 +1147,7 @@ export function setSlackWatcherPaused(
   );
 }
 
-/** Unlink a Slack channel from a Factory project (owner only). */
+/** Unlink a Slack channel from a Factory project for an authorized caller. */
 export function unlinkSlackChannel(
   projectId: string,
   linkId: string,
@@ -1150,6 +1201,15 @@ async function ticketPage(
   };
 }
 
+function kindFiltered<T>(page: T, kind: string | undefined): T {
+  if (kind !== undefined) {
+    const applied = page as { group?: unknown; value?: unknown };
+    if (applied.group !== "kind" || applied.value !== kind)
+      throw new ApiError("This server can't filter tickets by Kind.", 409, null);
+  }
+  return page;
+}
+
 /** One page of a stage's tickets, newest first. */
 export function listTickets(
   projectId: string,
@@ -1161,11 +1221,11 @@ export function listTickets(
   return ticketPage(
     projectPath(
       projectId,
-      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions) })}`,
+      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions), kind: actions.kind })}`,
     ),
     signal,
     actions,
-  );
+  ).then((page) => kindFiltered(page, actions.kind));
 }
 
 /** One page of the project's tickets, newest first, in one stage or, without `stageId`, all of them. */
@@ -1213,12 +1273,7 @@ export async function listCellTickets(
     ...actions,
     owner: params.owner,
   });
-  if (filter.group === "kind") {
-    const applied = page as Page<Ticket> & { group?: unknown; value?: unknown };
-    if (applied.group !== "kind" || applied.value !== filter.value)
-      throw new ApiError("This server does not support grouping by Kind.", 409, null);
-  }
-  return page;
+  return kindFiltered(page, filter.group === "kind" ? filter.value : undefined);
 }
 
 /** One page of the lanes the board splits into when grouped by *group*. */
@@ -1454,8 +1509,27 @@ export function markTicketSeen(
 /** One page of projects shared with the caller while Factory is enabled. */
 export function listSharedFactoryProjects(
   after: string | null,
+  signal?: AbortSignal,
 ): Promise<Page<{ id: string; name: string; owner_id?: string | null }>> {
-  return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`);
+  return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`, { signal });
+}
+
+/** A bounded shared-project window, including pages with no visible projects. */
+export async function listBoardReaderSharedProjects(signal?: AbortSignal) {
+  const projects: Awaited<ReturnType<typeof listSharedFactoryProjects>>["data"] = [];
+  const cursors = new Set<string>();
+  let after: string | null = null;
+  for (let pageIndex = 0; pageIndex < 5; pageIndex++) {
+    // Each request needs the preceding page's cursor.
+    // eslint-disable-next-line no-await-in-loop
+    const page = await listSharedFactoryProjects(after, signal);
+    projects.push(...page.data);
+    if (page.next_cursor === null) return { projects, truncated: false };
+    if (cursors.has(page.next_cursor)) throw new Error("Shared project paging did not advance");
+    cursors.add(page.next_cursor);
+    after = page.next_cursor;
+  }
+  return { projects, truncated: true };
 }
 
 /** The levels a Factory project is shared at, lowest first, as its share routes name them. */
