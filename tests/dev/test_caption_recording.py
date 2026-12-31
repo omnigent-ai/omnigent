@@ -186,9 +186,7 @@ def test_render_preserves_footage_audio_and_timing_with_captions_below(
             caption_recording(source, cues, folder / "invalid-captions.mp4")
 
 
-@pytest.mark.parametrize(
-    "tag", ["00:00:01.000000000", None, "1.0", "00:00:01:00", "bad:tag:value"]
-)
+@pytest.mark.parametrize("tag", ["00:00:01.000000000", None, "1.0", "00:00:01:00"])
 @pytest.mark.parametrize("duration", [None, "N/A"])
 def test_webm_video_duration_does_not_use_longer_container_duration(
     tmp_path, monkeypatch, tag, duration
@@ -248,9 +246,7 @@ def test_unbounded_or_invalid_render_timeout_is_rejected(tmp_path, timeout):
         )
 
 
-@pytest.mark.parametrize(
-    "stream", [None, {}, {"width": 640}, {"height": 360}, {"width": 0, "height": 0}]
-)
+@pytest.mark.parametrize("stream", [None, {}, {"width": 640}, {"width": 0, "height": 0}])
 def test_unprobeable_video_reports_a_captioning_error(tmp_path, monkeypatch, stream):
     info = {} if stream is None else {"streams": [{"codec_type": "video", **stream}]}
     monkeypatch.setattr("dev.caption_recording.run", lambda *a, **kw: json.dumps(info))

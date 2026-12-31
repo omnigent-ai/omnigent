@@ -1,7 +1,7 @@
 // Folding a board's end stages into one Finished control, shared by the stage columns and
 // the grouped lanes so both keep the same open or folded choice.
 
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import type { FactoryStage } from "@/lib/factoryApi";
 
 export interface FinishedFold {
@@ -44,11 +44,11 @@ export function useFinishedFold({
     scope.current?.querySelector<HTMLElement>(control)?.focus();
   }, [expanded]);
   const foldable = ends.length > 1 && !searching;
-  const toggle = (next: boolean) => {
+  const toggle = useCallback((next: boolean) => {
     refocus.current = true;
     setExpanded(next);
-  };
-  const close = () => toggle(false);
+  }, []);
+  const close = useCallback(() => toggle(false), [toggle]);
   return {
     expanded,
     folded: foldable && !expanded && !holdOpen,

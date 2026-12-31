@@ -14,6 +14,12 @@ from typing import Any
 ElicitContent = dict[str, str | int | float | bool | list[str] | None]
 
 
+def has_codex_approval_metadata(params: dict[str, Any]) -> bool:
+    """Approval metadata reserves a question-shaped prompt for a person."""
+    meta = params.get("_meta")
+    return isinstance(meta, dict) and "codex_approval_kind" in meta
+
+
 def _matches_declared_type(value: object, prop_type: object, prop: dict[str, Any]) -> bool:
     """
     Whether a value is of one declared JSON-Schema ``type``.

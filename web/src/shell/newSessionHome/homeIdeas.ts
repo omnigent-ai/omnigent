@@ -30,18 +30,18 @@ export const HOME_IDEA_SECTIONS: {
     cards: [
       {
         ...hero,
+        title: "Feature development",
+        description:
+          "Ship features as a team: a Lead turns requests into tickets, engineer agents build them in parallel, and reviewers check each PR before you merge.",
+        prompt:
+          "Build a factory where a team of agents builds features. Have a Lead turn each feature request or spec into small tickets, engineer agents build them in parallel on their own branches with tests, and reviewer agents check every PR against its ticket before the owner approves and merges it. Track the work on the project board, where our team can follow along and add requests, and save decisions and conventions to project memory so each new feature goes faster. Ask me for the repo and the first feature to build.",
+      },
+      {
         title: "Codebase migration",
         description:
           "Walk a dependency graph, migrate targets in parallel worktrees, verify builds, and open reviewable PRs.",
         prompt:
           "Build a factory that migrates a codebase from an old framework, API, or build target to a new one. Have an orchestrator build a dependency graph and spawn parallel workers in isolated worktrees once upstream targets are green. Run the build and test suite with bounded retries, then open small reviewable PRs for human merge. Ask me for the repo, source and target patterns, and validation commands.",
-      },
-      {
-        title: "Ticket-to-PR delivery line",
-        description:
-          "Claim scoped tickets or specs, split them into slices, build and test stacked PRs, and pause for approval.",
-        prompt:
-          "Build a factory that watches a Jira or Linear queue for labeled tickets and splits each one into small dependency-ordered slices. Assign isolated workers to write the spec, implementation, and tests for each slice. Gate every slice on green CI and an independent review pass before opening stacked draft PRs for human approval. Ask me for the tracker filter, repo, and team rules.",
       },
       {
         title: "Flag and tech-debt cleanup",
