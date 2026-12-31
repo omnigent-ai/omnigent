@@ -9745,6 +9745,7 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
             "agent_name": "researcher",
             "title": "auth",
             "status": "running",
+            "turn_state": "running",
             "runner_id": "r1",
             "runner_online": True,
             "parent_session_id": None,
@@ -9756,6 +9757,7 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
             "agent_name": "researcher",
             "title": "payments",
             "status": "idle",
+            "turn_state": "idle",
             "runner_id": "r1",
             "runner_online": True,
             "parent_session_id": None,
@@ -10786,6 +10788,8 @@ async def test_sys_session_get_info_defaults_to_caller_session() -> None:
     # never queried (a stray /v1/runners call would mean the None-runner
     # short-circuit regressed).
     assert info["runner_online"] is None
+    assert info["lifecycle"]["runner_state"] == "unbound"
+    assert info["lifecycle"]["turn_state"] == "idle"
     assert info["last_activity_at"] == 42
     assert info["pending_elicitations"] == []
     assert info["pending_elicitation_count"] == 0
@@ -10832,9 +10836,7 @@ async def test_sys_session_get_info_maps_error_statuses(
             conversation_id="conv_caller",
         )
 
-    info = json.loads(output)
-    assert info["error"] == expected_error
-    assert info["session_id"] == "conv_missing"
+    assert json.loads(output) == {"error": expected_error, "session_id": "conv_missing"}
 
 
 @pytest.mark.asyncio
@@ -11293,6 +11295,7 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
             return httpx.Response(200, json={"id": "proj_1", "name": "Auth work"})
         return httpx.Response(404, json={"error": str(request.url)})
 
+    started_at = int(time.time())
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(_server_handler),
         base_url="http://server",
@@ -11336,6 +11339,10 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     # blocked session is waiting on.
     assert info["pending_elicitation_count"] == 2
     assert info["pending_elicitations"] == [{"id": "el_1"}, {"id": "el_2"}]
+    # Those prompts are why the running turn isn't moving.
+    lifecycle = info["lifecycle"]
+    assert started_at <= lifecycle.pop("observed_at") <= time.time()
+    assert lifecycle == {"turn_state": "waiting_on_input", "runner_state": "connected"}
     # A running session can still have an unconsumed handoff. Expose its receipt,
     # without copying pending or failed message content into metadata.
     assert info["pending_input_ids"] == ["pending_handoff"]
@@ -11402,8 +11409,103 @@ async def test_sys_session_get_info_reports_snapshot_runner_liveness(
             conversation_id="conv_lead",
         )
 
-    assert json.loads(output)["runner_online"] is expected
+    info = json.loads(output)
+    assert info["runner_online"] is expected
+    assert info["lifecycle"]["runner_state"] == ("connected" if expected else "disconnected")
     assert len(status_calls) == (1 if snapshot_liveness is None else 0)
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "prompts", "expected"),
+    [
+        pytest.param({"status": "idle"}, 0, "idle", id="idle"),
+        pytest.param({"status": "idle"}, 1, "waiting_on_input", id="idle-with-prompt"),
+        pytest.param({"status": "running"}, 0, "running", id="running"),
+        pytest.param({"status": "running"}, 1, "waiting_on_input", id="running-with-prompt"),
+        pytest.param(
+            {"status": "running", "waiting": True}, 0, "waiting_on_background", id="background"
+        ),
+        pytest.param(
+            {"status": "running", "waiting": True},
+            1,
+            "waiting_on_input",
+            id="prompt-outranks-background",
+        ),
+        pytest.param({"status": "waiting"}, 0, "waiting_on_background", id="raw-waiting"),
+        pytest.param({"status": "waiting"}, 1, "waiting_on_input", id="raw-waiting-with-prompt"),
+        pytest.param({"status": "failed"}, 1, "failed", id="failure-outranks-prompt"),
+        pytest.param({}, 0, "unknown", id="missing-status"),
+        pytest.param({"status": None}, 0, "unknown", id="null-status"),
+        pytest.param({"status": "launching"}, 0, "unknown", id="unrecognized-status"),
+        pytest.param({"status": 7}, 1, "unknown", id="malformed-status"),
+    ],
+)
+def test_session_lifecycle_turn_state(
+    snapshot: dict[str, object], prompts: int, expected: str
+) -> None:
+    """A parked turn says what it waits on, and unclear evidence never reads as idle."""
+    from omnigent.runner.tool_dispatch import _session_lifecycle_projection
+
+    pending: list[object] = [{"id": "el_1"}] * prompts
+    assert _session_lifecycle_projection(snapshot, pending, True)["turn_state"] == expected
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        ({"status": "running"}, {"turn_state": "running"}),
+        ({"status": "idle", "pending_elicitations_count": 1}, {"turn_state": "waiting_on_input"}),
+        (
+            {"status": "running", "blocked_on": "permission prompt"},
+            {"turn_state": "waiting_on_input", "blocked_on": "permission prompt"},
+        ),
+        # The web shows this prompt too, so ``waiting_for`` says what it asks.
+        (
+            {
+                "status": "running",
+                "blocked_on": "permission prompt",
+                "pending_elicitations_count": 1,
+            },
+            {"turn_state": "waiting_on_input"},
+        ),
+        # A provider retry sets blocked_on too, but its turn works on.
+        (
+            {"status": "running", "blocked_on": "Retrying (attempt 2): 429 slow down"},
+            {"turn_state": "running", "blocked_on": "Retrying (attempt 2): 429 slow down"},
+        ),
+        ({"status": "idle", "blocked_on": "permission prompt"}, {"turn_state": "idle"}),
+        (
+            {"status": "idle", "background_work_running": True},
+            {"turn_state": "idle", "background_work_running": True},
+        ),
+        ({"pending_elicitations_count": None}, {"turn_state": "unknown"}),
+    ],
+)
+def test_session_list_row_says_what_the_session_waits_for(
+    row: dict[str, object], expected: dict[str, object]
+) -> None:
+    """A listed row uses get_info's turn states and adds the other signals only when set."""
+    from omnigent.runner.tool_dispatch import _session_row_signals
+
+    assert _session_row_signals(row) == expected
+
+
+@pytest.mark.parametrize(
+    ("runner_id", "runner_online", "expected"),
+    [
+        pytest.param("", True, "unbound", id="empty-id"),
+        pytest.param("runner_1", None, "unknown", id="lookup-inconclusive"),
+    ],
+)
+def test_session_lifecycle_runner_state_without_a_known_connection(
+    runner_id: str, runner_online: bool | None, expected: str
+) -> None:
+    """A runner whose connectivity can't be told is not reported as disconnected."""
+    from omnigent.runner.tool_dispatch import _session_lifecycle_projection
+
+    snapshot: dict[str, object] = {"status": "idle", "runner_id": runner_id}
+    lifecycle = _session_lifecycle_projection(snapshot, [], runner_online)
+    assert lifecycle["runner_state"] == expected
 
 
 @pytest.mark.parametrize(

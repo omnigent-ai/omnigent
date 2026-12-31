@@ -7,6 +7,7 @@ import {
   render,
   renderHook,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import type { ComponentProps } from "react";
@@ -16,6 +17,7 @@ import { ENTER_KEY, ESC_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import { scheduledTaskKey } from "@/hooks/useScheduledTasks";
 import type { ClaudeQuestion, ClaudeQuestionOption } from "@/lib/askUserQuestion";
 import {
   askUserQuestionSignature,
@@ -25,6 +27,7 @@ import {
 import type { AnyBlock } from "@/lib/blocks";
 import { BlockStream } from "@/lib/blockStream";
 import { buildBubbles, type RenderItem } from "@/lib/renderItems";
+import { getScheduledTask } from "@/lib/scheduledTasksApi";
 import { parseEventLines } from "@/lib/sse";
 import { useChatStore } from "@/store/chatStore";
 import { ApprovalCard, ElicitationCard } from "./ApprovalCard";
@@ -3574,5 +3577,348 @@ describe("ApprovalCard — shell command and working directory", () => {
     );
 
     expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("cwd: /work/project");
+  });
+});
+
+describe("ApprovalCard — automation change review", () => {
+  const STORED_TASK = {
+    id: "st_review",
+    name: "Nightly triage",
+    prompt: "Triage new issues.\nLabel each by area.\nPost a summary.",
+    rrule: "FREQ=DAILY;BYHOUR=9",
+    owner_user_id: "owner@example.com",
+    agent_id: "ag_1",
+    timezone: "UTC",
+    permission_mode: null,
+    created_at: 1_700_000_000,
+    updated_at: 1_700_000_100,
+    model_override: null,
+    reasoning_effort: null,
+    workspace: null,
+    host_id: null,
+    execution_target: "connected_host",
+    state: "active",
+    last_run_at: null,
+    last_run_conversation_id: null,
+  };
+  const NEW_INSTRUCTIONS = "Triage new issues.\nLabel each by team.\nPost a summary.";
+  const fetchMock = vi.fn();
+
+  beforeEach(() => {
+    fetchMock.mockReset();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  // The card text the policy engine writes for a scheduled-task create or update.
+  function reviewMessage(
+    request: string,
+    permission: string,
+    settings: string,
+    instructions = NEW_INSTRUCTIONS,
+  ) {
+    return [
+      `__check_scheduled_task_change: Agent wants to ${request}.`,
+      `Task permission setting: ${permission}`,
+      `Settings: ${settings}`,
+      "Full automation instructions:",
+      instructions,
+      "Approve?",
+    ].join("\n");
+  }
+
+  function renderReview(
+    message: string,
+    status: "pending" | "responded" = "pending",
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  ) {
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ApprovalCard
+          elicitationId="elic_task_change"
+          message={message}
+          phase="tool_call"
+          policyName="__check_scheduled_task_change"
+          contentPreview='{"arguments": {"prompt": "Triage new issues."}}'
+          requestedSchema={{}}
+          status={status}
+          response={status === "pending" ? null : { action: "accept" }}
+        />
+      </QueryClientProvider>,
+    );
+    return queryClient;
+  }
+
+  function storedTaskResponse(status = 200, task: object = STORED_TASK) {
+    return new Response(JSON.stringify(status === 200 ? task : { detail: "Not found" }), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  it("shows a pending update's changes to the stored task, with the full text on demand", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    // A copy read before an earlier change to the task.
+    fetchMock.mockResolvedValueOnce(
+      storedTaskResponse(200, { ...STORED_TASK, prompt: NEW_INSTRUCTIONS }),
+    );
+    await queryClient.fetchQuery({
+      queryKey: scheduledTaskKey("st_review"),
+      queryFn: () => getScheduledTask("st_review"),
+    });
+    let answer: (response: Response) => void = () => undefined;
+    fetchMock.mockReturnValue(
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    renderReview(
+      reviewMessage(
+        "update scheduled task st_review",
+        "approve-for-me (skips approval prompts, so unattended runs act without asking)",
+        "agent_id=ag_1, rrule=FREQ=DAILY;BYHOUR=17, permission_mode=approve-for-me",
+      ),
+      "pending",
+      queryClient,
+    );
+
+    const fullText = /Label each by team\.\s+Post a summary\./;
+    // Opened while the stored task loads, the full text stays open once the changes show.
+    await userEvent.click(screen.getByRole("button", { name: "Show full instructions" }));
+    expect(screen.queryByTestId("scheduled-task-changes")).toBeNull();
+    answer(storedTaskResponse());
+    const diff = await screen.findByTestId("scheduled-task-change-diff");
+    expect(screen.getByText(fullText)).toBeInTheDocument();
+    const changedLines = [...diff.querySelectorAll("[data-kind=removed], [data-kind=added]")];
+    expect(changedLines.map((line) => line.textContent)).toEqual([
+      "− Label each by area.",
+      "+ Label each by team.",
+    ]);
+    const changes = screen.getByTestId("scheduled-task-changes");
+    expect(changes).toHaveTextContent("Permission mode: agent default → approve-for-me");
+    expect(changes).toHaveTextContent("Schedule: Every day at 9:00 AM → Every day at 5:00 PM");
+    expect(changes).toHaveTextContent("Unchanged: Time zone, Agent, Machine");
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain("/v1/scheduled-tasks/st_review");
+    // The review cuts long settings, so the request stays one click away.
+    expect(screen.queryByText(/"arguments"/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Show request" }));
+    expect(screen.getByText(/"arguments"/)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Show full instructions" }));
+    expect(screen.queryByText(fullText)).toBeNull();
+  });
+
+  it.each([
+    {
+      case: "a name that holds another setting",
+      settings: "name=Nightly, timezone=Asia/Tokyo",
+      rows: ["Unchanged: Permission mode, Schedule, Agent, Machine"],
+    },
+    {
+      case: "a repeated setting",
+      settings: "agent_id=ag_1, agent_id=ag_2",
+      rows: ["Unchanged: Permission mode"],
+    },
+    // The server pins an unpinned task to the host of the session it continues.
+    {
+      case: "a continued session",
+      settings: "session_mode=continue, session_id=conv_2",
+      rows: ["Unchanged: Permission mode, Schedule, Time zone, Agent"],
+    },
+    {
+      case: "a continued session on an unpinned host",
+      settings: "execution_target=connected_host, session_mode=continue, session_id=conv_2",
+      rows: ["Unchanged: Permission mode, Schedule, Time zone, Agent"],
+    },
+    {
+      case: "the session the task continues",
+      settings: "agent_id=ag_1",
+      stored: { session_mode: "continue", session_id: "conv_1" },
+      rows: ["Unchanged: Permission mode, Schedule, Time zone, Agent"],
+    },
+    {
+      case: "a workspace holding a session setting",
+      settings: "workspace=/srv/repo, session_id=None",
+      stored: { session_mode: "continue", session_id: "conv_1" },
+      rows: ["Unchanged: Permission mode, Schedule, Time zone, Agent"],
+    },
+    {
+      case: "a workspace holding a target setting",
+      settings: "workspace=/w, execution_target=managed_sandbox",
+      stored: { host_id: "host_laptop" },
+      rows: ["Unchanged: Permission mode, Schedule, Time zone, Agent"],
+    },
+    {
+      case: "a new workspace for a reminder in its session's sandbox",
+      settings: "workspace=https://example.com/other.git",
+      stored: {
+        kind: "reminder",
+        execution_target: "managed_sandbox",
+        host_id: "host_sandbox",
+        workspace: "https://example.com/repo.git",
+      },
+      rows: ["Unchanged: Permission mode, Schedule, Time zone, Agent"],
+    },
+  ])("leaves out settings that $case makes ambiguous", async ({ settings, stored, rows }) => {
+    fetchMock.mockResolvedValue(storedTaskResponse(200, { ...STORED_TASK, ...stored }));
+    renderReview(
+      reviewMessage(
+        "update scheduled task st_review",
+        "agent default (no task override)",
+        `${settings}, permission_mode=None`,
+      ),
+    );
+
+    const changes = await screen.findByTestId("scheduled-task-changes");
+    const shown = within(changes)
+      .getAllByRole("listitem")
+      .map((row) => row.textContent);
+    expect(shown).toEqual(rows);
+  });
+
+  const HOSTS = [
+    { host_id: "host_laptop", name: "Laptop", owner: "owner@example.com", status: "online" },
+    { host_id: "host_build", name: "Build box", owner: "owner@example.com", status: "offline" },
+  ];
+  it.each([
+    {
+      case: "a move to another host by name",
+      settings: "host_id=host_build",
+      row: "Machine: Laptop → Build box",
+    },
+    {
+      case: "a move to a sandbox",
+      settings: "execution_target=managed_sandbox",
+      row: "Machine: Laptop → New Sandbox",
+    },
+    {
+      case: "rules that read the same in words",
+      settings: "rrule=FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+      row: "Schedule: FREQ=DAILY;BYHOUR=9 → FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+    },
+    // The store keeps them.
+    {
+      case: "a schedule and time zone set to null as unchanged",
+      settings: "rrule=None, timezone=None",
+      row: "Unchanged: Permission mode, Schedule, Time zone, Agent, Machine",
+    },
+  ])("shows $case", async ({ settings, row }) => {
+    fetchMock.mockImplementation(async (url: string) =>
+      url.endsWith("/v1/hosts")
+        ? new Response(JSON.stringify({ hosts: HOSTS }), { status: 200 })
+        : storedTaskResponse(200, { ...STORED_TASK, host_id: "host_laptop" }),
+    );
+    renderReview(
+      reviewMessage(
+        "update scheduled task st_review",
+        "agent default (no task override)",
+        settings,
+      ),
+    );
+
+    const changes = await screen.findByTestId("scheduled-task-changes");
+    await waitFor(() => expect(within(changes).getAllByRole("listitem")[0]).toHaveTextContent(row));
+  });
+
+  it("folds a saved workflow's run that a new agent may rewrite", async () => {
+    const run = '/workflow Run the saved workflow "Triage" (ID 0123456789abcdef0123456789abcdef).';
+    fetchMock.mockResolvedValue(storedTaskResponse(200, { ...STORED_TASK, prompt: run }));
+    renderReview(
+      reviewMessage(
+        "update scheduled task st_review",
+        "agent default (no task override)",
+        "agent_id=ag_2",
+        run,
+      ),
+    );
+
+    const changes = await screen.findByTestId("scheduled-task-changes");
+    expect(changes).toHaveTextContent("Agent: ag_1 → ag_2");
+    expect(changes).not.toHaveTextContent("The instructions are unchanged.");
+    expect(screen.getByTestId("scheduled-task-instructions-start")).toHaveTextContent(run);
+  });
+
+  const JOINED_REVIEW = reviewMessage("update scheduled task st_review", "auto", "agent_id=ag_1");
+  it.each([
+    {
+      case: "joined with another policy's reason",
+      message: `${JOINED_REVIEW}; custom_policy: The agent wants to spend over $10.\nApprove?`,
+      shown: /Approve\?; custom_policy: The agent/,
+    },
+    {
+      case: "whose instructions repeat its marks",
+      message: reviewMessage(
+        "update scheduled task st_review",
+        "auto",
+        "agent_id=ag_1",
+        "Triage new issues.\nFull automation instructions:\nPost a summary.",
+      ),
+      shown: /Full automation instructions:\s+Post a summary\./,
+    },
+  ])("shows a review $case as the server wrote it", ({ message, shown }) => {
+    renderReview(message);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("scheduled-task-instructions-start")).toBeNull();
+    expect(screen.getByText(shown)).toBeInTheDocument();
+  });
+
+  it.each([
+    {
+      case: "a create",
+      request: "create scheduled task 'Nightly triage'",
+      status: "pending" as const,
+      stored: null,
+    },
+    {
+      case: "an update to a task it can't read",
+      request: "update scheduled task st_review",
+      status: "pending" as const,
+      stored: 404,
+    },
+    {
+      case: "an answered update",
+      request: "update scheduled task st_review",
+      status: "responded" as const,
+      stored: null,
+    },
+    {
+      case: "an update whose prompt the server writes",
+      request: "update scheduled task st_review",
+      status: "pending" as const,
+      stored: null,
+      lead: "Runs its saved workflow. The server writes the prompt that runs it, keeping the specifics of the current prompt below.\n",
+    },
+  ])("folds the instructions of $case", async ({ request, status, stored, lead = "" }) => {
+    if (stored !== null) fetchMock.mockImplementation(async () => storedTaskResponse(stored));
+    const queryClient = renderReview(
+      reviewMessage(
+        request,
+        "agent default (no task override)",
+        "agent_id=ag_1",
+        `${lead}${NEW_INSTRUCTIONS}`,
+      ),
+      status,
+    );
+
+    if (stored !== null) {
+      // The read fails for good, so it isn't asked again.
+      await vi.waitFor(() =>
+        expect(queryClient.getQueryState(scheduledTaskKey("st_review"))?.status).toBe("error"),
+      );
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(screen.getByText(/Couldn't load this automation/)).toBeInTheDocument();
+    } else expect(fetchMock).not.toHaveBeenCalled();
+    const start = await screen.findByTestId("scheduled-task-instructions-start");
+    expect(start).toHaveClass("line-clamp-3");
+    expect(screen.queryByTestId("scheduled-task-change-diff")).toBeNull();
+    expect(screen.getByText(`Agent wants to ${request}.`, { exact: false })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Show full instructions" }));
+    expect(screen.queryByTestId("scheduled-task-instructions-start")).toBeNull();
+    expect(screen.getByText(/Label each by team\.\s+Post a summary\./)).toBeInTheDocument();
   });
 });

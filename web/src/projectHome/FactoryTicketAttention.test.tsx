@@ -69,6 +69,7 @@ function Attention({
       </CardStatusProvider>
       {ask && (
         <FactoryTicketDecision
+          projectId="project"
           ask={ask}
           linkedPullRequests={linkedPullRequests}
           viewerId={VIEWER}

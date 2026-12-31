@@ -421,22 +421,16 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
     canEdit,
     canCreateSession,
     owner,
+    creatorControls,
     betaAvailable,
     initialStage,
   } = useFactoryProject(projectName);
-  const [searchParams] = useSearchParams();
-  const boardOpen = !searchParams.has("tab");
   let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
   if (pending || error) searchLabel = "Search project";
   let createAction = null;
   if (projectId !== null && !isMobile && canEdit) {
     createAction = (
-      <FactoryHeaderBoardActions
-        key={projectId}
-        projectId={projectId}
-        canEdit={canEdit}
-        boardOpen={boardOpen}
-      />
+      <FactoryHeaderBoardActions key={projectId} projectId={projectId} canEdit={canEdit} />
     );
   } else if (projectId !== null && canEdit && !isPhone) {
     createAction = (
@@ -458,7 +452,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
       {projectId !== null && (
         <>
           {/* Phones keep their compact Lead control. */}
-          {boardOpen && isMobile && (
+          {isMobile && (
             <ProjectLeadButton
               projectId={projectId}
               plain={isPhone}
@@ -471,6 +465,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
               projectId={projectId}
               projectName={projectName}
               owner={owner}
+              creatorControls={creatorControls}
               betaAvailable={betaAvailable === true}
               initialStage={initialStage}
               compact={isMobile}
@@ -487,18 +482,15 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
 function FactoryHeaderBoardActions({
   projectId,
   canEdit,
-  boardOpen,
 }: {
   projectId: string;
   canEdit: boolean;
-  boardOpen: boolean;
 }) {
   const closeComposer = () => useProjectComposerStore.getState().setOpen(false);
   const { lead, sessionId, open, toggle } = useProjectLeadToggle(projectId, {
-    enabled: boardOpen,
     onOpen: closeComposer,
   });
-  const hasLead = canEdit && boardOpen && lead !== null && Boolean(sessionId);
+  const hasLead = canEdit && lead !== null && Boolean(sessionId);
   return (
     <>
       {hasLead && (
@@ -548,6 +540,7 @@ function FactoryHeaderConnections({
   projectId,
   projectName,
   owner,
+  creatorControls,
   betaAvailable,
   initialStage,
   compact,
@@ -555,6 +548,7 @@ function FactoryHeaderConnections({
   projectId: string;
   projectName: string;
   owner: boolean;
+  creatorControls: boolean;
   betaAvailable: boolean;
   initialStage: FactoryStage | undefined;
   compact: boolean;
@@ -564,6 +558,7 @@ function FactoryHeaderConnections({
       projectId={projectId}
       projectName={projectName}
       owner={owner}
+      creatorControls={creatorControls}
       initialStage={initialStage}
       slackAvailable={betaAvailable}
       compact={compact}
@@ -1018,6 +1013,7 @@ function ProjectHomeActionsMenu({
           projectId={factory.projectId}
           projectName={projectName}
           owner={factory.owner}
+          creatorControls={factory.creatorControls}
           initialStage={factory.initialStage}
           slackAvailable={factory.betaAvailable}
           panel={{
@@ -1081,6 +1077,8 @@ export function useProjectTicketSearchNavigation() {
     if (query.trim() !== "" && ["home", "rules"].includes(searchParams.get("tab") ?? "")) {
       const next = new URLSearchParams(searchParams);
       next.delete("tab");
+      // The view's chat stays with that view; the Board brings back its own.
+      next.delete(PROJECT_PANEL_SESSION_PARAM);
       replaceSearchParams(next);
     }
   };

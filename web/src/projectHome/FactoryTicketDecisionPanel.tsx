@@ -140,6 +140,7 @@ function askerName(
 const NAME_LIST = new Intl.ListFormat("en", { style: "long", type: "conjunction" });
 
 export function FactoryTicketDecision({
+  projectId,
   ask,
   viewerId,
   identities,
@@ -152,6 +153,7 @@ export function FactoryTicketDecision({
   onShowAsk,
   linkedPullRequests = NO_PULL_REQUESTS,
 }: {
+  projectId: string;
   ask: TicketAsk;
   linkedPullRequests?: LoadedTicketPullRequests;
   viewerId: string | null;
@@ -221,6 +223,7 @@ export function FactoryTicketDecision({
         render={(text, incompleteAt) =>
           text ? (
             <TicketMarkdown
+              projectId={projectId}
               linkedPullRequests={linkedPullRequests}
               incompleteAt={incompleteAt}
               className="rounded-md border border-brand-accent/20 bg-background/60 p-3 text-[15px] font-medium"

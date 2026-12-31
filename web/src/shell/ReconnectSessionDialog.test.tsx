@@ -140,6 +140,27 @@ describe("buildReconnectCommand", () => {
     expect(cmd).not.toBe("mycli omni");
   });
 
+  it.each([
+    { wrapper: "codex-native-ui", command: "codex" },
+    { wrapper: null, command: "run path/to/agent.yaml" },
+  ])("starts $command with the host-configured resume prefix", ({ wrapper, command }) => {
+    setOmnigentHostConfig({ resumeCommandPrefix: " mycli omni " });
+    try {
+      expect(
+        buildReconnectCommand({
+          conversationId: "conv_stranded",
+          serverUrl: "https://ws.example",
+          wrapper,
+          state: "local_stranded",
+        }),
+      ).toBe(
+        `mycli omni ${command} \\\n  --resume conv_stranded \\\n  --server 'https://ws.example'`,
+      );
+    } finally {
+      setOmnigentHostConfig({});
+    }
+  });
+
   it("emits the generic run form for a local_stranded session", () => {
     const cmd = buildReconnectCommand({
       conversationId: "conv_abc123",

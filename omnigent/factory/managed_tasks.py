@@ -15,8 +15,6 @@ from omnigent.factory.ticket_store import parse_id
 MAX_MANAGED_LOOKUPS = 500
 #: ``managed_by`` kind for a marked task whose ownership the server can't verify.
 UNVERIFIED = "unverified"
-#: Ends a watcher's failed-start reason; server code shows it too, outside the beta package.
-START_RETRY_ADVICE = "Use Repair to try again."
 _HEADER_PREFIX = "<!-- omnigent-trigger v1 "
 _HEADER = re.compile(r"<!-- omnigent-trigger v1 ([^\n]*) -->\n")
 # A manager's header is under 500 characters; a longer one is never decoded.
@@ -38,7 +36,11 @@ class FirstLine:
 
 @dataclass(frozen=True)
 class ConnectionProvider:
-    """What differs between the providers a Factory connection can watch."""
+    """What differs between the providers a Factory connection can watch.
+
+    Not :class:`omnigent.server.connections_registry.ConnectionProvider`, which wires a
+    provider's account connections.
+    """
 
     #: The header's "source", which is also a rule's stored "provider".
     source: str
@@ -52,12 +54,10 @@ class ConnectionProvider:
     remove: str
     #: The document field naming a watcher the connection created, which it may delete.
     created_task_field: str
-    #: Where its document names whose account it runs as; cleanup acts as them.
-    owner_path: tuple[str, ...]
     #: The audit stream for its watcher's lifecycle, if it has one.
     audit_stream: str | None
-    #: Has a Repair route in Connections.
-    repairable: bool = False
+    #: The MCP services its watcher's agent may load.
+    mcp_services: tuple[str, ...] = ()
     #: Whether its replies can post as the Omnigent bot instead of the Lead's account.
     bot_sender: bool = False
     #: The source_scope field holding the source's readable name, for prompts and first lines.
@@ -68,14 +68,22 @@ class ConnectionProvider:
     account_instructions: str = ""
     #: What its watcher reads for each event it handles, keyed by CAPABILITIES' event names.
     poll_instructions: Mapping[str, str] = field(default_factory=dict, hash=False)
-    #: Whether its rules may be saved and started.
+    #: Whether this server runs its rules' watchers. Start, Repair and the fire refuse any
+    #: other provider's, and Resume leaves its watcher paused; stop and retire still run.
     live: bool = False
 
     def owner(self, payload: Mapping[str, Any]) -> str | None:
-        """The account a document's watcher runs as, or None when it isn't a string."""
-        value: Any = payload
-        for name in self.owner_path:
-            value = value.get(name) if isinstance(value, Mapping) else None
+        """The account a document's watcher runs as, which cleanup acts as too, or None when
+        it isn't a string.
+
+        Every connection records it as ``account_ref.principal_user_id``. A Slack link saved
+        before links recorded it ran as the person who linked it, its ``linked_by``.
+        """
+        account = payload.get("account_ref")
+        if account is None and self.kind == "slack_binding":
+            value = payload.get("linked_by")
+        else:
+            value = account.get("principal_user_id") if isinstance(account, Mapping) else None
         return value if isinstance(value, str) else None
 
 
@@ -87,7 +95,6 @@ def _rule(source: str, name: str, source_name: str, **details: Any) -> Connectio
         "connection",
         "disconnect",
         "manager_task_id",
-        ("account_ref", "principal_user_id"),
         None,
         source_name=source_name,
         **details,
@@ -132,9 +139,8 @@ PROVIDERS = {
             "link",
             "unlink",
             "created_manager_task_id",
-            ("linked_by",),
             "slack_audit",
-            repairable=True,
+            mcp_services=("slack",),
             bot_sender=True,
         ),
         _rule(
@@ -160,7 +166,10 @@ PROVIDERS = {
             account_instructions=GITHUB_ACCOUNT_INSTRUCTIONS,
             poll_instructions={
                 "issue_opened": (
-                    "List the issues opened in {source} since your check time, oldest first, "
+                    "Read the repository only by its id, {repository_id}: its name {source} is "
+                    "only a label. On the first run, look it up by that id with gh api "
+                    "repositories/{repository_id}. Each run, list the issues opened since your "
+                    "check time with gh api repositories/{repository_id}/issues, oldest first, "
                     "reading every result page. Pull requests are not issues: leave them out."
                 )
             },
@@ -174,6 +183,8 @@ SLACK = PROVIDERS["slack"]
 RULE_PROVIDERS = tuple(
     source for source, provider in PROVIDERS.items() if provider.kind == "connection_rule"
 )
+#: The rule providers whose rules may be saved and started.
+LIVE_RULE_PROVIDERS = tuple(source for source in RULE_PROVIDERS if PROVIDERS[source].live)
 _logger = logging.getLogger(__name__)
 
 
@@ -186,8 +197,8 @@ class WatcherTarget:
     provider: str | None = field(default=None, compare=False)
 
 
-def watcher_target(prompt: str) -> WatcherTarget | None:
-    """Read a bounded header; the document, rather than its text, proves ownership."""
+def _header_settings(prompt: str) -> dict[str, Any] | None:
+    """The settings of *prompt*'s watcher header, read only within its bound."""
     if not prompt.startswith(_HEADER_PREFIX):
         return None
     end = prompt.find("\n", 0, _MAX_HEADER_CHARS)
@@ -203,7 +214,13 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
         config = json.loads(match[1])
     except (ValueError, TypeError):
         return None
-    if not isinstance(config, dict) or not isinstance(target := config.get("factoryTarget"), dict):
+    return config if isinstance(config, dict) else None
+
+
+def watcher_target(prompt: str) -> WatcherTarget | None:
+    """Read a bounded header; the document, rather than its text, proves ownership."""
+    config = _header_settings(prompt)
+    if config is None or not isinstance(target := config.get("factoryTarget"), dict):
         return None
     source, project = config.get("source"), target.get("projectId")
     binding, rule = target.get("bindingId"), target.get("ruleId")
@@ -217,6 +234,13 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
     if parse_id(project) != project or parse_id(connection) != connection:
         return None
     return WatcherTarget(project, connection, kind, provider.source)
+
+
+def watcher_scope(prompt: str) -> str | None:
+    """The channel or source *prompt*'s watcher header watches."""
+    config = _header_settings(prompt)
+    scope = config.get("scope") if config is not None else None
+    return scope if isinstance(scope, str) else None
 
 
 def watcher_header(config: Mapping[str, Any]) -> str:
@@ -261,6 +285,13 @@ def first_line_text(
 def connection_label(provider: ConnectionProvider) -> str:
     """How messages name one of *provider*'s connections, such as "Slack link"."""
     return f"{provider.name} {provider.noun}"
+
+
+def start_failed_reason(provider: ConnectionProvider, reason: str) -> str:
+    """Why a watcher's first start gave up, for health and the fire path alike."""
+    return (
+        f"The {provider.name} manager's sandbox didn't start: {reason}. Use Repair to try again."
+    )
 
 
 def manager_mutation_guard(request: Any, task: Any, action: str) -> Callable[[Any], None] | None:

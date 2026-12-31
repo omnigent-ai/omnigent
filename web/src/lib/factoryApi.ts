@@ -100,6 +100,10 @@ export interface FactorySettings {
   enabled: boolean;
   /** Older servers omit this: beta views must wait for explicit availability. */
   beta_available?: boolean;
+  /** Whether a new Slack connection is available for this project; older servers omit it. */
+  slack_connection_available?: boolean;
+  /** Whether the caller has the project creator's controls (the owner, or a Manager on a team project); older servers omit it. */
+  creator_controls?: boolean;
   /** Explicit deployment opt-in after all ticket writers preserve independent owners. */
   ticket_owner_handoffs?: boolean;
   mandate: string;
@@ -629,7 +633,7 @@ export interface ReplySettingsView extends ReplySettings {
   post_as_bot_available: boolean;
 }
 
-/** One Slack channel link; private watcher fields are present only for the project owner. */
+/** One Slack channel link; private watcher fields are present only for callers who may manage it. */
 export interface SlackLink extends ReplySettingsView {
   manager_task_id?: string;
   retiring_manager_task_id?: string;
@@ -1030,7 +1034,7 @@ export async function getProjectConnections(projectId: string): Promise<ProjectC
   }
 }
 
-/** One page of Slack channels; watcher internals are returned only to the project owner. */
+/** One page of Slack channels; watcher internals are returned only to callers who may manage them. */
 export function listSlackLinks(
   projectId: string,
   after: string | null = null,
@@ -1099,7 +1103,7 @@ export async function saveConnectionRuleReplySettings(
   );
 }
 
-/** Replace a Slack link's reply settings (owner only). */
+/** Replace a Slack link's reply settings for an authorized caller. */
 export function saveSlackReplySettings(
   projectId: string,
   linkId: string,
@@ -1112,7 +1116,7 @@ export function saveSlackReplySettings(
   );
 }
 
-/** Link a Slack channel to a Factory project (owner only). */
+/** Link a Slack channel to a Factory project for an authorized caller. */
 export function linkSlackChannel(projectId: string, link: SlackLinkInput): Promise<SlackLink> {
   return send(projectPath(projectId, "/slack/links"), "POST", link, true);
 }
@@ -1143,7 +1147,7 @@ export function setSlackWatcherPaused(
   );
 }
 
-/** Unlink a Slack channel from a Factory project (owner only). */
+/** Unlink a Slack channel from a Factory project for an authorized caller. */
 export function unlinkSlackChannel(
   projectId: string,
   linkId: string,
