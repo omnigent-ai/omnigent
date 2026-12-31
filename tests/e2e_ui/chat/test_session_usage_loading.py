@@ -484,14 +484,19 @@ _PROBE = """
 """
 
 
-@pytest.mark.parametrize("rate", [1, 4, 8])
-@pytest.mark.parametrize("turn", range(6))
-def test_probe(page: Page, seeded_session: tuple[str, str], rate: int, turn: int) -> None:
+@pytest.mark.parametrize("rate", [4, 8])
+@pytest.mark.parametrize("turn", range(8))
+@pytest.mark.parametrize("wait", [False, True])
+def test_probe(
+    page: Page, seeded_session: tuple[str, str], rate: int, turn: int, wait: bool
+) -> None:
     base_url, session_id = seeded_session
     _publish_usage(base_url, session_id, 2.75, "legacy-model")
     page.add_init_script(_PROBE)
     page.context.new_cdp_session(page).send("Emulation.setCPUThrottlingRate", {"rate": rate})
-    page.goto(f"{base_url}/c/{session_id}")
+    page.goto(f"{base_url}/c/{session_id}", wait_until="commit")
+    if wait:
+        expect(page.get_by_placeholder("Send a message…")).to_be_focused(timeout=30000)
     panel = _usage_panel(page)
     expect(panel.get_by_test_id("agent-info-session-cost")).to_have_text("$2.75")
     closed = False
@@ -500,6 +505,6 @@ def test_probe(page: Page, seeded_session: tuple[str, str], rate: int, turn: int
         closed = True
     except PlaywrightTimeout:
         pass
-    print("PROBE", rate, turn, "CLOSED" if closed else "kept")
+    print("PROBE", "waited" if wait else "asis", rate, turn, "CLOSED" if closed else "kept")
     print(page.evaluate("window.__log.slice(-25)"))
     assert not closed
