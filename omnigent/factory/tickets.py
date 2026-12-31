@@ -1804,6 +1804,20 @@ def final_result(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str)
     return {**response, "state": "absent"}
 
 
+def get_ticket_url(
+    factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str
+) -> dict[str, Any]:
+    """Return authorized coordinates; only the connected client can supply a browser base."""
+    require_level(caller, LEVEL_READ)
+    ticket = _found(factory, caller, ticket_id)
+    return {
+        "ticket_url": None,
+        "workspace_id": current_workspace_id(),
+        "project_id": caller.project.id,
+        "number": ticket.number,
+    }
+
+
 def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> dict[str, Any]:
     """A ticket, with its open ask and when it finished (see :func:`completed_at`)."""
     require_level(caller, LEVEL_READ)

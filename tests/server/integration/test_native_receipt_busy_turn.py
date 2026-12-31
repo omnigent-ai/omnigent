@@ -256,7 +256,8 @@ async def test_heartbeats_after_one_hold_renew_receipt_until_they_stop(
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
     _tunnel_runner(env, session_id)
     startup = env.app.state.startup_inputs
-    receipt_time = [pending_inputs._now()]
+    # Whole seconds: a rounded sum can sit just short of the deadline and never move again.
+    receipt_time = [float(round(pending_inputs._now()))]
     alarms: asyncio.Queue[asyncio.Event] = asyncio.Queue()
 
     async def sleep(delay: float) -> None:

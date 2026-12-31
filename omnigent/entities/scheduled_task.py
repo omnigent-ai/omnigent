@@ -176,6 +176,9 @@ class ScheduledTask:
         agent set for its own session, or ``"timer"`` for a wake an agent set with
         ``sys_timer_set``. Clients list both apart from automations, and only a
         timer is scheduled and fired differently.
+    :param owner_team: The team that owns the task, e.g. ``"platform"``, while ``user_id``
+        stays the person who created it. Set only when the task is created. ``None`` for a
+        personal task and for every task saved before the field existed.
     """
 
     id: str
@@ -214,6 +217,7 @@ class ScheduledTask:
     project_id: str | None = None
     delegation_ref: str | None = None
     trigger_config: dict[str, Any] | None = None
+    owner_team: str | None = None
 
     @property
     def continues_session(self) -> bool:

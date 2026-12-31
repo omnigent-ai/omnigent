@@ -7,6 +7,7 @@ SQLite database.
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import json
 import random
@@ -173,6 +174,40 @@ def test_create_minimal_defaults(store: SqlAlchemyScheduledTaskStore) -> None:
     assert task.delegation_ref is None
     assert task.state == "active"
     assert task.kind == "automation"
+    # A create that names no team, as every one before the field did, reads as personal.
+    assert task.owner_team is None
+
+
+@pytest.mark.parametrize(
+    "owner_team",
+    [None, "platform", "t" * 128, "😀" * 128],
+    ids=["personal", "team", "longest", "longest_unicode"],
+)
+def test_owner_team_is_written_at_create_and_kept_on_every_read(
+    store: SqlAlchemyScheduledTaskStore, owner_team: str | None
+) -> None:
+    """A task keeps the team it was created for, beside its creator; no update can change it."""
+    created = store.create(
+        scheduled_task_id=_uid("st_team"),
+        name="team watcher",
+        prompt="p",
+        rrule="FREQ=MINUTELY",
+        user_id="alice@example.com",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+        owner_team=owner_team,
+    )
+    assert (created.owner_team, created.user_id) == (owner_team, "alice@example.com")
+    assert store.get(created.id).owner_team == owner_team
+    assert store.get_many([created.id])[created.id].owner_team == owner_team
+    assert [task.owner_team for task in store.list()] == [owner_team]
+    # An update of other fields, like one from a server without the field, leaves it.
+    updated = store.update(created.id, name="renamed", state="paused")
+    assert updated is not None and updated.owner_team == owner_team
+    assert "owner_team" not in inspect.signature(ScheduledTaskStore.update).parameters
+    with pytest.raises(TypeError):
+        store.update(created.id, owner_team="another-team")  # type: ignore[call-arg]
+    assert store.get(created.id).owner_team == owner_team
 
 
 _REMINDER_RULE = "FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=14;BYHOUR=15;BYMINUTE=0;BYSECOND=0;COUNT=1"

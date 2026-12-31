@@ -259,6 +259,19 @@ def test_save_accepts_limit_and_rejects_longer(store: UserSettingsStore, charact
     assert store.get_session_title_instructions(user_id=ALICE) == at_limit
 
 
+def test_default_prompt_and_title_instructions_are_stored_independently(
+    store: UserSettingsStore,
+) -> None:
+    store.save_session_title_instructions("Title rule.", user_id=ALICE)
+    store.save_default_system_prompt("Default rule.", user_id=ALICE)
+
+    assert store.get_default_system_prompt(user_id=ALICE) == "Default rule."
+    assert store.get_session_title_instructions(user_id=ALICE) == "Title rule."
+    assert store.save_default_system_prompt(" \n", user_id=ALICE) is None
+    assert store.get_default_system_prompt(user_id=ALICE) is None
+    assert store.get_session_title_instructions(user_id=ALICE) == "Title rule."
+
+
 @pytest.mark.parametrize(
     "stored",
     [

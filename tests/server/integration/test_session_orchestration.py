@@ -3004,7 +3004,7 @@ async def _codex_creator(
 @pytest.mark.parametrize(
     ("creator_mode", "placement", "requested_mode", "worker_config", "expected"),
     [
-        # Outside a Factory project a child on the creator's host keeps the creator's mode.
+        # Outside a Factory project a child on a host the user runs keeps the creator's mode.
         pytest.param(
             "full-access",
             "same_host",
@@ -3021,9 +3021,18 @@ async def _codex_creator(
             PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
             id="explicit-own-host",
         ),
-        # Full Access was chosen for the run's host, not a new sandbox or another host.
+        pytest.param(
+            "full-access",
+            "other-host",
+            None,
+            None,
+            PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
+            id="explicit-other-host",
+        ),
+        # Full Access was chosen for the user's hosts, not a sandbox the server runs.
         pytest.param("full-access", "managed", None, None, None, id="approval-skipping-off-host"),
-        pytest.param("full-access", "other-host", None, None, None, id="explicit-other-host"),
+        pytest.param("full-access", "from-sandbox", None, None, None, id="off-creators-sandbox"),
+        pytest.param("full-access", "onto-sandbox", None, None, None, id="onto-users-sandbox"),
         pytest.param(
             "approve-for-me",
             "managed",
@@ -3084,16 +3093,24 @@ async def test_nested_agent_starts_in_its_creators_permission_mode(
 
     monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
     arguments = {"agent_id": agent_id, "placement": placement}
-    if placement in ("own-host", "other-host"):
+    if placement in ("own-host", "other-host", "from-sandbox", "onto-sandbox"):
         from tests.server.integration.test_sessions_permissions import _register_online_host
 
-        auth_app.state.feature_flags = resolve_feature_flags(
-            {FEATURES_ENV_VAR: "scripted_sessions"}
-        )
+        features = "scripted_sessions"
+        if placement == "onto-sandbox":
+            # Without nested agents nothing else refuses an explicit host that is a sandbox.
+            features += ",-sibling_sessions"
+        auth_app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: features})
         host_id = creator["host_id"]
-        if placement == "other-host":
+        if placement != "own-host":
             host_id = uuid4().hex
             _register_online_host(auth_app, host_id, "alice")
+        if placement in ("from-sandbox", "onto-sandbox"):
+            assert auth_app.state.host_store.bind_sandbox(
+                creator["host_id"] if placement == "from-sandbox" else host_id,
+                provider="modal",
+                sandbox_id=uuid4().hex,
+            )
         arguments.update(placement="host", host_id=host_id, workspace="/tmp")
     if requested_mode is not None:
         arguments["permission_mode"] = requested_mode

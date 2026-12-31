@@ -50,6 +50,7 @@ from omnigent.host.frames import (
     HostMcpToolsResultFrame,
     HostPluginsResultFrame,
     HostProbeAccountsFrame,
+    HostSessionStopStatusResultFrame,
     HostSetMcpServerEnabledResultFrame,
     HostSkillContentResultFrame,
     HostSkillsResultFrame,
@@ -522,6 +523,8 @@ class HostConnection:
     :param pending_stops: Per-``request_id`` futures for
         in-flight ``host.stop_runner`` requests. Resolved when
         the host sends ``host.stop_runner_result``.
+    :param pending_session_stop_status: Per-request futures for exact session-generation
+        stop evidence. Retired when the host disconnects or its connection is replaced.
     :param pending_runner_status: Per-``request_id`` futures for
         in-flight ``host.runner_status`` queries. Resolved when the
         host sends ``host.runner_status_result``. Values carry the
@@ -632,6 +635,9 @@ class HostConnection:
     )
     pending_stops: dict[str, asyncio.Future[dict[str, str | None]]] = field(
         default_factory=dict,
+    )
+    pending_session_stop_status: dict[str, asyncio.Future[HostSessionStopStatusResultFrame]] = (
+        field(default_factory=dict)
     )
     pending_runner_status: dict[str, asyncio.Future[dict[str, str | None]]] = field(
         default_factory=dict,
@@ -918,6 +924,7 @@ class HostRegistry:
                 )
                 old.retirement_reason = "replaced"
                 old.outbound_queue.put_nowait(None)
+                _fail_pending_inventory(old.pending_session_stop_status, old.host_id)
                 _fail_pending_imports(old)
                 _fail_pending_harness_startup(old)
                 _fail_pending_plugins(old)
@@ -1005,6 +1012,7 @@ class HostRegistry:
         # keeps the host row online, even though the host is now unreachable.
         removed.retirement_reason = "deregistered"
         removed.outbound_queue.put_nowait(None)
+        _fail_pending_inventory(removed.pending_session_stop_status, removed.host_id)
         _fail_pending_imports(removed)
         _fail_pending_harness_startup(removed)
         _fail_pending_plugins(removed)
