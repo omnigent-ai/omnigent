@@ -32,12 +32,15 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
 from omnigent.entities import Agent, PagedList
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
+from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
 from omnigent.stores.agent_store import _UNSET, AgentStore, is_original_agent
+from omnigent.util.uuid import parse_uuid
 
 # ponytail: fixed read cap per "my agents" call. A user with more fork/switch
 # copies than this newer than an original sees that original only on a later
@@ -88,6 +91,19 @@ def _remember_recovery_cursor(workspace_id: int, owner: str | None, cursor: str 
 # One detachment batch per statement, bounded like the identity cleanup a
 # project deletion runs beside it.
 _DETACH_BATCH = 200
+
+# Largest primary-key IN list one bounded ``get_many`` statement may carry.
+# Cloudflare D1 caps a single statement at 100 binds (workspace_id + <=99 agent ids).
+_LOAD_AGENTS_CHUNK_SIZE = 200
+_LOAD_AGENTS_D1_CHUNK_SIZE = 99
+
+
+def _load_agents_chunk_size(dialect_name: str) -> int:
+    """Return the primary-key IN-list cap for *dialect_name*."""
+    if dialect_name == "cloudflare_d1":
+        return min(_LOAD_AGENTS_CHUNK_SIZE, _LOAD_AGENTS_D1_CHUNK_SIZE)
+    return _LOAD_AGENTS_CHUNK_SIZE
+
 
 #: Whether ``agents.project_id`` exists, asked once per engine: the schema is
 #: at head wherever :func:`get_or_create_engine` upgrades it, so a store built
@@ -163,6 +179,11 @@ class SqlAlchemyAgentStore(AgentStore):
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.agent_store",
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.agent_store",
+            reuse_shared_reads=False,
         )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
@@ -430,6 +451,46 @@ class SqlAlchemyAgentStore(AgentStore):
         """Batch-fetch agents in the current workspace, omitting missing ids."""
         if not agent_ids:
             return {}
+        if bounded_store_reads_p1_enabled():
+            # Deduplicate DB-equivalent 16-byte UUID spellings (bare hex, dashed, ag_-prefixed)
+            # while passing non-UUID and short-decoded strings through verbatim for legacy parity.
+            canonical_ids: set[str] = set()
+            passthrough_ids: builtins.list[str] = []
+            for aid in dict.fromkeys(agent_ids):
+                parsed = parse_uuid(aid)
+                if parsed is not None:
+                    canonical_ids.add(parsed)
+                else:
+                    passthrough_ids.append(aid)
+            query_ids = sorted(canonical_ids) + passthrough_ids
+            chunk_size = _load_agents_chunk_size(self._engine.dialect.name)
+            multi_chunk = len(query_ids) > chunk_size
+            if multi_chunk:
+                # Release any ambient shared_read_scope() checkout before opening sequential
+                # per-chunk transactions so pool_size=1, max_overflow=0 never deadlocks.
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_chunk else self._session
+            workspace_id = current_workspace_id()
+            result: dict[str, Agent] = {}
+            for start in range(0, len(query_ids), chunk_size):
+                chunk = query_ids[start : start + chunk_size]
+                stmt = (
+                    select(SqlAgent)
+                    .with_hint(SqlAgent, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    .where(
+                        SqlAgent.workspace_id == workspace_id,
+                        SqlAgent.id.in_(chunk),
+                    )
+                )
+                if include_project:
+                    from sqlalchemy.orm import undefer
+
+                    stmt = stmt.options(undefer(SqlAgent.project_id))
+                with session_maker("load_agents") as session:
+                    for row in session.scalars(stmt):
+                        result[row.id] = sql_agent_to_entity(row)
+            return result
+
         statement = select(SqlAgent).where(
             SqlAgent.workspace_id == current_workspace_id(),
             SqlAgent.id.in_(agent_ids),
