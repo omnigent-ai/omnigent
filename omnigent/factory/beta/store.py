@@ -43,7 +43,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import batched
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast, overload
 
 import zstandard
 from sqlalchemy import (
@@ -104,8 +104,10 @@ from omnigent.factory.background import ProjectFilter
 from omnigent.factory.beta.acceptance import (
     ALLOWED_DELIVERY_TRANSITIONS,
     CONNECTION_BACKLOG_LIMIT,
+    DELIVERY_RETENTION_DAYS,
     OPEN_DELIVERY_STATES,
     OVERLAP_SECONDS,
+    PAGE_OCCURRENCE_LIMIT,
     PROJECT_BACKLOG_LIMIT,
     AcceptPageResult,
     DeliveryBacklog,
@@ -117,6 +119,7 @@ from omnigent.factory.beta.acceptance import (
     RecountDeliveryBacklogResult,
     TransitionDeliveryResult,
     WatcherCheckpoint,
+    authority_lost,
     checkpoint_reason,
     delivery_key,
     rule_authority_digest,
@@ -136,6 +139,7 @@ from omnigent.factory.beta.kinds import (
 )
 from omnigent.factory.beta.kpi_models import parse_revision
 from omnigent.factory.connectors.types import CheckpointState, PageResult, unseen_occurrences
+from omnigent.factory.managed_tasks import managed_task_run_allowed
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
@@ -176,8 +180,8 @@ SWEEP_PAGE_MAX = 100
 SWEEP_SEEK_MAX_EXECUTION_MS = 1000
 
 _HINT = "/*+ MAX_EXECUTION_TIME(1000) */"
-#: Most keys one ``IN`` list looks up.
-_KEY_LOOKUP_BATCH = 500
+#: Most keys one ``IN`` list looks up: one accepted page's worth.
+_KEY_LOOKUP_BATCH = PAGE_OCCURRENCE_LIMIT
 _TOTAL_KEY = b"total"
 _USER_SCOPE_KEY = "factory_user_scope"
 _RESERVED_SCOPE_TTL_DAYS = 30
@@ -480,6 +484,12 @@ class _Pair:
 def claim_kinds() -> list[str]:
     """The registry's claim kinds (those with ``held_by``), in name order."""
     return sorted(name for name, kind in DOC_KINDS.items() if kind.held_by is not None)
+
+
+def held_claim(kind: str) -> str | None:
+    """The claim kind *kind*'s documents hold, or None when they hold none."""
+    claims = (claim for claim in claim_kinds() if _held_by(DOC_KINDS[claim]).kind == kind)
+    return next(claims, None)
 
 
 def paired_kinds() -> frozenset[str]:
@@ -794,15 +804,20 @@ class _DeliveryRepairIncomplete(Exception):
     """A bounded repair cannot establish an exact count."""
 
 
+def decoded_size_fits(kind: str, payload: dict[str, Any]) -> bool:
+    """Whether *payload*'s JSON fits its kind's decoded limit, counted in UTF-8 bytes."""
+    limit = DOC_KINDS[kind].max_decoded_bytes
+    text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    return limit is None or len(text.encode("utf-8")) <= limit
+
+
 def require_decoded_limit(kind: str, payload: dict[str, Any], *, label: str) -> None:
     """Refuse *payload* when its kind's readers would treat it as damaged.
 
     :raises BetaStoreError: When its JSON is larger than the kind's decoded limit.
     """
-    limit = DOC_KINDS[kind].max_decoded_bytes
-    text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-    if limit is not None and len(text.encode("utf-8")) > limit:
-        raise BetaStoreError(f"{label} holds at most {limit} bytes")
+    if not decoded_size_fits(kind, payload):
+        raise BetaStoreError(f"{label} holds at most {DOC_KINDS[kind].max_decoded_bytes} bytes")
 
 
 def _compare_locked(
@@ -1049,14 +1064,15 @@ class SqlAlchemyBetaFactoryStore:
     def accept_page(
         self, rule: ConnectionRule, task_id: str, page: PageResult
     ) -> AcceptPageResult:
-        """Fence a watcher by its task and fetched authority; retain receipts atomically
-        before confirming its page. A page holds at most ``CONNECTION_BACKLOG_LIMIT``
-        occurrences; a larger one raises ``ValueError`` before any database work."""
+        """Fence a watcher by its task, run state and fetched authority; retain receipts
+        atomically before confirming its page. A page holds at most
+        ``PAGE_OCCURRENCE_LIMIT`` occurrences; a larger one raises ``ValueError`` before
+        any database work."""
         # The rules module imports the store, so its reader is imported on use.
         from omnigent.factory.beta.connection_rules import read_connection_rule
 
-        if len(page.occurrences) > CONNECTION_BACKLOG_LIMIT:
-            raise ValueError(f"A page holds at most {CONNECTION_BACKLOG_LIMIT} occurrences")
+        if len(page.occurrences) > PAGE_OCCURRENCE_LIMIT:
+            raise ValueError(f"A page holds at most {PAGE_OCCURRENCE_LIMIT} occurrences")
         project = _project(rule.project_id)
         if not self._gate(project):
             return AcceptPageResult(gated=True)
@@ -1067,15 +1083,12 @@ class SqlAlchemyBetaFactoryStore:
         rule_key = _key(rule_spec, rule.id)
         authority = rule_authority_digest(rule)
         self._take_write(workspace, project, "watcher_checkpoint", checkpoint_spec)
-        self._take_write(
-            workspace, _project(rule.destination_project_id), "pending_delivery", receipt_spec
-        )
+        self._take_write(workspace, project, "pending_delivery", receipt_spec)
 
         def fences(stored: dict[str, Any]) -> bool:
-            stored_rule = read_connection_rule(stored)
             return (
-                stored_rule.manager_task_id == task_id
-                and rule_authority_digest(stored_rule) == authority
+                managed_task_run_allowed(stored, task_id)
+                and rule_authority_digest(read_connection_rule(stored)) == authority
             )
 
         def write(session: Session) -> AcceptPageResult:
@@ -1085,7 +1098,7 @@ class SqlAlchemyBetaFactoryStore:
             if not payload:
                 return AcceptPageResult(stale=True)
             current = read_connection_rule(payload)
-            destination = _project(current.destination_project_id)
+            destination = _project(current.project_id)
             if not self._gate(destination):
                 return AcceptPageResult(gated=True)
             # All receipt writers serialize on the destination kind before counting.
@@ -1134,7 +1147,6 @@ class SqlAlchemyBetaFactoryStore:
                         connection_id=current.id,
                         authority_digest=authority,
                         principal_user_id=current.account_ref.principal_user_id,
-                        destination_project_id=destination,
                         provider=occurrence.provider,
                         provider_instance=occurrence.provider_instance,
                         item_id=occurrence.item_id,
@@ -1145,75 +1157,106 @@ class SqlAlchemyBetaFactoryStore:
                         created_at=now,
                     )
                 )
+            # An occurrence too large for its receipt is dropped for good, as a coverage gap.
+            fitting = [
+                item
+                for item in pending
+                if decoded_size_fits("pending_delivery", item.to_payload())
+            ]
+            oversized, pending = len(pending) - len(fitting), fitting
             connection_count = backlog.by_connection.get(current.id, 0)
             try:
-                with session.begin_nested():
-                    if (
-                        connection_count + len(pending) > CONNECTION_BACKLOG_LIMIT
-                        or backlog.open + len(pending) > PROJECT_BACKLOG_LIMIT
-                    ):
-                        raise _DeliveryBacklogFull(previous)
-                    for receipt in pending:
-                        self._put_delivery_doc(
-                            session,
-                            workspace,
-                            destination,
-                            "pending_delivery",
-                            receipt.dedup_key.encode(),
-                            now,
-                            receipt,
-                            insert_only=True,
+                if (
+                    connection_count + len(pending) > CONNECTION_BACKLOG_LIMIT
+                    or backlog.open + len(pending) > PROJECT_BACKLOG_LIMIT
+                    # Until a destination is fed only by its own rules, they bound it.
+                    or (
+                        current.id not in backlog.project_by_connection
+                        and len(backlog.project_by_connection) >= rule_spec.cap
+                    )
+                ):
+                    raise _DeliveryBacklogFull(previous)
+                if pending:
+                    # One counter move and one insert per page, not per receipt.
+                    self._count(session, workspace, destination, receipt_spec, len(pending), now)
+                    session.add_all(
+                        SqlBetaFactoryDoc(
+                            workspace_id=workspace,
+                            project_id=destination,
+                            kind=receipt_spec.code,
+                            doc_key=receipt.dedup_key.encode(),
+                            payload=receipt.to_payload(),
+                            updated_at=now,
                         )
-                    cursor = page.confirmed_cursor(previous, durably_accepted=True)
-                    gap = checkpoint_reason(page.coverage_gap, gap=True)
-                    retry = checkpoint_reason(page.retry_reason)
-                    if cursor is CheckpointState.COMPLETE and not gap and not retry:
-                        low_water = high_water
-                    if gap is None and len(window) < len(page.occurrences):
-                        # Occurrences older than the re-read window were dropped unseen.
-                        gap = "late_occurrence"
-                    self._put_delivery_doc(
-                        session,
-                        workspace,
-                        destination,
-                        "delivery_backlog",
-                        b"backlog",
-                        now,
-                        replace(
-                            backlog.with_open_change(current.id, len(pending)),
-                            # The connection registers only with an accepted page.
-                            project_by_connection={
-                                **backlog.project_by_connection,
-                                current.id: project,
-                            },
-                        ),
+                        for receipt in pending
                     )
-                    self._put_delivery_doc(
-                        session,
-                        workspace,
-                        project,
-                        "watcher_checkpoint",
-                        rule_key,
-                        now,
-                        replace(
-                            checkpoint,
-                            cursor=None if isinstance(cursor, CheckpointState) else cursor,
-                            complete=cursor is CheckpointState.COMPLETE,
-                            low_water=low_water,
-                            high_water=high_water,
-                            coverage_gap=gap,
-                            retry_reason=retry,
-                            authority_digest=authority,
-                        ),
+                if stored_keys:
+                    # A terminal receipt re-read in the window stays as dedupe history.
+                    kept = day_of(now) + DELIVERY_RETENTION_DAYS
+                    session.execute(
+                        update(SqlBetaFactoryDoc)
+                        .with_hint("FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(
+                            SqlBetaFactoryDoc.workspace_id == workspace,
+                            SqlBetaFactoryDoc.project_id == destination,
+                            SqlBetaFactoryDoc.kind == receipt_spec.code,
+                            SqlBetaFactoryDoc.doc_key.in_([key.encode() for key in stored_keys]),
+                            SqlBetaFactoryDoc.expires_day < kept,
+                        )
+                        .values(expires_day=kept)
                     )
-                    return AcceptPageResult(
-                        len(pending),
-                        len(window) - len(fresh),
-                        len(page.occurrences) - len(window),
-                        new_cursor=cursor,
+                cursor = page.confirmed_cursor(previous, durably_accepted=True)
+                gap = checkpoint_reason(page.coverage_gap, gap=True)
+                retry = checkpoint_reason(page.retry_reason)
+                if cursor is CheckpointState.COMPLETE and not gap and not retry:
+                    low_water = high_water
+                if gap is None and len(window) < len(page.occurrences):
+                    # Occurrences older than the re-read window were dropped unseen.
+                    gap = "late_occurrence"
+                if gap is None and oversized:
+                    gap = "oversized_occurrence"
+                self._put_delivery_doc(
+                    session,
+                    workspace,
+                    destination,
+                    "delivery_backlog",
+                    b"backlog",
+                    now,
+                    replace(
+                        backlog.with_open_change(current.id, len(pending)),
+                        # The connection registers only with an accepted page.
+                        project_by_connection={
+                            **backlog.project_by_connection,
+                            current.id: project,
+                        },
+                    ),
+                )
+                self._put_delivery_doc(
+                    session,
+                    workspace,
+                    project,
+                    "watcher_checkpoint",
+                    rule_key,
+                    now,
+                    replace(
+                        checkpoint,
+                        cursor=None if isinstance(cursor, CheckpointState) else cursor,
+                        complete=cursor is CheckpointState.COMPLETE,
+                        low_water=low_water,
+                        high_water=high_water,
                         coverage_gap=gap,
                         retry_reason=retry,
-                    )
+                        authority_digest=authority,
+                    ),
+                )
+                return AcceptPageResult(
+                    len(pending),
+                    len(window) - len(fresh),
+                    len(page.occurrences) - len(window) + oversized,
+                    new_cursor=cursor,
+                    coverage_gap=gap,
+                    retry_reason=retry,
+                )
 
             except BetaCapError as error:
                 if error.limit == "pending_delivery":
@@ -1227,7 +1270,7 @@ class SqlAlchemyBetaFactoryStore:
 
     def transition_delivery(
         self,
-        destination_project_id: str,
+        project_id: str,
         dedup_key: str,
         from_state: DeliveryState,
         to_state: DeliveryTarget,
@@ -1237,7 +1280,7 @@ class SqlAlchemyBetaFactoryStore:
         current authority to still match the receipt's, compared under the locks."""
         from omnigent.factory.beta.connection_rules import read_connection_rule
 
-        destination = _project(destination_project_id)
+        destination = _project(project_id)
         spec = DOC_KINDS["pending_delivery"]
         backlog_spec = DOC_KINDS["delivery_backlog"]
         rule_spec = DOC_KINDS["connection_rule"]
@@ -1293,12 +1336,7 @@ class SqlAlchemyBetaFactoryStore:
 
                 def authorizes(stored: dict[str, Any]) -> bool:
                     rule = read_connection_rule(stored)
-                    return (
-                        rule_authority_digest(rule) == current.authority_digest
-                        and rule.desired_state == "active"
-                        and rule.provider == current.provider
-                        and rule.provider_instance == current.provider_instance
-                    )
+                    return rule.desired_state == "active" and authority_lost(rule, current) is None
 
                 if (
                     owner is None
@@ -1329,11 +1367,9 @@ class SqlAlchemyBetaFactoryStore:
         except _DeliveryStateMismatch:
             return TransitionDeliveryResult(mismatch=True)
 
-    def recount_delivery_backlog(
-        self, destination_project_id: str
-    ) -> RecountDeliveryBacklogResult:
+    def recount_delivery_backlog(self, project_id: str) -> RecountDeliveryBacklogResult:
         """Repair only, never per poll: rebuild every destination count in one capped scan."""
-        destination = _project(destination_project_id)
+        destination = _project(project_id)
         if not self._gate(destination):
             return RecountDeliveryBacklogResult(gated=True)
         workspace, now = current_workspace_id(), int(self._clock())
@@ -1363,7 +1399,7 @@ class SqlAlchemyBetaFactoryStore:
             return RecountDeliveryBacklogResult(incomplete=True)
 
     def disconnect_connection_deliveries(
-        self, destination_project_id: str, connection_id: str
+        self, project_id: str, connection_id: str
     ) -> DisconnectConnectionDeliveriesResult:
         """Disconnect one connection atomically: cancel its open receipts and keep every
         receipt.
@@ -1371,7 +1407,7 @@ class SqlAlchemyBetaFactoryStore:
         Receipts are the destination's dedupe history, so a connection made again for the
         same source doesn't deliver an occurrence twice.
         """
-        destination = _project(destination_project_id)
+        destination = _project(project_id)
         _key(DOC_KINDS["connection_rule"], connection_id)
         if not self._gate(destination):
             return DisconnectConnectionDeliveriesResult(gated=True)
@@ -1477,6 +1513,8 @@ class SqlAlchemyBetaFactoryStore:
             now,
             changed,
             exists=True,
+            # A terminal receipt stays as dedupe history until the purge deletes it.
+            ttl_days=None if to_state in OPEN_DELIVERY_STATES else DELIVERY_RETENTION_DAYS,
         )
         return changed
 
@@ -1490,10 +1528,11 @@ class SqlAlchemyBetaFactoryStore:
         now: int,
         record: PendingDelivery | DeliveryBacklog | WatcherCheckpoint,
         *,
-        insert_only: bool = False,
         exists: bool | None = None,
+        ttl_days: int | None = None,
     ) -> None:
-        """Write a delivery record no larger than its kind's readers accept."""
+        """Write a delivery record no larger than its kind's readers accept, expiring
+        *ttl_days* from now; ``None`` uses its kind's time to live."""
         payload = record.to_payload()
         require_decoded_limit(kind, payload, label=f"A {kind} document")
         self._upsert(
@@ -1504,8 +1543,8 @@ class SqlAlchemyBetaFactoryStore:
             key,
             now,
             payload,
-            insert_only=insert_only,
             exists=exists,
+            ttl_days=ttl_days,
         )
 
     def _write_delivery(self, operation: str, callback: Callable[[Session], _T]) -> _T:
@@ -1936,6 +1975,7 @@ class SqlAlchemyBetaFactoryStore:
 
         return self._write("reserve_doc", write)
 
+    @overload
     def update_doc(
         self,
         project_id: str,
@@ -1949,7 +1989,41 @@ class SqlAlchemyBetaFactoryStore:
         claim_kind: str | None = None,
         take_quota: bool = True,
         conflict_message: str | None = None,
-    ) -> bool:
+        return_payload: Literal[False] = False,
+    ) -> bool: ...
+
+    @overload
+    def update_doc(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        change: Callable[[dict[str, Any]], dict[str, Any] | None],
+        *,
+        matches: Callable[[dict[str, Any]], bool] | None = None,
+        renew: bool = False,
+        create: dict[str, Any] | None = None,
+        claim_kind: str | None = None,
+        take_quota: bool = True,
+        conflict_message: str | None = None,
+        return_payload: Literal[True],
+    ) -> dict[str, Any] | None: ...
+
+    def update_doc(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        change: Callable[[dict[str, Any]], dict[str, Any] | None],
+        *,
+        matches: Callable[[dict[str, Any]], bool] | None = None,
+        renew: bool = False,
+        create: dict[str, Any] | None = None,
+        claim_kind: str | None = None,
+        take_quota: bool = True,
+        conflict_message: str | None = None,
+        return_payload: bool = False,
+    ) -> bool | dict[str, Any] | None:
         """Change an existing payload under its row lock, keeping its original expiry
         unless ``renew`` restarts its kind's time to live from now.
 
@@ -1962,6 +2036,8 @@ class SqlAlchemyBetaFactoryStore:
         Without *take_quota*, the write doesn't spend a write token. With
         *conflict_message*, a missing or damaged document, or one ``matches`` refuses,
         raises :class:`BetaRevisionConflictError` under the lock instead of returning False.
+        With *return_payload*, return the final payload from the successful transaction,
+        including on a no-op, or None when refused, rather than whether it wrote.
 
         :raises BetaCapError: When ``create`` would pass a cap. Don't retry it in a loop.
         """
@@ -1979,18 +2055,18 @@ class SqlAlchemyBetaFactoryStore:
                 raise BetaStoreError("create can't be combined with matches or claim_kind")
             _require_version(create)
         if not self._gate(project):
-            return False
+            return None if return_payload else False
         workspace, now = current_workspace_id(), int(self._clock())
         if take_quota:
             self._take_write(workspace, project, kind, spec)
         pk = _doc_pk(workspace, project, spec.code, raw_key)
 
-        def refused() -> bool:
+        def refused() -> bool | None:
             if conflict_message is not None:
                 raise BetaRevisionConflictError(conflict_message)
-            return False
+            return None if return_payload else False
 
-        def write(session: Session) -> bool:
+        def write(session: Session) -> bool | dict[str, Any] | None:
             current = _compare_locked(session, pk, matches)
             if not current:
                 if create is None:
@@ -2001,16 +2077,16 @@ class SqlAlchemyBetaFactoryStore:
                 self._upsert(
                     session, workspace, project, spec, raw_key, now, create, exists=exists
                 )
-                return True
+                return create if return_payload else True
             changed = change(current)
             if changed is None:
-                return False
+                return current if return_payload else False
             _require_version(changed)
             values: dict[str, Any] = {"payload": changed, "updated_at": now}
             if renew and spec.ttl_days is not None:
                 values["expires_day"] = day_of(now) + spec.ttl_days
             session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))
-            return True
+            return changed if return_payload else True
 
         return self._write("update_claim_metadata" if claim_kind else "update_doc", write)
 
@@ -2023,10 +2099,14 @@ class SqlAlchemyBetaFactoryStore:
         key: str,
         metadata: dict[str, Any],
         *,
-        claim_kind: str,
+        claim_kind: str | None,
         expected_metadata: dict[str, Any] | None = None,
     ) -> bool:
-        """Update an existing holder without changing its channel or recreating it."""
+        """Update an existing document's metadata without recreating it.
+
+        With *claim_kind*, the document holds that claim and keeps its key; None is a plain
+        compare-and-write of a document that holds no claim.
+        """
         return self._update_claim_metadata(
             project_id,
             kind,
@@ -2044,7 +2124,7 @@ class SqlAlchemyBetaFactoryStore:
         key: str,
         metadata: dict[str, Any],
         *,
-        claim_kind: str,
+        claim_kind: str | None,
         expected_metadata: dict[str, Any],
     ) -> bool:
         """Guard deletion, release or roll back metadata without consuming a write token.
@@ -2069,13 +2149,14 @@ class SqlAlchemyBetaFactoryStore:
         key: str,
         metadata: dict[str, Any],
         *,
-        claim_kind: str,
+        claim_kind: str | None,
         expected_metadata: dict[str, Any] | None,
         cleanup: bool,
     ) -> bool:
         if cleanup and not expected_metadata:
             raise BetaStoreError("Claim cleanup requires expected metadata")
-        if _pair(kind, _project(project_id), claim_kind).key_field in metadata or "v" in metadata:
+        key_field = _pair(kind, _project(project_id), claim_kind).key_field if claim_kind else None
+        if (key_field is not None and key_field in metadata) or "v" in metadata:
             raise BetaStoreError("Claim metadata cannot change its key or version")
 
         # A mismatch returns False, not a conflict, so the transaction still commits.
@@ -2179,12 +2260,13 @@ class SqlAlchemyBetaFactoryStore:
         kind: str,
         key: str,
         *,
-        claim_kind: str,
+        claim_kind: str | None,
         expected_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Delete a project's *kind* document and, in the same transaction, the
         workspace-wide *claim_kind* claim its payload names, while that claim still
-        names this document.
+        names this document. With *claim_kind* None, a document that holds no claim is
+        deleted under the same check.
 
         A damaged document is deleted without its claim, which the retention sweep
         then releases. Expected metadata is compared under the document lock before
@@ -2196,12 +2278,15 @@ class SqlAlchemyBetaFactoryStore:
             opened now. Nothing is deleted.
         """
         project = _project(project_id)
-        pair = _pair(kind, project, claim_kind)
-        raw_key = _key(pair.holder, key)
+        if claim_kind is None:
+            _refuse_paired(kind)
+        pair = _pair(kind, project, claim_kind) if claim_kind else None
+        holder = pair.holder if pair is not None else _doc_kind(kind, project)
+        raw_key = _key(holder, key)
         if not self._gate(project):
             return None
         workspace, now = current_workspace_id(), int(self._clock())
-        pk = _doc_pk(workspace, project, pair.holder.code, raw_key)
+        pk = _doc_pk(workspace, project, holder.code, raw_key)
 
         def write(session: Session) -> dict[str, Any] | None:
             current = _locked_payload(session, pk)
@@ -2209,11 +2294,12 @@ class SqlAlchemyBetaFactoryStore:
                 return None
             if _metadata_changed(current, expected_metadata):
                 raise BetaRevisionConflictError("The document changed before deletion")
-            self._release(
-                session, workspace, (project, key), pair, current.get(pair.key_field), now
-            )
+            if pair is not None:
+                self._release(
+                    session, workspace, (project, key), pair, current.get(pair.key_field), now
+                )
             session.execute(delete(SqlBetaFactoryDoc).where(*pk))
-            self._count(session, workspace, project, pair.holder, -1, now)
+            self._count(session, workspace, project, holder, -1, now)
             return current
 
         return self._write("delete_doc_with_claim", write)
@@ -3573,12 +3659,14 @@ class SqlAlchemyBetaFactoryStore:
         *,
         insert_only: bool = False,
         exists: bool | None = None,
+        ttl_days: int | None = None,
     ) -> None:
         """Write a document, counting new keys.
 
         :param insert_only: Insert without looking up or replacing an existing row.
         :param exists: Whether the caller found the row when it locked it; ``None``
             looks the row up here unless *insert_only* is set.
+        :param ttl_days: Days until it expires; ``None`` uses its kind's time to live.
         """
         pk = _doc_pk(workspace, project, spec.code, key)
         if insert_only:
@@ -3589,7 +3677,8 @@ class SqlAlchemyBetaFactoryStore:
             ).first()
             exists = found is not None
         _require_version(payload)
-        expires = None if spec.ttl_days is None else day_of(now) + spec.ttl_days
+        ttl_days = spec.ttl_days if ttl_days is None else ttl_days
+        expires = None if ttl_days is None else day_of(now) + ttl_days
         values = {"payload": payload, "updated_at": now, "expires_day": expires}
         if exists:
             if is_reserved_scope(project):

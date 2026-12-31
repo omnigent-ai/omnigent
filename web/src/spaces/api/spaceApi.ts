@@ -13,6 +13,9 @@ import type {
 
 const SPACES_PATH = "/v1/spaces";
 
+/** The longest name the server takes. */
+export const MAX_SPACE_NAME_LENGTH = 120;
+
 export interface SpacePermissions {
   read: boolean;
   write_data: boolean;
@@ -50,6 +53,19 @@ export interface Space {
    * publish it. Null otherwise; older servers omit it.
    */
   pending_revision_id?: string | null;
+  /**
+   * The template this space was made from, recorded by the server when it was made. Null for a
+   * space that was not; older servers omit it, and a space made before the publisher was recorded
+   * has null for those fields.
+   */
+  origin?: SpaceOrigin | null;
+}
+
+export interface SpaceOrigin {
+  template_id: string;
+  template_name: string | null;
+  /** Who published the template, by the server's own record. */
+  publisher_name: string | null;
 }
 
 export interface SpaceDraft {
@@ -327,6 +343,19 @@ function parseSpace(value: unknown): Space {
       ? { draft: null }
       : isRecord(value.draft) && typeof value.draft.description === "string"
         ? { draft: { description: value.draft.description } }
+        : {}),
+    ...(isRecord(value.origin) && typeof value.origin.template_id === "string"
+      ? {
+          origin: {
+            template_id: value.origin.template_id,
+            template_name:
+              typeof value.origin.template_name === "string" ? value.origin.template_name : null,
+            publisher_name:
+              typeof value.origin.publisher_name === "string" ? value.origin.publisher_name : null,
+          },
+        }
+      : value.origin === null
+        ? { origin: null }
         : {}),
     ...(value.pending_revision_id === null
       ? { pending_revision_id: null }
@@ -617,15 +646,31 @@ export async function getSpace(appId: string, signal?: AbortSignal): Promise<Spa
   return parseSpace(await spaceRequest(appPath(appId), { signal }));
 }
 
+export type SpaceCreateSource =
+  "new_dialog_custom" | "new_dialog_builtin_template" | "session_rail";
+
+export interface CreateSpaceOptions {
+  source?: SpaceCreateSource;
+  builtinTemplate?: string;
+}
+
 /**
  * Makes a private space. With a `description`, it is the build the viewer means to start: it
  * stays an unbuilt draft, listed as one, until a session takes it.
  */
-export async function createSpace(name: string, description?: string): Promise<Space> {
+export async function createSpace(
+  name: string,
+  description?: string,
+  options?: CreateSpaceOptions,
+): Promise<Space> {
+  const body: Record<string, unknown> = { name };
+  if (description !== undefined) body.description = description;
+  if (options?.source !== undefined) body.source = options.source;
+  if (options?.builtinTemplate !== undefined) body.builtin_template = options.builtinTemplate;
   return parseSpace(
     await spaceRequest(SPACES_PATH, {
       method: "POST",
-      body: JSON.stringify(description === undefined ? { name } : { name, description }),
+      body: JSON.stringify(body),
     }),
   );
 }

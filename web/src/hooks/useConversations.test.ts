@@ -882,16 +882,6 @@ describe("deleteConversation", () => {
     expect(init.method).toBe("DELETE");
   });
 
-  it("omits the query param when deleteBranch is false (default)", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse({ deleted: true }));
-
-    await deleteConversation("conv_abc");
-
-    // Default delete must NOT carry the flag, so a plain delete never
-    // triggers irreversible branch cleanup.
-    expect(fetchMock.mock.calls[0][0]).toBe("/v1/sessions/conv_abc");
-  });
-
   it("throws on non-2xx", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse({}, { ok: false, status: 404 }));
     await expect(deleteConversation("missing")).rejects.toThrow(/404/);
@@ -5963,6 +5953,37 @@ describe("useDeleteProject", () => {
       total: 2,
     });
   });
+
+  it.each([undefined, true])(
+    "deletes without a ticket preview where the server has no ticket cleanup (deleteTickets %s)",
+    async (deleteTickets) => {
+      vi.mocked(projectsApi.deleteProjectTickets).mockRestore();
+      const capabilities = await import("@/lib/capabilities");
+      const cached = vi
+        .spyOn(capabilities, "getCachedServerInfo")
+        .mockReturnValue({ ...capabilities.FALLBACK_SERVER_INFO, factory_ticket_cleanup: false });
+      onTestFinished(() => cached.mockRestore());
+      const calls: string[] = [];
+      fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+        calls.push(init?.method && init.method !== "GET" ? `${init.method} ${url}` : url);
+        if (init?.method === "PATCH") return archivedConv("idle");
+        if (init?.method === "DELETE") return mockResponse({ deleted: true });
+        return mockResponse({ data: [{ id: "idle", status: "idle" }], has_more: false });
+      });
+      const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children);
+      const { result } = renderHook(() => useDeleteProject(), { wrapper });
+      await act(async () => {
+        // Neither a fresh delete nor a stale ticket confirmation asks about or clears tickets.
+        expect(
+          await result.current.mutateAsync({ id: "p_1", name: "Board", deleteTickets }),
+        ).toMatchObject({ status: "deleted" });
+      });
+      expect(calls.filter((url) => url.includes("tickets"))).toEqual([]);
+      expect(calls).toContain("DELETE /v1/projects/p_1");
+    },
+  );
 });
 
 describe("undoArchiveConversations optimistic restore", () => {

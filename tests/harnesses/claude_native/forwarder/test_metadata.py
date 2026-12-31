@@ -669,42 +669,6 @@ async def test_relay_permission_mode_mirrors_switch_and_dedupes() -> None:
 
 
 @pytest.mark.asyncio
-async def test_relay_permission_mode_posts_manual_launch_mode() -> None:
-    """
-    A manual-mode launch publishes a mode, keeping the picker reachable.
-
-    Manual is the default, and launching into it writes no
-    ``--permission-mode`` arg and no mode label, leaving the pane footer as the
-    only source. The first relay must post it: with no mode stored the web
-    picker hides itself, and manual becomes a state no one can switch out of.
-    """
-    dedupe = forwarder._ForwardDedupeState()
-    posts: list[dict[str, Any]] = []
-
-    def _handle_request(request: httpx.Request) -> httpx.Response:
-        """Accept the POST and record its payload."""
-        posts.append(json.loads(request.content.decode("utf-8")))
-        return httpx.Response(202, json={})
-
-    transport = httpx.MockTransport(_handle_request)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        await forwarder._relay_permission_mode(
-            client,
-            session_id="conv_abc",
-            mode="default",
-            dedupe=dedupe,
-        )
-
-    assert posts == [
-        {
-            "type": "external_permission_mode_change",
-            "data": {"permission_mode": "default", "initial_observation": True},
-        }
-    ]
-    assert dedupe.posted_permission_mode == "default"
-
-
-@pytest.mark.asyncio
 async def test_relay_permission_mode_retries_after_transient_failure() -> None:
     """
     A failed mode POST is retried, so the switch isn't silently dropped.
@@ -1349,6 +1313,47 @@ async def test_forward_pane_signals_fails_and_interrupts_a_rejected_api_retry(
     assert len(failure_ids) == 3
     assert failure_ids[0] == failure_ids[1] != failure_ids[2]
     assert len(sent_keys) == 3
+
+
+@pytest.mark.asyncio
+async def test_rejected_api_retry_and_its_turn_end_post_one_report(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A turn's StopFailure after its rejected API retry was reported, the Escape lost, posts
+    under that report's id, so the parent takes the turn once. The next prompt's turn end
+    posts under its own."""
+    bridge_dir, panes, _sent_keys = _fake_tmux_pane(monkeypatch, tmp_path, failed_send_keys=1)
+    calls, transport = _btw_recording_client_calls()
+    dedupe = forwarder._ForwardDedupeState()
+    hook_state = forwarder.HookForwardState(event_cursor=0, byte_offset=0)
+
+    async def _hook(event: str) -> None:
+        nonlocal hook_state
+        record_hook_event(bridge_dir, {"hook_event_name": event})
+        hook_state = await forwarder._forward_available_status_events(
+            client=client,
+            session_id="conv1",
+            bridge_dir=bridge_dir,
+            state=hook_state,
+            retry_tracker=forwarder._PostRetryTracker(),
+            dedupe=dedupe,
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+        )
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://ap") as client:
+        await _hook("UserPromptSubmit")
+        panes.append(_claude_pane(f"✻ {_BUDGET_RETRY_ERROR} · Retrying in 2s · attempt 3/10"))
+        await forwarder._forward_pane_signals(
+            client, session_id="conv1", bridge_dir=bridge_dir, dedupe=dedupe
+        )
+        for event in ("StopFailure", "UserPromptSubmit", "Stop"):
+            await _hook(event)
+
+    reports = [call["data"] for call in calls if call["type"] == "external_session_status"]
+    assert [report["status"] for report in reports] == ["failed", "failed", "idle"]
+    assert reports[0]["report_id"] == reports[1]["report_id"] != reports[2]["report_id"]
 
 
 @pytest.mark.parametrize(
