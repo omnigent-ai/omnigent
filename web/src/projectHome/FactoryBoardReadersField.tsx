@@ -74,7 +74,7 @@ export function FactoryBoardReadersField({
     projects.find((project) => project.id === id)?.name ??
     (shared.isSuccess && !shared.data.truncated && !retryingProjects
       ? "Unavailable project"
-      : shared.isFetching
+      : shared.isFetching || retryingProjects
         ? "Loading project name…"
         : `${id} (name not loaded)`);
   const unavailable = (id: string) => !projects.some((project) => project.id === id);
@@ -138,7 +138,9 @@ export function FactoryBoardReadersField({
       ? "Remove a reader to add another"
       : choices.length
         ? "Add a project"
-        : "No more projects available";
+        : shared.isError
+          ? "Could not load more projects"
+          : "No more projects available";
   function edit(action: "add" | "remove", readerId: string) {
     save.reset();
     setDraft({ original, ids: editBoardReaders(ids, projectId, action, readerId) });
@@ -167,7 +169,7 @@ export function FactoryBoardReadersField({
                   <Button
                     size="sm"
                     variant="ghost"
-                    aria-label={`Remove ${name(id)}${unavailable(id) ? ` (${id})` : ""}`}
+                    aria-label={`Remove ${name(id)}${unavailable(id) && name(id) !== `${id} (name not loaded)` ? ` (${id})` : ""}`}
                     disabled={save.isPending}
                     onClick={() => edit("remove", id)}
                   >
@@ -200,9 +202,9 @@ export function FactoryBoardReadersField({
       {sharedLimitNote}
       {(shared.isError || retryingProjects) && (
         <p role="alert">
-          {shared.isFetching
-            ? "Loading shared projects…"
-            : `Could not load shared projects. ${writeErrorMessage(shared.error)}`}{" "}
+          {shared.isError && !shared.isFetching
+            ? `Could not load shared projects. ${writeErrorMessage(shared.error)}`
+            : "Loading shared projects…"}{" "}
           <Button
             size="sm"
             variant="outline"

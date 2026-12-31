@@ -14052,3 +14052,75 @@ async def test_uncertain_loop_activation_is_reported_and_can_be_stopped(
     stopped = await auth_client.delete(url, params={"origin": "loop"}, headers=_headers())
     assert stopped.json() == {"timer_id": timer_id, "status": "cancelled"}
     assert tasks.get(timer_id) is None
+
+
+@pytest.mark.parametrize(
+    ("case", "card"),
+    [
+        ("bound", False),
+        ("unbound", True),
+        ("not-preapproved", True),
+        ("agent", True),
+        ("at-cap", True),
+    ],
+)
+async def test_sdk_watch_review_trusts_only_the_bound_runners_report(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    card: bool,
+) -> None:
+    from omnigent.runner.identity import ACTIVE_WATCHES_HEADER, CLAUDE_SDK_PREAPPROVED_HEADER
+    from omnigent.server.routes import sessions
+    from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+
+    source = _owned_session(db_uri, harness_override="claude-sdk")
+    token = "watch-sdk-token"
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_runner_id(source, token_bound_runner_id(token))
+    if case == "agent":
+        # A Claude SDK creator's live mode is confirmed only on its own calls.
+        creator = _owned_session(db_uri, harness_override="claude-sdk")
+        store.set_labels(source, {CREATED_BY_SESSION_LABEL_KEY: creator})
+    executions: list[dict[str, Any]] = []
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        executions.append(json.loads(request.content))
+        return httpx.Response(200, json={"result": {"output": "watch started"}})
+
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(runner), base_url="http://runner.test"
+    )
+    monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=runner_client))
+    response = await auth_client.post(
+        f"/v1/sessions/{source}/mcp",
+        headers={
+            **_headers(),
+            RUNNER_TUNNEL_TOKEN_HEADER: "unbound" if case == "unbound" else token,
+            CLAUDE_SDK_PREAPPROVED_HEADER: "0" if case == "not-preapproved" else "1",
+            ACTIVE_WATCHES_HEADER: "5" if case == "at-cap" else "0",
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "sys_watch_set",
+                "arguments": {"command": "git status", "interval_seconds": 60},
+            },
+        },
+    )
+    await runner_client.aclose()
+    body = response.text
+    if not card:
+        assert response.json()["result"]["content"] == [
+            {"type": "text", "text": "watch started"}
+        ], body
+        [execution] = executions
+        assert execution["params"]["name"] == "sys_watch_set", execution
+        return
+    assert executions == []
+    assert "requestState" in body, body
+    if case == "at-cap":
+        assert "already runs 5 watchers" in body, body

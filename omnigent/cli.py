@@ -9264,6 +9264,36 @@ def _delete_sessions(  # type: ignore[explicit-any]  # httpx client imported laz
     click.echo(summary)
 
 
+def _can_show_picker() -> bool:
+    """Whether stdin and stdout are both a terminal, so a full-screen list can run."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _pick_sessions_to_delete(  # type: ignore[explicit-any]  # JSON rows
+    rows: Sequence[Mapping[str, Any]], now: float
+) -> list[str] | None:
+    """
+    Let the user tick sessions to delete in a full-screen checkbox list.
+
+    :param rows: Candidate session rows, shown in order.
+    :param now: Current Unix time in seconds, for each row's idle time.
+    :returns: The ticked session ids, in list order; ``None`` on cancel.
+    """
+    from prompt_toolkit.shortcuts import checkboxlist_dialog
+    from prompt_toolkit.styles import Style
+
+    from omnigent._terminal_picker_theme import PICKER_ACCENT
+
+    chosen: list[str] | None = checkboxlist_dialog(
+        title="Delete sessions",
+        text="Space ticks a session. Tab moves to the buttons. Nothing is deleted until Delete.",
+        ok_text="Delete",
+        values=[(str(row["id"]), _describe_session_row(row, now).strip()) for row in rows],
+        style=Style.from_dict({"checkbox-selected": f"{PICKER_ACCENT} bold"}),
+    ).run()
+    return chosen
+
+
 @session.command("delete")
 @click.argument("session_ids", nargs=-1, metavar="[SESSION_ID]...")
 @click.option(
@@ -9293,6 +9323,11 @@ def _delete_sessions(  # type: ignore[explicit-any]  # httpx client imported laz
     is_flag=True,
     help="Also remove the git worktree and branch the server created for each session.",
 )
+@click.option(
+    "--pick",
+    is_flag=True,
+    help="Choose which matching sessions to delete from a checkbox list.",
+)
 @click.option("--dry-run", is_flag=True, help="List the matching sessions without deleting.")
 @click.option("--yes", "-y", is_flag=True, help="Delete the matching sessions without asking.")
 @click.option(
@@ -9311,15 +9346,18 @@ def session_delete(
     title: str | None,
     include_archived: bool,
     delete_branch: bool,
+    pick: bool,
     dry_run: bool,
     yes: bool,
     server: str | None,
 ) -> None:
-    """Delete sessions you own, by id or by filter.
+    """Delete sessions you own, by id, by filter, or from a list.
 
     With SESSION_IDs, deletes those sessions. Otherwise lists your sessions
-    that match every filter given, then asks before deleting them. Deleting
-    a session stops it and its sub-agents and removes its history and files.
+    that match every filter given, then asks before deleting them. With
+    --pick, you tick the ones to delete from that list instead; --pick needs
+    no filter. Deleting a session stops it and its sub-agents and removes its
+    history and files.
 
     \b
     Examples:
@@ -9327,6 +9365,7 @@ def session_delete(
       omnigent session delete --status failed --older-than 7d
       omnigent session delete --project "Nightly runs" --status failed --yes
       omnigent session delete --older-than 30d --dry-run
+      omnigent session delete --pick --status failed
     """
     has_filter = (
         project is not None
@@ -9337,10 +9376,16 @@ def session_delete(
     )
     if session_ids and has_filter:
         raise click.UsageError("Pass session ids or filters, not both.")
-    if not session_ids and not has_filter:
+    if session_ids and pick:
+        raise click.UsageError("--pick chooses from a list, so it can't take session ids.")
+    if pick and yes:
+        raise click.UsageError("--pick asks which sessions to delete, so it can't take --yes.")
+    if pick and not _can_show_picker():
+        raise click.UsageError("--pick needs an interactive terminal.")
+    if not session_ids and not has_filter and not pick:
         raise click.UsageError(
-            "Pass session ids, or at least one of --project, --status, --older-than, "
-            "--title or --include-archived."
+            "Pass session ids, --pick, or at least one of --project, --status, "
+            "--older-than, --title or --include-archived."
         )
     older_than_s = _parse_age(older_than) if older_than is not None else None
 
@@ -9361,6 +9406,16 @@ def session_delete(
         )
         if not selected:
             click.echo("No sessions match.")
+            return
+        if pick:
+            picked = _pick_sessions_to_delete(selected, now)
+            if not picked:
+                click.echo("Nothing deleted.")
+                return
+            if dry_run:
+                click.echo("\n".join(f"Would delete {sid}" for sid in picked))
+                return
+            _delete_sessions(client, picked, delete_branch=delete_branch)
             return
         click.echo(f"{len(selected)} session(s) match:")
         for row in selected:

@@ -1461,6 +1461,13 @@ aside[aria-label="Workspace"][data-maximized] {
   }
 }
 
+/* Radix animates only the content, leaving the sibling glass visible on its own. */
+[data-radix-popper-content-wrapper] > .mobile-menu-glass[data-state] {
+  @variant max-md {
+    animation: none;
+  }
+}
+
 .mobile-menu-glass [data-slot="command"] {
   @variant max-md {
     background: transparent;
@@ -3322,31 +3329,6 @@ body {
     opacity: 0;
   }
 }
-@keyframes tool-row-enter {
-  from {
-    transform: translateY(100%);
-  }
-  to {
-    transform: translateY(0);
-  }
-}
-@keyframes tool-row-leave {
-  from {
-    transform: translateY(0);
-  }
-  to {
-    transform: translateY(-100%);
-  }
-}
-@media (prefers-reduced-motion: no-preference) {
-  .tool-row-entering {
-    animation: tool-row-enter 200ms ease-out;
-  }
-  .tool-row-leaving {
-    animation: tool-row-leave 200ms ease-out forwards;
-  }
-}
-
 .turn-fold-content {
   overflow: hidden;
 }
@@ -3360,6 +3342,15 @@ body {
   .turn-fold-content[data-state="open"],
   .turn-fold-content[data-state="closed"] {
     animation: none;
+  }
+}
+
+/* A newly delivered final answer reserves its space while the worked heading settles. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-answer-waiting],
+  [data-role="assistant"]:has([data-answer-waiting], [data-answer-streaming])
+    [data-assistant-actions] {
+    visibility: hidden;
   }
 }
 

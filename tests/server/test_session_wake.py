@@ -31,7 +31,10 @@ from omnigent.host.frames import (
     decode_host_frame,
 )
 from omnigent.mcp_selection import MCP_SELECTION_PREFIX
-from omnigent.onboarding.sandboxes.base import SandboxGoneError
+from omnigent.onboarding.sandboxes.base import (
+    SandboxGoneError,
+    render_host_config_write_command,
+)
 from omnigent.onboarding.sandboxes.profiles import ProviderSandboxProfile, SandboxProfileContext
 from omnigent.runner.identity import token_bound_runner_id
 from omnigent.runner.routing import RunnerRouter
@@ -406,6 +409,37 @@ async def _start(env: _WakeEnv, api: str, **options: Any) -> str:
     )
     assert len(outcomes) == 1
     return outcomes[0]
+
+
+@pytest.mark.parametrize("resumable", [True, False], ids=["stale-resume", "relaunch"])
+@pytest.mark.parametrize(
+    ("keyed_wake", "label_keyed"),
+    [(True, False), (None, False), (None, True), (False, True)],
+    ids=["explicit-keyed", "default-unkeyed", "default-keyed-label", "explicit-unkeyed"],
+)
+async def test_internal_wake_preserves_host_routing(
+    db_uri: str, resumable: bool, keyed_wake: bool | None, label_keyed: bool
+) -> None:
+    """A caller's routing decision must survive host recovery without an HTTP request."""
+    async with wake_environment(db_uri, resumable=resumable) as env:
+        if label_keyed:
+            env.store.set_labels(env.conv.id, {REQUESTED_HOST_ID_LABEL_KEY: env.host_id})
+        command_count = len(env.provider.commands)
+        env.stop_host()
+        options = {} if keyed_wake is None else {"keyed_wake": keyed_wake}
+        assert await _start(env, "background", **options) == "launched"
+        assert env.session().runner_id is not None
+        config_writes = [
+            cmd for cmd in env.provider.commands[command_count:] if cmd.startswith("python3 -c")
+        ]
+        effective_keyed = label_keyed if keyed_wake is None else keyed_wake
+        config: dict[str, object] = (
+            {"host": {"slice_key_enabled": True}} if effective_keyed else {}
+        )
+        expected_writes = (
+            [render_host_config_write_command(config)] if resumable or effective_keyed else []
+        )
+        assert config_writes == expected_writes
 
 
 @pytest.mark.parametrize("api", ["direct", "background"])
