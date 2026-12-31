@@ -741,7 +741,7 @@ describe("macChrome — crashes and back-off", () => {
 
   it("tells a caller waiting on a Chrome that died young to wait out the back-off", async () => {
     const fake = fakeChrome({ ignorePipeClose: true });
-    const owner = makeOwner(fake, { killGraceMs: 200, stableRunMs: 60000 });
+    const owner = makeOwner(fake, { now: () => 0, killGraceMs: 200, stableRunMs: 60000 });
     const first = await owner.ensure();
     first.send("Fake.closePipe").catch(() => {});
     await once(first, "close");

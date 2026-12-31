@@ -56,6 +56,13 @@ to customize.
   help text, and hide the Assignee condition; review requests start with link-back off.
   Pull request opened gains an optional Reviewer filter with a hint that it only sees
   reviewers requested before the first check after opening.
+- `pr-comments`: GitHub **New pull request comment** fires on new conversation
+  comments, line comments and reviews with a comment on matching pull requests. The
+  new comments one check finds on a pull request go to one session titled
+  `GitHub owner/repo#12 comments <newest comment time>`. It skips comments from before
+  the automation existed and comments ending with "Sent with Omnigent". It adds a
+  **Commenter** condition (equals or doesn't equal; `me` is the owner) and starts
+  with link-back off.
 - `google-calendar`: Google Calendar reads "Invite received on calendar primary", with no
   operator and the first condition row opening "where". **Meeting ended** fires once per
   occurrence and skips all-day, declined and earlier meetings. Calendars are typed by name

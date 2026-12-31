@@ -69,6 +69,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_session_get_info",
         "sys_session_compact",
         "sys_session_rename",
+        "sys_scheduled_run_report",
         # Peer messaging is advertised unless the runner disables
         # peer_session_messaging; the server enforces its own flags.
         "sys_session_message",
@@ -118,6 +119,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         # The owner-Inbox tools register on every agent too; the runner drops
         # them unless the server offers the Inbox. Schema-only; runner-dispatched.
         "sys_user_inbox_post",
+        "sys_user_inbox_withdraw",
         "sys_user_inbox_list",
         # Embedded-browser tools are always auto-registered (framework-
         # owned) so any agent can drive the desktop app's browser without

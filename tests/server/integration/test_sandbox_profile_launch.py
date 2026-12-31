@@ -3151,6 +3151,15 @@ async def test_factory_provider_launch_policy(
             {Feature.FACTORY, Feature.SANDBOX_PROFILES} if profiles_on else {Feature.FACTORY}
         )
     )
+    # A launch that has finished is no longer listed, so keep each one as it begins.
+    launches = {}
+    begin_launch = env.app.state.managed_launches.begin
+
+    def begin_and_keep(session_id):
+        begin_launch(session_id)
+        launches[session_id] = env.app.state.managed_launches.get(session_id)
+
+    monkeypatch.setattr(env.app.state.managed_launches, "begin", begin_and_keep)
     project_id = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project_id, "Provider project", _OWNER)
     if factory_on:
@@ -3304,8 +3313,7 @@ async def test_factory_provider_launch_policy(
             return
         assert response.status_code == 201, response.text
         session_id = response.json()["id"]
-        launch = env.app.state.managed_launches.get(session_id)
-        assert launch is not None
+        launch = launches[session_id]
         await asyncio.wait_for(launch.settled.wait(), timeout=10)
     else:
         deps, task, session_id, host_id = await _new_continue_automation(env, db_uri)

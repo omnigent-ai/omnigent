@@ -563,6 +563,7 @@ async def forward_http2_tunnel(
     host_policy_check: HostPolicyCheck | None = None,
     grant_lifecycle: ProxyGrantLifecycle | None = None,
     optional_rules: list[EgressRule] | None = None,
+    grant_transport_used: Callable[[GrantAdmission, asyncio.StreamWriter], None] | None = None,
 ) -> None:
     """Terminate inbound HTTP/2, enforce L7 rules per stream, and relay upstream."""
     import h2.config
@@ -1386,6 +1387,8 @@ async def forward_http2_tunnel(
                 and not active_upstream.task.done()
             ):
                 if not force_new and _upstream_has_capacity(active_upstream):
+                    if admission is not None and grant_transport_used is not None:
+                        grant_transport_used(admission, active_upstream.writer)
                     if admission is None and active_upstream.grant_admission is not None:
                         active_upstream.grant_admission.close()
                         active_upstream.grant_admission = None

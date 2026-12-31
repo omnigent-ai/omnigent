@@ -22,6 +22,7 @@ from omnigent.harnesses.claude_native import bridge, hook
 from omnigent.inner.datamodel import TerminalEnvSpec
 from omnigent.runner import create_runner_app
 from omnigent.runner import session_instructions as instructions
+from omnigent.runner.native.orchestration import _native_startup_instructions
 from omnigent.runner.resource_registry import CLAUDE_NATIVE_TERMINAL_ROLE, SessionResourceRegistry
 from omnigent.runner.session_instructions_refresh import refresh_only
 from omnigent.runtime.project_instructions_notice import (
@@ -32,6 +33,7 @@ from omnigent.runtime.project_instructions_notice import (
     compose_project_instructions_update,
     deliver_claude_instructions_update,
 )
+from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.terminals import TerminalRegistry
 from tests._helpers.native_bridge import isolate_native_bridge_roots
@@ -71,8 +73,12 @@ def _where_work_waits() -> str:
 
 @pytest.mark.parametrize(
     "notice",
-    [PROJECT_INSTRUCTIONS_UPDATED_NOTICE, PROJECT_INSTRUCTIONS_REMOVED_NOTICE],
-    ids=["update", "removal"],
+    [
+        PROJECT_INSTRUCTIONS_UPDATED_NOTICE,
+        PROJECT_INSTRUCTIONS_REMOVED_NOTICE,
+        PROJECT_INSTRUCTIONS_SESSION_START_NOTICE,
+    ],
+    ids=["update", "removal", "session-start"],
 )
 def test_instruction_notices_preserve_the_rest_of_the_context(notice: str) -> None:
     assert "still applies" in notice
@@ -92,13 +98,11 @@ def test_instruction_notices_only_change_previously_supplied_guidance() -> None:
     )
 
 
-def test_session_start_notice_keeps_its_exact_text() -> None:
-    assert PROJECT_INSTRUCTIONS_SESSION_START_NOTICE == (
-        "Omnigent: this session's project instructions changed after it launched. The current "
-        "versions below replace the matching mandate, role charter or persona, and related "
-        "guidance in your system prompt and launch context; the rest still applies. Follow "
-        "them from now on. If this is a saved-output preview, read the whole saved file now.\n\n"
-    )
+def test_session_start_notice_only_replaces_previously_supplied_guidance() -> None:
+    notice = PROJECT_INSTRUCTIONS_SESSION_START_NOTICE.lower()
+    assert "replaces only the matching guidance omnigent supplied earlier" in notice
+    for term in ("mandate", "charter", "persona"):
+        assert term not in notice
 
 
 @pytest.mark.parametrize("text", [None, ""], ids=["missing", "empty"])
@@ -106,7 +110,7 @@ def test_removal_delivery_stays_retryable_until_completed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str | None
 ) -> None:
     isolate_native_bridge_roots(tmp_path / "bridges", monkeypatch)
-    for state in ("_latest", "_given", "_pending"):
+    for state in ("_latest", "_latest_update", "_given", "_pending"):
         monkeypatch.setattr(instructions, state, {})
     session_id = "conv_removal"
     bridge_dir = bridge.prepare_bridge_dir(session_id, workspace=tmp_path)
@@ -139,6 +143,7 @@ def test_removal_delivery_stays_retryable_until_completed(
     "mode",
     [
         "edit",
+        "checkpoint-edit",
         "undelivered",
         "restart",
         "clear",
@@ -162,11 +167,16 @@ async def test_hidden_update_lifecycle(
 ) -> None:
     isolate_native_bridge_roots(tmp_path / "bridges", monkeypatch)
     monkeypatch.setattr("omnigent.harnesses.devin_native.bridge._BRIDGE_ROOT", tmp_path / "devin")
-    for state in ("_latest", "_given", "_pending"):
+    for state in ("_latest", "_latest_update", "_given", "_pending"):
         monkeypatch.setattr(instructions, state, {})
     monkeypatch.setattr(instructions, "_retired", set())
     old_text = "Old mandate. 日本語"
     new_text = "New mandate. 日本語 <guidance>✓</guidance>" * 300
+    expected_text = new_text
+    old_update_text = old_text
+    if mode == "checkpoint-edit":
+        old_text += "\n\nEarlier checkpoint."
+        new_text += "\n\nLatest checkpoint."
     store = SqlAlchemyConversationStore(db_uri)
     session_id = store.create_conversation(agent_id="a" * 32).id
     bridge_id = session_id
@@ -195,7 +205,15 @@ async def test_hidden_update_lifecycle(
 
             async def refresh(text: str) -> None:
                 response = await client.post(
-                    f"/v1/sessions/{session_id}/instructions", json={"session_instructions": text}
+                    f"/v1/sessions/{session_id}/instructions",
+                    json={
+                        "session_instructions": text,
+                        **(
+                            {"session_update_instructions": expected_text}
+                            if mode == "checkpoint-edit"
+                            else {}
+                        ),
+                    },
                 )
                 assert response.status_code == 200
 
@@ -223,8 +241,8 @@ async def test_hidden_update_lifecycle(
                 assert result.status_code == 200 and f"response.{outcome}" in result.text
                 assert terminal.posted_bodies[-1]["content"] == person_content
 
-            instructions.remember_session_instructions(session_id, old_text)
-            instructions.remember_given_instructions(session_id, old_text)
+            instructions.remember_session_instructions(session_id, old_text, old_update_text)
+            instructions.remember_given_instructions(session_id, old_update_text)
             if mode.startswith("registry-relaunch"):
                 instructions.transfer_session_instructions(session_id, "conv_replacement")
                 instance = make_test_terminal_instance("claude", "main", tmp_path)
@@ -447,7 +465,7 @@ async def test_hidden_update_lifecycle(
                 await turn(failed=True)
                 assert instructions.session_instructions_update(session_id) is not None
             await turn()
-            expected = "Newest mandate." if mode in {"restart", "relaunch"} else new_text
+            expected = "Newest mandate." if mode in {"restart", "relaunch"} else expected_text
             if mode == "replace":
                 read_text = Path.read_text
 
@@ -469,6 +487,16 @@ async def test_hidden_update_lifecycle(
                     assert preview in notice
             assert context("instructions-update") == ""
             assert expected in context("startup-context")
+            if mode == "checkpoint-edit":
+                assert instructions._given[session_id] == expected
+                assert instructions.latest_session_instructions(session_id) == new_text
+                spec = AgentSpec(
+                    spec_version=1,
+                    name="claude_code",
+                    instructions="Be concise.",
+                    executor=ExecutorSpec(),
+                )
+                assert new_text in await _native_startup_instructions(spec, None, session_id)
             assert instructions.session_instructions_update(session_id) is None
             await turn()
             assert context("instructions-update") == ""
