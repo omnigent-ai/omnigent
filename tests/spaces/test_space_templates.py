@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import os
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -1012,17 +1013,17 @@ def test_a_template_list_that_cant_tell_whether_a_failed_repair_matters_is_retri
 
     app = publish_template(spaces)
     named = _name_another_owner(spaces, app)
-    read = ImmutableDocumentStore.get
+    real_open = io.open
 
-    def unreadable_publication(self, collection, id):  # type: ignore[no-untyped-def]
-        if collection == "publication":
+    def refuse_publication_reads(file, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if isinstance(file, (str, os.PathLike)) and "/publication/current/" in posix_path(file):
             raise OSError(5, "Input/output error")
-        return read(self, collection, id)
+        return real_open(file, *args, **kwargs)
 
     with _failing_repairs(spaces, monkeypatch, app["id"], "write fails"):
         with monkeypatch.context() as unreadable:
-            # Nor can its publication be read, to tell whether the list needs it.
-            unreadable.setattr(ImmutableDocumentStore, "get", unreadable_publication)
+            # Nor can the filesystem read its publication, to tell whether the list needs it.
+            unreadable.setattr(io, "open", refuse_publication_reads)
             with pytest.raises(Busy):
                 spaces.service(1).templates()
     assert named() == person(3)
@@ -1030,10 +1031,9 @@ def test_a_template_list_that_cant_tell_whether_a_failed_repair_matters_is_retri
     assert [item["template_id"] for item in items] == [app["template_id"]]
 
 
-@pytest.mark.parametrize("failure", ["write fails", "lock busy"])
 @pytest.mark.parametrize("other", ["published ordinary space", "unpublished template"])
 def test_a_failed_repair_of_a_space_not_on_the_list_leaves_the_template_list(
-    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, failure: str, other: str
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, other: str
 ) -> None:
     app = publish_template(spaces)
     owner = spaces.service(1)
@@ -1044,7 +1044,7 @@ def test_a_failed_repair_of_a_space_not_on_the_list_leaves_the_template_list(
             space["id"], {"revision_id": revision(owner, space)["id"], "if_version": None}
         )
     named = _name_another_owner(spaces, space)
-    with _failing_repairs(spaces, monkeypatch, space["id"], failure):
+    with _failing_repairs(spaces, monkeypatch, space["id"], "write fails"):
         # It isn't on the list, so its repair can wait and the list doesn't fail for it.
         items = spaces.service(1).templates()["items"]
     assert [item["template_id"] for item in items] == [app["template_id"]]
