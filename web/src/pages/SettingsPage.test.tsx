@@ -4,7 +4,6 @@
 // Archived sessions list (which moved here out of the sidebar).
 
 import { Fragment, type ReactNode } from "react";
-import userEvent from "@testing-library/user-event";
 import { EmbeddedProvider } from "@/lib/embedded";
 import {
   act,

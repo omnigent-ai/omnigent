@@ -3591,7 +3591,7 @@ describe("touch swipe actions", () => {
   it("releases the armed touch guard when an ineligible row yields to scroll", () => {
     mockConversations([{ ...CONV, owner: "other@example.com" }]);
     writeSidebarOwnerFilter("shared");
-    renderSidebar();
+    renderSidebar(undefined, serverInfo({ session_leave_enabled: true }));
     const li = conversationRow();
     vi.useFakeTimers();
     try {
