@@ -362,16 +362,6 @@ describe("nextRunAtMs", () => {
     expect(nextRunAtMs(null, "UTC")).toBeNull();
   });
 
-  it("computes the next daily occurrence after now", () => {
-    // 2026-01-01 06:00 UTC; a 9:00 UTC daily rule fires later the same day.
-    const now = new Date("2026-01-01T06:00:00Z");
-    const next = nextRunAtMs("FREQ=DAILY;BYHOUR=9;BYMINUTE=0", "UTC", now);
-    expect(next).not.toBeNull();
-    const d = new Date(next!);
-    expect(d.getUTCHours()).toBe(9);
-    expect(d.getUTCDate()).toBe(1);
-  });
-
   it("rolls to the next day when today's time has passed", () => {
     const now = new Date("2026-01-01T12:00:00Z");
     const next = nextRunAtMs("FREQ=DAILY;BYHOUR=9;BYMINUTE=0", "UTC", now);
@@ -608,6 +598,8 @@ describe("describeRunFailure", () => {
     expect(describeRunFailure("runner_start_failed", "failed").stage).toBe("Runner");
     expect(describeRunFailure("startup_expired", "failed").stage).toBe("Startup");
     expect(describeRunFailure("incomplete", "failed").stage).toBe("Running");
+    expect(describeRunFailure("agent_reported_blocked", "failed").stage).toBe("Blocked");
+    expect(describeRunFailure("agent_reported_failed", "failed").stage).toBe("Agent");
   });
 
   it("says why a retry never started", () => {

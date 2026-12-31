@@ -6,7 +6,8 @@ while Factory is off no statement may name it. These tests run every public agen
 store method, the conversation store paths that write agent rows, and the agent and
 bundle routes against a database migrated only to the revision before the column.
 The database would reject a statement that names the column, and a listener also
-checks that no statement on ``agents`` mentions it.
+checks that no statement on ``agents`` mentions it. The same database also lacks
+``pending_elicitation_since``; ordinary conversation paths must not name it either.
 """
 
 from __future__ import annotations
@@ -77,6 +78,11 @@ def no_column_db_uri(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
                 engine = get_or_create_engine(uri)
             columns = {column["name"] for column in sa.inspect(engine).get_columns("agents")}
             assert "project_id" not in columns
+            metadata_columns = {
+                column["name"]
+                for column in sa.inspect(engine).get_columns("omnigent_conversation_metadata")
+            }
+            assert "pending_elicitation_since" not in metadata_columns
             yield uri
         finally:
             with _engine_lock:
@@ -90,6 +96,7 @@ def statements(no_column_db_uri: str) -> Iterator[list[str]]:
     """Every statement the test runs on the database without the column."""
     with recorded_statements(no_column_db_uri) as captured:
         yield captured
+    assert not any("pending_elicitation_since" in statement for statement in captured)
 
 
 @pytest.fixture

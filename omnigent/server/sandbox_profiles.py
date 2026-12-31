@@ -432,6 +432,8 @@ class SandboxProfileCatalog:
                 expected_runner_id=conversation.runner_id,
                 keep_hostless=keep_hostless,
                 profile_snapshot=profile_snapshot,
+                # A bind refuses a session cleanup fenced after this read; a detach never does.
+                launch_binding=conversation if runner_id is not None else None,
             )
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc

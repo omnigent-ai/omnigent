@@ -4,10 +4,9 @@ import {
   mergeReviewComments,
   reviewThreadAnnotations,
   reviewSelection,
-  reviewSuggestionSource,
-  reviewSuggestionDiff,
   type ReviewThread,
 } from "./pullRequestReviewThreads";
+import { reviewSuggestionDiff, reviewSuggestionSource } from "./pullRequestReviewSuggestions";
 
 const file = parsePatchFiles(
   "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -5,3 +5,3 @@\n context\n-before\n+after\n tail\n",
