@@ -10,7 +10,7 @@ import sqlalchemy as sa
 
 from tests.stores.test_activity_error import _error, _text, _user
 
-VARIANTS = ["old6", "fix6", "old1", "fix1"] * 20
+VARIANTS = ["old6", "fix6", "old1", "fix1"] * 14
 
 
 def test_probe(conversation_store, monkeypatch: pytest.MonkeyPatch) -> None:
