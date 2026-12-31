@@ -58,6 +58,8 @@ const COMMENT_REASONS = [
 ];
 const COMMENT_REPLY =
   "Only you were asked to answer it. Read the ticket with omnigent_factory__ticket_get, then reply on it with omnigent_factory__ticket_comment in plain words for them, and act on it if it asks for work you can do.";
+const FINISHED_COMMENT_NOTE =
+  "This ticket is in an end stage; if the comment asks for more work, move it back to an active stage first.";
 // What `relay_turn` asks the other side to do with a relayed comment, or that it's information.
 const RELAY_REPLY = " Reply with omnigent_factory__ticket_comment.";
 const RELAY_REVIEW = "Re-review what it points to and post your findings." + RELAY_REPLY;
@@ -106,6 +108,7 @@ const COMMENT_FENCE = `<<<TICKET_COMMENT\nTicket title: (?<title>[^\n]*)\n\n(?<t
 const COMMENT_TURN = new RegExp(
   `^(?<author>[^\n]+?) commented on ticket \`(?<ticketId>[0-9a-f]{32})\`\\. ${anyOf(COMMENT_REASONS)}\n\n` +
     `\\[Ticket comment from \\k<author>\\. ${escapeRegExp(UNTRUSTED)}\\]\n${COMMENT_FENCE}\n\n` +
+    `(?:${escapeRegExp(FINISHED_COMMENT_NOTE)}\n\n)?` +
     `${escapeRegExp(COMMENT_REPLY)}$`,
 );
 // `relay_turn`: an agent's comment on a ticket in review, passed to the other side. Deployments
@@ -282,6 +285,8 @@ function digestEvent(line: string): Omit<TicketUpdateEvent, "ticketId"> | null {
     const stage = /^stage: (.*)$/.exec(part)?.[1];
     const labels = /^labels: (.*)$/.exec(part)?.[1];
     const title = /^title: (.*)$/.exec(part)?.[1];
+    const priority =
+      /^priority: (none|Urgent|High|Medium|Low) → (none|Urgent|High|Medium|Low)$/.exec(part);
     const changed = /^(.*) changed$/.exec(part);
     if (stage !== undefined) {
       const names = splitEscaped(stage, " → ");
@@ -298,6 +303,12 @@ function digestEvent(line: string): Omit<TicketUpdateEvent, "ticketId"> | null {
       // A file's title sits on the event itself, as its saved payload keeps it.
       if (kind === "output") payload.title = unescapeField(title);
       else changes.title = unescapeField(title);
+    } else if (priority) {
+      const levels = ["none", "Urgent", "High", "Medium", "Low"];
+      changes.priority = {
+        before: levels.indexOf(priority[1]!),
+        after: levels.indexOf(priority[2]!),
+      };
     } else if (changed) {
       for (const key of changed[1]!.split(", ")) changes[key.replaceAll(" ", "_")] = true;
     }

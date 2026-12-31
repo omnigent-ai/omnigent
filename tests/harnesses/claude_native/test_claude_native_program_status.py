@@ -45,6 +45,17 @@ def _write_report(path: Path, status: dict[str, object]) -> None:
     path.write_text(json.dumps({"relay_pid": os.getpid(), "status": status}))
 
 
+def _write_status_file(status_file: Path, status: str) -> None:
+    previous = status_file.stat().st_mtime if status_file.exists() else None
+    status_file.write_text(
+        json.dumps({"pid": 4242, "sessionId": "s", "kind": "interactive", "status": status})
+    )
+    if previous is not None:
+        # Consecutive writes must stay observable on coarse-mtime filesystems.
+        mtime = max(status_file.stat().st_mtime, previous + 1)
+        os.utime(status_file, (mtime, mtime))
+
+
 def _poller(
     tmp_path: Path,
     path: Path,
@@ -307,14 +318,7 @@ def test_osc_owns_status_while_the_file_reports_background_shells(tmp_path: Path
         statuses.append(status)
 
     def write_file(status: str) -> None:
-        previous = status_file.stat().st_mtime if status_file.exists() else None
-        status_file.write_text(
-            json.dumps({"pid": 4242, "sessionId": "s", "kind": "interactive", "status": status})
-        )
-        if previous is not None:
-            # Consecutive writes must stay observable on coarse-mtime filesystems.
-            mtime = max(status_file.stat().st_mtime, previous + 1)
-            os.utime(status_file, (mtime, mtime))
+        _write_status_file(status_file, status)
 
     poller = ClaudeProgramStatusPoller(
         ProgramStatusReader(path),
@@ -353,6 +357,82 @@ def test_osc_owns_status_while_the_file_reports_background_shells(tmp_path: Path
     poller.tick()
     assert replays == [("idle", poller.observation_version)]
     assert background == [True, False, False]
+
+
+def test_working_report_reads_idle_once_only_background_shells_outlive_the_turn(
+    tmp_path: Path,
+) -> None:
+    """Claude keeps reporting working for a shell that outlives its turn; its file says so."""
+    path = tmp_path / "program-status.json"
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    status_file = sessions / "4242.json"
+    agent_after_turn = [False]
+    published: list[str] = []
+
+    def on_status(status: str, _reason: str | None) -> None:
+        published.append(status)
+
+    def write_file(status: str) -> None:
+        _write_status_file(status_file, status)
+
+    poller = ClaudeProgramStatusPoller(
+        ProgramStatusReader(path),
+        SessionStatusPoller(
+            on_status=on_status,
+            pane_pid_getter=lambda: 4242,
+            session_id_getter=lambda: "s",
+            config_dir=tmp_path,
+        ),
+        on_status,
+        background_agents_after_turn=lambda: agent_after_turn[0],
+    )
+    _write_report(path, {"state": "working", "app": "claude-code"})
+    write_file("busy")
+    poller.tick()
+    assert published == ["running"]
+    assert poller.idle_with_shells is False
+
+    write_file("shell")
+    poller.tick()
+    assert published == ["running", "idle"]
+    assert poller.reports_idle is True
+    assert poller.idle_with_shells is True
+    poller.resync()
+    poller.tick()
+    assert published == ["running", "idle", "idle"]
+
+    write_file("busy")
+    poller.tick()
+    assert published[-1] == "running"
+    assert poller.reports_idle is False
+    write_file("shell")
+    poller.tick()
+    assert published[-1] == "idle"
+
+    # A background agent's hold reads waiting; once it clears, the shells alone read idle.
+    agent_after_turn[0] = True
+    poller.tick()
+    assert poller.idle_with_shells is False
+    agent_after_turn[0] = False
+    poller.tick()
+    assert published[-3:] == ["idle", "waiting", "idle"]
+
+    # Releases that report done for the shells read idle from OSC itself; a later
+    # working report beside the file's stale ``shell`` is the runner's to gate.
+    write_file("busy")
+    poller.tick()
+    _write_report(path, {"state": "done", "app": "claude-code"})
+    write_file("shell")
+    poller.tick()
+    assert published[-2:] == ["running", "idle"]
+    assert poller.idle_with_shells is False
+    _write_report(path, {"state": "working", "app": "claude-code"})
+    poller.tick()
+    assert published[-1] == "idle"
+    assert poller.idle_with_shells is True
+    poller.retire()
+    assert poller.idle_with_shells is False
 
 
 def test_forwarded_hook_edge_cancels_the_grace_period(tmp_path: Path) -> None:

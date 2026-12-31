@@ -101,9 +101,8 @@ def test_native_clipboard_helper_obeys_live_settings_in_existing_terminal(
         preference = settings.get_by_test_id("terminal-clipboard-preference-select")
         for option in ("Block copying", "Ask before copying", "Allow copying"):
             settings.bring_to_front()
-            preference.click()
-            settings.get_by_role("option", name=option, exact=True).click()
-            expect(preference).to_contain_text(option)
+            preference.select_option(label=option)
+            expect(preference.locator("option:checked")).to_have_text(option)
             page.bring_to_front()
             native_copy_text(f"native copy with {option}", f"{option.split()[0]}-done")
             if option == "Allow copying":
