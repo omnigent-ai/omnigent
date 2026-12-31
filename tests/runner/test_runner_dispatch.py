@@ -15044,11 +15044,73 @@ async def test_factor3_new_message_lands_in_real_buffer(
 
     assert resp.status_code == 202, resp.text
     assert resp.json()["status"] == "buffered"
+    assert resp.json()["buffered_reason"] == "active_turn"
     assert "buffering message for active turn" in caplog.text
     buffered = app.state.session_message_buffers.get(conv)
     assert buffered
     assert buffered[-1]["content"] == "second message"
     assert buffered[-1]["conversation_id"] == conv
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("awaiting_approval", [False, True])
+async def test_active_turn_buffer_reports_reason(awaiting_approval, monkeypatch) -> None:
+    import uuid
+
+    from omnigent.runner import app as runner_app
+
+    conv = f"conv_{uuid.uuid4().hex}"
+    app = create_runner_app(
+        process_manager=_ChainProcessManager(),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    app.state.active_turns[conv] = None
+    monkeypatch.setattr(
+        runner_app.pending_approvals,
+        "has_pending",
+        lambda session_id: session_id == conv and awaiting_approval,
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+        response = await client.post(
+            f"/v1/sessions/{conv}/events",
+            json={"type": "message", "role": "user", "content": "follow up"},
+        )
+
+    assert response.status_code == 202
+    assert response.json()["buffered_reason"] == (
+        "pending_approval" if awaiting_approval else "active_turn"
+    )
+
+
+@pytest.mark.asyncio
+async def test_active_turn_message_buffer_rejects_overflow() -> None:
+    import uuid
+
+    from omnigent.runner.app import _MAX_SESSION_MESSAGE_BUFFER
+
+    conv = f"conv_{uuid.uuid4().hex}"
+    app = create_runner_app(
+        process_manager=_ChainProcessManager(),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    app.state.active_turns[conv] = None
+    app.state.session_message_buffers[conv] = [
+        {"type": "message", "content": f"queued {index}"}
+        for index in range(_MAX_SESSION_MESSAGE_BUFFER)
+    ]
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+        response = await client.post(
+            f"/v1/sessions/{conv}/events",
+            json={"type": "message", "role": "user", "content": "overflow"},
+        )
+
+    assert response.status_code == 429
+    assert response.json()["status"] == "buffer_full"
+    assert len(app.state.session_message_buffers[conv]) == _MAX_SESSION_MESSAGE_BUFFER
 
 
 _CONTRACT_PARENT_WITH_CHILD = {

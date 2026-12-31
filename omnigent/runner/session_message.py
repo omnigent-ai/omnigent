@@ -54,12 +54,22 @@ def _server_error(response: httpx.Response) -> dict[str, Any]:
     return error if isinstance(error, dict) else {}
 
 
+def _persisted_buffer_full_details(error: httpx.HTTPError) -> dict[str, Any] | None:
+    """Return structured details from a persisted buffer-full refusal."""
+    if not isinstance(error, httpx.HTTPStatusError) or error.response.status_code != 429:
+        return None
+    details = _server_error(error.response).get("details")
+    if not isinstance(details, dict) or details.get("reason") != "buffer_full":
+        return None
+    return details
+
+
 def _send_was_not_accepted(error: httpx.HTTPError) -> bool:
     if clearly_unaccepted(error):
         return True
     if isinstance(error, httpx.HTTPStatusError):
         if error.response.status_code == 429:
-            return True
+            return _persisted_buffer_full_details(error) is None
         code = _server_error(error.response).get("code")
         return (
             isinstance(code, str) and (error.response.status_code, code) in _UNACCEPTED_RESPONSES
@@ -152,6 +162,18 @@ async def execute_message_tool(
         if response.status_code >= 500 or response.status_code in (408, 429):
             raise httpx.HTTPError("Delivery acknowledgement unavailable")
     except httpx.HTTPError as error:
+        if (buffer_full_details := _persisted_buffer_full_details(error)) is not None:
+            fields = {
+                "detail": "Message was persisted but the runner buffer is full; do not resend."
+            }
+            item_id = buffer_full_details.get("item_id")
+            if isinstance(item_id, str) and item_id:
+                fields["item_id"] = item_id
+            return _failed_send(
+                _UNCONFIRMED_ERROR,
+                "unconfirmed",
+                **fields,
+            )
         if _send_was_not_accepted(error):
             if not _retryable_send_failure(error) and isinstance(error, httpx.HTTPStatusError):
                 reason = _server_error(error.response).get("message")
@@ -166,12 +188,18 @@ async def execute_message_tool(
             message = detail.get("message")
             if detail.get("code") == ErrorCode.RUNNER_UNAVAILABLE and isinstance(message, str):
                 if message.startswith(_PERSISTED_MESSAGE):
-                    return json.dumps(
-                        {
-                            "queued": True,
-                            "detail": "Queued for delivery when the session reconnects",
-                        }
+                    acknowledgement = {
+                        "queued": True,
+                        "delivery_state": "queued_runner_offline",
+                        "detail": "Queued for delivery when the session reconnects",
+                    }
+                    error_details = detail.get("details")
+                    item_id = (
+                        error_details.get("item_id") if isinstance(error_details, dict) else None
                     )
+                    if isinstance(item_id, str) and item_id:
+                        acknowledgement["item_id"] = item_id
+                    return json.dumps(acknowledgement)
                 # A launch that failed before the server saved the message.
                 if message.startswith(LAUNCH_FAILED_MESSAGE_PREFIX):
                     return _failed_send(_REFUSED_ERROR, "refused", detail=message)

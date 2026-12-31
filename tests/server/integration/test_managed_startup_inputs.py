@@ -1777,6 +1777,7 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
         }
         response = await env.client.post(f"/v1/sessions/{session_id}/events", json=event)
         assert response.status_code == 202, response.text
+        assert response.json()["delivery_state"] == "queued_startup"
         assert response.json()["pending_id"]
         retry = await env.client.post(f"/v1/sessions/{session_id}/events", json=event)
         assert retry.json() == response.json()

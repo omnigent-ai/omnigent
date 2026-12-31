@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
@@ -1060,6 +1061,116 @@ async def test_private_sender_can_message_shared_receiver(
     store = SqlAlchemyConversationStore(db_uri)
     assert store.get_conversation(target["id"]).parent_conversation_id is None
     assert store.get_conversation(source["id"]).parent_conversation_id is None
+
+
+@pytest.mark.parametrize(
+    ("runner_ack", "expected_state"),
+    [
+        ({"queued": True}, "dispatched"),
+        ({"status": "buffered", "buffered_reason": "active_turn"}, "buffered_active_turn"),
+        (
+            {"status": "buffered", "buffered_reason": "pending_approval"},
+            "buffered_pending_approval",
+        ),
+        # Older runners do not identify why they buffered a message.
+        ({"status": "buffered"}, "buffered_active_turn"),
+    ],
+    ids=["dispatched", "active-buffer", "approval-buffer", "older-runner"],
+)
+async def test_peer_send_reports_runner_delivery_state(
+    auth_client, peers, monkeypatch, runner_ack, expected_state
+):
+    from omnigent.server.routes import sessions as sessions_mod
+
+    source, target, _ = peers
+    runner_posts = []
+
+    def respond(request):
+        runner_posts.append(request)
+        return httpx.Response(202, json=runner_ack)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://runner"
+    ) as runner_client:
+
+        async def get_runner(*args, **kwargs):
+            del args, kwargs
+            return runner_client
+
+        monkeypatch.setattr(sessions_mod, "_get_runner_client", get_runner)
+        result = await _send(auth_client, source, target)
+
+    assert result["delivery_state"] == expected_state
+    assert len(runner_posts) == 1
+
+
+async def test_peer_send_preserves_persisted_item_id_when_runner_is_offline(
+    auth_client, peers, monkeypatch, db_uri
+):
+    from omnigent.server.routes import sessions as sessions_mod
+
+    source, target, _ = peers
+    runner_posts = []
+
+    def fail(request):
+        runner_posts.append(request)
+        raise httpx.ConnectError("runner is offline", request=request)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(fail), base_url="http://runner"
+    ) as runner_client:
+
+        async def get_runner(*args, **kwargs):
+            del args, kwargs
+            return runner_client
+
+        monkeypatch.setattr(sessions_mod, "_get_runner_client", get_runner)
+        result = await _send(auth_client, source, target)
+
+    assert result["queued"] is True
+    assert result["delivery_state"] == "queued_runner_offline"
+    assert isinstance(result.get("item_id"), str) and result["item_id"]
+    assert len(runner_posts) == 1
+    items = (await auth_client.get(f"/v1/sessions/{target['id']}/items")).json()["data"]
+    assert [item["id"] for item in items if item["id"] == result["item_id"]] == [result["item_id"]]
+
+
+async def test_peer_send_buffer_full_preserves_item_without_failing_session(
+    auth_client, peers, monkeypatch
+):
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions.common import _session_status_cache
+
+    source, target, _ = peers
+    prior_status = _session_status_cache.get(target["id"])
+    runner_posts = []
+
+    def refuse(request):
+        runner_posts.append(request)
+        return httpx.Response(
+            429,
+            json={"status": "buffer_full", "detail": "Session message buffer is full."},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(refuse), base_url="http://runner"
+    ) as runner_client:
+
+        async def get_runner(*args, **kwargs):
+            del args, kwargs
+            return runner_client
+
+        monkeypatch.setattr(sessions_mod, "_get_runner_client", get_runner)
+        result = await _send(auth_client, source, target)
+
+    assert result["delivery"] == "unconfirmed"
+    assert result["item_id"]
+    assert "do not resend" in result["detail"]
+    assert len(runner_posts) == 1
+    assert _session_status_cache.get(target["id"]) == prior_status
+    assert _session_status_cache.get(target["id"]) != "failed"
+    items = (await auth_client.get(f"/v1/sessions/{target['id']}/items")).json()["data"]
+    assert len([item for item in items if item["id"] == result["item_id"]]) == 1
 
 
 @pytest.mark.parametrize(
