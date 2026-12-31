@@ -54,11 +54,13 @@ import {
   useWorkspaceFileExists,
   useWorkspaceFileSearch,
   useWorkspaceServeable,
+  fetchWorkspaceFileExists,
   fetchWorkspaceFolderListing,
   IgnoredFilesSearchError,
   listingIgnoredFiles,
   workspaceDirectoryQuery,
   useTrailingInvalidate,
+  type WorkspaceAvailability,
 } from "./useWorkspaceChangedFiles";
 import { goToFileSearchState, goToFileStatusMessage } from "@/shell/goToFileSearchStatus";
 import { ApiError } from "@/lib/apiError";
@@ -2121,6 +2123,72 @@ function FileExistenceProbe({
   }, [result, onResult]);
   return null;
 }
+
+describe("fetchWorkspaceFileExists", () => {
+  const online: WorkspaceAvailability = { serveable: true, runnerOnline: true };
+  const offline: WorkspaceAvailability = { serveable: undefined, runnerOnline: false };
+
+  it("answers from the listing a chat check already made, and only for files", async () => {
+    onlineMock.mockReturnValue(true);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        object: "list",
+        data: [dirEntry("docs/a.md"), dirEntry("docs/drafts", "directory")],
+        has_more: false,
+      }),
+    );
+    const { result } = renderHook(() => useWorkspaceFileExists("conv_1", "docs/a.md"), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.settled).toBe(true));
+
+    expect(await fetchWorkspaceFileExists(client, "conv_1", "docs/a.md", online)).toBe(true);
+    expect(await fetchWorkspaceFileExists(client, "conv_1", "docs/drafts", online)).toBe(false);
+    expect(await fetchWorkspaceFileExists(client, "conv_1", "docs/gone.md", online)).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("reuses an unavailable runner's answer until the runner is back", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const runnerUnavailable = () => jsonResponse({ error: { code: "runner_unavailable" } }, 503);
+    fetchMock
+      .mockResolvedValueOnce(runnerUnavailable())
+      .mockResolvedValueOnce(
+        jsonResponse({ object: "list", data: [dirEntry("docs/a.md")], has_more: false }),
+      )
+      .mockResolvedValueOnce(runnerUnavailable());
+    const check = (availability: WorkspaceAvailability) =>
+      fetchWorkspaceFileExists(client, "conv_1", "docs/a.md", availability);
+
+    expect(await check(offline)).toBe(false);
+    expect(await check(offline)).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(await check(online)).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    // A listing the runner can't refresh keeps the file it found.
+    await client.invalidateQueries({ queryKey: ["workspace-dir-listing", "conv_1", "docs"] });
+    expect(await check(offline)).toBe(true);
+    expect(await check(offline)).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("lists nothing while the workspace can't be served, and reads a failed listing as missing", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    fetchMock.mockResolvedValueOnce(jsonResponse({ error: {} }, 500));
+    const unserveable = { serveable: false, runnerOnline: false };
+
+    expect(await fetchWorkspaceFileExists(client, "conv_1", "lib/b.md", unserveable)).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+    await expect(fetchWorkspaceFileExists(client, "conv_1", "lib/b.md", online)).resolves.toBe(
+      false,
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("useWorkspaceFileExists", () => {
   beforeEach(() => {

@@ -433,6 +433,7 @@ from omnigent.stores.conversation_store import (
     ConversationHostChangedError,
     ConversationNotFoundError,
     NameAlreadyExistsError,
+    ProjectFence,
     muted_label_key,
     runner_seen_is_fresh,
 )
@@ -7752,6 +7753,7 @@ async def _launch_runner_on_host_impl(
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
     expected_host_id: str | None = None,
+    original_launch: Conversation | None = None,
 ) -> _HostLaunchAttempt:
     """
     Ask a host to spawn a runner for a session and capture the result.
@@ -7779,6 +7781,8 @@ async def _launch_runner_on_host_impl(
     :param host_conn: The live ``HostConnection`` for the host.
     :param replace_move_claim: Whether this launch may replace a move's claim
         on the runner; only the move's own sandbox launch may.
+    :param original_launch: The session as its launch first read it. Its filing and
+        archive state decide cleanup's guard through refreshes.
     :returns: The :class:`_HostLaunchAttempt` — the new runner id plus any
         structured refusal from the host.
     """
@@ -7845,6 +7849,7 @@ async def _launch_runner_on_host_impl(
             recovery=recovery,
             recovery_allowed=recovery_allowed,
             **({"expected_host_id": expected_host_id} if expected_host_id is not None else {}),
+            original_launch=original_launch if original_launch is not None else conv,
         )
         # Re-insert so the plain dict's insertion order is newest-last, then
         # evict from the front once past the cap.
@@ -7913,6 +7918,7 @@ async def _launch_runner_on_host_locked(
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
     expected_host_id: str | None = None,
+    original_launch: Conversation | None = None,
 ) -> _HostLaunchAttempt:
     """The launch round-trip proper; runs under the conversation's lock."""
     from dataclasses import replace
@@ -7954,11 +7960,19 @@ async def _launch_runner_on_host_locked(
         recovery = launching
     try:
         # Do not overwrite a newer runner claim. A host constraint also survives
-        # admission; unconstrained launches may outlive host revocation.
+        # admission; unconstrained launches may outlive host revocation. Cleanup's guard
+        # decides from the launch's own read: a refresh may see cleanup's archive or unfiling.
+        launch = original_launch if original_launch is not None else conv
+        project_id = launch.project_id or conv.project_id
+        expected = (
+            replace(conv, project_id=project_id, archived=launch.archived)
+            if project_id is not None
+            else conv
+        )
         binding_options: dict[str, Any] = (
-            {"expected_binding": conv}
+            {"expected_binding": expected}
             if expected_host_id is not None
-            else {"expected_runner": conv}
+            else {"expected_runner": expected}
         )
         bound_conv = await asyncio.to_thread(
             conversation_store.replace_runner_id,
@@ -10008,6 +10022,7 @@ def _build_new_item(
                 "factory_level_cap",
                 "factory_source_session_id",
                 "factory_delivery",
+                "factory_connection_delivery",
             }
         }
 
@@ -11320,6 +11335,7 @@ def _build_policy_engine_from_spec_impl(
     automation_factory: Any = None,
     automation_owner: str | None = None,
     automation_task: Any = None,
+    automation_project: Any = None,
     automation_delete_review: bool = False,
 ) -> PolicyEngine:
     """Build an engine for *spec*, reusing a conversation row when held.
@@ -11350,6 +11366,7 @@ def _build_policy_engine_from_spec_impl(
         automation_factory=automation_factory,
         automation_owner=automation_owner,
         automation_task=automation_task,
+        automation_project=automation_project,
         automation_delete_review=automation_delete_review,
     )
 
@@ -11902,6 +11919,7 @@ async def _stream_live_events(
     viewer_idle: bool = False,
     presence_root_id: str | None = None,
     viewer_owns_session: Callable[[], Awaitable[bool]] | None = None,
+    still_readable: Callable[[], Awaitable[bool]] | None = None,
 ) -> AsyncIterator[str]:
     """
     Yield SSE-formatted events from the conversation's live stream.
@@ -11973,6 +11991,10 @@ async def _stream_live_events(
     :param viewer_owns_session: Whether this viewer owns the session, asked at most
         once, when a browser action names its bound desktop. Only the owner sees that
         device; ``None`` shows it to no one.
+    :param still_readable: Whether the viewer may still read the session, asked before an
+        event other than a heartbeat at most once per session-updates rescan interval.
+        ``False`` ends the stream without ``[DONE]``, so the reconnect gets the open
+        check's 404.
     :returns: An async iterator of SSE message strings.
     :raises ValueError: If *viewer_user_id* is set without
         *presence_root_id* — a per-conversation presence scope would
@@ -11990,6 +12012,14 @@ async def _stream_live_events(
             presence_root_id, session_id, viewer_user_id, viewer_idle
         )
     owns_session: bool | None = None
+    access_checked_at = time.monotonic()
+    recheck_interval_s = 0.0
+    if still_readable is not None:
+        # Imported here, once per stream: the sessions facade imports this module.
+        from omnigent.server.routes import sessions as _facade
+
+        # The session-updates stream's cadence, so both drop a lost viewer together.
+        recheck_interval_s = _facade._SESSION_UPDATES_RESCAN_INTERVAL_S
     try:
         # ``aclosing`` propagates outer ``aclose`` into ``subscribe``;
         # a bare ``async for`` would leave the subscriber slot until GC.
@@ -12009,6 +12039,13 @@ async def _stream_live_events(
         ) as live_events:
             async for event in live_events:
                 event_type = event.get("type")
+                # A heartbeat carries no session data, so an idle stream reads nothing.
+                if still_readable is not None and event_type != "session.heartbeat":
+                    now = time.monotonic()
+                    if now - access_checked_at >= recheck_interval_s:
+                        access_checked_at = now
+                        if not await still_readable():
+                            return
                 if not isinstance(event_type, str):
                     raise ValueError(
                         f"session stream event missing string ``type`` field: {event!r}",
@@ -12816,6 +12853,7 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        SCHEDULED_TASK_OUTCOME_LABEL_KEY,
         SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
         SCHEDULED_TASK_POLICIES_LABEL_KEY,
         SCHEDULED_TASK_RUN_LABEL_KEY,
@@ -12823,6 +12861,7 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
+        TIMER_WAKE_FAILURE_LABEL_PREFIX,
     )
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
@@ -12854,12 +12893,14 @@ def _reject_server_reserved_label_seed(
         # Clients copy a snapshot's labels on /clear; the server sets the window itself.
         del labels[AUTO_COMPACT_WINDOW_LABEL_KEY]
     for key in list(labels):
-        if key.startswith(LOOP_TIMER_LABEL_PREFIX):
+        if key.startswith(LOOP_TIMER_LABEL_PREFIX) or key.casefold().startswith(
+            TIMER_WAKE_FAILURE_LABEL_PREFIX
+        ):
             if not at_creation:
                 raise OmnigentError(
-                    "Loop labels are server-internal", code=ErrorCode.INVALID_INPUT
+                    "Timer labels are server-internal", code=ErrorCode.INVALID_INPUT
                 )
-            # Native /clear may copy loop labels exposed by an older server.
+            # Native /clear may copy timer labels exposed by an older server.
             del labels[key]
     if any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in labels):
         raise OmnigentError(
@@ -12869,6 +12910,8 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         SCHEDULED_TASK_RUN_LABEL_KEY,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
+        # Only the run's own agent reports its outcome, through the scheduled-run route.
+        SCHEDULED_TASK_OUTCOME_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         # Deleting a session also deletes the automation this label names.
         SCHEDULED_TASK_SOURCE_LABEL_KEY,
@@ -13070,6 +13113,7 @@ def _persist_stored_session_bundle(
     inference_model: str | None = None,
     git_branch: str | None = None,
     created_by: str | None = None,
+    fence_project: ProjectFence = False,
 ) -> CreatedSessionResponse:
     """
     Persist database rows for a bundle already written to artifacts.
@@ -13100,6 +13144,9 @@ def _persist_stored_session_bundle(
         inference_kwargs["inference_snapshot"] = inference_snapshot
     if inference_model is not None:
         inference_kwargs["model_override"] = inference_model
+    from omnigent.stores.conversation_store import ProjectFenceOptions
+
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     try:
         created = conversation_store.create_session_with_agent(
             agent_id=agent_id,
@@ -13115,6 +13162,7 @@ def _persist_stored_session_bundle(
             parent_conversation_id=metadata.parent_session_id,
             runner_id=runner_id,
             project_id=metadata.project_id,
+            **fence_options,
             host_id=metadata.host_id,
             created_by=created_by,
             **inference_kwargs,
@@ -13170,6 +13218,7 @@ def _persist_session_for_uploaded_agent(
     inference_snapshot: dict[str, Any] | None = None,
     inference_model: str | None = None,
     git_branch: str | None = None,
+    fence_project: ProjectFence = False,
 ) -> CreatedSessionResponse:
     """
     Persist a top-level session bound to the agent row of an earlier, identical upload.
@@ -13185,6 +13234,9 @@ def _persist_session_for_uploaded_agent(
     :raises SQLAlchemyError: If the database transaction fails for
         any non-integrity reason.
     """
+    from omnigent.stores.conversation_store import ProjectFenceOptions
+
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     try:
         conversation = conversation_store.create_conversation(
             agent_id=agent.id,
@@ -13195,6 +13247,7 @@ def _persist_session_for_uploaded_agent(
             git_branch=git_branch,
             terminal_launch_args=metadata.terminal_launch_args,
             project_id=metadata.project_id,
+            **fence_options,
             inference_snapshot=inference_snapshot,
             labels=metadata.labels,
             reasoning_effort=metadata.reasoning_effort,
@@ -13245,17 +13298,27 @@ _MAX_OWNER_LINEAGE_DEPTH = 32
 
 
 def _lineage_session_owner(
-    conversation_store: ConversationStore, conv: Conversation
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    *,
+    ancestry: Mapping[str, Conversation | None] | None = None,
 ) -> str | None:
-    """Return the nearest owner grant in the session lineage, if known."""
+    """Return the nearest owner grant in the session lineage, if known.
+
+    :param ancestry: Ancestor rows the caller already read, by id; only the others are read.
+    """
     current = conv
     for _ in range(_MAX_OWNER_LINEAGE_DEPTH):
         owner = conversation_store.get_session_owner(current.id, owner_only=True)
         if owner is not None:
             return owner
-        if current.parent_conversation_id is None:
+        parent_id = current.parent_conversation_id
+        if parent_id is None:
             return None
-        parent = conversation_store.get_conversation(current.parent_conversation_id)
+        if ancestry is not None and parent_id in ancestry:
+            parent = ancestry[parent_id]
+        else:
+            parent = conversation_store.get_conversation(parent_id, label_keys=())
         if parent is None:
             return None
         current = parent
