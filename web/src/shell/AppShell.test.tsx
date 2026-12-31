@@ -2,7 +2,7 @@ vi.mock("@/lib/fetchSessionHostId", () => ({
   fetchSessionHostId: vi.fn().mockResolvedValue("local-host"),
 }));
 import type { ReactNode } from "react";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 // Counts renders of ⌘K's Mark all as read and Resume sandbox, which render nothing themselves.
 const paletteCommandMounts = vi.hoisted(() => ({ markAllRead: 0, resumeSandbox: 0 }));
@@ -3176,6 +3176,8 @@ describe("space full screen contract", () => {
     features: { spaces: true, workspace_sidebar_v2: true },
   });
 
+  // Its first import takes seconds, which would count against one test's time limit.
+  beforeAll(() => import("./workspaceTabs/WorkspaceTabsHost"));
   beforeEach(() => {
     mockConversations([{ id: "conv_abc", permission_level: null }]);
     vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
@@ -6794,7 +6796,7 @@ describe("Mobile session menu", () => {
 
     const drawer = screen.getByTestId("github-panel-drawer");
     expect(drawer).toHaveAttribute("data-state", "open");
-    expect(within(drawer).getByTestId("pull-request-panel")).toHaveAttribute(
+    expect(await within(drawer).findByTestId("pull-request-panel")).toHaveAttribute(
       "data-conversation-id",
       "conv_abc",
     );

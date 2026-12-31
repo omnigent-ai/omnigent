@@ -48,6 +48,7 @@ from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests.server.helpers import (
     HostStartInvocation,
+    observe_activity,
     register_test_runner,
 )
 from tests.server.integration._sandbox_profile_support import (
@@ -1670,12 +1671,14 @@ async def test_scheduler_profile_database_failure_preserves_owned_session(
     monkeypatch.setattr(
         "omnigent.server.routes.sessions.routes_core._announce_session_added", announce
     )
+    fault = RuntimeError("Profile storage is unavailable")
 
     def unavailable_database(session_id):
         attempted_sessions.append(session_id)
-        raise RuntimeError("Profile storage is unavailable")
+        raise fault
 
     monkeypatch.setattr(env.catalog, "get_session_snapshot", unavailable_database)
+    observer = observe_activity()
     before = env.persisted()
     async with AsyncClient(
         transport=ASGITransport(app=env.app, raise_app_exceptions=False),
@@ -1700,6 +1703,13 @@ async def test_scheduler_profile_database_failure_preserves_owned_session(
     visible = await env.client.get(f"/v1/sessions/{session_id}")
     assert visible.status_code == 200, visible.text
     assert env.recording.allocations == []
+    # The request failed, but the create stands, so it's logged with its session.
+    (created,) = observer.logs
+    assert created.name == "session.created"
+    assert created.attributes.get("bundled", False) is (transport != "json")
+    assert (created.session_id, created.http_status, created.error) == (session_id, None, fault)
+    assert created.result is not None
+    assert (created.result.id if transport == "json" else created.result.session_id) == session_id
 
 
 async def test_saved_profile_database_failure_settles_initial_launch(
@@ -3141,6 +3151,15 @@ async def test_factory_provider_launch_policy(
             {Feature.FACTORY, Feature.SANDBOX_PROFILES} if profiles_on else {Feature.FACTORY}
         )
     )
+    # A launch that has finished is no longer listed, so keep each one as it begins.
+    launches = {}
+    begin_launch = env.app.state.managed_launches.begin
+
+    def begin_and_keep(session_id):
+        begin_launch(session_id)
+        launches[session_id] = env.app.state.managed_launches.get(session_id)
+
+    monkeypatch.setattr(env.app.state.managed_launches, "begin", begin_and_keep)
     project_id = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project_id, "Provider project", _OWNER)
     if factory_on:
@@ -3294,8 +3313,7 @@ async def test_factory_provider_launch_policy(
             return
         assert response.status_code == 201, response.text
         session_id = response.json()["id"]
-        launch = env.app.state.managed_launches.get(session_id)
-        assert launch is not None
+        launch = launches[session_id]
         await asyncio.wait_for(launch.settled.wait(), timeout=10)
     else:
         deps, task, session_id, host_id = await _new_continue_automation(env, db_uri)

@@ -82,7 +82,7 @@ import type { RightRailTab } from "@/shell/railTabs";
 import type { ChangedSort } from "@/shell/FlatFileList";
 import { type ShellCloseCallbacks, WorkspacePanel } from "@/shell/WorkspacePanel";
 import { revealFolderInFilesPanel } from "@/shell/FilesPanel";
-import { selectPullRequestInPanel } from "@/shell/PullRequestPanel";
+import { selectPullRequestInPanel } from "@/shell/selectPullRequestInPanel";
 import { citedFilePosition } from "@/shell/filePositionState";
 import { useGridSessions } from "./GridSessionsContext";
 import { ENABLED_COMPOSER_INPUT_SELECTOR } from "@/components/composer/engine/composerInput";
@@ -652,6 +652,8 @@ export function GridSessionPane({
                       (state.todos?.length ?? 0) > 0
                     }
                     showBrowserTab={supportsBrowser()}
+                    showChromeBrowser={isFeatureEnabled(serverInfo, "chrome_browser")}
+                    chromeBrowserPending={serverInfo === "loading"}
                     onReveal={onOpenWorkspace}
                     changedCount={changedCount}
                     changedFiles={changedFiles}

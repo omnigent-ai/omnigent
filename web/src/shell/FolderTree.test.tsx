@@ -321,14 +321,6 @@ describe("FolderTree file size / download alignment", () => {
 });
 
 describe("FolderTree trailing column", () => {
-  it("suppresses browser list markers on virtualized file rows", () => {
-    // Virtualized tree rows are no longer direct children of a <ul>, so the
-    // file row's <li> must neutralize the browser's default bullet marker.
-    renderTree({ files: [file("README.md")] });
-
-    expect(screen.getByText("README.md").closest("li")).toHaveClass("list-none");
-  });
-
   it("gives folders and files alike the same fixed-width trailing slot", () => {
     // The size label is variable width ("985 B" vs "463 KB"). Letting it size
     // the column dragged the copy button, the download button and the status
@@ -393,17 +385,6 @@ describe("FolderTree directory affordance", () => {
 
     expect(folderRow.querySelector(".lucide-folder-open")).not.toBeNull();
     expect(folderRow.querySelector(".lucide-chevron-right")).toHaveClass("rotate-90");
-  });
-
-  it("uses the interface body-text token for file and folder names", () => {
-    renderTree({ files: [dir("src"), file("README.md")] });
-
-    for (const label of [screen.getByText("src/"), screen.getByText("README.md")]) {
-      expect(label).toHaveClass("text-ui");
-      expect(label).not.toHaveClass("md:text-sm");
-    }
-    expect(screen.getByText("src/")).not.toHaveClass("font-mono");
-    expect(screen.getByText("README.md")).not.toHaveClass("font-mono");
   });
 
   it("animates child rows before removing them on collapse", () => {

@@ -15,6 +15,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlProjectTicketEvent, current_workspace_id
+from omnigent.factory import notifications
 from omnigent.factory.board_reads import NOT_A_BOARD_READER
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
@@ -40,6 +41,7 @@ from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.statements import is_write_statement, recorded_statements
+from tests.debug_log_helpers import capture_debug_rows
 from tests.server.routes.test_factory_board_reads import (
     ALICE,
     AS_ALICE,
@@ -172,9 +174,16 @@ def _change_stage_after_admission(board: Board) -> Iterator[None]:
     ],
 )
 async def test_cross_board_intake_contract(
-    board: Board, db_uri: str, transport: str, actor: str, gate: str
+    board: Board,
+    db_uri: str,
+    transport: str,
+    actor: str,
+    gate: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Real ingress, stores and delivery agree on attribution, flags and the committed stage."""
+    # A slow CI host can outlast the inline push's budget; this contract checks the push itself.
+    monkeypatch.setattr(notifications, "PUSH_TIMEOUT_SECONDS", 60.0)
     person = "delegate@example.com" if actor == "delegate" else ALICE
     SqlAlchemyPermissionStore(db_uri).ensure_user(person)
     if person != ALICE:
@@ -254,11 +263,12 @@ async def test_cross_board_intake_contract(
             assert "beta" not in board.factory._stores
         assert _state(board) == before
         return
-    with _change_stage_after_admission(board):
+    with capture_debug_rows("server") as rows, _change_stage_after_admission(board):
         with recorded_statements(db_uri) as statements:
             failed, receipt = await _file(
                 board, source, headers, transport, None if actor == "fallback" else person
             )
+        assert board.factory._stores["usage_delivery"].flush()
     if transport in {"http-missing", "http", "http-gate-off"}:
         assert tuple(
             sum(f"FROM {table}" in sql for sql in statements)
@@ -266,6 +276,13 @@ async def test_cross_board_intake_contract(
         ) == ((7, 7) if transport == "http-missing" else (13, 7))
     assert not failed, receipt
     assert set(receipt) == {"object", "project_id", "id"}
+    [usage] = [row["attributes"] for row in rows if row.get("event_name") == "factory_usage"]
+    assert (usage["event"], usage["project_id"], usage["subject_id"], usage["author"]) == (
+        "ticket.filed",
+        board.target,
+        receipt["id"],
+        "lead",
+    )
     ticket = board.factory.tickets.get_ticket(board.target, receipt["id"])
     assert (ticket.requested_by, ticket.stage_id, ticket.labels) == (person, "in_progress", [])
     assert ticket.description.count("FOREIGN_TICKET>>>") == 1

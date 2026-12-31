@@ -5,7 +5,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
-import { projectViewerLinkWithoutSliceKey } from "@/lib/projectUrl";
+import { projectFileContentViewerUrl, projectViewerLinkWithoutSliceKey } from "@/lib/projectUrl";
+import { useRebasePath } from "@/lib/routing";
 import {
   isLoopbackUrl,
   normalizePinnableUrl,
@@ -26,6 +27,7 @@ export function ComposerSessionLinksMenu({
   const [draft, setDraft] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const pins = usePinnedSessionLinks(conversationId);
+  const rebasePath = useRebasePath();
 
   useEffect(() => {
     setOpen(false);
@@ -101,7 +103,10 @@ export function ComposerSessionLinksMenu({
         ) : (
           <ul aria-label="Pinned links" className="flex flex-col">
             {pins.map((pin) => {
-              const href = projectViewerLinkWithoutSliceKey(pin.target) ?? pin.target;
+              const href =
+                projectViewerLinkWithoutSliceKey(pin.target) ??
+                projectFileContentViewerUrl(pin.target, rebasePath)?.href ??
+                pin.target;
               const url = normalizePinnableUrl(pin.target);
               const Icon = url && isLoopbackUrl(url) ? ServerIcon : GlobeIcon;
               return (

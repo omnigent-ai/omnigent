@@ -88,6 +88,7 @@ from omnigent.host.frames import (
     HostRemoveWorktreeResultFrame,
     HostRunnerExitedFrame,
     HostRunnerStatusResultFrame,
+    HostSessionStopStatusResultFrame,
     HostSetMcpServerEnabledResultFrame,
     HostSkillContentResultFrame,
     HostSkillsResultFrame,
@@ -1307,6 +1308,12 @@ async def _receive_loop(
                     _logger.exception(
                         "on_runner_exited callback failed for %s/%s", host_id, frame.runner_id
                     )
+            continue
+
+        if isinstance(frame, HostSessionStopStatusResultFrame):
+            session_stop_future = conn.pending_session_stop_status.pop(frame.request_id, None)
+            if session_stop_future is not None and not session_stop_future.done():
+                session_stop_future.set_result(frame)
             continue
 
         if isinstance(frame, HostRunnerStatusResultFrame):
