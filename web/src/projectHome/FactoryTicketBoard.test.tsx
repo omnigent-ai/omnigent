@@ -44,7 +44,7 @@ import {
 import { observeServerResponse } from "@/lib/serverRestart";
 import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import { RateLimitBanner } from "@/components/RateLimitBanner";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { userColor } from "@/lib/userBadge";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -754,6 +754,8 @@ function advanceTicketSearch() {
 }
 
 describe("Expanded Factory ticket", () => {
+  // Its first import would count against the wait for the first opened file.
+  beforeAll(() => import("@/shell/FileViewer"));
   const layouts = [
     { phone: false, basename: "/" },
     { phone: true, basename: "/" },
