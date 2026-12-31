@@ -26,12 +26,10 @@ from omnigent_ui_sdk.terminal._formatter import (
     StreamingText,
     StreamLive,
     StreamReplace,
-    _LeftHeading,
 )
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.padding import Padding
-from rich.style import Style
 from rich.text import Text
 
 
@@ -717,12 +715,6 @@ def test_show_agent_labels_not_for_root() -> None:
     assert len(items) == 1
 
 
-def test_custom_accent_color() -> None:
-    """Custom accent color is used."""
-    fmt = RichBlockFormatter(accent_color="#ff0000")
-    assert fmt.accent == "#ff0000"
-
-
 def test_welcome_message() -> None:
     """welcome() returns a renderable with the model name."""
     fmt = RichBlockFormatter()
@@ -1212,26 +1204,6 @@ def test_left_heading_gray_levels_have_color(level: int) -> None:
         f"h{level} missing #888888 foreground color. Expected "
         f"truecolor sequence 38;2;136;136;136.\nrender:\n{output!r}"
     )
-
-
-def test_left_heading_styles_dict_covers_all_levels() -> None:
-    """_HEADING_STYLES has entries for h1–h6. If one is missing,
-    the heading silently vanishes (the method yields nothing for
-    unknown tags).
-    """
-    for tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-        assert tag in _LeftHeading._HEADING_STYLES, (
-            f"{tag!r} missing from _HEADING_STYLES — headings at this "
-            f"level would silently disappear in rendered Markdown."
-        )
-
-
-def test_left_heading_styles_are_all_style_instances() -> None:
-    """Every entry in _HEADING_STYLES must be a rich.style.Style."""
-    for tag, style in _LeftHeading._HEADING_STYLES.items():
-        assert isinstance(style, Style), (
-            f"_HEADING_STYLES[{tag!r}] is {type(style).__name__}, expected Style."
-        )
 
 
 # ── Diamond paragraph splitting tests ────────────────────

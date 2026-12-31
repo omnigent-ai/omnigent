@@ -30,7 +30,7 @@ import unicodedata
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 from urllib.parse import unquote
 
 from sqlalchemy.orm import Session
@@ -45,7 +45,7 @@ from omnigent.db.envelope_rows import record_unreadable_row
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import redaction
-from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
+from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, creator_controls, manager_in_person
 from omnigent.factory.asks import (
     ASK_EVENT,
     ASK_MEMBERS_MAX,
@@ -88,6 +88,7 @@ from omnigent.factory.signoffs import (
     GATE_LABELS,
     KIND_LABEL,
     NEEDS_HUMAN_LABEL,
+    OWNER_OK_LABEL,
     RISK_LABEL,
     SIGN_OFFS,
     given_sign_offs,
@@ -105,8 +106,10 @@ from omnigent.factory.stages import (
 from omnigent.factory.ticket_outputs import (
     OUTPUT_EVENT,
     OUTPUT_URL_MAX_CHARS,
+    PULL_REQUEST_OUTPUT,
     linked_pull_requests,
     output_events,
+    pull_request_url,
 )
 from omnigent.factory.ticket_store import (
     EVENT_PAGE_MAX,
@@ -548,6 +551,7 @@ def ticket_view(ticket: Ticket, roles: Roles) -> dict[str, Any]:
         "title": ticket.title,
         "description": ticket.description,
         "stage_id": ticket.stage_id,
+        "priority": ticket.priority,
         "labels": shown_labels(ticket.labels, roles),
         "related_ids": list(ticket.related_ids),
         "latest_update": ticket.latest_update,
@@ -733,6 +737,8 @@ class _Reads:
     role_names: tuple[str, ...] = ()
     from_reviewer: bool = False
     from_router: bool = False
+    #: Whether the caller has the creator's controls in person, read before the transaction.
+    creator: bool = field(kw_only=True)
 
 
 def _reads(
@@ -741,9 +747,12 @@ def _reads(
     labels: Sequence[Mapping[str, Any]],
     removed: Collection[str] = (),
     *,
+    creator: bool,
     session: Session | None = None,
 ) -> _Reads:
     keys = {label["key"] for label in labels} | set(removed)
+    # *creator* was read before the transaction; recheck only who is acting, as it stands now.
+    creator = creator and manager_in_person(caller)
     members: Mapping[str, int] = {}
     role_names: tuple[str, ...] = ()
     if NEEDS_HUMAN_LABEL in keys:
@@ -758,7 +767,7 @@ def _reads(
             lock=session is not None and APPROVED_LABEL in keys,
         )
     if acting_as is None:
-        return _Reads(members, role_names)
+        return _Reads(members, role_names, creator=creator)
     settings = factory_settings(caller.project.config)
     from_router = False
     if KIND_LABEL in keys:
@@ -771,6 +780,7 @@ def _reads(
         role_names,
         from_reviewer=acting_as in reviewer_identities(settings),
         from_router=from_router,
+        creator=creator,
     )
 
 
@@ -781,6 +791,8 @@ def _approval_context(
     session: Session,
     labels: Sequence[Mapping[str, Any]],
     removed: Collection[str] = (),
+    *,
+    creator: bool,
 ) -> tuple[FactoryCaller, _Reads]:
     """Recheck approval authority under the project's lock, retaining the turn cap."""
     if not factory.project_active(project):
@@ -802,7 +814,7 @@ def _approval_context(
             level = min(level, caller.level_cap)
         current = replace(caller, project=project, level=level)
     require_level(current, LEVEL_EDIT)
-    return current, _reads(factory, current, labels, removed, session=session)
+    return current, _reads(factory, current, labels, removed, creator=creator, session=session)
 
 
 @dataclass(frozen=True)
@@ -850,6 +862,7 @@ def _settle(
         from_reviewer=reads.from_reviewer,
         from_router=reads.from_router,
         filing=filing,
+        creator=reads.creator,
     )
     settings = factory_settings(caller.project.config)
     current = open_ask(
@@ -896,7 +909,7 @@ def _settle(
                 "with an @mention of the person who decides."
             )
         return _Settled(after, raised=ask, previous=current)
-    acted = current is not None and answers(caller, current)
+    acted = current is not None and answers(caller, current, creator=reads.creator)
     if explicit or not acted:
         return _Settled(after, previous=current, acted=acted)
     signed = [
@@ -974,6 +987,7 @@ def create_ticket(
     title: str,
     description: str = "",
     stage_id: str | None = None,
+    priority: int = 0,
     labels: Sequence[Mapping[str, Any]] = (),
     related_ids: Sequence[str] = (),
     external_ref: str | None = None,
@@ -998,6 +1012,13 @@ def create_ticket(
                     "The external link cannot be stored because it matched the secret scan"
                 )
         linked.append((OUTPUT_EVENT, {"type": "link", "url": url}))
+        try:
+            pull_request_url(url)
+        except OmnigentError:
+            pass
+        else:
+            # A pull request also lists among the ticket's pull requests, as a linked output does.
+            linked.extend(_outputs(caller, [{"type": PULL_REQUEST_OUTPUT, "url": url}]))
     found: list[dict[str, Any]] = []
     title = _scanned(
         caller, "title", _text(title, "title", TITLE_MAX_CHARS), TITLE_MAX_CHARS, found
@@ -1008,6 +1029,8 @@ def create_ticket(
     validated_labels = _labels(factory, caller.project, labels)
     stored = _scanned_labels(caller, validated_labels, found)
     created: dict[str, Any] = {"title": title, "description": description, "labels": stored}
+    if priority:
+        created["priority"] = priority
     if found:
         created["redacted"] = found
     related = _related(None, related_ids)
@@ -1043,15 +1066,21 @@ def create_ticket(
         )
         return [*_ask_events(settled), *linked]
 
+    # Read before the transaction, and only for a ticket filed with owner-ok.
+    creator = creator_controls(
+        factory, caller, needed=OWNER_OK_LABEL in {label["key"] for label in stored}
+    )
     events = (
-        settle_creation(caller.user_id, _reads(factory, caller, stored))
+        settle_creation(caller.user_id, _reads(factory, caller, stored, creator=creator))
         if source_id is None
         else []
     )
 
     def check_project(session: Session, project: Project) -> None:
         nonlocal current, current_reads
-        current, current_reads = _approval_context(factory, caller, project, session, stored)
+        current, current_reads = _approval_context(
+            factory, caller, project, session, stored, creator=creator
+        )
         given_sign_offs(
             current,
             (),
@@ -1059,6 +1088,7 @@ def create_ticket(
             from_reviewer=current_reads.from_reviewer,
             from_router=current_reads.from_router,
             filing=True,
+            creator=current_reads.creator,
         )
 
     def choose_requester(
@@ -1090,6 +1120,7 @@ def create_ticket(
             caller.project.id,
             title=title,
             description=description,
+            priority=priority,
             choose_stage=choose,
             check_project=check_project
             if source_id is not None or any(label["key"] in SIGN_OFFS for label in stored)
@@ -1109,6 +1140,7 @@ def create_ticket(
         project_id=caller.project.id,
         user_id=None if caller.source_session_id else caller.user_id,
         session_id=caller.source_session_id,
+        author=caller.author_kind,
         subject_id=ticket.id,
     )
     for event in recorded:
@@ -1123,10 +1155,27 @@ def create_ticket(
             project_id=caller.project.id,
             user_id=None if caller.source_session_id else caller.user_id,
             session_id=caller.source_session_id,
+            author=caller.author_kind,
             subject_id=ticket.id,
             props=properties,
         )
     return _with_ask(factory, current, ticket)
+
+
+def _outcome_change(events: Sequence[TicketEvent]) -> str | None:
+    """The outcome a stage move gave the ticket, ``reopened`` if it left its end stage, or
+    ``None`` if its outcome didn't change, as when it moves between two done stages."""
+    move = next((e.payload for e in events if e.kind == "updated" and "stage" in e.payload), None)
+    if move is None:
+        return None
+    before = move.get("previous_stage", {}).get("outcome")
+    after = move["stage"].get("outcome")
+    return None if after == before else after or "reopened"
+
+
+def _check_position(ticket: Ticket, expected: int | None) -> None:
+    if expected is not None and ticket.next_event_position - 1 != expected:
+        raise OmnigentError("Ticket changed; reload before writing", code=ErrorCode.CONFLICT)
 
 
 def update_ticket(
@@ -1137,6 +1186,8 @@ def update_ticket(
     title: str | None = None,
     description: str | None = None,
     stage_id: str | None = None,
+    priority: int | None = None,
+    expected_last_position: int | None = None,
     add_labels: Sequence[Mapping[str, Any]] = (),
     remove_labels: Sequence[str] = (),
     related_ids: Sequence[str] | None = None,
@@ -1196,17 +1247,27 @@ def update_ticket(
     )
     comment = _text(comment, "comment", COMMENT_MAX_CHARS) if comment is not None else None
     posted = _comment(caller, comment, audience or default, final) if comment is not None else None
-    requested = (new_title, new_description, stage_id, related, posted)
-    if all(value is None for value in requested) and not (added or removed or linked or options):
+    requested = (new_title, new_description, stage_id, priority, related, posted)
+    no_changes = all(value is None for value in requested) and not (
+        added or removed or linked or options
+    )
+    if no_changes and expected_last_position is None:
         return get_ticket(factory, caller, ticket_key)
-    reads = _reads(factory, caller, added, removed)
+    # Read before the transaction, and only for a write that gives a gate sign-off or comments,
+    # since either may answer an open ask as the creator. `approved` never needs the answer.
+    creator = creator_controls(
+        factory,
+        caller,
+        needed=comment is not None or any(label["key"] in GATE_LABELS for label in added),
+    )
+    reads = _reads(factory, caller, added, removed, creator=creator)
     current, current_reads = caller, reads
     approving = any(label["key"] in SIGN_OFFS for label in added)
 
     def check_project(session: Session, project: Project) -> None:
         nonlocal current, current_reads
         current, current_reads = _approval_context(
-            factory, caller, project, session, added, removed
+            factory, caller, project, session, added, removed, creator=creator
         )
 
     explicit = NEEDS_HUMAN_LABEL in removed | {label["key"] for label in added}
@@ -1220,6 +1281,9 @@ def update_ticket(
     )
 
     def edit(project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
+        _check_position(ticket, expected_last_position)
+        if no_changes:
+            return TicketChange()
         stages = _stages(project) if project is not None else None
         previous = stages.get(ticket.stage_id) if stages is not None else None
         target = _stage(stages, stage_id) if stages is not None and stage_id is not None else None
@@ -1270,6 +1334,8 @@ def update_ticket(
             )
             if value is not None and value != previous_value
         }
+        if priority is not None and priority != ticket.priority:
+            changes["priority"] = {"before": ticket.priority, "after": priority}
         payload: dict[str, Any] = {"changes": changes}
         if settled.cleared_by is not None:
             payload["cleared_by"] = settled.cleared_by
@@ -1288,6 +1354,7 @@ def update_ticket(
         return TicketChange(
             title=new_title,
             description=new_description,
+            priority=priority,
             stage_id=changes.get("stage_id"),
             labels=labels,
             related_ids=related,
@@ -1312,6 +1379,8 @@ def update_ticket(
     if written is None:
         raise _ticket_not_found()
     ticket, events = written
+    if no_changes:
+        return _with_ask(factory, caller, ticket)
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
     factory.ticket_events_written(ticket, events)
     if any(event.kind == "updated" for event in events):
@@ -1326,8 +1395,9 @@ def update_ticket(
             project_id=caller.project.id,
             user_id=None if caller.source_session_id else caller.user_id,
             session_id=caller.source_session_id,
+            author=caller.author_kind,
             subject_id=ticket.id,
-            props={"changes": sorted(changes)},
+            props={"changes": sorted(changes), "outcome": _outcome_change(events)},
         )
     commented = next((event for event in events if event.kind == "comment"), None)
     if commented is not None:
@@ -1336,6 +1406,7 @@ def update_ticket(
             project_id=caller.project.id,
             user_id=None if caller.source_session_id else caller.user_id,
             session_id=caller.source_session_id,
+            author=caller.author_kind,
             subject_id=ticket.id,
             props={"audience": commented.payload["audience"]},
         )
@@ -1345,6 +1416,7 @@ def update_ticket(
             project_id=caller.project.id,
             user_id=None if caller.source_session_id else caller.user_id,
             session_id=caller.source_session_id,
+            author=caller.author_kind,
             subject_id=ticket.id,
             props={"reason": asked.payload["reason"]},
         )
@@ -1368,6 +1440,7 @@ def comment_on_ticket(
     audience: str | None = None,
     final: bool = False,
     outputs: Sequence[Mapping[str, Any]] = (),
+    expected_last_position: int | None = None,
 ) -> dict[str, Any]:
     """Comment on a ticket (Editor), adding any *outputs* it reports; *final* posts its
     final update for the human.
@@ -1380,13 +1453,16 @@ def comment_on_ticket(
     default = _agent_default(factory, caller, audience, final=final, answering=answering)
     text = _text(text, "comment", COMMENT_MAX_CHARS)
     posted = _comment(caller, text, audience or default, final)
+    # A comment may answer an open ask; read before the edit's transaction.
+    creator = creator_controls(factory, caller, needed=True)
 
     def edit(project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
+        _check_position(ticket, expected_last_position)
         if final:
             _require_complete(_stages(project).get(ticket.stage_id))
         settled = _settle(
             caller,
-            _Reads(),
+            _Reads(creator=creator),
             before=ticket.labels,
             after=[dict(label) for label in ticket.labels],
             requested_by=ticket.requested_by,
@@ -1433,6 +1509,7 @@ def comment_on_ticket(
         project_id=caller.project.id,
         user_id=None if caller.source_session_id else caller.user_id,
         session_id=caller.source_session_id,
+        author=caller.author_kind,
         subject_id=ticket.id,
         props={"audience": event.payload["audience"]},
     )
@@ -1753,6 +1830,20 @@ def final_result(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str)
     return {**response, "state": "absent"}
 
 
+def get_ticket_url(
+    factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str
+) -> dict[str, Any]:
+    """Return authorized coordinates; only the connected client can supply a browser base."""
+    require_level(caller, LEVEL_READ)
+    ticket = _found(factory, caller, ticket_id)
+    return {
+        "ticket_url": None,
+        "workspace_id": current_workspace_id(),
+        "project_id": caller.project.id,
+        "number": ticket.number,
+    }
+
+
 def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> dict[str, Any]:
     """A ticket, with its open ask and when it finished (see :func:`completed_at`)."""
     require_level(caller, LEVEL_READ)
@@ -1964,7 +2055,8 @@ def _board_hit(
         if ask is None:
             return None
         if selected.needs == "you" and (
-            not answers(caller, ask)
+            # An approved ask needs no creator answer.
+            not answers(caller, ask, creator=False)
             if ask.reason == APPROVED_LABEL
             else caller.user_id not in ask.responders or caller.user_id == ask.asker
         ):
@@ -2179,6 +2271,7 @@ def list_tickets(
     caller: FactoryCaller,
     *,
     stage_id: str | None = None,
+    order: Literal["newest", "priority"] = "newest",
     owner: OwnerSelection = None,
     kind: str | None = None,
     after: str | None = None,
@@ -2188,6 +2281,10 @@ def list_tickets(
 ) -> dict[str, Any]:
     """One page of the project's tickets, newest first, optionally in one stage and
     either finished since *completed_since* or narrowed by owner or kind.
+
+    With ``order="priority"``, a stage is required and other filters are refused.
+    Levels 1 through 4 precede 0, newest first within each level. Its cursor cannot
+    resume a newest-first listing, or vice versa.
 
     With *completed_since*, only tickets that finished at or after it (see
     :func:`completed_at`), each with its ``completed_at``, still newest filed first. A
@@ -2207,6 +2304,16 @@ def list_tickets(
         ``CONFLICT`` where this database can't compare owner ids exactly.
     """
     require_level(caller, LEVEL_READ)
+    if order not in ("newest", "priority"):
+        raise _invalid("Choose newest or priority order")
+    if order == "priority" and (
+        stage_id is None
+        or owner is not None
+        or kind is not None
+        or needs is not None
+        or completed_since is not None
+    ):
+        raise _invalid("priority order requires stage_id and cannot combine with other filters")
     selected = _board_filter(caller, needs)
     if completed_since is not None:
         if selected.active:
@@ -2241,6 +2348,7 @@ def list_tickets(
     with _store_errors():
         query: dict[str, Any] = {
             "stage_id": stage_id,
+            "order": order,
             "owner": owner,
             "kind": kind,
             "stage_ids": stage_ids,

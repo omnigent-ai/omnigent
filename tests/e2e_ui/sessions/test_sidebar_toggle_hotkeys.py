@@ -106,6 +106,8 @@ def test_sidebar_click_cancels_pending_peek(
 
     conversations = page.locator(_CONVERSATIONS)
     expect(page.get_by_role("complementary", name="Workspace")).to_be_visible(timeout=30_000)
+    # The rail shows before the shell listens for keys; a click waits past that.
+    page.get_by_placeholder(_COMPOSER).click()
 
     page.keyboard.press(_LEFT_CHORD)
     expect(conversations).to_have_attribute("data-collapsed", "true")

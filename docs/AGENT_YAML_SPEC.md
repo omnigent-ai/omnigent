@@ -99,6 +99,20 @@ launch. The older `llm.reasoning_effort` is still accepted as a back-compat alia
 (lifted to `executor.reasoning_effort` at parse time); when both are set,
 `executor.reasoning_effort` takes precedence.
 
+### OpenAI-compatible gateways and cost
+
+`harness: openai-agents` reaches any OpenAI-compatible gateway (LiteLLM,
+OpenRouter, vLLM, …) through `auth: {type: api_key, api_key: …, base_url: …}` or
+a key/gateway provider in `~/.omnigent/config.yaml`. Omnigent prices a turn from
+the cost the gateway reports for each reply — a `usage.cost` annotation on the
+completed response, or an `x-litellm-response-cost` header — before falling back
+to the provider's `pricing:` block or the model catalog, so gateway model aliases
+the catalog does not know still show a Session cost. A LiteLLM gateway reports an
+exact cost for streamed replies only when its
+`litellm_settings.include_cost_in_streaming_usage` is enabled; Omnigent reads
+that annotation on the Responses API path, while chat-completions turns use the
+header when available.
+
 The `cursor` harness (Cursor's `cursor-agent`) is the exception: it talks
 only to Cursor's own backend and has no custom API base-URL, so the Databricks
 gateway / `auth.type: databricks` does not apply. Authenticate it with
@@ -135,6 +149,17 @@ executor:
     type: api_key
     api_key: ${GEMINI_API_KEY}     # or ANTIGRAVITY_API_KEY
 ```
+
+The native `antigravity-native` harness (aliases `agy-native`,
+`native-antigravity`) launches the signed-in `agy` CLI instead and passes a
+session or dispatch `model` straight to `agy --model`, so it accepts any id the
+CLI's `agy models` catalog lists — Gemini as well as the Claude / GPT ids the
+account's separate quota offers. For `sys_session_send` dispatch overrides,
+Omnigent rejects only Databricks-served ids (`system.ai.`, `databricks-` or
+`databricks/` prefixes) for it, and never rewrites an agy id to a Databricks
+spelling, even when a Databricks provider is the default. A Databricks profile
+configured for native agy (`native_gemini: true`) serves only Gemini models,
+under agy's names, not Claude / GPT ids.
 
 ### Codex tool switches
 
@@ -376,6 +401,7 @@ OpenCode credential. See the [OpenCode harness guide](opencode-native.md).
 executor:
   harness: opencode-native     # aliases: opencode, native-opencode
   model: anthropic/<model-id>  # optional; OpenCode's provider/model form
+  variant: max                 # optional; same as a model#max suffix, and wins over one
 ```
 
 ### Goose
@@ -765,10 +791,18 @@ os_env:
 ```
 
 `auto` and an omitted `type` resolve identically. `type: null` and `type: none`
-both explicitly disable the sandbox. For the full set of sandbox options, how
-to share one policy across `sys_os_*` and terminals, and how to set up network
-egress rules, see the `sandbox:` examples below and the sandbox source under
-`omnigent/inner/`.
+both explicitly disable the sandbox. For a Databricks-provider `codex` agent,
+leaving `os_env` or `sandbox` unset still uses the platform sandbox and the
+signer's single model route. An explicit `none` or `null` runs without that
+Omnigent sandbox and connects directly using the configured gateway and
+auth command, or the Databricks profile fallback. The worker can access host
+credentials and network resources available to its user; any outer host sandbox
+still applies. `model_egress` and `executor.config.broker_gateway` require an
+active sandbox and cannot be combined with this direct route.
+
+For the full set of sandbox options, how to share one policy across `sys_os_*`
+and terminals, and how to set up network egress rules, see the `sandbox:`
+examples below and the sandbox source under `omnigent/inner/`.
 
 `sandbox.docker_build` is an experimental boolean request for Linux bwrap
 build support, and defaults to `false`. This release has no build engine:
@@ -1405,7 +1439,7 @@ tool_groups:
   agent_discovery: false  # sys_agent_get / sys_agent_download / sys_agent_list
   journal: false          # sys_journal_read / _write_plan / _write_status / _write_note, sys_workflow_request_input / _save / _load / _list
   projects: false         # sys_project_* / sys_session_update
-  user_inbox: false       # sys_user_inbox_post / sys_user_inbox_list
+  user_inbox: false       # sys_user_inbox_post / sys_user_inbox_list / sys_user_inbox_withdraw
   memory: false           # memory_search / _get / _list / _write / _delete
   files: true             # sys_files_upload / sys_files_list / sys_files_download (off by default)
   spaces: false          # sys_space_* (spaces: describe, create, records, actions, comments, revisions)
@@ -1419,8 +1453,8 @@ rather than silently leaving the group registered. The `journal` group also
 requires the server's `workflows` feature flag, which defaults on. To disable
 workflows for all agents, append `-workflows` to the server's
 `OMNIGENT_FEATURES`. The `user_inbox` group, which
-posts to and reads the session owner's Inbox, requires the server's `user_inbox`
-feature flag, which defaults on; turn it off with `OMNIGENT_FEATURES=-user_inbox`.
+lists the owner's Inbox and can post or withdraw the session's own items, requires
+the server's `user_inbox` flag. It defaults on; turn it off with `OMNIGENT_FEATURES=-user_inbox`.
 The `spaces` group requires the server's `spaces` feature flag, which
 defaults off; enable it with `OMNIGENT_FEATURES=spaces` on the server.
 Disabling `browser` also
