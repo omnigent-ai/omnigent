@@ -231,3 +231,58 @@ def test_existing_link_can_be_edited_then_removed(
         "See the design doc for details.",
         absent="docs.example.com/design",
     )
+
+
+_TRACE = """() => {
+  window.__trace = [];
+  const note = (what) => {
+    const at = window.getSelection();
+    window.__trace.push(`${performance.now().toFixed(1)} ${what} @${at.focusOffset}`);
+  };
+  for (const name of ['collapse', 'extend', 'addRange', 'removeAllRanges', 'setBaseAndExtent']) {
+    const original = Selection.prototype[name];
+    Selection.prototype[name] = function (...args) {
+      const stack = new Error().stack.split('\\\\n').slice(2, 9)
+        .map((line) => line.trim().split(' ').slice(1, 2).join('')).join('<');
+      const result = original.apply(this, args);
+      note(`${name} ${stack}`);
+      return result;
+    };
+  }
+  document.addEventListener('selectionchange', () => note('selectionchange'), true);
+  for (const type of ['mousedown', 'mouseup', 'click', 'keydown', 'keyup', 'focusin'])
+    document.addEventListener(type, (event) => note(`${type} ${event.key || ''}`), true);
+}"""
+
+
+@pytest.mark.parametrize("rate", [1, 4])
+@pytest.mark.parametrize("fresh", [True, False])
+def test_diagnose_end_after_click(
+    request: pytest.FixtureRequest,
+    seeded_link_file_session: tuple[str, str],
+    rate: int,
+    fresh: bool,
+) -> None:
+    """Presses End right after a click, and traces the caret where it didn't stay at the end."""
+    base_url, session_id = seeded_link_file_session
+    page = _open_editor(request, base_url, session_id)
+    page.context.new_cdp_session(page).send("Emulation.setCPUThrottlingRate", {"rate": rate})
+    page.evaluate(_TRACE)
+    lost = []
+    tries = 25 if fresh else 80
+    for attempt in range(tries):
+        if fresh:
+            page.reload()
+            expect(_editor(page)).to_be_visible(timeout=30_000)
+            page.evaluate(_TRACE)
+        page.evaluate("window.__trace.length = 0")
+        _editor(page).get_by_text("Read the rollout guide").click()
+        page.keyboard.press("End")
+        page.wait_for_timeout(250)
+        offset = page.evaluate("window.getSelection().focusOffset")
+        if offset != len("Read the rollout guide before Friday."):
+            lost.append((attempt, offset, page.evaluate("window.__trace")))
+        page.keyboard.press("ControlOrMeta+Home")
+        page.wait_for_timeout(50)
+    lines = [f"{n} @{offset}: " + " | ".join(trace) for n, offset, trace in lost]
+    assert not lost, f"LOST {len(lost)} of {tries}\n" + "\n".join(lines[:4])
