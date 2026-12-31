@@ -869,6 +869,7 @@ async def test_hook_telemetry_failure_does_not_block_status(
     assert requests[0]["type"] == "external_session_status"
     data = requests[0]["data"]
     context = data.pop("failure_context")
+    assert data.pop("report_id").startswith("hook:1:")
     expected = {"status": "failed", "response_id": "resp_synthetic"}
     if failure_phase == "context_assembly":
         expected["failure_detail"] = "Generation failed."

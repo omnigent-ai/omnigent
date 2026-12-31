@@ -55,6 +55,7 @@ def _query_hints(
     expected: set[tuple[str, str]],
     *,
     observed_names: set[str] | None = None,
+    compiled: list[str] | None = None,
 ) -> Any:
     found: set[tuple[str, str]] = set()
     named: set[str] = set()
@@ -68,19 +69,21 @@ def _query_hints(
         ):
             return
         query = context.compiled.statement
-        compiled = str(query.compile(dialect=mysql.dialect()))
-        hints = {(table, index) for table, _alias, index in _HINT.findall(compiled)}
+        sql = str(query.compile(dialect=mysql.dialect()))
+        if compiled is not None:
+            compiled.append(sql)
+        hints = {(table, index) for table, _alias, index in _HINT.findall(sql)}
         found.update(hints)
-        name = _QUERY_NAME.search(compiled)
+        name = _QUERY_NAME.search(sql)
         if name is not None:
             query_name = name[1]
             named.add(query_name)
             budget = _QUERY_LIMITS[query_name]
             if isinstance(query, sa.sql.Select):
                 assert budget is not None and 0 < budget <= 1000
-                assert compiled.startswith(f"SELECT /*+ MAX_EXECUTION_TIME({budget}) */")
+                assert sql.startswith(f"SELECT /*+ MAX_EXECUTION_TIME({budget}) */")
             else:
-                assert budget is None and "MAX_EXECUTION_TIME" not in compiled
+                assert budget is None and "MAX_EXECUTION_TIME" not in sql
             rendered = str(
                 query.compile(dialect=mysql.dialect(), compile_kwargs={"render_postcompile": True})
             )
@@ -595,3 +598,19 @@ def test_sparse_stream_purge_uses_the_stream_led_index(
             assert "Sort" not in plan and "Seq Scan" not in plan, plan
 
     assert_index_seek()
+
+
+def test_delivery_page_scans_carry_both_mysql_hints(
+    store: SqlAlchemyBetaFactoryStore, project: str
+) -> None:
+    def operation() -> None:
+        assert store.recount_delivery_backlog(project).recounted
+        assert store.disconnect_connection_deliveries(project, uuid.uuid4().hex).disconnected
+
+    compiled: list[str] = []
+    _query_hints(store._engine, operation, {("beta_factory_docs", "PRIMARY")}, compiled=compiled)
+    scans = [sql for sql in compiled if "ORDER BY beta_factory_docs.doc_key" in sql]
+    # Recount's scan follows its kind lock; disconnect's follows an unlocked read.
+    assert ["FOR UPDATE" in sql for sql in scans] == [False, True]
+    # MySQL ignores the execution-time hint on a locking read; its 100-row page bounds it.
+    assert all(sql.startswith("SELECT /*+ MAX_EXECUTION_TIME(1000) */") for sql in scans)

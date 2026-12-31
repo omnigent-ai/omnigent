@@ -86,6 +86,7 @@ export type FeatureKey =
   | "session_overview"
   | "side_chat_anchors"
   | "project_kanban"
+  | "default_system_prompt"
   | "vega_lite_charts"
   | "project_repository_creation"
   | "workspace_direct_access"
@@ -133,6 +134,8 @@ export interface ServerInfo {
   factory_project_updates?: boolean;
   /** The per-project updates socket pushes `settings_changed` to an opted-in owner. */
   factory_project_settings_changes?: boolean;
+  /** The server serves project ticket cleanup; absent when the probe didn't say. */
+  factory_ticket_cleanup?: boolean;
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
   sibling_sessions?: boolean;
@@ -151,6 +154,20 @@ export interface ServerInfo {
    */
   single_user: boolean;
   login_url: string | null;
+  /**
+   * Whether the server mounts its built-in user directory (``GET /auth/users``),
+   * which Members reads. False in header mode and for an embedder's own auth
+   * provider, which get no ``/auth`` routes. Unset when the server predates the
+   * field; only an explicit false hides Members (see {@link userDirectoryAvailable}).
+   */
+  user_directory_available?: boolean;
+  /**
+   * Whether an admin can change any setting on the Sharing page. False when the
+   * deployment sets every one of them itself, so the page could only show them.
+   * Unset when the server predates the field; only an explicit false hides
+   * Sharing (see {@link sharingSettingsAvailable}).
+   */
+  sharing_settings_editable?: boolean;
   /**
    * True when accounts mode is on but no admin has been claimed yet —
    * the SPA shows the first-run "Create admin" form instead of login.
@@ -242,6 +259,13 @@ export interface ServerInfo {
    * off. Fails closed to ``false`` — a missing field means an older server.
    */
   comment_sharing_enabled: boolean;
+  /**
+   * Whether a grantee may leave a session shared with them (revoke their own
+   * grant). Off where grants come from outside the server: the row menu greys
+   * an owner-only Delete instead, and the server refuses the revoke. Fails
+   * closed — Leave shows only when the server advertises it.
+   */
+  session_leave_enabled?: boolean;
   /**
    * Installed omnigent server version (same value as ``/api/version``),
    * e.g. ``"0.3.0.dev0"``. Shown in the session info popover's version
@@ -946,6 +970,14 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         accounts_enabled: data.accounts_enabled === true,
         single_user: data.single_user === true,
         login_url: typeof data.login_url === "string" ? data.login_url : null,
+        user_directory_available:
+          typeof data.user_directory_available === "boolean"
+            ? data.user_directory_available
+            : undefined,
+        sharing_settings_editable:
+          typeof data.sharing_settings_editable === "boolean"
+            ? data.sharing_settings_editable
+            : undefined,
         needs_setup: data.needs_setup === true,
         databricks_features: data.databricks_features === true,
         managed_sandboxes_enabled: data.managed_sandboxes_enabled === true,
@@ -954,6 +986,10 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         ticket_activity_push: data.ticket_activity_push === true,
         factory_project_updates: data.factory_project_updates === true,
         factory_project_settings_changes: data.factory_project_settings_changes === true,
+        factory_ticket_cleanup:
+          typeof data.factory_ticket_cleanup === "boolean"
+            ? data.factory_ticket_cleanup
+            : undefined,
         sandbox_provider: typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
         sandbox_providers: Array.isArray(data.sandbox_providers)
           ? data.sandbox_providers.filter((p): p is string => typeof p === "string")
@@ -974,6 +1010,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         public_sharing_enabled: data.public_sharing_enabled !== false,
         public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
         comment_sharing_enabled: data.comment_sharing_enabled === true,
+        session_leave_enabled: data.session_leave_enabled === true,
         server_version: typeof data.server_version === "string" ? data.server_version : null,
         smart_routing_enabled: smartRoutingEnabled,
         smart_routing_sources: parseSmartRoutingSources(
@@ -1125,6 +1162,26 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
  */
 export function getCachedServerInfo(): ServerInfo | null {
   return cachedServerInfo;
+}
+
+/**
+ * Whether Members can load here. Only a server that reports false, because it
+ * mounts no user directory, rules it out. On a server that predates the field,
+ * Members follows the usual admin and single-user rules. While the probe loads
+ * this is true, so a direct /settings/members link keeps Members, but the
+ * Settings nav waits for the answer before it lists Members.
+ */
+export function userDirectoryAvailable(info: ServerInfo | "loading"): boolean {
+  return info === "loading" || info.user_directory_available !== false;
+}
+
+/**
+ * Whether the Sharing page can change anything here. Only an explicit false, from
+ * a server whose deployment sets every sharing setting itself, rules it out; a
+ * server that predates the field doesn't. Returns true while the probe loads.
+ */
+export function sharingSettingsAvailable(info: ServerInfo | "loading"): boolean {
+  return info === "loading" || info.sharing_settings_editable !== false;
 }
 
 /**

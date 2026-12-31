@@ -6,9 +6,11 @@ import asyncio
 import contextlib
 import copy
 import hashlib
+import io
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
@@ -16,7 +18,7 @@ from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequen
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
-from typing import NotRequired, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast, override
 
 import httpx
 
@@ -37,12 +39,16 @@ from omnigent.harnesses.claude_native.bridge import (
     HookReadResult,
     PaneSignals,
     ResumeCostBaseline,
+    TranscriptCostTally,
     TranscriptReadResult,
     _display_text,
+    _JsonlReadResult,
+    _read_complete_jsonl_records,
     _transcript_items_from_entry,
     _transcript_timestamp,
-    compute_transcript_cumulative_cost,
+    contained_transcript_path,
     inject_interrupt,
+    open_transcript,
     read_active_session_id,
     read_bridge_id,
     read_claude_context_state,
@@ -56,9 +62,13 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_items_from_offset,
     read_transcript_items_since_with_position,
     read_transcript_path,
+    sandboxed_transcript_root,
+    stat_transcript,
     stop_hook_feedback_cancels,
+    tally_transcript_cost,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
+    transcript_read_cycle,
     url_component,
     write_active_session_id,
     write_resume_cost_baseline,
@@ -113,6 +123,9 @@ from omnigent.session_event_batch import (
 from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds, wait_out_rate_limits
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
 from omnigent.version import VERSION
+
+if TYPE_CHECKING:
+    from claude_agent_sdk import SessionMessage
 
 _FORWARDER_STATE_FILE = "transcript_forwarder.json"
 _HOOK_STATE_FILE = "hook_forwarder.json"
@@ -177,6 +190,8 @@ _SUBAGENT_INTERRUPT_PREFIX = "[Request interrupted by user"
 # One per Claude Task-tool subagent; appears alongside the matching
 # ``agent-<id>.jsonl`` transcript.
 _SUBAGENT_META_GLOB = "agent-*.meta.json"
+# Ids a sandboxed session may supply for path names: no separators or dot segments.
+_SANDBOXED_PLAIN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 # Claude's built-in sub-agent spawn tool; its tool-use id is the ``toolUseId``
 # stamped into each ``agent-<id>.meta.json``. Reuse the router's canonical set so
 # both the current ``Agent`` name and the still-supported ``Task`` alias match.
@@ -414,7 +429,7 @@ _TRANSCRIPT_NOT_YET_PRESENT = "not_yet_present"
 _TRANSCRIPT_UNUSABLE = "unusable"
 
 
-def _transcript_shape(transcript_path: Path) -> str:
+def _transcript_shape(transcript_path: Path, transcript_root: Path | None = None) -> str:
     """
     Classify a hook-reported transcript path as readable, not yet written, or unusable.
 
@@ -424,7 +439,17 @@ def _transcript_shape(transcript_path: Path) -> str:
         file is absent under a searchable directory; ``"unusable"`` for anything
         else, including unreadable files, directories, a non-directory parent,
         an unsearchable ancestor, and special files.
+    :param transcript_root: A sandboxed session's transcript root. When set, the
+        path is classified by a confined open instead.
     """
+    if transcript_root is not None:
+        try:
+            with open_transcript(transcript_path, transcript_root):
+                return _TRANSCRIPT_FILE
+        except FileNotFoundError:
+            return _TRANSCRIPT_NOT_YET_PRESENT
+        except OSError:
+            return _TRANSCRIPT_UNUSABLE
     try:
         status = os.stat(transcript_path)
     except FileNotFoundError:
@@ -1156,6 +1181,16 @@ class _ForwardDedupeState:
     api_retry_interrupted: bool = False
     api_retry_prompt_cursor: int | None = None
     api_retry_observed_hooks: HookForwardState | None = None
+    # The report id of the latest prompt's API-retry failure: that turn's own Stop or
+    # StopFailure posts under the same id, so the parent takes the turn once.
+    api_retry_report_id: str | None = None
+    # Source ids of the latest turn's output in the latest read, mirrored yet or not. Prompts
+    # and local commands are no turn's output, though they are read after the turn ends.
+    turn_output_sources: frozenset[str] = frozenset()
+    # That output and the report id of the latest turn end whose post failed, as one refused
+    # for want of a dispatch: an item of it dropped later reports under the same id, so the
+    # parent takes the turn once.
+    refused_turn_report: tuple[frozenset[str], str] | None = None
     # Session already logged as moved off this runner, so the notice is not
     # repeated for every item dropped afterwards.
     session_not_bound_logged_for: str | None = None
@@ -1172,16 +1207,20 @@ class _TranscriptCostCacheEntry:
 
     The cost is recomputed only when the file's byte size changes, so the
     forwarder doesn't re-parse an unchanged transcript on every (0.25s)
-    poll. Append-only JSONL makes byte size a sound cache key.
+    poll. Growth prices only the appended records unless the bytes before
+    the tallied offset changed, as a compaction rewrite does.
 
     :param size: File size in bytes when ``cost_usd`` was computed,
         e.g. ``81920``.
     :param cost_usd: Cumulative USD cost computed from the transcript at
         that size, or ``None`` when nothing could be priced.
+    :param tally: Per-response costs priced so far, continued when the
+        transcript grows.
     """
 
     size: int
     cost_usd: float | None
+    tally: TranscriptCostTally | None = None
 
 
 @dataclass
@@ -1696,7 +1735,11 @@ async def forward_claude_transcript_to_session(
                             _read_subagent_forward_state, bridge_dir
                         )
                     subagent_task = None
-                async with _forward_progress_timeout(client, _FORWARD_LOOP_STALL_DEADLINE_S):
+                async with (
+                    contextlib.AsyncExitStack() as read_cycle,
+                    _forward_progress_timeout(client, _FORWARD_LOOP_STALL_DEADLINE_S),
+                ):
+                    read_cycle.enter_context(transcript_read_cycle(bridge_dir))
                     current_session_id = read_active_session_id(bridge_dir) or session_id
                     observer_stderr_offset = await asyncio.to_thread(
                         _log_new_observer_hook_stderr,
@@ -1848,7 +1891,15 @@ async def forward_claude_transcript_to_session(
                     )
                     if (
                         transcript_path is not None
-                        and _transcript_shape(transcript_path) == _TRANSCRIPT_UNUSABLE
+                        and _transcript_shape(
+                            transcript_path,
+                            *(
+                                (root,)
+                                if (root := sandboxed_transcript_root(bridge_dir)) is not None
+                                else ()
+                            ),
+                        )
+                        == _TRANSCRIPT_UNUSABLE
                     ):
                         # Reads of an unusable transcript would raise and restart this
                         # loop, so the poll forwards hook records and the model only; the
@@ -1884,8 +1935,12 @@ async def forward_claude_transcript_to_session(
                             session_id=current_session_id,
                             start_at_offset=start_at_offset,
                         )
+                        transcript_root = sandboxed_transcript_root(bridge_dir)
                         hooks_cutoff_byte_offset, snapshot_end = await asyncio.to_thread(
-                            _poll_snapshot, bridge_dir / _HOOKS_FILE, transcript_path
+                            _poll_snapshot,
+                            bridge_dir / _HOOKS_FILE,
+                            transcript_path,
+                            transcript_root,
                         )
                         if state.byte_offset is not None:
                             # Nothing is forwarded past what the rewind checks looked at; a
@@ -1895,6 +1950,7 @@ async def forward_claude_transcript_to_session(
                                 transcript_path,
                                 cursor=state.byte_offset,
                                 end=snapshot_end,
+                                transcript_root=transcript_root,
                             )
                             if clipped_end < snapshot_end and hook_state is not None:
                                 # A Stop must not outrun the replies left for the next poll.
@@ -1916,6 +1972,7 @@ async def forward_claude_transcript_to_session(
                                 dedupe=dedupe,
                                 agent_name=agent_name,
                                 snapshot_end=snapshot_end,
+                                transcript_root=transcript_root,
                             )
                         if rewind_plan is not None:
                             if state.byte_offset is not None and (
@@ -2413,7 +2470,9 @@ class _SubagentMeta(TypedDict):
     spawnDepth: NotRequired[int]
 
 
-def _read_subagent_meta(meta_path: Path) -> _SubagentMeta | None:
+def _read_subagent_meta(
+    meta_path: Path, transcript_root: Path | None = None
+) -> _SubagentMeta | None:
     """
     Read a Claude sub-agent's ``.meta.json`` file, validating the
     fields the forwarder needs.
@@ -2423,11 +2482,16 @@ def _read_subagent_meta(meta_path: Path) -> _SubagentMeta | None:
     on the next tick.
 
     :param meta_path: Path to ``agent-<id>.meta.json``.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: Validated display and ancestry fields, or ``None`` when the
         file is malformed or has neither a spawn call nor explicit ancestry.
     """
     try:
-        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        if transcript_root is None:
+            raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        else:
+            with open_transcript(meta_path, transcript_root) as handle:
+                raw = json.loads(handle.read().decode("utf-8", errors="replace"))
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
     if not isinstance(raw, dict):
@@ -2766,6 +2830,16 @@ async def _post_external_conversation_items(
             batch_capability.supported = True
 
 
+def _contained_transcript_size(path: Path, transcript_root: Path | None) -> int | None:
+    """Size of a sub-agent transcript, or ``None`` when it's missing or outside its root."""
+    if transcript_root is not None and contained_transcript_path(path, transcript_root) is None:
+        return None
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
 async def _forward_one_subagent(
     *,
     client: httpx.AsyncClient,
@@ -2789,8 +2863,21 @@ async def _forward_one_subagent(
         # The failed head item still owns the source cursor. Avoid reparsing a
         # large child transcript on every poll while its capped backoff runs.
         return
+    transcript_root = sandboxed_transcript_root(bridge_dir)
+    if transcript_root is not None and not _SANDBOXED_PLAIN_ID_RE.fullmatch(entry.subagent_id):
+        return
     jsonl_path = subagents_dir / f"agent-{entry.subagent_id}.jsonl"
-    if not jsonl_path.exists():
+    # A slow or hung filesystem must not stall the runner's event loop.
+    size = await asyncio.to_thread(_contained_transcript_size, jsonl_path, transcript_root)
+    if size is None:
+        return
+    if (
+        size == entry.byte_offset
+        and entry.last_status == ("failed" if entry.delivery_error else "idle")
+        and entry.observed_model == entry.posted_model
+    ):
+        # Everything is forwarded and reported. Entries outlive their child, so
+        # reading each one on every poll adds up over a long session.
         return
     result = await asyncio.to_thread(
         read_transcript_items_from_offset,
@@ -2800,6 +2887,7 @@ async def _forward_one_subagent(
         agent_name=agent_name,
         current_response_id=None,
         include_sidechains=True,
+        transcript_root=transcript_root,
     )
     seen_source_ids = list(entry.seen_source_ids)
     seen = set(seen_source_ids)
@@ -3151,30 +3239,47 @@ def _tool_use_ids_in_transcript(
     transcript_path: Path,
     *,
     include_sidechains: bool,
-) -> set[str] | None:
-    """Return assistant tool-use ids from a Claude transcript.
+    transcript_root: Path | None = None,
+) -> tuple[frozenset[str], _JsonlReadResult] | None:
+    """Return assistant spawn tool-use ids from a Claude transcript's complete records.
 
-    A partial trailing record is ignored because Claude may still be writing it;
-    the next watcher poll reads the completed record.
+    Resumes after this path's spawn-id memo entry for the same sidechain mode,
+    which :func:`_spawn_tool_use_ids_cached` keeps only while the file has grown
+    since that scan; a rewrite caught by the resume check is read from the start.
+    A partial trailing record is left unread because Claude may still be writing
+    it; the next watcher poll reads the completed record.
 
     :param transcript_path: Claude JSONL transcript to inspect.
     :param include_sidechains: Whether records mirrored from child agents
         belong to this transcript owner.
-    :returns: Tool-use ids owned by this transcript, or ``None`` when the file
-        could not be read so the caller retries on the next poll.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
+    :returns: Every spawn tool-use id in the transcript and the read's result,
+        or ``None`` when the file could not be read so the caller retries on
+        the next poll.
     """
+    with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
+        previous = _SPAWN_TOOL_USE_ID_CACHE.get(transcript_path)
+    if previous is not None and previous.include_sidechains != include_sidechains:
+        previous = None
     try:
-        # ``errors="replace"`` tolerates a snapshot that ends mid-multibyte char
-        # while Claude is writing; the mangled tail line fails JSON parse below
-        # and is skipped, and the completed record is read on the next poll.
-        lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        read_result = _read_complete_jsonl_records(
+            transcript_path,
+            byte_offset=previous.byte_offset if previous is not None else 0,
+            start_line=0,
+            resume_check=previous.tail if previous is not None else b"",
+            transcript_root=transcript_root,
+        )
     except OSError:
         return None
+    if read_result.os_error is not None:
+        return None
     tool_use_ids: set[str] = set()
-    for line in lines:
+    for jsonl_record in read_result.records:
+        if jsonl_record.text is None:
+            continue
         try:
-            record = json.loads(line)
-        except (json.JSONDecodeError, TypeError):
+            record = json.loads(jsonl_record.text)
+        except json.JSONDecodeError:
             continue
         if not isinstance(record, dict):
             continue
@@ -3197,17 +3302,25 @@ def _tool_use_ids_in_transcript(
             tool_use_id = block.get("id")
             if isinstance(tool_use_id, str) and tool_use_id:
                 tool_use_ids.add(tool_use_id)
-    return tool_use_ids
+    if previous is not None and not read_result.restarted:
+        return previous.tool_use_ids | tool_use_ids, read_result
+    return frozenset(tool_use_ids), read_result
 
 
 @dataclass(frozen=True)
 class _TranscriptSpawnIdCacheEntry:
-    """Spawn tool-use IDs cached for a transcript's size, mtime and sidechain mode."""
+    """Spawn tool-use IDs cached for a transcript's size, mtime and sidechain mode.
+
+    ``byte_offset`` follows the last complete record scanned, where a grown
+    transcript's next scan resumes while ``tail`` still precedes it.
+    """
 
     size: int
     mtime_ns: int
     include_sidechains: bool
     tool_use_ids: frozenset[str]
+    byte_offset: int = 0
+    tail: bytes = b""
 
 
 # Spawn-id memo keyed by transcript path: an unregistered meta re-runs
@@ -3222,15 +3335,25 @@ def _spawn_tool_use_ids_cached(
     transcript_path: Path,
     *,
     include_sidechains: bool,
+    transcript_root: Path | None = None,
 ) -> frozenset[str]:
     """
     :func:`_tool_use_ids_in_transcript`, rescanning only when the file changed.
 
+    A file that grew with the bytes before the previous scan's end unchanged
+    is scanned from there; any other change rescans it from the start.
+
     :param transcript_path: Claude JSONL transcript to inspect.
     :param include_sidechains: Forwarded to :func:`_tool_use_ids_in_transcript`.
+    :param transcript_root: Forwarded to :func:`_tool_use_ids_in_transcript`.
     :returns: Spawn tool-use ids owned by this transcript; empty when it
         cannot be read.
     """
+    if (
+        transcript_root is not None
+        and contained_transcript_path(transcript_path, transcript_root) is None
+    ):
+        return frozenset()
     try:
         stat = transcript_path.stat()
     except OSError:
@@ -3239,36 +3362,138 @@ def _spawn_tool_use_ids_cached(
         return frozenset()
     with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
         cached = _SPAWN_TOOL_USE_ID_CACHE.pop(transcript_path, None)
-        if (
-            cached is not None
-            and cached.size == stat.st_size
-            and cached.mtime_ns == stat.st_mtime_ns
-            and cached.include_sidechains == include_sidechains
-        ):
-            # Re-insert so the entry is the most recently used.
-            _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = cached
-            return cached.tool_use_ids
+        if cached is not None and cached.include_sidechains == include_sidechains:
+            if cached.size == stat.st_size and cached.mtime_ns == stat.st_mtime_ns:
+                # Re-insert so the entry is the most recently used.
+                _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = cached
+                return cached.tool_use_ids
+            if cached.size < stat.st_size:
+                # Kept so the scan resumes after it.
+                _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = cached
     # Stat before read: a write landing in between is filed under the older
-    # stat, so the next poll sees a changed file and rescans.
-    scanned = _tool_use_ids_in_transcript(transcript_path, include_sidechains=include_sidechains)
+    # stat, so the next poll sees a changed file and scans it.
+    scanned = _tool_use_ids_in_transcript(
+        transcript_path,
+        include_sidechains=include_sidechains,
+        **({"transcript_root": transcript_root} if transcript_root is not None else {}),
+    )
     if scanned is None:
         # A failed read is not an empty transcript; leave it uncached so the
         # next poll retries instead of trusting an empty result.
         return frozenset()
-    tool_use_ids = frozenset(scanned)
+    tool_use_ids, read_result = scanned
     with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
+        _SPAWN_TOOL_USE_ID_CACHE.pop(transcript_path, None)
         _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = _TranscriptSpawnIdCacheEntry(
             size=stat.st_size,
             mtime_ns=stat.st_mtime_ns,
             include_sidechains=include_sidechains,
             tool_use_ids=tool_use_ids,
+            byte_offset=read_result.byte_offset,
+            tail=read_result.tail,
         )
         while len(_SPAWN_TOOL_USE_ID_CACHE) > _SPAWN_TOOL_USE_ID_CACHE_MAX_ENTRIES:
             _SPAWN_TOOL_USE_ID_CACHE.pop(next(iter(_SPAWN_TOOL_USE_ID_CACHE)))
     return tool_use_ids
 
 
-def _subagent_own_spawn_tool_use_id(agent_jsonl_path: Path) -> str | None:
+@dataclass
+class _UnresolvedSubagentMeta:
+    """Failed resolve attempts for one unregistered sub-agent ``.meta.json``.
+
+    ``set_aside_inputs`` holds the resolve inputs seen when the attempt budget
+    ran out; the meta is retried only once they differ.
+    """
+
+    attempts: int = 0
+    set_aside_inputs: tuple[object, ...] | None = None
+
+
+# Resolve attempts keyed by meta path, kept per process like the spawn-id memo.
+_UNRESOLVED_SUBAGENT_METAS: dict[Path, _UnresolvedSubagentMeta] = {}
+_UNRESOLVED_SUBAGENT_METAS_LOCK = threading.Lock()
+_UNRESOLVED_SUBAGENT_METAS_MAX_ENTRIES = 1024
+_SUBAGENT_RESOLVE_ATTEMPTS = 8
+
+
+def _file_change_key(
+    path: Path, transcript_root: Path | None
+) -> tuple[str, int, int] | tuple[str]:
+    """Name, size and mtime of *path*, or just its name when it cannot be stat'd."""
+    try:
+        stat = stat_transcript(path, transcript_root)
+    except OSError:
+        return (path.name,)
+    return (path.name, stat.st_size, stat.st_mtime_ns)
+
+
+def _subagent_resolve_inputs(
+    transcript_path: Path,
+    subagents_dir: Path,
+    meta_paths: list[Path],
+    transcript_root: Path | None,
+) -> dict[Path, tuple[object, ...]]:
+    """Stat the files resolving each meta reads: the meta itself and every transcript."""
+    transcripts = tuple(
+        _file_change_key(path, transcript_root)
+        for path in [transcript_path, *sorted(subagents_dir.glob("agent-*.jsonl"))]
+    )
+    return {
+        meta_path: (_file_change_key(meta_path, transcript_root), transcripts)
+        for meta_path in meta_paths
+    }
+
+
+def _subagent_meta_set_aside(meta_path: Path, inputs: tuple[object, ...]) -> bool:
+    """Whether *meta_path* used up its resolve attempts and nothing it reads has changed."""
+    with _UNRESOLVED_SUBAGENT_METAS_LOCK:
+        entry = _UNRESOLVED_SUBAGENT_METAS.get(meta_path)
+        return entry is not None and entry.set_aside_inputs == inputs
+
+
+def _record_unresolved_subagent_meta(
+    meta_path: Path,
+    inputs: tuple[object, ...],
+    *,
+    parent_session_id: str,
+    reason: str,
+) -> None:
+    """Count a failed resolve attempt, setting the meta aside with one WARNING at the budget."""
+    with _UNRESOLVED_SUBAGENT_METAS_LOCK:
+        entry = _UNRESOLVED_SUBAGENT_METAS.pop(meta_path, None) or _UnresolvedSubagentMeta()
+        entry.attempts += 1
+        if entry.attempts >= _SUBAGENT_RESOLVE_ATTEMPTS:
+            entry.set_aside_inputs = inputs
+        _UNRESOLVED_SUBAGENT_METAS[meta_path] = entry
+        while len(_UNRESOLVED_SUBAGENT_METAS) > _UNRESOLVED_SUBAGENT_METAS_MAX_ENTRIES:
+            _UNRESOLVED_SUBAGENT_METAS.pop(next(iter(_UNRESOLVED_SUBAGENT_METAS)))
+    if entry.attempts == _SUBAGENT_RESOLVE_ATTEMPTS:
+        subagent_id = _subagent_id_from_meta_path(meta_path)
+        _logger.warning(
+            "Setting aside claude-native sub-agent that did not resolve in %s polls; "
+            "it is retried when its meta or a transcript changes; parent_session=%s "
+            "subagent_id=%s reason=%s",
+            entry.attempts,
+            parent_session_id,
+            subagent_id,
+            reason,
+            extra={
+                "session_id": parent_session_id,
+                "event_name": "claude_subagent_set_aside",
+                "attributes": {"subagent_id": subagent_id, "reason": reason},
+            },
+        )
+
+
+def _forget_unresolved_subagent_meta(meta_path: Path) -> None:
+    """Drop the resolve attempts of a meta that resolved."""
+    with _UNRESOLVED_SUBAGENT_METAS_LOCK:
+        _UNRESOLVED_SUBAGENT_METAS.pop(meta_path, None)
+
+
+def _subagent_own_spawn_tool_use_id(
+    agent_jsonl_path: Path, transcript_root: Path | None = None
+) -> str | None:
     """Return the spawn tool-use id that created the sub-agent owning
     *agent_jsonl_path*, read from its sibling ``agent-<id>.meta.json``.
 
@@ -3279,21 +3504,21 @@ def _subagent_own_spawn_tool_use_id(agent_jsonl_path: Path) -> str | None:
     meta_path = agent_jsonl_path.with_name(
         agent_jsonl_path.name.removesuffix(".jsonl") + ".meta.json"
     )
-    meta = _read_subagent_meta(meta_path)
+    meta = _read_subagent_meta(meta_path, transcript_root)
     return meta.get("toolUseId") if meta is not None else None
 
 
 def _subagent_parents_by_tool_use(
     transcript_path: Path,
     subagents_dir: Path,
+    transcript_root: Path | None = None,
 ) -> dict[str, str | None]:
     """Correlate Claude spawn tool ids to their immediate transcript owner.
 
-    Scans the root transcript and every ``agent-*.jsonl``, re-reading a file
-    only when its size or mtime changed since the previous scan. The caller
-    only invokes this while unregistered meta files exist; an orphan meta whose
-    spawn record never lands therefore costs one ``stat`` per transcript per
-    poll rather than a full re-parse of every file.
+    Scans the root transcript and every ``agent-*.jsonl``, reading a file
+    only when its size or mtime changed since the previous scan, and a grown
+    file only from where that scan stopped. The caller only invokes this while
+    an unregistered meta is due for a resolve attempt.
     """
     owners: dict[str, str | None] = {}
     ambiguous: set[str] = set()
@@ -3301,6 +3526,8 @@ def _subagent_parents_by_tool_use(
     transcript_owners.extend(
         (path, _subagent_id_from_meta_path(path))
         for path in sorted(subagents_dir.glob("agent-*.jsonl"))
+        if transcript_root is None
+        or _SANDBOXED_PLAIN_ID_RE.fullmatch(_subagent_id_from_meta_path(path))
     )
     for path, owner_id in transcript_owners:
         # A ``fork`` sub-agent starts from a copy of the parent conversation,
@@ -3312,11 +3539,14 @@ def _subagent_parents_by_tool_use(
         # is never its own parent, so skip only its own spawn id; ids it
         # genuinely issued for its children still count.
         own_spawn_tool_use_id = (
-            _subagent_own_spawn_tool_use_id(path) if owner_id is not None else None
+            _subagent_own_spawn_tool_use_id(path, transcript_root)
+            if owner_id is not None
+            else None
         )
         for tool_use_id in _spawn_tool_use_ids_cached(
             path,
             include_sidechains=owner_id is not None,
+            **({"transcript_root": transcript_root} if transcript_root is not None else {}),
         ):
             if tool_use_id == own_spawn_tool_use_id:
                 continue
@@ -3378,6 +3608,12 @@ async def _forward_available_subagents(
         existing sub-agents' cursors advanced.
     """
     subagents_dir = _subagents_dir_for_transcript(transcript_path)
+    transcript_root = sandboxed_transcript_root(bridge_dir)
+    if transcript_root is not None and (
+        subagents_dir.is_symlink()
+        or contained_transcript_path(subagents_dir, transcript_root) is None
+    ):
+        return state
     if not subagents_dir.is_dir():
         return state
     if batch_capability is None:
@@ -3389,6 +3625,12 @@ async def _forward_available_subagents(
     # ``glob`` is sync; offload to a thread so we don't stat the
     # filesystem on the event loop.
     meta_paths = await asyncio.to_thread(lambda: sorted(subagents_dir.glob(_SUBAGENT_META_GLOB)))
+    if transcript_root is not None:
+        meta_paths = [
+            path
+            for path in meta_paths
+            if _SANDBOXED_PLAIN_ID_RE.fullmatch(_subagent_id_from_meta_path(path))
+        ]
     updated = state
     candidate_meta_paths = [
         path
@@ -3396,19 +3638,50 @@ async def _forward_available_subagents(
         if (sid := _subagent_id_from_meta_path(path)) not in updated.subagents
         and start_retry_tracker.retry_delay_s(f"subagent_start:{sid}") is None
     ]
+    # Stat before reading, so a write landing during this pass makes the next one retry.
+    resolve_inputs = (
+        await asyncio.to_thread(
+            _subagent_resolve_inputs,
+            transcript_path,
+            subagents_dir,
+            candidate_meta_paths,
+            transcript_root,
+        )
+        if candidate_meta_paths
+        else {}
+    )
+    registered_count = len(updated.subagents)
+    candidate_meta_paths = [
+        path
+        for path in candidate_meta_paths
+        if not _subagent_meta_set_aside(path, (*resolve_inputs[path], registered_count))
+    ]
+
+    def record_unresolved(meta_path: Path, reason: str) -> None:
+        _record_unresolved_subagent_meta(
+            meta_path,
+            (*resolve_inputs[meta_path], registered_count),
+            parent_session_id=parent_session_id,
+            reason=reason,
+        )
+
     parents_by_tool_use = (
         await asyncio.to_thread(
             _subagent_parents_by_tool_use,
             transcript_path,
             subagents_dir,
+            *((transcript_root,) if transcript_root is not None else ()),
         )
         if candidate_meta_paths
         else {}
     )
     pending: list[tuple[Path, _SubagentMeta, str | None]] = []
     for meta_path in candidate_meta_paths:
-        meta = await asyncio.to_thread(_read_subagent_meta, meta_path)
+        meta = await asyncio.to_thread(
+            _read_subagent_meta, meta_path, *((transcript_root,) if transcript_root else ())
+        )
         if meta is None:
+            record_unresolved(meta_path, "unreadable_meta")
             continue
         tool_use_id = meta.get("toolUseId")
         if "parentAgentId" in meta:
@@ -3429,6 +3702,7 @@ async def _forward_available_subagents(
                 _subagent_id_from_meta_path(meta_path),
                 tool_use_id,
             )
+            record_unresolved(meta_path, "spawn_not_found")
             continue
         pending.append((meta_path, meta, parent_subagent_id))
 
@@ -3592,8 +3866,15 @@ async def _forward_available_subagents(
                     parent_session_id,
                     [_subagent_id_from_meta_path(path) for path, _, _ in deferred],
                 )
+            for meta_path, _, parent_subagent_id in deferred:
+                # A parent awaiting its own start retry is still progressing.
+                if not start_retry_tracker.has_retry_state(f"subagent_start:{parent_subagent_id}"):
+                    record_unresolved(meta_path, "parent_not_registered")
             break
         pending = deferred
+    for meta_path in candidate_meta_paths:
+        if _subagent_id_from_meta_path(meta_path) in updated.subagents:
+            _forget_unresolved_subagent_meta(meta_path)
 
     checkpoint = _SubagentStateCheckpoint(bridge_dir, updated)
     semaphore = asyncio.Semaphore(_SUBAGENT_FORWARD_CONCURRENCY)
@@ -3761,38 +4042,48 @@ def _transcript_cost_size_cached(
     *,
     include_sidechains: bool,
     cache: dict[Path, _TranscriptCostCacheEntry],
+    transcript_root: Path | None = None,
 ) -> float | None:
     """
     Cumulative transcript cost, recomputed only when the file grows.
 
-    Wraps :func:`compute_transcript_cumulative_cost` with a per-process
-    size-keyed cache so an unchanged transcript isn't re-parsed every
-    poll. On a forwarder restart the cache starts empty and the first
-    call recomputes from the full file, so the estimate is correct across
-    restarts (unlike an in-memory running sum, which would lose the
-    pre-restart portion).
+    Wraps :func:`tally_transcript_cost` with a per-process size-keyed
+    cache so an unchanged transcript isn't re-parsed every poll, and a
+    grown one prices only its appended records unless it was rewritten.
+    On a forwarder restart the cache starts empty and the first call
+    prices the full file, so the estimate is correct across restarts.
 
     :param transcript_path: Transcript JSONL path.
     :param include_sidechains: Forwarded to
-        :func:`compute_transcript_cumulative_cost` — ``False`` for a
+        :func:`tally_transcript_cost` — ``False`` for a
         parent transcript (sub-agent records are sidechains counted
         elsewhere), ``True`` for a sub-agent's own transcript.
     :param cache: Per-session cache mapping transcript path to its last
         computed :class:`_TranscriptCostCacheEntry`. Mutated in place.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: Cumulative USD cost, or ``None`` when nothing is priceable
         (missing file included).
     """
+    if (
+        transcript_root is not None
+        and contained_transcript_path(transcript_path, transcript_root) is None
+    ):
+        return None
     try:
-        size = transcript_path.stat().st_size
+        size = stat_transcript(transcript_path, transcript_root).st_size
     except OSError:
         return None
     cached = cache.get(transcript_path)
     if cached is not None and cached.size == size:
         return cached.cost_usd
-    cost = compute_transcript_cumulative_cost(
-        transcript_path, include_sidechains=include_sidechains
+    tally = tally_transcript_cost(
+        transcript_path,
+        include_sidechains=include_sidechains,
+        tally=cached.tally if cached is not None and size > cached.size else None,
+        **({"transcript_root": transcript_root} if transcript_root is not None else {}),
     )
-    cache[transcript_path] = _TranscriptCostCacheEntry(size=size, cost_usd=cost)
+    cost = tally.cost_usd
+    cache[transcript_path] = _TranscriptCostCacheEntry(size=size, cost_usd=cost, tally=tally)
     return cost
 
 
@@ -3800,6 +4091,7 @@ def _subagent_cost_estimates(
     parent_transcript_path: Path,
     active_subagents: list[SubagentEntry],
     cost_cache: dict[Path, _TranscriptCostCacheEntry],
+    transcript_root: Path | None = None,
 ) -> dict[str, float]:
     """
     Price each tracked sub-agent's own transcript, keyed by child conversation.
@@ -3810,16 +4102,20 @@ def _subagent_cost_estimates(
         ``subagents/`` directory holds ``agent-<id>.jsonl`` files.
     :param active_subagents: Sub-agents with a minted child conversation.
     :param cost_cache: Size-keyed transcript cost cache, mutated in place.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: ``{child_conversation_id: usd}`` for priceable transcripts, e.g.
         ``{"conv_child": 0.55}``.
     """
     subagents_dir = _subagents_dir_for_transcript(parent_transcript_path)
     costs: dict[str, float] = {}
     for entry in active_subagents:
+        if transcript_root is not None and not _SANDBOXED_PLAIN_ID_RE.fullmatch(entry.subagent_id):
+            continue
         cost = _transcript_cost_size_cached(
             subagents_dir / f"agent-{entry.subagent_id}.jsonl",
             include_sidechains=True,
             cache=cost_cache,
+            transcript_root=transcript_root,
         )
         if cost is not None and entry.child_conversation_id:
             costs[entry.child_conversation_id] = cost
@@ -3832,6 +4128,7 @@ def _session_cost_estimate(
     subagent_costs: Mapping[str, float],
     status_cost: float | None,
     cost_cache: dict[Path, _TranscriptCostCacheEntry],
+    transcript_root: Path | None = None,
 ) -> float | None:
     """
     Compute ``max(S, C)`` for the parent session's POLICY/budget cost.
@@ -3855,11 +4152,15 @@ def _session_cost_estimate(
         not captured yet.
     :param cost_cache: Per-session size-keyed transcript cost cache,
         mutated in place.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: ``max(S, C)`` in USD, or ``None`` when neither source
         yields a priceable cost.
     """
     estimate: float | None = _transcript_cost_size_cached(
-        parent_transcript_path, include_sidechains=False, cache=cost_cache
+        parent_transcript_path,
+        include_sidechains=False,
+        cache=cost_cache,
+        transcript_root=transcript_root,
     )
     if subagent_costs:
         # Seed the accumulator from the parent cost, or 0.0 when the parent
@@ -3966,12 +4267,16 @@ async def _forward_session_cost(
 
         def estimate() -> tuple[dict[str, float], float | None]:
             # One pricing pass feeds both the policy estimate and the display estimates.
-            costs = _subagent_cost_estimates(parent_transcript_path, active_subagents, cost_cache)
+            transcript_root = sandboxed_transcript_root(bridge_dir)
+            costs = _subagent_cost_estimates(
+                parent_transcript_path, active_subagents, cost_cache, transcript_root
+            )
             return costs, _session_cost_estimate(
                 parent_transcript_path=parent_transcript_path,
                 subagent_costs=costs,
                 status_cost=status_cost,
                 cost_cache=cost_cache,
+                transcript_root=transcript_root,
             )
 
         subagent_costs, policy_cost = await asyncio.to_thread(estimate)
@@ -4281,12 +4586,15 @@ async def _seed_fork_transcript_forward_state(
         reset_transcript_forward_state(bridge_dir, reset_hooks=False)
         return
     reset_transcript_forward_state(bridge_dir, reset_hooks=False)
-    byte_offset = await asyncio.to_thread(_transcript_end_offset, transcript_path)
+    transcript_root = sandboxed_transcript_root(bridge_dir)
+    byte_offset = await asyncio.to_thread(_transcript_end_offset, transcript_path, transcript_root)
     state = TranscriptForwardState(
         transcript_path=transcript_path,
         line_cursor=0,
         byte_offset=byte_offset,
-        cursor_fingerprint=_jsonl_cursor_fingerprint(transcript_path, byte_offset),
+        cursor_fingerprint=_jsonl_cursor_fingerprint(
+            transcript_path, byte_offset, transcript_root=transcript_root
+        ),
     )
     await _write_forward_state_async(bridge_dir, state)
 
@@ -4406,7 +4714,11 @@ async def _maybe_rotate_session_on_fork(
         avoid a re-rotation loop).
     """
     result = await asyncio.to_thread(_read_hook_events_for_state, bridge_dir, state)
-    fork_record = next((record for record in result.records if _is_fork_hook_record(record)), None)
+    transcript_root = sandboxed_transcript_root(bridge_dir)
+    fork_record = next(
+        (record for record in result.records if _is_fork_hook_record(record, transcript_root)),
+        None,
+    )
     if fork_record is None:
         return None
 
@@ -4714,6 +5026,7 @@ async def _plan_session_rewind(
     dedupe: _ForwardDedupeState,
     agent_name: str,
     snapshot_end: int,
+    transcript_root: Path | None = None,
 ) -> _RewindPlan | None:
     """
     Decide from one transcript snapshot whether Claude's own ``/rewind`` rewound it.
@@ -4726,6 +5039,7 @@ async def _plan_session_rewind(
     :param dedupe: Per-session state holding the last rewind acted on.
     :param agent_name: Agent/model name the transcript parser stamps on items.
     :param snapshot_end: Byte offset after the last complete record this poll uses.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: The plan, or ``None`` when nothing rewound.
     """
     if state.byte_offset is None:
@@ -4741,6 +5055,7 @@ async def _plan_session_rewind(
         end=snapshot_end,
         agent_name=agent_name,
         mark=mark,
+        transcript_root=transcript_root,
     )
     if branched is None:
         return None
@@ -5343,7 +5658,7 @@ def _log_transcript_failure(session_id: str, item: ClaudeTranscriptItem) -> None
         _logger.debug("Claude transcript failure telemetry failed: %s", type(exc).__name__)
 
 
-def _is_fork_hook_record(record: ClaudeHookRecord) -> bool:
+def _is_fork_hook_record(record: ClaudeHookRecord, transcript_root: Path | None = None) -> bool:
     """
     Return whether a hook record represents Claude ``/fork``.
 
@@ -5354,6 +5669,7 @@ def _is_fork_hook_record(record: ClaudeHookRecord) -> bool:
     completed the Omnigent fork.
 
     :param record: Claude hook record read from hooks.jsonl.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: ``True`` when the active Omnigent session should be forked.
     """
     if record.fork_detected or record.fork_rotated_to:
@@ -5372,11 +5688,13 @@ def _is_fork_hook_record(record: ClaudeHookRecord) -> bool:
         record.transcript_path,
         claude_session_id=record.claude_session_id,
         source_claude_session_id=record.previous_claude_session_id,
+        transcript_root=transcript_root,
     ) or transcript_has_recent_local_command(
         record.transcript_path,
         claude_session_id=record.claude_session_id,
         recorded_at=record.recorded_at,
         command_names=_FORK_COMMAND_NAMES,
+        transcript_root=transcript_root,
     )
 
 
@@ -5737,6 +6055,7 @@ async def _forward_available_status_events(
                 record, parent_claude_session_ids=parent_claude_session_ids
             ):
                 dedupe.prompt_submit_cursor = record.event_cursor
+                dedupe.api_retry_report_id = None
                 with contextlib.suppress(Exception):
                     # This proves Claude saw a submit; later hooks can still block the turn.
                     _logger.info(
@@ -6102,14 +6421,22 @@ async def _forward_available_status_events(
                 dedupe.input_boundaries.candidate,
                 str(record.transcript_path),
                 record.completion_anchor,
+                sandboxed_transcript_root(bridge_dir),
             )
             observe(session_id, "claude_boundary", boundary)
+        # A failed post re-reads this hook record, so its retries share this id; a
+        # turn whose API-retry failure was posted first ends as that report again.
+        report_id = (
+            dedupe.api_retry_report_id
+            or f"hook:{record.event_cursor}:{record.byte_offset}:{record.recorded_at}"
+        )
         try:
             await post_external_session_status(
                 client,
                 session_id=session_id,
                 status=status,
                 response_id=status_response_id,
+                report_id=report_id,
                 # The ``Stop`` hook fires exactly once per finished turn and
                 # never on an interrupt, so its ``idle`` edge is a confirmed
                 # turn completion, unlike quiescence-derived idles.
@@ -6137,6 +6464,12 @@ async def _forward_available_status_events(
                 output=record.completion_output if status == "idle" else None,
             )
         except httpx.HTTPError as exc:
+            turn = dedupe.turn_output_sources
+            refused = dedupe.refused_turn_report
+            # Any failure: a refusal whose answer is lost still left its record on the runner.
+            if turn and (refused is None or refused[1] != report_id):
+                # Its retries come after later reads: keep the turn it ended.
+                dedupe.refused_turn_report = (turn, report_id)
             # A hook status is retried until it lands: it has no dead letter to keep it in.
             decision = retry_tracker.record_failure(
                 retry_key, exc, session_id=session_id, give_up_after_budget=False
@@ -6245,6 +6578,7 @@ async def _ensure_state_for_transcript(
         validated = _validated_transcript_state(
             state,
             session_id=session_id,
+            transcript_root=sandboxed_transcript_root(bridge_dir),
         )
         if validated != state:
             await _write_forward_state_async(bridge_dir, validated)
@@ -6254,6 +6588,7 @@ async def _ensure_state_for_transcript(
         validated = _validated_transcript_state(
             disk_state,
             session_id=session_id,
+            transcript_root=sandboxed_transcript_root(bridge_dir),
         )
         if validated != disk_state:
             await _write_forward_state_async(bridge_dir, validated)
@@ -6268,7 +6603,10 @@ async def _ensure_state_for_transcript(
             continue
         try:
             fingerprint = _jsonl_cursor_fingerprint(
-                transcript_path, cursor.byte_offset, missing_ok=False
+                transcript_path,
+                cursor.byte_offset,
+                missing_ok=False,
+                transcript_root=sandboxed_transcript_root(bridge_dir),
             )
         except FileNotFoundError:
             # Keep the relocation proof while the advertised path is unavailable.
@@ -6289,17 +6627,23 @@ async def _ensure_state_for_transcript(
         # wrote in that window (the user's prompt included) then sits *behind*
         # the seeded cursor and is skipped for the session's lifetime: visible
         # in the TUI pane, absent from the Omnigent DB, with no error anywhere.
-        end_offset = await asyncio.to_thread(_transcript_end_offset, transcript_path)
+        end_offset = await asyncio.to_thread(
+            _transcript_end_offset, transcript_path, sandboxed_transcript_root(bridge_dir)
+        )
         byte_offset = min(start_at_offset, end_offset)
     elif start_at_end:
         # Reattach: nothing was synthesized, so the whole existing transcript
         # is content Omnigent already holds and a live end-offset is correct.
-        byte_offset = await asyncio.to_thread(_transcript_end_offset, transcript_path)
+        byte_offset = await asyncio.to_thread(
+            _transcript_end_offset, transcript_path, sandboxed_transcript_root(bridge_dir)
+        )
     state = TranscriptForwardState(
         transcript_path=transcript_path,
         line_cursor=0,
         byte_offset=byte_offset,
-        cursor_fingerprint=_jsonl_cursor_fingerprint(transcript_path, byte_offset),
+        cursor_fingerprint=_jsonl_cursor_fingerprint(
+            transcript_path, byte_offset, transcript_root=sandboxed_transcript_root(bridge_dir)
+        ),
     )
     await _write_forward_state_async(bridge_dir, state)
     return state
@@ -6347,6 +6691,7 @@ def _promote_pending_settle(
     *,
     transcript_path: Path,
     byte_offset: int,
+    transcript_root: Path | None = None,
 ) -> bool:
     """
     Activate a pending turn settle once the transcript is quiescent.
@@ -6362,6 +6707,8 @@ def _promote_pending_settle(
     :param items: Transcript items read this poll (may be empty).
     :param transcript_path: Transcript file that supplied the batch.
     :param byte_offset: Offset after the last complete record read.
+    :param transcript_root: A sandboxed session's transcript root; a refused file
+        isn't quiescent.
     :returns: ``True`` when the pending settle was activated.
     """
     pending = dedupe.pending_settled_response_id
@@ -6370,9 +6717,13 @@ def _promote_pending_settle(
     if any(item.response_id == pending for item in items):
         return False
     try:
-        if transcript_path.stat().st_size != byte_offset:
+        if stat_transcript(transcript_path, transcript_root).st_size != byte_offset:
             return False
     except FileNotFoundError:
+        return False
+    except OSError:
+        if transcript_root is None:
+            raise
         return False
     dedupe.settled_response_id = pending
     dedupe.settled_at = dedupe.pending_settled_at
@@ -6652,6 +7003,7 @@ async def _forward_available_items(
     ):
         dedupe.pending_settled_response_id = state.pending_settled_response_id
         dedupe.pending_settled_at = state.pending_settled_at
+    transcript_root = sandboxed_transcript_root(bridge_dir)
     result = await asyncio.to_thread(
         _read_transcript_items_for_state,
         replace(state, settled_at=dedupe.settled_at),
@@ -6660,6 +7012,7 @@ async def _forward_available_items(
         dedupe.pending_settled_response_id,
         dedupe.pending_settled_at,
         end_offset,
+        *((transcript_root,) if transcript_root is not None else ()),
     )
     items = result.items
     if not items:
@@ -6675,6 +7028,7 @@ async def _forward_available_items(
                 items,
                 transcript_path=state.transcript_path,
                 byte_offset=result.byte_offset,
+                transcript_root=transcript_root,
             )
             if (
                 promoted
@@ -6685,6 +7039,18 @@ async def _forward_available_items(
                 await _write_forward_state_async(bridge_dir, state)
             return state
     current_response_id = result.current_response_id
+    turn_output = [
+        item
+        for item in items
+        if item.item_type not in ("slash_command", "terminal_command")
+        and not (item.item_type == "message" and item.data.get("role") == "user")
+    ]
+    if turn_output:
+        # By source: a later read can give an unmirrored item a later group's response id.
+        latest = turn_output[-1].response_id
+        dedupe.turn_output_sources = frozenset(
+            item.source_id for item in turn_output if item.response_id == latest
+        )
     seen_source_ids = list(state.seen_source_ids)
     seen = set(seen_source_ids)
     # This function publishes no session status. Claude's own
@@ -6919,6 +7285,7 @@ async def _forward_available_items(
                 session_id=session_id,
                 item=item,
                 input_boundaries=dedupe.input_boundaries,
+                transcript_root=transcript_root,
             )
         except httpx.HTTPError as exc:
             decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
@@ -6963,6 +7330,7 @@ async def _forward_available_items(
                         dedupe, session_id=session_id, source_id=item.source_id
                     )
                 else:
+                    refused = dedupe.refused_turn_report
                     await _post_forwarder_failed_status(
                         client,
                         session_id=session_id,
@@ -6974,6 +7342,10 @@ async def _forward_available_items(
                         source_id=retry_key,
                         http_error=exc,
                         response_id=current_response_id,
+                        # An item of a turn whose end was refused reports as that turn's end.
+                        report_id=refused[1]
+                        if refused is not None and item.source_id in refused[0]
+                        else None,
                     )
                 seen.add(item.source_id)
                 seen_source_ids.append(item.source_id)
@@ -7035,7 +7407,7 @@ async def _forward_available_items(
         return updated
     # Everything read was posted. Pacing continues while the session wrote more meanwhile.
     if retry_tracker.draining and (
-        _transcript_end_offset(state.transcript_path) <= result.byte_offset
+        _transcript_end_offset(state.transcript_path, transcript_root) <= result.byte_offset
     ):
         retry_tracker.draining = False
     feedback_at = result.stop_hook_feedback_at
@@ -7079,8 +7451,11 @@ async def _forward_available_items(
         items,
         transcript_path=state.transcript_path,
         byte_offset=result.byte_offset,
+        transcript_root=transcript_root,
     )
-    fingerprint = _jsonl_cursor_fingerprint(state.transcript_path, result.byte_offset)
+    fingerprint = _jsonl_cursor_fingerprint(
+        state.transcript_path, result.byte_offset, transcript_root=transcript_root
+    )
     # A worktree move can race the read or POSTs. Keep the last valid cursor
     # if the advanced one cannot be fingerprinted; seen IDs deduplicate replay.
     cursor = (
@@ -7327,6 +7702,7 @@ def _read_transcript_items_for_state(
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
     end_offset: int | None = None,
+    transcript_root: Path | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items using the best cursor available in ``state``.
@@ -7340,6 +7716,7 @@ def _read_transcript_items_for_state(
     :param pending_settled_at: Timestamp of the pending Stop edge.
     :param end_offset: Byte offset the read stops at, so the items match the
         snapshot a caller already inspected. ``None`` reads to the end.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: Transcript items and updated cursors. States without a
         byte offset are migrated by one line-cursor compatibility scan.
     """
@@ -7353,6 +7730,7 @@ def _read_transcript_items_for_state(
             pending_settled_response_id=pending_settled_response_id,
             pending_settled_at=pending_settled_at,
             settled_at=state.settled_at,
+            transcript_root=transcript_root,
         )
     return read_transcript_items_from_offset(
         state.transcript_path,
@@ -7365,6 +7743,7 @@ def _read_transcript_items_for_state(
         pending_settled_at=pending_settled_at,
         settled_at=state.settled_at,
         byte_limit=None if end_offset is None else max(0, end_offset - state.byte_offset),
+        transcript_root=transcript_root,
     )
 
 
@@ -7372,6 +7751,7 @@ def _validated_transcript_state(
     state: TranscriptForwardState,
     *,
     session_id: str,
+    transcript_root: Path | None = None,
 ) -> TranscriptForwardState:
     """
     Reset a transcript cursor if its byte-offset fingerprint is stale.
@@ -7379,6 +7759,7 @@ def _validated_transcript_state(
     :param state: Transcript cursor loaded from memory or disk.
     :param session_id: Omnigent session/conversation id, e.g.
         ``"conv_abc123"``. Used for diagnostics.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: ``state`` unchanged when its byte cursor still matches
         the file; ``state`` with an adopted fingerprint (no reset)
         when the cursor is at byte 0 / line 0 and the file just
@@ -7388,7 +7769,9 @@ def _validated_transcript_state(
     """
     if state.byte_offset is None:
         return state
-    current_fingerprint = _jsonl_cursor_fingerprint(state.transcript_path, state.byte_offset)
+    current_fingerprint = _jsonl_cursor_fingerprint(
+        state.transcript_path, state.byte_offset, transcript_root=transcript_root
+    )
     if current_fingerprint is None:
         if not state.transcript_path.exists():
             return state
@@ -7426,12 +7809,14 @@ def _validated_transcript_state(
             state.byte_offset,
             extra={"session_id": session_id},
         )
-    end_offset = _transcript_end_offset(state.transcript_path)
+    end_offset = _transcript_end_offset(state.transcript_path, transcript_root)
     return TranscriptForwardState(
         transcript_path=state.transcript_path,
         line_cursor=0,
         byte_offset=end_offset,
-        cursor_fingerprint=_jsonl_cursor_fingerprint(state.transcript_path, end_offset),
+        cursor_fingerprint=_jsonl_cursor_fingerprint(
+            state.transcript_path, end_offset, transcript_root=transcript_root
+        ),
         seen_source_ids=state.seen_source_ids,
     )
 
@@ -7442,6 +7827,7 @@ async def _post_external_conversation_item(
     session_id: str,
     item: ClaudeTranscriptItem,
     input_boundaries: ClaudeInputBoundaries | None = None,
+    transcript_root: Path | None = None,
 ) -> None:
     """
     Post one mirrored transcript item to the Sessions API.
@@ -7449,6 +7835,8 @@ async def _post_external_conversation_item(
     :param client: Omnigent HTTP client.
     :param session_id: Omnigent session/conversation id.
     :param item: Transcript-derived conversation item.
+    :param transcript_root: The session's trusted transcript root when sandboxed; the
+        boundary reads confine to it, ``None`` when unsandboxed.
     :returns: None.
     :raises httpx.HTTPError: If the Omnigent request fails or is rejected.
     """
@@ -7466,7 +7854,10 @@ async def _post_external_conversation_item(
         and item.data.get("role") == "user"
     ):
         receipt = await asyncio.to_thread(
-            input_boundaries.receipt, item.transcript_path, item.transcript_offset
+            input_boundaries.receipt,
+            item.transcript_path,
+            item.transcript_offset,
+            transcript_root,
         )
         observe(session_id, "claude_receipt", {**receipt, "source_id": item.source_id})
     # The server caps output after body validation; cap the mirror before upload
@@ -7519,7 +7910,10 @@ async def _post_external_conversation_item(
         and item.transcript_offset is not None
     ):
         await asyncio.to_thread(
-            input_boundaries.acknowledge, item.transcript_path, item.transcript_offset
+            input_boundaries.acknowledge,
+            item.transcript_path,
+            item.transcript_offset,
+            transcript_root,
         )
 
 
@@ -7968,6 +8362,10 @@ async def _stop_rejected_api_retry(
             f"rejected request (attempt {retry.attempt} of {retry.max_retries}).",
             is_api_error=True,
         )
+        failure_id = native_failure_id(
+            "claude_api_retry", session_id, dedupe.api_retry_prompt_cursor, response_id
+        )
+        dedupe.api_retry_report_id = failure_id
         try:
             await post_external_session_status(
                 client,
@@ -7975,10 +8373,10 @@ async def _stop_rejected_api_retry(
                 status="failed",
                 response_id=response_id,
                 failure_detail=detail,
+                # Until it lands, this report is posted again on each poll, with this id.
+                report_id=failure_id,
                 failure_context={
-                    "failure_id": native_failure_id(
-                        "claude_api_retry", session_id, dedupe.api_retry_prompt_cursor, response_id
-                    ),
+                    "failure_id": failure_id,
                     "failure_source": "claude_api_retry",
                     "native_harness": "claude-native",
                     "detail_source": "pane_retry_status",
@@ -8520,6 +8918,7 @@ def _latest_compact_summary_uuid(
     transcript_path: Path,
     *,
     not_before: float | None = None,
+    transcript_root: Path | None = None,
 ) -> str:
     """Return the summary uuid of the transcript's latest ``compact_boundary``.
 
@@ -8527,11 +8926,17 @@ def _latest_compact_summary_uuid(
     disk yet, or when the boundary predates ``not_before`` (Claude writes it
     after ``PreCompact``, so an older one belongs to an earlier compaction);
     the caller retries instead of snapshotting the pre-compaction history.
+
+    ``transcript_root``, set for a sandboxed session, confines the read to that root.
     """
     records: dict[str, dict[str, object]] = {}
     boundary: dict[str, object] | None = None
     summaries: list[dict[str, object]] = []
-    with transcript_path.open(encoding="utf-8") as transcript:
+    with (
+        transcript_path.open(encoding="utf-8")
+        if transcript_root is None
+        else io.TextIOWrapper(open_transcript(transcript_path, transcript_root), encoding="utf-8")
+    ) as transcript:
         for line in transcript:
             try:
                 record = json.loads(line)
@@ -8569,6 +8974,7 @@ def _restore_preserved_compaction_messages(
     messages: list[tuple[str, dict[str, object]]],
     *,
     expected_summary_uuid: str,
+    transcript_root: Path | None = None,
 ) -> list[tuple[str, dict[str, object]]]:
     """Restore recent turns retained outside the summary's parent chain.
 
@@ -8578,9 +8984,12 @@ def _restore_preserved_compaction_messages(
     snapshot that permanently drops retained context.
 
     Visibility matches claude_agent_sdk._internal.sessions._is_visible_message.
+
+    ``transcript_root``, set for a sandboxed session, confines the read to that root.
     """
     preserved = preserved_compaction_snapshot(
-        read_transcript_records(transcript_path), expected_summary_uuid
+        read_transcript_records(transcript_path, transcript_root=transcript_root),
+        expected_summary_uuid,
     )
     if preserved is None:
         return messages
@@ -8597,6 +9006,50 @@ def _restore_preserved_compaction_messages(
         (uid, message) for uid, message in messages[prefix_end + 1 :] if uid not in included
     )
     return snapshot
+
+
+def _confined_transcript_entries(path: Path, transcript_root: Path) -> list[dict[str, object]]:
+    """Every JSON object line of a transcript, in file order, read under its root."""
+    entries: list[dict[str, object]] = []
+    with open_transcript(path, transcript_root) as transcript:
+        for line in transcript:
+            try:
+                entry = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(entry, dict):
+                entries.append(entry)
+    return entries
+
+
+async def _confined_session_messages(
+    session_id: str, path: Path, transcript_root: Path
+) -> list[SessionMessage]:
+    """Claude's session messages, built by the SDK from a confined transcript read."""
+    from claude_agent_sdk import (
+        SessionKey,
+        SessionStore,
+        SessionStoreEntry,
+        get_session_messages_from_store,
+    )
+
+    entries = cast(
+        list[SessionStoreEntry],
+        await asyncio.to_thread(_confined_transcript_entries, path, transcript_root),
+    )
+
+    class ConfinedTranscriptStore(SessionStore):
+        """A read-only store that serves this one transcript's records."""
+
+        @override
+        async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
+            return None
+
+        @override
+        async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
+            return entries
+
+    return await get_session_messages_from_store(ConfinedTranscriptStore(), session_id)
 
 
 async def _persist_native_compaction_item(
@@ -8683,7 +9136,16 @@ async def _persist_native_compaction_item(
         claude_sid = read_claude_session_id(bridge_dir)
         if not claude_sid:
             raise ValueError("Claude native session id is unavailable")
-        msgs = await asyncio.to_thread(get_session_messages, claude_sid)
+        transcript_root = sandboxed_transcript_root(bridge_dir)
+        if transcript_root is None:
+            msgs = await asyncio.to_thread(get_session_messages, claude_sid)
+        else:
+            # The SDK's file reader would open the transcript outside the session's
+            # confinement, so its store reader gets the confined records instead.
+            confined_path = read_transcript_path(bridge_dir)
+            if confined_path is None:
+                raise ValueError("Claude transcript path is unavailable")
+            msgs = await _confined_session_messages(claude_sid, confined_path, transcript_root)
         if not isinstance(msgs, list) or not msgs:
             raise ValueError("Claude session reader returned no messages")
         native_messages = []
@@ -8712,6 +9174,7 @@ async def _persist_native_compaction_item(
                 _latest_compact_summary_uuid,
                 transcript_path,
                 not_before=summary_not_before,
+                transcript_root=sandboxed_transcript_root(bridge_dir),
             )
         if transcript_path is not None:
             native_messages = await asyncio.to_thread(
@@ -8719,6 +9182,7 @@ async def _persist_native_compaction_item(
                 transcript_path,
                 native_messages,
                 expected_summary_uuid=expected_summary_uuid,
+                transcript_root=sandboxed_transcript_root(bridge_dir),
             )
         if not any(message_id == expected_summary_uuid for message_id, _ in native_messages):
             raise ValueError("Claude compaction snapshot does not contain the active summary")
@@ -8895,6 +9359,7 @@ async def _post_forwarder_failed_status(
     source_id: str,
     http_error: httpx.HTTPError,
     response_id: str | None = None,
+    report_id: str | None = None,
 ) -> None:
     """
     Best-effort publish a failed status after dropping a poison event.
@@ -8909,6 +9374,8 @@ async def _post_forwarder_failed_status(
         edge closes the streaming ``activeResponse`` for the matching
         turn rather than leaving its tool cards spinning. ``None`` when
         no turn id is known.
+    :param report_id: The report id of the turn end this failure stands for, so the
+        parent takes that turn once; ``None`` when it stands for none.
     :returns: None.
     """
     try:
@@ -8918,6 +9385,7 @@ async def _post_forwarder_failed_status(
             status="failed",
             output=reason,
             response_id=response_id,
+            report_id=report_id,
             failure_context={
                 "failure_id": native_failure_id("forwarder_delivery", session_id, source_id),
                 "failure_source": "forwarder_delivery",
@@ -9920,16 +10388,17 @@ async def _write_delta_forward_state_async(
     await asyncio.to_thread(_write_delta_forward_state, bridge_dir, state)
 
 
-def _transcript_end_offset(transcript_path: Path) -> int:
+def _transcript_end_offset(transcript_path: Path, transcript_root: Path | None = None) -> int:
     """
     Return the byte offset after the last complete transcript record.
 
     :param transcript_path: Claude transcript path.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: Offset after the last newline-terminated record, or
         ``0`` when the transcript does not exist or has only a
         partial first record.
     """
-    return _complete_jsonl_end_offset(transcript_path)
+    return _complete_jsonl_end_offset(transcript_path, transcript_root)
 
 
 def _hook_end_offset(bridge_dir: Path) -> int:
@@ -9943,7 +10412,9 @@ def _hook_end_offset(bridge_dir: Path) -> int:
     return _complete_jsonl_end_offset(bridge_dir / _HOOKS_FILE)
 
 
-def _poll_snapshot(hooks_file: Path, transcript_path: Path) -> tuple[int | None, int]:
+def _poll_snapshot(
+    hooks_file: Path, transcript_path: Path, transcript_root: Path | None = None
+) -> tuple[int | None, int]:
     """
     Fix what one poll treats as already written: the hooks file, then the transcript.
 
@@ -9952,24 +10423,30 @@ def _poll_snapshot(hooks_file: Path, transcript_path: Path) -> tuple[int | None,
 
     :param hooks_file: The bridge's ``hooks.jsonl``.
     :param transcript_path: Claude transcript path.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: ``(hooks cutoff, transcript snapshot end)`` byte offsets; the
         cutoff is ``None`` when there is no hooks file yet.
     """
     hooks_cutoff = hooks_file.stat().st_size if hooks_file.is_file() else None
-    return hooks_cutoff, _transcript_end_offset(transcript_path)
+    return hooks_cutoff, _transcript_end_offset(
+        transcript_path, *((transcript_root,) if transcript_root is not None else ())
+    )
 
 
-def _complete_jsonl_end_offset(path: Path) -> int:
+def _complete_jsonl_end_offset(path: Path, transcript_root: Path | None = None) -> int:
     """
     Return the offset after the last newline-terminated JSONL record.
 
     :param path: JSONL file path.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: File size when it ends in ``"\\n"``, otherwise the byte
         offset immediately after the previous newline. Returns ``0``
-        for missing files or a single partial first record.
+        for missing or refused files or a single partial first record.
     """
     try:
-        with path.open("rb") as handle:
+        with (
+            path.open("rb") if transcript_root is None else open_transcript(path, transcript_root)
+        ) as handle:
             handle.seek(0, os.SEEK_END)
             size = handle.tell()
             if size == 0:
@@ -9988,11 +10465,19 @@ def _complete_jsonl_end_offset(path: Path) -> int:
                 block_end = block_start
     except FileNotFoundError:
         return 0
+    except OSError:
+        if transcript_root is None:
+            raise
+        return 0
     return 0
 
 
 def _jsonl_cursor_fingerprint(
-    path: Path, byte_offset: int, *, missing_ok: bool = True
+    path: Path,
+    byte_offset: int,
+    *,
+    missing_ok: bool = True,
+    transcript_root: Path | None = None,
 ) -> str | None:
     """
     Hash bytes immediately before a JSONL cursor for stale-cursor checks.
@@ -10000,6 +10485,8 @@ def _jsonl_cursor_fingerprint(
     :param path: JSONL file path.
     :param byte_offset: Cursor byte offset, e.g. ``4096``.
     :param missing_ok: Whether a missing path returns ``None`` instead of raising.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``. A
+        refused confined read counts as missing.
     :returns: SHA-256 digest for the bytes before the cursor, or
         ``None`` when the file does not exist or the offset is invalid.
     :raises FileNotFoundError: If the path is missing and ``missing_ok`` is false.
@@ -10007,7 +10494,9 @@ def _jsonl_cursor_fingerprint(
     if byte_offset < 0:
         return None
     try:
-        with path.open("rb") as handle:
+        with (
+            path.open("rb") if transcript_root is None else open_transcript(path, transcript_root)
+        ) as handle:
             handle.seek(0, os.SEEK_END)
             size = handle.tell()
             if byte_offset > size:
@@ -10018,6 +10507,12 @@ def _jsonl_cursor_fingerprint(
     except FileNotFoundError:
         if not missing_ok:
             raise
+        return None
+    except OSError as exc:
+        if transcript_root is None:
+            raise
+        if not missing_ok:
+            raise FileNotFoundError(str(path)) from exc
         return None
     payload = byte_offset.to_bytes(8, "big", signed=False) + sample
     return hashlib.sha256(payload).hexdigest()

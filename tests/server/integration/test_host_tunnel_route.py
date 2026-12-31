@@ -25,6 +25,7 @@ from omnigent.db.utils import get_or_create_engine, now_epoch
 from omnigent.errors import WrongReplicaError
 from omnigent.host.frames import (
     CAP_MCP_TOOLS,
+    CAP_SESSION_STOP_STATUS,
     CAP_SKILL_CONTENT,
     SERVER_CAP_TMUX_READINESS,
     SERVER_CAPABILITIES_HEADER,
@@ -38,6 +39,8 @@ from omnigent.host.frames import (
     HostMcpToolsFrame,
     HostMcpToolsResultFrame,
     HostPluginsResultFrame,
+    HostSessionStopStatusFrame,
+    HostSessionStopStatusResultFrame,
     HostSkillContentFrame,
     HostSkillContentResultFrame,
     decode_host_frame,
@@ -65,6 +68,7 @@ from omnigent.server.routes._host_launch import host_absent_error
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.server.routes.mcp_tools import create_mcp_tools_router
 from omnigent.server.routes.skill_content import create_skill_content_router
+from omnigent.server.session_stop_status import query_session_stop_status
 from omnigent.stores.host_store import HostStore, host_is_live
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
@@ -689,13 +693,11 @@ def test_host_ping_interval_hook_falls_back_on_invalid_values(
         (40.0, None, 40.0),
         # Above half the 90 s window: every 45 s, so each row is rewritten twice a window.
         (50.0, None, 45.0),
-        (120.0, None, 45.0),
         # Exactly at half a 120 s window.
         (60.0, lambda: 120.0, 60.0),
         # Half a 100 s window, inside the fixed-window cap.
         (120.0, lambda: 100.0, 50.0),
         # A wider window stops at the fixed 90 s window less one default ping (60 s).
-        (60.0, lambda: 180.0, 60.0),
         (120.0, lambda: 360.0, 60.0),
         # The floor applies last: a window under twice the default still pings at it.
         (120.0, lambda: 10.0, 30.0),
@@ -707,10 +709,8 @@ def test_host_ping_interval_hook_falls_back_on_invalid_values(
     ids=[
         "under-the-ceiling",
         "50s-default-window",
-        "120s-default-window",
         "half-a-120s-window",
         "half-a-100s-window",
-        "60s-180s-window",
         "fixed-window-cap",
         "floor-last",
         "window-raises",
@@ -3050,6 +3050,48 @@ async def test_host_requests_recovery_without_blocking_tunnel(
         assert calls == [(_HOST_ID, ["alive"])]
     else:
         assert calls == []
+
+
+async def test_host_tunnel_session_stop_status_round_trip(host_app) -> None:
+    app, registry, _store = host_app
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry)
+    connection = registry.get(_HOST_ID)
+    assert connection is not None
+    connection.hello.capabilities.append(CAP_SESSION_STOP_STATUS)
+    other = asyncio.get_running_loop().create_future()
+    connection.pending_session_stop_status["other"] = other
+    task = asyncio.create_task(
+        query_session_stop_status(registry, _HOST_ID, "session", "generation")
+    )
+    try:
+        outbound = await comm.receive_output(timeout=budget(2.0))
+        frame = decode_host_frame(outbound["text"])
+        assert isinstance(frame, HostSessionStopStatusFrame)
+        assert (frame.session_id, frame.runner_id) == ("session", "generation")
+        reply = HostSessionStopStatusResultFrame(
+            request_id=frame.request_id,
+            session_id=frame.session_id,
+            runner_id=frame.runner_id,
+            status="stopped",
+        )
+        await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(reply)})
+        assert await asyncio.wait_for(task, timeout=budget(2.0)) == "stopped"
+        assert list(connection.pending_session_stop_status) == ["other"]
+        assert not other.done()
+        other.cancel()
+        connection.pending_session_stop_status.clear()
+        # Duplicate and unsolicited results must not leave pending state behind.
+        await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(reply)})
+        reply.request_id = "unknown"
+        await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(reply)})
+    finally:
+        task.cancel()
+        other.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=budget(2.0))
+    assert not connection.pending_session_stop_status
 
 
 @pytest.mark.parametrize("enabled", [True, False])

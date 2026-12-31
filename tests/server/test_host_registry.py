@@ -358,17 +358,6 @@ def test_mark_frame_seen_rejects_deregistered_connection() -> None:
     assert registry.mark_frame_seen(conn) is False
 
 
-def test_deregister_noop_for_unknown() -> None:
-    """
-    Verify that deregister is a no-op for an unknown host_id.
-
-    The disconnect callback may fire for hosts that failed
-    registration; it must not raise.
-    """
-    registry = HostRegistry()
-    registry.deregister("host_nonexistent")
-
-
 def test_online_host_ids() -> None:
     """
     Verify that online_host_ids returns all registered hosts

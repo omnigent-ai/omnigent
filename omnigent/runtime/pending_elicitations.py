@@ -41,14 +41,20 @@ from __future__ import annotations
 
 import contextvars
 import copy
+import math
+import secrets
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from cachetools import LRUCache
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.errors import ErrorCode, OmnigentError
 
 # Per-conversation mapping of outstanding elicitation_id → original
 # event payload. Storing the full event (not just the id) lets
@@ -60,6 +66,18 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 # SSE chokepoint). Empty inner dicts are popped eagerly so
 # :func:`count_for` doesn't see stale keys.
 _pending: WorkspaceScopedCache[str, dict[str, dict[str, Any]]] = WorkspaceScopedCache()
+_answer_generations: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCache()
+
+
+@dataclass(frozen=True)
+class _AnswerClaim:
+    router: bool
+    released: threading.Event = field(default_factory=threading.Event)
+    completion: Future[None] = field(default_factory=Future)
+
+
+_answer_claims: WorkspaceScopedCache[tuple[str, str], _AnswerClaim] = WorkspaceScopedCache()
+_answer_attempts: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCache()
 # Each pending session's root conversation, recorded by the ancestor mirror so a
 # snapshot can skip other trees' sessions unread. Dropped with the session's
 # ``_pending`` entry.
@@ -149,6 +167,48 @@ def _notify_count_hook(conversation_id: str, count: int, revision: int) -> None:
             _count_notification_revision.reset(token)
 
 
+def _same_bounded_params(left: Any, right: Any) -> bool:
+    """Treat unprovable equality as a new opening, without walking unrestricted payloads."""
+    pending = [(left, right, 0)]
+    nodes, text = 512, 8192
+    while pending:
+        first, second, depth = pending.pop()
+        nodes -= 1
+        if nodes < 0 or depth > 16 or type(first) is not type(second):
+            return False
+        if first is second:
+            continue
+        if isinstance(first, dict):
+            if len(first) != len(second) or 2 * len(first) + len(pending) > nodes:
+                return False
+            nodes -= len(first)
+            for key, value in first.items():
+                if not isinstance(key, str) or len(key) > text:
+                    return False
+                text -= len(key)
+                if key not in second:
+                    return False
+                pending.append((value, second[key], depth + 1))
+        elif isinstance(first, list):
+            if len(first) != len(second) or len(first) + len(pending) > nodes:
+                return False
+            pending.extend((a, b, depth + 1) for a, b in zip(first, second, strict=True))
+        elif isinstance(first, str):
+            if len(first) != len(second) or len(first) > text:
+                return False
+            text -= len(first)
+            if first != second:
+                return False
+        elif first is None or isinstance(first, (bool, int, float)):
+            if isinstance(first, int) and first.bit_length() > 1024:
+                return False
+            if first != second:
+                return False
+        else:
+            return False
+    return True
+
+
 def record_publish(
     conversation_id: str,
     event: dict[str, Any],
@@ -198,10 +258,25 @@ def record_publish(
         elicitation_id = event.get("elicitation_id")
         if not isinstance(elicitation_id, str) or not elicitation_id:
             return True
+        key = (conversation_id, elicitation_id)
+        with _lock:
+            previous = _pending.get(conversation_id, {}).get(elicitation_id)
+            tracked = key in _answer_generations or key in _answer_attempts
+        # Ordinary publication pays no payload-comparison cost, including with Factory off.
+        same_opening = (
+            tracked
+            and previous is not None
+            and _same_bounded_params(previous.get("params"), event.get("params"))
+        )
         with _lock:
             current = _pending.get(conversation_id, {}).get(elicitation_id)
             if condition is not None and not condition(current):
                 return False
+            if not same_opening or current is not previous:
+                # Changed or unbounded parameters require a fresh router read; an old answer
+                # must not carry into an opening that cannot be proved identical.
+                _answer_generations.pop((conversation_id, elicitation_id), None)
+                _answer_attempts.pop((conversation_id, elicitation_id), None)
             ids = _pending.setdefault(conversation_id, {})
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
@@ -260,6 +335,8 @@ def _resolve_locked(conversation_id: str, elicitation_id: str) -> tuple[int, int
     """Remove one request while the registry lock is held."""
     ids = _pending.get(conversation_id)
     removed = ids is not None and ids.pop(elicitation_id, None) is not None
+    _answer_generations.pop((conversation_id, elicitation_id), None)
+    _answer_attempts.pop((conversation_id, elicitation_id), None)
     count = len(ids) if ids is not None else 0
     if ids is not None and not ids:
         _pending.pop(conversation_id, None)
@@ -451,7 +528,9 @@ def roots_for(conversation_ids: list[str]) -> dict[str, str]:
         return {conv_id: _roots[conv_id] for conv_id in conversation_ids if conv_id in _roots}
 
 
-def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
+def snapshot_for(
+    conversation_id: str, *, include_generation: bool = False
+) -> list[dict[str, Any]]:
     """
     Return outstanding elicitation event payloads for one session.
 
@@ -478,7 +557,107 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
         ids = _pending.get(conversation_id)
         if ids is None:
             return []
-        return [copy.deepcopy(event) for event in ids.values()]
+        result = []
+        for elicitation_id, event in ids.items():
+            copied = copy.deepcopy(event)
+            if include_generation:
+                # These are opening identifiers, not capabilities: answering still
+                # requires the live router binding, grants, and generation check.
+                params = event.get("params") or {}
+                target = params.get("target_session_id") or conversation_id
+                if elicitation_id in _pending.get(target, {}):
+                    key = (target, elicitation_id)
+                    if key not in _answer_generations:
+                        _answer_generations[key] = secrets.token_hex(16)
+                    copied["generation"] = _answer_generations[key]
+            result.append(copied)
+        return result
+
+
+@contextmanager
+def claim_answer(
+    session_id: str,
+    elicitation_id: str,
+    generation: str | None = None,
+    *,
+    wait_timeout: float = 0,
+):
+    """Serialize UI and Factory answers; strict callers can only claim a known opening."""
+    # A lost router receipt fences router retries only. A human can still answer;
+    # the live claim serializes delivery and the runner retains its first verdict.
+    key = (session_id, elicitation_id)
+    owned_claim = None
+
+    def acquire() -> _AnswerClaim | None:
+        nonlocal owned_claim
+        with _lock:
+            previous = _answer_claims.get(key)
+            if previous is None and (
+                generation is None
+                or (
+                    _answer_generations.get(key) == generation
+                    and _answer_attempts.get(key) != generation
+                    and elicitation_id in _pending.get(session_id, {})
+                )
+            ):
+                owned_claim = _AnswerClaim(router=generation is not None)
+                _answer_claims[key] = owned_claim
+            return previous
+
+    previous = acquire()
+    if owned_claim is None and wait_timeout > 0 and previous is not None and not previous.router:
+        # Parent handoffs can win before a UI holder observes its conflict.
+        previous.released.wait(wait_timeout)
+        acquire()
+    try:
+        yield owned_claim is not None
+    finally:
+        if owned_claim is not None:
+            with _lock:
+                if _answer_claims.get(key) is owned_claim:
+                    _answer_claims.pop(key)
+            owned_claim.released.set()
+            owned_claim.completion.set_result(None)
+
+
+def answer_claim_release(session_id: str, elicitation_id: str) -> Future[None] | None:
+    """Expose release without keeping a worker blocked while a human answer waits."""
+    with _lock:
+        claim = _answer_claims.get((session_id, elicitation_id))
+        return claim.completion if claim is not None else None
+
+
+def router_answer_in_flight(session_id: str, elicitation_id: str) -> bool:
+    """Distinguish a competing strict router claim from an ordinary UI retry."""
+    with _lock:
+        claim = _answer_claims.get((session_id, elicitation_id))
+        return claim is not None and claim.router
+
+
+def begin_answer_attempt(session_id: str, elicitation_id: str, generation: str) -> bool:
+    """Fence an ambiguous send until this opening leaves the pending index."""
+    key = (session_id, elicitation_id)
+    with _lock:
+        if _answer_generations.get(key) != generation or _answer_attempts.get(key) == generation:
+            return False
+        _answer_attempts[key] = generation
+        return True
+
+
+def generation_is_current(session_id: str, elicitation_id: str, generation: str) -> bool:
+    """Recheck an opening without creating a generation or a verdict."""
+    with _lock:
+        return _answer_generations.get(
+            (session_id, elicitation_id)
+        ) == generation and elicitation_id in _pending.get(session_id, {})
+
+
+# Bounds on what one peeked prompt shows of a structured question or a preview.
+_PEEK_QUESTIONS_MAX = 4
+_PEEK_QUESTION_MAX_CHARS = 500
+_PEEK_OPTIONS_MAX = 8
+_PEEK_OPTION_MAX_CHARS = 120
+_PEEK_PREVIEW_MAX_CHARS = 300
 
 
 def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
@@ -503,14 +682,19 @@ def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
 
     :param event: A stored ``response.elicitation_request`` event dict,
         as returned by :func:`snapshot_for`. Reads ``elicitation_id``
-        and the nested ``params`` block (``message`` and, for form
-        mode, ``requestedSchema.properties``).
+        and the nested ``params`` block (``message``, for form mode
+        ``requestedSchema.properties``, ``ask_user_question`` and
+        ``content_preview``).
     :returns: A compact dict, e.g.
         ``{"type": "pending_elicitation", "elicitation_id":
         "elicit_abc123", "prompt": "Approve running 'rm -rf'?",
         "fields": ["approve"]}``. ``prompt`` is ``None`` when the
         payload carried no message; ``fields`` is omitted when the
         elicitation is not a form (or has no declared properties).
+        A structured question adds ``questions``, e.g. ``[{"question":
+        "Which one?", "options": ["A", "B"]}]``; any other prompt with
+        a preview of what it would allow adds ``preview``. Both are
+        shortened.
     """
     params = event.get("params")
     params = params if isinstance(params, dict) else {}
@@ -524,7 +708,90 @@ def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
         properties = schema.get("properties")
         if isinstance(properties, dict) and properties:
             item["fields"] = list(properties.keys())
+    ask = params.get("ask_user_question")
+    questions = ask.get("questions") if isinstance(ask, dict) else None
+    preview = params.get("content_preview")
+    if isinstance(questions, list):
+        item["questions"] = [
+            {
+                "question": question["question"][:_PEEK_QUESTION_MAX_CHARS],
+                "options": _peek_option_labels(question.get("options")),
+            }
+            for question in questions[:_PEEK_QUESTIONS_MAX]
+            if isinstance(question, dict) and isinstance(question.get("question"), str)
+        ]
+    elif isinstance(preview, str) and preview:
+        item["preview"] = preview[:_PEEK_PREVIEW_MAX_CHARS]
     return item
+
+
+def _peek_option_labels(options: object) -> list[str]:
+    """The labels of a structured question's options, shortened."""
+    if not isinstance(options, list):
+        return []
+    labels = [option.get("label") for option in options if isinstance(option, dict)]
+    texts = [label for label in labels if isinstance(label, str)]
+    return [text[:_PEEK_OPTION_MAX_CHARS] for text in texts[:_PEEK_OPTIONS_MAX]]
+
+
+def identity_for(conversation_id: str, elicitation_id: str) -> dict[str, Any] | None:
+    """Retain an opening's identity without copying; callers must never mutate the event."""
+    with _lock:
+        return _pending.get(conversation_id, {}).get(elicitation_id)
+
+
+def require_bounded_answer_event(event: dict[str, Any]) -> bool:
+    """Bound the entire copy before a router reads it, including fields outside params."""
+    refusal = OmnigentError(
+        "Pending prompt exceeds the router validation budget; answer it in person",
+        code=ErrorCode.FORBIDDEN,
+    )
+    nodes, text = 2048, 65536
+    pending: list[tuple[Any, int]] = [(event, 0)]
+    while pending:
+        value, depth = pending.pop()
+        nodes -= 1
+        if nodes < 0 or depth > 16:
+            raise refusal
+        if isinstance(value, dict):
+            if 2 * len(value) + len(pending) > nodes:
+                raise refusal
+            for key, child in value.items():
+                if not isinstance(key, str):
+                    raise refusal
+                pending.extend(((key, depth + 1), (child, depth + 1)))
+        elif isinstance(value, list):
+            if len(value) + len(pending) > nodes:
+                raise refusal
+            pending.extend((child, depth + 1) for child in value)
+        elif isinstance(value, str):
+            text -= len(value)
+            if text < 0:
+                raise refusal
+        elif isinstance(value, int):
+            if value.bit_length() > 1024:
+                raise refusal
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                raise refusal
+        elif value is not None:
+            raise refusal
+    return True
+
+
+@dataclass
+class AnswerEventIdentity:
+    """Bind a bounded snapshot to the exact index entry checked before its copy."""
+
+    _event: dict[str, Any] | None = field(default=None, init=False, repr=False)
+
+    def capture(self, event: dict[str, Any]) -> bool:
+        require_bounded_answer_event(event)
+        self._event = event
+        return True
+
+    def matches(self, current: dict[str, Any] | None) -> bool:
+        return self._event is not None and current is self._event
 
 
 def lookup(
@@ -590,4 +857,10 @@ def reset_for_tests() -> None:
         _roots.clear()
         _native_resolutions.clear()
         _revisions.clear()
+        _answer_generations.clear()
+        _answer_claims.clear()
+        _answer_attempts.clear()
     _observer = None
+    from omnigent.runner import pending_approvals
+
+    pending_approvals.reset_for_tests()

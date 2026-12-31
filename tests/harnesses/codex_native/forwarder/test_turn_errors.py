@@ -278,6 +278,7 @@ async def test_handle_event_surfaces_non_retrying_error_notification(tmp_path: P
                 "data": {
                     "status": "failed",
                     "response_id": "codex_turn_123",
+                    "report_id": "codex_turn_123",
                     "output": "You've hit your usage limit.",
                 },
             },
@@ -858,8 +859,12 @@ async def test_first_item_reports_running_for_a_turn_whose_start_was_missed(
 
 
 @pytest.mark.asyncio
-async def test_handle_event_deduplicates_error_then_terminal_boundary(tmp_path: Path) -> None:
-    """A standalone error owns the terminal status for its turn."""
+@pytest.mark.parametrize("error_first", [True, False])
+async def test_handle_event_deduplicates_error_then_terminal_boundary(
+    tmp_path: Path, error_first: bool
+) -> None:
+    """A standalone error owns the terminal status for its turn. After the turn's completion
+    it is posted once more, under the completion's report id, so the runner corrects it."""
     write_bridge_state(
         tmp_path,
         CodexNativeBridgeState(
@@ -884,21 +889,19 @@ async def test_handle_event_deduplicates_error_then_terminal_boundary(tmp_path: 
         },
     }
 
-    for event in (
-        error_event,
-        error_event,
-        {
-            "method": "turn/completed",
-            "params": {
-                "threadId": "thread_123",
-                "turn": {
-                    "id": "turn_123",
-                    "status": "completed",
-                    "items": [{"type": "agentMessage", "text": ""}],
-                },
+    completed_event = {
+        "method": "turn/completed",
+        "params": {
+            "threadId": "thread_123",
+            "turn": {
+                "id": "turn_123",
+                "status": "completed",
+                "items": [{"type": "agentMessage", "text": ""}],
             },
         },
-    ):
+    }
+    events = [error_event, error_event, completed_event]
+    for event in events if error_first else events[::-1]:
         await fwd._handle_event(
             client,  # type: ignore[arg-type]
             session_id="conv_x",
@@ -910,22 +913,147 @@ async def test_handle_event_deduplicates_error_then_terminal_boundary(tmp_path: 
             forwarder_state=forwarder_state,
         )
 
+    turn = {"response_id": "codex_turn_123", "report_id": "codex_turn_123"}
+    failed = {"status": "failed", **turn, "output": "You've hit your usage limit."}
     assert client.posts == [
-        (
-            "/v1/sessions/conv_x/events",
-            {
-                "type": "external_session_status",
-                "data": {
-                    "status": "failed",
-                    "response_id": "codex_turn_123",
-                    "output": "You've hit your usage limit.",
-                },
-            },
-        )
+        ("/v1/sessions/conv_x/events", {"type": "external_session_status", "data": data})
+        for data in ([failed] if error_first else [{"status": "idle", **turn}, failed])
     ]
     state = read_bridge_state(tmp_path)
     assert state is not None
     assert state.active_turn_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "turn_status,reply_type,message_phase",
+    [
+        ("completed", None, None),
+        ("completed", "agentMessage", None),
+        ("failed", None, None),
+        ("interrupted", None, None),
+        pytest.param("completed", "agentMessage", "commentary", id="commentary"),
+        pytest.param("completed", "plan", None, id="plan"),
+    ],
+)
+async def test_handle_event_marks_tool_turn_without_reply(
+    tmp_path: Path, turn_status: str, reply_type: str | None, message_phase: str | None
+) -> None:
+    """A successful tool-only turn gets one durable reply before its idle edge."""
+    _seed_active_turn(tmp_path, "turn_123")
+    client = _RecordingClient()
+    state = fwd._CodexForwarderState()
+    items = [
+        {"type": "commandExecution", "id": "shell_1", "command": "pwd"},
+        {
+            "type": "mcpToolCall",
+            "id": "mcp_1",
+            "server": "tools",
+            "tool": "search",
+            "arguments": {"query": "example"},
+            "status": "completed",
+            "result": {"content": [{"type": "text", "text": "found"}]},
+        },
+    ]
+    if reply_type is not None:
+        items.append({"type": reply_type, "id": "reply_1", "text": "Done."})
+        if message_phase is not None:
+            items[-1]["phase"] = message_phase
+    for item in items:
+        await _deliver_to_parent(
+            client,
+            tmp_path,
+            state,
+            {
+                "method": "item/completed",
+                "params": {"threadId": "thread_123", "turnId": "turn_123", "item": item},
+            },
+        )
+    event = _turn_completed("turn_123", turn_status)
+    event["params"]["turn"]["items"] = items
+    for _ in range(2):
+        await _deliver_to_parent(client, tmp_path, state, event)
+
+    messages = [
+        body["data"]
+        for _, body in client.posts
+        if body["type"] == "external_conversation_item" and body["data"]["item_type"] == "message"
+    ]
+    if message_phase == "commentary":
+        assert messages.pop(0)["item_data"]["phase"] == "commentary"
+    if reply_type is not None and message_phase != "commentary":
+        assert [message["item_data"]["content"] for message in messages] == [
+            [{"type": "output_text", "text": "Done."}]
+        ]
+    elif turn_status == "completed":
+        assert messages == [
+            {
+                "item_type": "message",
+                "item_data": {
+                    "role": "assistant",
+                    "agent": "codex-native-ui",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": (
+                                "Codex ended this turn without a reply after its last tool call."
+                            ),
+                        }
+                    ],
+                },
+                "response_id": "codex_turn_123",
+                "source_id": "thread_123:turn_123:missing-reply",
+            }
+        ]
+        assert client.posts[-3][1]["data"] == messages[0]
+        assert client.posts[-2][1]["data"]["status"] == "idle"
+    else:
+        assert messages == []
+
+
+@pytest.mark.asyncio
+async def test_recovered_tool_turn_without_reply_gets_one_notice(tmp_path: Path) -> None:
+    """A recovered tool-only turn gets one notice before idle, even if a late terminal follows."""
+    _seed_active_turn(tmp_path, "turn_123")
+    client = _RecordingClient()
+    state = fwd._CodexForwarderState()
+    tracker = fwd._CodexElicitationTaskTracker()
+    turn = {
+        "id": "turn_123",
+        "status": "completed",
+        "items": [{"type": "commandExecution", "id": "shell_1", "command": "pwd"}],
+    }
+    try:
+        await fwd._replay_resume_response(
+            client,  # type: ignore[arg-type]
+            session_id="conv_x",
+            bridge_dir=tmp_path,
+            response={"result": {"thread": {"id": "thread_123", "turns": [turn]}}},
+            usage_coalescer=fwd._SessionUsageCoalescer(client, "conv_x"),  # type: ignore[arg-type]
+            elicitation_tracker=tracker,
+            forwarder_state=state,
+            replay_from_turn_id="turn_123",
+        )
+    finally:
+        await tracker.close()
+    late_terminal = _turn_completed("turn_123", "completed")
+    late_terminal["params"]["turn"]["items"] = turn["items"]
+    await _deliver_to_parent(client, tmp_path, state, late_terminal)
+
+    notices = [
+        index
+        for index, (_, body) in enumerate(client.posts)
+        if body["data"].get("source_id") == "thread_123:turn_123:missing-reply"
+    ]
+    idle = [
+        index
+        for index, (_, body) in enumerate(client.posts)
+        if body["type"] == "external_session_status" and body["data"]["status"] == "idle"
+    ]
+    assert len(notices) == 1
+    assert idle and notices[0] < idle[0]
+    notice = client.posts[notices[0]][1]["data"]["item_data"]["content"][0]["text"]
+    assert notice == "Codex ended this turn without a reply after its last tool call."
 
 
 def test_terminal_error_from_turn_none_for_clean_turn() -> None:
@@ -1320,7 +1448,11 @@ async def test_terminal_status_survives_flush_auth_failure(
             await _deliver_to_parent(client, tmp_path, state, event)
 
     expected = "idle" if turn_status == "completed" else "failed"
-    expected_data = {"status": expected, "response_id": "codex_turn_123"}
+    expected_data = {
+        "status": expected,
+        "response_id": "codex_turn_123",
+        "report_id": "codex_turn_123",
+    }
     if turn_status == "failed":
         expected_data["output"] = "native turn failed"
     assert posts[-1] == {"type": "external_session_status", "data": expected_data}
@@ -2006,7 +2138,12 @@ async def test_safety_blocked_turn_is_dropped_from_codex_history(
         body["data"] for _url, body in client.posts if body["type"] == "external_session_status"
     ]
     assert statuses == [
-        {"status": "failed", "response_id": "codex_turn_123", "output": _SAFETY_BLOCK_MESSAGE}
+        {
+            "status": "failed",
+            "response_id": "codex_turn_123",
+            "report_id": "codex_turn_123",
+            "output": _SAFETY_BLOCK_MESSAGE,
+        }
     ]
 
 

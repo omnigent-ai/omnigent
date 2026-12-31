@@ -76,6 +76,7 @@ from omnigent.harness_aliases import (
 from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailability
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
+from omnigent.host.extension import HostExtension, load_host_extension
 from omnigent.host.frames import (
     DISK_STATUS_MAX_VOLUMES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
@@ -159,6 +160,8 @@ from omnigent.host.frames import (
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
+    HostSessionStopStatusFrame,
+    HostSessionStopStatusResultFrame,
     HostSetMcpServerEnabledFrame,
     HostSetMcpServerEnabledResultFrame,
     HostSkillContentFrame,
@@ -192,6 +195,7 @@ from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
+from omnigent.host.session_stop_tracking import SessionStopTracking
 from omnigent.host.stats import HostStatsSampler
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
@@ -205,9 +209,11 @@ from omnigent.onboarding.harness_auth import (
 )
 from omnigent.onboarding.harness_install import (
     harness_cli_installed,
+    harness_cli_unusable_reason,
     harness_cli_version,
     harness_setup_hint,
     invalidate_harness_probe_caches,
+    launch_probe_scope,
     try_install_harness_cli,
     ui_install_key,
 )
@@ -693,6 +699,10 @@ _SILENT_CONNECT_ESCALATE_ATTEMPTS = 10
 
 # Capability discovery is advisory and must not delay the host channel forever.
 _HOST_CAPABILITY_INIT_TIMEOUT_S = 15.0
+# An optional in-process extension must not hold up the host channel or keep a
+# replacement daemon waiting for the lifecycle lock during shutdown.
+_HOST_EXTENSION_START_TIMEOUT_S = 1.0
+_HOST_EXTENSION_STOP_TIMEOUT_S = 5.0
 
 # Host-environment variables a spawned runner is allowed to inherit.
 # Deliberately an allowlist (not ``{**os.environ}``): the host runs as the
@@ -789,6 +799,7 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # cli._ensure_host_daemon), never to a (possibly hosted) runner.
         "OMNIGENT_CONFIG_HOME",
         "OMNIGENT_DATA_DIR",
+        "OMNIGENT_HARNESS_TMP_PARENT",
         # Path to the MCP sign-in status file; the executor must read the
         # same file the host lists in /mcp to reconnect after sign-in.
         "OMNIGENT_MCP_AUTH_STATUS_FILE",
@@ -1454,6 +1465,9 @@ class _RunnerHandle:
     session_id: str | None = None
     connect_marker: Path | None = None
     stop_requested: bool = False
+    stop_in_progress: bool = False
+    stop_evidence: bool = False
+    exit_observed_during_stop: bool = False
     create_time: float | None = None
     launch_order: int = dataclass_field(default_factory=lambda: next(_RUNNER_LAUNCH_ORDER))
 
@@ -1568,6 +1582,7 @@ class HostProcess:
         server_url: str,
         lifecycle_lock: DaemonLifecycleLock | None = None,
         interactive_shells: list[str] | None = None,
+        host_extension: HostExtension | None = None,
         server_still_ours: Callable[[], bool] | None = None,
         chrome_browser: ChromeBrowserHost | None = None,
         chrome_browser_requested: bool = False,
@@ -1583,6 +1598,7 @@ class HostProcess:
             and self-terminates once the record is deleted or reassigned.
         :param interactive_shells: Optional shell inventory override for tests.
             By default the host discovers its installed shells once at startup.
+        :param host_extension: Optional host-local background service.
         :param server_still_ours: For a local-mode host, reports whether the
             local server it started is still the one on ``server_url``; while
             it is ``False`` each attempt is treated as refused instead of dialing.
@@ -1604,6 +1620,12 @@ class HostProcess:
         # One switch at a time, so Chrome's state and config.yaml always agree.
         self._chrome_browser_switch_lock = asyncio.Lock()
         self._identity = identity
+        self._host_extension = host_extension
+        self._host_extension_start_task: asyncio.Task[None] | None = None
+        self._host_extension_stop_task: asyncio.Task[None] | None = None
+        self._host_extension_cleanup_task: asyncio.Task[None] | None = None
+        self._host_extension_stop_called = False
+        self._host_extension_stop_timed_out = False
         from omnigent.runner import pull_request_metadata
 
         # Every pull request metadata stamp names the host that read it. Whether this gh can
@@ -1626,6 +1648,7 @@ class HostProcess:
             self._interactive_shells = ["bash"]
         self._harness_tmp_parent = resolve_harness_tmp_parent()
         self._runners: dict[str, _RunnerHandle] = {}
+        self._session_stops = SessionStopTracking()
         self._disk_paths: set[Path] = set()
         # The server's Chrome browser profile setup (JSON) for this connection;
         # it replaces the host's own values for new runners.
@@ -1749,6 +1772,7 @@ class HostProcess:
         # Strong refs to detached runner stops (supersede / abandoned spawn),
         # for the same GC reason.
         self._runner_stop_tasks: set[asyncio.Task[None]] = set()
+        self._pending_runner_stops: dict[str, set[asyncio.Future[None]]] = {}
         # Strong ref to the orphan-reaper task (see :meth:`_orphan_reaper_loop`).
         self._reaper_task: asyncio.Task[None] | None = None
         # Host-owned machine-global cleanup. Runner exits trigger background
@@ -1843,6 +1867,113 @@ class HostProcess:
         self._lifecycle_task: asyncio.Task[None] | None = None
         self._lifecycle_lost = asyncio.Event()
 
+    async def _start_host_extension(self) -> None:
+        extension = self._host_extension
+        if extension is None:
+            return
+        task = asyncio.create_task(extension.start(), name="host-extension-start")
+        self._host_extension_start_task = task
+        try:
+            done, _ = await asyncio.wait({task}, timeout=_HOST_EXTENSION_START_TIMEOUT_S)
+        except asyncio.CancelledError:
+            task.add_done_callback(self._finish_host_extension_start)
+            task.cancel()
+            raise
+        if not done:
+            _logger.warning(
+                "Optional host extension start exceeded %.1fs; continuing host connection",
+                _HOST_EXTENSION_START_TIMEOUT_S,
+            )
+            task.add_done_callback(self._finish_host_extension_start)
+            task.cancel()
+            return
+        self._host_extension_start_task = None
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            _logger.warning("Optional host extension cancelled its own start")
+            self._schedule_host_extension_cleanup()
+        except Exception:
+            _logger.exception("Optional host extension could not start")
+            self._schedule_host_extension_cleanup()
+
+    def _schedule_host_extension_cleanup(self) -> None:
+        if self._host_extension is None or self._host_extension_cleanup_task is not None:
+            return
+        cleanup = asyncio.create_task(self._stop_host_extension(), name="host-extension-cleanup")
+        self._host_extension_cleanup_task = cleanup
+        cleanup.add_done_callback(self._finish_host_extension_cleanup)
+
+    def _finish_host_extension_start(self, task: asyncio.Task[None]) -> None:
+        """Clean up a start that finished after its caller stopped waiting."""
+        if self._host_extension_start_task is not task:
+            return
+        self._host_extension_start_task = None
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            _logger.exception("Optional host extension failed after start timeout")
+        if self._host_extension is None:
+            return
+        if not self._host_extension_stop_called:
+            self._schedule_host_extension_cleanup()
+        elif self._host_extension_stop_task is None:
+            self._host_extension = None
+
+    def _finish_host_extension_cleanup(self, task: asyncio.Task[None]) -> None:
+        if self._host_extension_cleanup_task is task:
+            self._host_extension_cleanup_task = None
+        if not task.cancelled():
+            try:
+                task.result()
+            except Exception:
+                _logger.exception("Optional host extension cleanup failed")
+
+    def _finish_host_extension_stop(self, task: asyncio.Task[None]) -> None:
+        if self._host_extension_stop_task is not task:
+            return
+        self._host_extension_stop_task = None
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            _logger.exception("Optional host extension could not stop cleanly")
+        finally:
+            # A timed-out start may still be running. Keep its PID ownership
+            # until that task actually settles, even after stop() completes.
+            if self._host_extension_start_task is None:
+                self._host_extension = None
+
+    async def _stop_host_extension(self) -> None:
+        extension = self._host_extension
+        if extension is None:
+            return
+        start_task = self._host_extension_start_task
+        if start_task is not None and not start_task.done():
+            start_task.cancel()
+        if not self._host_extension_stop_called:
+            self._host_extension_stop_called = True
+            task = asyncio.create_task(extension.stop(), name="host-extension-stop")
+            self._host_extension_stop_task = task
+            task.add_done_callback(self._finish_host_extension_stop)
+        else:
+            task = self._host_extension_stop_task
+            if task is None or self._host_extension_stop_timed_out:
+                return
+        done, _ = await asyncio.wait({task}, timeout=_HOST_EXTENSION_STOP_TIMEOUT_S)
+        if not done:
+            self._host_extension_stop_timed_out = True
+            _logger.warning(
+                "Optional host extension stop exceeded %.1fs; continuing host shutdown",
+                _HOST_EXTENSION_STOP_TIMEOUT_S,
+            )
+            task.cancel()
+        else:
+            self._finish_host_extension_stop(task)
+
     def _tracked_runner_pids(self) -> set[int]:
         """Return child PIDs whose exit status still belongs to a process handle.
 
@@ -1861,6 +1992,8 @@ class HostProcess:
         zygote_pid = self._zygote.unreaped_pid if self._zygote is not None else None
         if zygote_pid is not None:
             pids.add(zygote_pid)
+        if self._host_extension is not None:
+            pids.update(self._host_extension.owned_pids)
         # asyncio collects the host-owned Chrome's exit; the supervisor reads its code.
         chrome_pid = self._chrome_browser.child_pid if self._chrome_browser is not None else None
         if chrome_pid is not None:
@@ -1947,7 +2080,13 @@ class HostProcess:
             return 0
         if child_pids is None:
             child_pids = self._orphan_child_pids()
-        tracked = self._tracked_runner_pids()
+        try:
+            tracked = self._tracked_runner_pids()
+        except Exception:
+            # An extension that cannot report its children must not let the
+            # orphan reaper consume exit statuses that it still owns.
+            _logger.exception("Could not identify host-owned child processes")
+            return 0
         reaped = 0
         for pid in child_pids:
             if pid in tracked:
@@ -2388,9 +2527,11 @@ class HostProcess:
         log_runner_id = (
             token_bound_runner_id(frame.binding_token) if frame.binding_token.strip() else None
         )
+        # The probe scope lets a refusal name this launch's own CLI probe outcome.
         with (
             runner_log_scope(frame.session_id, log_runner_id),
             scheduled_run_scope(frame.scheduled_run, session_id=frame.session_id),
+            launch_probe_scope(),
         ):
             _logger.info(
                 "Runner launch requested",
@@ -2476,11 +2617,19 @@ class HostProcess:
                     )
         if not harness_ready:
             setup_hint = await asyncio.to_thread(harness_setup_hint, frame.harness)
+            # Say whether the CLI is missing or outdated; None when the CLI isn't
+            # the cause (e.g. missing credentials), so the message stays as before.
+            unusable_reason = (
+                await asyncio.to_thread(harness_cli_unusable_reason, frame.harness)
+                if frame.harness is not None
+                else None
+            )
+            reason = f" ({unusable_reason})" if unusable_reason else ""
             return self._launch_failed(
                 frame,
                 (
                     f"harness {frame.harness!r} is not configured on host "
-                    f"{self._identity.name!r} — {setup_hint}"
+                    f"{self._identity.name!r}{reason} — {setup_hint}"
                 ),
                 error_code=HARNESS_NOT_CONFIGURED_ERROR_CODE,
             )
@@ -2623,21 +2772,32 @@ class HostProcess:
         # the spawn land and then tear that runner down.
         with self._host_subprocess_op():
             spawn = asyncio.ensure_future(
-                asyncio.to_thread(self._spawn_runner_proc, env, _session_slug, workspace)
+                asyncio.to_thread(
+                    self._spawn_runner_with_extension,
+                    env,
+                    _session_slug,
+                    workspace,
+                    session_id=frame.session_id,
+                    harness=frame.harness,
+                    runner_id=runner_id,
+                )
             )
             try:
                 proc, log_path = await asyncio.shield(spawn)
+                if frame.stop_evidence:
+                    self._session_stops.started(frame.session_id or "", runner_id)
                 # A runner now exists and may connect on its own.
                 self._spawned_launch_requests.add(frame.request_id)
                 # Forkserver polls block on control IPC, just like spawning.
                 returncode = await asyncio.to_thread(proc.poll)
             except asyncio.CancelledError:
                 task = asyncio.create_task(
-                    self._stop_abandoned_spawn(spawn),
+                    self._stop_abandoned_spawn(
+                        spawn, frame.session_id or "", runner_id, stop_evidence=frame.stop_evidence
+                    ),
                     name="host-stop-abandoned-runner-spawn",
                 )
-                self._runner_stop_tasks.add(task)
-                task.add_done_callback(self._runner_stop_tasks.discard)
+                self._retain_runner_stop(runner_id, task)
                 raise
             except OSError as exc:
                 if frame.request_id in self._spawned_launch_requests:
@@ -2647,6 +2807,8 @@ class HostProcess:
                     f"failed to spawn runner: {exc}",
                 )
         if returncode is not None:
+            if frame.stop_evidence:
+                self._session_stops.completed(frame.session_id or "", runner_id)
             # The runner exited before launch acknowledgement — its actual error
             # is in the captured log, so ship the tail with the result
             # instead of making the user go find the file on the host.
@@ -2662,34 +2824,44 @@ class HostProcess:
         # spawn must not trade a working runner for nothing). Left alive
         # it would idle forever: tunnel still authenticating, transcript
         # forwarder still posting — one leaked generation per relaunch.
-        # The pops run under the _runner_lifecycle_lock the frame
-        # dispatcher holds (mirroring _handle_stop, so the watcher reads
-        # the exit as intentional); the SIGTERM/SIGKILL round itself is
+        # Mark stops under the lifecycle lock; termination itself is
         # detached so a stop that waits out its 5s grace cannot
         # head-of-line block other sessions' launches on this host.
         # A server that names the superseded runners is authoritative: after
         # /clear or /switch the session's old runner serves another session.
         if frame.superseded_runner_ids is not None:
             named = set(frame.superseded_runner_ids)
-            superseded = [(rid, handle) for rid, handle in self._runners.items() if rid in named]
+            superseded = [
+                (rid, handle)
+                for rid, handle in self._runners.items()
+                if rid in named and (not frame.stop_evidence or not handle.stop_in_progress)
+            ]
         elif frame.session_id:
             superseded = [
                 (rid, handle)
                 for rid, handle in self._runners.items()
                 if handle.session_id == frame.session_id
+                and (not frame.stop_evidence or not handle.stop_in_progress)
             ]
         else:
             superseded = []
         for rid, handle in superseded:
             self._runners.pop(rid, None)
             handle.stop_requested = True
-            self._spawn_superseded_stop(rid, handle, frame.session_id or "")
+            if frame.stop_evidence:
+                handle.stop_in_progress = True
+                self._session_stops.started(handle.session_id or "", rid)
+                self._session_stops.stopping(handle.session_id or "", rid)
+            self._spawn_superseded_stop(
+                rid, handle, frame.session_id or "", stop_evidence=frame.stop_evidence
+            )
         self._runners[runner_id] = _RunnerHandle(
             proc=proc,
             log_path=log_path,
             session_id=frame.session_id or None,
             connect_marker=_connect_marker_path(log_path),
             create_time=_proc.process_create_time(proc.pid),
+            stop_evidence=frame.stop_evidence,
         )
         launch_context = current_scheduled_run()
         with scheduled_run_scope(None, session_id=frame.session_id):
@@ -2763,6 +2935,31 @@ class HostProcess:
             self._zygote_disabled = True
             return None
         return zygote
+
+    def _spawn_runner_with_extension(
+        self,
+        env: dict[str, str],
+        session_slug: str,
+        workspace: Path,
+        *,
+        session_id: str | None,
+        harness: str | None,
+        runner_id: str,
+    ) -> tuple[subprocess.Popen[bytes] | ZygoteRunnerProc, Path]:
+        """Prepare optional host-local state without delaying the event loop."""
+        extension = self._host_extension
+        if extension is not None:
+            try:
+                extension.before_runner_spawn(
+                    session_id=session_id,
+                    harness=harness,
+                    workspace=workspace,
+                    runner_id=runner_id,
+                    server_url=self._server_url,
+                )
+            except Exception:
+                _logger.exception("Optional host extension could not prepare runner launch")
+        return self._spawn_runner_proc(env, session_slug, workspace)
 
     def _spawn_runner_proc(
         self,
@@ -2869,6 +3066,10 @@ class HostProcess:
     async def _stop_abandoned_spawn(
         self,
         spawn: asyncio.Future[tuple[subprocess.Popen[bytes] | ZygoteRunnerProc, Path]],
+        session_id: str,
+        runner_id: str,
+        *,
+        stop_evidence: bool = False,
     ) -> None:
         """Tear down a runner whose launch was cancelled before registration.
 
@@ -2879,6 +3080,9 @@ class HostProcess:
         the terminate/wait round-trips are blocking control-socket exchanges.
 
         :param spawn: The retained spawn future.
+        :param session_id: Session whose cancelled launch spawned the runner.
+        :param runner_id: Exact generation being terminated.
+        :param stop_evidence: Retain completion only for an opted-in launch.
         """
         try:
             proc, _log_path = await asyncio.shield(spawn)
@@ -2891,7 +3095,17 @@ class HostProcess:
             proc.pid,
         )
         try:
-            await self._stop_runner_and_trigger(proc, "runner_spawn_abandoned")
+            if stop_evidence:
+                self._session_stops.started(session_id, runner_id)
+                self._session_stops.stopping(session_id, runner_id)
+                await self._session_stops.finish(
+                    session_id,
+                    runner_id,
+                    self._stop_runner_and_trigger(proc, "runner_spawn_abandoned"),
+                    confirmed=bool,
+                )
+            else:
+                await self._stop_runner_and_trigger(proc, "runner_spawn_abandoned")
             if isinstance(proc, ZygoteRunnerProc):
                 # No watcher owns an abandoned spawn's retained exit status.
                 await asyncio.to_thread(proc.wait, timeout=5.0)
@@ -2950,11 +3164,38 @@ class HostProcess:
                 status="failed",
                 error=f"unknown runner: {frame.runner_id}",
             )
+        if not (frame.stop_evidence or handle.stop_evidence):
+            result, _ = await self._finish_claimed_stop(frame, handle)
+            return result
+        handle.stop_in_progress = True
+        # A stop can opt in after launch; its watcher must retain a later witnessed exit.
+        handle.stop_evidence = True
+        self._session_stops.started(handle.session_id or "", frame.runner_id)
+        self._session_stops.stopping(handle.session_id or "", frame.runner_id)
+        completion: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._track_pending_runner_stop(frame.runner_id, completion)
+        try:
+            result, _ = await self._session_stops.finish(
+                handle.session_id or "",
+                frame.runner_id,
+                self._finish_claimed_stop(frame, handle),
+                confirmed=lambda result: result[1],
+            )
+            return result
+        finally:
+            completion.set_result(None)
+            if handle.exit_observed_during_stop and frame.runner_id not in self._runners:
+                self._complete_runner_stop(frame.runner_id, handle)
+            handle.stop_in_progress = False
+
+    async def _finish_claimed_stop(
+        self, frame: HostStopRunnerFrame, handle: _RunnerHandle
+    ) -> tuple[HostStopRunnerResultFrame, bool]:
         # The poll/terminate/wait round-trips are lock-free waitpid calls for a
         # direct-Popen runner, but blocking control-socket exchanges for a
         # zygote-forked one — run them off the loop so a wedged zygote can't
         # freeze the daemon's control handler.
-        await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
+        confirmed = await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
         _logger.info("Stopped runner %s", frame.runner_id)
         if self._chrome_browser is not None:
             # Sessions whose current runner this was end; their tabs go with them. A
@@ -2977,32 +3218,50 @@ class HostProcess:
             runner_id=frame.runner_id,
             session_id=handle.session_id,
         )
-        return HostStopRunnerResultFrame(
-            request_id=frame.request_id,
-            status="stopped",
+        if (
+            frame.stop_evidence
+            and handle.exit_observed_during_stop
+            and frame.runner_id not in self._runners
+        ):
+            confirmed = True
+        return (
+            HostStopRunnerResultFrame(
+                request_id=frame.request_id,
+                status="stopped",
+                exit_confirmed=confirmed if frame.stop_evidence else None,
+            ),
+            confirmed,
         )
 
     def _spawn_superseded_stop(
-        self, runner_id: str, handle: _RunnerHandle, session_id: str
+        self,
+        runner_id: str,
+        handle: _RunnerHandle,
+        session_id: str,
+        *,
+        stop_evidence: bool = False,
     ) -> None:
         """
         Terminate a superseded runner as a retained background task.
 
-        The handle is already popped from ``self._runners`` (so its watcher
-        reads the exit as intentional); only the SIGTERM/SIGKILL round runs
-        detached, keeping the frame dispatcher's lifecycle lock free while
-        a stubborn runner waits out its termination grace. A failure here
-        is logged loudly — the process would otherwise linger untracked
-        until the orphan reaper collects it post-exit.
-
-        :param runner_id: The superseded runner's id (for logging).
-        :param handle: Its popped :class:`_RunnerHandle`.
-        :param session_id: The session being relaunched (for logging).
+        Untrack the handle before scheduling termination under the lifecycle lock.
         """
+        if stop_evidence:
+            handle.stop_evidence = True
+            if self._runners.get(runner_id) is handle:
+                self._runners.pop(runner_id)
 
         async def _stop_and_log() -> None:
             try:
-                await self._stop_runner_and_trigger(handle.proc, "runner_superseded")
+                if stop_evidence:
+                    await self._session_stops.finish(
+                        handle.session_id or "",
+                        runner_id,
+                        self._stop_runner_and_trigger(handle.proc, "runner_superseded"),
+                        confirmed=bool,
+                    )
+                else:
+                    await self._stop_runner_and_trigger(handle.proc, "runner_superseded")
                 _logger.info(
                     "Stopped superseded runner %s for session %s",
                     runner_id,
@@ -3016,20 +3275,49 @@ class HostProcess:
                     session_id,
                     exc_info=True,
                 )
+            finally:
+                if stop_evidence:
+                    if handle.exit_observed_during_stop and runner_id not in self._runners:
+                        self._complete_runner_stop(runner_id, handle)
+                    handle.stop_in_progress = False
 
         task = asyncio.create_task(_stop_and_log())
+        self._retain_runner_stop(runner_id, task)
+
+    def _track_pending_runner_stop(self, runner_id: str, completion: asyncio.Future[None]) -> None:
+        pending = getattr(self, "_pending_runner_stops", None)
+        if pending is None:
+            pending = self._pending_runner_stops = {}
+        stops = pending.setdefault(runner_id, set())
+        stops.add(completion)
+
+        def finished(done: asyncio.Future[None]) -> None:
+            stops.discard(done)
+            if not stops:
+                pending.pop(runner_id, None)
+
+        completion.add_done_callback(finished)
+
+    def _retain_runner_stop(self, runner_id: str, task: asyncio.Task[None]) -> None:
         self._runner_stop_tasks.add(task)
         task.add_done_callback(self._runner_stop_tasks.discard)
+        self._track_pending_runner_stop(runner_id, task)
+
+    def _complete_runner_stop(self, runner_id: str, handle: _RunnerHandle) -> None:
+        if handle.stop_evidence:
+            self._session_stops.completed(handle.session_id or "", runner_id)
+        if self._runners.get(runner_id) is handle:
+            self._runners.pop(runner_id)
 
     async def _stop_runner_and_trigger(
         self,
         proc: subprocess.Popen[bytes] | ZygoteRunnerProc,
         reason: str,
-    ) -> None:
-        """Finish runner termination before triggering host maintenance."""
+    ) -> bool:
+        """Attempt runner termination and report whether its exit was confirmed."""
         stop_task = asyncio.create_task(asyncio.to_thread(self._stop_runner_proc, proc))
         try:
-            await asyncio.shield(stop_task)
+            return await asyncio.shield(stop_task)
         except asyncio.CancelledError:
             with contextlib.suppress(Exception):
                 await stop_task
@@ -3039,7 +3327,7 @@ class HostProcess:
                 self._trigger_maintenance(reason)
 
     @staticmethod
-    def _stop_runner_proc(proc: subprocess.Popen[bytes] | ZygoteRunnerProc) -> None:
+    def _stop_runner_proc(proc: subprocess.Popen[bytes] | ZygoteRunnerProc) -> bool:
         """Terminate a runner: SIGTERM, brief wait, then SIGKILL. Blocking.
 
         Runs on a worker thread (see :meth:`_handle_stop`). Forked runners
@@ -3048,10 +3336,9 @@ class HostProcess:
         :param proc: The runner process handle (Popen or zygote shim).
         """
         if isinstance(proc, ZygoteRunnerProc):
-            proc.stop()
-            return
+            return proc.stop()
         if proc.poll() is not None:
-            return
+            return True
         proc.terminate()
         try:
             proc.wait(timeout=5.0)
@@ -3063,6 +3350,9 @@ class HostProcess:
             # window, then move on.
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=5.0)
+                return True
+            return False
+        return True
 
     def _track_pending_runner_launch(
         self, runner_id: str, completion: asyncio.Future[None]
@@ -3077,6 +3367,25 @@ class HostProcess:
                 self._pending_runner_launches.pop(runner_id, None)
 
         completion.add_done_callback(_finished)
+
+    async def _session_stop_status(self, session_id: str, runner_id: str) -> str:
+        """Report exact-generation exit evidence this host process witnessed."""
+        if any(
+            not stop.done()
+            for stop in getattr(self, "_pending_runner_stops", {}).get(runner_id, ())
+        ):
+            return "teardown_in_progress"
+        status = self._session_stops.status(session_id, runner_id)
+        # Tracking may outlive a claimed handle; require exit proof below.
+        if status != "unknown" and (status != "running" or runner_id in self._runners):
+            return status
+        if runner_id in self._runners or runner_id in self._pending_runner_launches:
+            return "unknown"
+        if self._session_stops.has_confirmed_exit(
+            session_id, runner_id
+        ) and not self._session_stops.runner_may_be_running(runner_id):
+            return "stopped"
+        return "unknown"
 
     async def _handle_runner_status(
         self,
@@ -3132,8 +3441,7 @@ class HostProcess:
         """Watch a spawned runner and report an unexpected exit.
 
         Polls the runner subprocess until it exits. An exit while the
-        runner is still tracked in ``self._runners`` is unexpected (a
-        ``host.stop_runner`` pops the entry *before* terminating), so
+        runner has no intentional stop pending is unexpected, so
         the watcher composes the exit error — code plus log tail — and
         reports it to the server via ``host.runner_exited``. Without
         this, a runner that crashes before connecting its tunnel
@@ -3157,10 +3465,18 @@ class HostProcess:
         while await asyncio.to_thread(handle.proc.poll) is None:
             await asyncio.sleep(_RUNNER_WATCH_INTERVAL_S)
         if self._runners.get(runner_id) is not handle:
-            # _handle_stop (or _cleanup_runners) removed it first —
+            if handle.stop_evidence and runner_id not in self._runners:
+                if handle.stop_in_progress:
+                    # Retain this handle's exit; publish only after teardown finishes.
+                    handle.exit_observed_during_stop = True
+                else:
+                    self._session_stops.completed(handle.session_id or "", runner_id)
+            # A stop or shutdown removed it first —
             # an intentional termination, not a crash to report.
             return
-        self._runners.pop(runner_id)
+        if handle.stop_evidence and handle.stop_requested:
+            return
+        self._complete_runner_stop(runner_id, handle)
         self._trigger_maintenance("runner_exited")
         had_connected = None
         if handle.connect_marker is not None:
@@ -6235,8 +6551,9 @@ class HostProcess:
 
         Connects to the server, sends hello, and enters the
         receive loop. Reconnects with exponential backoff on
-        disconnect. Ctrl-C exits cleanly; SIGTERM/SIGHUP are logged and end
-        the process (see :mod:`omnigent.host.crash_reporting`).
+        disconnect. Ctrl-C and task cancellation enter the graceful cleanup
+        path; SIGTERM/SIGHUP are logged and end the process without running
+        that path (see :mod:`omnigent.host.crash_reporting`).
 
         :returns: None. Runs until the process is terminated.
         :raises HostConnectError: On a permanent failure — auth /
@@ -6297,6 +6614,7 @@ class HostProcess:
         backoff = _RECONNECT_BASE_S
         rate_limit_backoff = 0.0
         try:
+            await self._start_host_extension()
             self._deferred_warmup_task = asyncio.create_task(
                 self._warm_up_after_first_dial(), name="host-deferred-warmup"
             )
@@ -6617,6 +6935,7 @@ class HostProcess:
             # runners via Popen, so any of their still-orphaned tool
             # grandchildren are now reapable and no tracked pid can be stolen.
             self._reap_orphans_once()
+            await self._stop_host_extension()
             # Stop the runner zygote last: its forked children were just
             # terminated above, and closing its control socket lets it exit.
             if self._zygote is not None:
@@ -7559,6 +7878,14 @@ class HostProcess:
                 stopping_handle = self._claim_runner_for_stop(frame)
             stop_result = await self._finish_stop(frame, stopping_handle)
             await self._send_text(ws, self._encode_frame(stop_result))
+        elif isinstance(frame, HostSessionStopStatusFrame):
+            result = HostSessionStopStatusResultFrame(
+                request_id=frame.request_id,
+                session_id=frame.session_id,
+                runner_id=frame.runner_id,
+                status=await self._session_stop_status(frame.session_id, frame.runner_id),
+            )
+            await self._send_text(ws, self._encode_frame(result))
         elif isinstance(frame, HostRunnerStatusFrame):
             await self._send_text(ws, self._encode_frame(await self._handle_runner_status(frame)))
         elif isinstance(frame, HostStatFrame):
@@ -8071,6 +8398,7 @@ def _serve_host_until_exit(
         server_url,
         lifecycle_lock=lifecycle_lock,
         interactive_shells=interactive_shells,
+        host_extension=load_host_extension(),
         server_still_ours=server_still_ours,
         chrome_browser=chrome_browser_host,
         chrome_browser_requested=chrome_browser,

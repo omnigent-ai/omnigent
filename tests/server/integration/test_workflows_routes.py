@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 import string
 from collections.abc import AsyncIterator
@@ -149,6 +150,40 @@ async def test_session_creation_snapshots_workflow_before_initial_items(
     next_plan = (await client.get(next_journal, headers=_headers())).json()["data"][1]
     assert next_plan["content"]["steps"] == changed.json()["steps"]
     assert len((await client.get(runs_url, headers=_headers())).json()["data"]) == 2
+
+
+async def test_a_workflow_over_32_kib_saves_and_runs_with_its_whole_plan(
+    client: httpx.AsyncClient,
+) -> None:
+    agent = await create_test_agent(client, user=ALICE)
+    steps = [
+        {
+            "id": f"check-{index}",
+            "name": f"Check service {index}",
+            "goal": f"Read service {index}'s alerts, dashboards and recent deploys. " * 12,
+            "depends_on": [f"check-{index - 1}"] if index else [],
+        }
+        for index in range(60)
+    ]
+    assert len(json.dumps(steps).encode()) > 32 * 1024
+    saved = await client.post(
+        "/v1/workflows",
+        json={"name": "Oncall incident", "description": "Investigate a page.", "steps": steps},
+        headers=_headers(),
+    )
+    assert saved.status_code == 200, saved.text
+    assert [step["goal"] for step in saved.json()["steps"]] == [
+        step["goal"].strip() for step in steps
+    ]
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "workflow_id": saved.json()["id"]},
+        headers=_headers(),
+    )
+    assert created.status_code == 201, created.text
+    journal = f"/v1/sessions/{created.json()['id']}/journal"
+    plans = (await client.get(journal, params={"kind": "plan"}, headers=_headers())).json()
+    assert plans["data"][0]["content"]["steps"] == saved.json()["steps"]
 
 
 async def test_a_run_is_titled_for_its_workflow_until_someone_renames_it(

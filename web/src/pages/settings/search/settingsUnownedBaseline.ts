@@ -5,7 +5,7 @@
  */
 export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: string }>> = {
   "src/components/memory/MemoryManager.tsx › MemoryManager › Button": {
-    count: 14,
+    count: 13,
     reason:
       "Settings controls take ownership through attributes; editing controls are unavailable in Settings.",
   },
@@ -26,9 +26,23 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: "Memory editing is unavailable in Settings, which supplies no save operation.",
   },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › button": {
+    count: 1,
+    reason: "Memory row action's ownership comes through attributes, which the guard can't read.",
+  },
   "src/components/memory/MemoryManager.tsx › MemoryManager › input": {
     count: 2,
     reason: "Memory control's ownership comes through attributes, which the guard can't read.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryTreeFolder › Button": {
+    count: 2,
+    reason:
+      "Memory folder row actions' ownership comes through attributes, which the guard can't read.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryTreeFolder › button": {
+    count: 1,
+    reason:
+      "Memory folder row action's ownership comes through attributes, which the guard can't read.",
   },
   "src/components/ModelValueCombobox.tsx › ModelValueCombobox › button": {
     count: 1,

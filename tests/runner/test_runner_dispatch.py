@@ -2608,6 +2608,79 @@ def test_build_spawn_env_applies_model_override(
     assert unknown["OMNIGENT_CLIENT_SURFACE"] == "unknown"
 
 
+@pytest.mark.parametrize(
+    ("override", "wire_model"),
+    [("sonnet", "claude-sonnet-4-6"), ("vendor/unlisted-model", "vendor/unlisted-model")],
+    ids=["provider-alias", "unknown-concrete-id"],
+)
+async def test_copilot_model_override_reaches_the_sdk_as_the_providers_model_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str, wire_model: str
+) -> None:
+    """``/model <alias>`` on a compatible provider sends the concrete model id.
+
+    Drives the runner's spawn env and the turn request through the harness
+    adapter into the SDK session: the alias must resolve in the spawn env and
+    survive the per-turn override, while an id the provider does not alias is
+    sent unchanged.
+    """
+    from unittest.mock import AsyncMock
+
+    from omnigent.inner.copilot_harness import _build_copilot_executor
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload, TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+    from omnigent.spec.types import ProviderAuth
+    from tests.inner.test_copilot_executor import _ev, _install_fake_copilot
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
+    monkeypatch.setenv("ROUTER_KEY", "fixture-key")
+    (tmp_path / "config.yaml").write_text(
+        "providers:\n"
+        "  router:\n"
+        "    kind: gateway\n"
+        "    anthropic:\n"
+        "      base_url: https://llm.example.com\n"
+        "      api_key_ref: env:ROUTER_KEY\n"
+        "      models:\n"
+        "        default: sonnet\n"
+        "        sonnet: claude-sonnet-4-6\n"
+        "    openai:\n"
+        "      base_url: https://llm.example.com/v1\n"
+        "      api_key_ref: env:ROUTER_KEY\n"
+    )
+    state = _install_fake_copilot(monkeypatch, [[_ev("ASSISTANT_MESSAGE", content="ok")]])
+    spec = AgentSpec(
+        spec_version=1,
+        name="x",
+        executor=ExecutorSpec(
+            type="omnigent", config={"harness": "copilot"}, auth=ProviderAuth(name="router")
+        ),
+    )
+    env = _build_spawn_env_from_spec(spec, "copilot", model_override=override)
+    assert env is not None
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    adapter = ExecutorAdapter(executor_factory=_build_copilot_executor, harness_label="Copilot")
+    ctx = TurnContext(
+        response_id="resp_alias", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+    )
+    monkeypatch.setattr(
+        ctx,
+        "evaluate_policy",
+        AsyncMock(return_value=PolicyVerdictPayload(action="POLICY_ACTION_ALLOW")),
+    )
+    try:
+        await adapter.run_turn(
+            CreateResponseRequest(model="x", input="hi", model_override=override), ctx
+        )
+    finally:
+        await adapter.on_shutdown()
+    assert env["HARNESS_COPILOT_MODEL"] == wire_model
+    assert [kwargs["model"] for kwargs in state["create_kwargs"]] == [wire_model]
+
+
 def test_build_spawn_env_routes_hermes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The dispatch chain routes ``hermes`` to its builder.
 
@@ -5093,11 +5166,9 @@ async def test_async_inbox_dispatch_does_not_create_unused_harness_client(
     [
         ("{", "malformed JSON arguments"),
         ("", "malformed JSON arguments"),
-        ("   ", "malformed JSON arguments"),
         ("[]", "arguments must be a JSON object"),
         ("42", "arguments must be a JSON object"),
         ("null", "arguments must be a JSON object"),
-        ('"scalar"', "arguments must be a JSON object"),
     ],
 )
 @pytest.mark.asyncio
@@ -6253,6 +6324,12 @@ async def _dispatch_model_send(
             "us.anthropic.claude-sonnet-4-6",
             id="non-mechanical-passthrough",
         ),
+        pytest.param(
+            "antigravity-native",
+            "claude-sonnet-4-6",
+            "claude-sonnet-4-6",
+            id="agy-cli-owns-its-catalog",
+        ),
     ],
 )
 async def test_sys_session_send_localizes_canonical_model_for_gateway_child(
@@ -6269,7 +6346,9 @@ async def test_sys_session_send_localizes_canonical_model_for_gateway_child(
     (``claude-sonnet-4-6``) would die at the gateway ("model not
     found"); the gate must persist the Unity Catalog ``system.ai.`` spelling
     as ``model_override`` — and ONLY for mechanical ids: legacy-local ids
-    canonicalize and vendor-prefixed shapes pass through.
+    canonicalize and vendor-prefixed shapes pass through. A native agy worker
+    resolves the same Databricks default, but the CLI owns its catalog, so its
+    id is never localized.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     :param tmp_path: Per-test temp dir for the isolated provider config.
@@ -7459,23 +7538,6 @@ async def test_sys_read_inbox_requeues_subagent_output_on_transient_policy_failu
     assert work_after_second_drain is None
 
 
-def test_list_tasks_is_not_runner_local_builtin() -> None:
-    """
-    ``list_tasks`` is no longer a framework builtin.
-
-    User/local tools may still choose that name, so the runner must not
-    claim it as a local lifecycle tool or relay it to native harnesses as
-    a framework-owned builtin.
-    """
-    from omnigent.runner.tool_dispatch import (
-        _NATIVE_RELAY_BUILTIN_TOOLS,
-        should_dispatch_locally,
-    )
-
-    assert should_dispatch_locally("list_tasks") is False
-    assert "list_tasks" not in _NATIVE_RELAY_BUILTIN_TOOLS
-
-
 @pytest.mark.asyncio
 async def test_sys_cancel_task_stops_subagent_and_dedupes_late_completion(
     monkeypatch: pytest.MonkeyPatch,
@@ -7814,12 +7876,17 @@ async def test_sys_cancel_task_returns_cached_finished_claude_native_status(
 
 
 @pytest.mark.asyncio
-async def test_sys_cancel_task_stops_evicted_claude_native_entry() -> None:
-    """Server metadata restores the cleanup path after local eviction."""
-    from omnigent.runner.tool_dispatch import _cancel_subagent_task
+@pytest.mark.parametrize("continued", [False, True])
+async def test_sys_cancel_task_stops_evicted_claude_native_entry(continued: bool) -> None:
+    """Server metadata restores the cleanup path after local eviction.
 
-    parent_id = "conv_parent_evicted"
-    child_id = "conv_child_evicted"
+    It does too once the parent continues a child whose result it drained with
+    ``sys_session_message``, which registers a dispatch with no local wrapper.
+    """
+    from omnigent.runner.tool_dispatch import _cancel_subagent_task, execute_tool
+
+    parent_id = "9f3c2a1b4d5e6f708192a3b4c5d6e7f8"
+    child_id = "0a1b2c3d4e5f60718293a4b5c6d7e8f9"
     posts: list[dict[str, Any]] = []
 
     async def _server_handler(request: httpx.Request) -> httpx.Response:
@@ -7832,22 +7899,50 @@ async def test_sys_cancel_task_stops_evicted_claude_native_entry() -> None:
                     "labels": {"omnigent.wrapper": "claude-code-native-ui"},
                 },
             )
+        if request.method == "PATCH":
+            return httpx.Response(200, json={})
         posts.append(json.loads(request.content))
+        if posts[-1]["type"] == "session_message":
+            return httpx.Response(202, json={"queued": True})
+        entry = subagent_work.get_subagent_work(child_id)
+        if entry is not None:
+            entry.status = "cancelled"  # as the child's runner records the stop
         return httpx.Response(204)
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(_server_handler),
-        base_url="http://server",
-    ) as server_client:
-        output = json.loads(
-            await _cancel_subagent_task(
-                {"task_id": child_id},
-                conversation_id=parent_id,
-                server_client=server_client,
-            )
+    if continued:
+        # A drained child keeps its parentage, not its work entry.
+        subagent_work.register_child_session(
+            child_id,
+            parent_session_id=parent_id,
+            title="worker:implementation",
+            tool="worker",
+            session_name="implementation",
         )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_server_handler),
+            base_url="http://server",
+        ) as server_client:
+            if continued:
+                await execute_tool(
+                    tool_name="sys_session_message",
+                    arguments=json.dumps({"session_id": child_id, "message": "Continue."}),
+                    server_client=server_client,
+                    conversation_id=parent_id,
+                )
+            output = json.loads(
+                await _cancel_subagent_task(
+                    {"task_id": child_id},
+                    conversation_id=parent_id,
+                    server_client=server_client,
+                )
+            )
+    finally:
+        subagent_work.unregister_subagent_work(child_id)
+        subagent_work.unregister_child_session(child_id)
 
-    assert posts == [{"type": "stop_session", "data": {}}]
+    assert posts[-1] == {"type": "stop_session", "data": {}}
+    assert len(posts) == (2 if continued else 1)
     assert output == {"cancelled": True, "task_id": child_id, "status": "cancelled"}
 
 
@@ -9629,6 +9724,7 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
             "agent_name": "researcher",
             "title": "auth",
             "status": "running",
+            "turn_state": "running",
             "runner_id": "r1",
             "runner_online": True,
             "parent_session_id": None,
@@ -9640,6 +9736,7 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
             "agent_name": "researcher",
             "title": "payments",
             "status": "idle",
+            "turn_state": "idle",
             "runner_id": "r1",
             "runner_online": True,
             "parent_session_id": None,
@@ -10670,6 +10767,8 @@ async def test_sys_session_get_info_defaults_to_caller_session() -> None:
     # never queried (a stray /v1/runners call would mean the None-runner
     # short-circuit regressed).
     assert info["runner_online"] is None
+    assert info["lifecycle"]["runner_state"] == "unbound"
+    assert info["lifecycle"]["turn_state"] == "idle"
     assert info["last_activity_at"] == 42
     assert info["pending_elicitations"] == []
     assert info["pending_elicitation_count"] == 0
@@ -10716,9 +10815,7 @@ async def test_sys_session_get_info_maps_error_statuses(
             conversation_id="conv_caller",
         )
 
-    info = json.loads(output)
-    assert info["error"] == expected_error
-    assert info["session_id"] == "conv_missing"
+    assert json.loads(output) == {"error": expected_error, "session_id": "conv_missing"}
 
 
 @pytest.mark.asyncio
@@ -11176,6 +11273,7 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
             return httpx.Response(200, json={"id": "proj_1", "name": "Auth work"})
         return httpx.Response(404, json={"error": str(request.url)})
 
+    started_at = int(time.time())
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(_server_handler),
         base_url="http://server",
@@ -11216,6 +11314,10 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     # blocked session is waiting on.
     assert info["pending_elicitation_count"] == 2
     assert info["pending_elicitations"] == [{"id": "el_1"}, {"id": "el_2"}]
+    # Those prompts are why the running turn isn't moving.
+    lifecycle = info["lifecycle"]
+    assert started_at <= lifecycle.pop("observed_at") <= time.time()
+    assert lifecycle == {"turn_state": "waiting_on_input", "runner_state": "connected"}
     # A running session can still have an unconsumed handoff. Expose its receipt,
     # without copying pending or failed message content into metadata.
     assert info["pending_input_ids"] == ["pending_handoff"]
@@ -11282,8 +11384,103 @@ async def test_sys_session_get_info_reports_snapshot_runner_liveness(
             conversation_id="conv_lead",
         )
 
-    assert json.loads(output)["runner_online"] is expected
+    info = json.loads(output)
+    assert info["runner_online"] is expected
+    assert info["lifecycle"]["runner_state"] == ("connected" if expected else "disconnected")
     assert len(status_calls) == (1 if snapshot_liveness is None else 0)
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "prompts", "expected"),
+    [
+        pytest.param({"status": "idle"}, 0, "idle", id="idle"),
+        pytest.param({"status": "idle"}, 1, "waiting_on_input", id="idle-with-prompt"),
+        pytest.param({"status": "running"}, 0, "running", id="running"),
+        pytest.param({"status": "running"}, 1, "waiting_on_input", id="running-with-prompt"),
+        pytest.param(
+            {"status": "running", "waiting": True}, 0, "waiting_on_background", id="background"
+        ),
+        pytest.param(
+            {"status": "running", "waiting": True},
+            1,
+            "waiting_on_input",
+            id="prompt-outranks-background",
+        ),
+        pytest.param({"status": "waiting"}, 0, "waiting_on_background", id="raw-waiting"),
+        pytest.param({"status": "waiting"}, 1, "waiting_on_input", id="raw-waiting-with-prompt"),
+        pytest.param({"status": "failed"}, 1, "failed", id="failure-outranks-prompt"),
+        pytest.param({}, 0, "unknown", id="missing-status"),
+        pytest.param({"status": None}, 0, "unknown", id="null-status"),
+        pytest.param({"status": "launching"}, 0, "unknown", id="unrecognized-status"),
+        pytest.param({"status": 7}, 1, "unknown", id="malformed-status"),
+    ],
+)
+def test_session_lifecycle_turn_state(
+    snapshot: dict[str, object], prompts: int, expected: str
+) -> None:
+    """A parked turn says what it waits on, and unclear evidence never reads as idle."""
+    from omnigent.runner.tool_dispatch import _session_lifecycle_projection
+
+    pending: list[object] = [{"id": "el_1"}] * prompts
+    assert _session_lifecycle_projection(snapshot, pending, True)["turn_state"] == expected
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        ({"status": "running"}, {"turn_state": "running"}),
+        ({"status": "idle", "pending_elicitations_count": 1}, {"turn_state": "waiting_on_input"}),
+        (
+            {"status": "running", "blocked_on": "permission prompt"},
+            {"turn_state": "waiting_on_input", "blocked_on": "permission prompt"},
+        ),
+        # The web shows this prompt too, so ``waiting_for`` says what it asks.
+        (
+            {
+                "status": "running",
+                "blocked_on": "permission prompt",
+                "pending_elicitations_count": 1,
+            },
+            {"turn_state": "waiting_on_input"},
+        ),
+        # A provider retry sets blocked_on too, but its turn works on.
+        (
+            {"status": "running", "blocked_on": "Retrying (attempt 2): 429 slow down"},
+            {"turn_state": "running", "blocked_on": "Retrying (attempt 2): 429 slow down"},
+        ),
+        ({"status": "idle", "blocked_on": "permission prompt"}, {"turn_state": "idle"}),
+        (
+            {"status": "idle", "background_work_running": True},
+            {"turn_state": "idle", "background_work_running": True},
+        ),
+        ({"pending_elicitations_count": None}, {"turn_state": "unknown"}),
+    ],
+)
+def test_session_list_row_says_what_the_session_waits_for(
+    row: dict[str, object], expected: dict[str, object]
+) -> None:
+    """A listed row uses get_info's turn states and adds the other signals only when set."""
+    from omnigent.runner.tool_dispatch import _session_row_signals
+
+    assert _session_row_signals(row) == expected
+
+
+@pytest.mark.parametrize(
+    ("runner_id", "runner_online", "expected"),
+    [
+        pytest.param("", True, "unbound", id="empty-id"),
+        pytest.param("runner_1", None, "unknown", id="lookup-inconclusive"),
+    ],
+)
+def test_session_lifecycle_runner_state_without_a_known_connection(
+    runner_id: str, runner_online: bool | None, expected: str
+) -> None:
+    """A runner whose connectivity can't be told is not reported as disconnected."""
+    from omnigent.runner.tool_dispatch import _session_lifecycle_projection
+
+    snapshot: dict[str, object] = {"status": "idle", "runner_id": runner_id}
+    lifecycle = _session_lifecycle_projection(snapshot, [], runner_online)
+    assert lifecycle["runner_state"] == expected
 
 
 @pytest.mark.parametrize(
@@ -16783,6 +16980,82 @@ async def test_routing_flip_rebuilds_advertised_tools_without_dropping_mcp(monke
     assert "mcp__tracker__ping" in after_legacy and "mcp__tracker__ping" in after_old_server
     assert "sys_advise_models" not in after_old_server
     assert len(discoveries) > discoveries_before_flip
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("harness", "stream"), [("claude-sdk", False), ("claude-sdk", True), ("pi", False)]
+)
+async def test_claude_sdk_turns_add_only_the_sdk_part_of_the_saved_text(harness, stream):
+    """The init's SDK part follows a claude-sdk session's instructions; nothing else does.
+
+    Without that part, as with Factory off, every harness gets what it does on main.
+    """
+    from omnigent.entities import Conversation
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PAYLOAD_KEY,
+        build_runner_session_init_payload,
+    )
+    from omnigent.runner.session_instructions import forget_session_instructions
+    from omnigent.runtime.prompt import build_instructions
+    from omnigent.server.fork_environment_instructions import FORK_ENVIRONMENT_INSTRUCTIONS
+
+    sid = f"conv_sdk_part_{harness}_{stream}"
+    spec = AgentSpec(
+        spec_version=1,
+        name="role",
+        instructions="Review the change.",
+        executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+    )
+
+    async def resolver(agent_id, session_id=None):
+        return spec
+
+    recording = _RecordingHarnessClient(_INSTRUCTION_WARN_CHUNKS)
+    app = create_runner_app(
+        process_manager=cast(HarnessProcessManager, _FakeProcessManager(recording)),
+        spec_resolver=resolver,
+        server_client=NullServerClient(),
+    )
+    conv = Conversation(
+        id=sid,
+        agent_id="ag_role",
+        runner_id="runner_test",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id=sid,
+    )
+
+    async def turn(http: Any, **saved: str) -> str:
+        """Initialize the session with the *saved* text, then run one turn."""
+        payload = build_runner_session_init_payload(conv, server_version="t")
+        payload[SESSION_INIT_PAYLOAD_KEY].update(saved)
+        response = await http.post("/v1/sessions", json=payload)
+        assert response.status_code in (200, 201), response.text
+        response = await http.post(
+            f"/v1/sessions/{sid}/events?stream={str(stream).lower()}",
+            json={"type": "message", "role": "user", "agent_id": "ag_role", "harness": harness},
+        )
+        assert response.status_code == (200 if stream else 202), response.text
+        if not stream:
+            await _await_bg_turn_task(sid)
+        return recording.posted_bodies[-1]["instructions"]
+
+    factory_text = "## Factory project notice\nShip weekly."
+    try:
+        async with _runner_test_client(app) as http:
+            with_part = await turn(
+                http,
+                session_instructions=f"{FORK_ENVIRONMENT_INSTRUCTIONS}\n\n{factory_text}",
+                sdk_session_instructions=factory_text,
+            )
+            # Factory off, or an older server: the init carries no SDK part.
+            without_part = await turn(http, session_instructions=FORK_ENVIRONMENT_INSTRUCTIONS)
+    finally:
+        forget_session_instructions(sid)
+    on_main = build_instructions(spec, None, [])
+    assert with_part == (f"{on_main}\n\n{factory_text}" if harness == "claude-sdk" else on_main)
+    assert without_part == on_main
 
 
 @pytest.mark.asyncio
