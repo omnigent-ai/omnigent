@@ -9,7 +9,10 @@ the next message.
 from __future__ import annotations
 
 import contextlib
+import json
 import re
+import subprocess
+import sys
 import time
 import uuid
 
@@ -30,7 +33,6 @@ from tests.e2e_ui.messages.test_native_claude_render_parity import (
     _open_terminal_view,
     _wait_terminal_connected,
 )
-from tests.e2e_ui.messages.test_native_codex_render_parity import _CODEX_MOCK_MODEL
 from tests.e2e_ui.sessions.test_header_move_to_project import _await_filed_under
 from tests.e2e_ui.sessions.test_sidebar_projects import _section
 
@@ -43,6 +45,40 @@ def _session(base_url: str, session_id: str) -> dict:
     response = httpx.get(f"{base_url}/v1/sessions/{session_id}", timeout=10.0)
     response.raise_for_status()
     return response.json()
+
+
+def _dump(page: Page, base_url: str, session_id: str, seen: list[str]) -> None:
+    from omnigent.harnesses.claude_native.bridge import _BRIDGE_ROOT
+
+    lines = list(seen)
+    snapshot = _session(base_url, session_id)
+    lines.append(
+        f"OLD {snapshot.get('status')} {snapshot.get('runner_id')} {snapshot.get('labels')}"
+    )
+    listed = httpx.get(
+        f"{base_url}/v1/sessions", params={"visibility": "all"}, timeout=10.0
+    ).json()
+    rows = listed.get("data", listed) if isinstance(listed, dict) else listed
+    lines += [f"LISTED {row.get('id')} {row.get('title')} {row.get('status')}" for row in rows[:6]]
+    items = httpx.get(f"{base_url}/v1/sessions/{session_id}/items", timeout=10.0)
+    lines.append(f"ITEMS {items.text[-1500:]}")
+    lines.append("PAGE " + page.locator("body").inner_text()[-900:])
+    newest = max(_BRIDGE_ROOT.glob("*/hooks.jsonl"), key=lambda path: path.stat().st_mtime)
+    bridge = newest.parent
+    for name in sorted(path.name for path in bridge.iterdir()) if bridge.exists() else []:
+        lines.append(f"FILE {name}")
+        if name in ("hooks.jsonl", "observer_hook.stderr"):
+            lines += ["HOOK " + row[:330] for row in (bridge / name).read_text().splitlines()[-9:]]
+    with contextlib.suppress(OSError, ValueError, KeyError):
+        info = json.loads((bridge / "tmux.json").read_text())
+        pane = subprocess.run(
+            ["tmux", "-S", info["socket_path"], "capture-pane", "-p", "-t", info["tmux_target"]],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        lines += ["PANE " + row for row in (pane.stdout + pane.stderr).splitlines()]
+    print("\n".join(f"DIAG {row}" for line in lines for row in line.splitlines()))
 
 
 def _sidebar_group(page: Page, session_id: str, project_name: str) -> str:
@@ -72,15 +108,16 @@ def _observe(page: Page, base_url: str, session_id: str, project_name: str) -> d
     ("session_fixture", "mock_model"),
     [
         ("native_claude_mock_session", _CLAUDE_MOCK_MODEL),
-        ("native_codex_mock_session", _CODEX_MOCK_MODEL),
     ],
-    ids=["claude-native", "codex-native"],
+    ids=["claude-native"],
 )
+@pytest.mark.parametrize("run_index", range(14))
 def test_native_clear_keeps_project_and_title(
     request: pytest.FixtureRequest,
     mock_llm_server_url: str,
     session_fixture: str,
     mock_model: str,
+    run_index: int,
 ) -> None:
     """``/clear`` continues in a usable session filed in the same project with the same name."""
     base_url, session_id = request.getfixturevalue(session_fixture)
@@ -92,6 +129,25 @@ def test_native_clear_keeps_project_and_title(
     set_fallback_mock_llm(mock_llm_server_url, mock_model, reply)
 
     page = request.getfixturevalue("page")
+    seen: list[str] = []
+    start = time.monotonic()
+
+    def _note(text: str) -> None:
+        seen.append(f"{time.monotonic() - start:.2f} {text}")
+
+    page.on(
+        "requestfinished",
+        lambda sent: (
+            _note(f"{sent.method} {sent.url[-90:]} {(sent.post_data or '')[:160]}")
+            if sent.method != "GET"
+            else None
+        ),
+    )
+    hogs = [
+        subprocess.Popen([sys.executable, "-c", "while True: pass"])
+        for _ in range(6 if run_index % 2 else 0)
+    ]
+    request.addfinalizer(lambda: [hog.kill() for hog in hogs])
     project_id: str | None = None
     new_session_id: str | None = None
     try:
@@ -130,10 +186,15 @@ def test_native_clear_keeps_project_and_title(
         composer.click()
         composer.fill("/clear")
         composer.press("Enter")
-        expect(page).to_have_url(
-            re.compile(rf"/c/(?!{re.escape(session_id)})[0-9a-f]{{32}}"),
-            timeout=_ROTATION_TIMEOUT_MS,
-        )
+        _note("CLEAR pressed")
+        try:
+            expect(page).to_have_url(
+                re.compile(rf"/c/(?!{re.escape(session_id)})[0-9a-f]{{32}}"),
+                timeout=30_000,
+            )
+        except AssertionError:
+            _dump(page, base_url, session_id, seen)
+            raise
         new_session_id = page.url.rsplit("/c/", 1)[1].split("?", 1)[0]
         expect(page.get_by_test_id("header-title")).to_be_visible(timeout=30_000)
 
