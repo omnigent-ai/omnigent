@@ -372,6 +372,7 @@ from omnigent.server.session_metadata_logging import log_session_metadata
 from omnigent.server.session_orchestration import (
     peer_message_context,
     require_orchestration_source,
+    resolved_forwards,
 )
 from omnigent.server.session_wake import start_session_wake, wake_due, wake_start_failures
 from omnigent.server.startup_inputs import (
@@ -2247,6 +2248,7 @@ def register_events_routes(
                 source,
                 session_id,
                 message=body.data.get("message"),
+                resolved=resolved_forwards(request),
             )
             if destination is not None and destination.duplicate:
                 from omnigent.factory.session_messaging import DUPLICATE_FORWARD_ANSWER
@@ -2290,6 +2292,23 @@ def register_events_routes(
                     )
                 if forwarding_cap is not None and not caps_enabled:
                     raise cap_not_preserved()
+            if destination is not None and destination.forward is not None:
+                from omnigent.factory.session_messaging import forward_occurrence
+                from omnigent.planes.api import delivery_keeps_level_cap
+
+                # A rule watcher's forward reaches the Lead only as its receipt's turn, which
+                # keeps the forward's cap.
+                state = request.app.state
+                return await forward_occurrence(
+                    state.factory,
+                    state.deliver_factory_turn,
+                    state.factory_owner_scope,
+                    source_id=source.id,
+                    forward=destination.forward,
+                    message=body.data.get("message"),
+                    level_cap=forwarding_cap,
+                    cap_kept=delivery_keeps_level_cap(state.turn_delivery),
+                )
             body = orchestration_message(source.id, body.data.get("message"), context=context)
         native_shell_authorized = False
         if (
@@ -2712,7 +2731,9 @@ def register_events_routes(
                     session_id,
                     input_available=False,
                 )
-                raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
+                from omnigent.factory.session_messaging import FORWARDING_UNAVAILABLE
+
+                raise OmnigentError(FORWARDING_UNAVAILABLE, code=ErrorCode.FORBIDDEN)
 
         async def unless_forward_unavailable[T](attempt: Awaitable[T]) -> T:
             """Ready the Lead for a forward, refusing the forward if that fails or stalls."""
