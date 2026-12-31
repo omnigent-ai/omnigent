@@ -87,6 +87,7 @@ from omnigent.entities import Project
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
 from omnigent.factory.stages import STAGES_MAX
 from omnigent.factory.ticket_kinds import is_kind_id, project_kinds
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.uuid import parse_uuid as parse_id
 
@@ -3823,6 +3824,33 @@ def count_project_tickets(session: Session, project_id: str, *, limit: int = 5_0
     """Count a bounded page; *limit* is a lower bound when the page is full."""
     if not 1 <= limit <= 5_000:
         raise ValueError("ticket count limit must be between 1 and 5000")
+    if bounded_store_reads_p2_enabled():
+        workspace_id = current_workspace_id()
+        dialect_name = session.bind.dialect.name if session.bind is not None else ""
+        page_cap = 500
+        counted = 0
+        after_id: str | None = None
+        while counted < limit:
+            page_limit = min(page_cap, limit - counted)
+            stmt = (
+                select(SqlProjectTicket.id)
+                .with_hint(SqlProjectTicket, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                .where(
+                    SqlProjectTicket.workspace_id == workspace_id,
+                    SqlProjectTicket.project_id == project_id,
+                )
+                .order_by(SqlProjectTicket.id.asc())
+                .limit(page_limit)
+            )
+            if after_id is not None:
+                stmt = stmt.where(keyset_after(dialect_name, (SqlProjectTicket.id,), (after_id,)))
+            page = list(session.scalars(stmt).all())
+            counted += len(page)
+            if len(page) < page_limit:
+                break
+            after_id = page[-1]
+        return counted
+
     page = (
         select(SqlProjectTicket.id)
         .with_hint(SqlProjectTicket, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
