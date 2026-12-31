@@ -2,19 +2,34 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import secrets
+import sqlite3
+import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+import respx
 import sqlalchemy as sa
+from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import Session
 
 from omnigent.db import compression
+from omnigent.db import utils as db_utils
+from omnigent.db.db_models import SqlConversationLabel, current_workspace_id, workspace_scope
+from omnigent.db.query_context import current_query_name
+from omnigent.server.feature_flags import Feature
 from omnigent.stores import session_pull_request_store
+from omnigent.stores.conversation_store import (
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.session_pull_request_store import (
     FetchedState,
@@ -23,6 +38,9 @@ from omnigent.stores.session_pull_request_store import (
     SessionPullRequestStore,
     UnreadablePullRequestsError,
 )
+from omnigent.util.uuid import InvalidUuidError
+from tests._helpers.import_host_harness import serving_features
+from tests._helpers.statements import recorded_statements
 
 SESSION = "4e92b5a0c0ee6db3f874f9c4a3f855a5"
 OTHER = "5d29bee4350489d66feafecfebd94a97"
@@ -47,11 +65,17 @@ def _report(url: str, **overrides: object) -> PullRequestReport:
     return PullRequestReport(**{**fields, **overrides})  # type: ignore[arg-type]
 
 
-def _fetch(url: str, state: str = "OPEN", **overrides: object) -> FetchedState:
-    number = int(url.rsplit("/", 1)[1])
-    return FetchedState(
-        **{"url": url, "number": number, "state": state, "is_draft": False, **overrides}
-    )  # type: ignore[arg-type]
+def _fetch(
+    url: str,
+    state: str = "OPEN",
+    *,
+    number: int | None = None,
+    is_draft: bool = False,
+    title: str | None = None,
+) -> FetchedState:
+    if number is None:
+        number = int(url.rsplit("/", 1)[1])
+    return FetchedState(url=url, number=number, state=state, is_draft=is_draft, title=title)
 
 
 def _urls(store: SessionPullRequestStore, session: str = SESSION) -> list[str]:
@@ -484,8 +508,6 @@ def test_a_pr_keeps_the_run_its_session_served_when_the_server_first_stored_it(
     store: SessionPullRequestStore, conversations: SqlAlchemyConversationStore
 ) -> None:
     """The run label at first sight sticks; later runs, chat and user links add none."""
-    from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
-
     C = "https://github.com/example/three/pull/3"
     D = "https://github.com/example/four/pull/4"
     first_run, second_run = "a" * 32, "b" * 32
@@ -517,8 +539,6 @@ def test_a_persons_message_ends_the_runs_pr_attribution_until_another_run(
     store: SessionPullRequestStore, conversations: SqlAlchemyConversationStore
 ) -> None:
     """For a session the automation created, whose run label stays for its journal."""
-    from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
-
     C = "https://github.com/example/three/pull/3"
     run, next_run = "a" * 32, "b" * 32
     conversations.update_scheduled_run_label(SESSION, run, action="begin")
@@ -538,18 +558,290 @@ def test_a_persons_message_ends_the_runs_pr_attribution_until_another_run(
 def test_initial_run_ids_read_only_the_sessions_a_run_created(
     store: SessionPullRequestStore, conversations: SqlAlchemyConversationStore
 ) -> None:
-    from omnigent.stores.conversation_store import (
-        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
-        SCHEDULED_TASK_RUN_LABEL_KEY,
-    )
-
     conversations.set_labels(
         SESSION,
         {SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "a" * 32, SCHEDULED_TASK_RUN_LABEL_KEY: "b" * 32},
     )
     conversations.set_labels(OTHER, {SCHEDULED_TASK_RUN_LABEL_KEY: "c" * 32})
-    assert store.initial_run_ids([SESSION, OTHER, MISSING]) == {SESSION: "a" * 32}
-    assert store.initial_run_ids([]) == {}
+    for enabled in (False, True):
+        with serving_features({Feature.BOUNDED_STORE_READS_P1} if enabled else set()):
+            assert store.initial_run_ids([SESSION, OTHER, MISSING]) == {SESSION: "a" * 32}
+            with recorded_statements(engines=[sa.Engine], own_work_only=True) as statements:
+                assert store.initial_run_ids([]) == {}
+            assert statements == []
+
+
+def _seed_labels(
+    engine: sa.Engine, values: dict[str, str], key: str = SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY
+) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            sa.insert(SqlConversationLabel),
+            [
+                {"conversation_id": cid, "key": key, "value": value, "updated_at": 1}
+                for cid, value in values.items()
+            ],
+        )
+
+
+@contextmanager
+def _initial_run_reads(engine: sa.Engine) -> Iterator[list[tuple[str, Any, str]]]:
+    """Keep driver binds for EXPLAIN and compile the same SELECT for MySQL on SQLite CI."""
+    reads: list[tuple[str, Any, str]] = []
+
+    def record(_conn: Any, _cursor: Any, sql: str, params: Any, context: Any, _many: bool) -> None:
+        if sql.lstrip().upper().startswith("SELECT"):
+            assert (
+                current_query_name()
+                == "omnigent.session_pull_request_store.list_session_initial_runs"
+            )
+            reads.append(
+                (sql, params, str(context.compiled.statement.compile(dialect=mysql.dialect())))
+            )
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        yield reads
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+
+
+@pytest.mark.parametrize(
+    ("size", "chunks"),
+    [
+        (1, [1]),
+        (199, [199]),
+        (200, [200]),
+        (201, [200, 1]),
+        (400, [200, 200]),
+        (401, [200, 200, 1]),
+        (510, [200, 200, 110]),
+    ],
+)
+def test_initial_run_ids_chunk_boundaries_and_pk_lookup(
+    store: SessionPullRequestStore, size: int, chunks: list[int]
+) -> None:
+    engine = store._label_engine
+    ids = [f"{i + 1:032x}" for i in range(size)]
+    expected = {cid: f"run-{cid}" for cid in ids[::4]}
+    _seed_labels(engine, expected | dict.fromkeys(ids[1::4], ""))
+    # Every fourth id is unknown. A different label must neither mask nor supply a run.
+    _seed_labels(engine, dict.fromkeys(ids[::2], "later"), SCHEDULED_TASK_RUN_LABEL_KEY)
+
+    with serving_features(set()) as active:
+        with (
+            recorded_statements(engines=[sa.Engine], own_work_only=True) as statements,
+            _initial_run_reads(engine) as legacy,
+        ):
+            off = store.initial_run_ids(ids)
+        assert off == expected
+        # Only SQLite's managed-session setup falls outside the operation's budget.
+        setup = {"PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000"}
+        queries = [s for s in statements if s not in setup]
+        assert len(queries) == 1 and queries[0].lstrip().upper().startswith("SELECT")
+        assert all("FORCE INDEX" not in sql for sql in statements)
+        assert len(legacy) == 1 and "FORCE INDEX" not in legacy[0][2]
+
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        with _initial_run_reads(engine) as reads:
+            assert store.initial_run_ids(ids) == off
+
+    assert [len(params) - 2 for _, params, _ in reads] == chunks
+    for sql, params, mysql_sql in reads:
+        assert "conversation_labels.conversation_id IN (" in sql
+        assert "FROM conversation_labels FORCE INDEX (PRIMARY)" in mysql_sql
+        if engine.dialect.name == "mysql":
+            assert "FORCE INDEX (PRIMARY)" in sql
+        else:
+            assert "FORCE INDEX" not in sql
+        if engine.dialect.name == "sqlite":
+            with engine.connect() as conn:
+                plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).scalars(3).all()
+            assert any(
+                "SEARCH conversation_labels USING INDEX sqlite_autoindex_conversation_labels_"
+                in step
+                and "workspace_id=? AND conversation_id=? AND key=?" in step
+                for step in plan
+            ), plan
+
+
+def test_initial_run_ids_aliases_and_short_uuid_binds(store: SessionPullRequestStore) -> None:
+    engine = store._label_engine
+    third = "a" * 32
+    expected = {SESSION: "first", OTHER: "second", third: "third"}
+    _seed_labels(engine, expected)
+    aliases = [SESSION.upper(), str(uuid.UUID(OTHER)), f"conv_{third}"]
+    malformed = [" " * 32, " " * 30 + "ab"]
+    # Aliases on opposite sides of the boundary must count once before chunking.
+    padding = [f"{i:032x}" for i in range(197)]
+    canonical = sorted(expected)
+    cases = [
+        (malformed, {}, [2], malformed),
+        (aliases + malformed, expected, [5], canonical + malformed),
+        (aliases + padding + canonical + aliases, expected, [200], padding + canonical),
+        (
+            aliases + padding + malformed + aliases,
+            expected,
+            [200, 2],
+            padding + canonical + malformed,
+        ),
+    ]
+    for ids, wanted, chunks, bound_ids in cases:
+        with serving_features(set()) as active:
+            off = store.initial_run_ids(ids)
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            with _initial_run_reads(engine) as reads:
+                assert store.initial_run_ids(ids) == off == wanted
+        assert [len(params) - 2 for _, params, _ in reads] == chunks
+        if engine.dialect.name == "sqlite":
+            bound = [bytes(v) for _, params, _ in reads for v in params[1:-1]]
+            assert bound == [bytes.fromhex(cid) for cid in bound_ids]
+
+
+@pytest.mark.parametrize("size", [0, 200])
+def test_initial_run_ids_invalid_uuid_raises_in_either_mode(
+    store: SessionPullRequestStore, size: int
+) -> None:
+    ids = [f"{i:032x}" for i in range(size)] + ["not-a-uuid"]
+    with serving_features(set()) as active:
+        with pytest.raises(sa.exc.StatementError) as off:
+            store.initial_run_ids(ids)
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        with pytest.raises(sa.exc.StatementError) as on:
+            store.initial_run_ids(ids)
+    assert type(on.value.orig) is type(off.value.orig) is InvalidUuidError
+    assert str(on.value.orig) == str(off.value.orig)
+
+
+def test_initial_run_ids_isolate_workspaces_across_chunks(store: SessionPullRequestStore) -> None:
+    ws = current_workspace_id()
+    ids = [f"{i:032x}" for i in range(201)]
+    local = {ids[0]: "local", ids[1]: "only-here", ids[-1]: "last"}
+    other = {ids[0]: "other", ids[2]: "only-there", ids[-1]: "other-last"}
+    _seed_labels(store._label_engine, local)
+    with workspace_scope(ws + 1):
+        _seed_labels(store._label_engine, other)
+    for workspace, expected in [(ws, local), (ws + 1, other)]:
+        with workspace_scope(workspace), serving_features(set()) as active:
+            off = store.initial_run_ids(ids)
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            assert store.initial_run_ids(ids) == off == expected
+
+
+@contextmanager
+def _store_with_label_engine(
+    db_uri: str, label_uri: str, engine: sa.Engine
+) -> Iterator[SessionPullRequestStore]:
+    previous = db_utils._engine_cache.get(label_uri)
+    db_utils._engine_cache[label_uri] = engine
+    try:
+        store = SessionPullRequestStore(db_uri, conversation_storage_location=label_uri)
+        assert store._label_engine is engine and store._engine is not engine
+        yield store
+    finally:
+        if previous is None:
+            db_utils._engine_cache.pop(label_uri)
+        else:
+            db_utils._engine_cache[label_uri] = previous
+        engine.dispose()
+
+
+def test_initial_run_ids_release_only_the_split_label_pool(db_uri: str, tmp_path: Path) -> None:
+    label_uri = f"sqlite:///{tmp_path / 'finite_labels.db'}"
+    labels = db_utils.create_small_pool_engine(label_uri, pool_size=1, pool_timeout=1)
+    # The pool factory also opens a migration engine for this test's private file.
+    db_utils._engine_cache.pop(label_uri).dispose()
+    with _store_with_label_engine(db_uri, label_uri, labels) as store, ExitStack() as cleanup:
+        ids = [f"{i:032x}" for i in range(401)]
+        expected = {cid: f"run-{cid}" for cid in ids}
+        _seed_labels(labels, expected)
+        events: list[str] = []
+
+        def observe(engine: sa.Engine, event: str, name: str) -> None:
+            def record(*_args: Any) -> None:
+                events.append(name)
+
+            sa.event.listen(engine, event, record)
+            cleanup.callback(sa.event.remove, engine, event, record)
+
+        observe(labels, "checkout", "label checkout")
+        observe(labels, "checkin", "label return")
+        observe(store._engine, "checkout", "PR checkout")
+        observe(store._engine, "checkin", "PR return")
+        with serving_features(set()) as active, db_utils.shared_read_scope():
+            # Both checkouts must be live when the multi-chunk read starts.
+            store.read(SESSION)
+            off = store.initial_run_ids(ids)
+            assert off == expected
+            assert events == ["PR checkout", "label checkout"]
+            events.clear()
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            assert store.initial_run_ids(ids[:1]) == {ids[0]: expected[ids[0]]}
+            assert events == []
+            with (
+                _initial_run_reads(labels) as reads,
+                recorded_statements(engines=[store._engine]) as pr_sql,
+            ):
+                assert store.initial_run_ids(ids) == off
+            assert pr_sql == []
+            assert [len(params) - 2 for _, params, _ in reads] == [200, 200, 1]
+            assert events == ["label return"] + ["label checkout", "label return"] * 3
+            events.clear()
+            store.read(SESSION)
+            assert store.initial_run_ids(ids[-1:]) == {ids[-1]: expected[ids[-1]]}
+            assert events == ["label checkout"]
+        assert events.count("PR return") == events.count("label return") == 1
+
+
+def test_initial_run_ids_d1_raw_bind_limit(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    base = "http://d1.test/db"
+    monkeypatch.setenv("CF_D1_BASE_URL", base)
+    label_uri = "cloudflare_d1://acct:token@db"
+    ids = [f"{i:032x}" for i in range(105)]
+    expected = {cid: f"run-{cid}" for cid in ids}
+    ws = current_workspace_id()
+    key = SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY
+    encoded = [base64.b64encode(bytes.fromhex(cid)).decode("ascii") for cid in ids]
+    requests: list[list[Any]] = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        params = body["params"]
+        assert len(params) <= 100
+        requests.append(params)
+        cursor = backing.execute(body["sql"], params)
+        results = {"columns": [col[0] for col in cursor.description], "rows": cursor.fetchall()}
+        result = {"success": True, "results": results, "meta": {}}
+        return httpx.Response(200, json={"success": True, "result": [result]})
+
+    with closing(sqlite3.connect(":memory:")) as backing, respx.mock() as router:
+        # Seed D1's wire representation directly so every HTTP request is a store read.
+        table = SqlConversationLabel.__table__
+        assert isinstance(table, sa.Table)
+        backing.execute(str(sa.schema.CreateTable(table)))
+        backing.executemany(
+            "INSERT INTO conversation_labels "
+            "(workspace_id, conversation_id, key, value, updated_at) VALUES (?, ?, ?, ?, 1)",
+            [(ws, wire_id, key, expected[cid]) for cid, wire_id in zip(ids, encoded, strict=True)],
+        )
+        router.post(f"{base}/raw").mock(side_effect=raw)
+        engine = sa.create_engine(label_uri)
+        with (
+            _store_with_label_engine(db_uri, label_uri, engine) as store,
+            serving_features(set()) as active,
+        ):
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            # The unbounded path can only serve as an oracle in D1-sized batches.
+            off = store.initial_run_ids(ids[:98]) | store.initial_run_ids(ids[98:])
+            assert off == expected
+            requests.clear()
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            assert store.initial_run_ids(ids) == off
+        assert [len(params) for params in requests] == [100, 9]
+        assert [len(params[1:-1]) for params in requests] == [98, 7]
+        assert requests == [[ws, *encoded[:98], key], [ws, *encoded[98:], key]]
 
 
 def test_bounded_summaries_chunks_pk_lookups_and_isolates_transactions(
@@ -559,24 +851,15 @@ def test_bounded_summaries_chunks_pk_lookups_and_isolates_transactions(
     tmp_path: Any,
 ) -> None:
     """Bounded summaries chunks PK IN lists at 200, pins PRIMARY, and bounds transactions."""
-    import uuid
-
     from sqlalchemy import event, insert
     from sqlalchemy.exc import StatementError
 
-    from omnigent.db import utils as db_utils
-    from omnigent.db.db_models import (
-        SqlConversationMetadata,
-        current_workspace_id,
-        workspace_scope,
-    )
+    from omnigent.db.db_models import SqlConversationMetadata
     from omnigent.db.utils import (
         create_small_pool_engine,
         get_or_create_engine,
         shared_read_scope,
     )
-    from omnigent.server.feature_flags import Feature
-    from tests._helpers.import_host_harness import serving_features
 
     engine = get_or_create_engine(db_uri)
     ws = current_workspace_id()
