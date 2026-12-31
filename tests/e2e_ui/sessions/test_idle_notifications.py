@@ -111,7 +111,17 @@ window.fetch = async function(input, init) {
   if (init && init.method === "POST" && String(input.url || input).endsWith("/events"))
     window.__posted = true;
   const __late = window.__posted;
-  const response = await __origFetch(input, init);
+  const __mine = /\/v1\/sessions\?.*visibility=mine&expand_families=true$/.test(String(input));
+  if (__mine) window.__listArgs = [input, { ...init, signal: undefined }];
+  // The list as the server answers it just before the turn starts.
+  if (init && init.method === "POST" && String(input).endsWith("/events") && window.__listArgs)
+    window.__before = await __origFetch(...window.__listArgs);
+  let response = await __origFetch(input, init);
+  if (__mine && __late && window.__before) {
+    (window.__log = window.__log || []).push(`${__sent} EARLY LIST USED`);
+    response = window.__before;
+    window.__before = null;
+  }
   const __raw = typeof input === "string" ? input : input && input.url ? input.url : "";
   const __path = new URL(__raw, window.location.href);
   if (__path.pathname.startsWith("/v1/sess")) {
@@ -268,7 +278,7 @@ def _turn_held_running(page: Page, session_id: str, mock_url: str) -> Iterator[N
 
 
 @pytest.mark.parametrize("repeat", range(2))
-@pytest.mark.parametrize("delay_ms", [0, 50, 100, 200, 300, 400, 500])
+@pytest.mark.parametrize("delay_ms", [100, 150, 200, 250, 300, 400, 500])
 def test_idle_notification_fires_when_backgrounded(
     delay_ms: int,
     repeat: int,
