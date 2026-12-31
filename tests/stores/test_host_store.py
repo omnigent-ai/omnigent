@@ -3367,3 +3367,284 @@ async def test_deleted_automation_session_retains_reusable_sandbox(
     tasks.delete(task.id)
     retained_host = host_store.get_host(host_id, include_deleted=True)
     assert retained_host is not None and retained_host.deleted_at is not None
+
+
+@pytest.mark.parametrize("bound_count", [0, 1, 199, 200, 201, 450])
+@pytest.mark.parametrize("managed", [False, True], ids=["physical", "tombstone"])
+def test_delete_host_bounded_detach_parity(
+    host_store: HostStore, monkeypatch: pytest.MonkeyPatch, bound_count: int, managed: bool
+) -> None:
+    """Replay the same deletion with both flag values, including colliding tenant keys."""
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.db.db_models import SqlConversationMetadata
+    from tests._helpers.statements import recorded_statements
+
+    now = 2_000_000_000
+    monkeypatch.setattr("omnigent.stores.host_store.now_epoch", lambda: now)
+    engine = host_store._engine
+    ws = current_workspace_id()
+    host_id, other_id = "a" * 32, "b" * 32
+    hosts = SqlHost.__table__
+    metadata = SqlConversationMetadata.__table__
+    bound_ids = [f"{2 * i + 1:032x}" for i in range(bound_count)]
+    target = {
+        "host_id": host_id,
+        "name": "target",
+        "user_id": "alice",
+        "status": encode_host_status("online"),
+        "created_at": now - 60,
+        "updated_at": now - 10,
+    }
+    if managed:
+        target.update(
+            sandbox_provider="modal",
+            sandbox_id="sb-target",
+            token_hash="c" * 64,
+            token_expires_at=now + 3600,
+        )
+
+    # Identical host and conversation IDs make a missing workspace predicate observable.
+    with workspace_scope(ws + 1), engine.begin() as conn:
+        conn.execute(hosts.insert(), target)
+        conn.execute(
+            metadata.insert(),
+            [
+                {"id": key, "host_id": host_id, "workspace": "/foreign"}
+                for key in (bound_ids or ["0" * 32])
+            ],
+        )
+    with engine.begin() as conn:
+        conn.execute(hosts.insert(), dict(target, host_id=other_id, name="other"))
+        conn.execute(
+            metadata.insert(),
+            [
+                {"id": f"{2 * i:032x}", "host_id": other_id, "workspace": "/other"}
+                for i in (0, 100, 200, 400)
+            ]
+            + [{"id": "f" * 32, "host_id": None, "workspace": "/unbound"}],
+        )
+
+    def snapshot():
+        with engine.connect() as conn:
+            return (
+                {
+                    (r.workspace_id, r.host_id): dict(r)
+                    for r in conn.execute(hosts.select()).mappings()
+                },
+                {
+                    (r.workspace_id, r.id): dict(r)
+                    for r in conn.execute(metadata.select()).mappings()
+                },
+            )
+
+    def run(enabled: bool):
+        with engine.begin() as conn:
+            conn.execute(hosts.insert(), target)
+            if bound_ids:
+                conn.execute(
+                    metadata.insert(),
+                    [
+                        {"id": key, "host_id": host_id, "workspace": "/target", "runner_id": key}
+                        for key in reversed(bound_ids)
+                    ],
+                )
+        before_hosts, before_sessions = snapshot()
+        original = host_store.get_host(host_id)
+        assert original is not None
+        if bound_count:
+            with recorded_statements(engines=[engine]) as guard_sql:
+                assert host_store.delete_host(host_id, keep_if_bound=True) is None
+            assert not any(sql.startswith(("UPDATE", "DELETE")) for sql in guard_sql)
+            assert snapshot() == (before_hosts, before_sessions)
+
+        expected_batches = [bound_ids[i : i + 200] for i in range(0, bound_count, 200)]
+        limits = []
+        batches = []
+
+        def inspect_detach(_conn, _cursor, sql, _params, context, many):
+            if metadata.name not in sql:
+                return
+            # Compile the executed statement for MySQL even in the SQLite test lane.
+            mysql_sql = str(context.compiled.statement.compile(dialect=mysql.dialect()))
+            if not enabled:
+                assert "FORCE INDEX" not in mysql_sql
+                return
+            assert not many
+            params = context.compiled_parameters[0]
+            assert ".workspace_id =" in sql and ".host_id =" in sql
+            if sql.startswith("SELECT"):
+                assert "LIMIT" in sql
+                limits.append(params["param_1"])
+                assert 0 < limits[-1] <= 200
+                # Fail promptly if a batch stops making progress.
+                assert len(limits) <= len(expected_batches) + 1
+                assert "FOR UPDATE" in mysql_sql
+                hint = "FORCE INDEX (ix_conversation_metadata_host_id)"
+            else:
+                assert sql.startswith("UPDATE") and ".id IN (" in sql
+                batch = [value for name, value in params.items() if name.startswith("id_")]
+                assert 0 < len(batch) <= 200
+                batches.append(batch)
+                hint = "FORCE INDEX (PRIMARY)"
+            assert hint in mysql_sql
+            if engine.dialect.name == "mysql":
+                assert hint in sql
+
+        event.listen(engine, "before_cursor_execute", inspect_detach)
+        try:
+            with recorded_statements(engines=[engine]) as statements:
+                deleted = host_store.delete_host(host_id)
+        finally:
+            event.remove(engine, "before_cursor_execute", inspect_detach)
+
+        if enabled:
+            assert batches == expected_batches
+            assert len(limits) == len(batches) + 1
+        else:
+            # Count the entire operation, excluding SQLite connection and lock setup.
+            queries = [s for s in statements if not s.startswith(("PRAGMA", "BEGIN IMMEDIATE"))]
+            assert all("FORCE INDEX" not in s for s in queries)
+            assert len(queries) == (3 if managed else 4)
+            assert queries[0].startswith("SELECT") and "FROM hosts" in queries[0]
+            assert queries[1].startswith(f"UPDATE {metadata.name} SET host_id=")
+            assert " IN (" not in queries[1]
+            assert ".workspace_id =" in queries[1] and ".host_id =" in queries[1]
+            if managed:
+                assert queries[2].startswith("UPDATE hosts")
+            else:
+                assert {s.split()[2] for s in queries[2:] if s.startswith("DELETE FROM")} == {
+                    "hosts",
+                    "preferences",
+                }
+
+        for key in bound_ids:
+            before_sessions[ws, key]["host_id"] = None
+        if managed:
+            before_hosts[ws, host_id].update(
+                deleted_at=now,
+                status=encode_host_status("offline"),
+                token_hash=None,
+                token_expires_at=None,
+            )
+            assert deleted == replace(original, deleted_at=now, status="offline")
+        else:
+            del before_hosts[ws, host_id]
+            assert deleted == original
+        after = snapshot()
+        assert after == (before_hosts, before_sessions)
+        return deleted, after
+
+    with serving_features(set()) as features:
+        legacy = run(False)
+        with engine.begin() as conn:
+            conn.execute(
+                hosts.delete().where(hosts.c.workspace_id == ws, hosts.c.host_id == host_id)
+            )
+            conn.execute(
+                metadata.delete().where(
+                    metadata.c.workspace_id == ws, metadata.c.workspace == "/target"
+                )
+            )
+        features.add(Feature.BOUNDED_STORE_READS_P1)
+        assert run(True) == legacy
+
+
+def test_delete_host_d1_detach_request_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Count binds after D1 serialization, including any parameter used for SET host_id."""
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine, select
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.stores.host_store import delete_host_in_session
+
+    base = "http://d1.test/db"
+    monkeypatch.setenv("CF_D1_BASE_URL", base)
+    host_id = "a" * 32
+    ids = [f"{i:032x}" for i in range(105)]
+    metadata = SqlConversationMetadata.__table__
+    reads = []
+    chunks = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql = body["sql"]
+        params = body.get("params", [])
+        assert len(params) <= 100, sql
+        cursor = backing.execute(sql, params)
+        columns = [col[0] for col in cursor.description or ()]
+        rows = cursor.fetchall()
+        if sql.startswith("SELECT") and metadata.name in sql:
+            reads.append((sql, params))
+        if sql.startswith(f"UPDATE {metadata.name}"):
+            chunks.append((cursor.rowcount, len(params)))
+            assert len(chunks) <= 2
+        result = {
+            "success": True,
+            "results": {"columns": columns, "rows": rows},
+            "meta": {"changes": max(0, cursor.rowcount)},
+        }
+        return httpx.Response(200, json={"success": True, "result": [result]})
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{base}/raw").mock(side_effect=raw)
+        engine = create_engine("cloudflare_d1://acct:token@db")
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            for table in (SqlHost.__table__, SqlPreference.__table__, metadata):
+                table.create(engine)
+
+            def run(enabled: bool):
+                reads.clear()
+                chunks.clear()
+                with engine.begin() as conn:
+                    conn.execute(
+                        insert(SqlHost).values(
+                            host_id=host_id,
+                            user_id="alice",
+                            name="target",
+                            status=encode_host_status("online"),
+                            created_at=1,
+                            updated_at=1,
+                        )
+                    )
+                    conn.execute(
+                        metadata.insert(),
+                        [{"id": key, "host_id": host_id, "workspace": "/work"} for key in ids],
+                    )
+                with Session(engine) as session, session.begin():
+                    row = session.get(
+                        SqlHost, (current_workspace_id(), host_id), with_for_update=True
+                    )
+                    assert row is not None
+                    deleted = delete_host_in_session(session, row)
+                if enabled:
+                    assert chunks == [(98, 100), (7, 9)]
+                    assert len(reads) == 3
+                    for sql, params in reads:
+                        assert "LIMIT ?" in sql and params[-1] == 98
+                else:
+                    assert chunks == [(105, 3)]
+                    assert not reads
+                with engine.connect() as conn:
+                    bindings = dict(conn.execute(select(metadata.c.id, metadata.c.host_id)).all())
+                assert bindings == dict.fromkeys(ids)
+                return deleted, bindings
+
+            with serving_features(set()) as features:
+                legacy = run(False)
+                with engine.begin() as conn:
+                    conn.execute(metadata.delete())
+                features.add(Feature.BOUNDED_STORE_READS_P1)
+                assert run(True) == legacy
+        finally:
+            engine.dispose()
