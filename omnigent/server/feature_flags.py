@@ -138,6 +138,7 @@ class Feature(StrEnum):
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
     ROTATION_MOVES_SCHEDULED_TASKS = "rotation_moves_scheduled_tasks"
     WORKER_TASK_CHAIN_REVIEW = "worker_task_chain_review"
+    DEFAULT_SYSTEM_PROMPT = "default_system_prompt"
 
 
 class FeatureIntent(StrEnum):
@@ -1074,6 +1075,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.34.0",
         frontend_visible=False,
         default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.DEFAULT_SYSTEM_PROMPT,
+        description=(
+            "Add a person's saved default system prompt, and the one saved on a project they "
+            "own, to the instructions of their sessions when each session starts on a runner. "
+            "Off, the saved text is kept but no session is sent it"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
     ),
 )
 

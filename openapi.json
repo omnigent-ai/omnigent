@@ -3252,6 +3252,56 @@
         "title": "DailyCost",
         "type": "object"
       },
+      "DefaultSystemPromptRequest": {
+        "additionalProperties": false,
+        "description": "Replace the caller's default system prompt; null or blank clears it.\n\nThe stripped value may hold at most 8,000 characters. The raw bound only caps\nrequest size before stripping.",
+        "properties": {
+          "instructions": {
+            "anyOf": [
+              {
+                "maxLength": 32000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instructions"
+          }
+        },
+        "required": [
+          "instructions"
+        ],
+        "title": "DefaultSystemPromptRequest",
+        "type": "object"
+      },
+      "DefaultSystemPromptResponse": {
+        "description": "The caller's saved default system prompt and the limit the server enforces.",
+        "properties": {
+          "instructions": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instructions"
+          },
+          "max_chars": {
+            "format": "int64",
+            "title": "Max Chars",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "instructions",
+          "max_chars"
+        ],
+        "title": "DefaultSystemPromptResponse",
+        "type": "object"
+      },
       "DiskStatus": {
         "properties": {
           "checked_at": {
@@ -32076,6 +32126,68 @@
         "summary": "Fork Session",
         "tags": [
           "sessions"
+        ]
+      }
+    },
+    "/v1/settings/default-system-prompt": {
+      "get": {
+        "description": "Read the caller's own default system prompt.",
+        "operationId": "get_default_system_prompt_v1_settings_default_system_prompt_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultSystemPromptResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Default System Prompt",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "description": "Save or clear the caller's default system prompt; an agent may not change it.",
+        "operationId": "save_default_system_prompt_v1_settings_default_system_prompt_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DefaultSystemPromptRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultSystemPromptResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Default System Prompt",
+        "tags": [
+          "settings"
         ]
       }
     },

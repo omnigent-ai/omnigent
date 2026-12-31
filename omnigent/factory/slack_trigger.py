@@ -48,6 +48,9 @@ class ManagerPlacement:
     execution_target: str = "connected_host"
     guard: Callable[[ScheduledTask | None], None] | None = None
     configured_harnesses: Mapping[str, object] | None = None
+    # The verified team the placement was checked for, recorded on the watcher it
+    # creates. None for a personal project.
+    owner_team: str | None = None
 
 
 @dataclass(frozen=True)

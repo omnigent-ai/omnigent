@@ -75,6 +75,15 @@ MCP independent creation.
   marked `archived`. With `created_by_this_session`, the runner pages the global
   `sessions` view itself and returns only the caller's workers in one call, up to
   a scan limit; the `sub_agents` view is then empty.
+- `needs-user`: every row in `sessions` carries `turn_state`, with the values
+  `sys_session_get_info` uses. With `needs_user`, the runner searches all of the
+  caller's sessions the same way and keeps those with an unanswered prompt, a
+  prompt only the terminal shows (`blocked_on`), or a turn that failed in the last
+  7 days. A session retrying its model provider also has a `blocked_on` but asks
+  nobody, so it stays `running` and is left out. `waiting_for` on the first 25
+  waiting rows holds up to three prompts, with a question's options or a preview of
+  the call to approve. `page.has_more` means the search stopped at its limit or a
+  read failed, never that nothing waits.
 - `list-scope`: `sys_session_list`'s global `sessions` view lists only the
   caller's own sessions by default, like the sidebar's My view. Sessions other
   users shared with the caller appear only with `visibility: "shared"` (or
@@ -101,7 +110,8 @@ MCP independent creation.
   Code, Codex or Genie, starts in the mode the creator is in, so a workflow run's
   nested agents work as unattended as the run; a mode that skips approval comes
   only from the creator's launch settings and carries over only onto its own
-  host. Genie's Full Access never carries over: a Genie session an agent starts
+  host or, from a host the user connected, onto another host that user connected,
+  never into a managed sandbox the creator doesn't run in. Genie's Full Access never carries over: a Genie session an agent starts
   asks unless its creator's mode does. An automation that sets a mode gives it to its run's workers first (see
   `scheduled`), and a worker whose agent sets a mode keeps it. Coverage:
   `tests/e2e/test_nested_agent_permission_mode_e2e.py`.

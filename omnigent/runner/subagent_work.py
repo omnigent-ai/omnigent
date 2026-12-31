@@ -1219,7 +1219,7 @@ async def _recover_subagent_results_from_server(
     server_client: httpx.AsyncClient,
     parent_id: str,
     schedule_wake: Callable[[_SubagentWorkEntry], None],
-) -> None:
+) -> bool:
     """
     Re-queue terminal child results whose delivery receipt is missing.
 
@@ -1233,6 +1233,7 @@ async def _recover_subagent_results_from_server(
     :param parent_id: Parent session whose inbox was recreated, e.g.
         ``"conv_parent123"``.
     :param schedule_wake: Callback that posts the parent wake notice.
+    :returns: Whether every candidate fit without evicting unread results.
     :raises _SubagentRecoveryReadError: When a server read returns a
         non-200; the caller retries on the next drain.
     """
@@ -1277,6 +1278,9 @@ async def _recover_subagent_results_from_server(
             or child_id in _drained_delivered_subagent_children
         ):
             continue
+        inbox = _session_inboxes_ref.get(parent_id)
+        if not interrupted and (inbox is None or inbox.qsize() >= INBOX_CAP):
+            return False
         entry = existing or register_subagent_work(
             parent_session_id=parent_id,
             child_session_id=child_id,
@@ -1296,6 +1300,7 @@ async def _recover_subagent_results_from_server(
         note_report_taken(child_id, ("response", read), entry.work_id)
         if ack.delivered_now:
             schedule_wake(entry)
+    return True
 
 
 def mark_subagent_work_terminal(
@@ -1526,6 +1531,7 @@ def release_evicted_subagent_completion(item: _JsonObject) -> None:
     # may release it.
     if not entry.delivered or item.get("status") != entry.status:
         return
+    _subagent_recovery_done.discard(entry.parent_session_id)
     # The parent never read this item, so record no drained tombstone; a later report delivers.
     unregister_subagent_work(child_session_id, work_id=work_id, remember_drained_delivery=False)
 

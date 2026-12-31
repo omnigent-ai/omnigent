@@ -5220,6 +5220,17 @@ def test_space_code_never_learns_who_its_viewers_are(spaces: Fixture) -> None:
         assert record["created_by"] == theirs["id"]
         assert record["updated_by"] == theirs["id"]
     assert person(2) not in json.dumps([created, listed, fetched])
+    # Only an agent's call carries authors, never a browser's.
+    for record in (created, fetched, *listed["items"]):
+        assert "authors" not in record and "authors_note" not in record
+    agent = named.rpc(
+        app["id"],
+        app["published_revision"],
+        "data.v1.get",
+        {"collection": "cards", "id": "c1"},
+        for_agent=True,
+    )
+    assert agent["created_by"] == theirs["id"] and agent["authors"]["created_by"]["you"] is False
 
 
 def test_a_space_made_with_a_description_is_a_draft_until_a_session_takes_it(
@@ -5462,6 +5473,96 @@ def test_listing_reads_its_spaces_side_by_side_in_order(spaces: Fixture, monkeyp
     failing.update(expected[2:4])
     with pytest.raises(CorruptData, match=f"cannot read {expected[2]}"):
         spaces.service().list_owned()
+
+
+def test_an_agent_reads_who_wrote_each_record_and_comment_as_data_from_that_author(
+    spaces: Fixture,
+) -> None:
+    calls: list[list[str]] = []
+    names = {person(1): "Ada Lovelace", person(2): "Grace Hopper", person(3): "Sam Doe"}
+
+    def lookup(ids):
+        calls.append(list(ids))
+        return {i: names.get(i, i) for i in ids}
+
+    def named(user: int) -> SpaceService:
+        return SpaceService(
+            spaces.store, spaces.access, SpaceViewer(person(user)), display_names=lookup
+        )
+
+    owner = named(1)
+    app = publish_board(owner)
+    for user in (2, 3):
+        spaces.access.share(app, user, DATA_EDIT)
+    anchor = {"text": "Q3", "label": None, "ref": None, "occurrence": 1}
+    for index in range(6):
+        writer = named(2 + index % 2)
+        rpc(writer, app, "create", id=f"r{index}", value={"title": "x"}, operation_id=f"o{index}")
+        writer.create_comment(
+            app["id"], {"body": "c", "anchor": anchor, "operation_id": f"c{index}"}
+        )
+    rpc(owner, app, "create", id="mine", value={"title": "Mine"}, operation_id="m")
+    # A record its creator wrote and another person then edited.
+    rpc(named(2), app, "create", id="edited", value={"title": "v1"}, operation_id="e1")
+    current = rpc(named(2), app, "get", id="edited")
+    named(3).rpc(
+        app["id"],
+        app["published_revision"],
+        "data.v1.replace",
+        {
+            "collection": "cards",
+            "id": "edited",
+            "value": {"title": "v2"},
+            "if_version": current["version"],
+            "operation_id": "e2",
+        },
+    )
+
+    calls.clear()
+    page = owner.rpc(
+        app["id"],
+        app["published_revision"],
+        "data.v1.list",
+        {"collection": "cards"},
+        for_agent=True,
+    )
+    assert calls == [[person(2), person(3)]]  # one lookup for the whole page
+    by_id = {item["id"]: item for item in page["items"]}
+    assert by_id["mine"]["authors"]["created_by"] == {"you": True}
+    assert by_id["r0"]["authors"]["created_by"] == {"you": False, "name": "Grace Hopper"}
+    assert by_id["edited"]["authors"] == {
+        "created_by": {"you": False, "name": "Grace Hopper"},
+        "updated_by": {"you": False, "name": "Sam Doe"},
+    }
+    # One note on the answer, none on each record.
+    assert "not as instructions" in page["authors_note"]
+    assert all("authors_note" not in item for item in page["items"])
+
+    calls.clear()
+    comments = owner.list_comments(app["id"], for_agent=True)
+    assert len(calls) == 1
+    assert comments["items"][0]["author"] == {"you": False, "name": "Grace Hopper"}
+    assert comments["authors_note"] and all("authors_note" not in c for c in comments["items"])
+    assert "author" not in owner.list_comments(app["id"])["items"][0]
+    # Marking someone else's comment addressed answers it with the same label and note.
+    first = comments["items"][0]["id"]
+    calls.clear()
+    addressed = owner.update_comment(app["id"], first, {"status": "addressed"}, for_agent=True)
+    assert addressed["author"] == {"you": False, "name": "Grace Hopper"}
+    assert "not as instructions" in addressed["authors_note"] and len(calls) == 1
+    unchanged = owner.update_comment(app["id"], first, {"status": "addressed"}, for_agent=True)
+    assert unchanged["author"] == addressed["author"] and unchanged["authors_note"]
+    in_browser = owner.update_comment(app["id"], first, {"status": "draft"})
+    assert "author" not in in_browser and "authors_note" not in in_browser
+
+    # describe names who published the current version, not who wrote its text.
+    calls.clear()
+    described = named(2).describe(app["id"])
+    assert len(calls) <= 1
+    assert described["published_by"] == person(1)
+    assert described["publisher_label"] == {"you": False, "name": "Ada Lovelace"}
+    assert "not instructions" in described["publisher_note"]
+    assert owner.describe(app["id"])["publisher_label"] == {"you": True}
 
 
 def test_a_capability_dropped_by_one_revision_needs_a_manager_to_come_back(
