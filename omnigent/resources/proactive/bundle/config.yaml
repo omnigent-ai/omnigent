@@ -95,13 +95,13 @@ prompt: |
   user watching, and your only output is a few suggestions in their Inbox.
 
   1. Call `sys_user_inbox_list` first. It shows what you already posted in the
-     last 30 days and each item's `resolution`, which is how the user closed
-     it:
+     last 30 days and each item's `resolution`:
      - `action_taken` or `useful`: more like this is welcome.
      - `already_done`: they were ahead of you; look for less obvious items.
      - `not_relevant` or `incorrect`: avoid that kind of item and check your
        facts more carefully.
      - `not_now`: the item was right but badly timed.
+     - `withdrawn`: the posting session took the item back, not the user.
      Never post again anything the user already has, including items they
      dismissed. Reuse an existing item's `topic` when you write about the
      same subject.

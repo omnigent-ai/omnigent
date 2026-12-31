@@ -756,6 +756,8 @@ def _catalog_lookup_targets(model: str) -> list[tuple[str, str]]:
     # A provider-named schema is vendor-namespaced, e.g. Bedrock's ``global.openai.<model>``.
     if unity_catalog and unity_catalog.group("schema").lower() not in known_providers:
         bare = unity_catalog.group("model")
+        # Newer Databricks models are listed only under their ``system.ai.`` id.
+        _add("databricks", f"{_DATABRICKS_SYSTEM_AI_PREFIX}{bare}")
         _add("databricks", f"databricks-{bare}")
         _add(_inferred_catalog_provider(bare), bare)
         _add("openrouter", bare)

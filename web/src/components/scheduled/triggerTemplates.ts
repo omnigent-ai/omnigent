@@ -336,26 +336,27 @@ export const TRIGGER_TEMPLATES: Record<TriggerSource, TriggerTemplate> = {
         id: "issue",
         label: "Issue opened",
         authorAction: "open an issue in this repository",
-        hiddenFields: ["reviewer"],
+        hiddenFields: ["reviewer", "commenter"],
       },
       {
         id: "pr",
         label: "Pull request opened",
         authorAction: "open a pull request in this repository",
+        hiddenFields: ["commenter"],
         itemPlural: "pull requests",
       },
       {
         id: "any",
         label: "Issue or pull request opened",
         authorAction: "open an issue or pull request in this repository",
-        hiddenFields: ["reviewer"],
+        hiddenFields: ["reviewer", "commenter"],
         itemPlural: "issues and pull requests",
       },
       {
         id: "review",
         label: "Review requested",
         authorAction: "open a pull request in this repository",
-        hiddenFields: ["assignee", "reviewer"],
+        hiddenFields: ["assignee", "reviewer", "commenter"],
         target: {
           word: "from",
           label: "Reviewer",
@@ -366,6 +367,16 @@ export const TRIGGER_TEMPLATES: Record<TriggerSource, TriggerTemplate> = {
         description:
           "Runs your automation each time a matching review is requested on an open pull request that isn't a draft, including re-requests. Requests made before this automation existed are skipped.",
         // Commenting a session link on every review request is noisy on others' pull requests.
+        linkBackDefault: false,
+      },
+      {
+        id: "comment",
+        label: "New pull request comment",
+        authorAction: "comment on a pull request in this repository",
+        description:
+          'Runs your automation each time a matching pull request gets new comments, line comments or reviews with a comment. The new comments on one pull request that a check finds go to one session. Comments posted before this automation existed, and comments ending with "Sent with Omnigent", are skipped.',
+        itemPlural: "pull request comments",
+        // A session link after every comment would add a comment of its own each time.
         linkBackDefault: false,
       },
     ],
@@ -387,6 +398,12 @@ export const TRIGGER_TEMPLATES: Record<TriggerSource, TriggerTemplate> = {
         label: "Reviewer",
         operators: ["is", "is_not"],
         placeholder: "username or org/team",
+      },
+      {
+        id: "commenter",
+        label: "Commenter",
+        operators: ["is", "is_not"],
+        placeholder: "me, or a username",
       },
       {
         id: "qualifiers",
@@ -1504,6 +1521,11 @@ function githubValue(value: string): string {
   return /[\s"]/.test(v) ? `"${v.replace(/"/g, "")}"` : v;
 }
 
+/** A user search value: `me` is the owner, as `@me`; a typed `@` is dropped. */
+function githubUser(value: string): string {
+  return value.trim().toLowerCase() === "me" ? "@me" : githubValue(value).replace(/^@/, "");
+}
+
 /** A requested reviewer: the owner, a user login, or an `org/team`. */
 export type GithubReviewer =
   { kind: "me" } | { kind: "user"; login: string } | { kind: "team"; org: string; slug: string };
@@ -1536,7 +1558,7 @@ export function githubReviewerQualifier(reviewer: string): string {
 export function compileGithubQuery(fields: TriggerFields): string {
   const parts = scopeList(fields.scope).map((repo) => `repo:${repo}`);
   if (fields.event === "issue") parts.push("is:issue");
-  if (fields.event === "pr") parts.push("is:pr");
+  if (fields.event === "pr" || fields.event === "comment") parts.push("is:pr");
   // No time bound: each run re-reads the whole queue and filters by timeline event time.
   if (fields.event === "review") {
     parts.push("is:pr", "is:open", "-is:draft", githubReviewerQualifier(fields.target ?? ""));
@@ -1544,12 +1566,11 @@ export function compileGithubQuery(fields: TriggerFields): string {
   for (const c of fields.conditions) {
     const negate = c.operator === "is_not" ? "-" : "";
     if (c.field === "label") parts.push(`${negate}label:${githubValue(c.value)}`);
-    if (c.field === "author")
-      parts.push(`${negate}author:${githubValue(c.value).replace(/^@/, "")}`);
+    if (c.field === "author") parts.push(`${negate}author:${githubUser(c.value)}`);
     if (c.field === "assignee") {
-      const who =
-        c.value.trim().toLowerCase() === "me" ? "@me" : githubValue(c.value).replace(/^@/, "");
-      parts.push(c.operator === "empty" ? "no:assignee" : `${negate}assignee:${who}`);
+      parts.push(
+        c.operator === "empty" ? "no:assignee" : `${negate}assignee:${githubUser(c.value)}`,
+      );
     }
     if (c.field === "reviewer") parts.push(`${negate}${githubReviewerQualifier(c.value)}`);
     if (c.field === "qualifiers") parts.push(c.value.trim());
@@ -1808,6 +1829,24 @@ function githubReviewer(reviewer: string): { who: string; match: string } {
   };
 }
 
+/** Commenter rows as Watch-line text (e.g. " not by you") and the sentence that filters comments. */
+function githubCommenters(fields: TriggerFields): { watch: string; only: string } {
+  const rows = fields.conditions.filter((c) => c.field === "commenter");
+  if (rows.length === 0) return { watch: "", only: "" };
+  const login = (c: TriggerCondition) => c.value.trim().replace(/^@/, "");
+  const who = (c: TriggerCondition) =>
+    login(c).toLowerCase() === "me" ? "you" : JSON.stringify(login(c));
+  // A comment has one author, so several Commenter "is" rows are alternatives.
+  const included = rows.filter((c) => c.operator !== "is_not").map(who);
+  const excluded = rows.filter((c) => c.operator === "is_not").map((c) => `not by ${who(c)}`);
+  const byWho = joinAnd([...(included.length ? [`by ${included.join(" or ")}`] : []), ...excluded]);
+  const mentionsMe = rows.some((c) => login(c).toLowerCase() === "me");
+  return {
+    watch: ` ${byWho}`,
+    only: ` Only comments and reviews ${byWho} count, comparing logins ignoring case${mentionsMe ? "; you are your own GitHub login (for example gh api user --jq .login)" : ""}.`,
+  };
+}
+
 /** How the Jira prompt names the assignee, e.g. "assigned to you". */
 function jiraAssignedTo(target: string | undefined): string {
   const value = (target ?? "").trim();
@@ -2044,6 +2083,37 @@ function sourceText(source: TriggerSource, fields: TriggerFields, shared: boolea
     };
   }
   const query = compileGithubQuery(fields);
+  if (fields.event === "comment") {
+    const commenters = githubCommenters(fields);
+    const updatedQuery = `${query} updated:>=<that time>`;
+    // Creation order doesn't change mid-read, so one update second is stepped through by creation time.
+    const secondQuery = `${query} updated:<that second>..<that second>`;
+    const titlePrefix = '"GitHub <owner/repo>#<number> comments "';
+    // Comments from the noted second wait for the next run, so every comment at a title's time was read with it.
+    const handledBefore = `the time at the end of the latest such title is the newest comment already handled: drop the pull request's comments and reviews whose time is at or before it, and skip the pull request if none are left. A pending entry is never resent`;
+    return {
+      watch: () =>
+        `Watch: new comments${commenters.watch} on GitHub pull requests matching: ${query}`,
+      search: () =>
+        `Use the GitHub CLI or your GitHub tools to search for: ${updatedQuery}, oldest first by update, 100 at a time (for example gh api -X GET search/issues -f q=${shellQuote(updatedQuery)} -f sort=updated -f order=asc -f per_page=100). A new comment updates its pull request, so these are the pull requests that can have one. Don't page through the results: a pull request updated while you read moves to the end and shifts the rest back, so the next page could skip one. Instead, whenever a search returns 100, read every pull request updated in the same second as its last result, then search again for ${query} updated:><that second>, and keep going until a search returns fewer. To read one second, search for ${query} updated:<that second>..<that second>, oldest first by creation, 100 at a time (for example gh api -X GET search/issues -f q=${shellQuote(secondQuery)} -f sort=created -f order=asc -f per_page=100), and whenever that returns 100, search it again adding created:>=<the last result's creation time>, until it returns fewer. Skip pull requests you have already seen. If a search of one second returns 100 pull requests you have all seen already, more than 100 were created and updated in the same second and can't all be read: count the read as incomplete and say in your reply that conditions can narrow the search. For each pull request, read every page of its conversation comments (gh api -X GET repos/<owner>/<repo>/issues/<number>/comments -f since=<that time> -f per_page=100 --paginate), its review comments on lines of code (gh api -X GET repos/<owner>/<repo>/pulls/<number>/comments -f since=<that time> -f per_page=100 --paginate) and its reviews (gh api -X GET repos/<owner>/<repo>/pulls/<number>/reviews -f per_page=100 --paginate). A comment's time is when it was created (created_at) and a review's is when it was submitted (submitted_at). since also returns older comments edited later, so a comment counts only if its time is at or after that time. A review counts only if its time is at or after that time and it has a body, since its line comments arrive as review comments. Comments and reviews whose text ends with a "${OMNIGENT_ATTRIBUTION}" line don't count: this automation and its sessions post those.${commenters.only}`,
+      readOrder: `Read every page of the search and of each pull request's comments and reviews. A pull request with any comments that count is one commented pull request, carrying all of them; the <newest comment time> in its title is the latest of their times, in ISO 8601 UTC. Work through the commented pull requests oldest first by the earliest time among their comments that count. If you can't read them all, ${startNone} in this run and keep the previous check time.`,
+      createdAt: "commented",
+      leaveOut:
+        "Leave out comments and reviews whose time falls in the same second as the time you noted or later: more can still arrive in that second, and the next run picks them all up together.",
+      item: "commented pull request",
+      fence: "github-pull-request",
+      title: '"GitHub <owner/repo>#<number> comments <newest comment time>"',
+      details:
+        "the pull request's number, link, title and body, then each of its comments that count, oldest first: its author, whether it is a conversation comment, a review comment (with its file path and line) or a review (with its state), its link, its time, and its text",
+      linkBack: (link) => `Comment "${link}" on each pull request ${handled}.`,
+      opening: "pull request with new comments",
+      skip: shared
+        ? `For each commented pull request, look for earlier deliveries of its comments to the task session, including any on a "${DELIVERY_PENDING}" line: check your replies and your own earlier calls in this session that sent task messages, then the task messages from your session in your task session's latest items (sys_session_get_history, tail_items ${TASK_SESSION_HISTORY_ITEMS}), for titles that start with ${titlePrefix}. If there is one, ${handledBefore}.`
+        : `For each commented pull request, look for sessions you started for its comments earlier, including any on a "${DELIVERY_PENDING}" line: check the sessions your earlier replies in this session say you started, and call sys_session_list once with include_archived true, and created_by_this_session true when the tool offers it, following next_cursor through every page, for sessions whose created_by_session_id is your session ID and whose title starts with ${titlePrefix}. If the listed rows have no archived field, the runner predates include_archived and listed only active sessions, so rely on your earlier replies for archived ones. If there is one, ${handledBefore}. sys_session_get_info with no arguments returns your session ID and agent ID.`,
+      partialCheckpoint: "the previous check time",
+      watermark: true,
+    };
+  }
   if (fields.event === "review") {
     const { who, match } = githubReviewer(fields.target ?? "");
     return {

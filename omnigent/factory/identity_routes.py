@@ -295,7 +295,8 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             loaded_hosts=loaded_hosts if include_sessions else None,
         )
         result["lead_session_controls"] = True
-        conversations = factory_for(request, caller.project.user_id).conversation_store
+        factory = factory_for(request, caller.project.user_id)
+        conversations = factory.conversation_store
         loaded_sessions: dict[str, Conversation | None] = {}
         label_keys: tuple[str, ...] = (
             FACTORY_STARTED_BY_LABEL_KEY,
@@ -305,24 +306,40 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         )
         if include_sessions:
             label_keys = tuple(dict.fromkeys((*label_keys, *_ROSTER_SESSION_LABEL_KEYS)))
+        active_ids = list(
+            dict.fromkeys(
+                item["active_session_id"] for item in result["data"] if item["active_session_id"]
+            )
+        )
+        if conversations is not None and active_ids:
+            sessions = await asyncio.to_thread(
+                conversations.get_conversations, active_ids, label_keys=label_keys
+            )
+            loaded_sessions = {session_id: sessions.get(session_id) for session_id in active_ids}
         for item in result["data"]:
-            if item["is_lead"] and item["active_session_id"] and conversations is not None:
-                session = await asyncio.to_thread(
-                    conversations.get_conversation,
-                    item["active_session_id"],
-                    label_keys=label_keys,
+            active_id = item["active_session_id"]
+            if active_id and conversations is not None:
+                session = loaded_sessions.get(active_id)
+                stopped = (
+                    session is None
+                    or session.archived
+                    or is_session_closed(session.labels, session.title, conversation_id=session.id)
                 )
-                loaded_sessions[item["active_session_id"]] = session
+                if session is None:
+                    await asyncio.to_thread(
+                        factory.identities.release_active_session,
+                        caller.project.id,
+                        item["id"],
+                        active_id,
+                    )
+                if stopped:
+                    item["active_session_id"] = None
                 if (
-                    session is not None
+                    item["is_lead"]
+                    and session is not None
                     and session.project_id == caller.project.id
                     and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == LEAD_IDENTITY_UUID
                 ):
-                    stopped = session.archived or is_session_closed(
-                        session.labels, session.title, conversation_id=session.id
-                    )
-                    if stopped:
-                        item["active_session_id"] = None
                     if caller.level >= LEVEL_MANAGE:
                         key = (
                             FACTORY_STOPPED_BY_LABEL_KEY
@@ -422,7 +439,10 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         request: Request, identity_id: IdentityId, caller: manager_in_person
     ) -> dict[str, Any]:
         """Delete a non-Lead identity; a Manager in person."""
-        return await run(request, caller, identities.delete_identity, identity_id)
+        deleted = await run(request, caller, identities.delete_identity, identity_id)
+        # Deleting the chosen router moves the connection authority back to the Lead.
+        refresh_after_project_text_edit(request.app, caller.project)
+        return deleted
 
     @router.post(identity_path + "/retire")
     async def retire_identity(
@@ -452,7 +472,10 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         request: Request, body: RouterChoice, caller: manager_in_person
     ) -> dict[str, Any]:
         """Choose the identity that receives routed events; a Manager in person."""
-        return await run(request, caller, identities.set_router, body.identity_id)
+        chosen = await run(request, caller, identities.set_router, body.identity_id)
+        # Only the router's instructions carry the connection authority.
+        refresh_after_project_text_edit(request.app, caller.project)
+        return chosen
 
     @router.put("/projects/{project_id}/factory/reviewer")
     async def set_reviewer(
