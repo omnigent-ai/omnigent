@@ -5333,7 +5333,7 @@ describe("chatStore — submitApproval", () => {
 
   it("rolls back on the answering conversation when the failure outlives a switch", async () => {
     // The approve POST can outlive a switch away. Resolving the rollback target
-    // late streamOpened the card on whatever conversation was then visible while
+    // late reopened the card on whatever conversation was then visible while
     // leaving the answering one wrongly marked responded — so the user's failed
     // approval silently disappeared and a stranger's card sprouted buttons.
     seedSession("conv_approve", []);
@@ -10172,7 +10172,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       await advanceWithHeartbeats(pump.sinks[0]!, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
       await drainAsync();
       expect(pump.sinks).toHaveLength(2);
-      // The streamOpened stream ends the turn before its session idle edge arrives.
+      // The reopened stream ends the turn before its session idle edge arrives.
       pump.sinks[1]!.push(
         sse("response.completed", { id: "resp_live", status: "completed", output: [] }),
       );
@@ -11970,7 +11970,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
 
     Object.defineProperty(document, "hidden", { value: false, configurable: true });
     controller.abort();
-    // Only the streamOpened stream is still open — the first was errored above.
+    // Only the reopened stream is still open — the first was errored above.
     sinks[sinks.length - 1]!.close();
     await drainAsync(2);
     await loop;
@@ -12184,9 +12184,9 @@ describe("chatStore — startStreamPump reconnect loop", () => {
         "open:client",
         "open:host_b",
       ]);
-      const streamOpenedAt = route.log.indexOf("open:host_b");
-      expect(route.log.indexOf(`snapshot:${id}`)).toBeGreaterThan(streamOpenedAt);
-      expect(route.log.indexOf(`items:${id}`)).toBeGreaterThan(streamOpenedAt);
+      const reopenedAt = route.log.indexOf("open:host_b");
+      expect(route.log.indexOf(`snapshot:${id}`)).toBeGreaterThan(reopenedAt);
+      expect(route.log.indexOf(`items:${id}`)).toBeGreaterThan(reopenedAt);
       const state = useChatStore.getState();
       expect(state.pendingUserMessages).toEqual([]);
       expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([before.id, committed.id, reply.id]);
@@ -12301,9 +12301,9 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       // Never having connected is no reason to skip the gap: the snapshot that
       // hydrated `before` predates the keyed subscription, so anything committed
       // in between must be backfilled on this first keyed connection.
-      const streamOpenedAt = route.log.indexOf("open:host_b");
-      expect(route.log.indexOf(`snapshot:${id}`)).toBeGreaterThan(streamOpenedAt);
-      expect(route.log.indexOf(`items:${id}`)).toBeGreaterThan(streamOpenedAt);
+      const reopenedAt = route.log.indexOf("open:host_b");
+      expect(route.log.indexOf(`snapshot:${id}`)).toBeGreaterThan(reopenedAt);
+      expect(route.log.indexOf(`items:${id}`)).toBeGreaterThan(reopenedAt);
       const state = useChatStore.getState();
       expect(state.pendingUserMessages).toEqual([]);
       expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([before.id, committed.id, reply.id]);
@@ -12346,9 +12346,9 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       ]);
       // No attempt was live to recycle, but the host still changed after the
       // bind snapshot, so the first keyed connection must backfill the gap.
-      const streamOpenedAt = route.log.indexOf("open:host_b");
-      expect(route.log.indexOf(`snapshot:${id}`)).toBeGreaterThan(streamOpenedAt);
-      expect(route.log.indexOf(`items:${id}`)).toBeGreaterThan(streamOpenedAt);
+      const reopenedAt = route.log.indexOf("open:host_b");
+      expect(route.log.indexOf(`snapshot:${id}`)).toBeGreaterThan(reopenedAt);
+      expect(route.log.indexOf(`items:${id}`)).toBeGreaterThan(reopenedAt);
       const state = useChatStore.getState();
       expect(state.pendingUserMessages).toEqual([]);
       expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([before.id, committed.id, reply.id]);
@@ -14068,9 +14068,9 @@ describe("chatStore — elicitations across stream drops and re-publishes", () =
   });
 
   it("keeps a question draft when a later snapshot reopens the card", async () => {
-    const streamOpened = pendingElicitationRaw("elic_reopen", "Pick a region?");
+    const reopened = pendingElicitationRaw("elic_reopen", "Pick a region?");
     seedSession("conv_gapreopen", []);
-    seedPendingElicitations("conv_gapreopen", [streamOpened]);
+    seedPendingElicitations("conv_gapreopen", [reopened]);
     const { sinks, loop } = await openLoop("conv_gapreopen");
     sinks[0]!.push(elicitationReqFrame("elic_reopen", "Pick a region?"));
     await drainAsync();
@@ -14081,7 +14081,7 @@ describe("chatStore — elicitations across stream drops and re-publishes", () =
     await drainAsync();
     expect(elicitationCards()[0]!.response).toEqual({ action: "auto_resolved" });
 
-    seedPendingElicitations("conv_gapreopen", [streamOpened]);
+    seedPendingElicitations("conv_gapreopen", [reopened]);
     sinks[1]!.error();
     await drainAsync();
     expect(sinks).toHaveLength(3);
@@ -14258,7 +14258,7 @@ describe("chatStore — elicitations across stream drops and re-publishes", () =
     expect(cards).toHaveLength(1);
     expect(cards[0]!.status).toBe("pending");
     expect(cards[0]!.response).toBeNull();
-    // The streamOpened card shows the request an answer would now approve.
+    // The reopened card shows the request an answer would now approve.
     expect(cards[0]!.message).toBe("Pick another option?");
 
     await abortLoop(sinks, controller, loop);
