@@ -135,3 +135,38 @@ async def test_offline_sweep_forwards_drop_evidence_to_failure_row(
     [record] = [r for r in caplog.records if "session turn failed" in r.getMessage()]
     assert record.attributes["drop_close_code"] == "1006"
     assert record.attributes["origin"] == "runner_offline_sweep"
+
+
+def _evidence(at: float, code: int = 1006) -> DisconnectEvidence:
+    return DisconnectEvidence(
+        disconnected_at=at,
+        close_code=code,
+        close_reason_category="abnormal",
+        connection_age_s=42.5,
+    )
+
+
+def test_remembered_drops_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(disconnect_evidence, "_RECENT_DROP_LIMIT", 2)
+    for index in range(3):
+        disconnect_evidence.remember_runner_drop(f"runner-{index}", _evidence(at=float(index)))
+
+    # A later empty drop keeps the earlier evidence; the cutoff is inclusive.
+    disconnect_evidence.remember_runner_drop("runner-2", None)
+    assert disconnect_evidence.recent_runner_drop("runner-0", since=0.0) is None
+    assert disconnect_evidence.recent_runner_drop("runner-2", since=2.0) is not None
+    assert disconnect_evidence.recent_runner_drop("runner-2", since=2.5) is None
+    assert disconnect_evidence.recent_runner_drop(None, since=0.0) is None
+
+    # A handoff drop is kept for its own relay but skipped by a later reconnect.
+    disconnect_evidence.remember_runner_drop("runner-2", _evidence(at=3.0), handed_off=True)
+    assert disconnect_evidence.recent_runner_drop("runner-2", since=0.0) is not None
+    assert (
+        disconnect_evidence.recent_runner_drop("runner-2", since=0.0, include_handoffs=False)
+        is None
+    )
+
+    for index in range(3):
+        disconnect_evidence.record_runner_connection(f"runner-{index}", float(index))
+    assert disconnect_evidence.record_runner_connection("runner-0", 9.0) is None
+    assert disconnect_evidence.record_runner_connection("runner-2", 9.0) == 2.0

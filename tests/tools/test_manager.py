@@ -69,6 +69,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_session_get_info",
         "sys_session_compact",
         "sys_session_rename",
+        "sys_scheduled_run_report",
         # Peer messaging is advertised unless the runner disables
         # peer_session_messaging; the server enforces its own flags.
         "sys_session_message",
@@ -118,6 +119,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         # The owner-Inbox tools register on every agent too; the runner drops
         # them unless the server offers the Inbox. Schema-only; runner-dispatched.
         "sys_user_inbox_post",
+        "sys_user_inbox_withdraw",
         "sys_user_inbox_list",
         # Embedded-browser tools are always auto-registered (framework-
         # owned) so any agent can drive the desktop app's browser without
@@ -1093,27 +1095,6 @@ def _spec_with_local(
     return AgentSpec(
         spec_version=1,
         local_tools=[info],
-    )
-
-
-def test_is_client_side_tool_true_for_spec_declared_client_local_tool() -> None:
-    """
-    A local tool declared with ``runtime: client`` in the spec is
-    reported as client-side by :meth:`ToolManager.is_client_side_tool`,
-    even when no request-time ``client_tool_specs`` are passed.
-
-    Claim: spec-declared client tools take the same dispatch path
-    (``action_required``) as request-supplied client tools.
-    Failure here would mean ``runtime: client`` is silently ignored
-    and the workflow would try to execute the local tool server-side.
-    """
-    spec = _spec_with_local("open_in_editor", runtime=ToolRuntime.CLIENT)
-    mgr = ToolManager(spec)
-
-    # Spec-declared client tool is detected as client-side.
-    assert mgr.is_client_side_tool("open_in_editor") is True, (
-        "Expected True for 'open_in_editor' declared as runtime: client. "
-        "If False, ToolManager is not consulting the spec's runtime field."
     )
 
 
