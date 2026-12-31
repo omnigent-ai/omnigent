@@ -15597,3 +15597,410 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+def test_bounded_session_activity_empty_and_unknown_ids(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = split_db_conversation_store
+    engines = [store._conv_engine, store._engine]
+    unknown = [f"{i:032x}" for i in range(201)]
+    with serving_features(set()) as active:
+        for bounded in (False, True):
+            if bounded:
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+            with recorded_statements(engines=engines) as empty:
+                assert store.get_session_activity([]) == {}
+            assert empty == []
+
+            with recorded_statements(engines=engines) as misses:
+                assert store.get_session_activity(unknown) == {}
+            if bounded:
+                misses = [sql for sql in misses if not sql.startswith("PRAGMA")]
+                assert len(misses) == 2
+                assert all("FROM conversations " in sql for sql in misses)
+                assert not any("conversation_labels" in sql or "metadata" in sql for sql in misses)
+
+
+@pytest.mark.parametrize(
+    ("count", "chunks"),
+    [(1, [1]), (199, [199]), (200, [200]), (201, [200, 1]), (450, [200, 200, 50])],
+)
+def test_bounded_session_activity_chunk_boundaries(
+    conversation_store: SqlAlchemyConversationStore, count: int, chunks: list[int]
+) -> None:
+    """Keep all activity fields aligned across pages, even when metadata has gaps."""
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+    )
+    from omnigent.db.enum_codecs import encode_session_live_status
+    from omnigent.stores.conversation_store import SessionActivity
+
+    store = conversation_store
+    ids = [f"ab{i:030x}" for i in range(count)]
+    conversations = []
+    labels = []
+    metadata = []
+    expected = {}
+    for i, cid in enumerate(ids):
+        conversations.append(
+            {
+                "id": cid,
+                "root_conversation_id": cid,
+                "created_at": i,
+                "updated_at": 1000 + i,
+                "archived": i % 2 == 1,
+            }
+        )
+        run_id = f"run-{i}" if i % 3 != 1 else None
+        labels.append(
+            {"conversation_id": cid, "key": "unrelated", "value": "ignore", "updated_at": i}
+        )
+        if run_id:
+            labels.append(
+                {
+                    "conversation_id": cid,
+                    "key": SCHEDULED_TASK_RUN_LABEL_KEY,
+                    "value": run_id,
+                    "updated_at": i,
+                }
+            )
+        activity = {"updated_at": 1000 + i, "archived": i % 2 == 1, "current_run_id": run_id}
+        if i % 7 == 3:
+            expected[cid] = SessionActivity(**activity, live_status=None)
+            continue
+
+        status = ("waiting", "running", "idle", "failed", None)[i % 5]
+        cost = i / 4 if i % 3 != 1 else None
+        blocked_on = f"prompt-{i}" if i % 2 == 0 else ""
+        runner = {
+            "runner_id": f"runner-{i}",
+            "runner_last_seen": 2000 + i,
+            "pending_elicitation_count": i,
+        }
+        metadata.append(
+            dict(
+                id=cid,
+                live_status=encode_session_live_status(status) if status else 32767,
+                session_usage=json.dumps({"total_cost_usd": cost} if cost is not None else {}),
+                blocked_on=blocked_on,
+                **runner,
+            )
+        )
+        expected[cid] = SessionActivity(
+            **activity,
+            **runner,
+            live_status=status,
+            total_cost_usd=cost,
+            blocked_on=blocked_on or None,
+        )
+
+    with store._engine.begin() as conn:
+        conn.execute(insert(SqlConversation), conversations)
+        conn.execute(insert(SqlConversationLabel), labels)
+        conn.execute(insert(SqlConversationMetadata), metadata)
+
+    requested = [
+        *reversed(ids),
+        ids[0],
+        ids[-1].upper(),
+        f"conv_{ids[0]}",
+        str(uuid.UUID(ids[-1])),
+    ]
+    tables = {
+        "conversations": "workspace_id=? AND id=?",
+        "conversation_labels": "workspace_id=? AND conversation_id=? AND key=?",
+        "omnigent_conversation_metadata": "workspace_id=? AND id=?",
+    }
+    with serving_features(set()) as active:
+        with recorded_statements(engines=[store._conv_engine, store._engine]) as statements:
+            legacy = store.get_session_activity(requested)
+        assert legacy == expected
+        statements = [sql for sql in statements if not sql.startswith("PRAGMA")]
+        assert len(statements) == 3
+        assert all(sql.lstrip().upper().startswith("SELECT") for sql in statements)
+        assert all("FORCE INDEX" not in sql.upper() for sql in statements)
+        assert all(any(f"FROM {table} " in sql for sql in statements) for table in tables)
+
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        with _capture_sql_with_params(store._engine) as reads:
+            assert store.get_session_activity(requested) == legacy
+
+    reads = [(sql, params) for sql, params in reads if not sql.startswith("PRAGMA")]
+    assert len(reads) == 3 * len(chunks)
+    for table, predicate in tables.items():
+        queries = [(sql, params) for sql, params in reads if f"FROM {table} " in sql]
+        fixed_binds = 2 if table == "conversation_labels" else 1
+        assert [len(params) - fixed_binds for _, params in queries] == chunks
+        if store._engine.dialect.name == "sqlite":
+            for sql, params in queries:
+                plan = _explain_driver(store, sql, params)
+                assert f"SEARCH {table} USING " in plan and "workspace_id=?" in plan, plan
+                # Without statistics SQLite may prefer a covering index for large IN lists.
+                if table == "conversations" and len(params) > 2:
+                    assert predicate in plan or "USING COVERING INDEX" in plan, plan
+                else:
+                    assert predicate in plan, plan
+                assert "SCAN " not in plan and "TEMP B-TREE" not in plan, plan
+
+
+@pytest.mark.parametrize("unknown_count", [1, 200])
+def test_bounded_session_activity_uuid_spellings(
+    conversation_store: SqlAlchemyConversationStore,
+    unknown_count: int,
+) -> None:
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.util.uuid import InvalidUuidError
+
+    store = conversation_store
+    ids = [store.create_conversation(conversation_id=f"abcd{i:028x}").id for i in range(3)]
+    # No bare spelling is present. Whitespace decodes to short byte strings at bind time.
+    aliases = [ids[0].upper(), str(uuid.UUID(ids[1])), f"conv_{ids[2]}"]
+    # With 200 lower-valued unknowns the entire first sorted page misses.
+    unknown = [f"{i:032x}" for i in range(unknown_count)]
+    requested = [*aliases, *aliases, " " * 32, " " * 30 + "ab", *unknown]
+    with serving_features(set()) as active:
+        legacy = store.get_session_activity(requested)
+        assert set(legacy) == set(ids)
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        with _capture_sql_with_params(store._engine) as reads:
+            assert store.get_session_activity(requested) == legacy
+        # Only the three resolved ids may reach the label and metadata lookups.
+        conversation_binds = [6 + 1] if unknown_count == 1 else [200 + 1, 5 + 1]
+        assert [len(params) for sql, params in reads if sql.startswith("SELECT")] == [
+            *conversation_binds,
+            3 + 2,
+            3 + 1,
+        ]
+
+    for features in (set(), {Feature.BOUNDED_STORE_READS_P1}):
+        with serving_features(features), pytest.raises(StatementError) as error:
+            store.get_session_activity(["not-a-uuid"])
+        assert isinstance(error.value.orig, InvalidUuidError)
+        assert "not-a-uuid" in str(error.value.orig)
+
+
+def test_bounded_session_activity_workspace_isolation(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+
+    store = split_db_conversation_store
+    ws = current_workspace_id()
+    shared = store.create_conversation(
+        runner_id="local", labels={SCHEDULED_TASK_RUN_LABEL_KEY: "local-run"}
+    )
+    local_only = store.create_conversation()
+    with workspace_scope(ws + 1):
+        store.create_conversation(
+            conversation_id=shared.id,
+            runner_id="other",
+            labels={SCHEDULED_TASK_RUN_LABEL_KEY: "other-run"},
+        )
+        store.update_conversation(shared.id, archived=True)
+        other_only = store.create_conversation()
+
+    ids = [shared.id, local_only.id, other_only.id]
+    for workspace, own_id, runner in (
+        (ws, local_only.id, "local"),
+        (ws + 1, other_only.id, "other"),
+    ):
+        with workspace_scope(workspace), serving_features(set()) as active:
+            legacy = store.get_session_activity(ids)
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            result = store.get_session_activity(ids)
+        assert result == legacy
+        assert set(result) == {shared.id, own_id}
+        assert result[shared.id].archived is (workspace != ws)
+        assert result[shared.id].runner_id == runner
+        assert result[shared.id].current_run_id == f"{runner}-run"
+
+
+def test_bounded_session_activity_one_connection_per_chunk(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A warmed shared read must release the sole connection before the first page."""
+    from sqlalchemy import insert
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(engine.dispose)
+        cache = cleanup.enter_context(monkeypatch.context())
+        cache.setitem(db_utils._engine_cache, db_utils.normalize_database_url(db_uri), engine)
+        store = SqlAlchemyConversationStore(db_uri)
+        assert store._conv_engine is store._engine is engine
+        ids = [f"{i + 1:032x}" for i in range(450)]
+        with engine.begin() as conn:
+            conn.execute(
+                insert(SqlConversation),
+                [
+                    {"id": cid, "root_conversation_id": cid, "created_at": i, "updated_at": i}
+                    for i, cid in enumerate(ids)
+                ],
+            )
+
+        transactions = []
+
+        def record_transaction(conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+            if sql.lstrip().upper().startswith("SELECT"):
+                transaction = conn.get_transaction()
+                assert transaction is not None and transaction.is_active
+                transactions.append(transaction)
+
+        with serving_features(set()) as active:
+            legacy = store.get_session_activity(ids)
+            assert set(legacy) == set(ids)
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            with shared_read_scope():
+                event.listen(engine, "before_cursor_execute", record_transaction)
+                try:
+                    assert store.get_session_activity(ids[:1]) == {ids[0]: legacy[ids[0]]}
+                    assert engine.pool.checkedout() == 1
+                    warm = transactions[0]
+                    assert warm.is_active and transactions == [warm] * 3
+                    transactions.clear()
+                    assert store.get_session_activity(ids) == legacy
+                finally:
+                    event.remove(engine, "before_cursor_execute", record_transaction)
+
+                # Three pages per table, each in a distinct, already closed transaction.
+                assert not warm.is_active and warm not in transactions
+                assert len(transactions) == len(set(transactions)) == 9
+                assert all(not transaction.is_active for transaction in transactions)
+                assert engine.pool.checkedout() == 0
+                assert store.get_session_activity(ids[-1:]) == {ids[-1]: legacy[ids[-1]]}
+                assert engine.pool.checkedout() == 1
+            assert engine.pool.checkedout() == 0
+
+
+def test_bounded_session_activity_mysql_primary_index_hints(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Compile the actual ORM statements for MySQL even on SQLite-only test runs."""
+    store = conversation_store
+    ids = _seed_session_read_variants(store)
+    compiled: list[str] = []
+
+    def compile_mysql(_conn: Any, clause: Any, *_args: Any) -> None:
+        if getattr(clause, "is_select", False):
+            compiled.append(str(clause.compile(dialect=mysql.dialect())))
+
+    event.listen(store._engine, "before_execute", compile_mysql)
+    try:
+        with serving_features(set()) as active:
+            legacy = store.get_session_activity(ids)
+            assert len(compiled) == 3
+            assert all("FORCE INDEX" not in sql for sql in compiled)
+            compiled.clear()
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            assert store.get_session_activity(ids) == legacy
+    finally:
+        event.remove(store._engine, "before_execute", compile_mysql)
+
+    assert len(compiled) == 3
+    for table in ("conversations", "conversation_labels", "omnigent_conversation_metadata"):
+        assert any(f"FROM {table} FORCE INDEX (PRIMARY)" in sql for sql in compiled), compiled
+
+
+def test_bounded_session_activity_d1_bind_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Count the parameters serialized to D1's /raw endpoint, including workspace and key."""
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine, insert
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+    )
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    ids = [f"de{i:030x}" for i in range(105)]
+    reads: list[tuple[str, int]] = []
+
+    def handle_raw(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        sql = payload["sql"]
+        params = payload.get("params") or []
+        assert len(params) <= 100, sql
+        verb = sql.lstrip().split()[0].upper()
+        if verb in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        if verb == "SELECT":
+            reads.append((sql, len(params)))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with contextlib.ExitStack() as cleanup:
+        backing = cleanup.enter_context(
+            contextlib.closing(sqlite3.connect(":memory:", isolation_level=None))
+        )
+        router = cleanup.enter_context(respx.mock())
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle_raw)
+        engine = create_engine(uri)
+        cleanup.callback(engine.dispose)
+        cache = cleanup.enter_context(monkeypatch.context())
+        cache.setitem(db_utils._engine_cache, uri, engine)
+        store = SqlAlchemyConversationStore(uri)
+        assert isinstance(store._engine.dialect, CloudflareD1Dialect)
+        with engine.begin() as conn:
+            for model in (SqlConversation, SqlConversationLabel, SqlConversationMetadata):
+                model.__table__.create(conn)
+            conn.execute(
+                insert(SqlConversation),
+                [
+                    {"id": cid, "root_conversation_id": cid, "created_at": i, "updated_at": i}
+                    for i, cid in enumerate(ids)
+                ],
+            )
+            conn.execute(
+                insert(SqlConversationLabel),
+                [
+                    {
+                        "conversation_id": cid,
+                        "key": SCHEDULED_TASK_RUN_LABEL_KEY,
+                        "value": f"run-{i}",
+                        "updated_at": i,
+                    }
+                    for i, cid in enumerate(ids)
+                ],
+            )
+            conn.execute(
+                insert(SqlConversationMetadata),
+                [{"id": cid, "runner_id": f"runner-{i}"} for i, cid in enumerate(ids)],
+            )
+
+        with serving_features(set()) as active:
+            # Keep the unbounded reference calls under D1's limit too.
+            legacy = store.get_session_activity(ids[:98]) | store.get_session_activity(ids[98:])
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            reads.clear()
+            result = store.get_session_activity(ids)
+        assert result == legacy
+        assert set(result) == set(ids)
+        for i, cid in enumerate(ids):
+            assert result[cid].current_run_id == f"run-{i}"
+            assert result[cid].runner_id == f"runner-{i}"
+        assert len(reads) == 6
+        for table, fixed_binds, chunks in (
+            ("conversations", 1, [99, 6]),
+            ("conversation_labels", 2, [98, 7]),
+            ("omnigent_conversation_metadata", 1, [99, 6]),
+        ):
+            assert [n - fixed_binds for sql, n in reads if f"FROM {table} " in sql] == chunks
