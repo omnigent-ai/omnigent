@@ -1008,6 +1008,19 @@ describe("ComposerMicButton (server dictation)", () => {
     }
   });
 
+  it("leaves neutral Enter and Escape alone when another split pane is zoomed", async () => {
+    const onVoiceSend = vi.fn();
+    const { container } = renderServerMode({ onVoiceSend });
+    await clickMic();
+    container.setAttribute("aria-hidden", "true");
+    container.style.visibility = "hidden";
+    expect(fireEvent.keyDown(document.body, { key: "Enter" })).toBe(true);
+    expect(fireEvent.keyDown(document.body, { key: "Escape" })).toBe(true);
+    expect(sessionStopMock).not.toHaveBeenCalled();
+    expect(sessionCancelMock).not.toHaveBeenCalled();
+    expect(onVoiceSend).not.toHaveBeenCalled();
+  });
+
   it("leaves terminal and page keys alone when a grid chat is inert", async () => {
     const onVoiceSend = vi.fn();
     const { container } = renderServerMode({ onVoiceSend });

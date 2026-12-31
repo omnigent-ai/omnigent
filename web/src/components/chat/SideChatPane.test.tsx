@@ -1428,6 +1428,44 @@ describe("side-chat interrupt", () => {
     });
   });
 
+  it.each([
+    [false, "add"],
+    [false, "remove"],
+    [true, "add"],
+    [true, "remove"],
+  ] as const)("keeps dictation after an attachment change (grid %s, %s)", async (grid, action) => {
+    conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
+    renderPane(
+      <SideChatPane childId={childId} fullSession={grid} gridComposer={grid ? {} : undefined} />,
+    );
+    const file = new File(["notes"], "notes.txt", { type: "text/plain" });
+    const attach = () =>
+      fireEvent.change(document.querySelector('input[type="file"]')!, {
+        target: { files: [file] },
+      });
+    if (action === "remove") attach();
+    act(() => mic.current!.onVoiceStart!());
+    act(() => mic.current!.onInterim!("partial"));
+    const finish = { action: "send" as const };
+    act(() => mic.current!.onFinishStart!(finish));
+    if (action === "add") attach();
+    else fireEvent.click(screen.getByRole("button", { name: "Remove notes.txt" }));
+    act(() => mic.current!.onTranscript("complete"));
+    act(() => mic.current!.onListeningChange!(false));
+    expect(finish.action).toBe("keep");
+    expect(screen.getByTestId("side-chat-input")).toHaveValue("complete");
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    await waitFor(() =>
+      expect(send).toHaveBeenCalledExactlyOnceWith(
+        "complete",
+        "agent_side",
+        action === "add" ? [file] : undefined,
+        expect.objectContaining({ pinnedConversationId: childId }),
+      ),
+    );
+  });
+
   it("preserves a failed dictation partial across a retry", () => {
     conversationRegistry.acquire(childId).setState({ sessionStatus: "running" });
     renderPane(<SideChatPane childId={childId} />);

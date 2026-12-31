@@ -3,6 +3,7 @@ import {
   composerTargetElement,
   type ComposerTextTarget,
 } from "@/components/composer/engine/composerInput";
+import { canReturnFocusTo } from "./focusReturn";
 import { getEmbedRoot } from "./host";
 
 interface ListeningMic {
@@ -25,12 +26,7 @@ export function dictationKeyOwner(event: KeyboardEvent) {
   for (const [button, { inputRef, embedded }] of listeningMics) {
     const root = embedded ? getEmbedRoot() : null;
     if (embedded && (!root || !path.includes(root))) continue;
-    if (
-      button.disabled ||
-      button.closest("[inert], [hidden]") ||
-      button.checkVisibility?.() === false
-    )
-      continue;
+    if (!canReturnFocusTo(button)) continue;
     if (
       path.includes(button) ||
       (inputRef?.current && path.includes(composerTargetElement(inputRef.current)))
