@@ -8,6 +8,7 @@ its width changes through its own container.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -112,6 +113,21 @@ def _open_review(
     changed-files tree hidden so width changes don't dock or undock it, and its scroller marked."""
     base_url, session_id = session
     commit_then_edit(tmp_path / "repository", files)
+    page.add_init_script(
+        """(() => {
+          const Real = window.ResizeObserver;
+          window.__sizeDelay = 600;
+          window.ResizeObserver = class extends Real {
+            constructor(callback) {
+              super((entries, observer) => {
+                const wait = window.__sizeDelay;
+                if (wait) setTimeout(() => callback(entries, observer), wait);
+                else callback(entries, observer);
+              });
+            }
+          };
+        })()"""
+    )
     sidebar, review = open_diffs(page, base_url, session_id, _WINDOW)
     sidebar.get_by_role("button", name="Full screen", exact=True).click()
     expect(page.locator("[data-maximized]")).to_have_count(1)
@@ -122,8 +138,13 @@ def _open_review(
     if reveal is not None:
         choose_in_tree(page, sidebar, reveal)
     # The tree docks once the review has measured its full-screen width.
-    sidebar.get_by_role("button", name="Hide changed files").click()
+    hide = sidebar.get_by_role("button", name="Hide changed files")
+    if os.environ["ZZ_VARIANT"] == "new" or hide.count():
+        hide.click()
     expect(sidebar.get_by_role("button", name="Show changed files")).to_be_visible()
+    page.evaluate("() => { window.__sizeDelay = 0; }")
+    page.wait_for_timeout(1500)
+    print("TREE", os.environ["ZZ_VARIANT"], hide.count(), flush=True)
     page.evaluate(_MARK_REVIEW_SCROLLER)
     return review
 
@@ -716,12 +737,16 @@ def test_a_width_change_keeps_the_readers_line_deep_in_a_tall_paragraph(
         assert abs(after - before) <= 2, (width, before, after)
 
 
+@pytest.mark.parametrize("variant", ["old", "new"] * 3)
 def test_a_width_change_keeps_a_section_without_text_in_place(
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
     page: Page,
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
     tmp_path: Path,
 ) -> None:
     """Where no character is at the view's top, a width change keeps the section there."""
+    monkeypatch.setenv("ZZ_VARIANT", variant)
     # Paragraphs that wrap sit just before the rule, so what's above it changes height.
     _open_mixed(page, git_session, tmp_path, wrapping=range(850, 901))
     rule = _section_index(page, 'document.querySelector("[data-markdown-diff-section] > hr")')
