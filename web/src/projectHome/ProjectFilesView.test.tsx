@@ -1092,6 +1092,86 @@ describe("Factory files", () => {
   });
 
   const savedFileUrl = `${window.location.origin}/v1/projects/project/files/other/content`;
+  describe.each(["row", "details"] as const)("saved link %s anchor", (surface) => {
+    async function savedLink(destination: string) {
+      const state = await serve();
+      Object.assign(state.file, {
+        type: "link",
+        link_url: destination,
+        content_type: "application/x.omnigent-link",
+      });
+      mount(
+        <RoutingProvider value={basenamedRouting("/workspace/omnigent")}>
+          <ProjectFilesView projectId="project" projectName="Example" level={1} canEdit={false} />
+        </RoutingProvider>,
+      );
+      if (surface === "details") {
+        fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+        return screen.findByRole("link", { name: /^Open link:/ });
+      }
+      return screen.findByRole("link", { name: "Open link: Design notes" });
+    }
+
+    it("opens content in a new viewer tab under the host mount on a plain click", async () => {
+      const opened: unknown[][] = [];
+      vi.spyOn(window, "open").mockImplementation((...args) => {
+        opened.push(args);
+        return null;
+      });
+      const link = await savedLink(savedFileUrl);
+      expect(link).toHaveAttribute("href", savedFileUrl);
+      expect(fireEvent.click(link, { button: 0 })).toBe(false);
+      expect(opened).toEqual([
+        [
+          `${window.location.origin}/workspace/omnigent/projects/project?projectId=project&artifact=other`,
+          "_blank",
+          "noopener,noreferrer",
+        ],
+      ]);
+    });
+
+    it("leaves modified, non-primary and already handled content clicks alone", async () => {
+      const opened: unknown[][] = [];
+      vi.spyOn(window, "open").mockImplementation((...args) => {
+        opened.push(args);
+        return null;
+      });
+      const link = await savedLink(savedFileUrl);
+      for (const options of [
+        { ctrlKey: true },
+        { metaKey: true },
+        { shiftKey: true },
+        { altKey: true },
+        { button: 1 },
+      ]) {
+        expect(fireEvent.click(link, options)).toBe(true);
+      }
+      const handled = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+      handled.preventDefault();
+      fireEvent(link, handled);
+      expect(opened).toEqual([]);
+      expect(link).toHaveAttribute("href", savedFileUrl);
+    });
+
+    it.each([
+      "https://example.com/document",
+      `${savedFileUrl}?download=1`,
+      `${window.location.origin}/projects/project?projectId=project&artifact=other`,
+    ])("keeps native navigation for %s", async (destination) => {
+      const opened: unknown[][] = [];
+      vi.spyOn(window, "open").mockImplementation((...args) => {
+        opened.push(args);
+        return null;
+      });
+      const link = await savedLink(destination);
+      expect(fireEvent.click(link, { button: 0 })).toBe(true);
+      expect(opened).toEqual([]);
+      expect(link).toHaveAttribute("href", destination);
+      expect(link).toHaveAttribute("target", "_blank");
+      expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    });
+  });
+
   it.each([
     ["https://example.com/doc", 1],
     [savedFileUrl, 1],
