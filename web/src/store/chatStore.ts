@@ -7752,8 +7752,11 @@ interface MissedEventRecovery {
   revealedPendingIds: Set<string>;
   /** Ended turns already recycled for; a later tick settles them from the snapshot. */
   recycledTurnKeys: Set<string>;
-  /** The latest reconnect backfill failed a read, so status reconciles retry it. */
-  backfillOwed: boolean;
+  /**
+   * Set while the latest reconnect backfill failed a read, so status reconciles retry it: the
+   * sends it could settle, which newer ones must not join.
+   */
+  backfillOwed: PendingUserMessage[] | null;
   /**
    * Run the reconnect backfill, with or without its status patch, recording `backfillOwed`.
    * Recovered items can settle only `pendingBefore`, by default the sends pending as it starts.
@@ -7899,7 +7902,7 @@ async function reconcileActiveSessionStatus(
   });
   if (session.usageIncluded === false) void hydrateSessionUsage(id);
   if (
-    recovery.backfillOwed ||
+    recovery.backfillOwed !== null ||
     get().blocks.some(
       (block) =>
         isLiveProvisionalBlock(block) && block.type === "text_done" && block.previewInterrupted,
@@ -7907,7 +7910,7 @@ async function reconcileActiveSessionStatus(
   ) {
     // Retry a failed or missed final-item backfill on the existing status-reconcile
     // cadence. This guarded snapshot settled status; the retry's later read must not.
-    await recovery.backfill(false);
+    await recovery.backfill(false, recovery.backfillOwed ?? undefined);
   } else {
     await recoverItemsMissedByFirstOpen(id, controller, get, recovery, async () => session);
   }
@@ -8631,8 +8634,8 @@ export async function startStreamPump(
     },
     revealedPendingIds: new Set<string>(),
     recycledTurnKeys: new Set<string>(),
-    backfillOwed: false,
-    backfill: async (settleStatus, pendingBefore) => {
+    backfillOwed: null,
+    backfill: async (settleStatus, pendingBefore = get().pendingUserMessages) => {
       backfillRuns += 1;
       const run = backfillRuns;
       const outcome = await reconcileOnReconnect(
@@ -8644,7 +8647,9 @@ export async function startStreamPump(
         pendingBefore,
       );
       // A slower earlier run must not overwrite the latest run's outcome.
-      if (run === backfillRuns) missedEventRecovery.backfillOwed = outcome === "failed";
+      if (run === backfillRuns) {
+        missedEventRecovery.backfillOwed = outcome === "failed" ? pendingBefore : null;
+      }
     },
   };
   // Shared by the periodic reconcile and the post-reconnect catch-up burst so
