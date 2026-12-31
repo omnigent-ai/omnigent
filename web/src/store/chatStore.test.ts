@@ -8112,15 +8112,17 @@ describe("chatStore — startStreamPump reconnect loop", () => {
   });
 
   it.each([
-    { bound: "idle", withinMs: 3_000 },
-    { bound: "running", withinMs: 60_000 },
+    { bound: "idle", saved: true, withinMs: 3_000 },
+    { bound: "running", saved: true, withinMs: 60_000 },
+    { bound: "idle", saved: false, withinMs: 3_000 },
   ])(
-    "shows a reply saved between the $bound bind's history read and its first stream open",
-    async ({ bound, withinMs }) => {
+    "re-reads history only for a reply saved before the first stream open ($bound, saved: $saved)",
+    async ({ bound, saved, withinMs }) => {
       const id = "conv_first_open_gap";
       const prompt = userMessage("resp_1", "do the plan");
       seedSession(id, [prompt]);
       let status = bound;
+      let updatedAt = 1;
       let itemReads = 0;
       const sink = pushableStream();
       let openStream!: () => void;
@@ -8136,14 +8138,23 @@ describe("chatStore — startStreamPump reconnect loop", () => {
         }
         if (path === `/v1/sessions/${id}/items`) itemReads += 1;
         if (path === `/v1/sessions/${id}` && !init?.method) {
-          return mockResponse({ id, agent_id: "agent_xyz", status, created_at: 0 });
+          return mockResponse({
+            id,
+            agent_id: "agent_xyz",
+            status,
+            created_at: 0,
+            updated_at: updatedAt,
+          });
         }
         return defaultFetchHandler(input, init);
       });
       const bind = useChatStore.getState().switchTo(id);
       await vi.advanceTimersByTimeAsync(50);
       await bind;
-      seedSession(id, [prompt, assistantMessage("resp_1", "Done")]);
+      if (saved) {
+        seedSession(id, [prompt, assistantMessage("resp_1", "Done")]);
+        updatedAt = 2;
+      }
       status = "idle";
       openStream();
       const heartbeat = sse("session.heartbeat", { type: "session.heartbeat" });
@@ -8151,12 +8162,12 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       sink.push(heartbeat);
       await vi.advanceTimersByTimeAsync(withinMs / 2);
       sink.push(heartbeat);
-      expect(useChatStore.getState().blocks).toContainEqual(
-        expect.objectContaining({ type: "text_done", fullText: "Done" }),
+      expect(useChatStore.getState().blocks.at(-1)).toMatchObject(
+        saved ? { type: "text_done", fullText: "Done" } : { type: "user_message" },
       );
       expect(useChatStore.getState().sessionStatus).toBe("idle");
       await vi.advanceTimersByTimeAsync(20_000);
-      expect(itemReads).toBe(2);
+      expect(itemReads).toBe(saved ? 2 : 1);
     },
   );
 
@@ -12155,6 +12166,46 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       const state = useChatStore.getState();
       expect(state.pendingUserMessages).toEqual([]);
       expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([before.id, committed.id, reply.id]);
+
+      await teardown(controller, loop);
+      setSessionHost(id, null);
+    });
+
+    it("keeps a message sent while a gap's older messages are being read", async () => {
+      workspaceMode();
+      const id = "conv_gap_newer_send";
+      const before = userMessage("gap_pre", "before the gap");
+      seedSession(id, [before]);
+      const extras = new Map<string, Record<string, unknown>>([[id, { host_id: null }]]);
+      routeKeyedStreamOpens({ snapshotExtras: extras });
+      const answer = fetchMock.getMockImplementation()!;
+      let sendDuringRead = (): void => {};
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const response = await answer(input, init);
+        if (String(input).startsWith(`/v1/sessions/${id}/items`)) sendDuringRead();
+        return response;
+      });
+      const controller = new AbortController();
+      useChatStore.setState({
+        conversationId: id,
+        abortController: controller,
+        blocks: itemsToBlocks([before]),
+        pendingUserMessages: [],
+      });
+      const loop = startStreamPump(id, controller, setState, getState);
+      await drainAsync();
+
+      const committed = userMessage("gap_other", "from another tab");
+      seedSessionItems(id, [before, committed]);
+      const newer = postedBubble("pend_newer", "sent just now");
+      sendDuringRead = () => useChatStore.setState({ pendingUserMessages: [newer] });
+      extras.set(id, { host_id: "host_b" });
+      setSessionHost(id, "host_b");
+      await drainAsync(50);
+
+      const state = useChatStore.getState();
+      expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([before.id, committed.id]);
+      expect(state.pendingUserMessages).toEqual([newer]);
 
       await teardown(controller, loop);
       setSessionHost(id, null);
