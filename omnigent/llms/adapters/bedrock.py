@@ -91,8 +91,9 @@ def _boto_config(
         response, e.g. ``300``. Propagated from the agent spec's
         ``llm.timeout``.
     :param max_retries: Maximum retry attempts at the boto3 transport
-        layer. ``None`` disables boto3-level retries (the workflow's
-        ``execute_with_retry`` handles retries instead).
+        layer. ``None`` disables boto3-level retries (the LLM client's
+        ``_execute_with_retry`` in ``omnigent/llms/client.py`` handles
+        retries instead).
     :returns: A ``botocore.config.Config`` instance.
     """
     from botocore.config import Config

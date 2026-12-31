@@ -118,7 +118,6 @@ def test_emit_sites_referenced_by_grep_are_all_in_the_union() -> None:
         repo_root / "omnigent/runtime/workflow.py",
         repo_root / "omnigent/runtime/compaction.py",
         repo_root / "omnigent/runtime/policies/approval.py",
-        repo_root / "omnigent/runtime/llm_retry.py",
         repo_root / "omnigent/runtime/tool_retry.py",
         repo_root / "omnigent/server/routes/sessions.py",
     ]
