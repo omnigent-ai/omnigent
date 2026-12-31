@@ -7,6 +7,7 @@ import shlex
 import sys
 import threading
 from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -18,6 +19,8 @@ from sqlalchemy import update
 
 from omnigent.db.db_models import SqlHost, workspace_scope
 from omnigent.db.utils import get_or_create_engine, now_epoch
+from omnigent.errors import WrongReplicaError
+from omnigent.host.frames import HostHelloFrame
 from omnigent.host.identity import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR, HOST_TOKEN_ENV_VAR
 from omnigent.onboarding.sandboxes.agent_sandbox_warm_pool import (
     AgentSandboxWarmPoolLauncher,
@@ -25,10 +28,13 @@ from omnigent.onboarding.sandboxes.agent_sandbox_warm_pool import (
 )
 from omnigent.onboarding.sandboxes.base import RemoteCommandResult
 from omnigent.onboarding.sandboxes.types import RepoWorkspace, SandboxCapabilities
+from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import session_stream
 from omnigent.server import feature_flags
 from omnigent.server import managed_hosts as managed
 from omnigent.server.feature_flags import Feature, FeatureFlags, serve_feature_flags
+from omnigent.server.host_registry import HostRegistry
 from omnigent.server.managed_hosts import (
     REQUESTED_HOST_ID_LABEL_KEY,
     ManagedHostLaunch,
@@ -40,14 +46,17 @@ from omnigent.server.managed_hosts import (
     launch_managed_host,
     resume_managed_host,
 )
+from omnigent.server.routes._sessions.common import _managed_launch_tasks
 from omnigent.server.routes._sessions.orchestration import (
     _maybe_wake_stale_resumable_managed_sandbox,
     _publish_sandbox_status,
 )
+from omnigent.stores import host_store as host_store_module
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, Host, HostStore
+from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
-from tests.server.helpers import FakeSandboxLauncher, HostStartInvocation
+from tests.server.helpers import FakeRunnerWebSocket, FakeSandboxLauncher, HostStartInvocation
 
 
 class _WakeProviderBase(FakeSandboxLauncher):
@@ -291,6 +300,108 @@ def _install_wake_sdk(monkeypatch: pytest.MonkeyPatch, api: _WakeSandboxApi) -> 
         monkeypatch.setitem(sys.modules, module.__name__, module)
 
 
+@pytest.mark.parametrize(
+    ("initial_host", "initial_runner", "reconnect_host", "reconnect_runner"),
+    [
+        (True, True, True, False),
+        (False, True, True, False),
+        (True, True, False, True),
+        (True, False, False, True),
+        (True, True, False, False),
+    ],
+    ids=[
+        "host-replaced",
+        "host-first-connect",
+        "runner-replaced",
+        "runner-first-connect",
+        "unchanged",
+    ],
+)
+@pytest.mark.usefixtures("resume_features")
+async def test_stale_wake_teardown_preserves_reconnections(
+    db_uri: str,
+    initial_host: bool,
+    initial_runner: bool,
+    reconnect_host: bool,
+    reconnect_runner: bool,
+) -> None:
+    """A host or runner reconnecting while stale-wake teardown awaits keeps its new tunnel."""
+    hosts, provider, deployment, launch = await _launch(db_uri, running=False)
+    _age_heartbeat(db_uri, launch.host_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.create_conversation(
+        host_id=launch.host_id, runner_id="runner_wake", workspace=launch.workspace
+    )
+    host_registry = HostRegistry()
+    tunnel_registry = TunnelRegistry()
+    host_hello = HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="wake-host")
+    runner_hello = HelloFrame(runner_version="0.1.0", frame_protocol_version=1)
+    if initial_host:
+        stale_host = host_registry.register(
+            launch.host_id, FakeRunnerWebSocket(), host_hello, owner="owner@example.com"
+        )
+        stale_host.last_frame_at = 0
+    if initial_runner:
+        stale_runner = tunnel_registry.register("runner_wake", FakeRunnerWebSocket(), runner_hello)
+        stale_runner.last_frame_monotonic = 0
+    state = SimpleNamespace(
+        host_store=hosts,
+        sandbox_config=deployment,
+        managed_launches=ManagedLaunchTracker(),
+        host_registry=host_registry,
+        tunnel_registry=tunnel_registry,
+    )
+    provider.status_gate = threading.Event()
+    wake = asyncio.create_task(
+        _maybe_wake_stale_resumable_managed_sandbox(
+            session_id=conv.id,
+            conv=conv,
+            app_state=state,
+            conversation_store=conversations,
+            expected_host_id=launch.host_id,
+        )
+    )
+    replacement_host = None
+    replacement_runner = None
+    pending = None
+    try:
+        assert await asyncio.to_thread(provider.status_entered.wait, 10)
+        if reconnect_host:
+            replacement_host = host_registry.register(
+                launch.host_id, FakeRunnerWebSocket(), host_hello, owner="owner@example.com"
+            )
+            hosts.upsert_on_connect(
+                host_id=launch.host_id, name=host_hello.name, user_id="owner@example.com"
+            )
+        if reconnect_runner:
+            replacement_runner = tunnel_registry.register(
+                "runner_wake", FakeRunnerWebSocket(), runner_hello
+            )
+            pending = tunnel_registry.open_request("runner_wake", "request_during_wake")
+    finally:
+        provider.status_gate.set()
+        # Without a reconnected host, recovery must still wake it and report the missing tunnel.
+        with nullcontext() if reconnect_host else pytest.raises(WrongReplicaError):
+            assert await wake is False
+
+    try:
+        await asyncio.gather(*list(_managed_launch_tasks))
+        assert host_registry.get(launch.host_id) is replacement_host
+        assert tunnel_registry.get("runner_wake") is replacement_runner
+        if pending is not None:
+            assert not pending.head_future.done()
+            assert replacement_runner is not None
+            assert pending.session is replacement_runner
+            assert replacement_runner.in_flight["request_during_wake"] is pending
+        assert provider.resumed == ([] if reconnect_host else [launch.sandbox_id])
+        assert provider.start_count == (1 if reconnect_host else 2)
+    finally:
+        if pending is not None:
+            tunnel_registry.close_request("runner_wake", "request_during_wake", replacement_runner)
+            pending.head_future.cancel()
+            await asyncio.gather(pending.head_future, return_exceptions=True)
+
+
 @pytest.mark.parametrize("single_flight", [False, True], ids=["legacy", "coordinated"])
 async def test_requestless_wake_preserves_a_running_host_with_a_stale_heartbeat(
     db_uri: str,
@@ -457,6 +568,7 @@ async def test_explicit_repair_waits_for_a_deferring_automatic_flight(
     automatic_force: bool,
     repair_skip: bool,
     cancelled: int | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     hosts, provider, deployment, launch = await _launch(db_uri, running=False)
     _age_heartbeat(db_uri, launch.host_id)
@@ -478,6 +590,14 @@ async def test_explicit_repair_waits_for_a_deferring_automatic_flight(
     tasks = [automatic]
     try:
         assert await asyncio.to_thread(provider.status_entered.wait, 10)
+        read_host = hosts.get_host
+        repair_reads: list[Host | None] = []
+
+        def record_read(host_id: str) -> Host | None:
+            repair_reads.append(read_host(host_id))
+            return repair_reads[-1]
+
+        monkeypatch.setattr(hosts, "get_host", record_read)
         tasks.extend(
             asyncio.create_task(
                 resume_managed_host(
@@ -491,7 +611,8 @@ async def test_explicit_repair_waits_for_a_deferring_automatic_flight(
             )
             for state in repairs
         )
-        await asyncio.sleep(0)
+        # A repair still reading the host when the flight ends would start its own later.
+        await poll_until_async(lambda: len(repair_reads) == len(repairs))
         if cancelled is not None:
             tasks[cancelled].cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -512,7 +633,12 @@ async def test_explicit_repair_waits_for_a_deferring_automatic_flight(
 async def test_automatic_wake_after_an_explicit_repair_gets_its_own_result(
     db_uri: str,
     repair_fails: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # A repair that reconnects in a later second counts as a recovery, which skips the
+    # automatic wake's own check.
+    now = now_epoch()
+    monkeypatch.setattr(host_store_module, "now_epoch", lambda: now)
     hosts, provider, deployment, launch = await _launch(db_uri, running=not repair_fails)
     if repair_fails:
         provider.resume_errors = [RuntimeError("provider resume unavailable")]
