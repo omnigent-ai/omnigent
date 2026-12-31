@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p1_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -2575,15 +2578,63 @@ class SqlAlchemyConversationStore(ConversationStore):
                     with query_name_scope(
                         "omnigent.conversation_store.select_duplicate_child_title"
                     ):
-                        duplicate = ap_sess.execute(
-                            select(SqlConversation.id)
-                            .where(
-                                SqlConversation.workspace_id == current_workspace_id(),
-                                SqlConversation.parent_conversation_id == parent_conversation_id,
-                                SqlConversation.title == (title or ""),
-                            )
-                            .limit(1)
-                        ).first()
+                        if bounded_store_reads_p1_enabled():
+                            workspace_id = current_workspace_id()
+                            conv_dialect = self._conv_engine.dialect.name
+                            expected_title = title or ""
+                            after_child: tuple[int, str] | None = None
+                            duplicate: Any = None
+                            while True:
+                                page_stmt = (
+                                    select(
+                                        SqlConversation.created_at,
+                                        SqlConversation.id,
+                                        (SqlConversation.title == expected_title).label(
+                                            "same_title"
+                                        ),
+                                    )
+                                    .with_hint(
+                                        SqlConversation,
+                                        "FORCE INDEX (idx_conversations_parent)",
+                                        dialect_name="mysql",
+                                    )
+                                    .where(
+                                        SqlConversation.workspace_id == workspace_id,
+                                        SqlConversation.parent_conversation_id
+                                        == parent_conversation_id,
+                                    )
+                                )
+                                if after_child is not None:
+                                    page_stmt = page_stmt.where(
+                                        keyset_after(
+                                            conv_dialect,
+                                            (SqlConversation.created_at, SqlConversation.id),
+                                            after_child,
+                                        )
+                                    )
+                                page_stmt = page_stmt.order_by(
+                                    SqlConversation.created_at.asc(),
+                                    SqlConversation.id.asc(),
+                                ).limit(500)
+                                page_rows = list(ap_sess.execute(page_stmt).all())
+                                if any(same_title for _, _, same_title in page_rows):
+                                    duplicate = True
+                                    break
+                                if len(page_rows) < 500:
+                                    break
+                                last_created_at, last_id, _ = page_rows[-1]
+                                after_child = (last_created_at, last_id)
+                        else:
+                            duplicate = ap_sess.execute(
+                                select(SqlConversation.id)
+                                .where(
+                                    SqlConversation.workspace_id == current_workspace_id(),
+                                    SqlConversation.parent_conversation_id
+                                    == parent_conversation_id,
+                                    SqlConversation.title == (title or ""),
+                                )
+                                .limit(1)
+                            ).first()
                     if duplicate is not None:
                         raise NameAlreadyExistsError(
                             f"sub-agent name already exists under parent "
