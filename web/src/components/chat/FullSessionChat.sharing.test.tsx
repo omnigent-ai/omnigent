@@ -1,4 +1,4 @@
-// Guards which user messages get sender badges in session chats, across direct and project sharing and the Factory flag.
+// Guards sender badges across direct/project sharing, Factory config shapes and cached project reads on remount.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
@@ -42,10 +42,13 @@ async function sessionView({
   projectSharedWithViewer = false,
   factory = true,
   project = false,
+  projectFactory = false,
+  projectConfig = projectFactory ? { factory: { enabled: true } } : {},
   shareStatus = 200,
   projectStatus = 200,
   cachedShares = false,
   surface = "embedded",
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
 }: {
   owner?: string | null;
   directlyShared?: boolean;
@@ -53,10 +56,13 @@ async function sessionView({
   projectSharedWithViewer?: boolean;
   factory?: boolean;
   project?: boolean;
+  projectFactory?: boolean;
+  projectConfig?: { factory?: { enabled?: unknown } };
   shareStatus?: number;
   projectStatus?: number;
   cachedShares?: boolean;
   surface?: "embedded" | "page";
+  client?: QueryClient;
 } = {}) {
   const requests: string[] = [];
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
@@ -68,7 +74,11 @@ async function sessionView({
       return json(
         projectSharedWithViewer
           ? { id: PROJECT, name: "Shared project", config: {}, shared: true, permission_level: 3 }
-          : { id: PROJECT, name: "Own project", config: {} },
+          : {
+              id: PROJECT,
+              name: "Own project",
+              config: projectConfig,
+            },
         projectStatus,
       );
     if (url.pathname === `/v1/sessions/${SESSION}/owner`) return json({ owner });
@@ -95,7 +105,6 @@ async function sessionView({
     return json({ error: { message: "Not found" } }, 404);
   });
   await resolveIdentity();
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   clients.push(client);
   client.setQueryData(["session", SESSION], {
     id: SESSION,
@@ -146,7 +155,12 @@ async function sessionView({
     }),
   );
   await waitFor(() => expect(client.isFetching()).toBe(0));
-  return { client, requests, rerender: (enabled: boolean) => view.rerender(tree(enabled)) };
+  return {
+    client,
+    requests,
+    rerender: (enabled: boolean) => view.rerender(tree(enabled)),
+    unmount: view.unmount,
+  };
 }
 
 it("badges a collaborator, but not the viewer or an unknown author, in a directly shared session", async () => {
@@ -174,8 +188,56 @@ it("does not badge messages when the session owner is unknown", async () => {
   expect(screen.queryByTestId("message-author")).not.toBeInTheDocument();
 });
 
+it.each([{}, { factory: {} }, { factory: { enabled: false } }, { factory: { enabled: "true" } }])(
+  "skips share rows and reports not shared for an own project without Factory enabled (config: %j)",
+  async (projectConfig) => {
+    const { requests } = await sessionView({ surface: "page", project: true, projectConfig });
+    expect(requests.filter((path) => path === `/v1/projects/${PROJECT}`)).toHaveLength(1);
+    expect(
+      requests.filter((path) => path === `/v1/projects/${PROJECT}/factory/shares`),
+    ).toHaveLength(0);
+    expect(screen.getByTestId("page-shared")).toHaveTextContent("false");
+  },
+);
+
+it("refreshes a Factory-off project on remount so a later share shows author badges", async () => {
+  const first = await sessionView({ project: true });
+  expect(screen.queryByTestId("message-author")).not.toBeInTheDocument();
+  first.unmount();
+  const second = await sessionView({
+    client: first.client,
+    project: true,
+    projectFactory: true,
+    projectShared: true,
+  });
+  expect(screen.getByTestId("message-author")).toHaveAttribute("aria-label", COLLABORATOR);
+  const requests = [...first.requests, ...second.requests];
+  expect(requests.filter((path) => path === `/v1/projects/${PROJECT}`)).toHaveLength(2);
+  expect(requests.filter((path) => path === `/v1/projects/${PROJECT}/factory/shares`)).toHaveLength(
+    1,
+  );
+});
+
+it("keeps a Factory-enabled project read cached across chat remounts", async () => {
+  const first = await sessionView({ project: true, projectFactory: true, projectShared: true });
+  first.unmount();
+  const second = await sessionView({
+    client: first.client,
+    project: true,
+    projectFactory: true,
+    projectShared: true,
+  });
+  expect(screen.getByTestId("message-author")).toHaveAttribute("aria-label", COLLABORATOR);
+  const requests = [...first.requests, ...second.requests];
+  expect(requests.filter((path) => path === `/v1/projects/${PROJECT}`)).toHaveLength(1);
+});
+
 it("shows project-only sharing to the owner with one cached first-page query, not per message", async () => {
-  const { client, requests, rerender } = await sessionView({ project: true, projectShared: true });
+  const { client, requests, rerender } = await sessionView({
+    project: true,
+    projectFactory: true,
+    projectShared: true,
+  });
   expect(screen.getAllByTestId("message-author")).toHaveLength(1);
   expect(screen.getByTestId("message-author")).toHaveAttribute("aria-label", COLLABORATOR);
   rerender(true);
@@ -206,7 +268,11 @@ it("still reads share rows when the project read fails", async () => {
 });
 
 it("badges from an already cached share list without another share request", async () => {
-  const { requests } = await sessionView({ project: true, cachedShares: true });
+  const { requests } = await sessionView({
+    project: true,
+    projectFactory: true,
+    cachedShares: true,
+  });
   expect(screen.getByTestId("message-author")).toHaveAttribute("aria-label", COLLABORATOR);
   expect(requests.some((path) => path.endsWith("/factory/shares"))).toBe(false);
 });
@@ -245,6 +311,7 @@ it.each([false, true])(
 it("starts sharing requests when Factory turns on and hides cached badges when it turns off", async () => {
   const { requests, rerender } = await sessionView({
     project: true,
+    projectFactory: true,
     projectShared: true,
     factory: false,
   });
@@ -262,7 +329,11 @@ it("starts sharing requests when Factory turns on and hides cached badges when i
 });
 
 it("refreshes badges when project sharing is revoked", async () => {
-  const { client } = await sessionView({ project: true, projectShared: true });
+  const { client } = await sessionView({
+    project: true,
+    projectFactory: true,
+    projectShared: true,
+  });
   expect(screen.getByTestId("message-author")).toBeInTheDocument();
   act(() =>
     client.setQueryData(factorySharesKey(PROJECT), {
@@ -274,6 +345,6 @@ it("refreshes badges when project sharing is revoked", async () => {
 });
 
 it("keeps solo messages unbadged when the project-share request fails", async () => {
-  await sessionView({ project: true, shareStatus: 403 });
+  await sessionView({ project: true, projectFactory: true, shareStatus: 403 });
   expect(screen.queryByTestId("message-author")).not.toBeInTheDocument();
 });

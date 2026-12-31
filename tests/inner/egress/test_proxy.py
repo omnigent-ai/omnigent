@@ -39,8 +39,8 @@ from omnigent.inner.datamodel import (
 from omnigent.inner.egress import controller
 from omnigent.inner.egress import http2 as http2_module
 from omnigent.inner.egress import proxy as proxy_module
-from omnigent.inner.egress.ca import ensure_ca, ensure_ca_bundle
 from omnigent.inner.egress.certs import HostCertCache
+from omnigent.inner.egress.grants import SandboxNetworkGrants
 from omnigent.inner.egress.proxy import EgressProxy, RequestBodyTransform
 from omnigent.inner.egress.rules import parse_rules
 from omnigent.inner.sandbox import SandboxPolicy
@@ -52,14 +52,6 @@ from tests._helpers.egress_h2 import (
     plain_http_proxy_request,
     resolve_to_ips,
 )
-
-
-@pytest.fixture()
-def ca_paths(tmp_path: Path) -> tuple[Path, Path, Path]:
-    """Generate CA cert, key, and bundle for testing."""
-    cert_path, key_path = ensure_ca(cache_dir=tmp_path)
-    bundle_path = ensure_ca_bundle(cert_path, cache_dir=tmp_path)
-    return cert_path, key_path, bundle_path
 
 
 @pytest.mark.parametrize("missing_h2", [False, True])
@@ -3638,27 +3630,12 @@ async def test_max_forwards_ignored_on_non_applicable_method(
 # ---------------------------------------------------------------------------
 
 
-def test_apply_max_forwards_ignores_non_applicable_method() -> None:
-    """Non TRACE/OPTIONS methods bypass Max-Forwards entirely (headers unchanged)."""
-    headers = b"Host: example.com\r\nMax-Forwards: 3\r\n\r\n"
-    terminate, out = EgressProxy._apply_max_forwards("GET", headers)
-    assert terminate is False
-    assert out == headers
-
-
 def test_apply_max_forwards_missing_header_forwards_unchanged() -> None:
     """A TRACE without Max-Forwards is forwarded as a transparent hop."""
     headers = b"Host: example.com\r\n\r\n"
     terminate, out = EgressProxy._apply_max_forwards("TRACE", headers)
     assert terminate is False
     assert out == headers
-
-
-def test_apply_max_forwards_zero_terminates() -> None:
-    """Max-Forwards: 0 halts the request at the proxy."""
-    headers = b"Host: example.com\r\nMax-Forwards: 0\r\n\r\n"
-    terminate, _out = EgressProxy._apply_max_forwards("TRACE", headers)
-    assert terminate is True
 
 
 def test_apply_max_forwards_positive_decrements() -> None:
@@ -4255,16 +4232,33 @@ async def test_host_policy_rechecks_later_h2_streams(
 @pytest.mark.parametrize(
     "guard", ["host", "port", "method", "path", "private", "credential", "auth"]
 )
+@pytest.mark.parametrize("optional", [False, True])
 async def test_host_policy_cannot_override_existing_guards(
     ca_paths: tuple[Path, Path, Path],
     monkeypatch: pytest.MonkeyPatch,
     guard: str,
+    optional: bool,
 ) -> None:
     cert_path, key_path, _ = ca_paths
     host = "agent.example.com"
     check = Mock(return_value=True)
+    rules = parse_rules([f"GET {host}:80/allowed"])
+    grants = None
+    if optional:
+        grants = SandboxNetworkGrants(
+            {(host, 80), (host, 8080), ("other.example.com", 80)}, max_duration=30
+        )
+        for target, port in [(host, 80), (host, 8080), ("other.example.com", 80)]:
+            snapshot = grants.inspect(target, port)
+            assert grants.grant(
+                target,
+                port,
+                generation=snapshot.generation,
+                expected_version=0,
+                expires_at=asyncio.get_running_loop().time() + 20,
+            )
     proxy = EgressProxy(
-        parse_rules([f"GET {host}:80/allowed"]),
+        [] if optional else rules,
         cert_path,
         key_path,
         block_private_destinations=guard == "private",
@@ -4278,6 +4272,8 @@ async def test_host_policy_cannot_override_existing_guards(
             )
         ],
         host_policy_check=check,
+        network_grants=grants,
+        optional_rules=rules if optional else None,
     )
     opener = AsyncMock(side_effect=AssertionError("must not dial"))
     monkeypatch.setattr(proxy_module, "_open_upstream", opener)

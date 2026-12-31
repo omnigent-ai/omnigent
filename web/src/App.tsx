@@ -488,8 +488,8 @@ export function resetPageNavigationForTesting() {
 }
 
 export default function App(props: AppProps = {}) {
-  const { pathname } = useLocation();
-  useSpaceNavigationTracker(pathname);
+  const { pathname, search } = useLocation();
+  useSpaceNavigationTracker(pathname, search);
   useFallbackDocumentTitle();
   return (
     <InitialNavigationProvider scope={pageNavigationScope}>

@@ -121,9 +121,8 @@ def _open_review(
     )
     if reveal is not None:
         choose_in_tree(page, sidebar, reveal)
-    hide = sidebar.get_by_role("button", name="Hide changed files")
-    if hide.count():
-        hide.click()
+    # The tree docks once the review has measured its full-screen width.
+    sidebar.get_by_role("button", name="Hide changed files").click()
     expect(sidebar.get_by_role("button", name="Show changed files")).to_be_visible()
     page.evaluate(_MARK_REVIEW_SCROLLER)
     return review

@@ -2354,7 +2354,9 @@ async def _mirror_subagent_cascade(
 
     def _record_card(pending: PendingInteraction, elicitation_id: str) -> None:
         # The bridge may ask again for agy's retry of a step; track the card it shows.
-        child_state.surfaced_elicitations[_interaction_key(pending)] = elicitation_id
+        key = _interaction_key(pending)
+        child_state.interacted.add(key)
+        child_state.surfaced_elicitations[key] = elicitation_id
 
     on_interaction = (
         subagent_interactions(child_session_id, parent_session_id, _record_card)

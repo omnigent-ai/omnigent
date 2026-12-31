@@ -585,9 +585,10 @@ describe("Factory files", () => {
         fireEvent.click(open);
       }
       await screen.findByRole("heading", { name: "Design notes" });
-      if (source === "video")
+      if (source === "video") {
+        fireEvent.click(await screen.findByRole("button", { name: /^Play video:/ }));
         await waitFor(() => expect(document.querySelector("video")).not.toBeNull());
-      else await screen.findByText(state.content as string);
+      } else await screen.findByText(state.content as string);
       if (source === "factory-off") {
         fill("File comment", "Draft before Factory turns off");
         await waitFor(() => expect(client.isFetching()).toBe(0));
@@ -698,6 +699,9 @@ describe("Factory files", () => {
     const state = await serve();
     Object.assign(state.file, { content_type: mime, bytes: limit * 1024 * 1024 });
     mount();
+    // A video's bytes load on Play, not with the preview.
+    if (mime.startsWith("video/"))
+      fireEvent.click(await screen.findByRole("button", { name: /^Play video:/ }));
     await waitFor(() =>
       expect(state.requests.some((r) => r.url.pathname.endsWith("/content"))).toBe(true),
     );
@@ -1379,6 +1383,35 @@ describe("Factory files", () => {
       expect(screen.getByText("2 / 2")).toBeVisible();
       fireEvent.keyDown(search, { key: "Escape" });
       await waitFor(() => expect(screen.queryByPlaceholderText("Find…")).toBeNull());
+    },
+  );
+
+  it("renders a project Markdown file over 50,000 characters in Preview", async () => {
+    const state = await serve();
+    state.content =
+      "# Execution design\n\n| Prerequisite | Current evidence |\n|---|---|\n" +
+      `| Pipeline access | Read-only |\n\n${"Confirm each item before claiming readiness. ".repeat(1200)}`;
+    mount();
+    await mode("Preview");
+    const preview = within(await screen.findByRole("region", { name: "File preview" }));
+    expect(await preview.findByRole("heading", { name: "Execution design" })).toBeVisible();
+    expect(preview.getByRole("table")).toBeVisible();
+  });
+
+  // The multibyte file is under 256 Ki characters but over 256 KiB of UTF-8.
+  it.each([
+    ["ASCII", "Confirm each item before claiming readiness. ".repeat(6000)],
+    ["multibyte", "确认每一项后再声明就绪。\n".repeat(8000)],
+  ])(
+    "keeps a project Markdown file over the large-preview size as plain text (%s)",
+    async (_, body) => {
+      const state = await serve();
+      state.content = `# Execution design\n\n${body}`;
+      mount();
+      await mode("Preview");
+      const preview = within(await screen.findByRole("region", { name: "File preview" }));
+      expect(await preview.findByText(/^# Execution design/)).toBeVisible();
+      expect(preview.queryByRole("heading", { name: "Execution design" })).toBeNull();
     },
   );
 
