@@ -5,9 +5,9 @@
 // Two levels of collapsing keep a turn readable:
 //
 // 1. Tool-run folding: within a contiguous run of tool / native_tool
-//    items, tools fold into a single summary line describing what's
-//    hidden ("Read 2 files", rendered by `ToolGroupSummary`). While
-//    the run is live, one rotating row shows the latest call. Routing
+//    items, tools fold into a single summary line counting the calls
+//    ("Read 2 files", rendered by `ToolGroupSummary`). The live
+//    heading shimmers; opening it reveals every call in order. Routing
 //    cards and messages to other sessions stay in the transcript.
 //
 // 2. Turn folding: once settled, each work run collapses behind a
@@ -16,7 +16,7 @@
 //    notices and assistant messages stay visible; opt-in `foldNarration`
 //    folds narration too (Codex commentary, else all but the last message).
 
-import type { ReactNode } from "react";
+import type { ReactNode, RefObject } from "react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChevronRightIcon } from "lucide-react";
 import { LIVE_ITEM_PREFIX } from "@/lib/blocks";
@@ -30,6 +30,7 @@ import { outboundSessionMessage } from "@/lib/sessionMessageOrigin";
 import type { SessionStatus } from "@/lib/types";
 import type { ActiveResponse } from "@/store/types";
 import { cn } from "@/lib/utils";
+import { useFinalAnswerReveal } from "./useFinalAnswerReveal";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 import { ElicitationCard } from "./ApprovalCard";
 import { ReasoningView } from "./ReasoningView";
@@ -43,7 +44,7 @@ import { readTaskActivity, showsTaskActivity } from "@/lib/taskActivity";
 import { ActivityNotice } from "./TaskActivityMessage";
 import { TerminalCommandCard } from "./TerminalCommandCard";
 import { ErrorBanner, PolicyDeniedBanner, RetryIndicator } from "./StatusBlocks";
-import { runItemKey, ToolCard, ToolRun } from "./ToolCard";
+import { runItemKey, ToolCard, ToolGroupSummary } from "./ToolCard";
 import { foldNoticeRuns, type TaskMarkerItem, type TurnSegment } from "./turnSegments";
 
 // Re-exported for the existing import sites; it lives in ./ChatMarkdown so
@@ -239,11 +240,47 @@ export function BlockRenderer({
   });
 
   const workflowsEnabled = isFeatureEnabled(useServerInfo(), "workflows");
-  // Keep each message visible even when a later tool call follows it,
-  // unless the user opted into folding narration.
+  const answerIndex = items.findLastIndex(
+    (item) => item.kind !== "subagent_activity" && !isTrailingWrapup(item),
+  );
+  const tail = items[answerIndex];
+  const answerKey = tail?.kind === "text" && tail.text.trim() ? keyFor(tail, answerIndex) : null;
+  const previous = useRef<{ live: boolean; text: string | null; reveal: string | null } | null>(
+    null,
+  );
+  // Only stage an answer first seen after live work. Never replay visible prose or hydrated history.
+  const sawLive = previous.current?.live === true;
+  const newAnswer = sawLive && previous.current?.text !== answerKey;
+  const markedFinal = tail?.kind === "text" && tail.phase === "final_answer";
+  const followsWork =
+    answerKey !== null &&
+    items.some((item, i) => i < answerIndex && (isToolItem(item) || item.kind === "reasoning"));
+  const cleanFinish = turnLifecycle === undefined || turnLifecycle === "completed";
+  const revealKey =
+    answerKey !== null &&
+    (newAnswer || (sawLive && markedFinal) || previous.current?.reveal === answerKey) &&
+    (markedFinal || (tail?.kind === "text" && !tail.phase && tail.final && !isTurnLive)) &&
+    (cleanFinish || turnLifecycle === "streaming") &&
+    !defaultExpanded &&
+    !continued &&
+    !hasPendingElicitation &&
+    followsWork &&
+    !items.some(
+      (item) => isFailureItem(item) || isInProgressTool(item) || isPendingElicitation(item),
+    )
+      ? answerKey
+      : null;
+  useLayoutEffect(() => {
+    previous.current = { live: sawLive || isTurnLive, text: answerKey, reveal: revealKey };
+  });
+  const markedHandoff = markedFinal && revealKey !== null;
   const partition = partitionTurn(
     items,
-    foldsNarration({ items, turnLifecycle, foldNarration }),
+    foldsNarration({
+      items,
+      turnLifecycle: markedHandoff ? "completed" : turnLifecycle,
+      foldNarration,
+    }),
     continued,
     workflowsEnabled,
   );
@@ -276,15 +313,16 @@ export function BlockRenderer({
     isLastAssistant &&
     lastActivityAtS !== undefined &&
     Date.now() / 1000 - lastActivityAtS < RECENT_ACTIVITY_WINDOW_S;
-  const [showFold, setShowFold] = useState(foldEligible && !mountedOverRecentActivity);
+  const [settledFold, setShowFold] = useState(foldEligible && !mountedOverRecentActivity);
+  const showFold = settledFold || (markedHandoff && hasFoldableShape(items, partition));
   const debounceMsRef = useRef(
     mountedOverRecentActivity ? FOLD_RECENT_MOUNT_DEBOUNCE_MS : FOLD_SETTLE_DEBOUNCE_MS,
   );
   useEffect(() => {
-    if (foldEligible === showFold) {
+    if (foldEligible === settledFold) {
       // Once the fold has shown (or the mount window resolved), later
       // transitions use the ordinary settle debounce.
-      if (showFold) debounceMsRef.current = FOLD_SETTLE_DEBOUNCE_MS;
+      if (settledFold) debounceMsRef.current = FOLD_SETTLE_DEBOUNCE_MS;
       return undefined;
     }
     if (!foldEligible) {
@@ -294,7 +332,7 @@ export function BlockRenderer({
     }
     const timer = setTimeout(() => setShowFold(true), debounceMsRef.current);
     return () => clearTimeout(timer);
-  }, [foldEligible, showFold]);
+  }, [foldEligible, settledFold]);
 
   // Animate only when the fold APPEARS on an already-mounted bubble —
   // the turn settled, or its continuation landed, while the user was
@@ -309,6 +347,15 @@ export function BlockRenderer({
     else if (showFold) foldLatchedRef.current = true;
   });
 
+  const waiting = revealKey !== null && !showFold && foldEligible;
+  const watchKey = followsWork && (sawLive || isTurnLive) && !waiting ? answerKey : null;
+  const answerRef = useFinalAnswerReveal(showFold ? revealKey : null, watchKey, isTurnLive);
+  const sectionKey = revealKey ?? watchKey;
+  const streaming = revealKey !== null && tail?.kind === "text" && !tail.final && isTurnLive;
+  const answerReveal = sectionKey
+    ? { key: sectionKey, ref: answerRef, waiting, streaming }
+    : undefined;
+
   if (showFold) {
     const rendered: ReactNode[] = [];
     const durations = workRunDurations(partition.segments, workedForS);
@@ -319,6 +366,7 @@ export function BlockRenderer({
             liveEdge: false,
             indexBase: segment.startIndex,
             onRetryError,
+            answerReveal,
           }),
         );
         continue;
@@ -360,6 +408,7 @@ export function BlockRenderer({
   }
 
   return renderSequence(items, {
+    answerReveal,
     liveEdge: isTurnLive,
     suppressReasoningDuration: showsWorking,
     onRetryError,
@@ -368,14 +417,18 @@ export function BlockRenderer({
 
 /**
  * Render a flat item sequence with tool-run folding. `liveEdge` marks
- * the sequence as the live activity: the trailing tool run keeps its
- * latest call visible and a trailing reasoning item shows the
- * streaming shimmer. `indexBase` offsets positional fallback keys so a
- * partitioned slice keys consistently with its position in the turn.
+ * the active sequence so its tool or reasoning heading can shimmer.
+ * `indexBase` keeps positional fallback keys stable for partitioned slices.
  */
 function renderSequence(
   items: RenderItem[],
-  { liveEdge, suppressReasoningDuration = false, indexBase = 0, onRetryError }: TurnSequenceOptions,
+  {
+    liveEdge,
+    suppressReasoningDuration = false,
+    indexBase = 0,
+    onRetryError,
+    answerReveal,
+  }: TurnSequenceOptions,
 ): ReactNode[] {
   const rendered: ReactNode[] = [];
   let previousRenderedItemWasText = false;
@@ -397,11 +450,12 @@ function renderSequence(
       ) {
         i += 1;
       }
+      const tools = items.slice(start, i + 1);
       rendered.push(
-        <ToolRun
+        <ToolGroupSummary
           key={`tool-run:${runItemKey(item, indexBase + start)}`}
-          tools={items.slice(start, i + 1)}
-          live={liveEdge && i === lastIdx}
+          tools={tools}
+          live={liveEdge && (i === lastIdx || tools.some(isInProgressTool))}
         />,
       );
       previousRenderedItemWasText = false;
@@ -419,6 +473,7 @@ function renderSequence(
         suppressReasoningDuration,
         followsText,
         onRetryError,
+        answerReveal,
       ),
     );
     previousRenderedItemWasText = item.kind === "text";
@@ -428,6 +483,12 @@ function renderSequence(
 }
 
 interface TurnSequenceOptions {
+  answerReveal?: {
+    key: string;
+    ref: RefObject<HTMLDivElement | null>;
+    waiting: boolean;
+    streaming: boolean;
+  };
   liveEdge: boolean;
   suppressReasoningDuration?: boolean;
   indexBase?: number;
@@ -641,7 +702,23 @@ function TurnWorkedFold({
   // Closing over the trace it replaces, the fold keeps that trace laid out as it was on
   // screen, so only its height changes; an opened fold indents it under the row.
   const [inPlace, setInPlace] = useState(animateCollapse && !defaultOpen);
+  const [compactPadding, setCompactPadding] = useState<number | null>(null);
+  const headingRef = useRef<HTMLDivElement>(null);
+  const traceRef = useRef<HTMLDivElement>(null);
   const userChangedOpenRef = useRef(false);
+  useLayoutEffect(() => {
+    if (!inPlace || !open || defaultOpen) return;
+    const traceHeight = traceRef.current?.getBoundingClientRect().height ?? 0;
+    const heading = headingRef.current?.firstElementChild;
+    if (!heading || !traceHeight) return;
+    const headingHeight = heading.getBoundingClientRect().height;
+    if (headingHeight > 0 && traceHeight <= headingHeight + 1) {
+      const padding = Number.parseFloat(getComputedStyle(heading).paddingTop) || 0;
+      setCompactPadding(Math.max(0, padding + (traceHeight - headingHeight) / 2));
+      setInPlace(false);
+      setOpen(false);
+    }
+  }, [defaultOpen, inPlace, open]);
   useLayoutEffect(() => {
     // History hydration can identify an interjection after this fold mounted.
     // Honor that late default unless the user has already made their own choice.
@@ -659,6 +736,7 @@ function TurnWorkedFold({
 
   const handleOpenChange = (next: boolean) => {
     userChangedOpenRef.current = true;
+    setCompactPadding(null);
     setInPlace(false);
     setOpen(next);
   };
@@ -682,8 +760,11 @@ function TurnWorkedFold({
         }}
       >
         {/* The grow-in collapses this wrapper; the trigger's padding would floor it. */}
-        <div>
-          <TraceDisclosureTrigger className="mobile-touch-target flex w-fit max-w-full cursor-pointer items-center gap-1 rounded-md py-1 text-left text-muted-foreground text-ui outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring motion-safe:transition-colors">
+        <div ref={headingRef}>
+          <TraceDisclosureTrigger
+            className="mobile-touch-target flex w-fit max-w-full cursor-pointer items-center gap-1 rounded-md py-1 text-left text-muted-foreground text-ui outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring motion-safe:transition-colors"
+            style={compactPadding !== null && !open ? { paddingBlock: compactPadding } : undefined}
+          >
             <span className="shrink-0">{label}</span>
             <ChevronRightIcon
               aria-hidden="true"
@@ -698,18 +779,23 @@ function TurnWorkedFold({
       {/* Keep pt-2/pl-4 and the vertical pin inside the collapsible
           content so the spacing and guide shrink with its existing
           height animation. */}
-      <CollapsibleContent className="turn-fold-content">
-        <div className={cn("relative flex flex-col", inPlace ? "gap-1.5" : "gap-1 pt-2 pl-4")}>
-          {!inPlace && (
-            <span
-              aria-hidden
-              className="absolute top-2 bottom-0 left-1 w-px bg-border"
-              data-testid="turn-worked-fold-pin-line"
-            />
-          )}
-          {children}
-        </div>
-      </CollapsibleContent>
+      {(compactPadding === null || open) && (
+        <CollapsibleContent className="turn-fold-content">
+          <div
+            ref={traceRef}
+            className={cn("relative flex flex-col", inPlace ? "gap-1.5" : "gap-1 pt-2 pl-4")}
+          >
+            {!inPlace && (
+              <span
+                aria-hidden
+                className="absolute top-2 bottom-0 left-1 w-px bg-border"
+                data-testid="turn-worked-fold-pin-line"
+              />
+            )}
+            {children}
+          </div>
+        </CollapsibleContent>
+      )}
     </Collapsible>
   );
 }
@@ -752,6 +838,7 @@ function renderItem(
   suppressReasoningDuration = false,
   followsText = false,
   onRetryError?: BlockRendererProps["onRetryError"],
+  answerReveal?: TurnSequenceOptions["answerReveal"],
 ): ReactNode {
   const key = keyFor(item, index);
   switch (item.kind) {
@@ -760,6 +847,11 @@ function renderItem(
         <div
           key={key}
           data-testid="assistant-text-section"
+          ref={answerReveal?.key === key ? answerReveal.ref : undefined}
+          data-answer-waiting={answerReveal?.key === key && answerReveal.waiting ? "" : undefined}
+          data-answer-streaming={
+            answerReveal?.key === key && answerReveal.streaming ? "" : undefined
+          }
           className={cn("min-w-0", followsText && "mt-2")}
         >
           {/* A Factory role's reply can show a card through a fenced block. */}

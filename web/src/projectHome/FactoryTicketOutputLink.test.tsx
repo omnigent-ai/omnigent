@@ -6,10 +6,13 @@ import * as factoryApi from "@/lib/factoryApi";
 import { FactoryTicketOutputLink } from "./FactoryTicketOutputLink";
 import { FactoryTicketPullRequests } from "./FactoryTicketPullRequests";
 
-it("opens a project file output link without a routing key", () => {
+it("opens a project file output link in the viewer without a routing key", () => {
   const url = `${window.location.origin}/v1/projects/project/files/file/content`;
   render(<FactoryTicketOutputLink payload={{ type: "link", url }} />);
-  expect(screen.getByRole("link")).toHaveAttribute("href", url);
+  expect(screen.getByRole("link")).toHaveAttribute(
+    "href",
+    `${window.location.origin}/projects/project?projectId=project&artifact=file`,
+  );
 });
 
 it("renders an external link without pull-request labels", () => {

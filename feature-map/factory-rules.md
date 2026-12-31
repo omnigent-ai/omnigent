@@ -14,9 +14,11 @@ kind an approval references become proposal cards only the owner can accept.
 
 - `session-prompt-answer`: the project's live router uses `session_prompt_answer`
   for a role or child prompt, including runners on other machines connected to the
-  same replica. The tool does not check consent; projects state any owner-approval
-  rule in their router's instructions. Answers use one-time payloads, record router
-  attribution in the session, and log only IDs, action and delivery outcome.
+  same replica. Except for Claude SDK prompts, the router can decline or cancel
+  prompts and answer plain questions;
+  the server refuses every other accept, and a person answers it.
+  Answers use one-time payloads, record router attribution in the session, and log
+  only IDs, action and delivery outcome.
   Cross-replica answering needs host-routed transport, which is not enabled by
   the default production plane constructor. Unsupported transports fail closed.
   Claude SDK question, MCP form and permission waiters belong to the harness scaffold;
@@ -34,17 +36,18 @@ kind an approval references become proposal cards only the owner can accept.
   select Mandate. There is no Project tools tab. View and section links push
   normal browser history and preserve unrelated query parameters. Old
   `tab=summary` links show Board.
-  Ticket search in the board controls row leaves Config for Board, removes `tab`,
-  and keeps the other URL parameters, including an open ticket and chat.
+  Ticket search in the board controls row leaves Config for Board, removes `tab`
+  and Config's side chat (`session`), and keeps the other URL parameters, including
+  an open ticket and its chat. Board then brings back its own side chat.
 - `mounted-state`: Board stays mounted; Config contents mount on the first
   Config visit and then stay mounted. Desktop switches retain ticket/chat, unsent
   chat messages, ticket drafts and board scroll. Phone ticket overlays
   cover the main view. Config scroll is retained per project and section.
   The last view (Home, Board or Config) and ticket/session panel are remembered per viewer
   and project. Arriving on the bare project URL, initially or by an in-app link (not Back
-  or Forward), opens straight onto them, the Board never showing first; Home and Config come
-  back with their ticket but no session.
-  A closed panel is forgotten.
+  or Forward), opens straight onto them, the Board never showing first. Each view keeps its
+  own side chat (such as the Lead's), which returns when the viewer switches back to that
+  view or comes back to the project on it. A closed panel is forgotten for its view only.
 - `contents`: Only the selected section is visible. Mandate shows the agent
   instructions; Stages shows the stages/review stage; Ticket kinds shows optional kinds and start guidance. Approvals shows approval rules. Agent teams shows reviewers and routing.
   Ownership & access shows the caller's access and, for Managers/owners, a bounded,
@@ -96,7 +99,11 @@ kind an approval references become proposal cards only the owner can accept.
   On phones, open Team from the project tool picker, then the same Edit team or
   No session entry. See the Team entry points in [Sessions](sessions.md).
 - `access`: Own access comes from settings. Only Managers/owners request shares;
-  only owners see board readers when returned. These are not product-approver roles.
+  only owners see board readers when returned. Readers with unresolved names show
+  `Loading project name…` during Retry or while fetching without a complete successful
+  result; `<id> (name not loaded)` after a failed or truncated scan, or before any scan;
+  `Unavailable project` after a complete, successful scan, including its background
+  refreshes. Expand **Project ID** on these rows to see the full ID. These are not product-approver roles.
 - `copy-url`: Copy URL in Ownership & access copies a shareable project link with
   `tab=rules&rules_section=people`, not an open ticket or chat. A successful copy
   shows "Link copied"; a failed copy shows "Couldn't copy the link" with the URL
@@ -155,10 +162,11 @@ kind an approval references become proposal cards only the owner can accept.
 The project router reads a role or child's `pending_elicitations` with
 `sys_session_get_info`, keeping the prompt's target session, elicitation ID and
 `generation`. It calls Factory `session_prompt_answer` with those IDs and an action.
-Question accepts include `content`. The tool does not check consent; put any
-owner-approval rule in the router's instructions. Check the returned delivery
-outcome and the session's router attribution. Structured outcome logs contain only
-IDs, action and outcome. Refresh pending prompts after a conflict.
+Except for Claude SDK prompts, the router can decline or cancel prompts and answer
+plain questions with `content`.
+The server refuses every other accept, and a person answers it. Check the returned
+delivery outcome and the session's router attribution. Structured outcome logs
+contain only IDs, action and outcome. Refresh pending prompts after a conflict.
 
 Open an enabled Factory project and select Config. Choose a section in Config's
 navigation, or use Copy URL in Ownership & access to share that section. A row of
@@ -255,8 +263,8 @@ Ask the Lead to change kinds or approvals; a change that needs the owner shows i
 proposal card in the Lead's chat for the owner to accept.
 
 For `session_prompt_answer`, open a prompt in a role or child session, read its
-generation as the project's router, and accept, decline or cancel it. Follow the
-project's router instructions for owner approval; the tool does not enforce consent.
+generation as the project's router, and answer a plain question. Verify that an
+accept on a non-question is refused and a decline on a non-Claude-SDK prompt still delivers.
 Check that the role receives the verdict, the reply reports delivery, and the
 session records router attribution. A non-router caller must fail without delivery.
 The route and transport journeys are in `tests/server/test_factory_session_prompts.py`.

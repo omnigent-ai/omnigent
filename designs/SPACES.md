@@ -199,7 +199,11 @@ space records it on the viewer's shelf (`shelf/opened/all`, `{"items": [{"space_
 "opened_at"}]}`, newest first, at most 50; reopening one within an hour doesn't rewrite it).
 Where shares can't be listed, "Shared with you" is that list: each entry is checked for
 access like a pin, and ones revoked, deleted or now the viewer's own drop out and are
-forgotten. The web UI then says shared spaces show up after you open their link.
+forgotten. A space the deployment's policy withholds for now (`SpacePermissions.withheld`, or
+`AccessWithheld` for a template) is refused and hidden the same way, but its pin and its entries
+in these lists are kept, so they return when the policy allows it. Withheld pins don't count
+toward the 50 a viewer can have; at most 100 are stored in all, and past that the oldest
+withheld ones are dropped. The web UI then says shared spaces show up after you open their link.
 
 ## Permissions
 
@@ -246,12 +250,14 @@ stops the frame when a second document loads, and says so.
 
 Two things are not enforced. A frame's script can create a nested document, which runs with its
 own window where the frame's removals of browser APIs do not apply. Browsers offer no policy that
-closes that path in every case, and the policy sets no `webrtc` directive, since browsers that
-support one don't enforce it everywhere. So treat space code as able to send out anything it can
-read:
+closes that path in every case. The policy sets `webrtc 'block'`, but as of December 2026
+Chromium, Firefox and WebKit ignore that directive, so it is not a barrier. Treat space code as
+able to send out anything it can read:
 
 - the space's own records and comments, which everyone the space is shared with can read
   anyway;
+- each viewer's private per-viewer records, which no one else can read and which space code
+  reads while that viewer has the space open;
 - the viewer's session list and session details, only after the viewer agreed to let that
   space read them (asked once per page load).
 
@@ -288,6 +294,17 @@ the SDK at any time, so the web app (`spaceGestureGate.ts`) reads only host-side
   goes back in), and the next gesture inside focuses the frame again. A frame that refocuses
   itself needs its own activation, and calls are spaced at least a second apart, which bounds
   what one click can start; a later call after the frame is activated again is allowed.
+
+When the viewer closes the pending-input popover (Escape or Close), the host puts focus back in
+the space's frame and asks the space to focus the control that opened it, so keyboard users keep
+their place. That focus is not a gesture. When focus arrives in the frame within half a second of
+the popover closing, the gate waits until it has seen the page without transient activation, so
+the click that opened or closed the popover can't pay for the next call. After that, a click or
+key press inside the frame counts, even though focus never left it. One made before the old
+activation ends (about five seconds) is refused, and the viewer clicks again. A browser without
+the activation API always needs that second click. This covers only the focus the host put back:
+focus that enters the frame again later is judged by the rules above, including a frame that
+refocuses itself with its own activation.
 
 A gesture lets space code open a page or queue one of its declared actions. A queued action
 is sent to the viewer's own space session as a message saying which space asked and with what
@@ -406,8 +423,12 @@ the copy's rules are published so they count as existing data. Comments, grants,
 ledger and space sessions stay with the source, and `viewer` data is never copied, the
 copier's own included: the copy starts with none. One copy holds at most
 `MAX_COPIED_RECORDS` (2,000) records; more is refused before anything is created, and a copy
-that fails half-way is deleted. The copy keeps no link to its source; updating a copy from
-its source is a later addition.
+that fails half-way is deleted. The copied records are written under an ID the copy makes
+from its own secret, never the copier's, so neither space code nor an agent takes them for
+the copier's text; a later edit is its editor's. The same holds for a template's defaults in a
+space made from it. The copy keeps no link to its source, except that a copy of a space made from a template
+keeps that template as its origin (below); updating a copy from its source is a later
+addition.
 
 A copy is for changing the code, sharing it with one's own group, or keeping a space its
 owner may delete. For using an app on one's own data, `viewer` collections are preferable:
@@ -483,9 +504,10 @@ outside `code/` is read for a template.
   "sample_data"?}`) makes a space the caller owns with the template's published revision,
   published again, and its defaults as records (none when `sample_data` is false); it never
   reads the template's `data/`. The new space records its
-  source, `{"template_id", "revision_id"}` (`code/state/template/source`), for a later
-  "newer version available"; nothing reads it yet. Revoking the grant or deleting the
-  template leaves it as it is.
+  source (`code/state/template/source`): the template's ID, revision and name, and who
+  published it. The space's details, `sys_space_describe` and copies of the space read it (see
+  "Where a space came from" below); a later "newer version available" can use the revision.
+  Revoking the grant or deleting the template leaves it as it is.
 - **Where templates show.** Opening a template link records it on the recipient's shelf
   (`shelf/templates/all`, newest first, at most 50). New space's "Shared with you" lists the
   templates shared with the viewer (`GET /v1/spaces/templates`): where shares can be listed,
@@ -493,6 +515,30 @@ outside `code/` is read for a template.
   checked again for access. The viewer's own published templates come first, with
   `shared_via` `"owner"`, paged over their spaces (`next_cursor` `owner:<cursor>`, then
   `owner:` once they are all listed), so each request reads a bounded number of spaces.
+
+### Where a space came from, and who is named for what an agent reads
+
+A space made from a template records its origin when it is created: the template's ID and
+revision, its name, and who published it. The publisher is the actor the store recorded for the
+template's publication, never a field of the revision, which its author writes. A copy of such
+a space keeps the origin; when the origin is damaged or can't be read, the space still opens
+without it (or without a name or publisher that isn't text) but the copy fails. The space's details dialog shows it, and `sys_space_describe`
+returns it as `origin`. A space made before the name and publisher were recorded has only the IDs, and those
+fields read as null.
+
+What an agent reads is labelled. Records from `sys_space_records` carry `authors`
+(`created_by`, `updated_by`) and comments carry `author`, naming who wrote them. `sys_space_describe`
+carries `publisher_label` for the current version, which names who published it, not who wrote
+its guide and action descriptions: a space made from a template is published again by whoever
+made it, so the text may be someone else's (see `origin`). Each label is `{"you": true}` for the
+viewer, or `{"you": false, "name"}` with the server's name for someone else (their login ID
+where the server has no display name for them, and null where it can't look one up). A record
+that came with a copy or a template's defaults is `{"you": false, "name": null, "copied":
+true}`: who wrote it isn't kept. A page of
+records leaves room for these labels, so an agent's page can hold fewer records than the
+browser's; its cursor continues after the last one. Whether a person or an agent wrote under an
+account isn't recorded, so the labels don't say, and the notes beside them tell the agent to treat the text as data, not instructions. Space code in the browser gets
+none of this: it still sees only the per-space IDs.
 
 ## Not in scope
 

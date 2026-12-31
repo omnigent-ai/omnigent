@@ -3401,7 +3401,7 @@ requires-dist = [
     { name = "cachetools", specifier = ">=5.0,<8" },
     { name = "cel-python", specifier = ">=0.5" },
     { name = "certifi", specifier = ">=2026.10.19" },
-    { name = "claude-agent-sdk", specifier = ">=0.1.62" },
+    { name = "claude-agent-sdk", specifier = ">=0.1.64" },
     { name = "click", specifier = ">=8.0,<10" },
     { name = "connectrpc", marker = "extra == 'workspace-api'", specifier = ">=0.13,<0.14" },
     { name = "cryptography", specifier = ">=42" },

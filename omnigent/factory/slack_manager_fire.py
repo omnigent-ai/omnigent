@@ -8,8 +8,14 @@ from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
+from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.managed_tasks import connection_label, target_provider, watcher_target
+from omnigent.factory.managed_tasks import (
+    WatcherTarget,
+    connection_label,
+    target_provider,
+    watcher_target,
+)
 from omnigent.factory.project_settings import factory_enabled
 from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
@@ -21,6 +27,21 @@ if TYPE_CHECKING:
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
+
+
+def _watcher_event(
+    name: str, task: ScheduledTask, target: WatcherTarget, **attrs: str
+) -> dict[str, object]:
+    """A watcher's debug event, with ids and enums only."""
+    return debug_event(
+        name,
+        project_id=target.project_id,
+        connection_kind=target.kind,
+        connection_id=target.connection_id,
+        provider=target_provider(target).source,
+        task_id=task.id,
+        **attrs,
+    )
 
 
 def manager_poll_held(app_state: Any, task: ScheduledTask) -> bool:
@@ -94,7 +115,7 @@ async def manager_fire_preflight(
     preflight = factory.slack_manager_preflight
     if preflight is None:
         return None, (
-            f"{provider.name} manager preparation is unavailable.",
+            f"{provider.name} watcher preparation is unavailable.",
             "factory_slack_binding_unavailable",
         )
     if not factory.beta_ready():
@@ -102,15 +123,7 @@ async def manager_fire_preflight(
         if not project_owned:
             return None, refusal
         raise OmnigentError(
-            f"{provider.name} manager storage is temporarily unavailable", code=ErrorCode.CONFLICT
-        )
-    if target.kind == "connection_rule":
-        # Left unpaused for a server that runs rule watchers, before any beta read.
-        if not project_owned:
-            return None, refusal
-        return None, (
-            f"This server doesn't run {provider.name} rule watchers yet; this run was skipped.",
-            "factory_slack_binding_unavailable",
+            f"{provider.name} watcher storage is temporarily unavailable", code=ErrorCode.CONFLICT
         )
     # Resolving factory.beta can wait on a lock worker threads hold, so it runs off the loop too.
     doc = await asyncio.to_thread(
@@ -124,8 +137,14 @@ async def manager_fire_preflight(
     await check()
     problem = await asyncio.to_thread(preflight, tasks, task, target, binding=payload)
     if problem is not None:
-        _logger.warning("scheduled fire: watcher %s did not run: %s", task.id, problem)
-        return None, (problem, "factory_slack_binding_unavailable")
+        code = "factory_slack_binding_unavailable"
+        _logger.warning(
+            "scheduled fire: watcher %s did not run: %s",
+            task.id,
+            problem,
+            extra=_watcher_event("factory_watcher_fire_skipped", task, target, error_code=code),
+        )
+        return None, (problem, code)
     publish_manager_checkpoint(app_state, task, payload)
     return project, None
 
@@ -180,6 +199,14 @@ async def clear_manager_checkpoint_after_send(app_state: Any) -> None:
 
 
 MAX_FIRST_START_ATTEMPTS = 3
+
+
+def exhausted_first_start(store: ScheduledTaskStore, task: ScheduledTask) -> str | None:
+    """The last failure of a first start out of attempts; None while it may try again."""
+    failed = store.list_failed_runs(task.id, limit=MAX_FIRST_START_ATTEMPTS + 1)
+    if len(failed) < MAX_FIRST_START_ATTEMPTS:
+        return None
+    return failed[0].error or "the sandbox did not start"
 
 
 def manager_factory(app_state: Any, task: ScheduledTask) -> Any | None:
@@ -240,6 +267,11 @@ async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason
         return
     failure = {START_FAILURE_FIELD: {"task_id": task.id, "reason": reason}}
     await asyncio.to_thread(factory.slack_manager_first_start, target, task.id, failure)
+    _logger.info(
+        "Watcher %s's first start gave up",
+        task.id,
+        extra=_watcher_event("factory_watcher_start_failed", task, target),
+    )
 
 
 async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> None:
