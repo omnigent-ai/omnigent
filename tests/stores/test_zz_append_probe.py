@@ -8,9 +8,20 @@ import time
 import pytest
 import sqlalchemy as sa
 
+from omnigent.db.db_models import SqlConversation
+from omnigent.stores.conversation_store import STARTUP_LABEL
 from tests.stores.test_activity_error import _error, _text, _user
 
-VARIANTS = ["old6", "fix6"] * 24
+VARIANTS = [
+    "old-closed",
+    "fix-closed",
+    "read-closed",
+    "old-pending",
+    "fix-pending",
+    "old-title",
+    "fix-title",
+] * 8
+current = threading.local()
 
 
 def test_probe(conversation_store, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -26,7 +37,13 @@ def test_probe(conversation_store, monkeypatch: pytest.MonkeyPatch) -> None:
         reason = re.search(r"\((ABORT_REASON\w+|RETRY\w+)|deadlock", str(ctx.original_exception))
         if len(details) < 12:
             details.append(f"{time.time():.3f} {stmt[:70]} | {str(ctx.original_exception)[:420]}")
-        seen[(stmt[:60] + " ... " + stmt[-50:], reason and reason.group(0))] += 1
+        seen[
+            (
+                getattr(current, "op", "?"),
+                stmt[:60] + " ... " + stmt[-50:],
+                reason and reason.group(0),
+            )
+        ] += 1
 
     def admin(sql: str):
         try:
@@ -63,8 +80,22 @@ def test_probe(conversation_store, monkeypatch: pytest.MonkeyPatch) -> None:
                 admin(f"SET CLUSTER SETTING {key} = {str(value).lower()}")
             except Exception as exc:
                 print("SETTING FAILED", key, str(exc)[:200])
-        store._locks_by_update = variant.startswith("fix")
-        writers = int(variant[-1])
+        mode, kind = variant.split("-")
+        store._locks_by_update = mode != "old"
+        plain_lock = type(store)._lock_conversation
+
+        def lock_and_read(session, conversation_id, plain_lock=plain_lock) -> None:
+            plain_lock(store, session, conversation_id)
+            session.execute(
+                sa.select(SqlConversation.id).where(
+                    SqlConversation.workspace_id == 0, SqlConversation.id == conversation_id
+                )
+            )
+
+        store.__dict__.pop("_lock_conversation", None)
+        if mode == "read":
+            store._lock_conversation = lock_and_read
+        writers = 6
         time.sleep(1)
         seen.clear()
         exhausted.clear()
@@ -76,14 +107,22 @@ def test_probe(conversation_store, monkeypatch: pytest.MonkeyPatch) -> None:
             conv = store.create_conversation()
             store.append(conv.id, [_user("hi")])
 
-            def worker(n: int, conv_id=conv.id, took=took, count=60 // writers) -> None:
+            def worker(n: int, conv_id=conv.id, took=took, kind=kind, count=10) -> None:
                 for i in range(count):
-                    item = _error(response_id=f"w{n}_{i}") if (n + i) % 2 else _text("ok")
+                    item = _error(response_id=f"w{n}_{i}") if i % 2 else _text("ok")
                     begin = time.monotonic()
                     try:
-                        store.append(conv_id, [item])
+                        current.op = kind if n % 2 else "append"
+                        if current.op == "append":
+                            store.append(conv_id, [item])
+                        elif kind == "closed":
+                            store.set_labels(conv_id, {"omnigent.closed": "true"})
+                        elif kind == "pending":
+                            store.set_labels(conv_id, {STARTUP_LABEL: "pending"})
+                        else:
+                            store.update_conversation(conv_id, title=f"t{n}_{i}")
                     except Exception as exc:
-                        exhausted.append(str(exc)[:300])
+                        exhausted.append(f"{current.op}: {exc}"[:300])
                     took.append(time.monotonic() - begin)
 
             threads = [threading.Thread(target=worker, args=(n,)) for n in range(writers)]
