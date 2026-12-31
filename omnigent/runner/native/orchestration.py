@@ -144,6 +144,7 @@ from omnigent.runner.session_instructions import (
     claim_instructions_publication,
     latest_session_instructions,
     latest_session_skills,
+    latest_session_update_instructions,
     remember_given_instructions,
 )
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
@@ -12076,7 +12077,7 @@ async def _auto_create_claude_terminal(
         memory_suppressed=memory_opted_out is not False,
         memory_guidance_task=memory_guidance_task,
     )
-    given_project_instructions = latest_session_instructions(session_id)
+    given_project_instructions = latest_session_update_instructions(session_id)
     # A project config that changed since the check above can still refuse the launch here.
     try:
         # Settings writes are drained on cancellation so a retry's files are not overwritten.

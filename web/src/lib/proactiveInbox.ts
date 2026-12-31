@@ -6,8 +6,9 @@ import { apiErrorFromResponse } from "@/lib/sessionsApi";
 
 export type SuggestionKind = "followup" | "info" | "reminder";
 export type SuggestionStatus = "unread" | "read" | "done" | "dismissed";
-export type SuggestionResolution =
+type UserResolution =
   "none" | "action_taken" | "already_done" | "useful" | "not_relevant" | "incorrect" | "not_now";
+export type SuggestionResolution = UserResolution | "withdrawn";
 
 export interface SuggestionLink {
   type: "session" | "pr" | "url";
@@ -94,7 +95,7 @@ export const PROACTIVE_INBOX_QUERY_ROOT = "proactive-inbox";
 
 /** Reasons the Dismiss menu offers, in menu order. */
 export const DISMISS_REASONS: readonly {
-  resolution: Exclude<SuggestionResolution, "none" | "action_taken">;
+  resolution: Exclude<UserResolution, "none" | "action_taken">;
   label: string;
 }[] = [
   { resolution: "already_done", label: "Already done" },
@@ -169,7 +170,7 @@ export async function listSuggestions(
 export type SuggestionUpdate =
   | { status: "read" | "unread" }
   | { resolution: "action_taken"; resolutionAction: number }
-  | { resolution: Exclude<SuggestionResolution, "action_taken"> };
+  | { resolution: Exclude<UserResolution, "action_taken"> };
 
 /** The server's reply to an update: the item, and the viewer's unread total after it. */
 export interface SuggestionUpdateResult {

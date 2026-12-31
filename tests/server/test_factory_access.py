@@ -1406,25 +1406,28 @@ async def test_runtime_session_levels_reuse_rows_for_sharing_policy(
 async def test_a_shared_project_is_readable_without_its_defaults_but_not_writable(
     runtime_init: None, db_uri: str, tmp_path: Path, level: int
 ) -> None:
-    """Project writes check ``projects.user_id``, so even a Manager is refused them."""
+    """Shared reads hide defaults; only the owner patches, but a Manager can delete."""
     app, _ = _app(db_uri, tmp_path, "factory")
     async with _client(app) as client:
         _, project_id = await _seed(db_uri, client, opted_in=True, level=level)
         fetched = (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).json()
         listed = (await client.get("/v1/projects", headers=AS_BOB)).json()["shared_projects"]
-        writes = [
-            (await client.patch(f"/v1/projects/{project_id}", json={"name": "B"}, headers=AS_BOB)),
-            (await client.delete(f"/v1/projects/{project_id}", headers=AS_BOB)),
-        ]
+        patched = await client.patch(
+            f"/v1/projects/{project_id}", json={"name": "B"}, headers=AS_BOB
+        )
         renamed = await client.patch(
             f"/v1/projects/{project_id}", json={"name": "Board"}, headers=AS_ALICE
         )
         owned = (await client.get("/v1/projects", headers=AS_ALICE)).json()["data"]
+        deleted = await client.delete(f"/v1/projects/{project_id}", headers=AS_BOB)
+        remaining = await client.get(f"/v1/projects/{project_id}", headers=AS_ALICE)
 
     shared = {"id": project_id, "config": {}, "shared": True, "permission_level": level}
     assert fetched.items() >= shared.items()
     assert listed == [fetched]
-    assert [response.status_code for response in writes] == [404, 404]
+    assert patched.status_code == 404
+    assert deleted.status_code == (200 if level == LEVEL_MANAGE else 403), deleted.text
+    assert remaining.status_code == (404 if level == LEVEL_MANAGE else 200)
     assert renamed.status_code == 200, renamed.text
     assert [(entry["id"], "shared" in entry, entry["config"]) for entry in owned] == [
         (project_id, False, {"factory": {"enabled": True, "reviewer_choice_open": True}})

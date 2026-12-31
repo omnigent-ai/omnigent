@@ -174,6 +174,7 @@ from omnigent.server.openapi_request_bodies import (
     register_component_models,
 )
 from omnigent.server.openapi_stream_events import install_stream_event_schemas
+from omnigent.server.owner_system_prompt import OwnerSystemPromptProvider
 from omnigent.server.performance_metrics import (
     ServerMetricsOtelPublisher,
     ServerPerformanceMetrics,
@@ -1333,11 +1334,12 @@ class _HttpMetricsMiddleware:
         # session-scoped request inherit the session id (ambient, from the route
         # ``{session_id}`` param — set to None for non-session routes so no stale
         # value leaks and no non-session route is mis-attributed).
-        operation, audit_route, audit_session_id = _resolve_audit_route(request)
+        operation, audit_route, audit_session_id, audit_project_id = _resolve_audit_route(request)
         set_current_session_id(audit_session_id)
         reset_request_audit_attrs()
         client_audit = request_client_audit_attributes(request.headers)
         add_audit_attrs(**client_audit)
+        add_audit_attrs(project_id=audit_project_id)
         if operation == "create_session":
             _logger.info(
                 "Session creation requested",
@@ -1638,8 +1640,8 @@ def _bump_route_views_epoch(app: FastAPI) -> None:
     app.state._route_views_epoch = getattr(app.state, "_route_views_epoch", 0) + 1
 
 
-def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
-    """Resolve ``(operation, route_template, session_id)`` before routing.
+def _resolve_audit_route(request: Request) -> tuple[str, str, str | None, str | None]:
+    """Resolve ``(operation, route_template, session_id, project_id)`` before routing.
 
     ``request.scope["route"]`` is only populated *after* routing (inside
     ``call_next``), so to name the pre-call ``start`` audit event and bind the
@@ -1647,8 +1649,9 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
     operation is the matched route's name (its handler function name, e.g.
     ``create_session``); the session id comes from the matched route's
     ``{session_id}`` path param — never the loose path regex — so a non-session
-    route (or ``/v1/sessions`` list) resolves to a null session id. Returns
-    ``("unmatched", "<unmatched>", None)`` when nothing matches.
+    route (or ``/v1/sessions`` list) resolves to a null session id. The project
+    id likewise comes from the matched route's ``{project_id}`` path param.
+    Returns ``("unmatched", "<unmatched>", None, None)`` when nothing matches.
     """
     route_path = get_route_path(request.scope)
     standard_route_types = (Route, APIRoute)
@@ -1669,9 +1672,9 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
         if match is Match.FULL:
             name = getattr(route, "name", None) or "unmatched"
             template = getattr(route, "path", _UNMATCHED_ROUTE_TEMPLATE)
-            session_id = child_scope.get("path_params", {}).get("session_id")
-            return name, template, session_id
-    return "unmatched", _UNMATCHED_ROUTE_TEMPLATE, None
+            path_params = child_scope.get("path_params", {})
+            return name, template, path_params.get("session_id"), path_params.get("project_id")
+    return "unmatched", _UNMATCHED_ROUTE_TEMPLATE, None, None
 
 
 def _emit_audit_event(
@@ -3830,6 +3833,20 @@ def create_app(
         unregister_fork_environment_instructions = register_session_instructions_provider(
             ForkEnvironmentInstructionsProvider(conversation_store)
         )
+        # Saved prompts exist only where user settings do; the flag is read per session.
+        unregister_owner_system_prompt = (
+            register_session_instructions_provider(
+                OwnerSystemPromptProvider(
+                    user_settings_store,
+                    conversation_store,
+                    project_store,
+                    single_user=auth_provider is None,
+                    feature_flags=lambda: app_inst.state.feature_flags,
+                )
+            )
+            if user_settings_store is not None
+            else None
+        )
         # Gated per project inside the provider; it reads nothing with the flag off.
         unregister_factory_instructions = (
             register_session_instructions_provider(
@@ -3896,6 +3913,8 @@ def create_app(
             if unregister_factory_instructions is not None:
                 unregister_factory_instructions()
             unregister_fork_environment_instructions()
+            if unregister_owner_system_prompt is not None:
+                unregister_owner_system_prompt()
             if unregister_factory_tools is not None:
                 unregister_factory_tools()
             install_background_title_coordinator(None)

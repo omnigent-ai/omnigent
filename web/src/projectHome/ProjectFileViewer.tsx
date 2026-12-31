@@ -1,6 +1,6 @@
 import { UNSAFE_NavigationContext } from "react-router-dom";
 import { isIOSShell } from "@/lib/nativeBridge";
-import { FileViewer } from "@/shell/FileViewer";
+import { FileViewer } from "@/shell/lazyWorkspaceViews";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import {
   ProjectFileScopeContext,
@@ -15,9 +15,8 @@ import {
   useLocation,
   useReplaceSearchParams,
 } from "@/lib/routing";
-import { projectHomePath } from "./projectHomeNavigation";
 import { stripBasePath, withBasePath } from "@/lib/basePath";
-import { projectHrefWithoutSliceKey } from "@/lib/projectUrl";
+import { projectFileViewerUrl, projectHrefWithoutSliceKey } from "@/lib/projectUrl";
 import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import {
@@ -259,21 +258,6 @@ interface ProjectReadRefusal {
   error: Error;
   queryHash: string;
   refusedAt: number;
-}
-
-/** The project home URL that opens one file in the viewer, under the deployment prefix. */
-function projectFileViewerUrl(
-  rebasePath: (path: string) => string,
-  projectName: string | undefined,
-  projectId: string,
-  fileId: string,
-): URL {
-  const link = new URL(
-    withBasePath(rebasePath(projectHomePath(projectName ?? projectId, projectId))),
-    document.baseURI,
-  );
-  link.searchParams.set("artifact", fileId);
-  return link;
 }
 
 function ProjectFileDialog({
