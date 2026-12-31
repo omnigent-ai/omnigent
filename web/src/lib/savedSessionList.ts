@@ -68,6 +68,7 @@ const isFamily = hasFields({
   id: isString,
   representative_id: nullable(isString),
   representative_title: nullable(isString),
+  role_created: optional(isBoolean),
   pinned: isBoolean,
   pinned_at: nullable(isString),
 });

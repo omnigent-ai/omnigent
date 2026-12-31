@@ -10,10 +10,14 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import AuthProvider
 from omnigent.server.mcp_identity import runner_authorized
+from omnigent.server.owner_system_prompt import AGENT_SYSTEM_PROMPT_REFUSAL
 from omnigent.server.permissions import session_memory_owner_id
+from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.memory import _MemoryPreferenceRoute
 from omnigent.server.schemas import (
+    DefaultSystemPromptRequest,
+    DefaultSystemPromptResponse,
     ManagedMemorySettings,
     SessionTitleInstructionsRequest,
     SessionTitleInstructionsResponse,
@@ -21,7 +25,7 @@ from omnigent.server.schemas import (
 from omnigent.server.server_config import SESSION_TITLE_INSTRUCTIONS_MAX_CHARS
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
-from omnigent.stores.user_settings_store import UserSettingsStore
+from omnigent.stores.user_settings_store import SYSTEM_PROMPT_MAX_CHARS, UserSettingsStore
 
 
 def create_user_settings_router(
@@ -111,6 +115,39 @@ def create_user_settings_router(
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
         return SessionTitleInstructionsResponse(
             instructions=instructions, max_chars=SESSION_TITLE_INSTRUCTIONS_MAX_CHARS
+        )
+
+    @router.get(
+        "/settings/default-system-prompt",
+        response_model=DefaultSystemPromptResponse,
+    )
+    async def get_default_system_prompt(request: Request) -> DefaultSystemPromptResponse:
+        """Read the caller's own default system prompt."""
+        user_id = require_user(request, auth_provider)
+        instructions = await asyncio.to_thread(store.get_default_system_prompt, user_id=user_id)
+        return DefaultSystemPromptResponse(
+            instructions=instructions, max_chars=SYSTEM_PROMPT_MAX_CHARS
+        )
+
+    @router.put(
+        "/settings/default-system-prompt",
+        response_model=DefaultSystemPromptResponse,
+    )
+    async def save_default_system_prompt(
+        request: Request, body: DefaultSystemPromptRequest
+    ) -> DefaultSystemPromptResponse:
+        """Save or clear the caller's default system prompt; an agent may not change it."""
+        if is_agent_connection(request):
+            raise OmnigentError(AGENT_SYSTEM_PROMPT_REFUSAL, code=ErrorCode.FORBIDDEN)
+        user_id = require_user(request, auth_provider)
+        try:
+            instructions = await asyncio.to_thread(
+                store.save_default_system_prompt, body.instructions, user_id=user_id
+            )
+        except ValueError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        return DefaultSystemPromptResponse(
+            instructions=instructions, max_chars=SYSTEM_PROMPT_MAX_CHARS
         )
 
     return router

@@ -22,7 +22,11 @@ from omnigent.harnesses.claude_native.bridge import (
     _write_json_file,
     claude_global_config_path,
     inject_slash_command,
+    open_transcript,
     read_transcript_path,
+    sandboxed_transcript_root,
+    stat_transcript,
+    transcript_read_cycle,
 )
 from omnigent.live_mcp_limits import (
     MAX_LIVE_MCP_SERVERS,
@@ -159,8 +163,13 @@ def run_mcp_command(
         :func:`inject_slash_command`.
     """
     validate_mcp_server_name(name)
-    transcript_path = read_transcript_path(bridge_dir)
-    offset = _transcript_size(transcript_path) if transcript_path is not None else None
+    # One root lookup for the path check and the confined reads below.
+    with transcript_read_cycle(bridge_dir):
+        transcript_path = read_transcript_path(bridge_dir)
+        transcript_root = sandboxed_transcript_root(bridge_dir)
+    offset = (
+        _transcript_size(transcript_path, transcript_root) if transcript_path is not None else None
+    )
     input_time: float | None = None
 
     def prepare_input() -> None:
@@ -193,6 +202,7 @@ def run_mcp_command(
                 f"{action} {name}",
                 offset=offset if offset is not None else 0,
                 not_before=input_time if offset is None else None,
+                transcript_root=transcript_root,
             )
             if reply is not None:
                 return reply
@@ -201,10 +211,14 @@ def run_mcp_command(
         time.sleep(_RESULT_POLL_S)
 
 
-def _transcript_size(transcript_path: Path) -> int | None:
+def _transcript_size(transcript_path: Path, transcript_root: Path | None) -> int | None:
     try:
-        return transcript_path.stat().st_size
+        return stat_transcript(transcript_path, transcript_root).st_size
     except FileNotFoundError:
+        return None
+    except OSError:
+        if transcript_root is None:
+            raise
         return None
 
 
@@ -214,6 +228,7 @@ def find_mcp_command_reply(
     *,
     offset: int,
     not_before: float | None = None,
+    transcript_root: Path | None = None,
 ) -> McpCommandReply | None:
     """Find the reply to ``/mcp <arguments>`` recorded after byte *offset*.
 
@@ -222,13 +237,19 @@ def find_mcp_command_reply(
     :param offset: Transcript size in bytes before the command was typed.
     :param not_before: When set, require command records strictly after this
         Unix time, e.g. ``1779922393.2``.
+    :param transcript_root: A sandboxed session's transcript root, which confines the
+        read; one it refuses reads as no reply yet.
     :returns: The reply, or ``None`` when it is not recorded yet.
     """
     try:
-        with transcript_path.open("rb") as handle:
+        with open_transcript(transcript_path, transcript_root) as handle:
             handle.seek(offset)
             data = handle.read()
     except FileNotFoundError:
+        return None
+    except OSError:
+        if transcript_root is None:
+            raise
         return None
     command_seen = False
     # Records end in ``\n`` only; ``str.splitlines`` would also split inside them.

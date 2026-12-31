@@ -34,7 +34,6 @@ from omnigent.server.sharing_settings import (
     PublicSharingMaxLevel,
     SiblingSessionDestinations,
     peer_session_messaging_available,
-    peer_session_messaging_enabled,
     write_default_public_sessions_override,
     write_peer_session_messaging_override,
     write_public_sharing_max_level_override,
@@ -68,22 +67,49 @@ class SetSharingRequest(BaseModel):
     sibling_session_destinations: str | None = None
 
 
+def sharing_page_editable_flags(state: Any) -> dict[str, bool]:
+    """The ``*_editable`` flags ``GET /v1/sharing`` reports for the settings
+    the web app's Sharing page shows. Nested agent destinations are left out:
+    the Admin > General page edits them."""
+    return {
+        "editable": bool(getattr(state, "sharing_mode_writable", False)),
+        "public_sharing_editable": bool(getattr(state, "public_sharing_writable", False)),
+        "public_sharing_max_level_editable": bool(
+            getattr(state, "public_sharing_max_level_writable", False)
+        ),
+        "default_public_sessions_editable": bool(
+            getattr(state, "default_public_sessions_writable", False)
+        ),
+        "peer_session_messaging_editable": peer_session_messaging_available(state.feature_flags)
+        and bool(getattr(state, "peer_session_messaging_writable", False)),
+    }
+
+
+def sharing_settings_editable(state: Any) -> bool:
+    """Whether an admin can change any setting on the Sharing page here.
+
+    False when the deployment sets every one of them itself. ``GET /v1/info``
+    reports it, so the web app offers the Sharing page only where it can
+    change something.
+    """
+    return any(sharing_page_editable_flags(state).values())
+
+
 def _state_response(request: Request) -> dict[str, Any]:
     """Shape the sharing-settings payload from live ``app.state`` — shared by
     GET and PUT so both reflect any override just written."""
     state = request.app.state
     mode: SharingMode = state.sharing_mode()
+    editable = sharing_page_editable_flags(state)
     return {
         "object": "sharing",
         "sharing_mode": mode.value,
-        "editable": bool(getattr(state, "sharing_mode_writable", False)),
+        "editable": editable["editable"],
         "options": [tier.value for tier in _TIERS],
         "public_sharing_enabled": bool(state.public_sharing()),
-        "public_sharing_editable": bool(getattr(state, "public_sharing_writable", False)),
+        "public_sharing_editable": editable["public_sharing_editable"],
         "public_sharing_max_level": state.public_sharing_max_level().value,
-        "public_sharing_max_level_editable": bool(
-            getattr(state, "public_sharing_max_level_writable", False)
-        ),
+        "public_sharing_max_level_editable": editable["public_sharing_max_level_editable"],
         "public_sharing_max_level_options": (
             ["read", "edit"]
             if state.public_edit_available and not local_single_user_enabled()
@@ -92,14 +118,14 @@ def _state_response(request: Request) -> dict[str, Any]:
         "default_public_sessions": DefaultPublicSessions.coerce(
             getattr(state, "default_public_sessions", lambda: DefaultPublicSessions.OFF)()
         ).value,
-        "default_public_sessions_editable": bool(
-            getattr(state, "default_public_sessions_writable", False)
-        ),
+        "default_public_sessions_editable": editable["default_public_sessions_editable"],
         "default_public_sessions_options": [p.value for p in DefaultPublicSessions],
-        "peer_session_messaging_enabled": peer_session_messaging_enabled(state.feature_flags),
-        "peer_session_messaging_editable": peer_session_messaging_available(state.feature_flags),
+        "peer_session_messaging_enabled": bool(state.peer_session_messaging()),
+        "peer_session_messaging_editable": editable["peer_session_messaging_editable"],
         "sibling_session_destinations": state.sibling_session_destinations().value,
-        "sibling_session_destinations_editable": True,
+        "sibling_session_destinations_editable": bool(
+            getattr(state, "sibling_session_destinations_writable", False)
+        ),
         "sibling_session_destinations_options": [p.value for p in SiblingSessionDestinations],
     }
 
@@ -235,8 +261,22 @@ def create_sharing_router(
                 "Messaging other sessions is disabled by this deployment.",
                 code=ErrorCode.FORBIDDEN,
             )
+        if body.peer_session_messaging is not None and not getattr(
+            state, "peer_session_messaging_writable", False
+        ):
+            raise OmnigentError(
+                "Messaging other sessions is managed by this deployment and cannot be "
+                "changed here.",
+                code=ErrorCode.FORBIDDEN,
+            )
         sibling_destinations: SiblingSessionDestinations | None = None
         if body.sibling_session_destinations is not None:
+            if not getattr(state, "sibling_session_destinations_writable", False):
+                raise OmnigentError(
+                    "Nested agent destinations are managed by this deployment and cannot be "
+                    "changed here.",
+                    code=ErrorCode.FORBIDDEN,
+                )
             try:
                 sibling_destinations = SiblingSessionDestinations(
                     body.sibling_session_destinations.strip().lower()

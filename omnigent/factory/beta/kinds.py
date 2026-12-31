@@ -312,6 +312,9 @@ DOC_KINDS: dict[str, DocKind] = {
     ),
     # Binding, then the thread's Slack timestamp.
     "slack_thread": DocKind(code=106, cap=10_000, key=key_format(ID, SLACK_TS), ttl_days=30),
+    # A saved Slack forward: binding, then the forwarded message's Slack timestamp. A
+    # watcher stops resending a message a day after it was posted.
+    "slack_forward": DocKind(code=129, cap=10_000, key=key_format(ID, SLACK_TS), ttl_days=2),
     # Two documents per reply, enough for 20 replies an hour over 30 days.
     "slack_msg": DocKind(
         code=107,

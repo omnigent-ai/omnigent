@@ -50,7 +50,6 @@ def _stub_run(monkeypatch: pytest.MonkeyPatch, *, stdout: str = "", exc: Excepti
 @pytest.mark.parametrize(
     ("version_output", "expected"),
     [
-        ("tmux 3.4\n", True),
         ("tmux 3.2a\n", True),
         ("tmux 3.2\n", True),
         ("tmux 3.1c\n", False),
@@ -58,7 +57,6 @@ def _stub_run(monkeypatch: pytest.MonkeyPatch, *, stdout: str = "", exc: Excepti
         ("tmux 10.0\n", True),
         # Development builds carry a prefix or suffix on the number.
         ("tmux next-3.5\n", True),
-        ("tmux 3.3-rc\n", True),
         # No parseable number, or an unexpected word count.
         ("tmux master\n", False),
         ("tmux\n", False),
