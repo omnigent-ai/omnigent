@@ -550,3 +550,204 @@ def test_initial_run_ids_read_only_the_sessions_a_run_created(
     conversations.set_labels(OTHER, {SCHEDULED_TASK_RUN_LABEL_KEY: "c" * 32})
     assert store.initial_run_ids([SESSION, OTHER, MISSING]) == {SESSION: "a" * 32}
     assert store.initial_run_ids([]) == {}
+
+
+def test_bounded_summaries_chunks_pk_lookups_and_isolates_transactions(
+    store: SessionPullRequestStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Bounded summaries chunks PK IN lists at 200, pins PRIMARY, and bounds transactions."""
+    import uuid
+
+    from sqlalchemy import event, insert
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import (
+        SqlConversationMetadata,
+        current_workspace_id,
+        workspace_scope,
+    )
+    from omnigent.db.utils import (
+        create_small_pool_engine,
+        get_or_create_engine,
+        shared_read_scope,
+    )
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    engine = get_or_create_engine(db_uri)
+    ws = current_workspace_id()
+
+    def _doc(idx: int) -> str | None:
+        kind = idx % 5
+        if kind == 0:
+            return None
+        if kind == 1:
+            return '{"prs": "corrupt"}'
+        entry1 = session_pull_request_store._new_entry(
+            _report(f"https://github.com/example/r/pull/{idx + 1}", last_seen_at=200.0)
+        )
+        entry2 = session_pull_request_store._new_entry(
+            _report(f"https://github.com/example/r/pull/{idx + 1001}", last_seen_at=100.0)
+        )
+        return session_pull_request_store._encode(
+            session_pull_request_store._Document(
+                synced_at=10.0 if kind in (2, 4) else None,
+                prs=() if kind == 2 else (entry1, entry2),
+            )
+        )
+
+    known_ids = [f"{idx + 1:032x}" for idx in range(450)]
+    missing_ids = [f"{idx + 1:032x}" for idx in range(450, 510)]
+    meta_rows = [
+        {"workspace_id": ws, "id": cid, "kind": 1, "pull_requests": _doc(idx)}
+        for idx, cid in enumerate(known_ids)
+    ] + [
+        {"workspace_id": ws + 1, "id": cid, "kind": 1, "pull_requests": _doc(4)}
+        for cid in known_ids[:15]
+    ]
+    with engine.begin() as conn:
+        conn.execute(insert(SqlConversationMetadata), meta_rows)
+
+    def _capture(fn: Any) -> tuple[dict[str, Any], list[tuple[str, Any]], list[str]]:
+        stmts: list[tuple[str, Any]] = []
+        txns: list[str] = []
+
+        def _on_exec(
+            _conn: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool
+        ) -> None:
+            if "FROM omnigent_conversation_metadata" in stmt:
+                stmts.append((stmt, params))
+
+        def _on_begin(_conn: Any) -> None:
+            txns.append("begin")
+
+        def _on_end(_conn: Any) -> None:
+            txns.append("end")
+
+        event.listen(engine, "before_cursor_execute", _on_exec)
+        event.listen(engine, "begin", _on_begin)
+        event.listen(engine, "rollback", _on_end)
+        event.listen(engine, "commit", _on_end)
+        try:
+            res = fn()
+        finally:
+            event.remove(engine, "before_cursor_execute", _on_exec)
+            event.remove(engine, "begin", _on_begin)
+            event.remove(engine, "rollback", _on_end)
+            event.remove(engine, "commit", _on_end)
+        return res, stmts, txns
+
+    def _in_count(sql: str, params: Any) -> int:
+        assert "omnigent_conversation_metadata.id IN (" in sql, sql
+        return len(params) - 1
+
+    alias_ids = [
+        str(uuid.UUID(known_ids[3])),
+        f"conv_{known_ids[4]}",
+        known_ids[3],
+        known_ids[4],
+    ]
+    whitespace_malformed = [" " * 32, " " * 30 + "ab"]
+    cases = [
+        ("empty", []),
+        ("one", known_ids[:1]),
+        ("exact_200", known_ids[:200]),
+        ("over_200", known_ids[:201]),
+        ("510_with_missing", known_ids + missing_ids),
+        ("duplicates_and_aliases", known_ids + known_ids[:100] + alias_ids),
+        ("whitespace_malformed_alone", whitespace_malformed),
+        ("whitespace_malformed_mixed", [known_ids[3], *whitespace_malformed]),
+    ]
+
+    def _bound_id_hex(params: Any) -> list[str]:
+        vals = params.values() if isinstance(params, dict) else params
+        out: list[str] = []
+        for v in vals:
+            raw = getattr(v, "obj", v)
+            if isinstance(raw, (bytes, bytearray, memoryview)):
+                out.append(bytes(raw).hex())
+            elif isinstance(raw, uuid.UUID):
+                out.append(raw.hex)
+            elif isinstance(raw, str):
+                out.append(raw.replace("-", "").lower())
+        return out
+
+    with serving_features(set()) as active:
+        for label, ids in cases:
+            active.discard(Feature.BOUNDED_STORE_READS)
+            off_res, off_stmts, _ = _capture(lambda ids=ids: store.summaries(ids))
+            active.add(Feature.BOUNDED_STORE_READS)
+            on_res, on_stmts, _ = _capture(lambda ids=ids: store.summaries(ids))
+            assert on_res == off_res, label
+            if not ids:
+                assert off_stmts == [] and on_stmts == []
+                continue
+            assert len(off_stmts) == 1 and "FORCE INDEX" not in off_stmts[0][0]
+            assert all(_in_count(s, p) <= 200 for s, p in on_stmts), label
+            if label == "duplicates_and_aliases":
+                assert [_in_count(s, p) for s, p in on_stmts] == [200, 200, 50]
+                all_bound = [h for _, p in on_stmts for h in _bound_id_hex(p)]
+                assert len(all_bound) == 450
+                assert all_bound == sorted(set(all_bound))
+            if engine.dialect.name == "mysql":
+                assert all("FORCE INDEX (PRIMARY)" in s for s, _ in on_stmts), label
+
+        # Ordinary invalid non-UUID string raises identically with flag off and on.
+        active.discard(Feature.BOUNDED_STORE_READS)
+        with pytest.raises(StatementError):
+            store.summaries(["not-a-uuid"])
+        active.add(Feature.BOUNDED_STORE_READS)
+        with pytest.raises(StatementError):
+            store.summaries(["not-a-uuid"])
+
+        # Workspace isolation parity.
+        with workspace_scope(ws + 1):
+            active.add(Feature.BOUNDED_STORE_READS)
+            other_ws = store.summaries(known_ids[:30])
+            assert set(other_ws) == set(known_ids[:15])
+
+        # Multi-chunk call inside warmed shared_read_scope() releases ambient checkout first
+        # and executes each 200-key chunk in its own strictly sequential DB transaction.
+        active.add(Feature.BOUNDED_STORE_READS)
+        with shared_read_scope():
+            assert store.read(known_ids[0]) is not None
+            _, multi_stmts, multi_txns = _capture(lambda: store.summaries(known_ids + missing_ids))
+            assert store.read(known_ids[0]) is not None
+        assert len(multi_stmts) == 3
+        assert [_in_count(s, p) for s, p in multi_stmts] == [200, 200, 110]
+        assert multi_txns == ["end"] + ["begin", "end"] * 3
+
+        # Cloudflare D1 caps single-statement binds at 100 (workspace_id + <=99 ids).
+        if engine.dialect.name == "sqlite":
+            with monkeypatch.context() as d1_mp:
+                d1_mp.setattr(engine.dialect, "name", "cloudflare_d1")
+                d1_res, d1_stmts, _ = _capture(lambda: store.summaries(known_ids[:150]))
+            assert len(d1_stmts) == 2
+            assert all(len(p) <= 100 for _, p in d1_stmts)
+            assert len(d1_res) == 150
+
+        # Finite-pool regression: register a real 1-connection pool in the engine cache so
+        # SessionPullRequestStore constructs through the real get_or_create_engine path untouched.
+        finite_uri = f"sqlite:///{tmp_path / 'finite_pr_summaries.db'}"
+        finite_engine = create_small_pool_engine(finite_uri, pool_size=1, pool_timeout=1)
+        prev_engine = db_utils._engine_cache.get(finite_uri)
+        db_utils._engine_cache[finite_uri] = finite_engine
+        try:
+            finite_store = SessionPullRequestStore(finite_uri)
+            with finite_engine.begin() as conn:
+                conn.execute(insert(SqlConversationMetadata), meta_rows[:205])
+            with shared_read_scope():
+                assert finite_store.read(known_ids[0]) is not None
+                f_res = finite_store.summaries(known_ids[:205])
+                assert len(f_res) == 205
+                assert finite_store.read(known_ids[0]) is not None
+        finally:
+            if prev_engine is None:
+                db_utils._engine_cache.pop(finite_uri, None)
+            else:
+                db_utils._engine_cache[finite_uri] = prev_engine
+            finite_engine.dispose()

@@ -12,13 +12,6 @@ def test_parse_empty_docstring() -> None:
     assert result == ParsedDocstring(description="", param_descriptions={})
 
 
-def test_parse_none_docstring_via_empty_string() -> None:
-    """The parser is documented to treat falsy doc as empty."""
-    result = parse_google_docstring("")
-    assert result.description == ""
-    assert result.param_descriptions == {}
-
-
 def test_parse_description_only() -> None:
     """A docstring with no Args section returns just the description."""
     doc = """

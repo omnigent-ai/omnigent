@@ -212,7 +212,8 @@ def format_memory_guidance(
         if item is None or item["path"] in seen:
             continue
         path = item["path"]
-        cost = len(json.dumps(item, ensure_ascii=False)) + len(", ")
+        item_json = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+        cost = len(item_json) + (len(",") if listed else 0)
         if len(listed) == _INDEX_PAGE_SIZE or used + cost > _MAX_INDEX_CHARS:
             truncated = True
             break
@@ -223,7 +224,8 @@ def format_memory_guidance(
         return guidance + "\n\nNo memories are saved yet."
     finders = "memory_list or memory_search" if search else "memory_list"
     more = f"\n(More memories exist than are listed; use {finders}.)" if truncated else ""
-    return f"{guidance}\n\n{_INDEX_NOTE}\n{json.dumps(listed, ensure_ascii=False)}{more}"
+    index_json = json.dumps(listed, ensure_ascii=False, separators=(",", ":"))
+    return f"{guidance}\n\n{_INDEX_NOTE}\n{index_json}{more}"
 
 
 async def _git(workspace: str | Path, *args: str) -> str | None:

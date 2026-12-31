@@ -944,7 +944,9 @@ class SqlAlchemyProjectStore(ProjectStore):
 
         return run_write_transaction(self._session_immediate, "update_project", write)
 
-    def delete(self, project_id: str, *, user_id: str | None) -> bool:
+    def delete(
+        self, project_id: str, *, user_id: str | None, actor_user_id: str | None = None
+    ) -> bool:
         """Delete an owned project. Idempotent; returns ``False`` if not found."""
 
         def write(session: Session) -> bool | None:
@@ -984,13 +986,24 @@ class SqlAlchemyProjectStore(ProjectStore):
                 # Grants may remain from before the registered provider changed.
                 if (
                     self.sql_grants_ready()
-                    and delete_project_shares_batch(session, project_id) == SHARE_DELETE_BATCH
+                    and delete_project_shares_batch(
+                        session, project_id, preserve_user_id=actor_user_id
+                    )
+                    == SHARE_DELETE_BATCH
                 ):
                     return None
                 cleanup = getattr(self._access_provider, "cleanup_project_grants", None)
                 if cleanup is not None and not cleanup(project_entity(row), session=session):
                     # Commit this batch before asking the caller to retry deletion.
                     return None
+                if actor_user_id is not None and self.sql_grants_ready():
+                    # Remove the Manager's retained grant only when no cleanup can request a retry.
+                    if delete_project_shares_batch(session, project_id) == SHARE_DELETE_BATCH:
+                        # Roll back so the Manager can still authorize a retry.
+                        raise OmnigentError(
+                            "Project share cleanup is incomplete; try deleting it again",
+                            code=ErrorCode.CONFLICT,
+                        )
                 session.execute(
                     delete(SqlPreference).where(
                         SqlPreference.workspace_id == current_workspace_id(),
