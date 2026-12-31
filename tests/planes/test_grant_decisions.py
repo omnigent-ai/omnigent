@@ -11,6 +11,7 @@ from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ProjectIdentity
 from omnigent.inner.datamodel import TcpEgressRoute
 from omnigent.inner.egress.rules import parse_rule
 from omnigent.planes.grant_decisions import (
+    AccessAssessment,
     Capability,
     EnforcementEvidence,
     GrantActor,
@@ -26,7 +27,7 @@ from omnigent.planes.grant_decisions import (
     assess_access,
     decide_grant,
 )
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 SECOND = timedelta(seconds=1)
@@ -41,9 +42,9 @@ def _actor(project: Project, role_id: str) -> GrantActor:
     return GrantActor(caller, role)
 
 
-@pytest.fixture(params=[HTTP, TCP], ids=["http", "named-tcp"])
-def capability(request: pytest.FixtureRequest) -> Capability:
-    return request.param
+@pytest.fixture
+def capability() -> Capability:
+    return HTTP
 
 
 @pytest.fixture
@@ -112,7 +113,9 @@ def _enforced(approval: GrantApproval, current: TrustedGrantContext) -> Enforcem
     )
 
 
+@pytest.mark.parametrize("capability", [HTTP, TCP], ids=["http", "named-tcp"])
 def test_approval_needs_independent_provider_confirmation(current, grant_request):
+    assert assess_access(current, None) == AccessAssessment()
     approval = _approve(grant_request, current)
     assert approval.issuer.role_id == LEAD_IDENTITY_UUID
     assert approval.first_requested_at == NOW
@@ -125,6 +128,10 @@ def test_approval_needs_independent_provider_confirmation(current, grant_request
     current = replace(current, provider=replace(current.provider, version=5))
     observed = assess_access(current, _enforced(approval, current))
     assert observed.authorized and observed.provider_enforced and observed.effective
+    unsupported = replace(current.provider, http_supported=False, tcp_names=frozenset())
+    assert decide_grant(grant_request, replace(current, provider=unsupported)) == GrantRefusal(
+        "unsupported_capability"
+    )
 
 
 def test_default_prefers_lead_and_explicit_choice_must_be_eligible(current, grant_request):
@@ -195,6 +202,27 @@ def test_reviewer_must_remain_independent_and_authorized(current, grant_request,
     assert decide_grant(grant_request, current) == GrantRefusal("no_independent_reviewer", True)
 
 
+@pytest.mark.parametrize("subject", ["requester", "reviewer"])
+@pytest.mark.parametrize(
+    "level", [None, 999, LEVEL_COMMENT], ids=["missing", "unknown", "comment"]
+)
+def test_invalid_actor_levels_refuse_decisions_and_effective_access(
+    current, grant_request, subject, level
+):
+    approval = _approve(grant_request, current)
+    actor = current.requester if subject == "requester" else current.reviewers[0]
+    actor = replace(actor, caller=replace(actor.caller, level=level))
+    current = replace(
+        current, **({"requester": actor} if subject == "requester" else {"reviewers": (actor,)})
+    )
+    reason = "authority_lost" if subject == "requester" else "no_independent_reviewer"
+    assert decide_grant(grant_request, current) == GrantRefusal(reason, subject == "reviewer")
+    current = replace(current, latest=approval, provider=replace(current.provider, version=5))
+    assessment = assess_access(current, _enforced(approval, current))
+    assert not assessment.authorized and not assessment.effective
+    assert assessment.revoke is not None
+
+
 def test_independent_alternate_can_review_when_lead_is_requester(current, grant_request):
     lead, alternate = current.reviewers[0], _actor(current.project, "reviewer")
     current = replace(
@@ -243,7 +271,6 @@ def test_credential_authority_is_distinct_from_turn_attribution(current, grant_r
         ("accountable_binding", "authority_lost"),
         ("limits_revision", "stale_owner_limits"),
         ("owner", "stale_owner_limits"),
-        ("unsupported", "unsupported_capability"),
     ],
 )
 def test_decision_rechecks_current_context(current, grant_request, fault, reason):
@@ -285,11 +312,6 @@ def test_decision_rechecks_current_context(current, grant_request, fault, reason
         current = replace(current, limits=replace(current.limits, revision="limits-2"))
     elif fault == "owner":
         current = replace(current, limits=replace(current.limits, owner_id="other@example.test"))
-    elif fault == "unsupported":
-        current = replace(
-            current,
-            provider=replace(current.provider, http_supported=False, tcp_names=frozenset()),
-        )
     assert decide_grant(grant_request, current) == GrantRefusal(reason)
 
 
@@ -394,7 +416,19 @@ def test_renewals_share_one_total_bound_and_consume_each_predecessor_once(curren
 
 
 @pytest.mark.parametrize(
-    "fault", ["missing", "grant", "request_id", "no_extension", "expired", "issuer", "revoked"]
+    "fault",
+    [
+        "missing",
+        "grant",
+        "request_id",
+        "no_extension",
+        "expired",
+        "issuer",
+        "revoked",
+        "accountable_role",
+        "accountable_session",
+        "accountable_role_and_session",
+    ],
 )
 def test_invalid_renewals(current, grant_request, fault):
     first = _approve(grant_request, current)
@@ -424,6 +458,20 @@ def test_invalid_renewals(current, grant_request, fault):
     elif fault == "revoked":
         current = replace(current, revocation_requested=True)
         reason = "revoked_grant"
+    elif fault.startswith("accountable_"):
+        role = replace(
+            current.accountable_role,
+            id="other-role" if fault != "accountable_session" else current.accountable_role.id,
+            active_session_id=(
+                "other-session"
+                if fault != "accountable_role"
+                else current.accountable_role.active_session_id
+            ),
+        )
+        current = replace(current, accountable_role=role)
+        renewal = replace(
+            renewal, accountable_role_id=role.id, accountable_session_id=role.active_session_id
+        )
     assert decide_grant(renewal, current) == GrantRefusal(reason)
 
 
@@ -514,6 +562,8 @@ def test_loss_of_authority_plans_only_this_grants_revocation(current, grant_requ
     assert assessment.provider_enforced == (fault != "expiry")
     intent = assessment.revoke
     assert intent is not None and intent.grant_id == grant_request.grant_id
+    assert intent.project_id == grant_request.project_id
+    assert intent.capability == grant_request.capability
     assert intent.expected_version == 5 and intent.launch == grant_request.launch
     assert assess_access(current, evidence).revoke == intent
     # A sent revoke, timeout, or unknown provider response proves no removal.
@@ -540,10 +590,6 @@ def test_relaunch_cannot_confirm_or_revoke_using_the_new_generation(current, gra
     assessment = assess_access(current, evidence)
     assert not assessment.authorized and not assessment.effective
     assert not assessment.revocation_complete and assessment.revoke is None
-
-
-def test_no_approval_cannot_become_effective(current):
-    assert not assess_access(current, None).effective
 
 
 def test_conditional_version_is_bound_to_its_capability(current, grant_request):

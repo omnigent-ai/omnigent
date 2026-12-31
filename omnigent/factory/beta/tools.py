@@ -33,6 +33,7 @@ from omnigent.factory.beta.kpi_values import (
 from omnigent.factory.beta.kpis import get_tool, set_tool
 from omnigent.factory.beta.mandates import propose_tool
 from omnigent.factory.beta.memory import (
+    MemoryEdit,
     MemoryList,
     MemoryRead,
     MemorySearch,
@@ -117,6 +118,8 @@ TOOLS: dict[str, BetaTool] = {
         "Reserve one Slack reply for a ticket's slack-thread label. Only the current "
         "router session may call. Give the ticket UUID and exact text to post. "
         "No slot, no post: post once to the returned channel_id and thread_ts only. "
+        "With top_level=true, it reserves a post at the top level of the ticket's linked "
+        "channel instead, and returns no thread_ts. "
         "Duplicates and hourly limits are refused. Then call slack_thread_reply_record.",
         ReplySlot.model_json_schema(),
         reserve_slack_reply,
@@ -355,6 +358,7 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
         "read": MemoryRead,
         "delete": MemoryRead,
         "write": MemoryWrite,
+        "edit": MemoryEdit,
         "list": MemoryList,
         "search": MemorySearch,
     }[operation]
@@ -366,7 +370,7 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
         return _memory_output(memory.list_entries(options))
     if isinstance(options, MemorySearch):
         return _memory_output(memory.search(options))
-    writing = operation in {"write", "delete"}
+    writing = operation in {"write", "edit", "delete"}
     role = _memory_role(call, writing=writing)
     if writing and role is None:
         raise BetaStoreError("Only the current session of a project role can change memory.")
@@ -376,6 +380,9 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
             raise BetaStoreError("Only the Lead writes shared memory; send it a suggestion.")
         if not any(in_prefix(path, area) for area in ("/project", f"/identities/{role}")):
             raise BetaStoreError("A role cannot change another role's memory")
+        if isinstance(options, MemoryEdit):
+            result = memory.edit(path, options.edits, options.append_text)
+            return f"Memory edited ({result['bytes']} bytes)."
         if isinstance(options, MemoryWrite):
             memory.write(path, options.text)
             if in_prefix(path, "/project") and not any(
@@ -397,6 +404,8 @@ _PATH_HELP = (
     "Each role's notes are under /identities/<role>/. "
     "A path under neither is taken to be in your role's own area."
     " Save a checkpoint at working-state to restore it in your role's next session."
+    " Keep working-state under about 7 KB because launch shows only the first part;"
+    " put stable notes in other entries."
     f" {PROJECT_MEMORY_LAYOUT_HELP} {PROJECT_MEMORY_ENTRY_CONVENTIONS}"
 )
 _PAGING_HELP = (
@@ -419,7 +428,17 @@ for _operation, _model, _level, _description, _help in (
         "write",
         MemoryWrite,
         LEVEL_EDIT,
-        "Save or replace one entry in this project's memory.",
+        "Save or replace one entry in this project's memory. "
+        "Prefer memory_edit for small changes.",
+        _PATH_HELP,
+    ),
+    (
+        "edit",
+        MemoryEdit,
+        LEVEL_EDIT,
+        "Change parts of an existing memory entry without resending its full text. "
+        "Prefer memory_edit over memory_write for small changes. Each old_text must match "
+        "exactly once; the whole call is refused if any edit fails.",
         _PATH_HELP,
     ),
     (
