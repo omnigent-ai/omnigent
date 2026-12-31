@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from click.testing import CliRunner
 
+import omnigent.cli as cli_module
 from omnigent.cli import cli
 from omnigent.host.local_server import LocalServerInfo
 from omnigent.update_check import (
@@ -21,6 +27,40 @@ from omnigent.update_check import (
 # uv upgrade commands pin the interpreter omnigent is running under, so
 # expectations derive the flag instead of hardcoding a python version.
 _UV_PY = _uv_python_pin()
+
+
+@contextmanager
+def _session_http_server(respond):
+    requests: list[str | None] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            parsed = urlsplit(self.path)
+            if parsed.path != "/v1/sessions":
+                status, payload = 404, {"detail": "not found"}
+            else:
+                after = parse_qs(parsed.query).get("after", [None])[0]
+                requests.append(after)
+                status, payload = respond(len(requests), after)
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", requests
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 def _uv_registry_info() -> _InstalledWheelInfo:
@@ -878,3 +918,92 @@ def test_upgrade_nightly_failure_surfaces_recovery_when_install_is_gone(
     assert "your previous install is intact" not in result.output
     assert "no longer installed" in result.output
     assert "install.sh" in result.output
+
+
+def test_drain_waits_for_running_row_before_a_malformed_later_page(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A later bad page keeps known running sessions in the upgrade drain count."""
+
+    def respond(request_number: int, after: str | None):
+        if request_number == 1:
+            assert after is None
+            return 200, {
+                "data": [{"id": "running-session", "status": "running"}],
+                "last_id": "running-session",
+                "has_more": True,
+            }
+        if request_number == 2:
+            assert after == "running-session"
+            return 200, {"data": "malformed", "has_more": False}
+        assert request_number == 3 and after is None
+        return 200, {"data": [], "last_id": None, "has_more": False}
+
+    monkeypatch.setattr(cli_module, "_UPGRADE_DRAIN_POLL_S", 0.001)
+    with _session_http_server(respond) as (base_url, requests):
+        cli_module._wait_for_running_sessions(
+            lambda: cli_module._count_running_sessions(base_url), force_hint="use --force"
+        )
+
+    assert requests == [None, "running-session", None]
+    assert "Waiting for 1 running session" in capsys.readouterr().out
+
+
+def test_drain_keeps_no_wait_policy_when_the_initial_session_query_fails(
+    caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unknown session count remains best-effort and does not block upgrade."""
+
+    def respond(request_number: int, after: str | None):
+        assert request_number == 1 and after is None
+        return 503, {"detail": "temporarily unavailable"}
+
+    with _session_http_server(respond) as (base_url, requests):
+        cli_module._wait_for_running_sessions(
+            lambda: cli_module._count_running_sessions(base_url), force_hint="use --force"
+        )
+
+    assert requests == [None]
+    assert "Waiting for" not in capsys.readouterr().out
+    assert "Session list was incomplete" in caplog.text
+
+
+def test_host_status_and_drain_retain_only_owned_rows_after_a_bad_page(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Host status reports incomplete data while its drain count retains known work."""
+
+    def respond(request_number: int, after: str | None):
+        if after is None:
+            return 200, {
+                "data": [
+                    {"id": "known", "host_id": "host-a", "status": "running"},
+                    {"id": "other", "host_id": "host-b", "status": "running"},
+                ],
+                "has_more": True,
+                "last_id": "next-page",
+            }
+        return 200, {"data": "malformed", "has_more": False}
+
+    monkeypatch.setattr(cli_module, "_HOST_PID_PATH", tmp_path / "host.pid")
+    monkeypatch.setattr("omnigent.chat._remote_headers", lambda **_kwargs: {})
+    with _session_http_server(respond) as (base_url, requests):
+        record = cli_module._HostDaemonRecord(
+            pid=99_999_999,
+            target=base_url,
+            mode="server",
+            server_url=base_url,
+            log_path=None,
+            started_at=0,
+            host_id="host-a",
+        )
+        cli_module._write_daemon_record(record)
+        result = CliRunner().invoke(
+            cli, ["host", "status", "--server", base_url, "--sessions", "--json"]
+        )
+        assert result.exit_code == 0, result.output
+        daemon = json.loads(result.stdout)["daemons"][0]
+        assert [row["id"] for row in daemon["sessions"]] == ["known"]
+        assert "malformed data field" in daemon["error"]
+        assert cli_module._count_running_daemon_sessions(record) == 1
+        assert requests == [None, "next-page", None, "next-page"]
