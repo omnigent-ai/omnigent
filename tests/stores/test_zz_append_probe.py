@@ -10,7 +10,7 @@ import sqlalchemy as sa
 
 from tests.stores.test_activity_error import _error, _text, _user
 
-VARIANTS = (["base"] * 4 + ["updatelock", "nopipe"]) * 3
+VARIANTS = ["base", "base", "updatelock"] * 24
 
 
 def test_probe(conversation_store, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -18,11 +18,14 @@ def test_probe(conversation_store, monkeypatch: pytest.MonkeyPatch) -> None:
     engine = store._conv_engine
     seen: collections.Counter = collections.Counter()
     exhausted: list[str] = []
+    details: list[str] = []
 
     @sa.event.listens_for(engine, "handle_error")
     def on_error(ctx) -> None:
         stmt = re.sub(r"\s+", " ", ctx.statement or "<commit/none>")
         reason = re.search(r"\((ABORT_REASON\w+|RETRY\w+)|deadlock", str(ctx.original_exception))
+        if len(details) < 12:
+            details.append(f"{time.time():.3f} {stmt[:70]} | {str(ctx.original_exception)[:420]}")
         seen[(stmt[:60] + " ... " + stmt[-50:], reason and reason.group(0))] += 1
 
     def admin(sql: str):
@@ -64,6 +67,7 @@ def test_probe(conversation_store, monkeypatch: pytest.MonkeyPatch) -> None:
         time.sleep(1)
         seen.clear()
         exhausted.clear()
+        details.clear()
         before = deadlocks()
         started = time.monotonic()
         took: list[float] = []
@@ -97,9 +101,11 @@ def test_probe(conversation_store, monkeypatch: pytest.MonkeyPatch) -> None:
         )
         for key, count in seen.most_common(8):
             print("  ", count, key)
+        for line in details:
+            print("   DETAIL", line)
         for line in exhausted[:2]:
             print("   LOST", line)
-        if number == 0:
+        if number == 0 or any("ABORTED" in line for line in details):
             for row in admin(
                 "SELECT contending_pretty_key, index_name, contention_type, count(*),"
                 " max(contention_duration)"
