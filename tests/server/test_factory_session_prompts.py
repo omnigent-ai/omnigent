@@ -85,7 +85,7 @@ PERMISSION = {
     "phase": "pre_tool_use",
     "tool_name": "Bash",
 }
-QUESTION = {
+MCP_FORM = {
     "mode": "form",
     "message": "Private question",
     "phase": "mcp_elicitation",
@@ -95,9 +95,24 @@ QUESTION = {
         "required": ["value"],
     },
 }
+QUESTION = {
+    **MCP_FORM,
+    "phase": "codex_request_user_input",
+    "ask_user_question": {
+        "questions": [{"id": "value", "question": "Choose", "options": [{"label": "One"}]}]
+    },
+}
 KINDS = {
     "permission": PERMISSION,
-    "mcp": QUESTION,
+    "question": QUESTION,
+    "patch": {**PERMISSION, "tool_name": "Edit"},
+    "codex-command": {**PERMISSION, "phase": "codex_command_approval"},
+    "codex-file": {**PERMISSION, "phase": "codex_file_change_approval"},
+    "codex-patch": {**PERMISSION, "phase": "codex_apply_patch_approval"},
+    "workflow": {**QUESTION, "phase": "workflow_request_input"},
+    "mcp-default": {**MCP_FORM, "phase": None},
+    "mcp": MCP_FORM,
+    "codex-mcp": {**MCP_FORM, "phase": "codex_mcp_elicitation"},
     "codex-question": {
         "mode": "form",
         "phase": "codex_request_user_input",
@@ -182,6 +197,8 @@ def _park(board, kind="permission", *, target=None, elicitation_id=None):
 
 
 async def _answer(board, args, action="decline", **extra):
+    if action == "accept":
+        extra.setdefault("content", {"value": "chosen"})
     response = await _rpc(
         board.client,
         board.lead,
@@ -293,24 +310,136 @@ async def test_denial_kind_grid(client_for, db_uri, kind, action):  # noqa: F811
 
 @pytest.mark.parametrize(
     "kind",
-    ["pi-confirm", "plan", "codex-profile", "unknown", "unknown-schema", "url"],
+    [
+        "permission",
+        "patch",
+        "codex-command",
+        "codex-file",
+        "codex-patch",
+        "workflow",
+        "mcp-default",
+        "mcp",
+        "codex-mcp",
+        "pi-confirm",
+        "plan",
+        "codex-profile",
+        "unknown",
+        "unknown-schema",
+        "url",
+    ],
 )
-async def test_unsupported_accepts(client_for, db_uri, kind):  # noqa: F811
-    """Unsupported affirmative prompt kinds cannot widen the router answer contract."""
+@pytest.mark.parametrize("denial", ["decline", "cancel"])
+async def test_unsupported_accepts(client_for, db_uri, kind, denial):  # noqa: F811
+    """Approval producers require a person while negative answers remain deliverable."""
     board = await _board(client_for, db_uri)
     args, future = _park(board, kind)
-    error, result = await _answer(board, args, "accept")
-    assert error, result
-    if kind in ("plan", "codex-profile"):
-        assert result == "This prompt cannot be accepted by the router; answer it in person"
+    error, result = await _answer(board, args, "accept", content={"value": "One"})
+    assert error and result == "This prompt cannot be accepted by the router; answer it in person"
     assert not future.done()
+    error, result = await _answer(board, args, denial)
+    assert not error and result["outcome"] == "accepted", result
+    verdict = await future
+    assert verdict.action == denial and verdict.content is None
 
 
-@pytest.mark.parametrize("kind", ["permission", "mcp", "codex-question"])
+@pytest.mark.parametrize("target", ["role", "router-child"])
+async def test_permission_accept_refused_at_edit(client_for, db_uri, target):  # noqa: F811
+    """An Edit turn and the router's own worker cannot authorize permission accepts."""
+    from omnigent.server.auth import LEVEL_EDIT
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+
+    board = await _board(client_for, db_uri)
+    board.app.state.factory.conversation_store.set_labels(
+        board.lead[ORCHESTRATION_SOURCE_HEADER], {TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)}
+    )
+    sid = board.target
+    if target == "router-child":
+        sid = _agent_in(
+            db_uri,
+            None,
+            parent_session_id=board.lead[ORCHESTRATION_SOURCE_HEADER],
+            sub_agent_name="worker",
+        )[ORCHESTRATION_SOURCE_HEADER]
+    args, future = _park(board, "permission", target=sid)
+    error, result = await _answer(board, args, "accept")
+    assert error and result == "This prompt cannot be accepted by the router; answer it in person"
+    assert not future.done()
+    error, result = await _answer(board, args, "decline")
+    assert not error and result["outcome"] == "accepted", result
+    assert (await future).action == "decline"
+
+
+@pytest.mark.parametrize("kind", ["codex-plan", "pi-project-trust", "pi-select"])
+async def test_native_approval_questions_require_person(client_for, db_uri, kind):  # noqa: F811
+    """Native approval dialogs remain pending for a person after a router accept."""
+    board = await _board(client_for, db_uri)
+    if kind == "codex-plan":
+        from omnigent.harnesses.codex_native.forwarder import _plan_implementation_request_event
+
+        payload = _plan_implementation_request_event("thread", "turn")
+        hook_name = "codex-elicitation-request"
+        content = {"plan_implementation": "Yes, implement this plan"}
+        expected_response = {"answers": {}}
+    else:
+        trust = kind == "pi-project-trust"
+        payload = {
+            "elicitation_id": "elicit_pi_" + uuid.uuid4().hex,
+            "request": {
+                "method": "select",
+                "title": "Trust project folder?\n/workspace" if trust else "Choose a color",
+                "options": ["Trust", "Trust (this session only)", "Do not trust"]
+                if trust
+                else ["Blue", "Green"],
+                "timeout": 60000,
+            },
+        }
+        hook_name = "pi-extension-ui"
+        content = {"0": "Trust" if trust else "Blue"}
+        expected_response = {"type": "extension_ui_response", "id": "", "cancelled": True}
+    hook = asyncio.create_task(
+        board.client.post(
+            f"/v1/sessions/{board.target}/hooks/{hook_name}", headers=HEADERS, json=payload
+        )
+    )
+    try:
+        await poll_until_async(lambda: pending_elicitations.snapshot_for(board.target))
+        event = pending_elicitations.snapshot_for(board.target, include_generation=True)[0]
+        if kind == "codex-plan":
+            assert event["params"]["_meta"] == {"codex_approval_kind": "plan_implementation"}
+        args = {
+            "session_id": board.target,
+            "elicitation_id": event["elicitation_id"],
+            "generation": event["generation"],
+        }
+        error, result = await _answer(board, args, "accept", content=content)
+        assert (
+            error and result == "This prompt cannot be accepted by the router; answer it in person"
+        )
+        assert not hook.done()
+        assert pending_elicitations.snapshot_for(board.target, include_generation=True) == [event]
+        error, result = await _answer(board, args, "decline")
+        assert not error and result["outcome"] == "accepted", result
+        response = await asyncio.wait_for(hook, 5)
+        assert response.status_code == 200, response.text
+        assert response.json() == expected_response
+        assert not pending_elicitations.snapshot_for(board.target)
+    finally:
+        hook.cancel()
+        await asyncio.gather(hook, return_exceptions=True)
+
+
+@pytest.mark.parametrize("kind", ["question", "codex-question"])
 async def test_minimal_accept_payloads(client_for, db_uri, kind, caplog):  # noqa: F811
     """Answers deliver once; input controls and private content stay out of logs."""
     board = await _board(client_for, db_uri)
     args, future = _park(board, kind)
+    caplog.set_level(logging.INFO, logger="omnigent.factory.session_prompts")
+    if kind == "question":
+        error, result = await _answer(board, args, "accept", content={"value": 42})
+        assert error and result == "Answer does not match the pending question's schema"
+        assert not future.done()
+        logs = [record for record in caplog.records if record.message == "Router prompt answer"]
+        assert [record.outcome for record in logs] == ["refused"]
     content = {
         "value": "private-answer",
         "remember": True,
@@ -323,12 +452,12 @@ async def test_minimal_accept_payloads(client_for, db_uri, kind, caplog):  # noq
         "updatedPermissions": "unsafe",
         "_meta": "unsafe",
     }
-    caplog.set_level(logging.INFO, logger="omnigent.factory.session_prompts")
+    caplog.clear()
     with recorded_statements(db_uri, own_work_only=True) as statements:
         error, result = await _answer(board, args, "accept", content=content)
     assert not error and result["outcome"] == "accepted", result
     verdict = await future
-    assert verdict.content == (None if kind == "permission" else {"value": "private-answer"})
+    assert verdict.content == {"value": "private-answer"}
     assert verdict.meta is None
     assert not any(
         is_write_statement(sql) and "project_ticket" in sql.lower() for sql in statements
@@ -343,9 +472,17 @@ async def test_minimal_accept_payloads(client_for, db_uri, kind, caplog):  # noq
         record.action,
         record.outcome,
     ) == (board.project, board.target, args["elicitation_id"], "accept", "accepted")
+    standard_fields = logging.makeLogRecord({}).__dict__.keys() | {"message", "asctime"}
+    assert record.__dict__.keys() - standard_fields == {
+        "project_id",
+        "session_id",
+        "elicitation_id",
+        "action",
+        "outcome",
+    }
     assert "private-answer" not in str(record.__dict__) and "unsafe" not in str(record.__dict__)
     items = board.app.state.factory.conversation_store.list_items(board.target).data
-    attribution = next(item for item in items if item.type == "resource_event")
+    [attribution] = [item for item in items if item.type == "resource_event"]
     assert attribution.data.resource == {
         "action": "accept",
         "actor": {
@@ -382,7 +519,7 @@ async def test_scaffold_owned_sdk_prompt_refuses_router_and_stays_pending(
         if kind == "question"
         else adapter._stable_form_elicitation_handler(
             "elicit_claude_mcp_" + uuid.uuid4().hex,
-            ElicitationRequestParams.model_validate(QUESTION),
+            ElicitationRequestParams.model_validate(MCP_FORM),
         )
         if kind == "form"
         else adapter._stable_elicitation_handler("Bash", {"command": "true"})
@@ -438,7 +575,7 @@ async def test_scaffold_owned_sdk_prompt_refuses_router_and_stays_pending(
 async def test_unknown_openings_cannot_create_verdicts(client_for, db_uri, state):  # noqa: F811
     """A stale Factory call cannot seed a tombstone that later approves a different waiter."""
     board = await _board(client_for, db_uri)
-    args, future = _park(board)
+    args, future = _park(board, "question")
     if state == "unknown-id":
         args["elicitation_id"] = "elicit_" + uuid.uuid4().hex
     elif state == "unknown-generation":
@@ -1043,7 +1180,7 @@ def _plane_body(board, args):
         user_id=HEADERS["X-Forwarded-Email"],
         level_cap=None,
         host_id=HOST,
-        answer=SessionPromptAnswer(**args, action="accept"),
+        answer=SessionPromptAnswer(**args, action="accept", content={"value": "chosen"}),
     )
 
 
@@ -1067,7 +1204,7 @@ def _plane_body(board, args):
 async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa: F811
     """Answer preflight and trusted delivery cannot retain authority that has changed."""
     board = await _board(client_for, db_uri)
-    args, future = _park(board)
+    args, future = _park(board, "question")
     body = _plane_body(board, args)
     store = board.app.state.factory.conversation_store
     if change == "source-labels":
@@ -1230,7 +1367,7 @@ async def test_mirror_resolves_only_real_child(client_for, db_uri, native):  # n
     board = await _board(client_for, db_uri)
     child = _agent_in(db_uri, None, parent_session_id=board.target, sub_agent_name="worker")
     child_id = child[ORCHESTRATION_SOURCE_HEADER]
-    args, future = _park(board, "mcp", target=child_id)
+    args, future = _park(board, "question", target=child_id)
     params = {**QUESTION, **({"native_delivery": {"state": "pending"}} if native else {})}
     if native:
         session_stream.publish(
@@ -1291,7 +1428,7 @@ async def test_mirror_resolves_only_real_child(client_for, db_uri, native):  # n
 async def test_receiver_deadline_prevents_a_late_authorization(client_for, db_uri):  # noqa: F811
     """A blocked read cannot keep the caller waiting or accept after the receiver deadline."""
     board = await _board(client_for, db_uri)
-    args, future = _park(board)
+    args, future = _park(board, "question")
     body = _plane_body(board, args).model_copy(update={"deadline_epoch": time.time() + 1.0})
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
 
@@ -1572,7 +1709,7 @@ async def test_rejected_claim_holder_keeps_the_valid_contender_pending(client_fo
 async def test_plane_admission_errors_are_definite(client_for, db_uri, fault):  # noqa: F811
     """Pre-delivery 401, 422 and 503 responses leave the opening available to its owner."""
     board = await _board(client_for, db_uri)
-    args, future = _park(board)
+    args, future = _park(board, "question")
     body = _plane_body(board, args)
     private = create_session_plane_app(board.app, auth=SharedTokenAuth(TOKEN))
     engine = get_or_create_engine(db_uri)
@@ -1849,7 +1986,7 @@ async def test_native_sending_cannot_restore_an_old_opening(
     child = _agent_in(db_uri, None, parent_session_id=board.target, sub_agent_name="worker")
     sid, eid = child[ORCHESTRATION_SOURCE_HEADER], "elicit_" + uuid.uuid4().hex
     params = {
-        **PERMISSION,
+        **QUESTION,
         "message": "Original request",
         "native_delivery": {"state": "pending", "attempt": "original"},
     }
@@ -2026,14 +2163,14 @@ async def test_reused_hook_during_delivery_lookup_cannot_take_an_old_answer(
 ):
     """The last off-loop lookup cannot redirect an authorized verdict to a replacement hook."""
     board = await _board(client_for, db_uri)
-    args, first = _park(board)
+    args, first = _park(board, "question")
     if native:
         session_stream.publish(
             board.target,
             {
                 "type": "response.elicitation_request",
                 "elicitation_id": args["elicitation_id"],
-                "params": {**PERMISSION, "native_delivery": {"state": "pending"}},
+                "params": {**QUESTION, "native_delivery": {"state": "pending"}},
             },
         )
         args["generation"] = pending_elicitations.snapshot_for(
@@ -2071,7 +2208,7 @@ async def test_reused_hook_during_delivery_lookup_cannot_take_an_old_answer(
     replacement = None
     try:
         assert await asyncio.to_thread(entered.wait, 5)
-        _, replacement = _park(board, "mcp", elicitation_id=args["elicitation_id"])
+        _, replacement = _park(board, "codex-question", elicitation_id=args["elicitation_id"])
         release.set()
         error, result = await task
         assert not replacement.done(), result
@@ -2119,7 +2256,7 @@ async def test_hook_is_unreachable_while_reaping(client_for, db_uri, delivered):
         _publish_and_wait_for_harness_elicitation(
             Request({"type": "http"}, receive=held_receive),
             session_id=board.target,
-            params=ElicitationRequestParams.model_validate(PERMISSION),
+            params=ElicitationRequestParams.model_validate(QUESTION),
             timeout_s=3,
             conversation_store=board.app.state.factory.conversation_store,
             elicitation_id=eid,
@@ -2206,7 +2343,13 @@ async def test_hook_disconnect_during_generation_read_uses_runner(
     await hook.send_input(
         {
             "type": "http.request",
-            "body": json.dumps({"tool_name": "Bash", "_omnigent_elicitation_id": eid}).encode(),
+            "body": json.dumps(
+                {
+                    "tool_name": "AskUserQuestion",
+                    "tool_input": QUESTION["ask_user_question"],
+                    "_omnigent_elicitation_id": eid,
+                }
+            ).encode(),
             "more_body": False,
         }
     )
@@ -2262,7 +2405,11 @@ async def test_hook_disconnect_during_generation_read_uses_runner(
                     board.client.post(
                         path,
                         headers=HEADERS,
-                        json={"tool_name": "Bash", "_omnigent_elicitation_id": eid},
+                        json={
+                            "tool_name": "AskUserQuestion",
+                            "tool_input": QUESTION["ask_user_question"],
+                            "_omnigent_elicitation_id": eid,
+                        },
                     )
                 )
                 await poll_until_async(lambda: eid in _harness_elicitation_registry)
@@ -2284,7 +2431,11 @@ async def test_hook_disconnect_during_generation_read_uses_runner(
                 replay = await board.client.post(
                     path,
                     headers=HEADERS,
-                    json={"tool_name": "Bash", "_omnigent_elicitation_id": eid},
+                    json={
+                        "tool_name": "AskUserQuestion",
+                        "tool_input": QUESTION["ask_user_question"],
+                        "_omnigent_elicitation_id": eid,
+                    },
                 )
                 assert replay.status_code == 200 and replay.content == b""
             if not delivered:
@@ -2326,7 +2477,7 @@ async def test_prior_hook_tombstone_is_not_a_new_router_acceptance(client_for, d
             _publish_and_wait_for_harness_elicitation(
                 Request({"type": "http"}, receive=asyncio.Queue().get),
                 session_id=board.target,
-                params=ElicitationRequestParams.model_validate(PERMISSION),
+                params=ElicitationRequestParams.model_validate(QUESTION),
                 timeout_s=30,
                 elicitation_id=elicitation_id,
             )
@@ -2395,23 +2546,21 @@ async def test_session_generations_stay_behind_factory(client_for, db_uri, featu
     "action,fault",
     [
         ("accept", None),
-        ("decline", None),
-        ("accept", "late-human"),
-        ("decline", "late-human"),
-        ("accept", "attribution"),
-        ("accept", "stash"),
-        ("accept", "slow-stash"),
-        ("accept", "cancel-stash"),
-        ("accept", "slow-publish"),
-        ("accept", "cancel-publish"),
-        ("accept", "local-slow-publish"),
-        ("accept", "local-cancel-publish"),
         ("accept", "lost-receipt"),
-        ("accept", "connect-error"),
+        ("decline", None),
+        ("decline", "late-human"),
+        ("cancel", "late-human"),
+        ("decline", "attribution"),
+        ("decline", "slow-publish"),
+        ("decline", "cancel-publish"),
+        ("decline", "local-slow-publish"),
+        ("decline", "local-cancel-publish"),
+        ("decline", "lost-receipt"),
+        ("decline", "connect-error"),
     ],
 )
 async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault, caplog):  # noqa: F811
-    """The target replica commits approved relay checkpoints and discards declined writes."""
+    """Refused, negative and unconfirmed router verdicts cannot approve a policy checkpoint."""
     from omnigent.policies.builtins.cost import _ASK_APPROVED_KEY
     from omnigent.server.routes._sessions.common import _pending_policy_ask_writes
 
@@ -2431,6 +2580,12 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
     verdict = await _evaluate_tool(target_client, board.target)
     assert verdict["verdict"] == "pending", verdict
     eid = verdict["elicitation_id"]
+    if action == "accept" and fault == "lost-receipt":
+        # A plain question can be accepted while the policy checkpoint awaits a receipt.
+        session_stream.publish(
+            board.target,
+            {"type": "response.elicitation_request", "elicitation_id": eid, "params": QUESTION},
+        )
     args = {
         "session_id": board.target,
         "elicitation_id": eid,
@@ -2440,16 +2595,29 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
     }
     root_id = store.get_conversation(board.target).root_conversation_id
     engine = get_or_create_engine(db_uri)
-    if fault in ("attribution", "stash"):
-        if fault == "attribution":
-            trigger = f"""CREATE TRIGGER deny_bookkeeping BEFORE INSERT ON conversation_items
-                WHEN NEW.conversation_id = X'{board.target}' AND NEW.type = 8
-                BEGIN SELECT RAISE(ABORT, 'resource insert denied'); END"""
-        else:
-            trigger = f"""CREATE TRIGGER deny_bookkeeping
-                BEFORE UPDATE OF session_state ON omnigent_conversation_metadata
-                WHEN OLD.id = X'{root_id}'
-                BEGIN SELECT RAISE(ABORT, 'checkpoint write denied'); END"""
+    if action == "accept" and fault is None:
+        waiting = asyncio.get_running_loop().create_future()
+        _harness_elicitation_registry[eid] = waiting
+        _harness_elicitation_owners[eid] = board.target
+        error, result = await _answer(board, args, action)
+        assert (
+            error and result == "This prompt cannot be accepted by the router; answer it in person"
+        )
+        assert not waiting.done() and eid in _pending_policy_ask_writes
+        assert (store.get_conversation(root_id).session_state or {}).get(_ASK_APPROVED_KEY) is None
+        response = await target_client.post(
+            f"/v1/sessions/{board.target}/elicitations/{eid}/resolve",
+            headers=HEADERS,
+            json={"action": "decline"},
+        )
+        assert response.status_code == 202, response.text
+        assert (await waiting).action == "decline"
+        assert eid not in _pending_policy_ask_writes
+        return
+    if fault == "attribution":
+        trigger = f"""CREATE TRIGGER deny_bookkeeping BEFORE INSERT ON conversation_items
+            WHEN NEW.conversation_id = X'{board.target}' AND NEW.type = 8
+            BEGIN SELECT RAISE(ABORT, 'resource insert denied'); END"""
         with engine.begin() as conn:
             conn.exec_driver_sql(trigger)
     entered, release = threading.Event(), threading.Event()
@@ -2458,14 +2626,7 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
     publication_fault = fault is not None and fault.endswith("publish")
     local = fault is not None and fault.startswith("local-")
     cancellation = fault is not None and "cancel-" in fault
-    delayed = publication_fault or fault in ("slow-stash", "cancel-stash")
-
-    def slow_checkpoint(_conn, _cursor, sql, *_args):
-        if not entered.is_set() and sql.startswith(
-            "UPDATE omnigent_conversation_metadata SET session_state"
-        ):
-            entered.set()
-            assert release.wait(5), "checkpoint write was not released"
+    delayed = publication_fault
 
     def observe_prompt(session_id, event):
         if previous_observer is not None:
@@ -2484,8 +2645,6 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
 
     # Publication faults stall this notification consumer, independent of ancestry discovery SQL.
     previous_observer = pending_elicitations.set_elicitation_observer(observe_prompt)
-    if delayed and not publication_fault:
-        sa.event.listen(engine, "before_cursor_execute", slow_checkpoint)
 
     def runner_events(session_id, event):
         if fault != "lost-receipt" or event.get("type") != "response.elicitation_resolved":
@@ -2562,7 +2721,10 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
                     error, result = await task
             elif delayed:
                 body = _plane_body(board, args).model_copy(
-                    update={"deadline_epoch": time.time() + (10 if cancellation else 1.0)}
+                    update={
+                        "deadline_epoch": time.time() + (10 if cancellation else 1.0),
+                        "answer": SessionPromptAnswer(**args, action=action),
+                    }
                 )
                 token = answer_context.set(True)
                 if cancellation:
@@ -2587,11 +2749,12 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
                     error = result["outcome"] != "accepted"
             else:
                 error, result = await _answer(board, args, action)
+            delivered_action = action
             if fault in ("lost-receipt", "connect-error"):
                 outcome = "delivery_unknown" if fault == "lost-receipt" else "not_delivered"
                 assert error and result["outcome"] == outcome, result
                 assert eid in _pending_policy_ask_writes
-                ui_action = "accept" if fault == "lost-receipt" else "cancel"
+                ui_action = "decline" if fault == "lost-receipt" else "cancel"
                 ui = await target_client.post(
                     f"/v1/sessions/{board.target}/elicitations/{eid}/resolve",
                     headers=HEADERS,
@@ -2605,9 +2768,9 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
             if local:
                 assert verdict.action == action
             else:
-                assert verdict.approved is (action == "accept")
+                assert verdict.approved is (delivered_action == "accept")
             assert pending_elicitations.lookup(eid, conversation_id=board.target) is None
-            if fault in ("attribution", "stash"):
+            if fault == "attribution":
                 assert board.target in caplog.text and eid in caplog.text
                 retry_error, retry = await _answer(board, args, action)
                 assert retry_error and retry["outcome"] == "stale", retry
@@ -2619,31 +2782,24 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
                 if item.type == "resource_event" and item.data.resource_id == eid
             ]
             assert len(records) == 1 and records[0].resource == {
-                "action": "accept",
+                "action": action,
                 "actor": {
                     "user_id": HEADERS["X-Forwarded-Email"],
                     "session_id": board.lead[ORCHESTRATION_SOURCE_HEADER],
                 },
             }
         state = store.get_conversation(root_id).session_state or {}
-        assert state.get(_ASK_APPROVED_KEY) == (
-            0.05 if action == "accept" and fault != "stash" else None
-        )
-        if fault != "stash":
-            assert (await _evaluate_tool(target_client, board.target))["verdict"] == (
-                "allow" if action == "accept" else "pending"
-            )
+        assert state.get(_ASK_APPROVED_KEY) is None
+        assert (await _evaluate_tool(target_client, board.target))["verdict"] == "pending"
     finally:
         release.set()
         if completion_executor is not None:
             loop.set_default_executor(previous_executor)
             completion_executor.shutdown(wait=True)
-        if fault in ("attribution", "stash"):
+        if fault == "attribution":
             with engine.begin() as conn:
                 conn.exec_driver_sql("DROP TRIGGER deny_bookkeeping")
         pending_elicitations.set_elicitation_observer(previous_observer)
-        if delayed and not publication_fault:
-            sa.event.remove(engine, "before_cursor_execute", slow_checkpoint)
         wait.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await wait
@@ -2663,7 +2819,7 @@ async def test_oversized_pending_params_never_copy_or_deliver(
     """Router verdicts refuse oversized stored input before copying it under the index lock."""
     board = await _board(client_for, db_uri)
     caplog.set_level(logging.INFO, logger="omnigent.factory.session_prompts")
-    args, future = _park(board, "mcp")
+    args, future = _park(board, "question")
     armed = False
     copied = []
 
@@ -2796,7 +2952,7 @@ async def test_answer_reuses_its_pending_snapshot(
     if entry == "receiver-native-ancestor":
         child = _agent_in(db_uri, None, parent_session_id=board.target, sub_agent_name="worker")
         target = child[ORCHESTRATION_SOURCE_HEADER]
-    args, future = _park(board, target=target)
+    args, future = _park(board, "question", target=target)
     copies = 0
 
     class CountedText(str):
@@ -2811,7 +2967,7 @@ async def test_answer_reuses_its_pending_snapshot(
             "type": "response.elicitation_request",
             "elicitation_id": args["elicitation_id"],
             "params": {
-                **PERMISSION,
+                **QUESTION,
                 "message": CountedText("Question"),
                 **({"native_delivery": {"state": "pending"}} if target != board.target else {}),
             },
@@ -2862,7 +3018,7 @@ async def test_answer_reuses_its_pending_snapshot(
 async def test_router_schema_budget_preserves_human_recovery(client_for, db_uri, entry):  # noqa: F811
     """Schema work is bounded on both router boundaries while human recovery stays usable."""
     board = await _board(client_for, db_uri)
-    args, future = _park(board, "mcp")
+    args, future = _park(board, "question")
     prompt = pending_elicitations.lookup(args["elicitation_id"], conversation_id=board.target)[1]
     prompt["params"]["requestedSchema"] = {
         "type": "object",
@@ -2910,7 +3066,7 @@ async def test_content_bounds_reject_before_delivery(client_for, db_uri):  # noq
     from omnigent.planes.api import PROMPT_ANSWER_CONTENT_LIMIT
 
     board = await _board(client_for, db_uri)
-    args, future = _park(board, "mcp")
+    args, future = _park(board, "question")
     error, result = await _answer(
         board, args, "accept", content={"value": "x" * (PROMPT_ANSWER_CONTENT_LIMIT + 1)}
     )
@@ -2925,7 +3081,7 @@ async def test_content_bounds_reject_before_delivery(client_for, db_uri):  # noq
 async def test_snapshot_lock_cannot_stall_prompt_answer_loop(client_for, db_uri, phase, cancel):  # noqa: F811
     """Real snapshot copying may delay an answer, but cannot block the loop or strand a claim."""
     board = await _board(client_for, db_uri)
-    args, future = _park(board)
+    args, future = _park(board, "question")
     armed, held, release, loop_blocked = (threading.Event() for _ in range(4))
     waiting = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -2982,7 +3138,7 @@ async def test_snapshot_lock_cannot_stall_prompt_answer_loop(client_for, db_uri,
         {
             "type": "response.elicitation_request",
             "elicitation_id": args["elicitation_id"],
-            "params": {**PERMISSION, "message": SnapshotMessage("Question")},
+            "params": {**QUESTION, "message": SnapshotMessage("Question")},
         },
     )
     args["generation"] = pending_elicitations.snapshot_for(board.target, include_generation=True)[

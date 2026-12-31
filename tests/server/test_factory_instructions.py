@@ -210,6 +210,7 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
 
     monkeypatch.setattr("omnigent.runner.native.orchestration.memory_startup_guidance", no_memory)
     monkeypatch.setattr(runner_instructions, "_latest", {})
+    monkeypatch.setattr(runner_instructions, "_latest_update", {})
     monkeypatch.setattr(runner_instructions, "_latest_sdk", {})
     owner_id = "pilot@example.com" if server == "allowlisted-owner" else None
     conversation = _reviewer_session(db_uri, owner_id=owner_id)
@@ -272,6 +273,7 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
         assert provider._runtime is app.state.factory
     envelope = json.loads(body)[SESSION_INIT_PAYLOAD_KEY]
     text = envelope.pop("session_instructions", None)
+    update_text = envelope.pop("session_update_instructions", None)
     sdk_text = envelope.pop("sdk_session_instructions", None)
     # Only the Lead's session of an active project is offered its setup skill.
     assert envelope.pop("session_skills", None) == (["setup-project"] if empty_lead else [])
@@ -307,6 +309,8 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
         )
         assert dispatch in " ".join(text.split())
     assert text == (expected if enabled else "")
+    # Without a checkpoint, both texts match, so no separate update field is needed.
+    assert update_text is None
     # claude-sdk gets the same Factory text; with Factory off the init leaves the part out.
     assert sdk_text == (expected if enabled else None)
     if server == "flag-off":
@@ -320,7 +324,9 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
     runner_instructions.remember_session_instructions(conversation.id, "Earlier text.")
     parsed = parse_runner_session_init_envelope(json.loads(body))
     assert parsed is not None
-    runner_instructions.remember_session_instructions(conversation.id, parsed.session_instructions)
+    runner_instructions.remember_session_instructions(
+        conversation.id, parsed.session_instructions, parsed.session_update_instructions
+    )
     launch = await _launch_text(conversation.id)
     provider_less = await _launch_text("conv_never_initialized")
     assert launch == (f"{provider_less}\n\n{expected}" if enabled else provider_less)

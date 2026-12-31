@@ -652,6 +652,14 @@ def generation_is_current(session_id: str, elicitation_id: str, generation: str)
         ) == generation and elicitation_id in _pending.get(session_id, {})
 
 
+# Bounds on what one peeked prompt shows of a structured question or a preview.
+_PEEK_QUESTIONS_MAX = 4
+_PEEK_QUESTION_MAX_CHARS = 500
+_PEEK_OPTIONS_MAX = 8
+_PEEK_OPTION_MAX_CHARS = 120
+_PEEK_PREVIEW_MAX_CHARS = 300
+
+
 def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
     """
     Project a stored elicitation event into a compact peek item.
@@ -674,14 +682,19 @@ def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
 
     :param event: A stored ``response.elicitation_request`` event dict,
         as returned by :func:`snapshot_for`. Reads ``elicitation_id``
-        and the nested ``params`` block (``message`` and, for form
-        mode, ``requestedSchema.properties``).
+        and the nested ``params`` block (``message``, for form mode
+        ``requestedSchema.properties``, ``ask_user_question`` and
+        ``content_preview``).
     :returns: A compact dict, e.g.
         ``{"type": "pending_elicitation", "elicitation_id":
         "elicit_abc123", "prompt": "Approve running 'rm -rf'?",
         "fields": ["approve"]}``. ``prompt`` is ``None`` when the
         payload carried no message; ``fields`` is omitted when the
         elicitation is not a form (or has no declared properties).
+        A structured question adds ``questions``, e.g. ``[{"question":
+        "Which one?", "options": ["A", "B"]}]``; any other prompt with
+        a preview of what it would allow adds ``preview``. Both are
+        shortened.
     """
     params = event.get("params")
     params = params if isinstance(params, dict) else {}
@@ -695,7 +708,30 @@ def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
         properties = schema.get("properties")
         if isinstance(properties, dict) and properties:
             item["fields"] = list(properties.keys())
+    ask = params.get("ask_user_question")
+    questions = ask.get("questions") if isinstance(ask, dict) else None
+    preview = params.get("content_preview")
+    if isinstance(questions, list):
+        item["questions"] = [
+            {
+                "question": question["question"][:_PEEK_QUESTION_MAX_CHARS],
+                "options": _peek_option_labels(question.get("options")),
+            }
+            for question in questions[:_PEEK_QUESTIONS_MAX]
+            if isinstance(question, dict) and isinstance(question.get("question"), str)
+        ]
+    elif isinstance(preview, str) and preview:
+        item["preview"] = preview[:_PEEK_PREVIEW_MAX_CHARS]
     return item
+
+
+def _peek_option_labels(options: object) -> list[str]:
+    """The labels of a structured question's options, shortened."""
+    if not isinstance(options, list):
+        return []
+    labels = [option.get("label") for option in options if isinstance(option, dict)]
+    texts = [label for label in labels if isinstance(label, str)]
+    return [text[:_PEEK_OPTION_MAX_CHARS] for text in texts[:_PEEK_OPTIONS_MAX]]
 
 
 def identity_for(conversation_id: str, elicitation_id: str) -> dict[str, Any] | None:

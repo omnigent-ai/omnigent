@@ -361,8 +361,6 @@ def test_watcher_run_requires_active_current_ownership(
             if run_state == "repair"
             else {"manager_task_id": None}
             if run_state == "stale"
-            else {"linked_by": "other@example.test"}
-            if provider == "slack"
             else {
                 "account_ref": {
                     "connection_ref": "example",

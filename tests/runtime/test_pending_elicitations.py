@@ -540,6 +540,46 @@ def test_project_for_peek_omits_fields_when_no_properties(params: dict[str, Any]
     assert "fields" not in item
 
 
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        pytest.param(
+            {
+                "content_preview": "the raw tool input",
+                "ask_user_question": {
+                    "questions": [
+                        {"question": "q" * 600, "options": [{"label": "o" * 200}, {"label": 1}]},
+                        {"question": "No options?"},
+                        "malformed",
+                    ]
+                },
+            },
+            {
+                "questions": [
+                    {"question": "q" * 500, "options": ["o" * 120]},
+                    {"question": "No options?", "options": []},
+                ]
+            },
+            id="structured-question",
+        ),
+        pytest.param({"content_preview": "p" * 400}, {"preview": "p" * 300}, id="approval"),
+        pytest.param({"content_preview": ""}, {}, id="empty-preview"),
+    ],
+)
+def test_project_for_peek_says_what_is_asked(
+    params: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    """A question keeps its text and options, and an approval what it would allow, shortened."""
+    item = pending_elicitations.project_for_peek({"elicitation_id": "e1", "params": params})
+
+    assert item == {
+        "type": "pending_elicitation",
+        "elicitation_id": "e1",
+        "prompt": None,
+        **expected,
+    }
+
+
 def test_project_for_peek_tolerates_missing_params() -> None:
     """
     An event with no ``params`` block projects to ``prompt=None`` and
