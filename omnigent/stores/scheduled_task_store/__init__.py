@@ -708,6 +708,19 @@ class ScheduledTaskStore(ABC):
         """Read one run by ID in the current workspace."""
         raise NotImplementedError
 
+    def report_delivered_run(
+        self, run: ScheduledTaskRun, *, code: str, reason: str, now: int
+    ) -> bool:
+        """Change *run*, which succeeded when its prompt was delivered, to failed.
+
+        For an automation's newest run, whose agent then reported why it couldn't do its
+        job. From the third such run in a row the next one waits, as after failed starts.
+
+        :returns: Whether the run was changed; a store without support never does.
+        """
+        del run, code, reason, now
+        return False
+
     @abstractmethod
     def list_runs(
         self,

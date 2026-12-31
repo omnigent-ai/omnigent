@@ -743,6 +743,20 @@ class SessionPullRequestStore:
             self._watermarks.advance(key, checked_at)
         return result
 
+    def current_run_id(self, conversation_id: str) -> str | None:
+        """The scheduled run whose prompt started the session's turn, or ``None``.
+
+        Also ``None`` once a person has written to the session, or when that can't be read.
+        """
+        with self._session("get_session_turn_run") as session:
+            try:
+                document = self._load(session, conversation_id, lock=False)
+            except UnreadablePullRequestsError:
+                return None
+        if document is None:
+            return None
+        return _new_pr_run_id(document, lambda: self._current_run_id(conversation_id))
+
     def _current_run_id(self, conversation_id: str) -> str | None:
         """The scheduled-task run the session's current turn belongs to, if any.
 

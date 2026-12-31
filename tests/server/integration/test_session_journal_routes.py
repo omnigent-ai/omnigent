@@ -926,9 +926,14 @@ async def test_a_workflow_question_marks_its_task_and_returns_the_answer(
 async def test_a_human_turn_after_a_continued_automation_restores_interactive_attribution(
     client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, settled: bool
 ) -> None:
+    from omnigent.server import feature_flags
     from omnigent.server.routes._sessions.helpers import _publish_status
     from tests.server.integration.test_sessions_harness_override import _stub_late_runner_bind
 
+    flags = feature_flags.resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "automation_failure_backoff"}
+    )
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
     conversations = SqlAlchemyConversationStore(db_uri)
     session_id = _session(db_uri)
     tasks = SqlAlchemyScheduledTaskStore(db_uri)
@@ -997,6 +1002,10 @@ async def test_a_human_turn_after_a_continued_automation_restores_interactive_at
     assert (
         conversations.get_conversation(session_id).labels[SCHEDULED_TASK_RUN_LABEL_KEY] == run.id
     )
+    outcome = f"/v1/sessions/{session_id}/scheduled-run-outcome"
+    blocked = {"outcome": "blocked", "reason": "No access"}
+    report = await client.post(outcome, json=blocked, headers=_runner(session_id))
+    assert report.json() == {"recorded": True, "run_id": run.id}
     human = await client.post(
         f"/v1/sessions/{session_id}/events",
         json={
@@ -1009,6 +1018,9 @@ async def test_a_human_turn_after_a_continued_automation_restores_interactive_at
         headers=_headers(ALICE),
     )
     assert human.status_code == 202, human.text
+    # The turn is the person's now, so its agent can't fail the automation's run.
+    report = await client.post(outcome, json=blocked, headers=_runner(session_id))
+    assert report.json() == {"recorded": False, "reason": "no_running_run"}
     followup = await client.post(
         journal,
         json=_write("plan", _ONE_TASK_PLAN, "interactive-plan"),

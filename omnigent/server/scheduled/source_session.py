@@ -21,6 +21,8 @@ from typing import Any
 from omnigent.entities import NON_CONTENT_ITEM_TYPES, Conversation, ScheduledTask
 from omnigent.factory.managed_tasks import WatcherTarget, watcher_target
 from omnigent.factory.slack_trigger import MANAGER_FORWARD_NOTE, MANAGER_SENDER_FACTS_NOTE
+from omnigent.server.feature_flags import automation_failure_backoff_enabled
+from omnigent.server.scheduled.schedule import is_trigger_automation
 from omnigent.stores.conversation_store import (
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
@@ -64,6 +66,13 @@ MANAGER_CHECKPOINT_CLAIM: ContextVar[tuple[WatcherTarget, str] | None] = Context
 MANAGER_RECOVERY: ContextVar[str | None] = ContextVar("manager_recovery", default=None)
 
 
+# Otherwise a check that can't read its source looks like one that found nothing.
+_REPORT_BLOCKED_CHECK = (
+    "If you can't read the service this automation watches, call sys_scheduled_run_report with "
+    'outcome "blocked" and the reason before you reply, if you have that tool.'
+)
+
+
 def run_prompt_text(task: ScheduledTask) -> str:
     """The message a run sends, before the unattended-run note.
 
@@ -76,6 +85,8 @@ def run_prompt_text(task: ScheduledTask) -> str:
     text = task.prompt
     if task.source_session_id is not None:
         text = task.prompt.strip() or SOURCE_RUN_OPENER
+    if is_trigger_automation(task) and automation_failure_backoff_enabled():
+        text = f"{text.rstrip()}\n\n{_REPORT_BLOCKED_CHECK}"
     target = watcher_target(task.prompt)
     if target is None:
         return text

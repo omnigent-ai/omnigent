@@ -45,6 +45,7 @@ from omnigent.automation_permissions import (
 from omnigent.db.account_authority import account_generation, current_account_user
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import (
+    AGENT_REPORTED_ERROR_CODES,
     AGENT_REPORTED_REASON_MAX_CHARS,
     DEFAULT_SCHEDULED_TASK_RETRIES,
     MAX_SCHEDULED_TASK_POLICIES,
@@ -72,7 +73,12 @@ from omnigent.server.agent_session_scope import (
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.bundles import agent_for_user
-from omnigent.server.feature_flags import DeploymentGate, Feature, deployment_gate_enabled
+from omnigent.server.feature_flags import (
+    DeploymentGate,
+    Feature,
+    automation_failure_backoff_enabled,
+    deployment_gate_enabled,
+)
 from omnigent.server.managed_hosts import parse_repo_workspace
 from omnigent.server.proactive_agent import (
     PROACTIVE_AGENT_IDS,
@@ -4528,36 +4534,50 @@ def create_scheduled_tasks_router(
         task = store.get(run.scheduled_task_id)
         return task is not None and task.continues_session
 
+    def _report_delivered_run(
+        conv: Conversation, running: ScheduledTaskRun | None, code: str, reason: str
+    ) -> dict[str, Any]:
+        """Report the run that sent the session's current turn its prompt."""
+        from omnigent.server import session_pull_requests
+
+        nothing = {"recorded": False, "reason": "no_running_run"}
+        run = running
+        if run is None and (last_run_id := conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)):
+            run = store.get_run(last_run_id)
+        if run is None or not _continues_session(run, conv):
+            return nothing
+        if not automation_failure_backoff_enabled():
+            return {"recorded": False, "reason": "continued_session_not_supported"}
+        turns = session_pull_requests.open_store(conversation_store)
+        # Once a person writes to the session, its turn is no longer the run's.
+        if turns is None or turns.current_run_id(conv.id) != run.id:
+            return nothing
+        recorded = store.report_delivered_run(run, code=code, reason=reason, now=int(time.time()))
+        return {"recorded": True, "run_id": run.id} if recorded else nothing
+
     # Called by the runner's sys_scheduled_run_report tool.
     @timers.post("/sessions/{session_id}/scheduled-run-outcome", include_in_schema=False)
     async def report_scheduled_run_outcome(
         request: Request, session_id: str, body: ScheduledRunOutcomeRequest
     ) -> dict[str, Any]:
-        """Record the outcome the session's running scheduled run reports.
+        """Record the outcome the agent of the session's scheduled run reports.
 
-        The run's end then saves it as failed with this reason, so it shows in the Inbox.
-        Reports aren't supported for a run that continues a session: that run ends
-        when its prompt is delivered, before its agent can report.
+        A running run is saved as failed with this reason when its turn ends, so it shows
+        in the Inbox. A run that continues a session ended when its prompt was delivered,
+        so it is changed to failed at once, if ``automation_failure_backoff`` is on.
 
         :returns: ``{"recorded": true, "run_id": ...}``, or ``{"recorded": false,
-            "reason": ...}`` with ``"continued_session_not_supported"`` for such a
-            run, else ``"no_running_run"`` outside a scheduled run.
+            "reason": ...}`` with ``"continued_session_not_supported"`` for a run that
+            continues a session while that feature is off, else ``"no_running_run"``.
         """
         label_keys = (SCHEDULED_TASK_RUN_LABEL_KEY, SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY)
         _, conv = await _timer_session(request, session_id, label_keys=label_keys)
-        unsupported = {"recorded": False, "reason": "continued_session_not_supported"}
         run = await asyncio.to_thread(store.get_running_run_by_conversation, conv.id)
-        if run is None:
-            # The run the session last served may have ended at its prompt's delivery.
-            last_run_id = conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
-            last_run = await asyncio.to_thread(store.get_run, last_run_id) if last_run_id else None
-            if last_run is not None and await asyncio.to_thread(
-                _continues_session, last_run, conv
-            ):
-                return unsupported
-            return {"recorded": False, "reason": "no_running_run"}
-        if await asyncio.to_thread(_continues_session, run, conv):
-            return unsupported
+        if run is None or await asyncio.to_thread(_continues_session, run, conv):
+            code = AGENT_REPORTED_ERROR_CODES[body.outcome]
+            return await asyncio.to_thread(
+                _report_delivered_run, conv, run, code, body.reason.strip()
+            )
         value = encode_agent_reported_outcome(run.id, body.outcome, body.reason.strip())
         await asyncio.to_thread(
             conversation_store.set_labels, conv.id, {SCHEDULED_TASK_OUTCOME_LABEL_KEY: value}

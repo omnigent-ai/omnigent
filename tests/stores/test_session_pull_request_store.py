@@ -522,12 +522,15 @@ def test_a_persons_message_ends_the_runs_pr_attribution_until_another_run(
     C = "https://github.com/example/three/pull/3"
     run, next_run = "a" * 32, "b" * 32
     conversations.update_scheduled_run_label(SESSION, run, action="begin")
+    assert store.current_run_id(SESSION) == run
     store.apply_report(SESSION, [_report(A)])
     # A prompt still being dispatched keeps its run until the run finishes.
     assert not store.end_run_turn(SESSION, run)
     assert store.end_run_turn(SESSION, run, run_finished=True)
+    assert store.current_run_id(SESSION) is None
     store.apply_report(SESSION, [_report(B)])
     conversations.set_labels(SESSION, {SCHEDULED_TASK_RUN_LABEL_KEY: next_run})
+    assert store.current_run_id(SESSION) == next_run
     store.apply_report(SESSION, [_report(C)])
     stored = store.read(SESSION)
     assert stored is not None
