@@ -8524,7 +8524,9 @@ async def test_claude_native_failed_append_keeps_held_entries_when_the_queue_ref
     lost = pending_inputs.record(sid, [{"type": "input_text", "text": "lost in the reconnect"}])
     matched = pending_inputs.record(sid, [{"type": "input_text", "text": "still here?"}])
     filler = [
-        pending_inputs.record(sid, [{"type": "input_text", "text": f"filler {i}"}])
+        pending_inputs.record(
+            sid, [{"type": "input_text", "text": f"filler {i}"}], sender_class="automatic"
+        )
         for i in range(cap - 2)
     ]
     body = SessionEventInput(
@@ -8552,7 +8554,9 @@ async def test_claude_native_failed_append_keeps_held_entries_when_the_queue_ref
         first = asyncio.create_task(persist())
         await asyncio.to_thread(store.first_append_started.wait, 5)
         newer = [
-            pending_inputs.record(sid, [{"type": "input_text", "text": f"new {i}"}])
+            pending_inputs.record(
+                sid, [{"type": "input_text", "text": f"new {i}"}], sender_class="automatic"
+            )
             for i in range(3)
         ]
         store.release_first_append.set()
@@ -8822,7 +8826,10 @@ async def test_claude_native_append_stays_bounded_after_a_rolled_back_overflow()
     assert conv is not None
     cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
     first_wave = [
-        pending_inputs.record(sid, [{"type": "input_text", "text": f"a{i}"}]) for i in range(cap)
+        pending_inputs.record(
+            sid, [{"type": "input_text", "text": f"a{i}"}], sender_class="automatic"
+        )
+        for i in range(cap)
     ]
 
     def mirror(text: str) -> SessionEventInput:
@@ -8842,7 +8849,9 @@ async def test_claude_native_append_stays_bounded_after_a_rolled_back_overflow()
         )
         await asyncio.to_thread(store.first_append_started.wait, 5)
         second_wave = [
-            pending_inputs.record(sid, [{"type": "input_text", "text": f"b{i}"}])
+            pending_inputs.record(
+                sid, [{"type": "input_text", "text": f"b{i}"}], sender_class="automatic"
+            )
             for i in range(cap)
         ]
         store.release_first_append.set()

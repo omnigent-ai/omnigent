@@ -124,6 +124,7 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
+from omnigent.runtime.queue_limits import WaitingInput, WaitingInputs, input_class
 from omnigent.server.feature_flags import bounded_store_reads_enabled
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
@@ -1807,27 +1808,51 @@ def _waiting_input_status_codes(startup_state: str | None) -> list[int]:
 _PENDING_INPUT_TRANSACTION_ROWS = 101
 
 
+def _count_waiting_input_rows(
+    session: Session, conversation_id: str, startup_state: str | None, *, limit: int
+) -> int:
+    count = 0
+    for status in _waiting_input_status_codes(startup_state):
+        count += len(
+            session.scalars(
+                _pending_input_status_query(
+                    conversation_id, status, limit - count
+                ).with_only_columns(SqlConversationItem.id)
+            ).all()
+        )
+        if count == limit:
+            break
+    return count
+
+
 def _count_waiting_inputs(
     session: Session,
     conversation_id: str,
     startup_state: str | None,
     *,
+    decode_data: Callable[[list[str]], list[str]],
     limit: int = MAX_PENDING_INPUTS,
-) -> int:
-    count = 0
+) -> WaitingInputs:
+    rows = []
     for status in _waiting_input_status_codes(startup_state):
-        count += len(
-            list(
-                session.scalars(
-                    _pending_input_status_query(
-                        conversation_id, status, limit - count
-                    ).with_only_columns(SqlConversationItem.id)
+        rows.extend(
+            session.execute(
+                _pending_input_status_query(
+                    conversation_id, status, limit - len(rows)
+                ).with_only_columns(
+                    SqlConversationItem.id,
+                    SqlConversationItem.created_by,
+                    SqlConversationItem.data,
                 )
             )
         )
-        if count == limit:
+        if len(rows) == limit:
             break
-    return count
+    waiting = WaitingInputs()
+    for row, data in zip(rows, decode_data([row.data for row in rows]), strict=True):
+        waiting.add(input_class(json.loads(data)), row.created_by)
+        waiting.stable_ids.add(row.id)
+    return waiting
 
 
 def _pending_input_status_query(conversation_id: str, status: int, limit: int) -> Select:
@@ -6116,7 +6141,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             label = session.get(
                 SqlConversationLabel, (current_workspace_id(), conversation_id, STARTUP_LABEL)
             )
-            waiting = _count_waiting_inputs(
+            waiting = _count_waiting_input_rows(
                 session,
                 conversation_id,
                 label.value if label is not None else None,
@@ -6771,6 +6796,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         delivery_claim: DeliveryClaim | None = None,
         label_change: LabelChange | None = None,
         startup_failure_claim: str | None = None,
+        pending_input_busy: bool = False,
+        pending_native_inputs: tuple[WaitingInput, ...] = (),
+        saved_delivery: bool | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation.
@@ -6783,6 +6811,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             e.g. ``"conv_abc123"``.
         :param items: List of :class:`NewConversationItem` objects
             to persist.
+        :param pending_input_busy: Already-known turn state for queue refusal advice.
+        :param pending_native_inputs: Native admission snapshot captured before offloading.
+        :param saved_delivery: Gate value for this append; None reads the live gate.
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
         """
@@ -6884,10 +6915,10 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         stored_limit = MAX_PENDING_INPUTS
         delivery_enabled = self.saved_message_delivery_enabled
-        count_waiting = (
-            any(item.response_id == PENDING_INPUT_RESPONSE_ID for item in items)
-            and delivery_enabled is not None
-            and delivery_enabled()
+        count_waiting = any(item.response_id == PENDING_INPUT_RESPONSE_ID for item in items) and (
+            saved_delivery
+            if saved_delivery is not None
+            else delivery_enabled is not None and delivery_enabled()
         )
         # Only agent output latches scheduled-run activity or ends a run interruption,
         # so other appends skip these labels; output racing a run's start predates
@@ -7158,25 +7189,42 @@ class SqlAlchemyConversationStore(ConversationStore):
                         .subquery()
                     )
                 )
-                if (stored or 0) + len(new_pending) > stored_limit:
-                    raise OmnigentError(
-                        "Undelivered messages are piling up. Resend them or start a new session.",
-                        code=ErrorCode.CONFLICT,
-                    )
+                saved_waiting = 0
+                checked: set[str] = set()
                 if count_waiting:
                     startup = session.get(
                         SqlConversationLabel, (workspace_id, conversation_id, STARTUP_LABEL)
                     )
                     startup_state = startup.value if startup is not None else None
-                    queued = _count_waiting_inputs(session, conversation_id, startup_state)
-                    new_waiting = sum(
-                        pending_input_is_waiting(status, startup_state)
-                        for status in new_pending.values()
+                    queued = _count_waiting_inputs(
+                        session,
+                        conversation_id,
+                        startup_state,
+                        decode_data=self._decode_item_data_batch,
                     )
-                    if queued + new_waiting > MAX_PENDING_INPUTS:
-                        raise OmnigentError(
-                            "Too many messages waiting for startup", code=ErrorCode.CONFLICT
-                        )
+                    saved_waiting = queued.total
+                    queued.include_entries(pending_native_inputs, excluding=queued.stable_ids)
+                    for item, values, _ in append_rows:
+                        item_id = cast(str, values["id"])
+                        if (
+                            item_id not in new_pending
+                            or item_id in checked
+                            or not pending_input_is_waiting(new_pending[item_id], startup_state)
+                        ):
+                            continue
+                        checked.add(item_id)
+                        sender_class = input_class(item.data.model_dump())
+                        queued.check_room(sender_class, item.created_by, busy=pending_input_busy)
+                        queued.add(sender_class, item.created_by)
+                if (stored or 0) + len(new_pending) > stored_limit:
+                    raise OmnigentError(
+                        "Undelivered messages are piling up. Resend them or start a new session.",
+                        code=ErrorCode.CONFLICT,
+                    )
+                if count_waiting and saved_waiting + len(checked) > MAX_PENDING_INPUTS:
+                    raise OmnigentError(
+                        "Too many messages waiting for startup", code=ErrorCode.CONFLICT
+                    )
 
             has_new_conversation_activity = any(
                 item.type != "resource_event"

@@ -96,6 +96,7 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.content_resolver import _resolve_message_content
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.runtime.queue_limits import InputClass
 from omnigent.server import presence
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
@@ -109,6 +110,7 @@ from omnigent.server._elicitation_registry import (
 from omnigent.server.activity_logging import ActivityLog, activity_log, log_activity
 from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
+    cached_agent_origin,
     require_session_events,
     require_session_scope,
     visible_sessions,
@@ -2291,6 +2293,31 @@ def register_events_routes(
                 if forwarding_cap is not None and not caps_enabled:
                     raise cap_not_preserved()
             body = orchestration_message(source.id, body.data.get("message"), context=context)
+        verified_origin = cached_agent_origin(request) if isinstance(request, Request) else None
+        cap_agent_input = peer_source is not None or (
+            verified_origin is not None
+            and verified_origin.source is not None
+            and not verified_origin.overflow
+            and verified_origin.missing is None
+        )
+        cap_human_input = (
+            isinstance(request, Request)
+            and not cap_agent_input
+            and not _has_runner_created_by_authority(request, conv)
+            and (
+                (body.type == "message" and body.data.get("role", "user") == "user")
+                or body.type == _SLASH_COMMAND_TYPE
+            )
+        )
+        input_sender_class: InputClass
+        if isinstance(request, StartupInputContext):
+            input_sender_class = request.sender_class
+        elif cap_agent_input:
+            input_sender_class = "agent"
+        elif cap_human_input:
+            input_sender_class = "person"
+        else:
+            input_sender_class = "automatic"
         native_shell_authorized = False
         if (
             body.type == "message"
@@ -2774,6 +2801,9 @@ def register_events_routes(
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
                 factory_connection_delivery=connection_delivery,
+                sender_class=input_sender_class,
+                busy=_session_status_cache.get(current.id, current.live_status)
+                in ("running", "waiting"),
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {
@@ -5486,6 +5516,9 @@ def register_events_routes(
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
                 factory_connection_delivery=connection_delivery,
+                sender_class=input_sender_class,
+                busy=_session_status_cache.get(conv.id, conv.live_status)
+                in ("running", "waiting"),
             )
             if noted_forward is not None:
                 from omnigent.factory.session_messaging import note_forward
@@ -5525,6 +5558,7 @@ def register_events_routes(
             created_by=created_by,
             native_shell_authorized=native_shell_authorized,
             user_authored=user_authored,
+            sender_class=input_sender_class,
             runner_router=runner_router,
             native_terminal_ready=native_terminal_ready,
             agent_revision=mcp_selection_revision(_agent.bundle_location, conv.labels)

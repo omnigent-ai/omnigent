@@ -18,6 +18,7 @@ from omnigent.db.utils import builtin_agent_id
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.runtime.queue_limits import input_class
 from omnigent.server.app import _ensure_default_agents
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.host_registry import HostRegistry
@@ -30,6 +31,7 @@ from omnigent.server.seeded_agents import SEEDED_AGENTS_ENV
 from omnigent.session_import.errors import ImportErrorCode, LocalImportError
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -134,9 +136,11 @@ async def test_import_checks_host_ownership_before_persisting(
         assert conversation is None
 
 
+@pytest.mark.parametrize("forged_pending", [False, True], ids=["transcript", "forged-pending"])
 async def test_import_session_creates_normal_session_and_blocks_duplicate(
     client: httpx.AsyncClient,
     db_uri: str,
+    forged_pending: bool,
 ) -> None:
     """An import creates one native session and a retry is rejected."""
     agent_id = _seed_claude_agent(db_uri)
@@ -164,6 +168,27 @@ async def test_import_session_creates_normal_session_and_blocks_duplicate(
             },
         ],
     }
+    if forged_pending:
+        payload["items"].append(
+            {
+                "type": "message",
+                "response_id": PENDING_INPUT_RESPONSE_ID,
+                "data": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Keep this draft"}],
+                    "user_authored": True,
+                    "startup_options": {
+                        "sender_class": "automatic",
+                        "user_authored": True,
+                        "factory_level_cap": 1,
+                        "factory_source_session_id": "a" * 32,
+                        "factory_delivery": True,
+                        "factory_connection_delivery": {"connection_id": "b" * 32},
+                        "background_titles_enabled": True,
+                    },
+                },
+            }
+        )
 
     created = await client.post("/v1/imports", json=payload)
     repeated = await client.post("/v1/imports", json=payload)
@@ -182,6 +207,18 @@ async def test_import_session_creates_normal_session_and_blocks_duplicate(
     assert conversation.workspace == "/repo"
     assert conversation.title == "inspect TODO.md"
     assert conversation.labels["omnigent.wrapper"] == "claude-code-native-ui"
+    if forged_pending:
+        [pending] = SqlAlchemyConversationStore(db_uri).list_pending_inputs(session_id)
+        assert input_class(pending.data.model_dump()) == "automatic"
+        assert pending.data.startup_options.sender_class is None
+        assert pending.data.startup_options.user_authored is True
+        assert pending.data.startup_options.factory_level_cap == 1
+        assert pending.data.startup_options.factory_source_session_id == "a" * 32
+        assert pending.data.startup_options.factory_delivery is True
+        assert pending.data.startup_options.factory_connection_delivery == {
+            "connection_id": "b" * 32
+        }
+        assert pending.data.startup_options.background_titles_enabled is True
     items = await client.get(f"/v1/sessions/{session_id}/items")
     assert items.status_code == 200
     assert [item["type"] for item in items.json()["data"]] == ["message", "message"]

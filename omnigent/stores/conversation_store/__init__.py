@@ -24,6 +24,7 @@ from omnigent.entities import (
     SessionPermission,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runtime.queue_limits import WaitingInput
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
 from omnigent.session_recovery import SessionRecovery
 from omnigent.stores.conversation_store.activity_error import (
@@ -1777,6 +1778,9 @@ class ConversationStore(ABC):
         delivery_claim: DeliveryClaim | None = None,
         label_change: LabelChange | None = None,
         startup_failure_claim: str | None = None,
+        pending_input_busy: bool = False,
+        pending_native_inputs: tuple[WaitingInput, ...] = (),
+        saved_delivery: bool | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation. Assigns a globally unique
@@ -1803,6 +1807,9 @@ class ConversationStore(ABC):
         :param startup_failure_claim: Append a failure note only if this launch
             is still failed under the conversation lock. An empty string identifies
             a claimless launch. Return no items if recovery has superseded it.
+        :param pending_input_busy: Already-known turn state for queue refusal advice.
+        :param pending_native_inputs: Native admission snapshot captured before offloading.
+        :param saved_delivery: Gate value for this append; None reads the live gate.
         :param delivery_claim: Validate this receipt in the input save transaction,
             completing it only when complete is True. A lost claim raises CONFLICT
             without saving anything. None preserves the ordinary append behavior.

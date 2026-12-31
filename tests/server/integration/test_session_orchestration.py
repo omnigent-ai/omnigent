@@ -1019,6 +1019,244 @@ async def _send(client, source, target, message="Please inspect the PR"):
     )
 
 
+@pytest.mark.parametrize("over", [False, True], ids=["cap", "cap-plus-one"])
+@pytest.mark.parametrize(
+    "authority", ["current_run", "bogus_tunnel", "bare_source", "runner", "orchestration"]
+)
+async def test_queue_sender_class_uses_verified_authority(
+    auth_client, auth_app, peers, db_uri, monkeypatch, authority, over
+):
+    from omnigent.entities.conversation import (
+        MessageData,
+        NewConversationItem,
+        StartupInputOptions,
+    )
+    from omnigent.runner.identity import token_bound_runner_id
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.session_journal import open_store
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID, STARTUP_LABEL
+    from tests._helpers.saved_inputs import seed_saved_inputs
+
+    source, target, captured = peers
+    if authority == "orchestration":
+        target = source
+    expected = (
+        "agent"
+        if authority == "orchestration"
+        else "automatic"
+        if authority == "runner"
+        else "person"
+    )
+    store = auth_app.state.startup_inputs.conversations
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {
+            FEATURES_ENV_VAR: "saved_message_delivery,factory"
+            if authority == "orchestration"
+            else "saved_message_delivery,-factory"
+        }
+    )
+    store.set_labels(target["id"], {STARTUP_LABEL: "pending"})
+    monkeypatch.setattr(auth_app.state.startup_inputs, "deliver_pending", AsyncMock())
+    actor = auth_client.headers["X-Forwarded-Email"]
+    classes = ["person"] * (19 + over if expected == "person" else 20)
+    if expected != "person":
+        classes += ["agent"] * (49 + over)
+    seed_saved_inputs(
+        store,
+        target["id"],
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                stable_id=uuid4().hex,
+                created_by=actor,
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "Already waiting"}],
+                    user_authored=True,
+                    startup_options=StartupInputOptions(
+                        sender_class=sender, user_authored=sender == "person"
+                    ),
+                ),
+            )
+            for sender in classes
+        ],
+    )
+    body = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "Keep this draft"}]},
+    }
+    headers = {RUNNER_TUNNEL_TOKEN_HEADER: "", ORCHESTRATION_SOURCE_HEADER: ""}
+    if authority == "current_run":
+        journal = open_store(store)
+        assert journal is not None
+        body["workflow_run_id"] = journal.append(
+            target["id"],
+            "plan",
+            {"name": "Review", "steps": [{"id": "review", "name": "Review"}]},
+            idempotency_key="queue-authority-plan",
+        ).entry.id
+    elif authority == "bogus_tunnel":
+        headers[RUNNER_TUNNEL_TOKEN_HEADER] = "bogus-queue-token"
+    elif authority == "bare_source":
+        headers[ORCHESTRATION_SOURCE_HEADER] = source["id"]
+    elif authority == "runner":
+        token = "queue-runner-authority"
+        assert store.set_runner_id(target["id"], token_bound_runner_id(token))
+        headers[RUNNER_TUNNEL_TOKEN_HEADER] = token
+    else:
+        headers = {
+            RUNNER_TUNNEL_TOKEN_HEADER: auth_client.headers[RUNNER_TUNNEL_TOKEN_HEADER],
+            ORCHESTRATION_SOURCE_HEADER: source["id"],
+        }
+    before = store.list_pending_inputs(target["id"])
+    response = await auth_client.post(
+        f"/v1/sessions/{target['id']}/events", headers=headers, json=body
+    )
+    after = store.list_pending_inputs(target["id"])
+    refused = over and expected != "automatic"
+    assert response.status_code == (409 if refused else 202), response.text
+    if refused:
+        assert after == before
+        assert f"{20 if expected == 'person' else 50} messages from" in response.text
+    else:
+        assert len(after) == len(before) + 1
+        assert after[-1].data.startup_options.sender_class == expected
+        assert after[-1].data.startup_options.user_authored is False
+    assert pending_inputs.snapshot_for(target["id"]) == []
+    assert not captured.get("posts")
+
+
+@pytest.mark.parametrize("authority", ["current_run", "bogus_tunnel", "bare_source"])
+async def test_factory_off_preserves_nonhuman_input_effects(
+    auth_client, auth_app, peers, db_uri, monkeypatch, authority
+):
+    from omnigent.server.session_journal import open_store
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY, STARTUP_LABEL
+
+    source, target, captured = peers
+    store = auth_app.state.startup_inputs.conversations
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "saved_message_delivery,-factory"}
+    )
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("bob")
+    permissions.grant("bob", target["id"], LEVEL_EDIT)
+    store.set_labels(target["id"], {STARTUP_LABEL: "pending"})
+    monkeypatch.setattr(auth_app.state.startup_inputs, "deliver_pending", AsyncMock())
+    body = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "Keep this draft"}]},
+    }
+    headers = {
+        "X-Forwarded-Email": "bob",
+        RUNNER_TUNNEL_TOKEN_HEADER: "",
+        ORCHESTRATION_SOURCE_HEADER: "",
+    }
+    if authority == "current_run":
+        run_id = uuid4().hex
+        store.set_labels(target["id"], {SCHEDULED_TASK_RUN_LABEL_KEY: run_id})
+        journal = open_store(store)
+        assert journal is not None
+        body["workflow_run_id"] = journal.append(
+            target["id"],
+            "plan",
+            {"name": "Review", "steps": [{"id": "review", "name": "Review"}]},
+            idempotency_key="nonhuman-input-plan",
+            scheduled_task_run_id=run_id,
+        ).entry.id
+    else:
+        store.update_conversation(target["id"], archived=True)
+        if authority == "bogus_tunnel":
+            headers[RUNNER_TUNNEL_TOKEN_HEADER] = "bogus-queue-token"
+        else:
+            headers[ORCHESTRATION_SOURCE_HEADER] = source["id"]
+    response = await auth_client.post(
+        f"/v1/sessions/{target['id']}/events", headers=headers, json=body
+    )
+    assert response.status_code == 202, response.text
+    [saved] = store.list_pending_inputs(target["id"])
+    assert saved.data.startup_options.user_authored is False
+    assert saved.data.startup_options.sender_class == "person"
+    if authority == "current_run":
+        assert store.get_conversation(target["id"]).labels[SCHEDULED_TASK_RUN_LABEL_KEY] == run_id
+    else:
+        assert store.get_conversation(target["id"]).archived is True
+    assert not captured.get("posts")
+
+
+@pytest.mark.parametrize("busy", [False, True], ids=["idle", "busy"])
+@pytest.mark.parametrize("workflow_label", [False, True], ids=["plain", "workflow-label"])
+async def test_saved_peer_backlog_refuses_the_fifty_first_message(
+    auth_client, auth_app, peers, db_uri, monkeypatch, busy, workflow_label
+):
+    from omnigent.entities.conversation import NewConversationItem
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes._sessions.common import _session_status_cache
+    from omnigent.server.session_journal import open_store
+    from omnigent.stores.conversation_store import STARTUP_LABEL
+    from tests._helpers.saved_inputs import seed_saved_inputs
+
+    source, target, captured = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "saved_message_delivery"}
+    )
+    store.set_labels(target["id"], {STARTUP_LABEL: "pending"})
+    monkeypatch.setitem(_session_status_cache, target["id"], "running" if busy else "idle")
+    monkeypatch.setattr(auth_app.state.startup_inputs, "deliver_pending", AsyncMock())
+    assert (await _send(auth_client, source, target))["queued"] is True
+    [first] = store.list_pending_inputs(target["id"])
+    assert first.data.startup_options.sender_class == "agent"
+    seed_saved_inputs(
+        store,
+        target["id"],
+        [
+            NewConversationItem(
+                type="message",
+                response_id=first.response_id,
+                status=first.status,
+                data=first.data,
+                created_by=first.created_by,
+                stable_id=uuid4().hex,
+            )
+            for _ in range(49)
+        ],
+    )
+    before = store.list_pending_inputs(target["id"])
+    assert len(before) == 50
+    if workflow_label:
+        journal = open_store(store)
+        assert journal is not None
+        plan = journal.append(
+            target["id"],
+            "plan",
+            {"name": "Queue check", "steps": [{"id": "check", "name": "Check"}]},
+            idempotency_key="queue-check-plan",
+        ).entry
+        response = await auth_client.post(
+            f"/v1/sessions/{target['id']}/events",
+            headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+            json={
+                "type": "session_message",
+                "data": {"message": "Please inspect the PR"},
+                "workflow_run_id": plan.id,
+            },
+        )
+        assert response.status_code == 409, response.text
+        result = {"detail": response.text}
+    else:
+        result = await _send(auth_client, source, target)
+    assert "50 messages from other agents are already waiting." in result["detail"]
+    assert (
+        "Wait, or stop its current turn." if busy else "Wait for it to take them, then send again."
+    ) in result["detail"]
+    assert store.list_pending_inputs(target["id"]) == before
+    assert pending_inputs.snapshot_for(target["id"]) == []
+    assert not captured.get("posts")
+
+
 @pytest.mark.parametrize("policy_denied", [False, True])
 @pytest.mark.parametrize(
     "orchestration_environment",

@@ -19,6 +19,7 @@ import sqlalchemy as sa
 
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.conversation import RUNTIME_MESSAGE_ORIGIN
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.connection_deliveries import (
     CAP_CONNECTION_DELIVERY_NOTICE,
     ConnectionDelivery,
@@ -86,6 +87,61 @@ async def sender_session(
     finally:
         pending_inputs.reset_for_tests()
         app.state.factory.close()
+
+
+@pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
+@pytest.mark.parametrize(
+    "sender_class,cap,role",
+    [("person", 20, "user"), ("agent", 50, "user"), ("person", 20, "assistant")],
+)
+@pytest.mark.parametrize("busy", [False, True], ids=["idle", "busy"])
+async def test_native_send_refuses_before_forwarding_or_saving(
+    sender_session: Any, harness: str, sender_class: str, cap: int, role: str, busy: bool
+) -> None:
+    _, store, conv, runner, sent = sender_session
+    conv.harness_override = harness
+    conv.live_status = "running" if busy else "idle"
+    content = [{"type": "input_text", "text": "Keep this refused send"}]
+    for _ in range(cap):
+        pending_inputs.record(conv.id, content, created_by=ALICE, sender_class=sender_class)
+    before = pending_inputs.snapshot_for(conv.id)
+    with pytest.raises(OmnigentError) as refusal:
+        await _dispatch_session_event_to_runner_impl(
+            conv.id,
+            conv,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": role,
+                    "content": content,
+                    **({"agent": "worker"} if role == "assistant" else {}),
+                },
+            ),
+            store,
+            runner,
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            created_by=ALICE,
+            user_authored=role == "user" and sender_class == "person",
+            sender_class="automatic" if role == "assistant" else sender_class,
+            native_terminal_ready=True,
+            factory=None,
+        )
+    if role == "assistant":
+        assert refusal.value.code == ErrorCode.INVALID_INPUT
+        assert "accept only user message events" in str(refusal.value)
+    else:
+        assert refusal.value.code == ErrorCode.CONFLICT
+        assert (
+            "Wait, or stop its current turn."
+            if busy
+            else "Wait for it to take them, then send again."
+        ) in str(refusal.value)
+    assert pending_inputs.snapshot_for(conv.id) == before
+    assert store.list_items(conv.id).data == []
+    assert store.list_pending_inputs(conv.id) == []
+    assert sent == []
 
 
 @pytest.mark.parametrize("capable", [False, True], ids=["older-runner", "recovery-capable-runner"])

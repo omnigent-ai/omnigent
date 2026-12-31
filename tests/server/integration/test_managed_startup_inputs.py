@@ -23,11 +23,17 @@ from sqlalchemy import event
 from starlette.datastructures import Headers
 
 from omnigent.db.db_models import current_workspace_id
-from omnigent.entities.conversation import ErrorData, MessageData, NewConversationItem
+from omnigent.entities.conversation import (
+    ErrorData,
+    MessageData,
+    NewConversationItem,
+    StartupInputOptions,
+)
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.errors import OmnigentError
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT
 from omnigent.host.frames import HostHelloFrame
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import pending_inputs
@@ -48,6 +54,7 @@ from omnigent.server.startup_inputs import (
     restore_pending_inputs,
     wake_startup_worker,
 )
+from omnigent.session_recovery import RECOVERY_PROMPT, SessionRecovery
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import MAX_PENDING_INPUTS, PENDING_INPUT_RESPONSE_ID
@@ -194,6 +201,103 @@ async def _create(env: _Env, *, name: str = "startup-probe", **options: Any) -> 
     )
     assert response.status_code == 201, response.text
     return response.json()["id"]
+
+
+@pytest.mark.parametrize("sender_class,cap", [("person", 20), ("all_people", 100)])
+async def test_busy_session_refuses_messages_over_sender_cap(
+    teardown_env: _Env, sender_class: str, cap: int
+) -> None:
+    env = teardown_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    agent = await create_test_agent(env.client)
+    session_id = env.conv_store.create_conversation(
+        agent_id=agent["id"],
+        runner_id=new_move_claim(),
+        labels={STARTUP_LABEL: "pending"},
+    ).id
+    env.conv_store.set_session_live_status(session_id, "running")
+    seed_saved_inputs(
+        env.conv_store,
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                stable_id=uuid4().hex,
+                created_by=f"person-{index}@example.com" if sender_class == "all_people" else None,
+                data=MessageData(**_INPUT["data"], user_authored=True),
+            )
+            for index in range(cap)
+        ],
+    )
+    before = env.conv_store.list_pending_inputs(session_id)
+    assert len(before) == cap
+    response = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+    after = env.conv_store.list_pending_inputs(session_id)
+    assert response.status_code == 409 and after == before, (
+        f"{sender_class}: message {cap + 1} returned HTTP {response.status_code}; "
+        f"saved rows {len(before)} -> {len(after)}; response={response.text}"
+    )
+
+
+@pytest.mark.parametrize("recovery_notice", [False, True], ids=["plain", "recovery-notice"])
+async def test_internal_automatic_input_does_not_use_the_peer_cap(
+    teardown_env: _Env, recovery_notice: bool
+) -> None:
+    env = teardown_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery,-factory"}
+    )
+    session_id = env.conv_store.create_conversation(labels={STARTUP_LABEL: "pending"}).id
+    seed_saved_inputs(
+        env.conv_store,
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                stable_id=uuid4().hex,
+                created_by="person@example.com",
+                data=MessageData(
+                    **_INPUT["data"],
+                    user_authored=True,
+                    startup_options=StartupInputOptions(user_authored=False),
+                ),
+            )
+            for _ in range(50)
+        ],
+    )
+    if recovery_notice:
+        state = SessionRecovery(
+            "a" * 32, "runner", 100, phase="dispatching", attempts=1, attempt_id="attempt"
+        )
+        assert env.conv_store.replace_session_recovery(session_id, None, state)
+    event = SessionEventInput(
+        type="message",
+        data={
+            **_INPUT["data"],
+            "content": [
+                {"type": "input_text", "text": RECOVERY_PROMPT if recovery_notice else _TEXT}
+            ],
+        },
+    )
+    saved = await env.app.state.startup_inputs.enqueue(
+        session_id,
+        event,
+        user_id="person@example.com",
+        headers=Headers(),
+        first=False,
+        user_authored=False,
+    )
+    assert (saved.data.user_authored, saved.data.is_meta) == (True, False)
+    assert env.conv_store.get_session_recovery(session_id) is None
+    assert saved.data.startup_options.sender_class == "automatic"
+    assert saved.data.startup_options.user_authored is False
+    assert len(env.conv_store.list_pending_inputs(session_id)) == 51
 
 
 @pytest.mark.parametrize(
@@ -1993,15 +2097,23 @@ async def test_saved_input_waits_while_clear_moves_the_session(
         await runner.aclose()
 
 
-async def test_pending_input_retains_request_options_on_service_restart(startup_env: _Env) -> None:
+@pytest.mark.parametrize("tunnel_token", [False, True], ids=["person", "runner-token"])
+async def test_pending_input_retains_request_options_on_service_restart(
+    startup_env: _Env, tunnel_token: bool
+) -> None:
     env = startup_env
+    if tunnel_token:
+        env.client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = "startup-runner-token"
     event = {**_INPUT, "model_override": "chosen-model", "tools": []}
     session_id = await _create(env, initial_input=event)
     item = _bind(env, session_id)
+    assert item.data.startup_options.user_authored == (not tunnel_token)
+    assert item.data.startup_options.sender_class == "person"
     startup = ManagedStartupInputs(env.conv_store, env.app.state.host_registry)
     dispatched = []
 
     async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
+        assert context.user_authored == (not tunnel_token)
         assert await context.claim(env.conv_store, session_id)
         dispatched.append(event)
         return {"queued": True}

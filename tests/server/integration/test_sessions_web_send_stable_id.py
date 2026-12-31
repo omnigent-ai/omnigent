@@ -149,9 +149,12 @@ async def test_saved_agent_retry_preserves_non_person_provenance(db_uri: str) ->
     )
     assert retried.deduplicated and retried.id == saved.id
     assert not retried.data.startup_options.user_authored
+    assert retried.data.startup_options.sender_class == "agent"
     assert retried.data.startup_options.automatic is None
-    event.data["startup_options"] = {"user_authored": True}
-    assert not _build_new_item(event, "seed").data.startup_options.user_authored
+    event.data["startup_options"] = {"user_authored": True, "sender_class": "automatic"}
+    options = _build_new_item(event, "seed").data.startup_options
+    assert not options.user_authored
+    assert options.sender_class is None
 
 
 def _stub_runner(

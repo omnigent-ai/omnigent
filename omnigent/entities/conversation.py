@@ -349,6 +349,9 @@ class Conversation:
 # ── Conversation item data types ───────────────────────
 
 
+InputClass = Literal["person", "agent", "automatic"]
+
+
 class StartupInputOptions(BaseModel):
     """Request options retained only while a startup input awaits delivery."""
 
@@ -360,6 +363,10 @@ class StartupInputOptions(BaseModel):
     automatic: str | None = None
     #: Server-owned person provenance, excluded from retry identity.
     user_authored: SkipJsonSchema[bool] = False
+    #: Server-owned queue provenance; absent on inputs saved by older servers.
+    sender_class: SkipJsonSchema[InputClass | None] = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     #: Server-only cap retained with a forwarded input, never copied from client options.
     factory_level_cap: SkipJsonSchema[int | None] = None
     factory_source_session_id: SkipJsonSchema[str | None] = None

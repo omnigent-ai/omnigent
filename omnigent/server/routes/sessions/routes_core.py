@@ -1485,6 +1485,7 @@ def register_core_routes(
             headers=request.headers,
             first=first,
             user_authored=user_authored,
+            busy=_session_status_cache.get(session_id) in ("running", "waiting"),
         )
         if not first:
             await startup.deliver_pending(request.app, session_id)

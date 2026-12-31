@@ -9972,6 +9972,30 @@ async def _stop_session_host_runner(
     return True
 
 
+def _without_client_startup_provenance(
+    data: dict[str, Any],
+    *,
+    keys: frozenset[str] = frozenset(
+        {
+            "user_authored",
+            "sender_class",
+            "factory_level_cap",
+            "factory_source_session_id",
+            "factory_delivery",
+            "factory_connection_delivery",
+        }
+    ),
+) -> dict[str, Any]:
+    """Drop server-owned startup provenance from client-supplied item data."""
+    options = data.get("startup_options")
+    if not isinstance(options, dict):
+        return data
+    return {
+        **data,
+        "startup_options": {key: value for key, value in options.items() if key not in keys},
+    }
+
+
 def _build_new_item(
     body: SessionEventInput,
     response_id: str,
@@ -10011,20 +10035,7 @@ def _build_new_item(
     :raises OmnigentError: When ``body.data`` does not satisfy the
         payload schema for ``body.type``.
     """
-    item_data = {"type": body.type, **body.data}
-    if isinstance(item_data.get("startup_options"), dict):
-        item_data["startup_options"] = {
-            key: value
-            for key, value in item_data["startup_options"].items()
-            if key
-            not in {
-                "user_authored",
-                "factory_level_cap",
-                "factory_source_session_id",
-                "factory_delivery",
-                "factory_connection_delivery",
-            }
-        }
+    item_data = _without_client_startup_provenance({"type": body.type, **body.data})
 
     if body.type == "terminal_command":
         # Direct events do not drain a web submission, regardless of producer claims.
@@ -10099,6 +10110,7 @@ def _stable_id_reuse_is_exact_retry(
     for payload in (persisted_payload, request_payload):
         if isinstance(options := payload.get("startup_options"), dict):
             options.pop("user_authored", None)
+            options.pop("sender_class", None)
     # A server stamps the runtime origin and an older or newer one may not, so a
     # retry must not read as a different body over that stamp alone.
     if {persisted_payload.get("origin"), request_payload.get("origin")} <= {

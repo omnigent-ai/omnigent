@@ -23,6 +23,8 @@ uses for transient recovery state (:mod:`pending_elicitations`,
   message (via :func:`resolve_matching_text`, falling back to
   :func:`resolve_oldest`), so the now-committed item doesn't
   double-render alongside a stale pending entry.
+* bounded by sender caps for active person and agent inputs; automatic and
+  inactive entries are evictable above the unheld-entry ceiling.
 
 Unlike :mod:`pending_elicitations` / :mod:`inflight_text`, this index
 is NOT populated through the :func:`session_stream.publish` chokepoint:
@@ -77,16 +79,14 @@ Limitations (identical to :mod:`pending_elicitations`):
   subscribers live on one process), so this rides the same affinity.
 * Ordinary native entries do not survive a server restart. Durable startup
   entries are restored from conversation items when a transcript arrives.
-* At most :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries per
-  conversation; :func:`record` evicts the oldest unheld entries beyond that
-  and never the entry it just recorded. Entries a persist in progress has
-  drained with ``hold=True`` keep their slot until :func:`release` (it
-  landed) or :func:`restore` (it did not) settles them, so a queue that
-  refills during the persist can never discard the entries a failed append
-  has to put back; they are a transient overlay of at most one drain, so
-  the queue never exceeds twice the cap. A drain reports at most a cap's
-  worth of skipped entries, so the persist site's append stays bounded
-  even right after a rolled-back drain left the queue over the cap.
+* Sender caps refuse excess person and agent messages before recording them.
+  Admitted entries can reach 100 from people and 50 from agents, plus entries
+  held by an in-flight persist or restored after its rollback.
+  Above :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries, automatic and
+  inactive entries (interrupted, retired, or expired correlation records) may
+  be evicted; active admitted messages and entries held by a persist keep their
+  slots. A drain still reports at most that many skipped entries, keeping its
+  append bounded after a rolled-back drain.
 * An image-only message has no text to match, so it drains by position;
   behind a stale head
   entry its image can land on the wrong message. This is the positional
@@ -101,8 +101,8 @@ later message follows: stale entries are evicted lazily on the next
 same conversation.
 
 Forwarded shell commands can wait behind a native turn longer than the TTL.
-Their identities remain matchable under the queue cap, but their active pending
-lease still expires. Failure, rejection, or cancellation retires its shell input.
+Their identities remain matchable under the eviction ceiling after their active
+pending lease expires. Failure, rejection, or cancellation retires its shell input.
 """
 
 from __future__ import annotations
@@ -123,17 +123,14 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities.conversation import message_label
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 from omnigent.native.input_diagnostics import input_attributes, log_input_event
+from omnigent.runtime.queue_limits import InputClass, WaitingInput, WaitingInputs
 
 # Active pending work expires after ten minutes. Forwarded shell correlation
 # survives that lease under the per-conversation cap for delayed mirrors.
 _TTL_S: float = 600.0
 
-# Hard cap on unheld queued entries per conversation, enforced by
-# :func:`record`: the oldest unheld entries are evicted when a new one would
-# exceed it (never the new one itself). Bounds the snapshot replay and the
-# persist site's append (each skipped entry becomes two rows). Far above any
-# real queue: nobody sends this many messages within the TTL with none echoed
-# back.
+# Eviction ceiling for automatic/inactive entries, and the drain's batch
+# bound. Admitted person and agent inputs keep their slots under sender caps.
 _MAX_ENTRIES_PER_CONVERSATION = 64
 
 # One attachment reference line a native executor prepends to a pasted message
@@ -269,6 +266,7 @@ class DrainedInput:
     predecessor_gap_ms: int | None = None
     queued_behind: int = 0
     state_at_submit: str | None = None
+    sender_class: InputClass = "person"
 
 
 @dataclass
@@ -361,6 +359,7 @@ class _Entry:
     predecessor_gap_ms: int | None = None
     queued_behind: int = 0
     state_at_submit: str | None = None
+    sender_class: InputClass = "person"
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -463,6 +462,9 @@ def record(
     background_titles_enabled: bool = True,
     origin: str | None = None,
     state_at_submit: str | None = None,
+    sender_class: InputClass = "person",
+    busy: bool = False,
+    check_limits: bool = True,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -494,12 +496,14 @@ def record(
         The gap and queue depth describe when this process recorded the entry, so
         an input rebuilt after a restart reports its rebuild time, and the history
         is process-local.
+    :param sender_class: Server-owned provenance for the admission caps.
+    :param busy: Already-known turn state, used only for refusal advice.
+    :param check_limits: False only when restoring or delivering an input
+        that was already admitted to the saved queue.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
-    Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries the oldest
-    unheld one is evicted (never this new one), so the queue (and everything
-    sized by it) stays bounded without touching entries a persist in progress
-    must be able to put back.
+    Automatic and inactive entries retain the legacy eviction ceiling;
+    admitted active person and agent messages keep their slots.
     """
     with _lock:
         _evict_stale_locked(conversation_id, _now())
@@ -510,6 +514,10 @@ def record(
             for existing in _pending.get(conversation_id, {}).values():
                 if existing.stable_id == stable_id:
                     return existing.pending_id
+        origin = message_label(origin)
+        if check_limits:
+            waiting = _count_waiting_locked(conversation_id, _now())
+            waiting.check_room(sender_class, created_by, busy=busy)
         pending_id = make_pending_id(conversation_id, stable_id)
         recorded_ms = int(time.time() * 1000)
         previous_ms = _last_recorded_ms.get(conversation_id)
@@ -519,7 +527,7 @@ def record(
             content=copy.deepcopy(content),
             created_by=created_by,
             # The mirror copies this onto the stored message past its validator.
-            origin=message_label(origin),
+            origin=origin,
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
             input_enqueued_at_ms=recorded_ms,
@@ -533,6 +541,7 @@ def record(
                 if not queued.interrupted
             ),
             state_at_submit=state_at_submit,
+            sender_class=sender_class,
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
@@ -540,17 +549,33 @@ def record(
     return pending_id
 
 
+def _waiting_entries_locked(conversation_id: str, now: float) -> Iterable[WaitingInput]:
+    for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now):
+        if not entry.interrupted:
+            yield WaitingInput(entry.sender_class, entry.created_by, entry.stable_id)
+
+
+def _count_waiting_locked(conversation_id: str, now: float) -> WaitingInputs:
+    waiting = WaitingInputs()
+    waiting.include_entries(_waiting_entries_locked(conversation_id, now))
+    return waiting
+
+
+def snapshot_waiting(conversation_id: str) -> tuple[WaitingInput, ...]:
+    """Capture admission metadata on the loop before offloading a saved-input write."""
+    with _lock:
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
+        return tuple(_waiting_entries_locked(conversation_id, now))
+
+
 def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> None:
     """
-    Drop the oldest unheld entries until at most the cap remain unheld.
+    Drop old automatic or inactive entries above the eviction ceiling.
 
     Caller must hold :data:`_lock`. Insertion order is age order, so the first
-    unheld keys go first and the entry just recorded (the newest) is never the
-    victim, even when every other entry is held. Held entries belong to a
-    persist in progress and keep their slot: discarding one would break the
-    rollback that puts it back. They are a transient overlay of at most one
-    persist's drain, so the queue never exceeds twice the cap. Each drop is
-    counted for the session.
+    eligible keys go first; the new entry and entries held by a persist keep
+    their slots. Admitted person and agent inputs are bounded by sender caps.
 
     :param entries: One conversation's ``{pending_id: entry}`` map.
     :param conversation_id: The conversation the entries belong to.
@@ -559,9 +584,21 @@ def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> None:
     excess = len(unheld) - _MAX_ENTRIES_PER_CONVERSATION
     if excess <= 0:
         return
-    for pending_id in unheld[:excess]:
+    active = {
+        pending_id
+        for pending_id, entry in _active_entries(entries, _now())
+        if not entry.interrupted
+    }
+    # Active person and agent messages keep their slots. Never evict the new entry.
+    candidates = [
+        pending_id
+        for pending_id in unheld[:-1]
+        if entries[pending_id].sender_class == "automatic" or pending_id not in active
+    ][:excess]
+    for pending_id in candidates:
         entries.pop(pending_id, None)
-    _cap_drops[conversation_id] = _cap_drops.get(conversation_id, 0) + excess
+    if candidates:
+        _cap_drops[conversation_id] = _cap_drops.get(conversation_id, 0) + len(candidates)
 
 
 def dropped_count(conversation_id: str) -> int:
@@ -1062,8 +1099,9 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
     simply unheld in place, keeping its slot and order. One that is gone
     (drained without ``hold``, or evicted by the TTL meanwhile) returns to
     the FRONT, since it was the oldest when drained. Compensation never
-    evicts: a queue that refilled meanwhile may exceed the cap by the
-    restored entries until the next :func:`record` trims unheld ones.
+    evicts: restored person and agent entries keep their places, and new sends
+    wait until the queue falls below the sender caps. The next :func:`record`
+    may trim automatic or interrupted entries above the eviction ceiling.
     A reconstructed entry keeps its uncertainty so a later mirror cannot
     declare a possibly recorded message undelivered.
 
@@ -1099,6 +1137,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         predecessor_gap_ms=drained.predecessor_gap_ms,
         queued_behind=drained.queued_behind,
         state_at_submit=drained.state_at_submit,
+        sender_class=drained.sender_class,
     )
     with _lock:
         entries = _pending.get(conversation_id, {})
@@ -1406,6 +1445,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         predecessor_gap_ms=entry.predecessor_gap_ms,
         queued_behind=entry.queued_behind,
         state_at_submit=entry.state_at_submit,
+        sender_class=entry.sender_class,
     )
 
 
