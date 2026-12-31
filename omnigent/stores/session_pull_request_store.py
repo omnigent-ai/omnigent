@@ -44,7 +44,10 @@ from omnigent.db.utils import (
     release_shared_read_session,
     run_write_transaction,
 )
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p2_enabled,
+)
 from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
@@ -586,9 +589,33 @@ class SessionPullRequestStore:
         """
         if not conversation_ids:
             return {}
-        stmt = self._rows(list(dict.fromkeys(conversation_ids)))
-        with self._session("list_many_session_pull_requests") as session:
-            rows = session.execute(stmt).all()
+        if bounded_store_reads_p2_enabled():
+            canonical_ids: set[str] = set()
+            passthrough_ids: list[str] = []
+            for cid in dict.fromkeys(conversation_ids):
+                parsed = parse_uuid(cid)
+                if parsed is not None:
+                    canonical_ids.add(parsed)
+                else:
+                    passthrough_ids.append(cid)
+            query_ids = sorted(canonical_ids) + passthrough_ids
+            chunk_size = _pr_summaries_chunk_size(self._engine.dialect.name)
+            multi_chunk = len(query_ids) > chunk_size
+            if multi_chunk:
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_chunk else self._session
+            rows = []
+            for start in range(0, len(query_ids), chunk_size):
+                chunk = query_ids[start : start + chunk_size]
+                stmt = self._rows(chunk).with_hint(
+                    SqlConversationMetadata, "FORCE INDEX (PRIMARY)", dialect_name="mysql"
+                )
+                with session_maker("list_many_session_pull_requests") as session:
+                    rows.extend(session.execute(stmt).all())
+        else:
+            stmt = self._rows(list(dict.fromkeys(conversation_ids)))
+            with self._session("list_many_session_pull_requests") as session:
+                rows = list(session.execute(stmt).all())
         result: dict[str, SessionPullRequests] = {}
         for row in rows:
             try:

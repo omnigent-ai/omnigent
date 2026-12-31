@@ -751,3 +751,323 @@ def test_bounded_summaries_chunks_pk_lookups_and_isolates_transactions(
             else:
                 db_utils._engine_cache[finite_uri] = prev_engine
             finite_engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("count", "chunks"),
+    [(0, []), (1, [1]), (199, [199]), (200, [200]), (201, [200, 1]), (450, [200, 200, 50])],
+)
+def test_read_many_p2_chunk_boundaries_and_sql_budget(
+    store: SessionPullRequestStore, count: int, chunks: list[int]
+) -> None:
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.session_pull_request_store import (
+        SessionPullRequests,
+        _Document,
+        _encode,
+        _new_entry,
+    )
+    from tests._helpers.import_host_harness import serving_features
+    from tests._helpers.statements import recorded_statements
+
+    ids = [f"{index + 1:032x}" for index in range(count)]
+    expected = {}
+    rows = []
+    for index, cid in enumerate(ids):
+        entries = [
+            _new_entry(_report(f"https://github.com/example/repo/pull/{2 * index + offset + 1}"))
+            for offset in range((index + 2) % 3)
+        ]
+        synced = index % 2 == 0
+        expected[cid] = SessionPullRequests(entries=entries, synced=synced)
+        doc = _Document(prs=tuple(entries), synced_at=100.0 if synced else None)
+        rows.append({"id": cid, "pull_requests": _encode(doc) if entries or synced else None})
+    if rows:
+        with store._engine.begin() as conn:
+            conn.execute(sa.insert(SqlConversationMetadata), rows)
+
+    bound_ids: list[list[str]] = []
+
+    def capture(_conn: Any, _cursor: Any, sql: str, params: Any, *_args: Any) -> None:
+        if "FROM omnigent_conversation_metadata" in sql:
+            assert "omnigent_conversation_metadata.id IN (" in sql
+            values = list(params.values()) if isinstance(params, dict) else params
+            assert current_workspace_id() in values
+            bound_ids.append(
+                [bytes(value).hex() for value in values if not isinstance(value, int)]
+            )
+
+    requested = ids[::-1]
+    with serving_features(set()) as active:
+        with recorded_statements(engines=[sa.Engine], own_work_only=True) as off_sql:
+            legacy = store.read_many(requested)
+        assert legacy == expected
+        assert all("FORCE INDEX" not in sql.upper() for sql in off_sql)
+        # Managed SQLite sessions also issue connection setup PRAGMAs.
+        reads = [sql for sql in off_sql if not sql.lstrip().upper().startswith("PRAGMA")]
+        assert len(reads) == int(bool(ids))
+        if ids:
+            assert reads[0].lstrip().upper().startswith("SELECT")
+            assert "FROM omnigent_conversation_metadata" in reads[0]
+
+        active.add(Feature.BOUNDED_STORE_READS_P2)
+        sa.event.listen(store._engine, "before_cursor_execute", capture)
+        try:
+            with recorded_statements(engines=[sa.Engine], own_work_only=True) as on_sql:
+                assert store.read_many(requested) == legacy
+        finally:
+            sa.event.remove(store._engine, "before_cursor_execute", capture)
+    if not ids:
+        assert off_sql == on_sql == []
+    assert [len(batch) for batch in bound_ids] == chunks
+    assert [cid for batch in bound_ids for cid in batch] == ids
+
+
+def test_read_many_p2_aliases_and_workspace_isolation(store: SessionPullRequestStore) -> None:
+    from uuid import UUID
+
+    from omnigent.db.db_models import (
+        SqlConversationMetadata,
+        current_workspace_id,
+        workspace_scope,
+    )
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests._helpers.statements import recorded_statements
+
+    workspace = current_workspace_id()
+    with store._engine.begin() as conn:
+        conn.execute(
+            sa.insert(SqlConversationMetadata),
+            [{"workspace_id": workspace + 1, "id": cid} for cid in (SESSION, MISSING)],
+        )
+    store.apply_report(SESSION, [_report(A)], complete=True)
+    with workspace_scope(workspace + 1):
+        store.apply_report(SESSION, [_report(B)])
+
+    # Exactly 200 distinct keys. Alternate spellings straddle the raw input boundary.
+    unknown = [f"{index:032x}" for index in range(197)]
+    ids = [
+        SESSION.upper(),
+        str(UUID(OTHER)).upper(),
+        *unknown,
+        MISSING,
+        SESSION,
+        f"conv_{SESSION}",
+        str(UUID(SESSION)),
+        SESSION.upper(),
+    ]
+    with serving_features(set()) as active:
+        for ws, second, url in [(workspace, OTHER, A), (workspace + 1, MISSING, B)]:
+            with workspace_scope(ws):
+                active.discard(Feature.BOUNDED_STORE_READS_P2)
+                legacy = store.read_many(ids)
+                assert set(legacy) == {SESSION, second}
+                assert [entry.url for entry in legacy[SESSION].entries] == [url]
+                assert legacy[second].entries == []
+                active.add(Feature.BOUNDED_STORE_READS_P2)
+                with recorded_statements(engines=[store._engine]) as statements:
+                    assert store.read_many(ids) == legacy
+                selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+                assert len(selects) == 1
+
+
+def test_read_many_p2_malformed_ids_and_strict_decoding(store: SessionPullRequestStore) -> None:
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.session_pull_request_store import SessionPullRequests
+    from omnigent.util.uuid import InvalidUuidError
+    from tests._helpers.import_host_harness import serving_features
+    from tests._helpers.statements import recorded_statements
+
+    store.apply_report(SESSION, [_report(A)])
+    with store._engine.begin() as conn:
+        conn.execute(
+            sa.update(SqlConversationMetadata)
+            .where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == OTHER,
+            )
+            .values(pull_requests='{"prs": "unreadable"}')
+        )
+    # Short binary values accepted by bytes.fromhex must remain misses, not UUIDs.
+    whitespace = [" " * 32, " " * 30 + "ab"]
+    first_chunk = [f"{index:032x}" for index in range(199)] + [SESSION]
+    expected = {SESSION: store.read(SESSION), OTHER: SessionPullRequests(entries=[], synced=False)}
+    with serving_features(set()) as active:
+        for enabled in (False, True):
+            if enabled:
+                active.add(Feature.BOUNDED_STORE_READS_P2)
+            with recorded_statements(engines=[store._engine]) as statements:
+                assert store.read_many(whitespace) == {}
+            assert any("omnigent_conversation_metadata.id IN (" in sql for sql in statements)
+            assert store.read_many([*first_chunk, OTHER, *whitespace]) == expected
+            with pytest.raises(UnreadablePullRequestsError):
+                store.read_many([*first_chunk, OTHER], strict=True)
+            for ids in (["not-a-uuid"], [*first_chunk, "not-a-uuid"]):
+                with pytest.raises(sa.exc.StatementError) as error:
+                    store.read_many(ids)
+                assert isinstance(error.value.orig, InvalidUuidError)
+
+
+def test_read_many_p2_releases_warmed_single_connection_pool(
+    db_uri: str, store: SessionPullRequestStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db import utils as db_utils
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    store.apply_report(SESSION, [_report(A)])
+    store.apply_report(OTHER, [_report(B)])
+    ids = [SESSION, *(f"5{index:031x}" for index in range(399)), OTHER]
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setitem(db_utils._engine_cache, db_utils.normalize_database_url(db_uri), engine)
+            reader = SessionPullRequestStore(db_uri)
+        assert reader._engine is engine
+        events: list[str] = []
+        sa.event.listen(engine, "checkout", lambda *_: events.append("checkout"))
+        sa.event.listen(engine, "checkin", lambda *_: events.append("checkin"))
+        with serving_features(set()) as active, shared_read_scope():
+            assert reader.read(SESSION) is not None
+            legacy = reader.read_many(ids)
+            assert set(legacy) == {SESSION, OTHER}
+            assert events == ["checkout"]
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            assert reader.read_many(ids) == legacy
+            assert events == ["checkout", "checkin"] * 4
+            assert reader.read(OTHER) == legacy[OTHER]
+        assert events == ["checkout", "checkin"] * 5
+    finally:
+        engine.dispose()
+
+
+def test_read_many_p2_mysql_hint_and_sqlite_primary_key_plan(
+    store: SessionPullRequestStore,
+) -> None:
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    queries: list[tuple[str, Any, str]] = []
+
+    def capture(_conn: Any, _cur: Any, sql: str, params: Any, context: Any, _many: bool) -> None:
+        if "FROM omnigent_conversation_metadata" in sql:
+            mysql_sql = str(context.compiled.statement.compile(dialect=mysql.dialect()))
+            queries.append((sql, params, mysql_sql))
+
+    ids = [SESSION, *(f"{index:032x}" for index in range(200))]
+    sa.event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        with serving_features(set()) as active:
+            legacy = store.read_many(ids)
+            assert len(queries) == 1
+            assert "FORCE INDEX" not in queries.pop()[2]
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            assert store.read_many(ids) == legacy
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", capture)
+
+    assert len(queries) == 2
+    with store._engine.connect() as conn:
+        for sql, params, mysql_sql in queries:
+            assert "FROM omnigent_conversation_metadata FORCE INDEX (PRIMARY)" in mysql_sql
+            if conn.dialect.name == "sqlite":
+                assert "FORCE INDEX" not in sql
+                plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).scalars(-1).all()
+                assert len(plan) == 1
+                assert "SEARCH omnigent_conversation_metadata USING INDEX" in plan[0]
+                assert "sqlite_autoindex_omnigent_conversation_metadata_" in plan[0]
+                assert "(workspace_id=? AND id=?)" in plan[0]
+
+
+def test_read_many_p2_d1_raw_bind_budget(
+    store: SessionPullRequestStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from base64 import b64encode
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.session_pull_request_store import _Document, _encode, _new_entry
+    from tests._helpers.import_host_harness import serving_features
+
+    ids = [f"{index + 1:032x}" for index in range(105)]
+    documents = {
+        ids[98]: _encode(_Document(prs=(_new_entry(_report(A)),))),
+        ids[99]: _encode(_Document(prs=(_new_entry(_report(B)),), synced_at=100.0)),
+    }
+    with store._engine.begin() as conn:
+        conn.execute(
+            sa.insert(SqlConversationMetadata),
+            [{"id": cid, "pull_requests": documents.get(cid)} for cid in ids],
+        )
+    with serving_features(set()):
+        legacy = store.read_many(ids)
+    assert set(legacy) == set(ids)
+
+    # Use the unbounded baseline above so even the first D1 request respects the bind cap.
+    base_url = "http://d1.test/db"
+    monkeypatch.setenv("CF_D1_BASE_URL", base_url)
+    uri = "cloudflare_d1://acct:token@db"
+    workspace = current_workspace_id()
+    batches: list[list[Any]] = []
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        backing.execute(
+            "CREATE TABLE omnigent_conversation_metadata "
+            "(workspace_id INTEGER, id TEXT, pull_requests TEXT, PRIMARY KEY (workspace_id, id))"
+        )
+        # The D1 dialect sends binary UUIDs and compressed PR documents as base64 text.
+        rows = []
+        for cid in ids:
+            doc = compression.encode(documents.get(cid))
+            rows.append(
+                (
+                    workspace,
+                    b64encode(bytes.fromhex(cid)).decode("ascii"),
+                    b64encode(doc).decode("ascii") if doc is not None else None,
+                )
+            )
+        backing.executemany("INSERT INTO omnigent_conversation_metadata VALUES (?, ?, ?)", rows)
+
+        def raw(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            params = body.get("params", [])
+            assert len(params) <= 100
+            batches.append(params)
+            cursor = backing.execute(body["sql"], params)
+            results = {
+                "columns": [col[0] for col in cursor.description],
+                "rows": cursor.fetchall(),
+            }
+            return httpx.Response(
+                200, json={"success": True, "result": [{"success": True, "results": results}]}
+            )
+
+        router.post(f"{base_url}/raw").mock(side_effect=raw)
+        engine = sa.create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            with monkeypatch.context() as patch:
+                patch.setitem(db_utils._engine_cache, uri, engine)
+                reader = SessionPullRequestStore(uri)
+            with serving_features({Feature.BOUNDED_STORE_READS_P2}):
+                assert reader.read_many(ids) == legacy
+        finally:
+            engine.dispose()
+    assert [len(params) for params in batches] == [100, 7]
+    assert all(params[0] == workspace for params in batches)
+    assert [len(params[1:]) for params in batches] == [99, 6]
