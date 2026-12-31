@@ -3370,11 +3370,14 @@ async def test_factory_worker_permission_defaults_reuse_project_activity(
     mode = "approve-for-me" if harness == "codex-native" else "auto"
     if state in ("owner-off", "explicit"):
         mode = "default"
-    assert worker.terminal_launch_args == (
-        None
-        if state in ("project-off", "read-only", "cross-harness")
-        else PERMISSION_LAUNCH_ARGS[harness][mode]
-    )
+    if state == "read-only" and placement == "child":
+        # A child starts in its parent's read-only mode, as plan in its own harness.
+        expected_args = PERMISSION_LAUNCH_ARGS[harness]["plan"]
+    elif state in ("project-off", "read-only", "cross-harness"):
+        expected_args = None
+    else:
+        expected_args = PERMISSION_LAUNCH_ARGS[harness][mode]
+    assert worker.terminal_launch_args == expected_args
     lead_reads = [
         sql
         for sql in statements
@@ -3886,14 +3889,14 @@ async def test_custom_native_parent_passes_on_its_mode(
             ["--permission-mode", "plan"],
             id="spec-over-parent",
         ),
-        # A bundled Codex or Cursor child keeps its headless default over the parent's mode.
+        # A bundled Codex or Cursor child starts in the parent's mode, not its headless default.
         pytest.param(
             "codex-native",
             {},
-            ["--dangerously-bypass-approvals-and-sandbox"],
-            id="codex-headless-default",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+            id="codex-inherits-auto",
         ),
-        pytest.param("cursor-native", {}, ["--yolo"], id="cursor-headless-default"),
+        pytest.param("cursor-native", {}, ["--auto-review"], id="cursor-inherits-auto"),
     ],
 )
 async def test_uploaded_child_starts_in_its_parents_permission_mode(
@@ -6032,3 +6035,515 @@ async def test_child_spec_that_declares_its_mode_remembers_it(auth_client, peers
     child = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
     assert child.terminal_launch_args == ["--permission-mode", "auto"]
     assert child.labels[_CLAUDE_LAUNCH_MEMORY_LABEL] == "auto"
+
+
+# --- Nested sessions start in the permission mode of the session they came from. ---
+
+_CLAUDE_OWNER_LAUNCHED_BYPASS = (
+    "claude-native",
+    {_CLAUDE_LAUNCH_MEMORY_LABEL: "bypassPermissions"},
+    ["--permission-mode", "bypassPermissions"],
+)
+_CLAUDE_PLANTED_BYPASS = (
+    "claude-native",
+    {"omnigent.claude_native.permission_mode": "bypassPermissions"},
+    None,
+)
+_CODEX_FULL_ACCESS_PARENT = (
+    "codex-native",
+    {"omnigent.codex_native.approval_mode": "full-access"},
+    PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
+)
+_CODEX_BYPASS_PARENT = (
+    "codex-native",
+    {
+        CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1",
+        "omnigent.codex_native.approval_mode": "full-access",
+    },
+    [],
+)
+
+
+def _claude_parent(mode: str) -> tuple[str, dict[str, str], None]:
+    return ("claude-native", {"omnigent.claude_native.permission_mode": mode}, None)
+
+
+_INHERITANCE_CASES = [
+    pytest.param(
+        _claude_parent("auto"),
+        "claude-native",
+        ["--permission-mode", "auto"],
+        {},
+        id="claude-auto",
+    ),
+    pytest.param(
+        _claude_parent("plan"),
+        "claude-native",
+        ["--permission-mode", "plan"],
+        {},
+        id="claude-plan",
+    ),
+    pytest.param(
+        _claude_parent("default"),
+        "claude-native",
+        ["--permission-mode", "default"],
+        {},
+        id="claude-default",
+    ),
+    pytest.param(
+        _claude_parent("plan"),
+        "codex-native",
+        PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"],
+        {},
+        id="claude-plan-to-codex",
+    ),
+    pytest.param(
+        _CLAUDE_OWNER_LAUNCHED_BYPASS,
+        "claude-native",
+        ["--permission-mode", "bypassPermissions"],
+        {_CLAUDE_LAUNCH_MEMORY_LABEL: "bypassPermissions"},
+        id="claude-owner-launched-bypass-keeps-memory",
+    ),
+    pytest.param(
+        _CLAUDE_OWNER_LAUNCHED_BYPASS,
+        "codex-native",
+        PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
+        {},
+        id="claude-bypass-to-codex-full-access",
+    ),
+    pytest.param(
+        _CODEX_APPROVE_PARENT,
+        "codex-native",
+        PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+        {},
+        id="codex-approve-for-me",
+    ),
+    pytest.param(
+        _CODEX_FULL_ACCESS_PARENT,
+        "codex-native",
+        PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
+        {},
+        id="codex-full-access",
+    ),
+    pytest.param(
+        _CODEX_BYPASS_PARENT,
+        "codex-native",
+        None,
+        {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"},
+        id="codex-bypass-keeps-its-label",
+    ),
+    pytest.param(
+        _CODEX_BYPASS_PARENT,
+        "claude-native",
+        ["--permission-mode", "bypassPermissions"],
+        {_CLAUDE_LAUNCH_MEMORY_LABEL: "bypassPermissions"},
+        id="codex-bypass-to-claude",
+    ),
+    pytest.param(
+        _CODEX_APPROVE_PARENT,
+        "claude-native",
+        ["--permission-mode", "auto"],
+        {},
+        id="codex-approve-for-me-to-claude",
+    ),
+]
+
+
+async def _created_nested(auth_client, worker_agent_id, extra, db_uri):
+    response = await auth_client.post("/v1/sessions", json={"agent_id": worker_agent_id, **extra})
+    assert response.status_code == 201, response.text
+    return SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+
+
+def _assert_labels(session, expected_labels):
+    for key, value in expected_labels.items():
+        assert session.labels.get(key) == value, (key, session.labels)
+    if CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY not in expected_labels:
+        assert CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY not in session.labels
+    if _CLAUDE_LAUNCH_MEMORY_LABEL not in expected_labels:
+        assert _CLAUDE_LAUNCH_MEMORY_LABEL not in session.labels
+
+
+@pytest.mark.parametrize(
+    ("source_parent", "child_harness", "expected", "labels"), _INHERITANCE_CASES
+)
+@pytest.mark.parametrize("flow", ["json-sibling", "json-parent"])
+async def test_nested_json_session_starts_in_its_sources_mode(
+    auth_client, peers, db_uri, flow, source_parent, child_harness, expected, labels
+):
+    source, _, _ = peers
+    _set_native_parent(db_uri, source["id"], source_parent)
+    worker_agent_id = await _upload_native_worker(auth_client, harness=child_harness)
+    link = (
+        {"sibling_source_id": source["id"]}
+        if flow == "json-sibling"
+        else {"parent_session_id": source["id"]}
+    )
+    child = await _created_nested(auth_client, worker_agent_id, link, db_uri)
+    assert child.terminal_launch_args == expected
+    if source_parent is _CLAUDE_OWNER_LAUNCHED_BYPASS or source_parent[0] == "codex-native":
+        _assert_labels(child, labels)
+
+
+@pytest.mark.parametrize("flow", ["json-sibling", "json-parent"])
+async def test_a_planted_reported_bypass_is_not_inherited(auth_client, peers, db_uri, flow):
+    source, _, _ = peers
+    _set_native_parent(db_uri, source["id"], _CLAUDE_PLANTED_BYPASS)
+    worker_agent_id = await _upload_native_worker(auth_client, harness="claude-native")
+    link = (
+        {"sibling_source_id": source["id"]}
+        if flow == "json-sibling"
+        else {"parent_session_id": source["id"]}
+    )
+    child = await _created_nested(auth_client, worker_agent_id, link, db_uri)
+    assert child.terminal_launch_args is None
+    assert _CLAUDE_LAUNCH_MEMORY_LABEL not in child.labels
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        pytest.param(
+            {"permission_mode": "default"}, ["--permission-mode", "default"], id="permission-mode"
+        ),
+        pytest.param(
+            {"terminal_launch_args": ["--permission-mode", "default"]},
+            ["--permission-mode", "default"],
+            id="launch-args",
+        ),
+        pytest.param({"terminal_launch_args": []}, None, id="empty-launch-args"),
+    ],
+)
+@pytest.mark.parametrize("flow", ["json-sibling", "json-parent"])
+async def test_an_explicit_request_beats_the_inherited_mode(
+    auth_client, peers, db_uri, flow, overrides, expected
+):
+    source, _, _ = peers
+    _set_native_parent(db_uri, source["id"], _claude_parent("auto"))
+    worker_agent_id = await _upload_native_worker(auth_client, harness="claude-native")
+    link = (
+        {"sibling_source_id": source["id"]}
+        if flow == "json-sibling"
+        else {"parent_session_id": source["id"]}
+    )
+    child = await _created_nested(auth_client, worker_agent_id, {**link, **overrides}, db_uri)
+    assert child.terminal_launch_args == expected or (
+        expected is None and not child.terminal_launch_args
+    )
+
+
+async def test_an_explicit_codex_bypass_label_beats_the_inherited_mode(auth_client, peers, db_uri):
+    source, _, _ = peers
+    _set_native_parent(db_uri, source["id"], _CODEX_APPROVE_PARENT)
+    worker_agent_id = await _upload_native_worker(auth_client, harness="codex-native")
+    child = await _created_nested(
+        auth_client,
+        worker_agent_id,
+        {
+            "sibling_source_id": source["id"],
+            "labels": {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"},
+        },
+        db_uri,
+    )
+    assert child.terminal_launch_args is None
+    assert child.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
+
+
+@pytest.mark.parametrize("flow", ["json-sibling", "json-parent"])
+async def test_an_agent_spec_that_pins_a_mode_beats_the_inherited_one(
+    auth_client, peers, db_uri, flow
+):
+    source, _, _ = peers
+    _set_native_parent(db_uri, source["id"], _claude_parent("auto"))
+    worker_agent_id = await _upload_native_worker(
+        auth_client, harness="claude-native", permission_mode="plan"
+    )
+    link = (
+        {"sibling_source_id": source["id"]}
+        if flow == "json-sibling"
+        else {"parent_session_id": source["id"]}
+    )
+    child = await _created_nested(auth_client, worker_agent_id, link, db_uri)
+    assert child.terminal_launch_args == ["--permission-mode", "plan"]
+
+
+async def test_a_nested_agent_takes_the_mode_of_the_session_it_was_added_from(
+    auth_client, peers, db_uri
+):
+    source, _, _ = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    _set_native_parent(db_uri, source["id"], _claude_parent("auto"))
+    worker_agent_id = await _upload_native_worker(auth_client, harness="claude-native")
+    clicked = store.create_conversation(
+        agent_id=source["agent_id"], parent_conversation_id=source["id"], workspace="/tmp"
+    )
+    SqlAlchemyPermissionStore(db_uri).grant("alice", clicked.id, LEVEL_OWNER)
+    _set_native_parent(db_uri, clicked.id, _claude_parent("plan"))
+    child = await _created_nested(
+        auth_client, worker_agent_id, {"sibling_source_id": clicked.id}, db_uri
+    )
+    # It joins the root's family but starts in the mode of the session the person clicked.
+    assert child.family_id == store.get_conversation(source["id"]).family_id
+    assert child.terminal_launch_args == ["--permission-mode", "plan"]
+
+
+@pytest.mark.parametrize(
+    ("source_parent", "child_harness", "expected", "labels"),
+    _INHERITANCE_CASES[:4] + _INHERITANCE_CASES[8:9],
+)
+async def test_a_bundled_nested_agent_starts_in_its_sources_mode(
+    auth_client, peers, db_uri, source_parent, child_harness, expected, labels
+):
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    source, _, _ = peers
+    _set_native_parent(db_uri, source["id"], source_parent)
+    store = SqlAlchemyConversationStore(db_uri)
+    for link in ("parent_session_id", "sibling_source_id"):
+        bundle = build_agent_bundle(
+            f"bundled-{child_harness}-{link}",
+            executor={"config": {"harness": child_harness}},
+        )
+        uploaded = await post_session_bundle(
+            auth_client.post, "/v1/sessions", bundle, metadata={link: source["id"]}
+        )
+        assert uploaded.status_code == 201, uploaded.text
+        child = store.get_conversation(uploaded.json()["session_id"])
+        assert child.terminal_launch_args == expected, link
+        _assert_labels(child, labels)
+
+
+async def test_a_bundled_child_with_a_pinned_spec_mode_keeps_it(auth_client, peers, db_uri):
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    source, _, _ = peers
+    _set_native_parent(db_uri, source["id"], _claude_parent("auto"))
+    bundle = build_agent_bundle(
+        "pinned-child",
+        executor={"config": {"harness": "claude-native", "permission_mode": "plan"}},
+    )
+    uploaded = await post_session_bundle(
+        auth_client.post, "/v1/sessions", bundle, metadata={"parent_session_id": source["id"]}
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    child = SqlAlchemyConversationStore(db_uri).get_conversation(uploaded.json()["session_id"])
+    assert child.terminal_launch_args == ["--permission-mode", "plan"]
+
+
+async def test_a_bundled_child_of_a_parent_with_no_mode_keeps_the_headless_default(
+    auth_client, peers, db_uri
+):
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    source, _, _ = peers
+    bundle = build_agent_bundle("headless-child", executor={"config": {"harness": "codex-native"}})
+    uploaded = await post_session_bundle(
+        auth_client.post, "/v1/sessions", bundle, metadata={"parent_session_id": source["id"]}
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    child = SqlAlchemyConversationStore(db_uri).get_conversation(uploaded.json()["session_id"])
+    assert child.terminal_launch_args == ["--dangerously-bypass-approvals-and-sandbox"]
+
+
+@pytest.mark.parametrize(
+    ("source_parent", "child_harness", "expected"),
+    [
+        pytest.param(
+            _claude_parent("auto"), "claude-native", ["--permission-mode", "auto"], id="auto"
+        ),
+        pytest.param(
+            _claude_parent("plan"), "claude-native", ["--permission-mode", "plan"], id="plan"
+        ),
+        pytest.param(
+            _claude_parent("default"),
+            "claude-native",
+            ["--permission-mode", "default"],
+            id="default",
+        ),
+        pytest.param(
+            _CODEX_APPROVE_PARENT,
+            "codex-native",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+            id="codex-approve-for-me",
+        ),
+        pytest.param(
+            _CODEX_FULL_ACCESS_PARENT,
+            "codex-native",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
+            id="codex-full-access",
+        ),
+        pytest.param(
+            _CLAUDE_OWNER_LAUNCHED_BYPASS,
+            "claude-native",
+            ["--permission-mode", "bypassPermissions"],
+            id="claude-bypass",
+        ),
+    ],
+)
+async def test_a_named_sub_agent_starts_in_its_parents_mode(
+    auth_client, peers, db_uri, source_parent, child_harness, expected
+):
+    source, _, _ = peers
+    _set_native_parent(db_uri, source["id"], source_parent)
+    worker_agent_id = await _upload_native_worker(
+        auth_client,
+        harness=child_harness,
+        sub_agents=[{"name": "helper", "executor": {"config": {"harness": child_harness}}}],
+    )
+    response = await auth_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": worker_agent_id,
+            "parent_session_id": source["id"],
+            "sub_agent_name": "helper",
+        },
+    )
+    assert response.status_code == 201, response.text
+    child = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert child.terminal_launch_args == expected
+    if source_parent is _CLAUDE_OWNER_LAUNCHED_BYPASS:
+        assert child.labels[_CLAUDE_LAUNCH_MEMORY_LABEL] == "bypassPermissions"
+
+
+async def test_a_named_sub_agent_spec_mode_beats_the_parents(auth_client, peers, db_uri):
+    source, _, _ = peers
+    _set_native_parent(db_uri, source["id"], _claude_parent("auto"))
+    worker_agent_id = await _upload_native_worker(
+        auth_client,
+        harness="claude-native",
+        sub_agents=[
+            {
+                "name": "helper",
+                "executor": {"config": {"harness": "claude-native", "permission_mode": "plan"}},
+            }
+        ],
+    )
+    response = await auth_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": worker_agent_id,
+            "parent_session_id": source["id"],
+            "sub_agent_name": "helper",
+        },
+    )
+    assert response.status_code == 201, response.text
+    child = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert child.terminal_launch_args == ["--permission-mode", "plan"]
+
+
+async def test_a_named_sub_agent_of_a_parent_with_no_mode_keeps_the_headless_default(
+    auth_client, peers, db_uri
+):
+    source, _, _ = peers
+    worker_agent_id = await _upload_native_worker(
+        auth_client,
+        sub_agents=[{"name": "helper", "executor": {"config": {"harness": "codex-native"}}}],
+    )
+    response = await auth_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": worker_agent_id,
+            "parent_session_id": source["id"],
+            "sub_agent_name": "helper",
+        },
+    )
+    assert response.status_code == 201, response.text
+    child = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert child.terminal_launch_args == ["--dangerously-bypass-approvals-and-sandbox"]
+
+
+@pytest.mark.parametrize("kind", ["json", "bundle"])
+async def test_a_collaborator_does_not_pass_on_a_parents_mode_that_skips_approval(
+    auth_client, peers, db_uri, kind
+):
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    source, _, _ = peers
+    _set_native_parent(db_uri, source["id"], _CLAUDE_OWNER_LAUNCHED_BYPASS)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("bob")
+    permissions.grant("bob", source["id"], LEVEL_READ)
+    headers = {"X-Forwarded-Email": "bob"}
+    if kind == "json":
+        own_bundle = build_agent_bundle(
+            "bob-worker", executor={"config": {"harness": "claude-native"}}
+        )
+        own = await post_session_bundle(
+            auth_client.post, "/v1/sessions", own_bundle, headers=headers
+        )
+        assert own.status_code == 201, own.text
+        response = await auth_client.post(
+            "/v1/sessions",
+            json={"agent_id": own.json()["agent_id"], "parent_session_id": source["id"]},
+            headers=headers,
+        )
+        child_id = response.json().get("id")
+    else:
+        bundle = build_agent_bundle("bob-child", executor={"config": {"harness": "claude-native"}})
+        response = await post_session_bundle(
+            auth_client.post,
+            "/v1/sessions",
+            bundle,
+            metadata={"parent_session_id": source["id"]},
+            headers=headers,
+        )
+        child_id = response.json().get("session_id")
+    assert response.status_code == 201, response.text
+    child = SqlAlchemyConversationStore(db_uri).get_conversation(child_id)
+    assert child.terminal_launch_args != ["--permission-mode", "bypassPermissions"]
+    assert _CLAUDE_LAUNCH_MEMORY_LABEL not in child.labels
+
+
+@pytest.mark.parametrize("kind", ["json", "bundle"])
+@pytest.mark.parametrize(
+    ("parent_mode", "refused"),
+    [("full-access", True), ("approve-for-me", False)],
+)
+async def test_a_child_in_an_active_factory_project_never_inherits_a_skipping_mode(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+    kind,
+    parent_mode,
+    refused,
+):
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+    from tests.server.routes.test_factory_identity_sessions import _project_with_identity
+
+    client = factory_client_for("factory")
+    app = client._transport.app
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    client.headers["X-Forwarded-Email"] = ALICE_EMAIL
+    _stub_late_runner_bind(monkeypatch)
+    parent = await _codex_creator(
+        client, app, db_uri, monkeypatch, parent_mode, project_id=project_id, owner=ALICE_EMAIL
+    )
+    if kind == "json":
+        response = await client.post(
+            "/v1/sessions",
+            json={"agent_id": parent["agent_id"], "parent_session_id": parent["session_id"]},
+        )
+        child_id = response.json().get("id")
+    else:
+        bundle = build_agent_bundle(
+            "factory-child", executor={"config": {"harness": "codex-native"}}
+        )
+        response = await post_session_bundle(
+            client.post,
+            "/v1/sessions",
+            bundle,
+            metadata={"parent_session_id": parent["session_id"]},
+        )
+        child_id = response.json().get("session_id")
+    if refused:
+        assert response.status_code == 400, response.text
+        assert "skips approval" in response.text
+        return
+    assert response.status_code == 201, response.text
+    child = SqlAlchemyConversationStore(db_uri).get_conversation(child_id)
+    assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS["codex-native"][parent_mode]

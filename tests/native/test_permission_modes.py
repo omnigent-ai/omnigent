@@ -68,23 +68,63 @@ def test_harness_without_modes_is_refused(harness: str | None) -> None:
         ("claude-native", "auto", "codex-native", "approve-for-me"),
         ("claude-native", "auto", "cursor-native", "auto-review"),
         ("claude-native", "auto", "genie", "approve-for-me"),
+        ("claude-native", "auto", "devin-native", "smart"),
         ("genie", "approve-for-me", "claude-native", "auto"),
         ("genie", "ask-for-approval", "genie", "ask-for-approval"),
         ("codex-native", "approve-for-me", "claude-native", "auto"),
         ("claude-native", "acceptEdits", "claude-native", "acceptEdits"),
+        ("claude-native", "acceptEdits", "devin-native", "accept-edits"),
+        ("devin-native", "accept-edits", "claude-native", "acceptEdits"),
         ("codex-native", "ask-for-approval", "codex-native", "ask-for-approval"),
+        # A manual parent starts a manual child with its explicit manual mode.
+        ("claude-native", "default", "claude-native", "default"),
+        ("claude-native", "default", "codex-native", "ask-for-approval"),
+        ("codex-native", "ask-for-approval", "claude-native", "default"),
+        # Planning and read-only modes carry across harnesses.
+        ("claude-native", "plan", "claude-native", "plan"),
+        ("claude-native", "plan", "codex-native", "read-only"),
+        ("claude-native", "plan", "cursor-native", "plan"),
+        ("codex-native", "read-only", "codex-native", "read-only"),
+        ("codex-native", "read-only", "claude-native", "plan"),
+        ("cursor-native", "plan", "claude-native", "plan"),
+        ("cursor-native", "ask", "codex-native", "read-only"),
+        # Modes that skip approval are carried too; the callers check who may pass them on.
+        ("claude-native", "bypassPermissions", "claude-native", "bypassPermissions"),
+        ("claude-native", "bypassPermissions", "codex-native", "full-access"),
+        ("claude-native", "bypassPermissions", "cursor-native", "yolo"),
+        ("claude-native", "bypassPermissions", "antigravity-native", "skip"),
+        ("claude-native", "bypassPermissions", "devin-native", "dangerous"),
+        ("claude-native", "bypassPermissions", "genie", "full-access"),
+        ("codex-native", "full-access", "codex-native", "full-access"),
+        ("codex-native", "full-access", "claude-native", "bypassPermissions"),
+        ("codex-native", "bypass", "codex-native", "bypass"),
+        ("codex-native", "bypass", "claude-native", "bypassPermissions"),
+        ("codex-native", "bypass", "cursor-native", "yolo"),
+        ("cursor-native", "yolo", "claude-native", "bypassPermissions"),
+        ("cursor-native", "yolo", "codex-native", "full-access"),
+        ("antigravity-native", "skip", "claude-native", "bypassPermissions"),
+        ("devin-native", "dangerous", "codex-native", "full-access"),
+        ("genie", "full-access", "codex-native", "full-access"),
+        # A harness keeps every one of its own modes, whatever they mean elsewhere.
+        ("claude-native", "dontAsk", "claude-native", "dontAsk"),
+        ("cursor-native", "default", "cursor-native", "default"),
+        ("cursor-native", "ask", "cursor-native", "ask"),
+        ("codex-native", "default", "codex-native", "default"),
+        ("devin-native", "normal", "devin-native", "normal"),
+        ("pi-native", "ask", "pi-native", "ask"),
         # No mode of the child's harness has the same meaning.
+        ("claude-native", "dontAsk", "codex-native", None),
+        ("claude-native", "dontAsk", "cursor-native", None),
         ("claude-native", "acceptEdits", "codex-native", None),
-        ("codex-native", "ask-for-approval", "claude-native", None),
         ("claude-native", "auto", "antigravity-native", None),
         ("claude-native", "auto", "claude-sdk", None),
         ("claude-native", "auto", None, None),
-        # A child starts at its own default rather than a parent's.
-        ("claude-native", "default", "claude-native", None),
+        ("pi-native", "ask", "claude-native", None),
+        # An unflagged default asserts nothing for another harness.
         ("codex-native", "default", "claude-native", None),
-        # A planning child would stop to ask before its first edit.
-        ("claude-native", "plan", "codex-native", None),
-        ("codex-native", "read-only", "codex-native", None),
+        ("cursor-native", "default", "claude-native", None),
+        ("antigravity-native", "default", "claude-native", None),
+        ("devin-native", "normal", "claude-native", None),
         ("claude-native", "not-a-mode", "claude-native", None),
     ],
 )
@@ -94,20 +134,16 @@ def test_inherited_permission_mode(
     assert inherited_permission_mode(parent_harness, parent_mode, child_harness) == expected
 
 
-@pytest.mark.parametrize(
-    ("harness", "mode"),
-    [
-        (harness, mode)
-        for harness, modes in PERMISSION_MODE_CONCEPTS.items()
-        for mode in modes
-        if mode in APPROVAL_SKIPPING_PERMISSION_MODES
-    ],
-)
-@pytest.mark.parametrize("child_harness", ["claude-native", "codex-native", "cursor-native"])
-def test_a_mode_that_skips_approval_is_not_inherited(
-    harness: str, mode: str, child_harness: str
-) -> None:
-    assert inherited_permission_mode(harness, mode, child_harness) is None
+@pytest.mark.parametrize("harness", sorted(PERMISSION_LAUNCH_ARGS))
+def test_every_mode_is_inherited_by_the_same_harness(harness: str) -> None:
+    for mode in PERMISSION_LAUNCH_ARGS[harness]:
+        assert inherited_permission_mode(harness, mode, harness) == mode
+
+
+def test_every_native_harness_with_modes_names_what_each_mode_means() -> None:
+    # A harness left out of the concepts could never pass a mode to another harness.
+    for harness in ("claude-native", "codex-native", "cursor-native", "devin-native"):
+        assert set(PERMISSION_MODE_CONCEPTS[harness]) == set(PERMISSION_LAUNCH_ARGS[harness])
 
 
 @pytest.mark.parametrize(

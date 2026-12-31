@@ -6528,6 +6528,14 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
     assert child is not None
     if mode == "approve-for-me":
         assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS[child_harness][mode]
+    elif mode in ("plan", "read-only", "default"):
+        # A child starts in its parent's mode, as its own harness names it.
+        inherited = "plan" if mode in ("plan", "read-only") else "default"
+        assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"][inherited]
+    elif mode == "claude-auto" and path != "json":
+        assert (
+            child.terminal_launch_args == PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+        )
     elif mode is None or mode in ("role-auto", "auto"):
         # A matching bound spec is sufficient without a presentation label.
         assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS[child_harness]["auto"]
@@ -6683,11 +6691,11 @@ async def test_factory_worker_checks_owner_before_loading_a_different_parent_age
     ("scenario", "expected"),
     [
         ("claude-bundle", "auto"),
-        ("auto", "ask-for-approval"),
+        ("auto", "approve-for-me"),
         ("approve-for-me", "approve-for-me"),
         ("named-approve-for-me", "approve-for-me"),
         ("custom-codex-to-claude", "auto"),
-        ("plan", "ask-for-approval"),
+        ("plan", "read-only"),
         ("role-plan", "ask-for-approval"),
         ("owner-off", None),
         ("project-off", None),
@@ -6734,6 +6742,9 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     )
     if scenario == "auto":
         parent_args = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
+    elif scenario in ("owner-off", "project-off"):
+        # No parent mode to inherit, so the Factory default is what these cases check.
+        parent_args = None
     elif scenario in ("approve-for-me", "named-approve-for-me", "custom-codex-to-claude"):
         agent_id = (
             NATIVE_PARENT_AGENT_ID

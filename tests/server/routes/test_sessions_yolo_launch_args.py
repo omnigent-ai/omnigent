@@ -32,7 +32,10 @@ from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.entities import Conversation
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
-from omnigent.server.routes._sessions.helpers import _inherited_parent_permission_launch_args
+from omnigent.server.routes._sessions.helpers import (
+    _inherited_parent_permission_launch_args,
+    _inherited_parent_permission_launch_options,
+)
 from omnigent.server.routes.sessions import _derive_terminal_launch_args_from_spec
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
@@ -466,8 +469,8 @@ _CODEX_APPROVE_ARGS = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
         pytest.param(
             ["--genie-permission-mode", "full-access"],
             "genie",
-            None,
-            id="parent-skips-approval",
+            PERMISSION_LAUNCH_ARGS["genie"]["full-access"],
+            id="parent-full-access-is-inherited",
         ),
     ],
 )
@@ -627,7 +630,135 @@ def test_sub_agent_inherits_a_genie_parents_permission_mode(
             None,
             "claude-native",
             None,
-            id="parent-skips-approval",
+            id="planted-report-of-bypass-is-not-inherited",
+        ),
+        pytest.param(
+            "claude-native",
+            {_CLAUDE_MODE_LABEL: "bypassPermissions"},
+            ["--permission-mode", "bypassPermissions"],
+            "claude-native",
+            ["--permission-mode", "bypassPermissions"],
+            id="launched-bypass-is-inherited",
+        ),
+        pytest.param(
+            "claude-native",
+            {},
+            ["--dangerously-skip-permissions"],
+            "codex-native",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
+            id="launched-bypass-maps-to-codex-full-access",
+        ),
+        pytest.param(
+            "claude-native",
+            {},
+            ["--permission-mode", "dontAsk"],
+            "claude-native",
+            ["--permission-mode", "dontAsk"],
+            id="launched-dont-ask",
+        ),
+        pytest.param(
+            "claude-native",
+            {},
+            ["--permission-mode", "dontAsk"],
+            "codex-native",
+            None,
+            id="dont-ask-has-no-counterpart",
+        ),
+        pytest.param(
+            "claude-native",
+            {_CLAUDE_MODE_LABEL: "plan"},
+            ["--permission-mode", "bypassPermissions"],
+            "claude-native",
+            ["--permission-mode", "plan"],
+            id="live-safe-mode-over-launched-bypass",
+        ),
+        pytest.param(
+            "claude-native",
+            {_CLAUDE_MODE_LABEL: "plan"},
+            None,
+            "codex-native",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"],
+            id="plan-maps-to-codex-read-only",
+        ),
+        pytest.param(
+            "claude-native",
+            {_CLAUDE_MODE_LABEL: "default"},
+            None,
+            "claude-native",
+            ["--permission-mode", "default"],
+            id="default-is-inherited",
+        ),
+        pytest.param(
+            "claude-native",
+            {_CLAUDE_MODE_LABEL: "unknown"},
+            ["--permission-mode", "bypassPermissions"],
+            "claude-native",
+            ["--permission-mode", "default"],
+            id="unreadable-pane-never-inherits-saved-bypass",
+        ),
+        pytest.param(
+            "codex-native",
+            {},
+            PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
+            "claude-native",
+            ["--permission-mode", "bypassPermissions"],
+            id="codex-full-access-to-claude",
+        ),
+        pytest.param(
+            "codex-native",
+            {"omnigent.codex_native.approval_mode": "full-access"},
+            None,
+            "codex-native",
+            None,
+            id="planted-codex-full-access-report",
+        ),
+        pytest.param(
+            "cursor-native",
+            {},
+            ["--yolo"],
+            "claude-native",
+            ["--permission-mode", "bypassPermissions"],
+            id="cursor-yolo-to-claude",
+        ),
+        pytest.param(
+            "cursor-native",
+            {},
+            ["--mode", "plan"],
+            "codex-native",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"],
+            id="cursor-plan-to-codex",
+        ),
+        pytest.param(
+            "antigravity-native",
+            {},
+            ["--dangerously-skip-permissions"],
+            "antigravity-native",
+            ["--dangerously-skip-permissions"],
+            id="antigravity-skip",
+        ),
+        pytest.param(
+            "devin-native",
+            {},
+            ["--permission-mode", "smart"],
+            "claude-native",
+            ["--permission-mode", "auto"],
+            id="devin-smart-to-claude",
+        ),
+        pytest.param(
+            "devin-native",
+            {},
+            ["--permission-mode", "dangerous"],
+            "devin-native",
+            ["--permission-mode", "dangerous"],
+            id="devin-dangerous",
+        ),
+        pytest.param(
+            "pi-native",
+            {},
+            ["--omnigent-approval=ask"],
+            "pi-native",
+            ["--omnigent-approval=ask"],
+            id="pi-ask",
         ),
     ],
 )
@@ -649,6 +780,80 @@ def test_sub_agent_inherits_its_parents_current_permission_mode(
         terminal_launch_args=parent_launch_args,
     )
     assert _inherited_parent_permission_launch_args(parent, child_harness, None) == expected
+
+
+def _native_session(
+    harness: str, labels: dict[str, str], launch_args: list[str] | None
+) -> Conversation:
+    wrapper = native_coding_agent_for_harness(harness).wrapper_label
+    return Conversation(
+        id="source",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id="source",
+        labels={WRAPPER_LABEL_KEY: wrapper, **labels},
+        terminal_launch_args=launch_args,
+    )
+
+
+@pytest.mark.parametrize(
+    ("labels", "launch_args", "expected_labels"),
+    [
+        # Codex reports full access while it runs under the bypass-sandbox launch.
+        (
+            {
+                CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1",
+                "omnigent.codex_native.approval_mode": "full-access",
+            },
+            [],
+            {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"},
+        ),
+        (
+            {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"},
+            [],
+            {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"},
+        ),
+    ],
+)
+def test_codex_bypass_is_inherited_as_its_label_by_codex(
+    labels: dict[str, str], launch_args: list[str], expected_labels: dict[str, str]
+) -> None:
+    source = _native_session("codex-native", labels, launch_args)
+    assert _inherited_parent_permission_launch_options(source, "codex-native", None) == (
+        None,
+        expected_labels,
+    )
+
+
+def test_codex_bypass_is_inherited_by_claude_as_bypass_permissions() -> None:
+    source = _native_session("codex-native", {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}, [])
+    assert _inherited_parent_permission_launch_options(source, "claude-native", None) == (
+        ["--permission-mode", "bypassPermissions"],
+        {},
+    )
+
+
+def test_codex_bypass_label_contradicted_by_the_reported_mode_is_not_inherited() -> None:
+    source = _native_session(
+        "codex-native",
+        {
+            CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1",
+            "omnigent.codex_native.approval_mode": "approve-for-me",
+        },
+        [],
+    )
+    assert _inherited_parent_permission_launch_options(source, "codex-native", None) is None
+
+
+def test_a_child_spec_that_declares_a_mode_keeps_it_over_the_source() -> None:
+    source = _native_session("claude-native", {_CLAUDE_MODE_LABEL: "plan"}, None)
+    spec = _spec_with_config({"harness": "claude-native", "permission_mode": "auto"})
+    assert _inherited_parent_permission_launch_options(source, "claude-native", spec) is None
+
+
+def test_a_session_with_no_mode_signals_inherits_nothing() -> None:
+    source = _native_session("claude-native", {}, None)
+    assert _inherited_parent_permission_launch_options(source, "claude-native", None) is None
 
 
 @pytest.mark.parametrize(

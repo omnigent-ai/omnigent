@@ -210,6 +210,12 @@ PERMISSION_MODE_CONCEPTS: dict[str, dict[str, str]] = {
         "yolo": "full-access",
     },
     "antigravity-native": {"default": "manual", "skip": "full-access"},
+    "devin-native": {
+        "normal": "manual",
+        "accept-edits": "edit-automatic",
+        "smart": "automatic",
+        "dangerous": "full-access",
+    },
     "genie": {
         "ask-for-approval": "manual",
         "approve-for-me": "automatic",
@@ -285,11 +291,14 @@ def genie_session_permission_mode(args: Sequence[str] | None) -> str:
     return genie_permission_mode_from_launch_args(args) or GENIE_UNFLAGGED_PERMISSION_MODE
 
 
-# A child spawned to do work inherits these. A planning or read-only parent's
-# child would stop to ask before its first edit, so those modes stay with the parent.
-_INHERITED_PERMISSION_CONCEPTS: frozenset[str] = frozenset(
-    {"manual", "automatic", "edit-automatic"}
-)
+# Concepts that more than one mode of a harness expresses, mapped to the mode a
+# cross-harness child gets, keyed by (child harness, concept).
+_CROSS_HARNESS_CANONICAL_MODES: dict[tuple[str, str], str] = {
+    ("claude-native", "manual"): "default",
+    ("codex-native", "manual"): "ask-for-approval",
+    ("codex-native", "full-access"): "full-access",
+    ("cursor-native", "read-only"): "plan",
+}
 
 
 def inherited_permission_mode(
@@ -298,27 +307,34 @@ def inherited_permission_mode(
     """
     The mode a sub-agent inherits from its parent's live permission mode.
 
-    The same harness keeps the parent's mode. Another harness gets its one mode
-    with the same concept, e.g. Claude Code ``auto`` becomes Codex ``approve-for-me``.
-    Approval-skipping, planning and read-only modes, and a parent's harness
-    default, aren't inherited.
+    The same harness keeps the parent's mode, whatever it is. Another harness gets
+    its one mode with the same concept, e.g. Claude Code ``auto`` becomes Codex
+    ``approve-for-me`` and Claude Code ``plan`` becomes Codex ``read-only``. A mode
+    with no counterpart, and a parent's unflagged harness default, aren't carried
+    across harnesses.
 
     :param parent_harness: The parent's canonical harness, e.g. ``"claude-native"``.
     :param parent_mode: The parent's current mode in that harness, e.g. ``"auto"``.
     :param child_harness: The child's canonical harness, e.g. ``"codex-native"``.
     :returns: A mode in the child's vocabulary, or ``None`` to keep its default.
     """
-    if parent_mode == "default" or parent_mode in APPROVAL_SKIPPING_PERMISSION_MODES:
-        return None
-    concept = PERMISSION_MODE_CONCEPTS.get(parent_harness, {}).get(parent_mode)
-    if concept not in _INHERITED_PERMISSION_CONCEPTS:
+    parent_modes = PERMISSION_LAUNCH_ARGS.get(parent_harness, {})
+    if parent_mode not in parent_modes or child_harness not in PERMISSION_LAUNCH_ARGS:
         return None
     if child_harness == parent_harness:
         return parent_mode
+    if parent_mode != "bypass" and not parent_modes[parent_mode]:
+        return None
+    concept = PERMISSION_MODE_CONCEPTS.get(parent_harness, {}).get(parent_mode)
+    if concept is None:
+        return None
+    canonical = _CROSS_HARNESS_CANONICAL_MODES.get((child_harness, concept))
+    if canonical is not None:
+        return canonical if PERMISSION_LAUNCH_ARGS[child_harness].get(canonical) else None
     matches = [
         mode
-        for mode, mode_concept in PERMISSION_MODE_CONCEPTS.get(child_harness or "", {}).items()
-        if mode_concept == concept and mode != "default"
+        for mode, mode_concept in PERMISSION_MODE_CONCEPTS.get(child_harness, {}).items()
+        if mode_concept == concept and PERMISSION_LAUNCH_ARGS[child_harness].get(mode)
     ]
     return matches[0] if len(matches) == 1 else None
 
