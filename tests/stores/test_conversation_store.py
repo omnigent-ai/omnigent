@@ -15597,3 +15597,275 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize("count", [0, 1, 499, 500, 501, 1050])
+def test_list_daily_cost_states_page_boundaries(
+    conversation_store: SqlAlchemyConversationStore, count: int
+) -> None:
+    """The lower bound is inclusive, even when other tenants have the same user and dates."""
+    from datetime import date, timedelta
+
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlUserDailyCost, workspace_scope
+
+    store = conversation_store
+    ws = 37
+    user = "reader@example.test"
+    since = date(2024, 2, 29)
+
+    def day(index: int) -> str:
+        return (since + timedelta(days=2 * index)).isoformat()
+
+    expected = [
+        {
+            "user_id": user,
+            "day_utc": day(i),
+            "cost_usd": i + 0.25,
+            "ask_approved_usd": i + 0.5 if i % 2 else 0.0,
+        }
+        for i in range(count)
+    ]
+    rows = [dict(state, workspace_id=ws, updated_at=1) for state in reversed(expected)]
+    # Place distractors on both sides of the first page break, including for empty reads.
+    extra = {"cost_usd": 9999.0, "ask_approved_usd": 8.0, "updated_at": 1}
+    rows.append(dict(extra, workspace_id=ws, user_id=user, day_utc=day(-1)))
+    for index in (0, 499, 500, 1000):
+        rows.append(dict(extra, workspace_id=ws, user_id="other@example.test", day_utc=day(index)))
+        rows.append(dict(extra, workspace_id=ws + 1, user_id=user, day_utc=day(index)))
+    with store._engine.begin() as conn:
+        conn.execute(insert(SqlUserDailyCost), rows)
+
+    # A full final page requires an empty probe. Fail fast if a cursor stops advancing.
+    expected_pages = count // 500 + 1
+    limits: list[list[int]] = []
+
+    def record_page(_conn, _cursor, sql, params, _context, _many):
+        if sql.lstrip().upper().startswith("SELECT"):
+            limits.append(_extract_sql_limits(sql, params))
+            assert len(limits) <= expected_pages
+
+    with workspace_scope(ws), serving_features(set()) as active:
+        off = store.list_daily_cost_states(user, since_day_utc=day(0))
+        with workspace_scope(ws + 1):
+            other_off = store.list_daily_cost_states(user, day(0))
+        active.add(Feature.BOUNDED_STORE_READS_P2)
+        event.listen(store._engine, "before_cursor_execute", record_page)
+        try:
+            on = store.list_daily_cost_states(user, since_day_utc=day(0))
+        finally:
+            event.remove(store._engine, "before_cursor_execute", record_page)
+        with workspace_scope(ws + 1):
+            other_on = store.list_daily_cost_states(user, day(0))
+
+    assert on == off == expected
+    assert limits == [[500]] * expected_pages
+    other_expected = [
+        {"user_id": user, "day_utc": day(i), "cost_usd": 9999.0, "ask_approved_usd": 8.0}
+        for i in (0, 499, 500, 1000)
+    ]
+    assert other_on == other_off == other_expected
+
+
+def test_list_daily_cost_states_sql_budget_and_index_plans(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Check the actual first and continuation queries against both SQL dialects."""
+    from datetime import date, timedelta
+
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlUserDailyCost
+
+    store = conversation_store
+    engine = store._engine
+    days = [(date(2024, 1, 1) + timedelta(days=i)).isoformat() for i in range(501)]
+    with engine.begin() as conn:
+        conn.execute(
+            insert(SqlUserDailyCost),
+            [
+                {"user_id": "reader", "day_utc": day, "cost_usd": 1.0, "updated_at": 1}
+                for day in days
+            ],
+        )
+
+    mysql_sql: list[str] = []
+
+    def compile_mysql(_conn, statement, _multiparams, _params, _options):
+        if statement.is_select:
+            compiled = statement.compile(
+                dialect=mysql.dialect(), compile_kwargs={"literal_binds": True}
+            )
+            mysql_sql.append(str(compiled))
+            assert len(mysql_sql) <= 3, "daily cost cursor did not advance"
+
+    event.listen(engine, "before_execute", compile_mysql)
+    try:
+        with serving_features(set()) as active:
+            with recorded_statements(engines=[engine]) as statements:
+                off = store.list_daily_cost_states("reader", days[0])
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            with _capture_sql_with_params(engine) as pages:
+                on = store.list_daily_cost_states("reader", days[0])
+    finally:
+        event.remove(engine, "before_execute", compile_mysql)
+
+    assert on == off
+    assert len(on) == len(days)
+    [original] = [
+        sql.upper() for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")
+    ]
+    assert original.lstrip().startswith("SELECT")
+    assert "LIMIT" not in original and "FORCE INDEX" not in original
+    legacy, first, continuation = mysql_sql
+    assert "FORCE INDEX" not in legacy and "LIMIT" not in legacy
+    for sql in (first, continuation):
+        assert "FORCE INDEX (PRIMARY)" in sql
+        assert "ORDER BY user_daily_cost.day_utc ASC" in sql
+        assert "LIMIT 500" in sql
+    assert f"day_utc >= '{days[0]}'" in first
+    assert f"day_utc > '{days[499]}'" in continuation
+
+    if engine.dialect.name == "sqlite":
+        plans = [
+            _explain_driver(store, sql, params)
+            for sql, params in pages
+            if sql.lstrip().upper().startswith("SELECT")
+        ]
+        assert len(plans) == 2
+        for plan in plans:
+            assert "SEARCH user_daily_cost USING INDEX" in plan, plan
+            assert "TEMP B-TREE" not in plan, plan
+
+
+def test_list_daily_cost_states_releases_warmed_single_connection(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Paging must relinquish the shared checkout and leave the scope usable."""
+    from datetime import date, timedelta
+
+    from sqlalchemy import insert
+    from sqlalchemy.pool import QueuePool
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlUserDailyCost
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(engine.dispose)
+        patch_cache = cleanup.enter_context(monkeypatch.context())
+        patch_cache.setitem(
+            db_utils._engine_cache, db_utils.normalize_database_url(db_uri), engine
+        )
+        store = SqlAlchemyConversationStore(db_uri)
+        assert store._engine is engine
+        pool = engine.pool
+        assert isinstance(pool, QueuePool)
+        since = date(2024, 1, 1)
+        with engine.begin() as conn:
+            conn.execute(
+                insert(SqlUserDailyCost),
+                [
+                    {
+                        "user_id": "reader",
+                        "day_utc": (since + timedelta(days=i)).isoformat(),
+                        "cost_usd": i + 0.5,
+                        "updated_at": 1,
+                    }
+                    for i in range(1050)
+                ],
+            )
+        with serving_features(set()) as active, shared_read_scope():
+            off = store.list_daily_cost_states("reader", since.isoformat())
+            assert len(off) == 1050
+            assert pool.checkedout() == 1
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            checkouts, detach = _count_checkouts(engine)
+            try:
+                assert store.list_daily_cost_states("reader", since.isoformat()) == off
+            finally:
+                detach()
+            assert checkouts == [3]
+            assert pool.checkedout() == 0
+            assert store.get_daily_cost_state("reader", since.isoformat())["cost_usd"] == 0.5
+            assert pool.checkedout() == 1
+        assert pool.checkedout() == 0
+
+
+def test_list_daily_cost_states_d1_bind_budget_and_null_approvals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the D1 HTTP dialect with actual NULL approvals across page boundaries."""
+    import sqlite3
+    from datetime import date, timedelta
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import current_workspace_id
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    days = [(date(2024, 1, 1) + timedelta(days=i)).isoformat() for i in range(1050)]
+    page_sizes: list[int] = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        params = body.get("params", [])
+        assert len(params) <= 100
+        cursor = backing.execute(body["sql"], params)
+        columns = [column[0] for column in cursor.description or []]
+        rows = cursor.fetchall()
+        if body["sql"].lstrip().upper().startswith("SELECT"):
+            page_sizes.append(len(rows))
+            assert len(page_sizes) <= 4
+        return httpx.Response(200, json=_d1_response(columns, rows))
+
+    with contextlib.ExitStack() as cleanup:
+        backing = sqlite3.connect(":memory:", isolation_level=None)
+        cleanup.callback(backing.close)
+        # The migrated column is NOT NULL, so allow SQL NULL only in this backing table.
+        backing.execute(
+            """CREATE TABLE user_daily_cost (
+                workspace_id INTEGER, user_id TEXT, day_utc TEXT, cost_usd REAL,
+                ask_approved_usd REAL, updated_at INTEGER,
+                PRIMARY KEY (workspace_id, user_id, day_utc)
+            )"""
+        )
+        backing.executemany(
+            "INSERT INTO user_daily_cost VALUES (?, 'reader', ?, ?, ?, 1)",
+            [
+                (current_workspace_id(), day, i + 0.25, None if i % 2 == 0 else 3.5)
+                for i, day in enumerate(days)
+            ],
+        )
+        router = cleanup.enter_context(respx.mock())
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        engine = create_engine(uri)
+        cleanup.callback(engine.dispose)
+        assert isinstance(engine.dialect, CloudflareD1Dialect)
+        patch_cache = cleanup.enter_context(monkeypatch.context())
+        patch_cache.setitem(db_utils._engine_cache, uri, engine)
+        store = SqlAlchemyConversationStore(uri)
+        with serving_features(set()) as active:
+            off = store.list_daily_cost_states("reader", days[0])
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            on = store.list_daily_cost_states("reader", days[0])
+
+    assert page_sizes == [1050, 500, 500, 50]
+    expected = [
+        {
+            "user_id": "reader",
+            "day_utc": day,
+            "cost_usd": i + 0.25,
+            "ask_approved_usd": 3.5 if i % 2 else 0.0,
+        }
+        for i, day in enumerate(days)
+    ]
+    assert on == off == expected
