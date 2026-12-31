@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import time
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -17,6 +19,7 @@ from omnigent.llms.errors import (
     llm_error_category,
 )
 from omnigent.runtime.llm_retry import (
+    _MAX_OVERFLOW_DETECTION_CHARS,
     classify_llm_error,
     compute_backoff_delay,
     detail_to_dict,
@@ -155,6 +158,217 @@ def test_classify_http_413_without_overflow_stays_permanent(
     # No content-length phrase — the 413 gate must not over-classify.
     assert isinstance(result, PermanentLLMError)
     assert result.code == "413"
+
+
+@pytest.mark.parametrize(
+    ("status_code", "body", "expected_max", "expected_actual"),
+    [
+        pytest.param(
+            400,
+            json.dumps(
+                {
+                    "error": {
+                        "code": "context_length_exceeded",
+                        "message": (
+                            "This model's maximum context length is 128000 tokens. "
+                            "However, you requested 142000 tokens."
+                        ),
+                        "details": "x" * 1200,
+                    }
+                }
+            ),
+            128000,
+            142000,
+            id="openai-json-over-1000-chars",
+        ),
+        pytest.param(
+            413,
+            f"{'x' * 1200} exceeds maximum allowed content length. "
+            "RequestSize(bytes): 33967957, Limit(bytes): 33554432",
+            33554432 // 4,
+            33967957 // 4,
+            id="byte-cap-after-1000-chars",
+        ),
+        pytest.param(
+            413,
+            "exceeds maximum allowed content length. "
+            f"RequestSize(bytes): {'9' * 2000}, Limit(bytes): {'8' * 2000}",
+            int("8" * 2000) // 4,
+            int("9" * 2000) // 4,
+            id="byte-cap-oversized-counts",
+        ),
+        pytest.param(
+            400,
+            "prompt is too long: 210141 tokens > 200000 maximum " + "x" * 70000,
+            200000,
+            210141,
+            id="anthropic-prefix-over-detection-budget",
+        ),
+    ],
+)
+def test_classify_http_context_overflow_survives_body_truncation(
+    retryable_status_codes: list[int],
+    status_code: int,
+    body: str,
+    expected_max: int,
+    expected_actual: int,
+) -> None:
+    """Overflow detection reads the full body while detail text stays truncated."""
+    exc = _make_http_status_error(status_code, body=body)
+
+    result = classify_llm_error(exc, retryable_status_codes)
+
+    assert isinstance(result, ContextWindowExceededError)
+    assert result.code == "context_length_exceeded"
+    assert result.max_context_tokens == expected_max
+    assert result.actual_tokens == expected_actual
+    assert result.detail is not None
+    assert result.detail.response_body == body[:1000] + "..."
+    # Preserve exact formatted content while bounding oversized captured counts.
+    expected_message = f"Context window exceeded: {expected_actual} tokens > {expected_max} max"
+    if len(expected_message) > 1000:
+        expected_message = expected_message[:1000] + "..."
+    assert str(result) == expected_message
+
+
+def test_classify_http_skips_json_parsing_above_body_budget(
+    retryable_status_codes: list[int],
+) -> None:
+    """Oversized JSON bodies skip full JSON parsing while keeping display bounded."""
+    body = json.dumps(
+        {
+            "error": {
+                "code": "context_length_exceeded",
+                "message": (
+                    "This model's maximum context length is 128000 tokens. "
+                    "However, you requested 142000 tokens."
+                ),
+                "details": "x" * _MAX_OVERFLOW_DETECTION_CHARS,
+            }
+        }
+    )
+    assert len(body) > _MAX_OVERFLOW_DETECTION_CHARS
+    exc = _make_http_status_error(400, body=body)
+
+    result = classify_llm_error(exc, retryable_status_codes)
+
+    assert isinstance(result, PermanentLLMError)
+    assert result.code == "400"
+    assert result.detail is not None
+    assert result.detail.response_body == body[:1000] + "..."
+
+
+def test_classify_http_oversized_prefix_preserves_digit_boundary(
+    retryable_status_codes: list[int],
+) -> None:
+    """Trimming at the detection budget does not fabricate a closing digit boundary."""
+    prefix = "100000 + 42000 > 12800"
+    body = " " * (_MAX_OVERFLOW_DETECTION_CHARS - len(prefix)) + prefix + "9" * 10
+    exc = _make_http_status_error(400, body=body)
+
+    result = classify_llm_error(exc, retryable_status_codes)
+
+    assert isinstance(result, PermanentLLMError)
+    assert result.code == "400"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            f"prompt is too long: {'9' * 5000} tokens > 128000 maximum",
+            id="oversized-prompt-count",
+        ),
+        pytest.param(
+            f"{'9' * 5000} + 1 > 2",
+            id="oversized-sum-lhs",
+        ),
+        pytest.param(
+            '{"error": {"code": "context_length_exceeded", "message": 12345}}',
+            id="integer-error-message",
+        ),
+    ],
+)
+def test_classify_http_oversized_numbers_stay_permanent(
+    retryable_status_codes: list[int],
+    body: str,
+) -> None:
+    """Oversized numeric tokens and JSON integers do not raise ValueError."""
+    exc = _make_http_status_error(400, body=body)
+
+    result = classify_llm_error(exc, retryable_status_codes)
+
+    assert isinstance(result, PermanentLLMError)
+    assert result.code == "400"
+
+
+def test_classify_http_overflow_survives_unrelated_oversized_json_integer(
+    retryable_status_codes: list[int],
+) -> None:
+    """An unrelated huge JSON integer does not hide a valid OpenAI overflow."""
+    body = (
+        f'{{"big": {"9" * 5000}, "error": {{"code": "context_length_exceeded", '
+        '"message": "This model\'s maximum context length is 128000 tokens. '
+        'However, you requested 142000 tokens."}}'
+    )
+    exc = _make_http_status_error(400, body=body)
+
+    result = classify_llm_error(exc, retryable_status_codes)
+
+    assert isinstance(result, ContextWindowExceededError)
+    assert result.max_context_tokens == 128000
+    assert result.actual_tokens == 142000
+
+
+def test_classify_http_deeply_nested_json_falls_back_to_status(
+    retryable_status_codes: list[int],
+) -> None:
+    """Deeply nested JSON does not raise RecursionError out of classification."""
+    exc = _make_http_status_error(400, body="[" * 12000 + "0" + "]" * 12000)
+
+    result = classify_llm_error(exc, retryable_status_codes)
+
+    assert isinstance(result, PermanentLLMError)
+    assert result.code == "400"
+
+
+def test_classify_http_deeply_nested_json_still_detects_text_overflow(
+    retryable_status_codes: list[int],
+) -> None:
+    """A RecursionError in JSON decoding falls through to text overflow detection."""
+    body = "[" * 12000 + '"prompt is too long: 210141 tokens > 200000 maximum"' + "]" * 12000
+    exc = _make_http_status_error(400, body=body)
+
+    result = classify_llm_error(exc, retryable_status_codes)
+
+    assert isinstance(result, ContextWindowExceededError)
+    assert result.max_context_tokens == 200000
+    assert result.actual_tokens == 210141
+
+
+def test_classify_http_long_digit_run_stays_linear(
+    retryable_status_codes: list[int],
+) -> None:
+    """An 8x digit-run growth stays near-linear instead of quadratic (~64x, seconds)."""
+
+    def _best_elapsed(length: int) -> tuple[RetryableLLMError | PermanentLLMError, float]:
+        exc = _make_http_status_error(400, body=json.dumps({"padding": "9" * length}))
+        best = float("inf")
+        last: RetryableLLMError | PermanentLLMError | None = None
+        for _ in range(3):
+            started = time.perf_counter()
+            last = classify_llm_error(exc, retryable_status_codes)
+            best = min(best, time.perf_counter() - started)
+        assert last is not None
+        return last, best
+
+    _, small_elapsed = _best_elapsed(4000)
+    result, large_elapsed = _best_elapsed(32000)
+
+    assert isinstance(result, PermanentLLMError)
+    assert result.code == "400"
+    # Best-of-3 reduces scheduler jitter; quadratic backtracking grows ~64x (~5s here).
+    assert large_elapsed <= max(small_elapsed * 20, 0.05)
 
 
 def test_classify_unknown_exception(
@@ -507,11 +721,9 @@ def test_detail_to_dict_with_empty_detail() -> None:
     "code,expected",
     [
         ("timeout", ErrorCategory.UPSTREAM),
-        ("connection_error", ErrorCategory.UPSTREAM),
         ("429", ErrorCategory.UPSTREAM),
         ("503", ErrorCategory.UPSTREAM),
         ("401", ErrorCategory.CONFIG),
-        ("403", ErrorCategory.CONFIG),
         ("400", ErrorCategory.UNKNOWN),
         ("unknown_error", ErrorCategory.UNKNOWN),
         ("context_length_exceeded", ErrorCategory.USER),

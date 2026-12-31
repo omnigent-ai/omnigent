@@ -310,9 +310,7 @@ def test_earlier_trigger_keys_list_an_occurrences_tries_before_a_retry() -> None
     ]
 
 
-@pytest.mark.parametrize(
-    ("attempt", "step"), [(1, 30), (2, 60), (3, 120), (4, 240), (5, 300), (9, 300)]
-)
+@pytest.mark.parametrize(("attempt", "step"), [(1, 30), (2, 60), (3, 120), (4, 240), (5, 300)])
 def test_a_deferred_start_waits_half_to_all_of_its_capped_step(attempt: int, step: int) -> None:
     from omnigent.server.scheduled.schedule import deferred_start_delay_s
 

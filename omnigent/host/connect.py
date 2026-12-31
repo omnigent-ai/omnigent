@@ -76,6 +76,7 @@ from omnigent.harness_aliases import (
 from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailability
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
+from omnigent.host.extension import HostExtension, load_host_extension
 from omnigent.host.frames import (
     DISK_STATUS_MAX_VOLUMES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
@@ -207,9 +208,11 @@ from omnigent.onboarding.harness_auth import (
 )
 from omnigent.onboarding.harness_install import (
     harness_cli_installed,
+    harness_cli_unusable_reason,
     harness_cli_version,
     harness_setup_hint,
     invalidate_harness_probe_caches,
+    launch_probe_scope,
     try_install_harness_cli,
     ui_install_key,
 )
@@ -695,6 +698,10 @@ _SILENT_CONNECT_ESCALATE_ATTEMPTS = 10
 
 # Capability discovery is advisory and must not delay the host channel forever.
 _HOST_CAPABILITY_INIT_TIMEOUT_S = 15.0
+# An optional in-process extension must not hold up the host channel or keep a
+# replacement daemon waiting for the lifecycle lock during shutdown.
+_HOST_EXTENSION_START_TIMEOUT_S = 1.0
+_HOST_EXTENSION_STOP_TIMEOUT_S = 5.0
 
 # Host-environment variables a spawned runner is allowed to inherit.
 # Deliberately an allowlist (not ``{**os.environ}``): the host runs as the
@@ -791,6 +798,7 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # cli._ensure_host_daemon), never to a (possibly hosted) runner.
         "OMNIGENT_CONFIG_HOME",
         "OMNIGENT_DATA_DIR",
+        "OMNIGENT_HARNESS_TMP_PARENT",
         # Path to the MCP sign-in status file; the executor must read the
         # same file the host lists in /mcp to reconnect after sign-in.
         "OMNIGENT_MCP_AUTH_STATUS_FILE",
@@ -1573,6 +1581,7 @@ class HostProcess:
         server_url: str,
         lifecycle_lock: DaemonLifecycleLock | None = None,
         interactive_shells: list[str] | None = None,
+        host_extension: HostExtension | None = None,
         server_still_ours: Callable[[], bool] | None = None,
         chrome_browser: ChromeBrowserHost | None = None,
         chrome_browser_requested: bool = False,
@@ -1588,6 +1597,7 @@ class HostProcess:
             and self-terminates once the record is deleted or reassigned.
         :param interactive_shells: Optional shell inventory override for tests.
             By default the host discovers its installed shells once at startup.
+        :param host_extension: Optional host-local background service.
         :param server_still_ours: For a local-mode host, reports whether the
             local server it started is still the one on ``server_url``; while
             it is ``False`` each attempt is treated as refused instead of dialing.
@@ -1609,6 +1619,12 @@ class HostProcess:
         # One switch at a time, so Chrome's state and config.yaml always agree.
         self._chrome_browser_switch_lock = asyncio.Lock()
         self._identity = identity
+        self._host_extension = host_extension
+        self._host_extension_start_task: asyncio.Task[None] | None = None
+        self._host_extension_stop_task: asyncio.Task[None] | None = None
+        self._host_extension_cleanup_task: asyncio.Task[None] | None = None
+        self._host_extension_stop_called = False
+        self._host_extension_stop_timed_out = False
         from omnigent.runner import pull_request_metadata
 
         # Every pull request metadata stamp names the host that read it. Whether this gh can
@@ -1848,6 +1864,113 @@ class HostProcess:
         self._lifecycle_task: asyncio.Task[None] | None = None
         self._lifecycle_lost = asyncio.Event()
 
+    async def _start_host_extension(self) -> None:
+        extension = self._host_extension
+        if extension is None:
+            return
+        task = asyncio.create_task(extension.start(), name="host-extension-start")
+        self._host_extension_start_task = task
+        try:
+            done, _ = await asyncio.wait({task}, timeout=_HOST_EXTENSION_START_TIMEOUT_S)
+        except asyncio.CancelledError:
+            task.add_done_callback(self._finish_host_extension_start)
+            task.cancel()
+            raise
+        if not done:
+            _logger.warning(
+                "Optional host extension start exceeded %.1fs; continuing host connection",
+                _HOST_EXTENSION_START_TIMEOUT_S,
+            )
+            task.add_done_callback(self._finish_host_extension_start)
+            task.cancel()
+            return
+        self._host_extension_start_task = None
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            _logger.warning("Optional host extension cancelled its own start")
+            self._schedule_host_extension_cleanup()
+        except Exception:
+            _logger.exception("Optional host extension could not start")
+            self._schedule_host_extension_cleanup()
+
+    def _schedule_host_extension_cleanup(self) -> None:
+        if self._host_extension is None or self._host_extension_cleanup_task is not None:
+            return
+        cleanup = asyncio.create_task(self._stop_host_extension(), name="host-extension-cleanup")
+        self._host_extension_cleanup_task = cleanup
+        cleanup.add_done_callback(self._finish_host_extension_cleanup)
+
+    def _finish_host_extension_start(self, task: asyncio.Task[None]) -> None:
+        """Clean up a start that finished after its caller stopped waiting."""
+        if self._host_extension_start_task is not task:
+            return
+        self._host_extension_start_task = None
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            _logger.exception("Optional host extension failed after start timeout")
+        if self._host_extension is None:
+            return
+        if not self._host_extension_stop_called:
+            self._schedule_host_extension_cleanup()
+        elif self._host_extension_stop_task is None:
+            self._host_extension = None
+
+    def _finish_host_extension_cleanup(self, task: asyncio.Task[None]) -> None:
+        if self._host_extension_cleanup_task is task:
+            self._host_extension_cleanup_task = None
+        if not task.cancelled():
+            try:
+                task.result()
+            except Exception:
+                _logger.exception("Optional host extension cleanup failed")
+
+    def _finish_host_extension_stop(self, task: asyncio.Task[None]) -> None:
+        if self._host_extension_stop_task is not task:
+            return
+        self._host_extension_stop_task = None
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            _logger.exception("Optional host extension could not stop cleanly")
+        finally:
+            # A timed-out start may still be running. Keep its PID ownership
+            # until that task actually settles, even after stop() completes.
+            if self._host_extension_start_task is None:
+                self._host_extension = None
+
+    async def _stop_host_extension(self) -> None:
+        extension = self._host_extension
+        if extension is None:
+            return
+        start_task = self._host_extension_start_task
+        if start_task is not None and not start_task.done():
+            start_task.cancel()
+        if not self._host_extension_stop_called:
+            self._host_extension_stop_called = True
+            task = asyncio.create_task(extension.stop(), name="host-extension-stop")
+            self._host_extension_stop_task = task
+            task.add_done_callback(self._finish_host_extension_stop)
+        else:
+            task = self._host_extension_stop_task
+            if task is None or self._host_extension_stop_timed_out:
+                return
+        done, _ = await asyncio.wait({task}, timeout=_HOST_EXTENSION_STOP_TIMEOUT_S)
+        if not done:
+            self._host_extension_stop_timed_out = True
+            _logger.warning(
+                "Optional host extension stop exceeded %.1fs; continuing host shutdown",
+                _HOST_EXTENSION_STOP_TIMEOUT_S,
+            )
+            task.cancel()
+        else:
+            self._finish_host_extension_stop(task)
+
     def _tracked_runner_pids(self) -> set[int]:
         """Return child PIDs whose exit status still belongs to a process handle.
 
@@ -1866,6 +1989,8 @@ class HostProcess:
         zygote_pid = self._zygote.unreaped_pid if self._zygote is not None else None
         if zygote_pid is not None:
             pids.add(zygote_pid)
+        if self._host_extension is not None:
+            pids.update(self._host_extension.owned_pids)
         # asyncio collects the host-owned Chrome's exit; the supervisor reads its code.
         chrome_pid = self._chrome_browser.child_pid if self._chrome_browser is not None else None
         if chrome_pid is not None:
@@ -1952,7 +2077,13 @@ class HostProcess:
             return 0
         if child_pids is None:
             child_pids = self._orphan_child_pids()
-        tracked = self._tracked_runner_pids()
+        try:
+            tracked = self._tracked_runner_pids()
+        except Exception:
+            # An extension that cannot report its children must not let the
+            # orphan reaper consume exit statuses that it still owns.
+            _logger.exception("Could not identify host-owned child processes")
+            return 0
         reaped = 0
         for pid in child_pids:
             if pid in tracked:
@@ -2393,9 +2524,11 @@ class HostProcess:
         log_runner_id = (
             token_bound_runner_id(frame.binding_token) if frame.binding_token.strip() else None
         )
+        # The probe scope lets a refusal name this launch's own CLI probe outcome.
         with (
             runner_log_scope(frame.session_id, log_runner_id),
             scheduled_run_scope(frame.scheduled_run, session_id=frame.session_id),
+            launch_probe_scope(),
         ):
             _logger.info(
                 "Runner launch requested",
@@ -2481,11 +2614,19 @@ class HostProcess:
                     )
         if not harness_ready:
             setup_hint = await asyncio.to_thread(harness_setup_hint, frame.harness)
+            # Say whether the CLI is missing or outdated; None when the CLI isn't
+            # the cause (e.g. missing credentials), so the message stays as before.
+            unusable_reason = (
+                await asyncio.to_thread(harness_cli_unusable_reason, frame.harness)
+                if frame.harness is not None
+                else None
+            )
+            reason = f" ({unusable_reason})" if unusable_reason else ""
             return self._launch_failed(
                 frame,
                 (
                     f"harness {frame.harness!r} is not configured on host "
-                    f"{self._identity.name!r} — {setup_hint}"
+                    f"{self._identity.name!r}{reason} — {setup_hint}"
                 ),
                 error_code=HARNESS_NOT_CONFIGURED_ERROR_CODE,
             )
@@ -2628,7 +2769,15 @@ class HostProcess:
         # the spawn land and then tear that runner down.
         with self._host_subprocess_op():
             spawn = asyncio.ensure_future(
-                asyncio.to_thread(self._spawn_runner_proc, env, _session_slug, workspace)
+                asyncio.to_thread(
+                    self._spawn_runner_with_extension,
+                    env,
+                    _session_slug,
+                    workspace,
+                    session_id=frame.session_id,
+                    harness=frame.harness,
+                    runner_id=runner_id,
+                )
             )
             try:
                 proc, log_path = await asyncio.shield(spawn)
@@ -2783,6 +2932,31 @@ class HostProcess:
             self._zygote_disabled = True
             return None
         return zygote
+
+    def _spawn_runner_with_extension(
+        self,
+        env: dict[str, str],
+        session_slug: str,
+        workspace: Path,
+        *,
+        session_id: str | None,
+        harness: str | None,
+        runner_id: str,
+    ) -> tuple[subprocess.Popen[bytes] | ZygoteRunnerProc, Path]:
+        """Prepare optional host-local state without delaying the event loop."""
+        extension = self._host_extension
+        if extension is not None:
+            try:
+                extension.before_runner_spawn(
+                    session_id=session_id,
+                    harness=harness,
+                    workspace=workspace,
+                    runner_id=runner_id,
+                    server_url=self._server_url,
+                )
+            except Exception:
+                _logger.exception("Optional host extension could not prepare runner launch")
+        return self._spawn_runner_proc(env, session_slug, workspace)
 
     def _spawn_runner_proc(
         self,
@@ -6374,8 +6548,9 @@ class HostProcess:
 
         Connects to the server, sends hello, and enters the
         receive loop. Reconnects with exponential backoff on
-        disconnect. Ctrl-C exits cleanly; SIGTERM/SIGHUP are logged and end
-        the process (see :mod:`omnigent.host.crash_reporting`).
+        disconnect. Ctrl-C and task cancellation enter the graceful cleanup
+        path; SIGTERM/SIGHUP are logged and end the process without running
+        that path (see :mod:`omnigent.host.crash_reporting`).
 
         :returns: None. Runs until the process is terminated.
         :raises HostConnectError: On a permanent failure — auth /
@@ -6436,6 +6611,7 @@ class HostProcess:
         backoff = _RECONNECT_BASE_S
         rate_limit_backoff = 0.0
         try:
+            await self._start_host_extension()
             self._deferred_warmup_task = asyncio.create_task(
                 self._warm_up_after_first_dial(), name="host-deferred-warmup"
             )
@@ -6756,6 +6932,7 @@ class HostProcess:
             # runners via Popen, so any of their still-orphaned tool
             # grandchildren are now reapable and no tracked pid can be stolen.
             self._reap_orphans_once()
+            await self._stop_host_extension()
             # Stop the runner zygote last: its forked children were just
             # terminated above, and closing its control socket lets it exit.
             if self._zygote is not None:
@@ -8214,6 +8391,7 @@ def _serve_host_until_exit(
         server_url,
         lifecycle_lock=lifecycle_lock,
         interactive_shells=interactive_shells,
+        host_extension=load_host_extension(),
         server_still_ours=server_still_ours,
         chrome_browser=chrome_browser_host,
         chrome_browser_requested=chrome_browser,
