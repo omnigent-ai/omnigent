@@ -33,6 +33,7 @@ import {
   SPACE_REPORT_MESSAGE_TYPE,
 } from "../sdk/spaceProtocol";
 import * as spaceApi from "../api/spaceApi";
+import { SPACE_PENDING_INPUT_ARM_DELAY_MS } from "./SpacePendingInputPopover";
 import { FRAME_ERROR_THROTTLE_MS } from "./spaceFrameErrors";
 import {
   setEmbedRoot,
@@ -520,7 +521,12 @@ describe("SpaceFrame", () => {
       });
 
     await list("t1");
-    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    const allow = await screen.findByRole("button", { name: "Allow" });
+    const clock = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.now() + SPACE_PENDING_INPUT_ARM_DELAY_MS);
+    fireEvent.click(allow);
+    clock.mockRestore();
     await waitFor(() => expect(ticketRead).toHaveBeenCalledOnce());
     expect(ticketRead).toHaveBeenLastCalledWith(
       { projectId: "project-1", viewerId: null },
@@ -2858,13 +2864,23 @@ describe("ticket read consent", () => {
   const MANAGER_APP: Space = { ...APP, permissions: { ...APP.permissions, manage: true } };
   const PROMPT = "Let this space read this project’s tickets?";
 
+  let now: number;
   beforeEach(() => {
+    now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
     ticketRead.mockClear();
     vi.mocked(projectsApi.getProject).mockClear();
     vi.mocked(spaceApi.reportSpaceFrameError).mockClear();
     FakeMessageChannel.created = [];
     vi.stubGlobal("MessageChannel", FakeMessageChannel);
   });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  function answerAfterArming(button: HTMLElement) {
+    now += SPACE_PENDING_INPUT_ARM_DELAY_MS;
+    fireEvent.click(button);
+  }
 
   /** Answers the project read: a name for a project the viewer can see, else the HTTP status to refuse with. */
   function stubProjects(projects: Record<string, string | number>) {
@@ -2950,7 +2966,7 @@ describe("ticket read consent", () => {
     expect(await screen.findByText(PROMPT)).toBeVisible();
     // Nothing is read before the viewer answers.
     expect(ticketRead).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    answerAfterArming(screen.getByRole("button", { name: "Allow" }));
     await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
 
     list("t2");
@@ -2962,7 +2978,7 @@ describe("ticket read consent", () => {
   it("does not ask again on a reload of the same revision, once allowed", async () => {
     const first = connectTickets();
     first.list("t1");
-    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    answerAfterArming(await screen.findByRole("button", { name: "Allow" }));
     await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
     first.view.unmount();
 
@@ -2976,7 +2992,7 @@ describe("ticket read consent", () => {
   it("asks again in another project's Home, or for another viewer, than the one allowed", async () => {
     const first = connectTickets();
     first.list("t1");
-    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    answerAfterArming(await screen.findByRole("button", { name: "Allow" }));
     await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
     first.view.unmount();
 
@@ -2998,7 +3014,7 @@ describe("ticket read consent", () => {
   it("asks again on the next page load after Ask again forgets the Allow", async () => {
     const first = connectTickets();
     first.list("t1");
-    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    answerAfterArming(await screen.findByRole("button", { name: "Allow" }));
     await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
     first.view.unmount();
 
@@ -3014,7 +3030,7 @@ describe("ticket read consent", () => {
     const olderServerApp = { ...MANAGER_APP, viewer_principal_id: undefined };
     const first = connectTickets({ app: olderServerApp });
     first.list("t1");
-    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    answerAfterArming(await screen.findByRole("button", { name: "Allow" }));
     await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
     first.view.unmount();
 
@@ -3027,7 +3043,7 @@ describe("ticket read consent", () => {
   it("asks again after a reload that shows a new revision of a space the viewer doesn't own", async () => {
     const first = connectTickets();
     first.list("t1");
-    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    answerAfterArming(await screen.findByRole("button", { name: "Allow" }));
     await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
     first.view.unmount();
 
@@ -3040,7 +3056,7 @@ describe("ticket read consent", () => {
   it("still refuses a remembered Allow's reads while the project's Home is not on screen", async () => {
     const first = connectTickets();
     first.list("t1");
-    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    answerAfterArming(await screen.findByRole("button", { name: "Allow" }));
     await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
     first.view.unmount();
 
@@ -3061,7 +3077,7 @@ describe("ticket read consent", () => {
 
     list("t1");
     await screen.findByText(PROMPT);
-    fireEvent.click(screen.getByRole("button", { name: "Don’t allow" }));
+    answerAfterArming(screen.getByRole("button", { name: "Don’t allow" }));
     await waitFor(() =>
       expect(responseFor("t1")).toMatchObject({
         ok: false,
@@ -3089,7 +3105,7 @@ describe("ticket read consent", () => {
 
     list("t1");
     await screen.findByText(PROMPT);
-    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    answerAfterArming(screen.getByRole("button", { name: "Not now" }));
     await waitFor(() =>
       expect(responseFor("t1")).toMatchObject({ ok: false, error: { code: "PERMISSION_DENIED" } }),
     );
@@ -3106,7 +3122,7 @@ describe("ticket read consent", () => {
     list("t2");
     expect(await screen.findAllByText(PROMPT)).toHaveLength(1);
     expect(ticketRead).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    answerAfterArming(screen.getByRole("button", { name: "Allow" }));
 
     await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
     expect(responseFor("t1")).toMatchObject({ ok: true });
@@ -3151,7 +3167,7 @@ describe("ticket read consent", () => {
     await waitFor(() => expect(screen.queryByText(PROMPT)).toBeNull());
     showHome(true);
     expect(await screen.findByText(PROMPT)).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    answerAfterArming(screen.getByRole("button", { name: "Allow" }));
     await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
   });
   it("reads a named project from a space that is not any project's Home, once the prompt names it and the viewer allows it", async () => {
@@ -3163,7 +3179,7 @@ describe("ticket read consent", () => {
     expect(within(dialog).getByText(PROMPT)).toBeVisible();
     expect(dialog).toHaveTextContent("Platform");
     expect(ticketRead).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    answerAfterArming(screen.getByRole("button", { name: "Allow" }));
 
     await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
     expect(projectsApi.getProject).toHaveBeenCalledWith("project-2", expect.any(AbortSignal));
@@ -3180,12 +3196,12 @@ describe("ticket read consent", () => {
     const { list, responseFor } = connectTickets({ project: null });
 
     list("t1", { projectId: "project-2" });
-    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    answerAfterArming(await screen.findByRole("button", { name: "Allow" }));
     await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
 
     list("t2", { projectId: "project-3" });
     expect(await screen.findByRole("dialog")).toHaveTextContent("Billing");
-    fireEvent.click(screen.getByRole("button", { name: "Don’t allow" }));
+    answerAfterArming(screen.getByRole("button", { name: "Don’t allow" }));
     await waitFor(() =>
       expect(responseFor("t2")).toMatchObject({
         ok: false,
@@ -3280,7 +3296,7 @@ describe("ticket read consent", () => {
 
     list("t1", { projectId: HOME_PROJECT.id });
     expect(await screen.findByRole("dialog")).toHaveTextContent(HOME_PROJECT.name);
-    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    answerAfterArming(screen.getByRole("button", { name: "Allow" }));
 
     await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
     expect(projectsApi.getProject).not.toHaveBeenCalled();
@@ -3307,7 +3323,7 @@ describe("ticket read consent", () => {
     await names.slice(0, 5).reduce<Promise<void>>(async (previous, name, index) => {
       await previous;
       list(`t${index}`, { projectId: name });
-      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+      answerAfterArming(await screen.findByRole("button", { name: "Allow" }));
       await waitFor(() => expect(responseFor(`t${index}`)).toMatchObject({ ok: true }));
     }, Promise.resolve());
 
@@ -3366,10 +3382,10 @@ describe("ticket read consent", () => {
     expect(dialog).not.toHaveTextContent("Billing");
     expect(await screen.findAllByText(PROMPT)).toHaveLength(1);
 
-    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    answerAfterArming(screen.getByRole("button", { name: "Allow" }));
     await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
     expect(await screen.findByRole("dialog")).toHaveTextContent("Billing");
-    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    answerAfterArming(screen.getByRole("button", { name: "Allow" }));
     await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
   });
 
@@ -3380,12 +3396,7 @@ describe("ticket read consent", () => {
     list("t2", { projectId: "project-3" });
     expect(await screen.findByRole("dialog")).toHaveTextContent("Platform");
     // Long enough after the question appeared for a pointer press to count.
-    await act(
-      () =>
-        new Promise<void>((resolve) => {
-          setTimeout(resolve, 300);
-        }),
-    );
+    now += SPACE_PENDING_INPUT_ARM_DELAY_MS;
 
     fireEvent.click(screen.getByRole("button", { name: "Allow" }), { detail: 1 });
     await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
@@ -3397,12 +3408,7 @@ describe("ticket read consent", () => {
     expect(responseFor("t2")).toBeUndefined();
 
     // A slow double-click's second click comes later, but is still the second click.
-    await act(
-      () =>
-        new Promise<void>((resolve) => {
-          setTimeout(resolve, 300);
-        }),
-    );
+    now += SPACE_PENDING_INPUT_ARM_DELAY_MS;
     fireEvent.click(screen.getByRole("button", { name: "Allow" }), { detail: 2 });
     expect(screen.getByRole("dialog")).toHaveTextContent("Billing");
     expect(responseFor("t2")).toBeUndefined();
@@ -3429,7 +3435,7 @@ describe("ticket read consent", () => {
     expect(await screen.findByRole("dialog")).toHaveTextContent("Platform");
 
     cancel("t2");
-    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    answerAfterArming(screen.getByRole("button", { name: "Allow" }));
     await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
     await waitFor(() => expect(screen.queryByText(PROMPT)).toBeNull());
     expect(ticketRead).toHaveBeenCalledTimes(1);
@@ -3497,7 +3503,7 @@ describe("ticket read consent", () => {
     // The first lookup never answers; its caller gives up, and the second question shows.
     cancel("t1");
     expect(await screen.findByRole("dialog")).toHaveTextContent("Billing");
-    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    answerAfterArming(screen.getByRole("button", { name: "Allow" }));
     await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
     expect(ticketRead).toHaveBeenCalledTimes(1);
   });
@@ -3539,7 +3545,7 @@ describe("ticket read consent", () => {
     stubProjects({ "project-2": "Platform", "project-3": "Billing" });
     const first = connectTickets({ project: null });
     first.list("t1", { projectId: "project-2" });
-    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    answerAfterArming(await screen.findByRole("button", { name: "Allow" }));
     await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
     first.view.unmount();
 
