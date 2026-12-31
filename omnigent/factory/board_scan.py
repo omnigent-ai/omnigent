@@ -10,7 +10,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Protocol
@@ -272,6 +272,11 @@ class BoardScan:
         enabled: Callable[[], bool] = lambda: True,
         owned_projects: OwnedProjects | None = None,
         delivery: BoardScanDelivery | None = None,
+        local_delivery: Callable[
+            [Project, str, TurnDeliveryRequest],
+            Awaitable[Literal["delivered", "retry", "refused"]],
+        ]
+        | None = None,
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
         github_transport: httpx.AsyncBaseTransport | None = None,
@@ -286,6 +291,7 @@ class BoardScan:
         self._enabled = enabled
         self._owned_projects = owned_projects
         self._delivery = delivery
+        self._local_delivery = local_delivery
         self._clock = clock
         runtime.backlog.enabled = self._open
         self._monotonic = monotonic
@@ -418,6 +424,10 @@ class BoardScan:
         with scope:
             if not await asyncio.to_thread(self._runtime.project_active, project):
                 return
+            if (
+                self._delivery is not None or self._local_delivery is not None
+            ) and self._runtime.beta_ready():
+                await self._fleet_question_tick(workspace, project, deadline)
             raw = project.config.get("reliability")
             settings = raw if isinstance(raw, dict) else {}
             if settings.get("enabled") is False:
@@ -838,6 +848,147 @@ class BoardScan:
                     unreadable_tickets,
                     invalid_waits,
                 )
+
+    async def _fleet_question_tick(
+        self, workspace: int, project: Project, deadline: float
+    ) -> None:
+        """Expire, notify, then nudge this project's bounded fleet question set."""
+        from omnigent.factory.beta.fleet_questions import (
+            MAX_SENDS_PER_TICK,
+            WAVE1_SIZE,
+            FleetQuestions,
+            answer_message,
+            question_message,
+            wave2_ready,
+        )
+        from omnigent.factory.beta.store import BetaRevisionConflictError
+
+        delivery = self._delivery
+        local_delivery = self._local_delivery
+        if delivery is None and local_delivery is None:
+            return
+
+        async def send(
+            session_id: str, request: TurnDeliveryRequest
+        ) -> Literal["delivered", "retry", "refused"]:
+            if delivery is not None:
+                return await delivery.deliver(project, (session_id,), request)
+            assert local_delivery is not None
+            return await local_delivery(project, session_id, request)
+
+        service = FleetQuestions(self._runtime.beta, project.id)
+        questions = await asyncio.to_thread(service._scan)
+        questions = [
+            q
+            for q in questions
+            if q.get("state") == "open"
+            or (
+                q.get("state") in {"answered", "expired"}
+                and not q.get("asker_notified")
+                and not q.get("asker_notification_abandoned_at")
+            )
+        ]
+        if not questions:
+            return
+        now = int(self._clock())
+        for question in questions:
+            if question.get("state") == "open" and now >= question.get("deadline_at", 0):
+                if await asyncio.to_thread(service.expire_if_overdue, question["id"], now):
+                    question.update(state="expired", expired_at=now, asker_notified=False)
+        sends = 0
+        for question in questions:
+            if question.get("state") not in {"answered", "expired"} or question.get(
+                "asker_notified"
+            ):
+                continue
+            completed_at = question.get("answered_at") or question.get("expired_at") or now
+            if now >= completed_at + 3600:
+                await asyncio.to_thread(service.abandon_asker_notification, question["id"], now)
+                continue
+            if (
+                sends >= MAX_SENDS_PER_TICK
+                or self._monotonic() >= deadline
+                or not await asyncio.to_thread(self._open)
+            ):
+                return
+            stable = uuid.uuid5(
+                uuid.NAMESPACE_URL, f"fleet-result:{workspace}:{project.id}:{question['id']}"
+            ).hex
+            request = TurnDeliveryRequest(
+                workspace_id=workspace,
+                project_id=project.id,
+                stable_id=stable,
+                text=answer_message(question),
+                user_id=project.user_id,
+                automatic="ticket_update",
+            )
+            sends += 1
+            try:
+                outcome = await send(question["asker_session_id"], request)
+                if outcome == "delivered":
+                    await asyncio.to_thread(service.mark_asker_notified, question["id"], now)
+            except BetaRevisionConflictError:
+                continue
+            except Exception:  # noqa: BLE001 - Retry without logging untrusted delivery data.
+                continue
+        for question in questions:
+            if question.get("state") != "open":
+                continue
+            candidates = question.get("candidates", [])
+            ready = wave2_ready(question, now)
+            eligible = candidates if ready else candidates[:WAVE1_SIZE]
+            for candidate in eligible:
+                if candidate.get("state") != "pending":
+                    continue
+                if (
+                    sends >= MAX_SENDS_PER_TICK
+                    or self._monotonic() >= deadline
+                    or not await asyncio.to_thread(self._open)
+                ):
+                    return
+                session_id = candidate["session_id"]
+                stable = uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"fleet-ask:{workspace}:{project.id}:{question['id']}:{session_id}",
+                ).hex
+                request = TurnDeliveryRequest(
+                    workspace_id=workspace,
+                    project_id=project.id,
+                    stable_id=stable,
+                    text=question_message(question),
+                    user_id=project.user_id,
+                    automatic="ticket_update",
+                )
+                sends += 1
+                try:
+                    current = await asyncio.to_thread(service.get, question["id"])
+                    if (
+                        current is None
+                        or current.get("state") != "open"
+                        or now >= current.get("deadline_at", 0)
+                    ):
+                        break
+                    outcome = await send(session_id, request)
+                    await asyncio.to_thread(
+                        service.mark_nudge_result,
+                        question["id"],
+                        session_id,
+                        sent=outcome == "delivered",
+                        error=None if outcome == "delivered" else outcome,
+                        now=now,
+                    )
+                except BetaRevisionConflictError:
+                    break
+                except Exception:  # noqa: BLE001 - Do not log untrusted delivery data.
+                    with suppress(Exception):
+                        await asyncio.to_thread(
+                            service.mark_nudge_result,
+                            question["id"],
+                            session_id,
+                            sent=False,
+                            error="retry",
+                            now=now,
+                        )
 
     async def _merge_wakes(
         self,

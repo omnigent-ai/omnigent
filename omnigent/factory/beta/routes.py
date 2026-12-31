@@ -19,6 +19,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import StatementError
 
 from omnigent.db.account_authority import current_account_user
@@ -26,6 +27,7 @@ from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import Project
 from omnigent.entities.project import is_project_owner
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta.fleet_questions import FleetQuestions, discover_candidates
 from omnigent.factory.beta.memory import (
     MemoryEdit,
     MemoryList,
@@ -287,8 +289,157 @@ def telemetry_routes(router: APIRouter, gate: BetaGate) -> None:
         )
 
 
+class FleetAskBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    session_id: str
+    topic: str = Field(min_length=1, max_length=200)
+    question: str = Field(min_length=1, max_length=1500)
+    deadline_minutes: int = Field(default=30, ge=1, le=240)
+
+
+class FleetActionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    session_id: str
+    text: str = Field(default="", max_length=3000)
+
+
+class FleetWithdrawBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    session_id: str | None = None
+
+
+async def _fleet_session(request: Request, caller: BetaCaller, session_id: str) -> None:
+    from omnigent.server.routes._auth_helpers import require_access
+
+    factory = request.app.state.factory
+    session = await asyncio.to_thread(factory.project_session, caller.project, session_id)
+    if session is None:
+        raise _not_found()
+    await require_access(
+        caller.user_id,
+        session_id,
+        LEVEL_EDIT,
+        request.app.state.permission_store,
+        factory.conversation_store,
+    )
+
+
+def fleet_question_routes(router: APIRouter, gate: BetaGate) -> None:
+    """Project peer questions, gated by the caller's project access."""
+    base = "/v1/projects/{project_id}/fleet-questions"
+    reader = Annotated[BetaCaller, Depends(gate.project())]
+    editor = Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_EDIT))]
+
+    @router.get(base)
+    async def list_questions(
+        request: Request,
+        caller: reader,
+        state: str | None = None,
+        asker_session_id: str | None = None,
+        candidate_session_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        service = FleetQuestions(request.app.state.factory.beta, caller.project.id)
+        return await asyncio.to_thread(
+            service.list_questions,
+            state=state,
+            asker_session_id=asker_session_id,
+            candidate_session_id=candidate_session_id,
+            limit=limit,
+        )
+
+    @router.post(base)
+    async def ask_question(request: Request, body: FleetAskBody, caller: editor) -> dict[str, Any]:
+        await _fleet_session(request, caller, body.session_id)
+        runtime = request.app.state.factory
+        candidates = await asyncio.to_thread(discover_candidates, runtime, caller.project)
+        identity = await asyncio.to_thread(
+            runtime.session_identity, body.session_id, caller.project.id
+        )
+        service = FleetQuestions(runtime.beta, caller.project.id)
+        return await asyncio.to_thread(
+            service.ask,
+            body.topic,
+            body.question,
+            asker_session_id=body.session_id,
+            asker_user_id=caller.user_id,
+            asker_identity_id=identity,
+            deadline_minutes=body.deadline_minutes,
+            candidates=candidates,
+        )
+
+    @router.get(f"{base}/{{question_id}}")
+    async def get_question(request: Request, question_id: str, caller: reader) -> dict[str, Any]:
+        service = FleetQuestions(request.app.state.factory.beta, caller.project.id)
+        question = await asyncio.to_thread(service.get, question_id)
+        if question is None:
+            raise _not_found()
+        return question
+
+    @router.post(f"{base}/{{question_id}}/answer")
+    async def answer_question(
+        request: Request, question_id: str, body: FleetActionBody, caller: editor
+    ) -> dict[str, Any]:
+        await _fleet_session(request, caller, body.session_id)
+        runtime = request.app.state.factory
+        identity = await asyncio.to_thread(
+            runtime.session_identity, body.session_id, caller.project.id
+        )
+        service = FleetQuestions(runtime.beta, caller.project.id)
+        return await asyncio.to_thread(
+            service.answer,
+            question_id,
+            body.text,
+            responder_session_id=body.session_id,
+            responder_user_id=caller.user_id,
+            responder_identity_id=identity,
+        )
+
+    @router.post(f"{base}/{{question_id}}/pass")
+    async def pass_question(
+        request: Request, question_id: str, body: FleetActionBody, caller: editor
+    ) -> dict[str, Any]:
+        await _fleet_session(request, caller, body.session_id)
+        service = FleetQuestions(request.app.state.factory.beta, caller.project.id)
+        return await asyncio.to_thread(
+            service.record_pass, question_id, session_id=body.session_id, reason=body.text
+        )
+
+    @router.post(f"{base}/{{question_id}}/withdraw")
+    async def withdraw_question(
+        request: Request,
+        question_id: str,
+        caller: editor,
+        body: FleetWithdrawBody | None = None,
+    ) -> dict[str, Any]:
+        service = FleetQuestions(request.app.state.factory.beta, caller.project.id)
+        question = await asyncio.to_thread(service.get, question_id)
+        if question is None:
+            raise _not_found()
+        if caller.level < LEVEL_MANAGE:
+            if (
+                body is None
+                or body.session_id is None
+                or question.get("asker_user_id") != caller.user_id
+            ):
+                raise OmnigentError(
+                    "Only the asker or a manager can withdraw", code=ErrorCode.FORBIDDEN
+                )
+            await _fleet_session(request, caller, body.session_id)
+        return await asyncio.to_thread(
+            service.withdraw,
+            question_id,
+            actor_session_id=body.session_id if body is not None else None,
+            is_manager=caller.level >= LEVEL_MANAGE,
+        )
+
+
 #: Functions that add a beta feature's routes to the beta router, given its gate.
-ROUTES: list[Callable[[APIRouter, BetaGate], None]] = [memory_routes, telemetry_routes]
+ROUTES: list[Callable[[APIRouter, BetaGate], None]] = [
+    memory_routes,
+    telemetry_routes,
+    fleet_question_routes,
+]
 
 
 def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
