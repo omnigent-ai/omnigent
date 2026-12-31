@@ -97,6 +97,7 @@ from omnigent.stores.space_store import (
     MAX_OWNED_PAGE_SIZE,
     MAX_SPACE_NAME_CHARS,
     AccessWithheld,
+    Busy,
     PrefixedFiles,
     Space,
     SpaceFiles,
@@ -1202,27 +1203,34 @@ class SpaceService:
             "owner_registration": space.owner_registration,
         }
 
-    def _reconciled_settings(self, space: Space) -> dict:
+    def _reconciled_settings(self, space: Space, *, template_required: bool = False) -> dict:
         """The settings, first bringing their name in line with the metadata's (the one a
         rename writes first) when a rename stopped between the two, and, when the owner reads
-        them, the owner they name with the space's own. Best effort."""
+        them, the owner they name with the space's own. Best effort. With *template_required*,
+        for the template list, only a template is repaired, and when it is published an owner
+        repair that is due but can't be made now (its lock is busy, or the write failed) raises
+        :class:`Busy`, retryable, rather than answer with settings naming someone else; under a
+        fence admitted for another space it is skipped, as otherwise."""
         # One read of the head serves the settings and both checks.
         stored = self._state(space).get("settings", "current")
         settings = self._settings_from(space, stored)
-        if stored is not None and (
-            stored.value.get("name") != space.name
-            # The space's owner comes from the store, never from its settings, which others who
-            # may publish can write. Only the owner's own read repairs it.
-            or (
-                stored.value.get("owner_id") != space.owner_id
-                and self.viewer.user_id == space.owner_id
-            )
-        ):
+        if template_required and settings["mode"] != "template":
+            # Left off the template list either way: its repair waits for a read that shows it.
+            return settings
+        required = template_required
+        # The space's owner comes from the store, never from its settings, which others who may
+        # publish can write. Only the owner's own read repairs it.
+        owner_due = (
+            stored is not None
+            and stored.value.get("owner_id") != space.owner_id
+            and self._is_viewer(space.owner_id, space.owner_registration)
+        )
+        if stored is not None and (stored.value.get("name") != space.name or owner_due):
             if fences_another_space(space.id):
                 # Read under a fence admitted for another space: the repair is a write to this
                 # one, its own owner's to make. Answer with the name the metadata holds.
                 return {**settings, "name": space.name}
-            repaired = False
+            repaired, held, failure = False, False, None
             try:
                 with self._files(space).exclusive("lifecycle") as held:
                     # Read again under the lock: a rename that finished since this request
@@ -1231,11 +1239,28 @@ class SpaceService:
                     if current is not None:
                         settings = self._save_settings(current, name=current.name)
                         repaired = True
-            except (StoreError, OSError):
+            except (StoreError, OSError) as error:
                 _log.warning("could not repair a space's settings", exc_info=True)
+                failure = error
             if repaired and self._on_repair is not None:
                 # Outside the file lock: the cache's own lock is never held across a store call.
                 self._on_repair(space.id)
+            if required and owner_due and not repaired and (failure is not None or not held):
+                # Read only now, on a failed repair. Unpublished or unreadable, the template is
+                # left out of the list either way, so the list doesn't wait for it.
+                try:
+                    listed = self._publication(space) is not None
+                except (NotFound, CorruptData):
+                    listed = False
+                except (StoreError, OSError) as error:
+                    # Whether it is listed can't be told now either: retried, like the repair.
+                    raise Busy(
+                        "A template's owner couldn't be corrected just now; retry"
+                    ) from error
+                if listed:
+                    raise Busy(
+                        "A template's owner couldn't be corrected just now; retry"
+                    ) from failure
         return settings
 
     def _save_settings(self, space: Space, **changes: Any) -> dict:
@@ -1243,7 +1268,7 @@ class SpaceService:
         # cache reads from the store, so the head read here is never a stale cached one.
         store = self._state(space)
         current = store.get("settings", "current")
-        value = {**self._settings(space), **changes}
+        value = {**self._settings_from(space, current), **changes}
         operation_id = "settings-" + _digest(
             [current.version if current else None, value, self.viewer.user_id]
         )
@@ -1979,7 +2004,7 @@ class SpaceService:
             raise NotFound("Template not found")
         owner = settings["owner_id"]
         registration = settings.get("owner_registration")
-        mine = owner == self.viewer.user_id and registration == self.viewer.registration
+        mine = self._is_viewer(owner, registration)
         try:
             usable = mine or (
                 settings.get("mode") == "template"
@@ -2032,9 +2057,21 @@ class SpaceService:
             _log.warning("could not record an opened template on the shelf", exc_info=True)
 
     def _owns_template(self, settings: dict) -> bool:
+        # Exact, not :meth:`_is_viewer`: whether the viewer's own templates list has it, which
+        # the store looks up by their exact username. An owner under another case keeps the
+        # link they opened, or the template would be in neither list.
         return (
             settings.get("owner_id") == self.viewer.user_id
             and settings.get("owner_registration") == self.viewer.registration
+        )
+
+    def _is_viewer(self, user_id: Any, registration: Any) -> bool:
+        """Whether the owner *user_id* and *registration* (a space's, or the ones its settings
+        name) are the viewer, by the deployment's usernames (:meth:`SpaceAccess.same_user`)."""
+        return (
+            isinstance(user_id, str)
+            and self.access.same_user(user_id, self.viewer.user_id)
+            and registration == self.viewer.registration
         )
 
     def _template_item(self, template_id: str, settings: dict, revision: dict) -> dict:
@@ -2089,7 +2126,8 @@ class SpaceService:
         )
         owned: list[dict] = []
         for space in spaces:
-            if self._settings(space)["mode"] != "template":
+            # Repaired before the template's owner check, so the owner's template isn't left out.
+            if self._reconciled_settings(space, template_required=True)["mode"] != "template":
                 continue
             try:
                 found = self._template(self.store.template_id(space.id))
