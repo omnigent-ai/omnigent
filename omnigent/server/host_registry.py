@@ -801,6 +801,8 @@ class HostRegistry:
         self._registration_waiters: dict[
             tuple[int, str], list[tuple[asyncio.AbstractEventLoop, asyncio.Event]]
         ] = {}
+        # Deployments may wrap this after app construction and call the previous value.
+        # It runs in a worker thread.
         self.launch_authorizer: (
             Callable[[str, str, str | None, str | None, bool, str | None], None] | None
         ) = None
