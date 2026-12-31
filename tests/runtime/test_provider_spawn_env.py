@@ -27,6 +27,7 @@ import shlex
 import socket
 import sys
 import time
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -432,7 +433,17 @@ def test_codex_nonbrokered_credentials_rejected_before_provider_resolution(
     resolve_provider.assert_not_called()
 
 
-def test_codex_gateway_binding_uses_only_placeholder_auth(config_home: Path) -> None:
+def test_codex_gateway_binding_uses_only_placeholder_auth(
+    config_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.inner import codex_harness
+
+    monkeypatch.setenv("HARNESS_CODEX_DIRECT_GATEWAY_AUTH", "true")
+    monkeypatch.setenv("HARNESS_CODEX_GATEWAY_PROFILE_CONFIG_FILE", "/private/profile.ini")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", "/private/profile.ini")
+    monkeypatch.setenv(
+        "HARNESS_CODEX_GATEWAY_AUTH_CONFIG", json.dumps({"command": "other-helper"})
+    )
     _write_config(config_home, _openai_default_config())
     spec, _, binding = _brokered_codex_spec(
         CredentialSourceSpec(
@@ -448,6 +459,24 @@ def test_codex_gateway_binding_uses_only_placeholder_auth(config_home: Path) -> 
     assert env["HARNESS_CODEX_ENABLE_WEB_SEARCH"] == "false"
     assert env["HARNESS_CODEX_DISABLE_NATIVE_TOOLS"] == "true"
     assert "/private/model-token.sock" not in env["HARNESS_CODEX_GATEWAY_AUTH_COMMAND"]
+    assert env["HARNESS_CODEX_GATEWAY_AUTH_CONFIG"] == ""
+    assert env["HARNESS_CODEX_DIRECT_GATEWAY_AUTH"] == ""
+    assert env["HARNESS_CODEX_GATEWAY_PROFILE_CONFIG_FILE"] == ""
+    merged = _build_harness_spawn_env(env)
+    with monkeypatch.context() as child:
+        for name in tuple(os.environ):
+            if name.startswith("HARNESS_CODEX_"):
+                child.delenv(name)
+        for name, value in merged.items():
+            if name.startswith("HARNESS_CODEX_"):
+                child.setenv(name, value)
+        child.setenv("OMNIGENT_CODEX_PATH", "/bin/true")
+        executor = codex_harness._build_codex_executor()
+    config = tomllib.loads("\n".join(executor._codex_config_overrides))
+    auth = config["model_providers"]["omnigent_databricks"]["auth"]
+    assert auth["command"] == "sh"
+    assert auth["args"] == ["-c", BROKERED_CODEX_AUTH_COMMAND]
+    assert "DATABRICKS_CONFIG_FILE" not in executor._env
 
     for value in (None, 0, 1, "true", "false"):
         spec.executor.config["broker_gateway"] = value
@@ -1966,83 +1995,231 @@ def test_codex_spec_databricks_auth_routes_via_synthesized_provider(
     from omnigent.inner.codex_executor import CodexExecutor
     from omnigent.inner.model_signer import SignerLaunchConfig
 
-    captured: dict[str, object] = {}
-    original_init = CodexExecutor.__init__
-
-    def _capture_init(self: CodexExecutor, **kwargs: object) -> None:
-        captured.update(kwargs)
-        original_init(self, **kwargs)  # type: ignore[arg-type]
-
-    harness_env = {
-        **env,
-        "OMNIGENT_CODEX_PATH": "/bin/true",
-    }
+    harness_env = {**env, "OMNIGENT_CODEX_PATH": "/bin/true"}
     with monkeypatch.context() as env_patch:
         for name in tuple(os.environ):
             env_patch.delenv(name)
         for name, value in harness_env.items():
             env_patch.setenv(name, value)
-        with patch.object(CodexExecutor, "__init__", _capture_init):
-            executor = codex_harness._build_codex_executor()
+        executor = codex_harness._build_codex_executor()
 
-    signer = captured["signer_launch_config"]
+    assert isinstance(executor, CodexExecutor)
+    signer = executor._app_session_factory.keywords["signer_launch_config"]
     assert isinstance(signer, SignerLaunchConfig)
     assert signer.endpoint == endpoint
-    assert isinstance(executor, CodexExecutor)
     generated = "\n".join(executor._codex_config_overrides)
     assert 'auth={command="sh"' not in generated
     assert "sh -c arbitrary" not in generated
 
 
-@pytest.mark.parametrize("declares_os_env", [False, True])
+@pytest.mark.parametrize("sandbox_setting", ["absent", "unset", "auto"])
 def test_codex_databricks_broker_contains_specs_that_do_not_opt_in(
-    config_home: Path,
-    declares_os_env: bool,
+    direct_codex_provider: tuple[str, Path], sandbox_setting: str
 ) -> None:
-    """
-    A Databricks-routed codex spec without a sandbox or grant still runs, contained.
-
-    It gets the platform sandbox and the provider's single model route. A spec
-    with ``os_env`` is updated in place so its OS tools share that sandbox; a
-    spec without ``os_env`` gains no OS tools.
-    """
-    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
     from omnigent.inner.sandbox import _default_sandbox_for_platform
-    from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
+    from omnigent.spec.parser import _parse_os_env_sandbox
 
-    _write_config(config_home, {})
-    endpoint = "https://workspace.databricks.com/ai-gateway/codex/v1"
-    spec = _make_spec(
-        harness="codex",
-        model="databricks-gpt-5",
-        auth=DatabricksAuth(profile="test-dbx-ws"),
-        os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")) if declares_os_env else None,
+    host, state_path = direct_codex_provider
+    _write_gateway_state(
+        state_path, host, {"model": "test-model", "base_url": f"{host}/ai-gateway/codex/v1"}
     )
-    with (
-        patch(
-            "omnigent.runtime.workflow.get_workspace_url_for_profile",
-            return_value="https://workspace.databricks.com",
-        ),
-        patch(
-            "omnigent.runtime.workflow.read_ucode_state",
-            return_value=UcodeWorkspaceState(
-                workspace_url="https://workspace.databricks.com",
-                agents={"codex": UcodeAgentState(model="databricks-gpt-5", base_url=endpoint)},
-            ),
-        ),
-    ):
-        env = _build_codex_spawn_env(spec, workdir=None)
-
+    sandbox = _parse_os_env_sandbox({"type": "auto"}) if sandbox_setting == "auto" else None
+    os_env = None if sandbox_setting == "absent" else OSEnvSpec(sandbox=sandbox)
+    spec = _make_spec(harness="codex", os_env=os_env)
+    env = _build_codex_spawn_env(spec)
     platform_type = _default_sandbox_for_platform().type
     assert json.loads(env["HARNESS_CODEX_OS_ENV"])["sandbox"]["type"] == platform_type
+    assert env.get("HARNESS_CODEX_SIGNER_PROVIDER")
     assert json.loads(env["HARNESS_CODEX_MODEL_EGRESS"]) == [
-        "POST workspace.databricks.com/ai-gateway/codex/v1/responses"
+        "POST workspace.example.test/ai-gateway/codex/v1/responses"
     ]
-    if declares_os_env:
+    if os_env is None:
+        assert spec.os_env is None
+    else:
         assert spec.os_env is not None and spec.os_env.sandbox is not None
         assert spec.os_env.sandbox.type == platform_type
+
+
+@pytest.fixture
+def direct_codex_provider(config_home: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str, Path]:
+    from tests.test_gateway_inference import isolate_gateway_state
+
+    host = "https://workspace.example.test"
+    _write_config(
+        config_home,
+        {"providers": {"dbx": {"kind": "databricks", "profile": "test", "default": True}}},
+    )
+    for name in tuple(os.environ):
+        if name.startswith("DATABRICKS_"):
+            monkeypatch.delenv(name)
+    profile = config_home / "profile.ini"
+    profile.write_text(f"[test]\nhost = {host}\n", encoding="utf-8")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(profile))
+    monkeypatch.setattr("omnigent.onboarding.databricks_config._DATABRICKSCFG_PATH", profile)
+    return host, isolate_gateway_state(monkeypatch, config_home)
+
+
+def _write_gateway_state(path: Path, host: str, agent: dict[str, object]) -> None:
+    path.write_text(json.dumps({"workspaces": {host: {"agents": {"codex": agent}}}}))
+
+
+@pytest.mark.posix_only
+def test_codex_direct_profile_fallback_supports_pat(
+    direct_codex_provider: tuple[str, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import subprocess
+
+    from databricks.sdk.config import Config
+
+    from omnigent.inner import codex_harness
+
+    host, state_path = direct_codex_provider
+    other_host = "https://other.example.test"
+    cfg = Path(os.environ["DATABRICKS_CONFIG_FILE"])
+    cfg.write_text(f"[test]\nhost = {host}\nauth_type = pat\ntoken = selected-token\n")
+    home_profile = tmp_path / ".databrickscfg"
+    home_profile.write_text(f"[test]\nhost = {other_host}\nauth_type = pat\ntoken = home-token\n")
+    monkeypatch.setattr("omnigent.onboarding.databricks_config._DATABRICKSCFG_PATH", home_profile)
+    state_path.write_text(
+        json.dumps(
+            {
+                "workspaces": {
+                    host: {"agents": {"codex": {"model": "selected-model"}}},
+                    other_host: {"agents": {"codex": {"model": "other-model"}}},
+                }
+            }
+        )
+    )
+    monkeypatch.setattr(Config, "_resolve_host_metadata", lambda self: None)
+
+    def no_network(*args: object, **kwargs: object) -> None:
+        raise AssertionError("PAT profile must not require network access")
+
+    monkeypatch.setattr(socket, "getaddrinfo", no_network)
+    monkeypatch.setattr(socket.socket, "connect", no_network)
+    spec = _make_spec(harness="codex", os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")))
+    env = _build_codex_spawn_env(spec)
+    assert env["HARNESS_CODEX_GATEWAY_HOST"] == host
+    assert env["HARNESS_CODEX_GATEWAY_BASE_URL"] == f"{host}/ai-gateway/codex/v1"
+    assert env["HARNESS_CODEX_MODEL"] == "selected-model"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_cli = bindir / "databricks"
+    fake_cli.write_text("#!/bin/sh\necho '{}'\n")
+    fake_cli.chmod(0o755)
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(
+        "import socket\n"
+        "from databricks.sdk.config import Config\n"
+        "Config._resolve_host_metadata = lambda self: None\n"
+        "def no_network(*args, **kwargs):\n"
+        "    raise AssertionError('network disabled')\n"
+        "socket.getaddrinfo = no_network\n"
+        "socket.socket.connect = no_network\n"
+    )
+    merged = _build_harness_spawn_env(env)
+    with monkeypatch.context() as child:
+        for name in tuple(os.environ):
+            if name.startswith("HARNESS_CODEX_"):
+                child.delenv(name)
+        for name, value in merged.items():
+            if name.startswith("HARNESS_CODEX_") or name == "DATABRICKS_CONFIG_FILE":
+                child.setenv(name, value)
+        child.setenv("DATABRICKS_CONFIG_FILE", str(tmp_path / ".databrickscfg"))
+        child.setenv("OMNIGENT_CODEX_PATH", "/bin/true")
+        executor = codex_harness._build_codex_executor()
+    child_env = dict(executor._env)
+    assert child_env["HOME"] == str(tmp_path)
+    child_env["PATH"] = (
+        f"{bindir}{os.pathsep}{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"
+    )
+    child_env["PYTHONPATH"] = f"{startup}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
+    result = subprocess.run(
+        ["sh", "-c", env["HARNESS_CODEX_GATEWAY_AUTH_COMMAND"]],
+        env=child_env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert result.stdout.strip() == "selected-token"
+    assert "home-token" not in result.stdout
+    assert child_env["DATABRICKS_CONFIG_FILE"] == str(cfg)
+    with monkeypatch.context() as child:
+        child.delenv("DATABRICKS_CONFIG_FILE")
+        for name, value in _build_codex_spawn_env(spec).items():
+            child.setenv(name, value)
+        child.setenv("OMNIGENT_CODEX_PATH", "/bin/true")
+        assert "DATABRICKS_CONFIG_FILE" not in codex_harness._build_codex_executor()._env
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "HARNESS_CODEX_SIGNER_PROVIDER",
+        "HARNESS_CODEX_SIGNER_ENDPOINT",
+        "HARNESS_CODEX_MODEL_EGRESS",
+        "HARNESS_CODEX_BROKERED_GATEWAY",
+        "HARNESS_CODEX_MODEL_PROVIDER",
+    ],
+)
+def test_codex_direct_route_handles_inherited_settings(
+    direct_codex_provider: tuple[str, Path], monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    monkeypatch.setenv(name, "true")
+    spec = _make_spec(harness="codex", os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")))
+    with pytest.raises(HarnessConfigurationError) as raised:
+        _build_codex_spawn_env(spec)
+    assert name in str(raised.value)
+    assert "unset it" in str(raised.value)
+
+
+@pytest.mark.parametrize("conflict", ["model_egress", "broker_gateway"])
+def test_codex_explicit_none_rejects_broker_only_settings(
+    direct_codex_provider: tuple[str, Path], conflict: str
+) -> None:
+    spec = _make_spec(harness="codex", os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")))
+    if conflict == "model_egress":
+        spec.model_egress = ["POST workspace.example.test/ai-gateway/codex/v1/responses"]
     else:
-        assert spec.os_env is None
+        spec.executor.config["broker_gateway"] = True
+    with pytest.raises(HarnessConfigurationError, match=f"{conflict} requires"):
+        _build_codex_spawn_env(spec)
+
+
+def test_debby_gpt_explicit_none_uses_direct_databricks_route(
+    direct_codex_provider: tuple[str, Path],
+) -> None:
+    host, state_path = direct_codex_provider
+    _write_gateway_state(
+        state_path,
+        host,
+        {
+            "model": "test-model",
+            "base_url": f"{host}/ai-gateway/codex/v1",
+            "auth_command": "saved-command",
+        },
+    )
+    bundle = Path(__file__).resolve().parents[2] / "omnigent/resources/examples/debby/agents/gpt"
+    spec = parse(bundle)
+    env = _build_codex_spawn_env(spec)
+    assert spec.os_env is not None and spec.os_env.sandbox is not None
+    assert spec.os_env.sandbox.type == "none"
+    assert env["HARNESS_CODEX_GATEWAY"] == "true"
+    assert env["HARNESS_CODEX_GATEWAY_HOST"] == host
+    assert env["HARNESS_CODEX_GATEWAY_BASE_URL"] == f"{host}/ai-gateway/codex/v1"
+    assert env["HARNESS_CODEX_GATEWAY_AUTH_COMMAND"] == "saved-command"
+    assert env["HARNESS_CODEX_MODEL"] == "test-model"
+    assert not any(
+        env.get(name)
+        for name in (
+            "HARNESS_CODEX_SIGNER_PROVIDER",
+            "HARNESS_CODEX_SIGNER_ENDPOINT",
+            "HARNESS_CODEX_MODEL_EGRESS",
+            "HARNESS_CODEX_BROKERED_GATEWAY",
+        )
+    )
 
 
 def test_codex_databricks_broker_rejects_ordinary_egress_rules(

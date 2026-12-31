@@ -32,6 +32,8 @@ export interface SessionCommandFacts {
   factoryRole: boolean;
   /** It's a Factory role's current session, which offers no global Pin or Archive. */
   factoryRoleCurrent: boolean;
+  /** Its live Factory project's Share gives its access, so it has no Share of its own. */
+  projectAclOnly?: boolean;
   /** No pin slot is left, so pinning another session needs an unpin first. */
   atPinCapacity: boolean;
   /** A pin write is saving; pin writes don't overlap. */
@@ -175,6 +177,8 @@ export const LOCAL_SHARING_REASON = "Sharing is unavailable from a local server.
 export type SessionShareFacts = Pick<SessionCommandFacts, "owner" | "ownerUnknown"> & {
   /** False for a sub-agent, which shares through its parent; unset when the row doesn't say. */
   topLevel?: boolean;
+  /** Its live Factory project's Share gives its access, so it has no Share of its own. */
+  projectAclOnly?: boolean;
   server: Pick<SessionCommandFacts["server"], "singleUser" | "sharingOff"> & { local?: boolean };
 };
 
@@ -182,7 +186,7 @@ export type SessionShareFacts = Pick<SessionCommandFacts, "owner" | "ownerUnknow
 export function sessionShareAvailability(facts: SessionShareFacts): CommandAvailability {
   const { server } = facts;
   // One user has nobody to share with, and a sub-agent inherits its parent's grants.
-  if (server.singleUser || facts.topLevel === false) return HIDDEN;
+  if (server.singleUser || facts.topLevel === false || facts.projectAclOnly) return HIDDEN;
   // Server-wide reasons outrank the viewer's own.
   if (server.sharingOff) return unavailableBecause(SHARING_OFF_REASON);
   if (server.local) return unavailableBecause(LOCAL_SHARING_REASON);

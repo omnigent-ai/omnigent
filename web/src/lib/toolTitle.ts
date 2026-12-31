@@ -530,19 +530,19 @@ const RUN_CATEGORIES: Record<string, RunCategory> = {
 
 const RUN_CATEGORY_ORDER: readonly RunCategory[] = ["shell", "list", "read", "edit", "search"];
 
-function runPhrase(category: RunCategory, n: number): string {
+function runPhrase(category: RunCategory, n: number, running: boolean): string {
   const s = n === 1 ? "" : "s";
   switch (category) {
     case "shell":
-      return `ran ${n} shell command${s}`;
+      return running ? `running ${n} command${s}` : `ran ${n} shell command${s}`;
     case "list":
-      return `listed ${n} director${n === 1 ? "y" : "ies"}`;
+      return `${running ? "listing" : "listed"} ${n} director${n === 1 ? "y" : "ies"}`;
     case "read":
-      return `read ${n} file${s}`;
+      return `${running ? "reading" : "read"} ${n} file${s}`;
     case "edit":
-      return `edited ${n} file${s}`;
+      return `${running ? "editing" : "edited"} ${n} file${s}`;
     case "search":
-      return `ran ${n} search${n === 1 ? "" : "es"}`;
+      return `${running ? "running" : "ran"} ${n} search${n === 1 ? "" : "es"}`;
   }
 }
 
@@ -672,7 +672,10 @@ export function toolCallCategory(call: ToolRunCall): RunCategory | "other" {
  * shell command, read 2 files". Runs made up entirely of unrecognized
  * tools fall back to a generic "Called N tools".
  */
-export function formatToolRunLabel(calls: ToolRunCall[]): string {
+export function formatToolRunLabel(
+  calls: ToolRunCall[],
+  state: "completed" | "running" = "completed",
+): string {
   const counts = new Map<RunCategory | "other", number>();
   for (const call of calls) {
     const category = toolCallCategory(call);
@@ -681,14 +684,19 @@ export function formatToolRunLabel(calls: ToolRunCall[]): string {
 
   const known = RUN_CATEGORY_ORDER.filter((c) => counts.has(c));
   const other = counts.get("other") ?? 0;
+  const running = state === "running";
 
   if (known.length === 0) {
-    return `Called ${calls.length} tool${calls.length === 1 ? "" : "s"}`;
+    if (running && calls.length === 1) {
+      const { tool, server } = splitToolName(calls[0]!.name);
+      return humanizeToolName(tool, server) || "Working";
+    }
+    return `${running ? "Calling" : "Called"} ${calls.length} tool${calls.length === 1 ? "" : "s"}`;
   }
 
-  const phrases = known.map((c) => runPhrase(c, counts.get(c)!));
+  const phrases = known.map((c) => runPhrase(c, counts.get(c)!, running));
   if (other > 0) {
-    phrases.push(`called ${other} other tool${other === 1 ? "" : "s"}`);
+    phrases.push(`${running ? "calling" : "called"} ${other} other tool${other === 1 ? "" : "s"}`);
   }
   const label = phrases.join(", ");
   return label.charAt(0).toUpperCase() + label.slice(1);

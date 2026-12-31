@@ -9,7 +9,7 @@ import ssl
 import time
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from unittest.mock import AsyncMock, Mock
 
 import h2.config
@@ -17,6 +17,13 @@ import h2.connection
 import h2.events
 import pytest
 
+from omnigent.host.local_network_control import LocalNetworkControlProvider
+from omnigent.host.network_control import (
+    HttpNetworkDestination,
+    NetworkControlLaunch,
+    NetworkGrantChange,
+    change_confirmed,
+)
 from omnigent.inner.egress import proxy as proxy_module
 from omnigent.inner.egress.certs import HostCertCache
 from omnigent.inner.egress.grant_lifecycle import ProxyGrantLifecycle
@@ -427,6 +434,303 @@ async def test_last_approval_retires_only_optional_work(
         assert proxy._grant_lifecycle._timer is None
         assert proxy._grant_lifecycle._notification is None
         assert not proxy._grant_lifecycle._admissions
+
+
+@pytest.mark.parametrize("protocol", ["http", "h2"])
+@pytest.mark.parametrize(
+    "ending", ["revoke", "regrant", "notify-lost", "expiry", "replacement", "shutdown"]
+)
+async def test_host_control_requires_real_http_retirement(
+    ca_paths, local_destination, monkeypatch, protocol, ending
+):
+    captured = []
+    original_open = proxy_module._open_upstream
+
+    async def capture(*args):
+        result = await original_open(*args)
+        captured.append(result[1])
+        return result
+
+    monkeypatch.setattr(proxy_module, "_open_upstream", capture)
+    async with _local_origin(ca_paths, protocol) as origin, AsyncExitStack() as stack:
+        grants = SandboxNetworkGrants({(_HOST, origin.port)}, max_duration=60)
+        proxy = await _proxy(stack, ca_paths, _HOST, origin.port, grants)
+        provider = LocalNetworkControlProvider()
+        launch = NetworkControlLaunch("host", "session", "runner")
+        destination = HttpNetworkDestination(_HOST, origin.port)
+        provider.bind(launch, http=proxy)
+        initial = provider.inspect(launch, destination)
+        command = NetworkGrantChange(
+            launch, destination, initial.grant.generation, 0, time.monotonic() + 30
+        )
+        assert change_confirmed(command, provider.change(command))
+        async with _client(proxy, _HOST, origin.port, protocol, ca_paths[2]) as client:
+            stream_id = await client.send("/optional/hold")
+            if protocol == "h2":
+                assert (await client.wait_event(h2.events.DataReceived, stream_id)).data == b"a"
+            else:
+                assert b"200 OK" in await asyncio.wait_for(client.reader.readuntil(b"\r\n\r\n"), 3)
+                assert await asyncio.wait_for(client.reader.readexactly(1), 3) == b"a"
+            handlers = tuple(proxy._client_tasks)
+            upstream = captured[0]
+            receipt = upstream.transport.get_protocol()._get_close_waiter(upstream)
+            revoke = NetworkGrantChange(launch, destination, command.generation, 1, None)
+            if ending in ("revoke", "regrant", "notify-lost"):
+                if ending == "notify-lost":
+                    with monkeypatch.context() as patch:
+
+                        def fail():
+                            raise RuntimeError("notification response lost")
+
+                        patch.setattr(grants, "_on_change", fail)
+                        assert provider.change(revoke) is None
+                        assert provider.inspect(launch, destination) is None
+                    monkeypatch.setattr(
+                        grants,
+                        "revoke",
+                        lambda *args, **kwargs: pytest.fail("retry mutated grant"),
+                    )
+                observed = provider.change(revoke)
+                assert observed.remaining_access == "unknown"
+                assert not observed.affected_traffic_stopped
+                assert not change_confirmed(revoke, observed)
+                if ending == "regrant":
+                    regrant = NetworkGrantChange(
+                        launch, destination, command.generation, 2, time.monotonic() + 30
+                    )
+                    assert not change_confirmed(regrant, provider.change(regrant))
+            elif ending == "expiry":
+                renewal = NetworkGrantChange(
+                    launch, destination, command.generation, 1, time.monotonic() + 0.05
+                )
+                assert change_confirmed(renewal, provider.change(renewal))
+            elif ending == "replacement":
+                fresh = SandboxNetworkGrants({(_HOST, origin.port)}, max_duration=60)
+                replacement = await _proxy(stack, ca_paths, _HOST, origin.port, fresh)
+                provider.bind(launch, http=replacement)
+                assert grants.inspect(_HOST, origin.port).closed
+                assert not change_confirmed(command, provider.change(command))
+            else:
+                await asyncio.wait_for(proxy.stop(), 3)
+            if protocol == "h2" and ending == "shutdown":
+                trailing = await asyncio.wait_for(client.reader.read(), 3)
+                events = client.connection.receive_data(trailing)
+                assert any(isinstance(event, h2.events.StreamReset) for event in events)
+                assert client.reader.at_eof()
+            elif protocol == "h2":
+                await client.wait_event(h2.events.StreamReset, stream_id)
+            else:
+                assert await asyncio.wait_for(client.reader.read(), 3) == b""
+            if protocol == "h2":
+                assert (
+                    await asyncio.wait_for(origin.closed_connections.get(), 3)
+                    is origin.connections[0]
+                )
+                if ending != "shutdown":
+                    await asyncio.wait_for(asyncio.create_task(upstream.wait_closed()), 3)
+            else:
+                assert await asyncio.wait_for(origin.resets.get(), 3) == "/optional/hold"
+            assert not change_confirmed(command, provider.inspect(launch, destination))
+        await asyncio.wait_for(asyncio.gather(*handlers, return_exceptions=True), 3)
+        observed = provider.inspect(launch, destination)
+        if protocol == "h2" and ending == "shutdown":
+            assert not receipt.done() or receipt.cancelled() or receipt.exception() is not None
+            assert observed.remaining_access == "unknown"
+            assert not observed.affected_traffic_stopped
+        else:
+            expected_access = {"shutdown": "none", "regrant": "grant"}.get(ending, "independent")
+            assert observed.remaining_access == expected_access
+            assert observed.affected_traffic_stopped
+        if ending in ("revoke", "notify-lost"):
+            assert change_confirmed(revoke, observed)
+        elif ending == "regrant":
+            assert change_confirmed(regrant, observed)
+        if ending != "shutdown":
+            async with _client(proxy, _HOST, origin.port, protocol, ca_paths[2]) as probe:
+                assert await probe.result(await probe.send("/baseline/ok")) == 200
+                if protocol == "h2":
+                    assert await probe.result(await probe.send("/optional/ok")) == (
+                        200 if ending == "regrant" else 403
+                    )
+
+
+@pytest.mark.parametrize("ending", ["revoke", "expiry", "rapid-regrant"])
+async def test_host_control_confirms_idle_h2_only_after_old_transport_closes(
+    ca_paths, local_destination, monkeypatch, ending
+):
+    async with _local_origin(ca_paths, "h2") as origin, AsyncExitStack() as stack:
+        grants = SandboxNetworkGrants({(_HOST, origin.port)}, max_duration=60)
+        proxy = await _proxy(stack, ca_paths, _HOST, origin.port, grants)
+        provider = LocalNetworkControlProvider()
+        launch = NetworkControlLaunch("host", "session", "runner")
+        destination = HttpNetworkDestination(_HOST, origin.port)
+        provider.bind(launch, http=proxy)
+        initial = provider.inspect(launch, destination)
+        grant = NetworkGrantChange(
+            launch, destination, initial.grant.generation, 0, time.monotonic() + 30
+        )
+        assert change_confirmed(grant, provider.change(grant))
+        captured = []
+        original_open = proxy_module._open_upstream
+
+        async def capture(*args):
+            result = await original_open(*args)
+            captured.append(result[1])
+            return result
+
+        monkeypatch.setattr(proxy_module, "_open_upstream", capture)
+        baseline = await stack.enter_async_context(
+            _client(proxy, _HOST, origin.port, "h2", ca_paths[2])
+        )
+        baseline_id = await baseline.send("/baseline/hold")
+        assert (await baseline.wait_event(h2.events.DataReceived, baseline_id)).data == b"a"
+        client = await stack.enter_async_context(
+            _client(proxy, _HOST, origin.port, "h2", ca_paths[2])
+        )
+        with monkeypatch.context() as hot_path:
+            hot_path.setattr(
+                provider, "_inspect", lambda *args: pytest.fail("host inspection on proxy path")
+            )
+            assert await client.result(await client.send("/optional/ok")) == 200
+        old_upstream = captured[-1]
+        old_connection = origin.connections[-1]
+        revoke = NetworkGrantChange(launch, destination, grant.generation, 1, None)
+        if ending == "expiry":
+            expiring = replace(grant, expected_version=1, expires_at=time.monotonic() + 0.05)
+            assert change_confirmed(expiring, provider.change(expiring))
+        else:
+            assert not change_confirmed(revoke, provider.change(revoke))
+            if ending == "rapid-regrant":
+                renewed = replace(grant, expected_version=2, expires_at=time.monotonic() + 30)
+                assert not change_confirmed(renewed, provider.change(renewed))
+                assert await client.result(await client.send("/optional/ok")) == 200
+                assert captured[-1] is not old_upstream
+                assert not captured[-1].is_closing()
+        assert await asyncio.wait_for(origin.closed_connections.get(), 3) is old_connection
+        await asyncio.wait_for(asyncio.create_task(old_upstream.wait_closed()), 3)
+        observed = provider.inspect(launch, destination)
+        assert observed.affected_traffic_stopped
+        assert "/baseline/hold" in origin.pending
+        assert not baseline.writer.is_closing()
+        assert not client.writer.is_closing()
+        if ending == "rapid-regrant":
+            assert change_confirmed(renewed, observed)
+            assert observed.effective_expires_at == renewed.expires_at
+        elif ending == "revoke":
+            assert change_confirmed(revoke, observed)
+        else:
+            assert observed.grant.expires_at is None
+            assert observed.observed_at >= expiring.expires_at
+            assert not change_confirmed(expiring, observed)
+        origin.finish("/baseline/hold")
+        await baseline.wait_event(h2.events.StreamEnded, baseline_id)
+
+
+@pytest.mark.parametrize("unrelated", ["baseline", "other-destination"])
+async def test_host_withdrawal_ignores_unrelated_live_http_work(
+    ca_paths, local_destination, monkeypatch, unrelated
+):
+    async with (
+        _local_origin(ca_paths, "http") as origin,
+        _local_origin(ca_paths, "http") as other,
+        AsyncExitStack() as stack,
+    ):
+        grants = SandboxNetworkGrants({(_HOST, origin.port), (_HOST, other.port)}, max_duration=60)
+        proxy = EgressProxy(
+            parse_rules([f"GET {_HOST}:{origin.port}/baseline/**"]),
+            *ca_paths[:2],
+            network_grants=grants,
+            optional_rules=parse_rules(
+                [f"GET {_HOST}:{port}/optional/**" for port in (origin.port, other.port)]
+            ),
+        )
+        await proxy.start_tcp()
+        stack.push_async_callback(proxy.stop)
+        release, retiring = asyncio.Event(), asyncio.Event()
+        stack.callback(release.set)
+        provider = LocalNetworkControlProvider()
+        launch = NetworkControlLaunch("host", "session", "runner")
+        destination = HttpNetworkDestination(_HOST, origin.port)
+        provider.bind(launch, http=proxy)
+        initial = provider.inspect(launch, destination)
+        grant = NetworkGrantChange(
+            launch, destination, initial.grant.generation, 0, time.monotonic() + 30
+        )
+        assert change_confirmed(grant, provider.change(grant))
+        background_port = origin.port if unrelated == "baseline" else other.port
+        background_path = "/baseline/hold" if unrelated == "baseline" else "/optional/hold"
+        if unrelated == "other-destination":
+            _approve(grants, _HOST, other.port)
+        background = await stack.enter_async_context(
+            _client(proxy, _HOST, background_port, "http", ca_paths[2])
+        )
+        await background.send(background_path)
+        await asyncio.wait_for(background.reader.readuntil(b"\r\n\r\n"), 3)
+        assert await asyncio.wait_for(background.reader.readexactly(1), 3) == b"a"
+        background_handlers = set(proxy._client_tasks)
+        original_relay = proxy._relay_response
+
+        async def hold_retirement(*args):
+            try:
+                return await original_relay(*args)
+            except asyncio.CancelledError:
+                retiring.set()
+                await asyncio.wait_for(release.wait(), 3)
+                raise
+
+        monkeypatch.setattr(proxy, "_relay_response", hold_retirement)
+        async with _client(proxy, _HOST, origin.port, "http", ca_paths[2]) as affected:
+            await affected.send("/optional/hold")
+            await asyncio.wait_for(affected.reader.readuntil(b"\r\n\r\n"), 3)
+            assert await asyncio.wait_for(affected.reader.readexactly(1), 3) == b"a"
+            affected_handlers = set(proxy._client_tasks) - background_handlers
+            assert len(affected_handlers) == 1
+            revoke = NetworkGrantChange(launch, destination, grant.generation, 1, None)
+            assert not change_confirmed(revoke, provider.change(revoke))
+            await asyncio.wait_for(retiring.wait(), 3)
+            assert origin.resets.empty()
+            assert not change_confirmed(revoke, provider.inspect(launch, destination))
+            release.set()
+            assert await asyncio.wait_for(affected.reader.read(), 3) == b""
+            assert await asyncio.wait_for(origin.resets.get(), 3) == "/optional/hold"
+            await asyncio.wait_for(asyncio.gather(*affected_handlers, return_exceptions=True), 3)
+            assert all(not task.done() for task in background_handlers)
+            assert background_path in (origin if unrelated == "baseline" else other).pending
+            assert change_confirmed(revoke, provider.inspect(launch, destination))
+        (origin if unrelated == "baseline" else other).finish(background_path)
+        assert await asyncio.wait_for(background.reader.read(), 3) == b"b"
+
+
+async def test_host_control_preserves_http_approval_deadlines(ca_paths):
+    host, port = _HOST, 8443
+    async with AsyncExitStack() as stack:
+        grants = SandboxNetworkGrants({(host, port)}, max_duration=60)
+        proxy = await _proxy(stack, ca_paths, host, port, grants)
+        provider = LocalNetworkControlProvider()
+        launch = NetworkControlLaunch("host", "session", "runner")
+        destination = HttpNetworkDestination(host, port)
+        provider.bind(launch, http=proxy)
+        initial = provider.inspect(launch, destination)
+        first = NetworkGrantChange(
+            launch, destination, initial.grant.generation, 0, time.monotonic() + 10
+        )
+        assert change_confirmed(first, provider.change(first))
+        other_deadline = time.monotonic() + 20
+        assert grants.grant(
+            host,
+            port,
+            generation=first.generation,
+            expected_version=1,
+            expires_at=other_deadline,
+            approval_id="review",
+        )
+        revoke = NetworkGrantChange(launch, destination, first.generation, 2, None)
+        observed = provider.change(revoke)
+        assert observed.remaining_access == "grant"
+        assert observed.grant.expires_at == observed.effective_expires_at == other_deadline
+        assert not change_confirmed(revoke, observed)
+        assert not change_confirmed(first, observed)
+        assert grants.allows(host, port)
 
 
 @pytest.mark.parametrize("protocol", ["http", "https", "h2"])
@@ -842,20 +1146,77 @@ async def test_idle_optional_h2_upstream_is_withdrawn_and_reopened(
 
 @pytest.mark.parametrize("first_path", ["/baseline/ok", "/optional/ok"])
 async def test_baseline_use_preserves_shared_h2_upstream_after_withdrawal(
-    ca_paths, local_destination, first_path
+    ca_paths, local_destination, monkeypatch, first_path
 ):
+    captured = []
+    original_open = proxy_module._open_upstream
+
+    async def capture(*args):
+        result = await original_open(*args)
+        captured.append(result[1])
+        return result
+
+    monkeypatch.setattr(proxy_module, "_open_upstream", capture)
     async with _local_origin(ca_paths, "h2") as origin, AsyncExitStack() as stack:
         grants = SandboxNetworkGrants({(_HOST, origin.port)}, max_duration=60)
         _approve(grants, _HOST, origin.port)
         proxy = await _proxy(stack, ca_paths, _HOST, origin.port, grants)
+        provider = LocalNetworkControlProvider()
+        launch = NetworkControlLaunch("host", "session", "runner")
+        destination = HttpNetworkDestination(_HOST, origin.port)
+        provider.bind(launch, http=proxy)
+        initial = provider.inspect(launch, destination)
+        revoke = NetworkGrantChange(launch, destination, initial.grant.generation, 1, None)
         async with _client(proxy, _HOST, origin.port, "h2", ca_paths[2]) as client:
             for path in [first_path, "/optional/ok", "/baseline/ok"]:
                 assert await client.result(await client.send(path)) == 200
-            _revoke(grants, _HOST, origin.port)
+            assert not change_confirmed(revoke, provider.change(revoke))
             assert await client.result(await client.send("/optional/ok")) == 403
             assert await client.result(await client.send("/baseline/ok")) == 200
             assert len(origin.connections) == 1
             assert origin.closed_connections.empty()
+            observed = provider.inspect(launch, destination)
+            assert observed.remaining_access == "unknown"
+            assert not observed.affected_traffic_stopped
+            assert not change_confirmed(revoke, observed)
+            upstream = captured[0]
+            receipt = upstream.transport.get_protocol()._get_close_waiter(upstream)
+            for epoch in range(1, 64):
+                command = NetworkGrantChange(
+                    launch,
+                    destination,
+                    initial.grant.generation,
+                    observed.grant.version,
+                    time.monotonic() + 30,
+                )
+                assert not change_confirmed(command, provider.change(command))
+                assert await client.result(await client.send("/optional/ok")) == 200
+                revoke = NetworkGrantChange(
+                    launch, destination, command.generation, command.expected_version + 1, None
+                )
+                assert not change_confirmed(revoke, provider.change(revoke))
+                assert await client.result(await client.send("/baseline/ok")) == 200
+                observed = provider.inspect(launch, destination)
+                assert observed.remaining_access == "unknown"
+                assert not observed.affected_traffic_stopped
+                pending = proxy._grant_traffic._pending[(_HOST, origin.port)]
+                assert pending[receipt].earliest_epoch == 0
+                for tracked in pending:
+                    callbacks = tracked._callbacks or []
+                    assert (
+                        sum(
+                            "ProxyGrantTraffic._track.<locals>.completed" in callback.__qualname__
+                            for callback, _ in callbacks
+                        )
+                        <= 1
+                    )
+                assert len(captured) == len(origin.connections) == 1
+                assert not receipt.done()
+            completed = asyncio.Event()
+            receipt.add_done_callback(lambda _: completed.set())
+        await asyncio.wait_for(completed.wait(), 3)
+        assert not receipt.cancelled() and receipt.exception() is None
+        assert change_confirmed(revoke, provider.inspect(launch, destination))
 
 
 async def test_baseline_cannot_adopt_an_idle_h2_transport_across_withdrawal(

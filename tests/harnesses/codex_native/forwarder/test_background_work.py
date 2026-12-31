@@ -82,13 +82,7 @@ def _failed_status_post(output: str, **data: Any) -> tuple[str, dict[str, Any]]:
     :param data: Extra expected data keys, e.g. ``response_id``.
     :returns: ``(url, json)`` as recorded by :class:`_RecordingClient`.
     """
-    return (
-        _EVENTS_URL,
-        {
-            "type": "external_session_status",
-            "data": {"status": "failed", "output": output, **data},
-        },
-    )
+    return _status_post({"status": "failed", "output": output, **data})
 
 
 class _AppServerStub:

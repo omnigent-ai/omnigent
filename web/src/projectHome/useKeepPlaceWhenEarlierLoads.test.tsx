@@ -13,10 +13,12 @@ function List({
   items,
   heading = false,
   pending,
+  follow,
 }: {
   items: string[];
   heading?: boolean;
   pending?: boolean;
+  follow?: boolean;
 }) {
   const listRef = useRef<HTMLOListElement>(null);
   const regionRef = useRef<HTMLElement>(null);
@@ -26,6 +28,7 @@ function List({
     heading ? regionRef : listRef,
     undefined,
     pending,
+    follow,
   );
   return (
     <div data-testid="scroller" style={{ overflowY: "auto" }}>
@@ -181,5 +184,57 @@ describe("useKeepPlaceWhenEarlierLoads", () => {
     keepPlace();
     view.rerender(<List items={["d", "e", "f", "g", "h", "i", "j", "k"]} />);
     expect(scroller().scrollTop).toBe(400);
+  });
+
+  describe("when items can arrive unrequested", () => {
+    const newest = ["j", "i", "h", "g", "f", "e", "d"];
+
+    it("keeps a reader's place in earlier items when new ones arrive above", () => {
+      const view = render(<List follow items={newest} pending={false} />);
+      readerScrollsTo(400);
+      // An unrelated update between the scroll and the arrival records the place again.
+      view.rerender(<List follow items={newest} pending />);
+      view.rerender(<List follow items={newest} pending={false} />);
+      view.rerender(<List follow items={["l", "k", ...newest]} pending={false} />);
+      expect(scroller().scrollTop).toBe(500);
+      expect(screen.getByText("f").getBoundingClientRect().top).toBe(0);
+    });
+
+    it("lets new items appear while the reader can see the start of the list", () => {
+      const view = render(<List follow items={newest} />);
+      readerScrollsTo(190);
+      view.rerender(<List follow items={["k", ...newest]} />);
+      expect(scroller().scrollTop).toBe(190);
+    });
+
+    it("keeps a requested page's place at the start of the list", () => {
+      const view = render(<List follow items={newest} pending />);
+      readerScrollsTo(190);
+      keepPlace();
+      view.rerender(<List follow items={newest} pending />);
+      view.rerender(<List follow items={["l", "k", ...newest]} pending />);
+      expect(scroller().scrollTop).toBe(290);
+    });
+
+    it("finds the reader's place in a long list without measuring every item", () => {
+      const long = Array.from({ length: 400 }, (_, index) => `item ${400 - index}`);
+      const view = render(<List follow items={long} />);
+      const measure = vi.mocked(HTMLElement.prototype.getBoundingClientRect);
+      measure.mockClear();
+      readerScrollsTo(10_000);
+      const itemsMeasured = measure.mock.contexts.filter(
+        (element) => (element as HTMLElement).tagName === "LI",
+      ).length;
+      expect(itemsMeasured).toBeLessThan(20);
+      view.rerender(<List follow items={["item 401", ...long]} />);
+      expect(scroller().scrollTop).toBe(10_050);
+    });
+
+    it("forgets the place when the list stops following", () => {
+      const view = render(<List follow items={newest} />);
+      readerScrollsTo(400);
+      view.rerender(<List items={[...newest].reverse()} />);
+      expect(scroller().scrollTop).toBe(400);
+    });
   });
 });
