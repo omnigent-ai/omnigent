@@ -22,11 +22,11 @@ import {
   ChevronUpIcon,
   CopyIcon,
   CornerDownRightIcon,
+  CornerUpLeftIcon,
   FileTextIcon,
   Link2Icon,
   Loader2Icon,
   MessageSquarePlusIcon,
-  PencilIcon,
   RepeatIcon,
   SplitIcon,
   SquareTerminalIcon,
@@ -75,7 +75,6 @@ import {
   stripAutomationContext,
 } from "@/lib/systemMessage";
 import { Button } from "@/components/ui/button";
-import { BrandLogo } from "@/components/BrandLogo";
 import { RunningDot } from "@/components/RunningDot";
 import { formatDuration, formatMessageTimestamp } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
@@ -132,7 +131,6 @@ import {
 } from "@/components/chat/conversationScope";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import { isSessionScopedDecision, showsRoutingDecisionChip } from "@/lib/routingDecision";
-import { useWorkingLabelTick } from "@/hooks/useWorkingLabelTick";
 import { useForkDialog } from "@/shell/ForkDialogContext";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
@@ -772,29 +770,7 @@ export function bubbleKey(bubble: Bubble): string {
   return `assistant:${bubble.stableId}`;
 }
 
-/**
- * Playful labels the idle-but-busy indicator rotates through (one per
- * `ROTATE_MS`). Index 0 MUST stay "Working…": it's the label a fresh tick
- * (and every unit test) lands on.
- */
-export const WORKING_MESSAGES = [
-  "Working…",
-  "Cooking…",
-  "Crunching…",
-  "Tinkering…",
-  "Pondering…",
-  "Brewing…",
-  "Noodling…",
-  "Wrangling…",
-  "Conjuring…",
-  "Assembling…",
-  "Percolating…",
-  "Untangling…",
-  "Scheming…",
-  "Finagling…",
-  "Whirring…",
-  "Puzzling…",
-] as const;
+const WORKING_LABEL = "Working…";
 
 /**
  * Busy only because background tasks outlive a FINISHED turn. While the turn
@@ -859,19 +835,10 @@ function hasPendingElicitationBlock(blocks: readonly AnyBlock[]): boolean {
   return pending;
 }
 
-/**
- * The label shown next to the working shimmer. When the agent is parked on a
- * dialog (`blockedOn`) it says so; otherwise it rotates through
- * `WORKING_MESSAGES` by wall-clock `tick`.
- *
- * @param options.answerableInChat - A pending chat card can answer the block.
- * @param options.terminalView - The Chat/Terminal toggle reaches the agent's terminal.
- */
 /** Shown while an Interrupt waits for the server to take it. */
 const STOPPING_LABEL = "Stopping…";
 
 export function workingIndicatorLabel(
-  tick = 0,
   blockedOn: string | null = null,
   { answerableInChat = false, terminalView = false } = {},
 ): string {
@@ -893,10 +860,14 @@ export function workingIndicatorLabel(
         : `Waiting for you in the agent's terminal (${blockedOn}).`;
     return terminalView ? `${waiting} Open the Terminal view to respond.` : waiting;
   }
-  return WORKING_MESSAGES[tick % WORKING_MESSAGES.length]!;
+  return WORKING_LABEL;
 }
 
-export function WorkingIndicator() {
+type ReplyHandoff = "awaiting" | "preview" | "answer" | undefined;
+
+const ASSISTANT_ACTION_ROW_SIZE = "min-h-4 mobile-touch-target";
+
+export function WorkingIndicator({ handoff }: { handoff?: ReplyHandoff } = {}) {
   const scopedConversationId = useContext(ConversationScopeContext);
   const scopedState = useConversationEntryState(scopedConversationId);
   const rootBgCount = useChatStore((s) => s.backgroundTaskCount);
@@ -919,7 +890,6 @@ export function WorkingIndicator() {
   const agentWorking = scopedConversationId
     ? computeIsTurnActive(scopedState.sessionStatus, scopedState.status === "streaming")
     : rootAgentWorking;
-  const tick = useWorkingLabelTick();
   const backgroundAgents = scopedConversationId
     ? scopedState.backgroundAgents
     : rootBackgroundAgents;
@@ -975,27 +945,33 @@ export function WorkingIndicator() {
   }
   const label = stopRequested
     ? STOPPING_LABEL
-    : workingIndicatorLabel(tick, blockedOn, {
+    : workingIndicatorLabel(blockedOn, {
         answerableInChat: hasOwnPendingElicitation,
         // The toggle switches to the root session's terminal, not a side chat's.
         terminalView: !scopedConversationId && (terminalFirst?.isTerminalFirst ?? false),
       });
+  if (label === WORKING_LABEL && handoff === "answer") return null;
+  const reserveReply = label === WORKING_LABEL && handoff === "awaiting";
   return (
     <>
-      {/* Sole aria-live region: a stable "Working…" or block reason, so the rotating
-          label isn't re-announced. The visible shimmer below stays aria-hidden. */}
       <span role="status" aria-live="polite" className="sr-only">
-        {blockedOn || stopRequested ? label : "Working…"}
+        {label}
       </span>
-      <Message from="assistant" data-testid="working-indicator" aria-hidden="true">
-        <MessageContent>
-          <div className="flex items-center gap-1.5 py-0.5">
-            <BrandLogo variant="icon" className="otto-working h-4 w-auto shrink-0" />
-            <Shimmer className="text-sm" duration={1.5}>
-              {label}
-            </Shimmer>
-          </div>
+      <Message
+        from="assistant"
+        className={cn(
+          label === WORKING_LABEL && "pb-3",
+          reserveReply && "pb-0 mobile-app:gap-0 [.chat-conversation-content_&]:pt-2",
+        )}
+        data-testid="working-indicator"
+        aria-hidden="true"
+      >
+        <MessageContent className={reserveReply ? "min-h-[1lh] text-message" : undefined}>
+          <span className="w-fit max-w-full whitespace-normal text-sm text-muted-foreground motion-safe:shimmer">
+            {label}
+          </span>
         </MessageContent>
+        {reserveReply && <span className={ASSISTANT_ACTION_ROW_SIZE} />}
       </Message>
     </>
   );
@@ -1008,12 +984,47 @@ const WORKING_ROW_CLOSE: KeyframeAnimationOptions = {
   fill: "forwards",
 };
 
+const REPLY_HANDOFF_TIMEOUT_MS = 1000;
+
+export function isEmptyAssistantBubble(bubble: Bubble): boolean {
+  if (bubble.kind !== "assistant") return false;
+  if (bubble.items.length === 0) return true;
+  const item = bubble.items[0];
+  return (
+    bubble.items.length === 1 &&
+    bubble.lifecycle === "streaming" &&
+    item?.kind === "text" &&
+    !item.previewInterrupted &&
+    !item.text.trimStart()
+  );
+}
+
+export function replyHandoff(bubbles: readonly Bubble[]): ReplyHandoff {
+  const tail = bubbles.findLast((bubble) => !isEmptyAssistantBubble(bubble));
+  if (tail?.kind === "user" && !tail.undelivered && !tail.uploadFailure && !tail.rateLimited) {
+    return "awaiting";
+  }
+  if (tail?.kind !== "assistant" || tail.items.length !== 1 || tail.continued) return;
+  const item = tail.items[0];
+  if (item?.kind !== "text" || item.phase === "commentary" || !item.text.trimStart()) return;
+  // A native preview can look final before the harness identifies it as commentary.
+  return item.final && item.phase === "final_answer" ? "answer" : "preview";
+}
+
 /**
  * The Working row, kept while it eases closed after the turn ends, so a
  * transcript scrolled to its end doesn't drop by the row's height in one frame.
  */
-export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({ show }: { show: boolean }) {
+export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({
+  show,
+  handoff,
+}: {
+  show: boolean;
+  handoff?: ReplyHandoff;
+}) {
+  const awaitingReply = handoff === "awaiting";
   const rowRef = useRef<HTMLDivElement>(null);
+  const activeReplyHandoff = useRef<ReplyHandoff>(undefined);
   const [shown, setShown] = useState(show);
   const [closing, setClosing] = useState(false);
   if (shown !== show) {
@@ -1021,8 +1032,20 @@ export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({ show }: {
     setClosing(!show);
   }
   useLayoutEffect(() => {
+    if (!show && !closing) activeReplyHandoff.current = undefined;
+    if (show && (awaitingReply || activeReplyHandoff.current)) activeReplyHandoff.current = handoff;
     const row = rowRef.current;
     if (!closing || !row) return;
+    // An already-visible preview has its own space. Ease Working closed below it.
+    const wasReservingSpace = activeReplyHandoff.current === "awaiting";
+    if (!row.firstElementChild || (wasReservingSpace && !awaitingReply)) {
+      setClosing(false);
+      return;
+    }
+    if (wasReservingSpace) {
+      const timeout = window.setTimeout(() => setClosing(false), REPLY_HANDOFF_TIMEOUT_MS);
+      return () => window.clearTimeout(timeout);
+    }
     if (
       typeof row.animate !== "function" ||
       window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
@@ -1041,11 +1064,17 @@ export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({ show }: {
     );
     animation.onfinish = () => setClosing(false);
     return () => animation.cancel();
-  }, [closing]);
+  }, [awaitingReply, closing, handoff, show]);
   if (!shown && !closing) return null;
   return (
-    <div ref={rowRef} aria-hidden={closing || undefined}>
-      <WorkingIndicator />
+    <div
+      ref={rowRef}
+      aria-hidden={closing || undefined}
+      className={cn("empty:hidden", closing && awaitingReply && "invisible")}
+    >
+      <WorkingIndicator
+        handoff={handoff === "answer" && !activeReplyHandoff.current ? undefined : handoff}
+      />
     </div>
   );
 });
@@ -1469,7 +1498,7 @@ function UserBubble({
             )}
             {canEdit && (
               <MessageAction
-                tooltip="Edit and resend"
+                tooltip="Copy to composer"
                 size="icon-xxs"
                 className="max-md:size-8"
                 onClick={() =>
@@ -1479,7 +1508,7 @@ function UserBubble({
                 }
                 componentId="chat.message.edit_user"
               >
-                <PencilIcon size={14} />
+                <CornerUpLeftIcon size={14} />
               </MessageAction>
             )}
             <MessageAction
@@ -1888,7 +1917,7 @@ function AssistantBubble({
     [conversationId, scopedConversationId, isLastAssistant, queryClient],
   );
 
-  if (bubble.items.length === 0) return null;
+  if (isEmptyAssistantBubble(bubble)) return null;
 
   const markdownText = collectBubbleMarkdown(bubble.items);
   const ts = formatBubbleTimestamp(bubble.createdAtS);
@@ -1997,8 +2026,10 @@ function AssistantBubble({
             {visibilityToggle}
             <div
               id={actionsId}
+              data-assistant-actions=""
               className={cn(
                 "flex mobile-app:flex-wrap items-center gap-3 mobile-app:py-0",
+                ASSISTANT_ACTION_ROW_SIZE,
                 visibilityClassName,
               )}
             >

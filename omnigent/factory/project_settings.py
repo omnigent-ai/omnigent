@@ -24,7 +24,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -105,6 +105,8 @@ from omnigent.factory.work_rules import (
     work_rules_fingerprint,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
+from omnigent.spaces.telemetry import note as _note_space_telemetry
+from omnigent.spaces.telemetry import record_space_link as _record_space_link
 from omnigent.stores.project_store import (
     APPROVAL_MEMBERSHIP,
     FACTORY_CONFIG_KEY,
@@ -512,6 +514,36 @@ def _room_refusal(cause: OmnigentError, lead: str, shorten: str, plain: str) -> 
     )
 
 
+def _record_home_space_transition(
+    *,
+    previous_home: str | None,
+    new_home: str | None,
+    caller: Literal["viewer", "agent"],
+) -> None:
+    """Record audit attributes and OTel transition metric for a committed Home space write."""
+    if new_home is None:
+        action = "unlink"
+        changed = previous_home is not None
+    elif previous_home is None:
+        action = "link"
+        changed = True
+    elif previous_home == new_home:
+        action = "link"
+        changed = False
+    else:
+        action = "replace"
+        changed = True
+    _note_space_telemetry(
+        space_id=new_home if new_home is not None else previous_home,
+        space_caller=caller,
+        space_link_target="factory_project",
+        space_link_action=action,
+        space_link_changed=changed,
+    )
+    if changed:
+        _record_space_link(target="factory_project", action=action, caller=caller)
+
+
 class SqlAlchemyFactorySettingsStore:
     """Reads and writes ``projects.config.factory`` on the shared Omnigent database.
 
@@ -670,6 +702,7 @@ class SqlAlchemyFactorySettingsStore:
         expected_home_space_id: str | None = None,
         require_no_home_space: bool = False,
         authorize: Callable[[Project, Session], None] | None = None,
+        home_space_caller: Literal["viewer", "agent"] = "viewer",
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
 
@@ -717,8 +750,11 @@ class SqlAlchemyFactorySettingsStore:
         if require_no_home_space and checked.get(HOME_SPACE_SETTING) is None:
             raise _invalid("require_no_home_space requires linking a Home space")
         enabled = checked.get("enabled")
+        home_transition: tuple[str | None, str | None] | None = None
 
         def write(session: Session) -> Project | None:
+            nonlocal home_transition
+            home_transition = None
             require_active_account(session, actor_user_id)
             row = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
@@ -794,6 +830,11 @@ class SqlAlchemyFactorySettingsStore:
                 settings = fresh
             if EXTRA_REVIEWERS_SETTING not in checked:
                 normalize_extra_reviewers(session, project_id, settings)
+            previous_home = (
+                home_space_id_or_none(settings.get(HOME_SPACE_SETTING))
+                if HOME_SPACE_SETTING in checked
+                else None
+            )
             for key, value in checked.items():
                 if key == WORK_RULES_SETTING:
                     if (
@@ -818,6 +859,11 @@ class SqlAlchemyFactorySettingsStore:
                     settings.pop(key, None)
                 else:
                     settings[key] = value
+            if HOME_SPACE_SETTING in checked:
+                home_transition = (
+                    previous_home,
+                    home_space_id_or_none(settings.get(HOME_SPACE_SETTING)),
+                )
             if checked.get(HOME_SPACE_SETTING) is not None:
                 # A linked Home answers the suggestion, so unlinking later doesn't revive it.
                 settings.pop(HOME_SPACE_SUGGESTION_SETTING, None)
@@ -854,6 +900,12 @@ class SqlAlchemyFactorySettingsStore:
 
         project = run_write_transaction(self._session, "update_factory_settings", write)
         self._committed(project)
+        if project is not None and home_transition is not None:
+            _record_home_space_transition(
+                previous_home=home_transition[0],
+                new_home=home_transition[1],
+                caller=home_space_caller,
+            )
         return project
 
     def disable_for_cleanup(self, project_id: str, *, actor_user_id: str | None) -> Project | None:

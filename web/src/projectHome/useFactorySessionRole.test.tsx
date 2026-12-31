@@ -3,7 +3,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Conversation } from "@/hooks/useConversations";
+import { type Conversation, useMoveToProject } from "@/hooks/useConversations";
+import { useSession } from "@/hooks/useSession";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys, type ProjectIdentity } from "@/lib/factoryApi";
@@ -11,6 +12,7 @@ import { projectByIdKey } from "@/lib/projectsApi";
 import {
   useFactoryRoleTabTitle,
   useFactorySessionTeam,
+  useFactorySessionProjectSharePath,
   useSidebarSharedTeamSessions,
   useSidebarTeamSessions,
 } from "./useFactorySessionRole";
@@ -462,3 +464,90 @@ describe("useFactoryRoleTabTitle", () => {
     expect(requests).toEqual([]);
   });
 });
+
+it("follows a file and then an unfile in the same view back to the session's own Share", async () => {
+  const project = { id: "project", name: "Work", sessions_follow_project_acl: true };
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
+    if (url.pathname === "/v1/projects")
+      return Promise.resolve(Response.json({ object: "list", data: [project] }));
+    const { project_id: projectId } = JSON.parse(String(init?.body)) as { project_id: string };
+    return Promise.resolve(
+      Response.json({
+        id: "session",
+        object: "conversation",
+        title: "Session",
+        created_at: 0,
+        updated_at: 1,
+        project_id: projectId || null,
+      }),
+    );
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(["projects"], [project]);
+  client.setQueryData(["session", "session"], {
+    id: "session",
+    projectId: null,
+    parentSessionId: null,
+  });
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  );
+  // The modal decides from the session's snapshot, as here.
+  const { result } = renderHook(
+    () => {
+      const { session } = useSession("session");
+      return {
+        move: useMoveToProject(),
+        sharePath: useFactorySessionProjectSharePath(
+          session && {
+            id: session.id,
+            project_id: session.projectId,
+            parent_session_id: session.parentSessionId,
+          },
+        ),
+      };
+    },
+    { wrapper },
+  );
+  expect(result.current.sharePath).toBeNull();
+
+  await act(() => result.current.move.mutateAsync({ id: "session", project: "Work" }));
+  await waitFor(() =>
+    expect(result.current.sharePath).toBe("/projects/Work?projectId=project&share=open"),
+  );
+  await act(() => result.current.move.mutateAsync({ id: "session", project: "" }));
+  await waitFor(() => expect(result.current.sharePath).toBeNull());
+});
+
+it.each([true, false])(
+  "uses a cached governing parent for project sharing (loaded=%s)",
+  (loaded) => {
+    const client = new QueryClient();
+    client.setQueryData(
+      ["projects"],
+      [{ id: "project", name: "Work", factory_enabled: true, sessions_follow_project_acl: true }],
+    );
+    if (loaded)
+      client.setQueryData(["conversation-backfill", "parent"], {
+        id: "parent",
+        project_id: "project",
+      });
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(
+      () =>
+        useFactorySessionProjectSharePath({
+          id: "child",
+          parent_session_id: "parent",
+          project_id: null,
+        }),
+      { wrapper },
+    );
+    expect(result.current).toBe(loaded ? "/projects/Work?projectId=project&share=open" : null);
+    expect(fetchMock).not.toHaveBeenCalled();
+  },
+);
