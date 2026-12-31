@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -64,6 +65,7 @@ def _clean_subagent_registry() -> Iterator[None]:
         dict(subagent_work._children_accepted_turns),
         {k: set(v) for k, v in subagent_work._pending_child_acceptances.items()},
         dict(subagent_work._subagent_wake_fences),
+        dict(subagent_work._fenced_subagent_wakes),
     )
     subagent_work._subagent_work_by_child.clear()
     subagent_work._subagent_work_by_parent.clear()
@@ -75,6 +77,7 @@ def _clean_subagent_registry() -> Iterator[None]:
     subagent_work._children_accepted_turns.clear()
     subagent_work._pending_child_acceptances.clear()
     subagent_work._subagent_wake_fences.clear()
+    subagent_work._fenced_subagent_wakes.clear()
     try:
         yield
     finally:
@@ -98,6 +101,8 @@ def _clean_subagent_registry() -> Iterator[None]:
         subagent_work._pending_child_acceptances.update(saved[8])
         subagent_work._subagent_wake_fences.clear()
         subagent_work._subagent_wake_fences.update(saved[9])
+        subagent_work._fenced_subagent_wakes.clear()
+        subagent_work._fenced_subagent_wakes.update(saved[10])
 
 
 class _SnapshotServerClient(NullServerClient):
@@ -1833,9 +1838,10 @@ async def test_send_overtaken_by_an_interrupt_keeps_the_wake_fence(
 
 
 def test_withdrawing_one_interrupts_fence_keeps_the_others(
-    _clean_subagent_registry: None,
+    _clean_subagent_registry: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A failed interrupt withdraws only its own fence."""
+    """A failed interrupt withdraws only its own fence, even within one clock tick."""
+    monkeypatch.setattr(time, "monotonic", lambda: 1.0)
     withdraw_first = subagent_work.fence_subagent_wakes(PARENT_SESSION_ID)
     withdraw_second = subagent_work.fence_subagent_wakes(PARENT_SESSION_ID)
 
@@ -1843,4 +1849,51 @@ def test_withdrawing_one_interrupts_fence_keeps_the_others(
     withdraw_first()
     assert subagent_work.subagent_wakes_fenced(PARENT_SESSION_ID)
     withdraw_second()
+    assert not subagent_work.subagent_wakes_fenced(PARENT_SESSION_ID)
+
+
+def test_held_wake_runs_once_no_fence_remains(_clean_subagent_registry: None) -> None:
+    """A wake the fence held back runs when the last fence goes, unless it predates the send."""
+    woken: list[str] = []
+    withdraw_first = subagent_work.fence_subagent_wakes(PARENT_SESSION_ID)
+    withdraw_second = subagent_work.fence_subagent_wakes(PARENT_SESSION_ID)
+    subagent_work.hold_fenced_subagent_wake(PARENT_SESSION_ID, lambda: woken.append("held"))
+    withdraw_first()
+    assert woken == []
+    withdraw_second()
+    assert woken == ["held"]
+
+    subagent_work.fence_subagent_wakes(PARENT_SESSION_ID)
+    subagent_work.hold_fenced_subagent_wake(PARENT_SESSION_ID, lambda: woken.append("earlier"))
+    dispatched_at = subagent_work.next_subagent_wake_order()
+    subagent_work.lift_subagent_wake_fence(PARENT_SESSION_ID, dispatched_at=dispatched_at)
+    assert woken == ["held"]
+    assert PARENT_SESSION_ID not in subagent_work._fenced_subagent_wakes
+
+
+@pytest.mark.asyncio
+async def test_interrupt_that_raises_withdraws_its_wake_fence(
+    _clean_subagent_registry: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An interrupt that fails with an exception leaves the parent's wakes on."""
+    from omnigent.runner.native.interrupt import NativeInterruptRunner
+
+    monkeypatch.setattr(
+        NativeInterruptRunner, "interrupt", AsyncMock(side_effect=RuntimeError("stop failed"))
+    )
+    child_body = _child_snapshot(sub_agent_name="reviewer", parent_session_id=PARENT_SESSION_ID)
+    child_body["labels"] = {}
+    app = _wake_test_app("claude-sdk", _WakeClient(child_body, origin="dispatch"))
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions",
+            json={"session_id": PARENT_SESSION_ID, "agent_id": "ag_orchestrator"},
+        )
+        assert response.status_code == 201, response.text
+        with pytest.raises(RuntimeError, match="stop failed"):
+            await client.post(
+                f"/v1/sessions/{PARENT_SESSION_ID}/events",
+                json={"type": "interrupt", "fence_subagent_wakes": True},
+            )
+
     assert not subagent_work.subagent_wakes_fenced(PARENT_SESSION_ID)

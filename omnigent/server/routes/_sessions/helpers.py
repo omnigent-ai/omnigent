@@ -1850,33 +1850,16 @@ async def _collect_descendant_conversation_ids(
     """
     Return every sub-agent descendant of ``root_id``, at any depth.
 
-    :param conversation_store: Store for child-id lookup.
-    :param root_id: Root session/conversation identifier.
-    :returns: Descendant ids in breadth-first order. Empty if ``root_id``
-        has no sub-agent descendants.
-    """
-    levels = await _collect_descendant_conversation_id_levels(conversation_store, root_id)
-    return [descendant_id for level in levels for descendant_id in level]
-
-
-async def _collect_descendant_conversation_id_levels(
-    conversation_store: ConversationStore,
-    root_id: str,
-) -> list[list[str]]:
-    """
-    Return every sub-agent descendant of ``root_id``, grouped by depth.
-
     Walks the tree one level at a time (child, grandchild, and so on),
     batching each level into a single ``list_child_conversation_ids_by_parent``
     call so an N-level tree costs N queries rather than one per node.
 
     :param conversation_store: Store for child-id lookup.
     :param root_id: Root session/conversation identifier.
-    :returns: One list of ids per depth, children first, e.g.
-        ``[["conv_child1", "conv_child2"], ["conv_grandchild1"]]``. Empty if
-        ``root_id`` has no sub-agent descendants.
+    :returns: Descendant ids in breadth-first order. Empty if ``root_id``
+        has no sub-agent descendants.
     """
-    levels: list[list[str]] = []
+    descendant_ids: list[str] = []
     seen = {root_id}
     frontier = [root_id]
     while frontier:
@@ -1889,11 +1872,10 @@ async def _collect_descendant_conversation_id_levels(
             for child_id in child_ids_map.get(parent_id, []):
                 if child_id not in seen:
                     seen.add(child_id)
+                    descendant_ids.append(child_id)
                     next_frontier.append(child_id)
-        if next_frontier:
-            levels.append(next_frontier)
         frontier = next_frontier
-    return levels
+    return descendant_ids
 
 
 _DESCENDANT_PAGE_SIZE = 128
@@ -14839,7 +14821,6 @@ __all__ = [
     "_codex_subagent_display_tool",
     "_codex_subagent_labels_from_body",
     "_coerce_cumulative_field",
-    "_collect_descendant_conversation_id_levels",
     "_collect_descendant_conversation_ids",
     "_collect_descendant_conversation_ids_paged",
     "_consume_pre_resolved_harness_elicitation",

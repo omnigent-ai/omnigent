@@ -9733,7 +9733,8 @@ def _tool_call_succeeded(output: str) -> bool:
 
     :param output: Tool result, e.g. ``"Error: ..."`` or ``'{"error": "Session message refused"}'``
         for a failure.
-    :returns: ``False`` for an ``Error:`` result or a JSON object with an ``error``.
+    :returns: ``False`` for an ``Error:`` result or a JSON object with a truthy ``error``
+        or ``rejected``.
     """
     if output.startswith("Error:"):
         return False
@@ -9741,7 +9742,7 @@ def _tool_call_succeeded(output: str) -> bool:
         result = json.loads(output)
     except ValueError:
         return True
-    return not (isinstance(result, dict) and result.get("error"))
+    return not (isinstance(result, dict) and (result.get("error") or result.get("rejected")))
 
 
 async def execute_tool(
@@ -9852,7 +9853,9 @@ async def execute_tool(
                 "use sys_os_* tools and an inherited terminal for filesystem operations"
             }
         )
-    dispatch_started_at = time.monotonic() if tool_name in _SUBAGENT_WORK_TOOLS else None
+    from omnigent.runner.subagent_work import lift_subagent_wake_fence, next_subagent_wake_order
+
+    dispatched_at = next_subagent_wake_order() if tool_name in _SUBAGENT_WORK_TOOLS else None
     try:
         if mcp_manager is not None:
             # All MCP tool calls are routed through the AP server's
@@ -10210,10 +10213,8 @@ async def execute_tool(
         )
         output = f"Error: {type(exc).__name__}: {exc}"
 
-    if dispatch_started_at is not None and conversation_id and _tool_call_succeeded(output):
-        from omnigent.runner.subagent_work import lift_subagent_wake_fence
-
-        lift_subagent_wake_fence(conversation_id, sent_at=dispatch_started_at)
+    if dispatched_at is not None and conversation_id and _tool_call_succeeded(output):
+        lift_subagent_wake_fence(conversation_id, dispatched_at=dispatched_at)
     if conversation_id and tool_name == "sys_os_shell":
         from omnigent.runner.pr_observer import observe_tool_completion
 

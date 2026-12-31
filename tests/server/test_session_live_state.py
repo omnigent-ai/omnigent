@@ -290,10 +290,12 @@ def test_forget_live_status_drops_dedupe_state(recording_store: _RecordingStore)
         session_live_state.record_child_status("conv_1", "parent", status, handoffs=generation)
     session_live_state.record_child_status("conv_2", "parent", "running", handoffs=0)
     assert session_live_state.has_active_child("parent")
+    assert sorted(session_live_state.active_child_ids("parent", limit=8)) == ["conv_1", "conv_2"]
+    assert len(session_live_state.active_child_ids("parent", limit=1)) == 1
     session_live_state.forget_live_status("conv_1")
     assert "conv_1" not in session_live_state._last_status
     assert "conv_1" not in session_live_state._last_blocked_on
-    assert session_live_state.has_active_child("parent")
+    assert session_live_state.active_child_ids("parent", limit=8) == ["conv_2"]
     # A queued event from the previous owner cannot restore the removed child.
     session_live_state.record_child_status("conv_1", "parent", "running", handoffs=generation)
     session_live_state.record_child_status("conv_2", "parent", "idle", handoffs=0)

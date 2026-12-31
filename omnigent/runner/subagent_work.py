@@ -12,6 +12,7 @@ import asyncio
 import dataclasses
 import enum
 import functools
+import itertools
 import json
 import logging
 import math
@@ -316,8 +317,12 @@ _provisional_cancelled_subagent_work: dict[str, _SubagentWorkEntry] = {}
 _subagent_recovery_done: set[str] = set()
 _subagent_recovery_locks: dict[str, asyncio.Lock] = {}
 # Interrupted parents whose sub-agent results reach the inbox without waking them,
-# keyed to the monotonic times of the interrupts not withdrawn.
-_subagent_wake_fences: dict[str, list[float]] = {}
+# keyed to the order positions of the interrupts not withdrawn.
+_subagent_wake_fences: dict[str, list[int]] = {}
+# The latest wake each fence held back, with its order position and a call that schedules it.
+_fenced_subagent_wakes: dict[str, tuple[int, Callable[[], object]]] = {}
+# Orders interrupts against sub-agent dispatches; a clock tick can hold several of them.
+_subagent_wake_order = itertools.count()
 
 # Per-(parent, agent_type) monotonic ordinal counter for structured
 # sub-agent names (e.g. "researcher-1", "researcher-2").
@@ -1035,6 +1040,7 @@ def unregister_subagent_work_for_session(session_id: str) -> None:
             del _undrained_refused_retries[work_id]
     _subagent_work_by_parent.pop(session_id, None)
     _subagent_wake_fences.pop(session_id, None)
+    _fenced_subagent_wakes.pop(session_id, None)
 
 
 def list_subagent_work(parent_session_id: str) -> list[_SubagentWorkEntry]:
@@ -1093,13 +1099,14 @@ def fence_subagent_wakes(parent_session_id: str) -> Callable[[], None]:
     Stop sub-agent results from waking an interrupted parent.
 
     The results still reach the parent's inbox. The fence lifts once the parent
-    sends a sub-agent new work (:func:`lift_subagent_wake_fence`).
+    sends a sub-agent new work (:func:`lift_subagent_wake_fence`). A wake it held
+    back (:func:`hold_fenced_subagent_wake`) runs once every fence is withdrawn.
 
     :param parent_session_id: Interrupted parent session id, e.g. ``"conv_parent123"``.
     :returns: A call that withdraws this fence, for an interrupt the runner could
         not carry out. Other interrupts' fences stay.
     """
-    fenced_at = time.monotonic()
+    fenced_at = next_subagent_wake_order()
     _subagent_wake_fences.setdefault(parent_session_id, []).append(fenced_at)
 
     def withdraw() -> None:
@@ -1109,21 +1116,47 @@ def fence_subagent_wakes(parent_session_id: str) -> Callable[[], None]:
         fences.remove(fenced_at)
         if not fences:
             del _subagent_wake_fences[parent_session_id]
+            held = _fenced_subagent_wakes.pop(parent_session_id, None)
+            if held is not None:
+                held[1]()
 
     return withdraw
 
 
-def lift_subagent_wake_fence(parent_session_id: str, *, sent_at: float) -> None:
+def hold_fenced_subagent_wake(parent_session_id: str, schedule: Callable[[], object]) -> None:
+    """
+    Keep a wake the parent's fence held back, in case a dispatch in flight lifts the fence.
+
+    :param parent_session_id: Fenced parent session id, e.g. ``"conv_parent123"``.
+    :param schedule: Schedules the parent's wake for its unread results.
+    """
+    _fenced_subagent_wakes[parent_session_id] = (next_subagent_wake_order(), schedule)
+
+
+def next_subagent_wake_order() -> int:
+    """
+    Return the next position in the order of interrupts and sub-agent dispatches.
+
+    :returns: A position after every one returned before, e.g. ``42``.
+    """
+    return next(_subagent_wake_order)
+
+
+def lift_subagent_wake_fence(parent_session_id: str, *, dispatched_at: int) -> None:
     """
     Let sub-agent results wake the parent again after it sends new work.
 
     :param parent_session_id: Parent session id, e.g. ``"conv_parent123"``.
-    :param sent_at: ``time.monotonic()`` when the successful send started. A send
-        that started before the latest interrupt leaves the fence in place.
+    :param dispatched_at: :func:`next_subagent_wake_order` when the successful
+        dispatch started. One that started before the latest interrupt leaves the
+        fence in place. A wake held back after it started runs; earlier ones don't.
     """
     fences = _subagent_wake_fences.get(parent_session_id)
-    if fences and sent_at > max(fences):
+    if fences and dispatched_at > max(fences):
         del _subagent_wake_fences[parent_session_id]
+        held = _fenced_subagent_wakes.pop(parent_session_id, None)
+        if held is not None and held[0] > dispatched_at:
+            held[1]()
 
 
 def subagent_wakes_fenced(parent_session_id: str) -> bool:

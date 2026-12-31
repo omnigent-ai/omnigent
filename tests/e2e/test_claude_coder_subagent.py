@@ -259,6 +259,10 @@ def test_interrupting_parent_stops_its_running_sub_agents(
         timeout_s=120,
     )
     children = researcher_ids()
+    poll_until(
+        lambda: len(get_mock_requests(mock_llm_server_url, key=parent_model)) >= 2,
+        timeout_s=60,
+    )
     parent_requests = len(get_mock_requests(mock_llm_server_url, key=parent_model))
 
     interrupt = http_client.post(
@@ -275,6 +279,10 @@ def test_interrupting_parent_stops_its_running_sub_agents(
     # A researcher still running after the interrupt finishes here and reports to the parent.
     for _ in labels:
         release_mock_gate(mock_llm_server_url)
+    poll_until(
+        lambda: not any(status(child) in _ACTIVE_STATUSES for child in children),
+        timeout_s=60,
+    )
     time.sleep(10)
     wake_requests = len(get_mock_requests(mock_llm_server_url, key=parent_model)) - parent_requests
     poll_until(lambda: status(session_id) == "idle", timeout_s=60)

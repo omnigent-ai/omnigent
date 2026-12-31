@@ -241,7 +241,6 @@ from omnigent.server.routes._sessions.helpers import (
     _background_task_delivery_status,
     _build_actor,
     _build_skill_slash_command_policy_body,
-    _collect_descendant_conversation_id_levels,
     _delete_session_tree_files,
     _dispatch_skill_slash_command_to_runner,
     _evaluate_output_policy,
@@ -364,6 +363,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_live_state import (
+    active_child_ids,
     forget_live_status,
     handoff_count,
     last_liveness_stamp,
@@ -475,6 +475,9 @@ _METADATA_OBSERVATION_EVENT_TYPES = frozenset(
 
 # Bounds the side-chat source walk; nested side chats rarely go past a few levels.
 _MAX_SIDE_CHAT_SOURCE_DEPTH = 16
+# Bound the running sub-agents one interrupt stops, and how many it stops at once.
+_MAX_CASCADED_INTERRUPTS = 64
+_CASCADED_INTERRUPT_CONCURRENCY = 8
 
 
 def _relaunch_connect_timeout_s(*, acknowledged: bool) -> float:
@@ -1963,19 +1966,9 @@ def register_events_routes(
         """Interrupt the running sub-agents of an interrupted session, best-effort.
 
         Parents are interrupted before their own sub-agents, so each is fenced off
-        from wakes before its sub-agents' cancelled results report to it.
+        from wakes before its sub-agents' cancelled results report to it. Only the
+        sub-agents this replica observes running are reached, from memory.
         """
-        try:
-            levels = await _collect_descendant_conversation_id_levels(
-                conversation_store, session_id
-            )
-        except Exception:
-            _logger.warning(
-                "Couldn't list the sub-agents of interrupted session %s",
-                session_id,
-                exc_info=True,
-            )
-            return
 
         async def _interrupt(descendant_id: str) -> None:
             try:
@@ -1993,13 +1986,28 @@ def register_events_routes(
                     exc_info=True,
                 )
 
-        for level in levels:
-            running = [
-                descendant_id
-                for descendant_id in level
-                if _session_status_cache.get(descendant_id) in ("running", "waiting")
-            ]
-            await asyncio.gather(*(_interrupt(descendant_id) for descendant_id in running))
+        seen = {session_id}
+        frontier = [session_id]
+        budget = _MAX_CASCADED_INTERRUPTS
+        while frontier and budget:
+            level: list[str] = []
+            for parent_id in frontier:
+                for child_id in active_child_ids(parent_id, limit=budget - len(level)):
+                    if child_id not in seen:
+                        seen.add(child_id)
+                        level.append(child_id)
+                if len(level) == budget:
+                    _logger.warning(
+                        "Interrupted session %s stops only its first %d running sub-agents",
+                        session_id,
+                        _MAX_CASCADED_INTERRUPTS,
+                    )
+                    break
+            for start in range(0, len(level), _CASCADED_INTERRUPT_CONCURRENCY):
+                chunk = level[start : start + _CASCADED_INTERRUPT_CONCURRENCY]
+                await asyncio.gather(*(_interrupt(descendant_id) for descendant_id in chunk))
+            budget -= len(level)
+            frontier = level
 
     async def _post_event_impl(
         request: Request | _RunnerEventContext | StartupInputContext,

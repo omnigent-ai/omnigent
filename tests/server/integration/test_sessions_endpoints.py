@@ -12334,19 +12334,25 @@ async def test_interrupt_confirmed_by_runner_publishes_interrupted(
         _forget_turn_state(session_id)
 
 
+@pytest.mark.parametrize("max_cascaded", [64, 1])
 async def test_interrupt_stops_running_sub_agents_parents_first(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     db_uri: str,
+    max_cascaded: int,
 ) -> None:
     """
-    Interrupting a session interrupts its running sub-agents at every depth.
+    Interrupting a session interrupts its running sub-agents at every depth, up to a bound.
 
     Each is fenced off from its own sub-agents' wakes before they are
     interrupted, and an idle sub-agent is left alone.
     """
+    from omnigent.server import session_live_state
     from omnigent.server.routes._sessions.helpers import _publish_status
+    from omnigent.server.routes.sessions import routes_events
 
+    monkeypatch.setattr(routes_events, "_MAX_CASCADED_INTERRUPTS", max_cascaded)
+    interrupted = _record_interrupted_events(monkeypatch)
     forwarded: list[tuple[str, dict[str, Any]]] = []
     sub_agents: dict[str, str] = {}
 
@@ -12369,22 +12375,28 @@ async def test_interrupt_stops_running_sub_agents_parents_first(
                 agent_id=agent_id,
             ).id
             _publish_status(sub_agents[name], status)
+        # The running sub-agents are indexed once their status reaches the live-state worker.
+        session_live_state.submit("test barrier", lambda: None).result(timeout=10)
 
     session_id, resp = await _post_interrupt_with_runner(
         client, monkeypatch, _handler, before_interrupt=_add_sub_agents
     )
     try:
         assert resp.status_code == 202, resp.text
+        expected = [session_id, sub_agents["running"], sub_agents["grandchild"]][
+            : 1 + max_cascaded
+        ]
         assert [(path, body) for path, body in forwarded if body.get("type") == "interrupt"] == [
             (
-                f"/v1/sessions/{interrupted}/events",
+                f"/v1/sessions/{stopped}/events",
                 {"type": "interrupt", "fence_subagent_wakes": True},
             )
-            for interrupted in (session_id, sub_agents["running"], sub_agents["grandchild"])
+            for stopped in expected
         ]
+        assert [stopped for stopped, _ in interrupted] == expected
     finally:
-        for interrupted in (session_id, *sub_agents.values()):
-            _forget_turn_state(interrupted)
+        for stopped in (session_id, *sub_agents.values()):
+            _forget_turn_state(stopped)
 
 
 async def test_interrupt_without_a_named_turn_publishes_without_response_id(
