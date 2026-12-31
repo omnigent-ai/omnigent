@@ -15597,3 +15597,232 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize(
+    ("sharers", "live_index", "include_archived", "expected", "chunks"),
+    [
+        pytest.param(0, None, False, False, [], id="self-only"),
+        pytest.param(0, None, True, False, [], id="self-only-include-archived"),
+        pytest.param(1, None, False, False, [1], id="one-archived"),
+        pytest.param(1, 0, False, True, [1], id="one-live"),
+        pytest.param(1, None, True, True, [], id="include-archived"),
+        pytest.param(31, None, False, False, [31], id="below-scan-limit"),
+        pytest.param(32, None, False, True, [], id="scan-limit-fails-closed"),
+        pytest.param(205, None, False, False, [200, 5], id="all-archived"),
+        pytest.param(205, 199, False, True, [200], id="last-of-first-chunk"),
+        pytest.param(205, 200, False, True, [200, 5], id="first-of-second-chunk"),
+        pytest.param(205, 204, False, True, [200, 5], id="last-of-second-chunk"),
+        pytest.param(205, None, True, True, [], id="include-archived-many"),
+    ],
+)
+def test_workspace_used_parity_in_warmed_single_connection_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sharers: int,
+    live_index: int | None,
+    include_archived: bool,
+    expected: bool,
+    chunks: list[int],
+) -> None:
+    """A live sharer ends the search even if more chunks remain."""
+    from sqlalchemy import insert
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata, workspace_scope
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    # The production metadata guard answers "in use" at 32 before the archive read.
+    if sharers == 205:
+        monkeypatch.setattr(store_mod, "_WORKSPACE_SHARER_SCAN_LIMIT", sharers + 1)
+
+    uri = f"sqlite:///{tmp_path / 'sharers.db'}"
+    engine = create_small_pool_engine(uri, pool_size=1, pool_timeout=1)
+    ws, host, path = 41, "a" * 32, "/shared"
+    ids = [f"{i + 1:032x}" for i in range(sharers)]
+    with contextlib.ExitStack() as cleanup, workspace_scope(ws):
+        cleanup.callback(engine.dispose)
+        cache_patch = cleanup.enter_context(monkeypatch.context())
+        cache_patch.setitem(db_utils._engine_cache, uri, engine)
+        store = SqlAlchemyConversationStore(uri)
+        mine = store.create_conversation(host_id=host, workspace=path)
+        if ids:
+            with engine.begin() as conn:
+                conn.execute(
+                    insert(SqlConversationMetadata),
+                    [{"id": cid, "host_id": host, "workspace": path} for cid in reversed(ids)],
+                )
+                conn.execute(
+                    insert(SqlConversation),
+                    [
+                        {
+                            "id": cid,
+                            "root_conversation_id": cid,
+                            "created_at": 1,
+                            "updated_at": 1,
+                            "archived": i != live_index,
+                        }
+                        for i, cid in enumerate(ids)
+                    ],
+                )
+
+        # The same ID is live in another tenant, even when archived here.
+        with workspace_scope(ws + 1):
+            store.create_conversation(
+                conversation_id=ids[-1] if ids else "b" * 32, host_id=host, workspace=path
+            )
+
+        for bounded in (False, True):
+            features = {Feature.BOUNDED_STORE_READS_P2} if bounded else set()
+            with serving_features(features), shared_read_scope():
+                assert store.get_conversation(mine.id) is not None
+                checkouts, detach = _count_checkouts(engine)
+                try:
+                    with (
+                        recorded_statements(engines=[engine]) as statements,
+                        _capture_driver_sql(store) as reads,
+                    ):
+                        result = store.has_other_live_session_in_workspace(
+                            host_id=host,
+                            workspace=path,
+                            exclude_conversation_id=mine.id,
+                            include_archived=include_archived,
+                        )
+                finally:
+                    detach()
+                assert result is expected
+                sizes = chunks if bounded else ([sharers] if chunks else [])
+                selects = [sql for sql in statements if sql.lstrip().startswith("SELECT")]
+                assert len(selects) == 1 + len(sizes)
+                assert "FROM omnigent_conversation_metadata" in selects[0]
+                assert len(reads) == len(sizes)
+                assert checkouts[0] == (len(sizes) if bounded and sharers > 200 else 0)
+                offset = 0
+                for (sql, params), size in zip(reads, sizes, strict=True):
+                    assert _extract_sql_limits(sql, params) == [1]
+                    bound_ids = [
+                        bytes(value).hex()
+                        for value in params
+                        if isinstance(value, (bytes, memoryview))
+                    ]
+                    assert len(bound_ids) == size
+                    assert sorted(bound_ids) == ids[offset : offset + size]
+                    offset += size
+                assert store.get_conversation(mine.id) is not None
+
+            with serving_features(features), workspace_scope(ws + 1):
+                assert store.has_other_live_session_in_workspace(
+                    host_id=host, workspace=path, exclude_conversation_id=mine.id
+                )
+
+
+def test_workspace_used_split_db_sql_budget_and_mysql_compilation(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Count both databases and compile the archive query actually executed by the store."""
+    store = split_db_conversation_store
+    host, path = "a" * 32, "/shared"
+    mine = store.create_conversation(host_id=host, workspace=path)
+    other = store.create_conversation(host_id=host, workspace=path)
+    store.update_conversation(other.id, archived=True)
+
+    for bounded in (False, True):
+        features = {Feature.BOUNDED_STORE_READS_P2} if bounded else set()
+        with (
+            serving_features(features),
+            recorded_statements(engines=[store._engine, store._conv_engine]) as statements,
+            _capture_conversation_selects(store) as archive_queries,
+        ):
+            assert not store.has_other_live_session_in_workspace(
+                host_id=host, workspace=path, exclude_conversation_id=mine.id
+            )
+
+        metadata, archive = [sql for sql in statements if not sql.startswith("PRAGMA")]
+        assert metadata.startswith("SELECT") and "FROM omnigent_conversation_metadata" in metadata
+        assert archive.startswith("SELECT") and "FROM conversations" in archive
+        (query,) = archive_queries
+        sql = str(query.compile(dialect=mysql.dialect()))
+        if bounded:
+            assert "FORCE INDEX (PRIMARY)" in sql
+            assert "conversations.archived = false" in sql
+            assert "IS false" not in sql
+        else:
+            assert "FORCE INDEX" not in sql
+            assert "conversations.archived IS false" in sql
+            assert "conversations.archived = false" not in sql
+
+
+def test_workspace_used_d1_archive_requests_fit_bind_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check the actual D1 HTTP payloads, including the workspace and LIMIT binds."""
+    import base64
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    monkeypatch.setattr(store_mod, "_WORKSPACE_SHARER_SCAN_LIMIT", 106)
+    monkeypatch.setenv("CF_D1_BASE_URL", "http://d1.test/db")
+    uri = "cloudflare_d1://acct:token@db"
+    ws, host, path = 41, "a" * 32, "/shared"
+    ids = [base64.b64encode(i.to_bytes(16, "big")).decode("ascii") for i in range(1, 106)]
+    requests: list[list[Any]] = []
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as db,
+        respx.mock() as router,
+    ):
+        db.execute(
+            "CREATE TABLE omnigent_conversation_metadata (workspace_id, id, host_id, workspace)"
+        )
+        db.execute("CREATE TABLE conversations (workspace_id, id, archived)")
+        encoded_host = base64.b64encode(bytes.fromhex(host)).decode("ascii")
+        db.executemany(
+            "INSERT INTO omnigent_conversation_metadata VALUES (?, ?, ?, ?)",
+            [(ws, cid, encoded_host, path) for cid in reversed(ids)],
+        )
+        db.executemany("INSERT INTO conversations VALUES (?, ?, 1)", [(ws, cid) for cid in ids])
+
+        def raw(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            sql, params = body["sql"], body.get("params", [])
+            assert len(params) <= 100, sql
+            if "FROM conversations" in sql:
+                requests.append(params)
+            cursor = db.execute(sql, params)
+            columns = [column[0] for column in cursor.description or ()]
+            results = {"columns": columns, "rows": cursor.fetchall()}
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "result": [{"success": True, "results": results, "meta": {}}],
+                },
+            )
+
+        router.post("http://d1.test/db/raw").mock(side_effect=raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            with (
+                monkeypatch.context() as cache_patch,
+                workspace_scope(ws),
+                serving_features({Feature.BOUNDED_STORE_READS_P2}),
+            ):
+                cache_patch.setitem(db_utils._engine_cache, uri, engine)
+                store = SqlAlchemyConversationStore(uri)
+                assert not store.has_other_live_session_in_workspace(
+                    host_id=host, workspace=path, exclude_conversation_id="f" * 32
+                )
+            assert [len(params) for params in requests] == [100, 9]
+            assert requests == [[ws, *ids[:98], 1], [ws, *ids[98:], 1]]
+        finally:
+            engine.dispose()
