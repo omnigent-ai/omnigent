@@ -12,8 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { service: crdb-25-2-10, port: 26325 }
-          - { service: crdb-25-4-5, port: 26326 }
+          - { service: crdb-25-2-10, port: 26325, stress: disk }
+          - { service: crdb-25-2-10, port: 26325, stress: pause }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
@@ -29,5 +29,11 @@ jobs:
         env:
           OMNIGENT_TEST_DB_URI: cockroachdb+psycopg://root@localhost:${{ matrix.port }}/defaultdb?sslmode=disable
         run: |
-          (while true; do uv run pytest tests/stores/test_conversation_store.py tests/stores/test_scheduled_task_store.py tests/stores/test_host_store.py tests/db -m "not databricks and not crdb_schema_ddl" -n 3 --dist=loadfile -q > /dev/null 2>&1; done) &
-          uv run pytest tests/stores/test_zz_append_probe.py -s -q --timeout=900 -p no:randomly
+          (while true; do uv run pytest tests/stores/test_conversation_store.py tests/stores/test_scheduled_task_store.py -m "not databricks and not crdb_schema_ddl" -n 2 --dist=loadfile -q > /dev/null 2>&1; done) &
+          if [ "${{ matrix.stress }}" = disk ]; then
+            for n in 1 2 3 4; do (while true; do sudo dd if=/dev/zero of=/var/lib/docker/fill$n bs=1M count=200 oflag=dsync 2> /dev/null; done) & done
+          else
+            id=$(docker ps -q)
+            (while true; do docker pause "$id"; sleep 0.25; docker unpause "$id"; sleep 0.4; done > /dev/null) &
+          fi
+          uv run pytest tests/stores/test_zz_append_probe.py -s -q --timeout=1000 -p no:randomly
