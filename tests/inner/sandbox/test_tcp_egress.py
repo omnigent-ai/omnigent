@@ -32,6 +32,14 @@ import pytest
 import omnigent.inner.os_env as os_env_module
 import omnigent.inner.terminal as terminal_module
 from omnigent.errors import OmnigentError
+from omnigent.host.local_network_control import LocalNetworkControlProvider
+from omnigent.host.network_control import (
+    HttpNetworkDestination,
+    NetworkControlCapabilities,
+    NetworkControlLaunch,
+    NetworkGrantChange,
+    change_confirmed,
+)
 from omnigent.inner import tcp_egress_wire
 from omnigent.inner.bwrap_sandbox import _dotfile_and_symlink_mask_args
 from omnigent.inner.datamodel import (
@@ -194,8 +202,25 @@ def _assert_tcp_stream_withdrawn(client: socket.socket) -> None:
     with pytest.raises(OSError, match="disconnected"):
         for _terminal_frame in range(3):
             kind, data = _read_frame(client)
-            assert kind == b"D" or (kind, data) == (b"Z", b"")
+            assert (
+                kind == b"D"
+                and data in {b"TCP egress broker disconnected", b"TCP egress connection failed"}
+            ) or (kind, data) == (b"Z", b"")
         pytest.fail("stream did not disconnect after terminal frames")
+
+
+@pytest.mark.parametrize(
+    "kind,data", [(b"O", b"unexpected-output"), (b"D", b"unexpected-denial"), (b"Z", b"nonempty")]
+)
+def test_withdrawal_helper_rejects_unexpected_terminal_traffic(kind, data):
+    client, sender = socket.socketpair()
+    with client, sender:
+        client.settimeout(1)
+        tcp_egress_wire.write_frame(sender, kind, data)
+        tcp_egress_wire.write_frame(sender, b"D", b"TCP egress broker disconnected")
+        sender.shutdown(socket.SHUT_WR)
+        with pytest.raises(AssertionError):
+            _assert_tcp_stream_withdrawn(client)
 
 
 @pytest.mark.parametrize("host", ["192.0.2.10", "2001:db8::10", "DB.Example.Test"])
@@ -535,11 +560,282 @@ def test_tcp_without_destination_check_keeps_original_server_loop(
     monkeypatch.setattr(socket.socket, "connect_ex", connect)
     try:
         assert broker._policy_streams is None
+        assert broker.network_grants is None
+        assert not broker.network_control_available
+        assert broker.network_grant_status(tcp_route) is None
         assert broker._server.service_actions.__func__ is socketserver.BaseServer.service_actions
         with _tcp_request(broker, tcp_route.name) as client:
             assert client.recv(1) == b"\x00"
             tcp_egress_wire.write_frame(client, b"I", b"unchanged")
             assert _read_frame(client) == (b"O", b"unchanged")
+    finally:
+        broker.stop()
+
+
+def test_host_network_control_requires_exact_unambiguous_tcp_routes(static_tcp_route, broker_dir):
+    route = static_tcp_route
+    grants = SandboxNetworkGrants({(route.host, route.port)}, max_duration=30)
+    renamed = replace(route, name="other-database")
+    with pytest.raises(ValueError, match="distinct TCP"):
+        TcpEgressBroker([route, renamed], broker_dir / "ambiguous.sock", network_grants=grants)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        TcpEgressBroker(
+            [route],
+            broker_dir / "custom.sock",
+            network_grants=grants,
+            destination_allowed=lambda *_: True,
+        )
+    with pytest.raises(ValueError, match="static route set"):
+        TcpEgressBroker(
+            [route],
+            broker_dir / "baseline.sock",
+            network_grants=grants,
+            baseline_routes=frozenset({renamed.name}),
+        )
+    broker = TcpEgressBroker([route], broker_dir / "owned.sock", network_grants=grants)
+    try:
+        with pytest.raises(ValueError, match="already bound"):
+            TcpEgressBroker([route], broker_dir / "reused.sock", network_grants=grants)
+        assert not grants.inspect(route.host, route.port).closed
+        provider = LocalNetworkControlProvider()
+        launch = NetworkControlLaunch("host", "session", "runner")
+        provider.bind(launch, named_tcp=broker)
+        assert provider.capabilities(launch) == NetworkControlCapabilities(named_tcp=True)
+        initial = grants.inspect(route.host, route.port)
+        for destination in (
+            renamed,
+            replace(route, allowed_cidrs=("192.0.2.0/24",)),
+            HttpNetworkDestination(route.host, route.port),
+        ):
+            command = NetworkGrantChange(
+                launch, destination, initial.generation, 0, time.monotonic() + 10
+            )
+            assert provider.inspect(launch, destination) is None
+            assert provider.change(command) is None
+        assert grants.inspect(route.host, route.port).version == 0
+    finally:
+        broker.stop()
+
+
+@pytest.mark.parametrize("ending", ["revoke", "regrant", "expiry", "replacement", "shutdown"])
+def test_host_network_control_waits_for_tcp_handler_retirement(
+    tcp_route, broker_dir, monkeypatch, ending
+):
+    clock = [100.0]
+    grants = SandboxNetworkGrants(
+        {(tcp_route.host, tcp_route.port)}, max_duration=30, clock=lambda: clock[0]
+    )
+    broker = TcpEgressBroker([tcp_route], broker_dir / "owned.sock", network_grants=grants)
+    provider = LocalNetworkControlProvider(clock=lambda: clock[0])
+    launch = NetworkControlLaunch("host", "session", "runner")
+    provider.bind(launch, named_tcp=broker)
+    initial = provider.inspect(launch, tcp_route)
+    command = NetworkGrantChange(launch, tcp_route, initial.grant.generation, 0, 110)
+    assert change_confirmed(command, provider.change(command))
+    retired, release = threading.Event(), threading.Event()
+    original_relay = broker._relay
+    replacement = None
+    stopping = None
+
+    def relay(*args, **kwargs):
+        try:
+            return original_relay(*args, **kwargs)
+        finally:
+            retired.set()
+            assert release.wait(3), "test did not release draining handler"
+
+    monkeypatch.setattr(broker, "_relay", relay)
+    try:
+        with _tcp_request(broker, tcp_route.name) as client:
+            assert client.recv(1) == b"\x00"
+            tcp_egress_wire.write_frame(client, b"I", b"local")
+            assert _read_frame(client) == (b"O", b"local")
+            revoke = replace(command, expected_version=1, expires_at=None)
+            if ending in ("revoke", "regrant"):
+                assert not change_confirmed(revoke, provider.change(revoke))
+                if ending == "regrant":
+                    regrant = replace(command, expected_version=2, expires_at=115)
+                    assert not change_confirmed(regrant, provider.change(regrant))
+            elif ending == "expiry":
+                clock[0] = 110
+            elif ending == "replacement":
+                fresh = SandboxNetworkGrants({(tcp_route.host, tcp_route.port)}, max_duration=30)
+                replacement = TcpEgressBroker(
+                    [tcp_route], broker_dir / "replacement.sock", network_grants=fresh
+                )
+                provider.bind(launch, named_tcp=replacement)
+                assert grants.inspect(tcp_route.host, tcp_route.port).closed
+            else:
+                stopping = threading.Thread(target=broker.stop)
+                stopping.start()
+            assert retired.wait(3)
+            assert not broker.network_grant_status(tcp_route).traffic_stopped
+            observed = provider.inspect(launch, tcp_route)
+            assert not change_confirmed(command, observed)
+            if ending != "replacement":
+                assert observed.remaining_access == "unknown"
+                assert not observed.affected_traffic_stopped
+                assert not change_confirmed(revoke, observed)
+            release.set()
+            with broker._condition:
+                assert broker._condition.wait_for(lambda: not broker._policy_streams, timeout=3)
+            if stopping is not None:
+                stopping.join(timeout=3)
+                assert not stopping.is_alive()
+            observed = provider.inspect(launch, tcp_route)
+            assert observed.remaining_access == ("grant" if ending == "regrant" else "none")
+            assert observed.affected_traffic_stopped
+            if ending == "revoke":
+                assert change_confirmed(revoke, observed)
+                assert change_confirmed(revoke, provider.change(revoke))
+                assert not change_confirmed(command, provider.change(command))
+            elif ending == "regrant":
+                assert change_confirmed(regrant, observed)
+            elif ending == "shutdown":
+                assert provider.capabilities(launch) == NetworkControlCapabilities()
+                assert provider.change(revoke) is None
+    finally:
+        release.set()
+        broker.stop()
+        if stopping is not None:
+            stopping.join(timeout=3)
+        if replacement is not None:
+            replacement.stop()
+
+
+@pytest.mark.parametrize("remaining", ["baseline", "temporary"])
+def test_host_network_control_preserves_independent_tcp_access(tcp_route, broker_dir, remaining):
+    grants = SandboxNetworkGrants({(tcp_route.host, tcp_route.port)}, max_duration=60)
+    broker = TcpEgressBroker(
+        [tcp_route],
+        broker_dir / "owned.sock",
+        network_grants=grants,
+        baseline_routes=frozenset({tcp_route.name}) if remaining == "baseline" else frozenset(),
+    )
+    try:
+        provider = LocalNetworkControlProvider()
+        launch = NetworkControlLaunch("host", "session", "runner")
+        provider.bind(launch, named_tcp=broker)
+        initial = provider.inspect(launch, tcp_route)
+        command = NetworkGrantChange(
+            launch, tcp_route, initial.grant.generation, 0, time.monotonic() + 10
+        )
+        assert change_confirmed(command, provider.change(command))
+        deadline = time.monotonic() + 20
+        if remaining == "temporary":
+            assert grants.grant(
+                tcp_route.host,
+                tcp_route.port,
+                generation=command.generation,
+                expected_version=1,
+                expires_at=deadline,
+                approval_id="review",
+            )
+        with _tcp_request(broker, tcp_route.name) as client:
+            assert client.recv(1) == b"\x00"
+            revoke = replace(
+                command, expected_version=2 if remaining == "temporary" else 1, expires_at=None
+            )
+            observed = provider.change(revoke)
+            assert observed.remaining_access == (
+                "independent" if remaining == "baseline" else "grant"
+            )
+            assert observed.effective_expires_at == (None if remaining == "baseline" else deadline)
+            assert change_confirmed(revoke, observed) is (remaining == "baseline")
+            tcp_egress_wire.write_frame(client, b"I", b"independent")
+            assert _read_frame(client) == (b"O", b"independent")
+    finally:
+        broker.stop()
+
+
+def test_host_network_control_callback_is_bounded_and_never_waits_at_connection_limit(
+    tcp_route, broker_dir, monkeypatch
+):
+    import omnigent.inner.tcp_egress as tcp_module
+
+    samples = []
+
+    def clock():
+        samples.append(100.0)
+        return 100.0
+
+    destinations = {(f"service-{index}.example.test", 5432) for index in range(254)}
+    destinations.add((tcp_route.host, tcp_route.port))
+    baseline = replace(tcp_route, name="baseline", host="baseline.example.test")
+    destinations.add((baseline.host, baseline.port))
+    _stub_dns(monkeypatch, {baseline.host: tcp_route.host})
+    grants = SandboxNetworkGrants(destinations, max_duration=30, clock=clock)
+    broker = TcpEgressBroker(
+        [tcp_route, baseline],
+        broker_dir / "owned.sock",
+        network_grants=grants,
+        baseline_routes=frozenset({baseline.name}),
+    )
+    provider = LocalNetworkControlProvider(clock=lambda: 100.0)
+    launch = NetworkControlLaunch("host", "session", "runner")
+    provider.bind(launch, named_tcp=broker)
+    initial = provider.inspect(launch, tcp_route)
+    for version in range(31):
+        assert grants.grant(
+            tcp_route.host,
+            tcp_route.port,
+            generation=initial.grant.generation,
+            expected_version=version,
+            expires_at=110,
+            approval_id=f"review-{version}",
+        )
+    command = NetworkGrantChange(launch, tcp_route, initial.grant.generation, 31, 110)
+    assert change_confirmed(command, provider.change(command))
+    original_notify = grants._on_change
+
+    def notify():
+        assert not grants._lock.locked(), "writer notified while holding the grant lock"
+        original_notify()
+
+    grants._on_change = notify
+    try:
+        with contextlib.ExitStack() as stack:
+            independent = stack.enter_context(_tcp_request(broker, baseline.name))
+            assert independent.recv(1) == b"\x00"
+            clients = []
+            for _ in range(tcp_module._MAX_CONNECTIONS - 1):
+                client = stack.enter_context(_tcp_request(broker, tcp_route.name))
+                assert client.recv(1) == b"\x00"
+                clients.append(client)
+            with _tcp_request(broker, tcp_route.name) as extra:
+                assert extra.recv(1) == b"\x01"
+                assert b"connection limit" in extra.recv(1024)
+            with broker._condition:
+                assert len(broker._policy_streams) == tcp_module._MAX_CONNECTIONS
+                before = len(samples)
+                assert broker._granted_destination_allowed(tcp_route.host, tcp_route.port)
+                assert len(samples) == before + 1
+                # A held writer lock must fail closed, without sampling the clock.
+                with grants._lock:
+                    assert not broker._granted_destination_allowed(tcp_route.host, tcp_route.port)
+                    assert broker._granted_destination_allowed(baseline.host, baseline.port)
+                    broker.policy_changed()
+                    assert len(samples) == before + 1
+                    assert all(
+                        stream.denied is (stream.route == tcp_route)
+                        for stream in broker._policy_streams.values()
+                    )
+            with broker._condition:
+                assert broker._condition.wait_for(
+                    lambda: all(
+                        stream.route == baseline for stream in broker._policy_streams.values()
+                    ),
+                    timeout=3,
+                )
+            for client in clients:
+                _assert_tcp_stream_withdrawn(client)
+            tcp_egress_wire.write_frame(independent, b"I", b"unaffected")
+            assert _read_frame(independent) == (b"O", b"unaffected")
+            assert provider.inspect(launch, baseline).remaining_access == "independent"
+            revoke = replace(command, expected_version=32, expires_at=None)
+            observed = provider.change(revoke)
+            assert observed.effective_expires_at == 110
+            assert not change_confirmed(revoke, observed)
     finally:
         broker.stop()
 

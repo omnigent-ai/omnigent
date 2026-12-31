@@ -67,8 +67,11 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    SCHEDULED_TASK_OUTCOME_LABEL_KEY,
     SCHEDULED_TASK_POLICIES_CLEARED,
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -513,7 +516,7 @@ async def test_a_full_host_refuses_another_pin_while_rotation_moves_tasks(
             "",
             {
                 "list_owner_page",
-                "list_running_runs_for_tasks",
+                "list_stale_running_runs_for_tasks",
                 "update_run",
                 "list_latest_runs_for_tasks",
             },
@@ -523,7 +526,7 @@ async def test_a_full_host_refuses_another_pin_while_rotation_moves_tasks(
             "/{id}",
             {
                 "get",
-                "list_running_runs_for_tasks",
+                "list_stale_running_runs_for_tasks",
                 "update_run",
                 "list_latest_runs_for_tasks",
             },
@@ -579,7 +582,7 @@ async def test_route_store_calls_leave_the_event_loop(
         "delete",
         "list_runs",
         "update_run",
-        "list_running_runs_for_tasks",
+        "list_stale_running_runs_for_tasks",
         "list_latest_runs_for_tasks",
         "list_inbox_failures",
         "list_run_statuses",
@@ -8427,6 +8430,101 @@ async def test_changing_where_a_task_runs_starts_a_new_session(
     assert (moved.json()["session_mode"], moved.json()["session_id"]) == ("continue", None)
 
 
+async def test_a_run_its_agent_reports_shows_in_the_inbox_with_its_reason(auth_client, db_uri):
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+    )
+    task_id = created.json()["id"]
+    session_id = _owned_session(db_uri)
+    url = f"/v1/sessions/{session_id}/scheduled-run-outcome"
+    body = {"outcome": "blocked", "reason": "No read access to the tracker"}
+    # Outside a running scheduled run nothing is recorded.
+    idle = await auth_client.post(url, json=body, headers=_headers())
+    assert idle.json() == {"recorded": False, "reason": "no_running_run"}
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    run_id = uuid.uuid4().hex
+    store.create_run(
+        run_id=run_id,
+        scheduled_task_id=task_id,
+        status="running",
+        scheduled_at=100,
+        conversation_id=session_id,
+    )
+    assert (
+        await auth_client.post(url, json=body, headers=_headers("bob@example.com"))
+    ).status_code in (403, 404)
+    for bad in ({**body, "reason": "two\nlines"}, {**body, "outcome": "done"}):
+        assert (await auth_client.post(url, json=bad, headers=_headers())).status_code == 422
+    recorded = await auth_client.post(url, json=body, headers=_headers())
+    assert recorded.json() == {"recorded": True, "run_id": run_id}
+    labels = SqlAlchemyConversationStore(db_uri).get_conversation(session_id).labels
+    assert labels[SCHEDULED_TASK_OUTCOME_LABEL_KEY] == f"{run_id} blocked {body['reason']}"
+    # The run's end saves it as the completion hook does; a session no longer hides it.
+    store.update_run(
+        run_id,
+        status="failed",
+        finished_at=101,
+        error=body["reason"],
+        error_code="agent_reported_blocked",
+    )
+    inbox = await auth_client.get("/v1/scheduled-tasks/inbox", headers=_headers())
+    assert [(item["run_id"], item["reason"]) for item in inbox.json()["data"]] == [
+        (run_id, body["reason"])
+    ]
+
+
+@pytest.mark.parametrize(
+    ("run_status", "created_the_session", "expected"),
+    [
+        # The run sent its prompt into the session an earlier run created.
+        ("running", False, {"recorded": False, "reason": "continued_session_not_supported"}),
+        ("succeeded", False, {"recorded": False, "reason": "continued_session_not_supported"}),
+        # The run that created the session ends with its turn, like any new session's.
+        ("running", True, {"recorded": True}),
+        ("succeeded", True, {"recorded": False, "reason": "no_running_run"}),
+    ],
+)
+async def test_a_run_that_continues_a_session_cannot_report_its_outcome(
+    auth_client, db_uri, run_status: str, created_the_session: bool, expected: dict[str, object]
+):
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+    )
+    task_id = created.json()["id"]
+    session_id = _owned_session(db_uri)
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    store.update(task_id, session_mode="continue", session_id=session_id)
+    run_id = uuid.uuid4().hex
+    store.create_run(
+        run_id=run_id,
+        scheduled_task_id=task_id,
+        status=run_status,
+        scheduled_at=100,
+        conversation_id=session_id,
+    )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    initial_run_id = run_id if created_the_session else uuid.uuid4().hex
+    conversations.set_labels(
+        session_id,
+        {
+            SCHEDULED_TASK_RUN_LABEL_KEY: run_id,
+            SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: initial_run_id,
+        },
+    )
+
+    response = await auth_client.post(
+        f"/v1/sessions/{session_id}/scheduled-run-outcome",
+        json={"outcome": "failed", "reason": "The build broke"},
+        headers=_headers(),
+    )
+
+    assert response.json() == (
+        {**expected, "run_id": run_id} if expected["recorded"] else expected
+    )
+    labels = conversations.get_labels(session_id, (SCHEDULED_TASK_OUTCOME_LABEL_KEY,))
+    assert bool(labels) is expected["recorded"]
+
+
 async def test_automation_inbox_owner_scope_and_cursor(auth_client, db_uri):
     created = await auth_client.post(
         "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
@@ -8454,6 +8552,7 @@ async def test_automation_inbox_owner_scope_and_cursor(auth_client, db_uri):
                 "scheduled_at": 100,
                 "finished_at": 101,
                 "error_code": "host_offline",
+                "reason": None,
             }
         ],
         "next_cursor": None,
@@ -12029,7 +12128,7 @@ async def test_the_shared_list_pages_automations_shared_with_the_caller(
 
     # Finding running runs reads each automation's whole history.
     monkeypatch.setattr(
-        SqlAlchemyScheduledTaskStore, "list_running_runs_for_tasks", _scans_run_history
+        SqlAlchemyScheduledTaskStore, "list_stale_running_runs_for_tasks", _scans_run_history
     )
     listed: list[dict[str, Any]] = []
     cursor = None
@@ -13953,3 +14052,75 @@ async def test_uncertain_loop_activation_is_reported_and_can_be_stopped(
     stopped = await auth_client.delete(url, params={"origin": "loop"}, headers=_headers())
     assert stopped.json() == {"timer_id": timer_id, "status": "cancelled"}
     assert tasks.get(timer_id) is None
+
+
+@pytest.mark.parametrize(
+    ("case", "card"),
+    [
+        ("bound", False),
+        ("unbound", True),
+        ("not-preapproved", True),
+        ("agent", True),
+        ("at-cap", True),
+    ],
+)
+async def test_sdk_watch_review_trusts_only_the_bound_runners_report(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    card: bool,
+) -> None:
+    from omnigent.runner.identity import ACTIVE_WATCHES_HEADER, CLAUDE_SDK_PREAPPROVED_HEADER
+    from omnigent.server.routes import sessions
+    from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+
+    source = _owned_session(db_uri, harness_override="claude-sdk")
+    token = "watch-sdk-token"
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_runner_id(source, token_bound_runner_id(token))
+    if case == "agent":
+        # A Claude SDK creator's live mode is confirmed only on its own calls.
+        creator = _owned_session(db_uri, harness_override="claude-sdk")
+        store.set_labels(source, {CREATED_BY_SESSION_LABEL_KEY: creator})
+    executions: list[dict[str, Any]] = []
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        executions.append(json.loads(request.content))
+        return httpx.Response(200, json={"result": {"output": "watch started"}})
+
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(runner), base_url="http://runner.test"
+    )
+    monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=runner_client))
+    response = await auth_client.post(
+        f"/v1/sessions/{source}/mcp",
+        headers={
+            **_headers(),
+            RUNNER_TUNNEL_TOKEN_HEADER: "unbound" if case == "unbound" else token,
+            CLAUDE_SDK_PREAPPROVED_HEADER: "0" if case == "not-preapproved" else "1",
+            ACTIVE_WATCHES_HEADER: "5" if case == "at-cap" else "0",
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "sys_watch_set",
+                "arguments": {"command": "git status", "interval_seconds": 60},
+            },
+        },
+    )
+    await runner_client.aclose()
+    body = response.text
+    if not card:
+        assert response.json()["result"]["content"] == [
+            {"type": "text", "text": "watch started"}
+        ], body
+        [execution] = executions
+        assert execution["params"]["name"] == "sys_watch_set", execution
+        return
+    assert executions == []
+    assert "requestState" in body, body
+    if case == "at-cap":
+        assert "already runs 5 watchers" in body, body

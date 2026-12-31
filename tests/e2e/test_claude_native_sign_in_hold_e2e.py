@@ -47,18 +47,33 @@ _SIGN_IN_URL = (
 )
 
 
-def _launcher_script(tui: Path, signed_in: Path) -> str:
-    """A ``claude`` launcher that asks for a device-code sign-in before starting Claude."""
+# Each prompt shape ends with the marker the test waits for before it sends.
+_SINGLE_PROMPT = (
+    "echo 'Signing in to Databricks before starting Claude Code.'\n"
+    f"echo 'Open this URL to sign in: {_SIGN_IN_URL}'\n"
+    "echo 'Enter the code: QWRT-7XKP'\n"
+    "echo 'Waiting for sign-in to complete...'\n"
+)
+# A launcher whose browser helper is not up prints the address for a manual open,
+# then prints a fresh one when it retries.
+_REPRINTED_PROMPT = "".join(
+    "echo 'launcher: waiting for the companion app to finish installing a browser'\n"
+    f"echo 'launcher: The companion app is not ready (attempt {attempt}). "
+    "Open this URL manually:'\n"
+    f"echo '{_SIGN_IN_URL}&state=attempt-{attempt}'\n"
+    for attempt in (1, 2)
+)
+
+
+def _launcher_script(tui: Path, signed_in: Path, prompt: str) -> str:
+    """A ``claude`` launcher that asks for a sign-in before starting Claude."""
     return (
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then echo "2.1.296 (Claude Code)"; exit 0; fi\n'
         # The runner's ``-p`` probes and subcommands return at once; only the
         # interactive launch meets the sign-in, as behind Isaac's launcher.
         'case "$1" in -p|--print) exit 0 ;; -*) ;; ?*) exit 0 ;; esac\n'
-        "echo 'Signing in to Databricks before starting Claude Code.'\n"
-        f"echo 'Open this URL to sign in: {_SIGN_IN_URL}'\n"
-        "echo 'Enter the code: QWRT-7XKP'\n"
-        "echo 'Waiting for sign-in to complete...'\n"
+        f"{prompt}"
         f"while [ ! -e {shlex.quote(str(signed_in))} ]; do sleep 0.2; done\n"
         f"exec {shlex.quote(sys.executable)} {shlex.quote(str(tui))} unused-trigger 0\n"
     )
@@ -107,8 +122,13 @@ def _wait(poll: Callable[[], _T], *, timeout: float, describe: Callable[[], str]
     raise AssertionError(describe())
 
 
+@pytest.mark.parametrize(
+    ("prompt", "marker"),
+    [(_SINGLE_PROMPT, "QWRT-7XKP"), (_REPRINTED_PROMPT, "attempt 2")],
+    ids=["single-prompt", "reprinted-manual-open-prompt"],
+)
 def test_message_waits_for_launcher_sign_in_then_is_sent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prompt: str, marker: str
 ) -> None:
     tui = tmp_path / "claude-tui.py"
     tui.write_text(_FAKE_CLAUDE_TUI)
@@ -120,7 +140,9 @@ def test_message_waits_for_launcher_sign_in_then_is_sent(
         contextlib.ExitStack() as resources,
     ):
         monkeypatch.setenv("TMPDIR", native_tmp)
-        stack = resources.enter_context(_native_stack(tmp_path, _launcher_script(tui, signed_in)))
+        stack = resources.enter_context(
+            _native_stack(tmp_path, _launcher_script(tui, signed_in, prompt))
+        )
         client = resources.enter_context(
             httpx.Client(base_url=stack.base_url, trust_env=False, timeout=120)
         )
@@ -136,7 +158,7 @@ def test_message_waits_for_launcher_sign_in_then_is_sent(
         )
         advert = json.loads(adverts[0].read_text())
         _wait(
-            lambda: "QWRT-7XKP" in _pane(advert),
+            lambda: marker in _pane(advert),
             timeout=20,
             describe=lambda: f"the launcher never showed its sign-in:\n{_pane(advert)}",
         )
@@ -159,7 +181,7 @@ def test_message_waits_for_launcher_sign_in_then_is_sent(
         time.sleep(3)  # custom-lint: disable=sleep-then-assert -- nothing may reach Claude
         pane = _pane(advert)
         assert first not in pane and second not in pane, pane
-        assert "QWRT-7XKP" in pane, pane
+        assert marker in pane, pane
 
         signed_in.touch()
         _wait(
