@@ -1381,6 +1381,7 @@ export function AgentHarnessPicker({
   sandboxSelected,
   allowCreateCustomAgent = true,
   onOpenChange,
+  onCloseAutoFocus,
   open: controlledOpen,
   dropdownModal = false,
   contentClassName,
@@ -1442,6 +1443,8 @@ export function AgentHarnessPicker({
   // `triggerLabelClassName`).
   /** Notified when the picker dropdown opens/closes. */
   onOpenChange?: (open: boolean) => void;
+  /** Prevent the event to keep focus where it is when the menu closes. */
+  onCloseAutoFocus?: (event: Event) => void;
   /** Controlled visibility; pair with onOpenChange and update open when it fires.
    * Omit open to let the picker manage its own visibility. */
   open?: boolean;
@@ -1964,6 +1967,7 @@ export function AgentHarnessPicker({
       onDismissCyclePreview={onDismissCyclePreview}
       open={open}
       onOpenChange={changeOpen}
+      onCloseAutoFocus={onCloseAutoFocus}
       trigger={{
         appearance,
         disabled:

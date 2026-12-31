@@ -1786,6 +1786,26 @@ describe("ProjectSettingsDialog", () => {
     expect(projectPatch).not.toHaveBeenCalled();
   });
 
+  it("keeps the model list open when it opens while the agent menu is still closing", async () => {
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: { agent_id: "ag_codex" } });
+    renderDialog();
+    await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
+
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-ag_claude"));
+    fireEvent.click(screen.getByTestId("project-settings-model"));
+    // The closed menu restores focus from a timer that is already queued here.
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+
+    expect(screen.getByRole("option", { name: "Opus" })).toBeInTheDocument();
+    expect(screen.getByTestId("project-settings-model")).toHaveAttribute("aria-expanded", "true");
+  });
+
   it("preserves an unlisted stored model after the remembered agent disappears", async () => {
     availableAgentsMock.mockReturnValue({ data: [codexAgent()] });
     const config = { agent_id: "ag_codex", model: "archived", effort: "high" };

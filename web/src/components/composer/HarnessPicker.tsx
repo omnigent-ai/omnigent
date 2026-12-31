@@ -241,6 +241,7 @@ export function HarnessPicker({
   testId,
   configOpen = false,
   onInitialSelectionFocus,
+  onCloseAutoFocus,
   cyclePreview,
   cyclePreviewHint,
   onDismissCyclePreview,
@@ -260,6 +261,8 @@ export function HarnessPicker({
   testId?: string;
   configOpen?: boolean;
   onInitialSelectionFocus?: () => void;
+  /** Prevent the event to keep focus where it is when the menu closes. */
+  onCloseAutoFocus?: (event: Event) => void;
   cyclePreview?: ComposerConfigSection;
   cyclePreviewHint?: string;
   onDismissCyclePreview?: () => void;
@@ -395,6 +398,7 @@ export function HarnessPicker({
             // A previous menu's delayed cleanup must not steal preview focus.
             if (!previewOnly) {
               if (previewActive.current) event.preventDefault();
+              else onCloseAutoFocus?.(event);
               return;
             }
             event.preventDefault();
