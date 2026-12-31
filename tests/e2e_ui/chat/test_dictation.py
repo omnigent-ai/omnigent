@@ -100,7 +100,9 @@ def test_dictation_streams_transcript_into_composer(
         mic.click()
         expect(mic).to_have_attribute("aria-pressed", "false")
         expect(composer).to_have_value("")
-        expect(page.get_by_text(_FAKE_SCRIPT).first).to_be_visible()
+        messages = page.get_by_test_id("user-message-content").filter(has_text=_FAKE_SCRIPT)
+        expect(messages).to_have_count(1)
+        expect(messages).to_be_visible()
     finally:
         context.close()
 
@@ -222,12 +224,22 @@ def test_enter_while_listening_sends_text(
             timeout=_TRANSCRIPT_TIMEOUT_MS,
         )
 
+        # A focused button would normally turn modified Enter into a click.
+        for count, chord in enumerate(("Shift+Enter", "Alt+Enter"), start=1):
+            mic.focus()
+            page.keyboard.press(chord)
+            expect(composer).to_be_focused()
+            expect(composer).to_have_value(_FAKE_SCRIPT + "\n" * count)
+            expect(mic).to_have_attribute("aria-pressed", "true")
+
         # Enter flushes the take and sends once. The capture-phase handler
         # owns the key, so the composer does not also submit it.
         page.keyboard.press("Enter")
         expect(mic).to_have_attribute("aria-pressed", "false")
         expect(composer).to_have_value("")
-        expect(page.get_by_text(_FAKE_SCRIPT).first).to_be_visible()
+        messages = page.get_by_test_id("user-message-content").filter(has_text=_FAKE_SCRIPT)
+        expect(messages).to_have_count(1)
+        expect(messages).to_be_visible()
     finally:
         context.close()
 
@@ -274,11 +286,7 @@ def test_transcript_lands_at_the_caret(
         expect(mic).to_have_attribute("aria-pressed", "false")
         expect(composer).to_have_value("PASTED CONTEXT")
 
-        # Second take with the caret moved back to the top: the caret must be
-        # honoured again. (The related empty-interim-clear regression can't be
-        # reached here — the fake engine always finalizes a non-empty tail, so
-        # the mic takes the onTranscript branch instead of onInterim(""). That
-        # path is covered in web/src/hooks/useDictationInsert.test.tsx.)
+        # The second take must honor the caret at the start again.
         composer.click()
         composer.evaluate("input => input.setSelectionRange(0, 0)")
         mic.click()

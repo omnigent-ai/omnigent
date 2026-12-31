@@ -218,7 +218,9 @@ converts Float32 → Int16, posting 100 ms chunks) → binary WS frames via
 terminal-attach and session-updates sockets ride, so embed hosts and the
 Vite dev proxy keep working). Callbacks: `onPartial`, `onFinal`, `onError`;
 `stop()` sends `{"type":"stop"}`, resolves with the flushed tail, and
-releases the mic tracks and audio context.
+releases the mic tracks and audio context. An acknowledged empty tail is
+valid. A missing worklet flush or server acknowledgment returns `null`
+and leaves the draft for review without sending.
 
 Availability comes from the existing `/v1/info` capability context
 (`useServerInfo().dictation_available`) — no extra request.
@@ -248,10 +250,12 @@ renders the final transcript so validation and sending see the same draft.
 While a take is live, clicking the mic or pressing Enter (including
 Cmd/Ctrl+Enter) flushes the tail once, calls optional `onVoiceSend`, and
 turns the mic off. The parent sends that draft once and does not use the
-agent Interrupt control. A busy side chat keeps the draft for later. A recognizer sentence that arrives after the send
-is dropped. Escape still discards back to the pre-take snapshot and does
-not send or interrupt a running turn. Shift+Enter and Alt+Enter stay
-newlines. The ⌘⌥V hotkey still only toggles the take: stopping with the
+agent Interrupt control. A busy side chat keeps the draft for later.
+If multiple mics listen, the focused mic or its editor owns Enter and
+Escape. Outside those controls, the most recent take owns the keys.
+A sentence that arrives after the send is dropped. Escape restores the
+pre-take snapshot without sending or interrupting a running turn.
+Shift+Enter and Alt+Enter stay newlines. The ⌘⌥V hotkey still only toggles the take: stopping with the
 chord keeps the text so it can be edited.
 
 ## Testing

@@ -181,8 +181,8 @@ export class DictationSession {
   private readonly mediaStream: MediaStream;
   private readonly audioContext: AudioContext;
   private readonly workletNode: AudioWorkletNode;
-  private stopResolve: ((tail: string) => void) | null = null;
-  private flushResolve: (() => void) | null = null;
+  private stopResolve: ((tail: string | null) => void) | null = null;
+  private flushResolve: ((flushed: boolean) => void) | null = null;
   private closed = false;
 
   private constructor(
@@ -201,14 +201,14 @@ export class DictationSession {
     workletNode.port.onmessage = (msg: MessageEvent<Int16Array<ArrayBuffer> | null>) => {
       if (msg.data === null) {
         // Flush marker: the worklet has posted everything it had.
-        this.flushResolve?.();
+        this.flushResolve?.(true);
         this.flushResolve = null;
         return;
       }
       if (ws.readyState === WebSocket.OPEN) ws.send(msg.data.buffer);
     };
     ws.onmessage = (msg) => {
-      if (typeof msg.data !== "string") return;
+      if (this.closed || typeof msg.data !== "string") return;
       const event = parseDictationEvent(msg.data);
       if (event === null) return;
       if (event.type === "partial") this.events.onPartial(event.text);
@@ -217,9 +217,8 @@ export class DictationSession {
       else if (event.type === "error") this.fail(event.message);
     };
     ws.onclose = () => {
-      // A close during stop() is the normal end of a take; any other
-      // close means the server went away mid-dictation.
-      if (this.stopResolve !== null) this.resolveStop("");
+      // Only a stopped frame confirms the recognizer flushed the last words.
+      if (this.stopResolve !== null) this.resolveStop(null);
       else if (!this.closed) this.fail("Dictation connection closed");
     };
   }
@@ -282,23 +281,27 @@ export class DictationSession {
     }
   }
 
-  /**
-   * End the take: flush the worklet's trailing samples (so the last words
-   * make it to the recognizer), release the mic, ask the server to flush,
-   * and resolve with the flushed tail utterance ("" on timeout/close).
-   */
-  async stop(): Promise<string> {
-    if (this.closed) return "";
-    await this.flushWorklet();
+  /** An empty tail is a successful stop. Null means the draft may be incomplete. */
+  async stop(): Promise<string | null> {
+    if (this.closed) return null;
+    const flushed = await this.flushWorklet();
+    if (this.closed) return null;
     this.teardownAudio();
-    if (this.ws.readyState !== WebSocket.OPEN) {
-      this.closed = true;
-      return "";
+    if (!flushed || this.ws.readyState !== WebSocket.OPEN) {
+      this.resolveStop(null);
+      return null;
     }
-    return new Promise<string>((resolve) => {
-      this.stopResolve = resolve;
-      this.ws.send(JSON.stringify({ type: "stop" }));
-      setTimeout(() => this.resolveStop(""), STOP_TIMEOUT_MS);
+    return new Promise<string | null>((resolve) => {
+      const timeout = setTimeout(() => this.resolveStop(null), STOP_TIMEOUT_MS);
+      this.stopResolve = (tail) => {
+        clearTimeout(timeout);
+        resolve(tail);
+      };
+      try {
+        this.ws.send(JSON.stringify({ type: "stop" }));
+      } catch {
+        this.resolveStop(null);
+      }
     });
   }
 
@@ -310,20 +313,20 @@ export class DictationSession {
   }
 
   /** Ask the worklet to post its partial chunk; wait for its marker. */
-  private flushWorklet(): Promise<void> {
-    return new Promise<void>((resolve) => {
+  private flushWorklet(): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
       this.flushResolve = resolve;
       try {
         this.workletNode.port.postMessage("flush");
       } catch {
-        resolve();
+        resolve(false);
         return;
       }
-      setTimeout(resolve, FLUSH_TIMEOUT_MS);
+      setTimeout(() => resolve(false), FLUSH_TIMEOUT_MS);
     });
   }
 
-  private resolveStop(tail: string): void {
+  private resolveStop(tail: string | null): void {
     this.closed = true;
     const resolve = this.stopResolve;
     this.stopResolve = null;
@@ -332,6 +335,10 @@ export class DictationSession {
   }
 
   private fail(message: string): void {
+    if (this.stopResolve) {
+      this.resolveStop(null);
+      return;
+    }
     this.closed = true;
     this.teardownAudio();
     this.ws.close();

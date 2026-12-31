@@ -8257,9 +8257,9 @@ describe("Composer reply quotes", () => {
   });
 
   function startVoiceDuringTurn() {
-    const recognizer = new EventTarget();
+    const recognizer = Object.assign(new EventTarget(), { start: vi.fn(), stop: vi.fn() });
     vi.stubGlobal("SpeechRecognition", function SpeechRecognition() {
-      return Object.assign(recognizer, { start: vi.fn(), stop: vi.fn() });
+      return recognizer;
     });
     onTestFinished(() => {
       vi.unstubAllGlobals();
@@ -8272,6 +8272,32 @@ describe("Composer reply quotes", () => {
     });
     return { recognizer, props };
   }
+
+  it("keeps dictation live through IME confirmation and absorbs Enter repeats until end", async () => {
+    localStorage.setItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY, "false");
+    const { recognizer, props } = startVoiceDuringTurn();
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "prefix" } });
+    act(() => input.focus());
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(recognizer.stop).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(input);
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter", repeat: true });
+    expect(recognizer.stop).toHaveBeenCalledTimes(1);
+    expect(props.onSend).not.toHaveBeenCalled();
+    await act(async () => {
+      recognizer.dispatchEvent(
+        Object.assign(new Event("result"), {
+          resultIndex: 0,
+          results: [{ isFinal: true, 0: { transcript: "tail" } }],
+        }),
+      );
+      recognizer.dispatchEvent(new Event("end"));
+    });
+    expect(props.onSend).toHaveBeenCalledExactlyOnceWith("prefix tail", undefined);
+  });
 
   it("sends the final dictation once without interrupting a running turn in Mod+Enter mode", async () => {
     localStorage.setItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY, "true");

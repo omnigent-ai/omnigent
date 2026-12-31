@@ -15,7 +15,7 @@
 
 import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
-import { ALT_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
+import { ALT_KEY, ENTER_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import type { AnyBlock } from "@/lib/blocks";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
@@ -37,11 +37,11 @@ async function hoverMicTooltip(button: HTMLElement): Promise<HTMLElement> {
 // factory reads the mutable spies at call time, so each test installs its
 // own behavior in beforeEach.
 interface SessionStub {
-  stop: () => Promise<string>;
+  stop: () => Promise<string | null>;
   cancel: () => void;
 }
 let sessionStartMock: Mock<(events: DictationSessionEvents) => Promise<SessionStub>>;
-let sessionStopMock: Mock<() => Promise<string>>;
+let sessionStopMock: Mock<() => Promise<string | null>>;
 let sessionCancelMock: Mock<() => void>;
 let sessionEvents: DictationSessionEvents | null;
 
@@ -224,6 +224,7 @@ describe("ComposerMicButton", () => {
     render(
       <ComposerMicButton
         onTranscript={vi.fn()}
+        enableHotkey
         onVoiceSend={onVoiceSend}
         onVoiceDiscard={onVoiceDiscard}
       />,
@@ -232,7 +233,11 @@ describe("ComposerMicButton", () => {
 
     fireEvent.click(button);
     act(() => handlers.start?.({}));
-    expect(await hoverMicTooltip(button)).toHaveTextContent("Send dictation");
+    const tooltip = await hoverMicTooltip(button);
+    expect(tooltip).toHaveTextContent("Send dictation");
+    expect(
+      Array.from(tooltip.querySelectorAll('[data-slot="kbd"]'), (key) => key.textContent),
+    ).toEqual([ENTER_KEY]);
     fireEvent.click(button);
     expect(stopSpy).toHaveBeenCalledTimes(1);
     expect(onVoiceSend).not.toHaveBeenCalled();
@@ -441,6 +446,39 @@ describe("ComposerMicButton", () => {
     expect(onVoiceDiscard).toHaveBeenCalledTimes(1);
     expect(e.defaultPrevented).toBe(true);
     act(() => handlers.end?.({}));
+    expect(onVoiceSend).not.toHaveBeenCalled();
+  });
+
+  it.each(["shiftKey", "altKey"])(
+    "%s+Enter on the mic inserts a newline without clicking it",
+    (modifier) => {
+      const inputRef = { current: document.createElement("textarea") };
+      const onVoiceSend = vi.fn();
+      render(
+        <ComposerMicButton inputRef={inputRef} onTranscript={vi.fn()} onVoiceSend={onVoiceSend} />,
+      );
+      const mic = screen.getByRole("button");
+      fireEvent.click(mic);
+      act(() => handlers.start?.({}));
+      mic.focus();
+      expect(fireEvent.keyDown(mic, { key: "Enter", [modifier]: true })).toBe(false);
+      expect(inputRef.current.value).toBe("\n");
+      expect(stopSpy).not.toHaveBeenCalled();
+      expect(onVoiceSend).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not submit earlier words when Web Speech fails while stopping", () => {
+    const onVoiceSend = vi.fn();
+    const onTranscript = vi.fn();
+    render(<ComposerMicButton onVoiceSend={onVoiceSend} onTranscript={onTranscript} />);
+    fireEvent.click(screen.getByRole("button"));
+    act(() => handlers.start?.({}));
+    act(() => handlers.result?.(resultEvent("earlier words")));
+    fireEvent.keyDown(window, { key: "Enter" });
+    act(() => handlers.error?.({ error: "network" }));
+    act(() => handlers.end?.({}));
+    expect(onTranscript).toHaveBeenCalledWith("earlier words");
     expect(onVoiceSend).not.toHaveBeenCalled();
   });
 
@@ -767,10 +805,9 @@ function renderServerMode(
   );
 }
 
-async function clickMic() {
-  // toggle() kicks off the async DictationSession.start; flush it inside act.
+async function clickMic(button = screen.getByRole("button", { name: "Voice dictation" })) {
   await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+    fireEvent.click(button);
   });
 }
 
@@ -893,6 +930,72 @@ describe("ComposerMicButton (server dictation)", () => {
     expect(onTranscript).toHaveBeenCalledWith("Hello, world.");
   });
 
+  it.each([true, false])(
+    "only the focused mic sends and no approval fires (Mac %s)",
+    async (mac) => {
+      const { blocks, submitApproval } = useChatStore.getState();
+      const approve = vi.fn();
+      useChatStore.setState({
+        blocks: [
+          { type: "elicitation", elicitationId: "pending", status: "pending" },
+        ] as AnyBlock[],
+        submitApproval: approve,
+      });
+      try {
+        renderHook(() => useApproveHotkey(mac));
+        const sendMain = vi.fn();
+        const sendSide = vi.fn();
+        renderServerMode({ onVoiceSend: sendMain });
+        renderServerMode({ onVoiceSend: sendSide });
+        const [main, side] = screen.getAllByRole("button");
+        await clickMic(side);
+        await clickMic(main);
+        side.focus();
+        await act(async () => {
+          fireEvent.keyDown(side, { key: "Enter", metaKey: mac, ctrlKey: !mac });
+        });
+        expect(sendSide).toHaveBeenCalledTimes(1);
+        expect(sendMain).not.toHaveBeenCalled();
+        expect(main).toHaveAttribute("aria-pressed", "true");
+        expect(approve).not.toHaveBeenCalled();
+      } finally {
+        useChatStore.setState({ blocks, submitApproval });
+      }
+    },
+  );
+
+  it.each(["editor", "outside"])("routes plain Enter to one take with focus %s", async (focus) => {
+    const sendMain = vi.fn();
+    const sendSide = vi.fn();
+    render(<textarea />);
+    const editor = screen.getByRole("textbox") as HTMLTextAreaElement;
+    renderServerMode({ inputRef: { current: editor }, onVoiceSend: sendMain });
+    renderServerMode({ onVoiceSend: sendSide });
+    const [main, side] = screen.getAllByRole("button");
+    await clickMic(main);
+    await clickMic(side);
+    const target = focus === "editor" ? editor : document.body;
+    target.focus();
+    await act(async () => {
+      fireEvent.keyDown(target, { key: "Enter" });
+    });
+    expect(sendMain).toHaveBeenCalledTimes(focus === "editor" ? 1 : 0);
+    expect(sendSide).toHaveBeenCalledTimes(focus === "editor" ? 0 : 1);
+  });
+
+  it("keeps the visible partial for review on a failed stop", async () => {
+    const onVoiceSend = vi.fn();
+    const onInterim = vi.fn();
+    sessionStopMock.mockResolvedValue(null);
+    renderServerMode({ onVoiceSend, onInterim });
+    await clickMic();
+    act(() => sessionEvents?.onPartial("except the last one"));
+    await clickMic();
+    expect(onInterim).toHaveBeenCalledExactlyOnceWith("except the last one");
+    expect(onVoiceSend).not.toHaveBeenCalled();
+    expect(showToastMock).toHaveBeenCalledWith(expect.stringContaining("Check the draft"));
+  });
+
   it("stop click flushes the tail into onTranscript and sends once", async () => {
     const onTranscript = vi.fn();
     const onVoiceSend = vi.fn();
@@ -975,6 +1078,22 @@ describe("ComposerMicButton (server dictation)", () => {
     // The partial is pinned as a final rather than blanked, so the words survive.
     expect(onTranscript).toHaveBeenCalledWith("half a sentence");
     expect(onInterim).not.toHaveBeenCalledWith("");
+  });
+
+  it("allows server fallback before start on the take after Escape", async () => {
+    render(
+      <CapabilitiesContext.Provider value={DICTATION_INFO}>
+        <ComposerMicButton onTranscript={vi.fn()} />
+      </CapabilitiesContext.Provider>,
+    );
+    await clickMic();
+    act(() => handlers.start?.({}));
+    fireEvent.keyDown(window, { key: "Escape" });
+    act(() => handlers.end?.({}));
+    await clickMic();
+    await act(async () => handlers.error?.({ error: "network" }));
+    expect(sessionStartMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button")).toHaveAttribute("aria-pressed", "true");
   });
 
   it.each(["network", "service-not-allowed"])("falls back on %s", async (error) => {

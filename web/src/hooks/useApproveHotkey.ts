@@ -175,6 +175,9 @@ export function useApproveHotkey(isMac = isMacPlatform(), disabled = false): voi
       // only ⌘↵ on macOS and only Ctrl+↵ on Win/Linux.
       if (!matchesShortcut(e, "approval.accept", { mac: isMac })) return;
 
+      // A listening mic owns Enter even when focus is on its button.
+      if (document.querySelector("[data-dictating]")) return;
+
       // Mid-composition chord — a send intent aimed at the draft, not a
       // verdict. Leave the event for the composer's own handler (whose
       // send path is separately gated while a prompt is pending).
