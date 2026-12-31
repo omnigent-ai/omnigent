@@ -24102,6 +24102,55 @@
         ]
       }
     },
+    "/v1/scheduled-tasks/failed-runs": {
+      "get": {
+        "description": "List the failed runs of all the caller's automations, newest first.\n\nCovers runs that failed in the last `days` days, including ones a later run\nrecovered from, which the automations list and Inbox no longer show. Each has the\nshape `GET /scheduled-tasks/{id}/runs` returns, without its session's live fields.\nReturns `{\"runs\": [...], \"truncated\": bool}`: the newest 500, and whether there are\nmore. Reminders and timers are left out. Unlike the run list, this doesn't fail\nstale running runs.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent's request, whose session may not read the sessions these runs belong to.\n- `HTTPException` \u2014 501 if the store doesn't serve the read.",
+        "operationId": "list_failed_scheduled_task_runs_v1_scheduled_tasks_failed_runs_get",
+        "parameters": [
+          {
+            "description": "How many days back to look (1-30, default 1).",
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "maximum": 30,
+              "minimum": 1,
+              "title": "Days",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Failed Scheduled Task Runs V1 Scheduled Tasks Failed Runs Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Failed Scheduled Task Runs",
+        "tags": [
+          "scheduled_tasks"
+        ]
+      }
+    },
     "/v1/scheduled-tasks/inbox": {
       "get": {
         "description": "Latest sessionless failures; a session-linked failure shows on its session instead.",

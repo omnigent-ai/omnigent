@@ -186,10 +186,16 @@ const UNAVAILABLE_OUTPUT =
   /^unavailable(?:[.!]|\. The process exited before Omnigent captured a pane snapshot\.)?$/i;
 const EMPTY_RELATED_ERRORS: RelatedRenderError[] = [];
 
+export function failureCodeDescription(code: string | null | undefined): string | undefined {
+  return code && Object.hasOwn(FAILURE_CODE_DESCRIPTIONS, code)
+    ? FAILURE_CODE_DESCRIPTIONS[code]
+    : undefined;
+}
+
 function errorHeadline(error: RenderErrorDetails): string {
   return (
     error.title ||
-    FAILURE_CODE_DESCRIPTIONS[error.code] ||
+    failureCodeDescription(error.code) ||
     (error.level === "info" ? "Notice" : "Something went wrong")
   );
 }

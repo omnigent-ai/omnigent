@@ -127,7 +127,10 @@ from omnigent.server.scheduled.rrule import (
     is_one_time_rule,
     validate_rrule,
 )
-from omnigent.server.scheduled.run_reconciler import force_fail_stale_runs
+from omnigent.server.scheduled.run_reconciler import (
+    STALE_RUN_MAX_AGE_SECONDS,
+    force_fail_stale_runs,
+)
 from omnigent.server.scheduled.run_sharing import delete_task_grants
 from omnigent.server.scheduled.run_stats import (
     DEFAULT_RUN_STATS_DAYS,
@@ -776,6 +779,8 @@ def _to_response(
     }
 
 
+# The most runs ``GET /scheduled-tasks/failed-runs`` returns.
+_MAX_FAILED_RUNS = 500
 # Bounds each run's free-text failure detail in run lists; the session transcript
 # keeps the same cap for a launch failure's reason.
 _RUN_ERROR_DETAIL_MAX_CHARS = 1000
@@ -2653,6 +2658,28 @@ def create_scheduled_tasks_router(
             ) from exc
         return {"timezone": body.timezone}
 
+    async def _list_owned_tasks(
+        owner_id: str | None,
+        *,
+        cursor: tuple[int, str] | None = None,
+        page_size: int = _TASK_LIST_READ_BATCH_SIZE,
+        paged: bool = False,
+        kinds: tuple[str, ...] | None = ("automation",),
+    ) -> tuple[list[ScheduledTask], tuple[int, str] | None]:
+        """The owner's live tasks and next cursor: one page when *paged*, else all of them."""
+        tasks: list[ScheduledTask] = []
+        while True:
+            page, cursor, _ = await asyncio.to_thread(
+                store.list_owner_page, owner_id, after=cursor, limit=page_size, kinds=kinds
+            )
+            tasks.extend(
+                t
+                for t in page
+                if t.agent_id not in PROACTIVE_AGENT_IDS and owns_scheduled_task(t, owner_id)
+            )
+            if paged or cursor is None:
+                return tasks, cursor
+
     @router.get("/scheduled-tasks", response_model=dict[str, Any])
     async def list_scheduled_tasks(
         request: Request,
@@ -2689,22 +2716,13 @@ def create_scheduled_tasks_router(
         page_size = (
             (limit or _TASK_LIST_DEFAULT_PAGE_SIZE) if paged else _TASK_LIST_READ_BATCH_SIZE
         )
-        tasks: list[ScheduledTask] = []
-        while True:
-            page, cursor, _ = await asyncio.to_thread(
-                store.list_owner_page,
-                owner_id,
-                after=cursor,
-                limit=page_size,
-                kinds=None if kind == "all" else ("automation",),
-            )
-            tasks.extend(
-                t
-                for t in page
-                if t.agent_id not in PROACTIVE_AGENT_IDS and owns_scheduled_task(t, owner_id)
-            )
-            if paged or cursor is None:
-                break
+        tasks, cursor = await _list_owned_tasks(
+            owner_id,
+            cursor=cursor,
+            page_size=page_size,
+            paged=paged,
+            kinds=None if kind == "all" else ("automation",),
+        )
         task_ids = [t.id for t in tasks]
         stale = await asyncio.to_thread(store.list_stale_running_runs_for_tasks, task_ids)
         # Force-fail stale orphans FIRST so the completion badge below reports a
@@ -2755,6 +2773,49 @@ def create_scheduled_tasks_router(
             data=failures,
             next_cursor=f"{next_cursor[0]}:{next_cursor[1]}" if next_cursor else None,
         )
+
+    @router.get("/scheduled-tasks/failed-runs")
+    async def list_failed_scheduled_task_runs(
+        request: Request, days: int = Query(default=1, ge=1, le=30)
+    ) -> dict[str, Any]:
+        """List the failed runs of all the caller's automations, newest first.
+
+        Covers runs that failed in the last ``days`` days, including ones a later run
+        recovered from, which the automations list and Inbox no longer show. Each has the
+        shape ``GET /scheduled-tasks/{id}/runs`` returns, without its session's live fields.
+        Returns ``{"runs": [...], "truncated": bool}``: the newest 500, and whether there are
+        more. Reminders and timers are left out. Unlike the run list, this doesn't fail
+        stale running runs.
+
+        :param days: How many days back to look (1-30, default 1).
+        :raises OmnigentError: 403 for an agent's request, whose session may not read the
+            sessions these runs belong to.
+        :raises HTTPException: 501 if the store doesn't serve the read.
+        """
+        if request_from_agent(request):
+            raise OmnigentError("Agents cannot list failed runs", code=ErrorCode.FORBIDDEN)
+        owner = _owner(request)
+        owner_id = None if owner == RESERVED_USER_LOCAL else owner
+        failed_since = int(time.time()) - days * 86_400
+        tasks, _ = await _list_owned_tasks(owner_id)
+        try:
+            runs = await asyncio.to_thread(
+                store.list_failed_runs_for_tasks,
+                [task.id for task in tasks],
+                # Runs are found by when they were due, and one can fail this long after.
+                since=failed_since - STALE_RUN_MAX_AGE_SECONDS,
+                limit=_MAX_FAILED_RUNS + 1,
+            )
+        except NotImplementedError as exc:
+            raise HTTPException(status_code=501, detail="failed runs are not supported") from exc
+        return {
+            "runs": [
+                _run_to_response(run)
+                for run in runs[:_MAX_FAILED_RUNS]
+                if (run.finished_at or run.scheduled_at) >= failed_since
+            ],
+            "truncated": len(runs) > _MAX_FAILED_RUNS,
+        }
 
     @router.get("/scheduled-tasks/shared", response_model=dict[str, Any])
     async def list_shared_scheduled_tasks(

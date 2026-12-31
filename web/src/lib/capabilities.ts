@@ -66,6 +66,7 @@ export type FeatureKey =
   | "codex_plan_at_launch"
   | "sandbox_profiles"
   | "usage_page"
+  | "failures_tabs"
   | "harness_install"
   | "canvas"
   | "import_review"

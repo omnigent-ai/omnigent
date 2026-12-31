@@ -2,7 +2,10 @@
 // Scheduled-task hooks are mocked; the creation dialog exposes its seed props and close action.
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { NEW_SESSION_HANDOFF_PARAM, peekNewSessionHandoff } from "@/lib/newSessionHandoff";
+import { renderWithQueryClient } from "@/test/renderWithQueryClient";
+import { wireListRow } from "@/test/sessionListWire";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { TasksPage } from "./TasksPage";
@@ -217,18 +220,24 @@ const TRIGGER_INFO = {
   features: { session_orchestration: true },
 };
 
+function Draft() {
+  const token = new URLSearchParams(useLocation().search).get(NEW_SESSION_HANDOFF_PARAM);
+  return <output data-testid="draft">{peekNewSessionHandoff(token)?.text}</output>;
+}
+
 function renderPage(
   path = "/tasks",
   basename = "",
   info: typeof SERVER_INFO_OFFLINE_FALLBACK = TRIGGER_INFO,
 ) {
-  return render(
+  return renderWithQueryClient(
     <CapabilitiesProvider info={info}>
       <TooltipProvider>
         <MemoryRouter initialEntries={[`${basename}${path}`]}>
           <RoutingProvider value={basenamedRouting(basename)}>
             <Routes>
               <Route path={`${basename}/tasks`} element={<TasksPage />} />
+              <Route path={`${basename}/`} element={<Draft />} />
               <Route
                 path={`${basename}/tasks/templates`}
                 element={<TasksPage key="templates" templatesOnly />}
@@ -1248,5 +1257,101 @@ describe("the list's actions in ⌘K", () => {
     expect(command("Delete “Nightly triage”")).toBeUndefined();
     act(() => command("New automation…")!.run());
     expect(screen.getByTestId("manual-dialog-open")).toBeInTheDocument();
+  });
+});
+
+describe("Failures tab", () => {
+  const failuresInfo = (enabled: boolean) => ({
+    ...TRIGGER_INFO,
+    features: { failures_tabs: enabled, automations_v2: true },
+  });
+  const requests = vi.fn<(path: string) => unknown>();
+
+  beforeEach(() => {
+    requests.mockReset();
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, options?: RequestInit) => {
+      const { pathname, search } = new URL(String(input), "http://localhost");
+      const body = requests(`${options?.method ?? "GET"} ${pathname}${search}`);
+      return Response.json(body ?? {}, { status: body ? 200 : 404 });
+    });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("isn't offered, even to a link, and reads nothing while its flag is off", () => {
+    setTasks([task()]);
+    renderPage("/tasks?view=failures", "", failuresInfo(false));
+    expect(screen.queryByRole("tab", { name: "Failures" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "Your automations", selected: true })).toBeVisible();
+    expect(requests).not.toHaveBeenCalled();
+  });
+
+  it("lists what broke once opened, says what an older server lacks, and drafts a review", async () => {
+    const at = Date.now() / 1000 - 60;
+    const names = ["Digest", ...[1, 2, 3, 4, 5, 6].map((number) => `Triage ${number}`)];
+    setTasks(
+      names.map((name) =>
+        task({ id: name, name, sessionMode: "continue", sessionId: name, lastRunStatus: "failed" }),
+      ),
+    );
+    const session = wireListRow("Digest", {
+      status: "failed",
+      updated_at: at,
+      labels: {
+        "omnigent.last_task_error_title": "Sign-in expired",
+        "omnigent.last_task_error_remediation": "Sign in again.",
+      },
+    });
+    const asked = (id: string) =>
+      wireListRow(id, {
+        status: "running",
+        blocked_on: "permission",
+        updated_at: at - 3600,
+        labels: { "omnigent.scheduled_task_origin": "Triage 1" },
+      });
+    const sessions = [session, asked("first"), asked("second")];
+    const runs = [...names.slice(1), "Triage 1"].map((name) => ({
+      scheduled_task_id: name,
+      status: "failed",
+      scheduled_at: at,
+      error_code: "host_offline",
+      error_detail: "the host was offline.",
+    }));
+    let olderServer = true;
+    requests.mockImplementation((path) => {
+      if (path.startsWith("GET /v1/sessions?")) return { data: sessions, has_more: false };
+      if (path.includes("/failed-runs?days=7")) return { runs: [], truncated: false };
+      return !olderServer && { runs, truncated: true };
+    });
+    renderPage("/tasks", "", failuresInfo(true));
+    expect(requests).not.toHaveBeenCalled();
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Failures" }), { button: 0 });
+    expect(screen.getByRole("status")).toHaveTextContent("Loading failures");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't load failed runs.");
+    expect(screen.getByRole("heading", { name: "Sign-in expired" })).toBeInTheDocument();
+    expect(screen.getByText("Sign in again.")).toBeInTheDocument();
+    expect(screen.queryByText(/^No failures/)).toBeNull();
+
+    olderServer = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Showing the newest 500 failed runs.")).toBeInTheDocument();
+    expect(screen.getByText("7 automations")).toBeInTheDocument();
+    // The heading already says what the runs recorded.
+    expect(screen.getAllByText(/the host was offline/i)).toHaveLength(1);
+    expect(screen.getByText("failed 2 times · Still failing")).toBeInTheDocument();
+    expect(screen.getByText("2 sessions · Still failing")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Triage 6" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Show all 6" }));
+    expect(screen.getByRole("link", { name: "Triage 6" })).toHaveAttribute(
+      "href",
+      "/tasks/Triage%206",
+    );
+    const opened = screen.getAllByRole("link", { name: "Open session" });
+    expect(opened.map((link) => link.getAttribute("href"))).toEqual(["/c/Digest", "/c/first"]);
+
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "7 days" }), { button: 0 });
+    expect(await screen.findByText("2 automations")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Review all with an agent" }));
+    expect(screen.getByTestId("draft")).toHaveTextContent('1. Automation "Digest": failed');
+    expect(requests.mock.calls.every(([path]) => path.startsWith("GET "))).toBe(true);
   });
 });

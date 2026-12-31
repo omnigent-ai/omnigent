@@ -23,6 +23,7 @@ import {
   SearchIcon,
   TriangleAlertIcon,
 } from "lucide-react";
+import { AutomationFailures } from "@/components/failures/AutomationFailures";
 import { PageScroll } from "@/components/PageScroll";
 import { PermissionsModal } from "@/components/PermissionsModal";
 import { Button } from "@/components/ui/button";
@@ -170,17 +171,18 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   const replaceSearchParams = useReplaceSearchParams();
   const info = useServerInfo();
   const sharedListAvailable = sharedAutomationsListed(info);
+  const failuresAvailable = isFeatureEnabled(info, "failures_tabs");
   const requestedViewParam = searchParams.get("view");
-  // A linked Shared tab waits for the server's capabilities rather than bouncing.
+  // A linked Shared or Failures tab waits for the server's capabilities rather than bouncing.
   const view =
     templatesOnly || requestedViewParam === "templates"
       ? "templates"
       : requestedViewParam === "shared" && (info === "loading" || sharedListAvailable)
         ? "shared"
-        : "yours";
-  useOmnigentPageView(
-    view === "templates" ? "tasks.templates" : view === "shared" ? "tasks.shared" : "tasks",
-  );
+        : requestedViewParam === "failures" && (info === "loading" || failuresAvailable)
+          ? "failures"
+          : "yours";
+  useOmnigentPageView(view === "yours" ? "tasks" : `tasks.${view}`);
   const {
     data: tasks,
     isLoading,
@@ -455,8 +457,8 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
           trackValueChange("tasks.view", "tabs", value, { valueHasNoPii: true });
           setSearchParams((current) => {
             const next = new URLSearchParams(current);
-            if (value === "templates" || value === "shared") next.set("view", value);
-            else next.delete("view");
+            if (value === "yours") next.delete("view");
+            else next.set("view", value);
             return next;
           });
         }}
@@ -490,6 +492,11 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
           {(sharedListAvailable || view === "shared") && (
             <TabsTrigger value="shared" className="h-8 flex-none px-3">
               Shared with me
+            </TabsTrigger>
+          )}
+          {(failuresAvailable || view === "failures") && (
+            <TabsTrigger value="failures" className="h-8 flex-none px-3">
+              Failures
             </TabsTrigger>
           )}
           <TabsTrigger value="templates" className="h-8 flex-none px-3">
@@ -611,6 +618,9 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
               </Button>
             </div>
           )}
+        </TabsContent>
+        <TabsContent value="failures" className="mt-4">
+          {failuresAvailable && <AutomationFailures />}
         </TabsContent>
         <TabsContent value="templates" className="mt-4">
           {triggersSupported ? (

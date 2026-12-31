@@ -2681,6 +2681,51 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         runs.sort(key=lambda run: (run.scheduled_at, run.id), reverse=True)
         return runs[:limit]
 
+    def list_failed_runs_for_tasks(
+        self, scheduled_task_ids: builtins.list[str], *, since: int, limit: int
+    ) -> builtins.list[ScheduledTaskRun]:
+        """See base class.
+
+        One seek per trigger kind finds the runs in the task-status index alone, so a long
+        streak of failures costs index entries. Only the rows returned are read.
+        """
+        if not scheduled_task_ids:
+            return []
+        workspace_id = current_workspace_id()
+        found: builtins.list[tuple[int, str]] = []
+        with self._session("list_failed_runs_for_tasks") as session:
+            for task_ids in batched(sorted(set(scheduled_task_ids)), _TASK_ID_BATCH_SIZE):
+                for kind in (None, *SCHEDULED_TASK_RUN_TRIGGER_KIND.values()):
+                    stmt = (
+                        select(SqlScheduledTaskRun.scheduled_at, SqlScheduledTaskRun.id)
+                        .where(
+                            SqlScheduledTaskRun.workspace_id == workspace_id,
+                            SqlScheduledTaskRun.scheduled_task_id.in_(task_ids),
+                            SqlScheduledTaskRun.status == _FAILED,
+                            SqlScheduledTaskRun.trigger_kind.is_(None)
+                            if kind is None
+                            else SqlScheduledTaskRun.trigger_kind == kind,
+                            SqlScheduledTaskRun.scheduled_at >= since,
+                        )
+                        .order_by(
+                            desc(SqlScheduledTaskRun.scheduled_at), desc(SqlScheduledTaskRun.id)
+                        )
+                        .limit(limit)
+                    )
+                    found.extend(session.execute(_seek_task_status(stmt)).tuples())
+            newest = [run_id for _, run_id in sorted(found, reverse=True)[:limit]]
+            if not newest:
+                return []
+            rows = session.scalars(
+                select(SqlScheduledTaskRun).where(
+                    SqlScheduledTaskRun.workspace_id == workspace_id,
+                    SqlScheduledTaskRun.id.in_(newest),
+                )
+            )
+            runs = {row.id: _run_to_entity(row) for row in rows}
+        # A run deleted between the reads is left out.
+        return [runs[run_id] for run_id in newest if run_id in runs]
+
     def get_in_flight_run_for_conversation(
         self, conversation_id: str, *, running_since: int
     ) -> ScheduledTaskRun | None:

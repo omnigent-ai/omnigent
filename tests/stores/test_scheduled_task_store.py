@@ -5513,6 +5513,58 @@ def test_list_failed_runs_seeks_the_task_status_index(
     assert len(store.list_failed_runs(task_id, limit=10)) == 4
 
 
+def test_list_failed_runs_for_tasks_merges_recent_failures(
+    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import SCHEDULED_TASK_RUN_TRIGGER_KIND
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    first = _session_task(store, "first").id
+    second = _session_task(store, "second").id
+    unselected = _session_task(store, "unselected").id
+    cases = [
+        (first, 9, "failed", "retry"),
+        (first, 10, "failed", None),
+        (second, 11, "failed", "manual"),
+        (first, 11, "failed", "schedule"),
+        (second, 12, "failed", "retry"),
+        (first, 13, "succeeded", "schedule"),
+        (unselected, 14, "failed", None),
+    ]
+    ids = [uuid.UUID(int=index + 1).hex for index in range(len(cases))]
+    for run_id, (task_id, at, status, kind) in zip(ids, cases, strict=True):
+        store.create_run(run_id, task_id, status, at)
+        if kind is not None:
+            with store._engine.begin() as conn:
+                conn.execute(
+                    sa.update(SqlScheduledTaskRun)
+                    .where(SqlScheduledTaskRun.id == run_id)
+                    .values(trigger_kind=SCHEDULED_TASK_RUN_TRIGGER_KIND[kind])
+                )
+    with workspace_scope(42):
+        store.create_run(ids[0], _session_task(store, "first").id, "failed", 15)
+
+    def read(limit: int) -> list[str]:
+        return [
+            r.id for r in store.list_failed_runs_for_tasks([second, first], since=10, limit=limit)
+        ]
+
+    reads = _bounded_run_reads(store, lambda: read(4))
+    assert len(reads) == 4
+    for _, plan in reads:
+        if plan:
+            assert "COVERING INDEX ix_scheduled_task_runs_task_status" in plan, plan
+            assert "scheduled_at>?" in plan
+    assert read(4) == ids[1:5][::-1]
+    assert read(2) == ids[3:5][::-1]
+    monkeypatch.setattr(sqlalchemy_store, "_TASK_ID_BATCH_SIZE", 1)
+    assert read(2) == ids[3:5][::-1]
+    with recorded_statements(engines=(store._engine,)) as statements:
+        assert store.list_failed_runs_for_tasks([], since=10, limit=4) == []
+    assert not statements
+
+
 # Guards that the in-flight read examines one page: a full page of stale runs answers busy and
 # clears a page, so the next read goes ahead; a reviewer would miss it because LIMIT 1 after a
 # time filter looks bounded.
