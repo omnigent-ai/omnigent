@@ -123,6 +123,7 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities.conversation import message_label
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 from omnigent.native.input_diagnostics import input_attributes, log_input_event
+from omnigent.session_messages import source_session_id_from_content
 
 # Active pending work expires after ten minutes. Forwarded shell correlation
 # survives that lease under the per-conversation cap for delayed mirrors.
@@ -345,6 +346,7 @@ class _Entry:
     # Lambda (not ``_now`` directly) so a monkeypatched ``_now`` is
     # resolved at construction time rather than bound at class def.
     created_at: float = field(default_factory=lambda: _now())
+    created_at_wall: int = field(default_factory=lambda: int(time.time()))
     recorded_at: float = field(default_factory=lambda: _now())
     held: bool = False
     uncertain: bool = False
@@ -1341,12 +1343,13 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
 
     :param conversation_id: Conversation/session id to query, e.g.
         ``"conv_abc123"``.
-    :returns: Insertion-ordered list of dicts, each with ``"pending_id"``
-        and ``"content"`` keys, plus an optional ``"created_by"`` key
-        when the sender identity was recorded at
+    :returns: Insertion-ordered list of dicts with ``"pending_id"``,
+        ``"content"``, and Unix-second ``"created_at"`` keys, plus optional
+        ``"created_by"``, ``"origin"``, and ``"source_session_id"`` keys
+        when available. ``"created_by"`` is included when the sender identity was recorded at
         :func:`record` time, e.g. ``[{"pending_id": "pending_a1b2c3",
         "content": [{"type": "input_text", "text": "hi"}],
-        "created_by": "alice@example.com"}]``.  ``"created_by"`` is
+        "created_at": 1704067200, "created_by": "alice@example.com"}]``.  ``"created_by"`` is
         omitted (not ``null``) when unknown, keeping the wire shape
         backward-compatible with older clients.  Empty list when the
         session has no un-consumed messages.
@@ -1372,8 +1375,15 @@ def snapshot_and_dropped(conversation_id: str) -> tuple[list[dict[str, Any]], in
             {
                 "pending_id": entry.pending_id,
                 "content": copy.deepcopy(entry.content),
+                "created_at": entry.created_at_wall,
                 **({"created_by": entry.created_by} if entry.created_by is not None else {}),
                 **({"origin": entry.origin} if entry.origin is not None else {}),
+                **(
+                    {"source_session_id": source_session_id}
+                    if (source_session_id := source_session_id_from_content(entry.content))
+                    is not None
+                    else {}
+                ),
             }
             for _pending_id, entry in _active_entries(entries, now)
             if not entry.interrupted

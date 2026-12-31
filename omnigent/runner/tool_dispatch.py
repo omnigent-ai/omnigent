@@ -27,6 +27,7 @@ import functools
 import io
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -97,6 +98,7 @@ from omnigent.runner.session_requests import remember_session_host
 from omnigent.runner.space_tools import SPACE_TOOL_NAMES, execute_space_tool
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
 from omnigent.session_host import normalize_session_id
+from omnigent.session_messages import safe_session_id, source_session_id_from_content
 from omnigent.spec.types import MEMORY_TOOL_NAMES
 from omnigent.tools import ToolManager
 from omnigent.tools.base import Tool, ToolContext
@@ -7522,6 +7524,7 @@ def _session_lifecycle_projection(
     snap: _JsonObject,
     pending: list[object],
     runner_online: bool | None,
+    pending_count: int | None = None,
 ) -> _JsonObject:
     """
     Project a session snapshot into ``sys_session_get_info``'s ``lifecycle``.
@@ -7562,12 +7565,44 @@ def _session_lifecycle_projection(
     return {
         "turn_state": _session_turn_state(
             snap.get("status"),
-            prompt_waiting=bool(pending),
+            prompt_waiting=bool(pending) or (pending_count is not None and pending_count > 0),
             background_waiting=snap.get("waiting") is True,
         ),
         "runner_state": runner_state,
         "observed_at": int(time.time()),
     }
+
+
+def _session_input_diagnostics(value: object) -> list[_JsonObject] | None:
+    """Keep receipt metadata while dropping the message's complete content."""
+    if not isinstance(value, list):
+        return None
+    diagnostics: list[_JsonObject] = []
+    for raw in value[:MAX_PENDING_INPUTS]:
+        entry = _string_object_dict(raw)
+        if entry is None:
+            return None
+        pending_id = entry.get("pending_id")
+        if not isinstance(pending_id, str) or not 1 <= len(pending_id) <= 128:
+            return None
+        diagnostic: _JsonObject = {"pending_id": pending_id}
+        created_at = entry.get("created_at")
+        if (
+            isinstance(created_at, int | float)
+            and not isinstance(created_at, bool)
+            and math.isfinite(created_at)
+        ):
+            diagnostic["created_at"] = int(created_at)
+        source_session_id = safe_session_id(entry.get("source_session_id"))
+        if source_session_id is None:
+            source_session_id = source_session_id_from_content(entry.get("content"))
+        if source_session_id is not None:
+            diagnostic["source_session_id"] = source_session_id
+        origin = entry.get("origin")
+        if isinstance(origin, str) and origin.strip():
+            diagnostic["origin"] = origin
+        diagnostics.append(diagnostic)
+    return diagnostics
 
 
 def _session_input_ids(value: object) -> tuple[list[str] | None, bool]:
@@ -7653,6 +7688,15 @@ async def _session_get_info_via_rest(
     snap: _JsonObject = resp.json()
     pending_value = snap.get("pending_elicitations")
     pending = pending_value if isinstance(pending_value, list) else []
+    raw_prompt_count = snap.get("pending_elicitations_count")
+    cross_replica_count = (
+        raw_prompt_count
+        if isinstance(raw_prompt_count, int)
+        and not isinstance(raw_prompt_count, bool)
+        and raw_prompt_count >= 0
+        else 0
+    )
+    pending_elicitation_count = max(len(pending), cross_replica_count)
     snap_agent_name = _optional_string(snap.get("agent_name"))
     snap_host_id = _optional_string(snap.get("host_id"))
     runner_online, configured_harnesses, project_name = await asyncio.gather(
@@ -7663,6 +7707,16 @@ async def _session_get_info_via_rest(
     usage = {"usage": _session_usage_projection(snap)} if include_usage else {}
     pending_input_ids, pending_truncated = _session_input_ids(snap.get("pending_inputs"))
     failed_input_ids, failed_truncated = _session_input_ids(snap.get("failed_inputs"))
+    pending_input_diagnostics = _session_input_diagnostics(snap.get("pending_inputs"))
+    failed_input_diagnostics = _session_input_diagnostics(snap.get("failed_inputs"))
+    raw_dropped_pending_inputs = snap.get("dropped_pending_inputs")
+    dropped_pending_inputs = (
+        raw_dropped_pending_inputs
+        if isinstance(raw_dropped_pending_inputs, int)
+        and not isinstance(raw_dropped_pending_inputs, bool)
+        and raw_dropped_pending_inputs >= 0
+        else None
+    )
     return json.dumps(
         {
             "session_id": snap.get("id"),
@@ -7677,6 +7731,9 @@ async def _session_get_info_via_rest(
             "pending_input_ids_truncated": pending_truncated,
             "failed_input_ids": failed_input_ids,
             "failed_input_ids_truncated": failed_truncated,
+            "pending_inputs": pending_input_diagnostics,
+            "failed_inputs": failed_input_diagnostics,
+            "dropped_pending_inputs": dropped_pending_inputs,
             "title": snap.get("title"),
             "agent_id": snap.get("agent_id"),
             # Present the public agent name: a native-UI wrapper session
@@ -7713,8 +7770,10 @@ async def _session_get_info_via_rest(
             # lets the orchestrator see what each blocked session is
             # waiting on.
             "pending_elicitations": pending,
-            "pending_elicitation_count": len(pending),
-            "lifecycle": _session_lifecycle_projection(snap, pending, runner_online),
+            "pending_elicitation_count": pending_elicitation_count,
+            "lifecycle": _session_lifecycle_projection(
+                snap, pending, runner_online, pending_count=pending_elicitation_count
+            ),
             **usage,
         }
     )

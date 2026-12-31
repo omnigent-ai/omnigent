@@ -53,6 +53,10 @@ MCP independent creation.
   `runner_state` (`connected`, `disconnected`, `unbound` or `unknown`) and
   `observed_at`. It is a point-in-time observation, not a lease
   (`tests/runner/test_runner_dispatch.py`).
+  `pending_elicitation_count` includes the cross-replica count while
+  `pending_elicitations` retains the local prompt details. `pending_inputs` and `failed_inputs` report
+  receipt ids and optional creation time, peer session id and origin, without
+  message content; `dropped_pending_inputs` reports the local drop count.
 - `cli-create`: `omnigent session create` starts a session from a script with no
   terminal. It creates the session as the signed-in user on this machine's host
   (started if needed) in the current directory, or on another owned host with
