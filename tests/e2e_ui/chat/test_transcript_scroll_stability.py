@@ -457,8 +457,8 @@ def _landmark_moves(
     return moves
 
 
-@pytest.mark.parametrize("rate", [1, 2, 4])
-@pytest.mark.parametrize("turn", range(6))
+@pytest.mark.parametrize("rate", [1, 2, 3, 4])
+@pytest.mark.parametrize("turn", range(5))
 def test_paging_a_tool_heavy_transcript_holds_the_view_and_stops_with_the_reader(
     page: Page,
     seeded_session: tuple[str, str],
@@ -557,13 +557,13 @@ def test_paging_a_tool_heavy_transcript_holds_the_view_and_stops_with_the_reader
     print("PROBE", "SHIFTED" if shifted else "steady", shifted)
     for t, _ in shifted:
         for sample in samples:
-            if t - 80 <= sample[0] <= t + 60:
+            if t - 700 <= sample[0] <= t + 60:
                 print("PROBE sample", sample)
         for writer in writers:
-            if t - 80 <= int(writer[0]) <= t + 60:
+            if t - 700 <= int(writer[0]) <= t + 60:
                 print("PROBE write", writer)
         for wheel in page.evaluate("() => window.__wheels"):
-            if t - 120 <= wheel[0] <= t + 60:
+            if t - 700 <= wheel[0] <= t + 60:
                 print("PROBE event", wheel)
     assert shifted == [], (
         shifted,
