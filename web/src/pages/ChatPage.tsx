@@ -4718,7 +4718,7 @@ function ComposerImpl(
     command?: string;
   } & ComposerSendOptions = {}) => {
     // The /btw overlay locks the composer — never send while it's open.
-    if (composerLockedByBtw || dictation.isFinishing()) return;
+    if (composerLockedByBtw || dictation.deferSend()) return;
     const trimmed = (command ?? fullText).trim();
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (

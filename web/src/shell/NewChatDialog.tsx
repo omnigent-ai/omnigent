@@ -7214,7 +7214,7 @@ function NewChatLandingContent({
   };
 
   async function handleCreate() {
-    if (dictation.isFinishing()) return;
+    if (dictation.deferSend()) return;
     if (siblingSource && draftState.nestedProvisional !== nestedProvisional) return;
     // Captured before any await: a newer prompt link can replace the kept record
     // while an earlier submit is still waiting on a pre-create check.

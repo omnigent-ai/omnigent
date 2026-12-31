@@ -4,7 +4,6 @@ import {
   type ComposerTextTarget,
 } from "@/components/composer/engine/composerInput";
 import { getEmbedRoot } from "./host";
-import { isTextEntry } from "./hotkeys";
 
 interface ListeningMic {
   inputRef?: RefObject<ComposerTextTarget | null>;
@@ -40,12 +39,13 @@ export function dictationKeyOwner(event: KeyboardEvent) {
     latest = button;
   }
   if (
-    target instanceof HTMLElement &&
-    (isTextEntry(target) ||
-      target.closest('button, a[href], select, [role="textbox"], .xterm, .monaco-editor'))
+    target instanceof Window ||
+    target === document ||
+    target === document.body ||
+    target === document.documentElement
   )
-    return undefined;
-  return latest;
+    return latest;
+  return undefined;
 }
 
 // A stop can complete or unmount its composer before the physical key is released.

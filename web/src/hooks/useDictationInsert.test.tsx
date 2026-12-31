@@ -101,6 +101,8 @@ describe("useDictationInsert", () => {
     composer.replaceInterim("last sentence");
     composer.appendFinal("last sentence.");
     expect(composer.value).toBe("draft last sentence.\n");
+    composer.appendFinal("Next.");
+    expect(composer.value).toBe("draft last sentence.\nNext.");
   });
 
   it("streams interim text as a replaceable trailing region", () => {

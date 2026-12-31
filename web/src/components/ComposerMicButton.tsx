@@ -1,5 +1,6 @@
 "use client";
 
+import type { DictationFinish } from "@/hooks/useDictationInsert";
 import { ENTER_KEY, KeyboardShortcutTooltip } from "@/components/KeyboardShortcut";
 import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
 import { Button } from "@/components/ui/button";
@@ -110,7 +111,7 @@ export interface ComposerMicButtonProps {
    *  snapshotted in {@link onVoiceStart}, discarding what was dictated. */
   onVoiceDiscard?: () => void;
   /** Hold ordinary submission until the pending transcript has settled. */
-  onFinishStart?: () => void;
+  onFinishStart?: (finish: DictationFinish) => void;
   /** Submit the rendered draft after a mic click or Enter flushes the take. */
   onVoiceSend?: () => void;
   /** Called when a take starts or ends listening; while listening, Enter and Esc
@@ -187,12 +188,12 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     return () => onListeningChangeRef.current?.(false);
   }, [isListening]);
   // Submit after the final transcript renders so the composer validates the complete draft.
-  const [sendReady, setSendReady] = useState(false);
+  const [completedFinish, setCompletedFinish] = useState<DictationFinish | null>(null);
   useEffect(() => {
-    if (!sendReady) return;
-    setSendReady(false);
-    if (!disabled) onVoiceSend?.();
-  }, [sendReady, disabled, onVoiceSend]);
+    if (!completedFinish) return;
+    setCompletedFinish(null);
+    if (!disabled && completedFinish.action === "send") onVoiceSend?.();
+  }, [completedFinish, disabled, onVoiceSend]);
   // Set by the Esc handler so late results after a discard don't repopulate the
   // composer the parent just reverted. Cleared on the next start.
   const discardingRef = useRef(false);
@@ -200,9 +201,17 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   // was cleared is not written back into the empty field. Distinct from
   // discardingRef: a send must not restore the pre-take snapshot.
   const sentRef = useRef(false);
-  // Web Speech emits the final result and then "end". A send waits for end so
-  // that result is already in the draft.
-  const pendingSendRef = useRef(false);
+  // The composer can upgrade a shortcut stop to Send or cancel it on an independent edit.
+  const pendingFinishRef = useRef<DictationFinish | null>(null);
+  const beginFinish = useCallback(
+    (send: boolean) => {
+      const finish: DictationFinish = { action: send ? "send" : "keep" };
+      pendingFinishRef.current = finish;
+      onFinishStart?.(finish);
+      return finish;
+    },
+    [onFinishStart],
+  );
   // Synced prop ref so the recognition result handler (closure over the
   // mount-time effect) can drop late events when the composer goes
   // disabled mid-utterance.
@@ -273,7 +282,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       }
       discardingRef.current = false;
       sentRef.current = false;
-      pendingSendRef.current = false;
+      pendingFinishRef.current = null;
       setError(null);
       setIsListening(true);
       // Snapshot point: let the parent record the text so Esc can revert to it.
@@ -314,11 +323,11 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       if (restartTake()) return;
       webSpeechTakeRef.current = null;
       setIsListening(false);
-      const send = pendingSendRef.current;
-      pendingSendRef.current = false;
-      if (send && !discardingRef.current && !disabledRef.current) {
+      const finish = pendingFinishRef.current;
+      pendingFinishRef.current = null;
+      if (finish && !discardingRef.current && !disabledRef.current) {
         sentRef.current = true;
-        setSendReady(true);
+        setCompletedFinish(finish);
       }
     };
     const handleError = (event: Event) => {
@@ -333,7 +342,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       // capture with server transcription. getUserMedia checks mic permission.
       if (
         (err === "network" || err === "service-not-allowed") &&
-        !pendingSendRef.current &&
+        !pendingFinishRef.current &&
         !discardingRef.current &&
         serverAvailableRef.current &&
         !disabledRef.current
@@ -342,7 +351,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
         void toggleServerRef.current();
         return;
       }
-      pendingSendRef.current = false;
+      pendingFinishRef.current = null;
       // "no-speech" / "aborted" are routine (silence timeout, user stop).
       if (err === "not-allowed") {
         reportError("Microphone access denied. Allow access and try again.");
@@ -394,8 +403,10 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   useEffect(() => {
     if (!(disabled && isListening)) return;
     discardingRef.current = true;
-    pendingSendRef.current = false;
+    if (pendingFinishRef.current) pendingFinishRef.current.action = "cancel";
+    pendingFinishRef.current = null;
     if (sessionRef.current) {
+      serverBusyRef.current = false;
       sessionRef.current.cancel();
       sessionRef.current = null;
       setIsListening(false);
@@ -498,9 +509,11 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       serverBusyRef.current = true;
       const session = sessionRef.current;
       if (session) {
-        sessionRef.current = null;
-        onFinishStart?.();
+        const finish = beginFinish(send);
         const tail = (await session.stop())?.trim();
+        if (sessionRef.current !== session) return;
+        sessionRef.current = null;
+        pendingFinishRef.current = null;
         const drop = disabledRef.current || discardingRef.current;
         if (!drop && tail === undefined) {
           reportError("Dictation ended unexpectedly. Check the draft before sending.");
@@ -514,9 +527,9 @@ export const ComposerMicButton = memo(function ComposerMicButton({
         serverBusyRef.current = false;
         // After the tail is in the draft. A later partial/final is dropped so
         // it cannot land in the composer the parent is about to clear.
-        if (send && !drop && tail !== undefined) {
+        if (!drop && tail !== undefined) {
           sentRef.current = true;
-          setSendReady(true);
+          setCompletedFinish(finish);
         }
         return;
       }
@@ -524,7 +537,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
         // Snapshot point: let the parent record the text so Esc can revert to it.
         discardingRef.current = false;
         sentRef.current = false;
-        pendingSendRef.current = false;
+        pendingFinishRef.current = null;
         interimRef.current = "";
         setConnecting(true);
         onVoiceStartRef.current?.();
@@ -545,6 +558,8 @@ export const ComposerMicButton = memo(function ComposerMicButton({
             }
           },
           onError: () => {
+            serverBusyRef.current = false;
+            pendingFinishRef.current = null;
             sessionRef.current = null;
             // Preserve anything spoken but not yet finalized: pin the pending
             // partial as a final rather than blanking it, so a crash mid-take
@@ -578,7 +593,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       setConnecting(false);
       serverBusyRef.current = false;
     },
-    [reportError, onFinishStart],
+    [reportError, beginFinish],
   );
   toggleServerRef.current = toggleServer;
 
@@ -596,6 +611,11 @@ export const ComposerMicButton = memo(function ComposerMicButton({
 
   const toggle = useCallback(
     (send = false) => {
+      const pending = pendingFinishRef.current;
+      if (pending) {
+        if (send && pending.action === "keep") pending.action = "send";
+        return;
+      }
       // An active (or starting) server take is owned by the server path,
       // whichever mode started it.
       if (sessionRef.current || serverBusyRef.current) {
@@ -616,10 +636,9 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       transitionRef.current = true;
       try {
         if (isListening) {
-          pendingSendRef.current = send;
+          beginFinish(send);
           webSpeechTakeRef.current = null;
           recognition.stop();
-          onFinishStart?.();
         } else {
           discardingRef.current = false;
           const now = Date.now();
@@ -636,7 +655,8 @@ export const ComposerMicButton = memo(function ComposerMicButton({
         // InvalidStateError from a double-call — drop the guard so the
         // user can try again, and let the next event reconcile state.
         transitionRef.current = false;
-        pendingSendRef.current = false;
+        if (pendingFinishRef.current) pendingFinishRef.current.action = "cancel";
+        pendingFinishRef.current = null;
         if (!isListening) webSpeechTakeRef.current = null;
       }
     },
@@ -648,7 +668,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       systemDictation,
       startMacDictation,
       toggleServer,
-      onFinishStart,
+      beginFinish,
     ],
   );
 
@@ -710,7 +730,8 @@ export const ComposerMicButton = memo(function ComposerMicButton({
         e.preventDefault();
         e.stopPropagation();
         discardingRef.current = true;
-        pendingSendRef.current = false;
+        if (pendingFinishRef.current) pendingFinishRef.current.action = "cancel";
+        pendingFinishRef.current = null;
         onVoiceDiscardRef.current?.();
         const session = sessionRef.current;
         if (session) {

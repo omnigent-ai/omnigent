@@ -1606,7 +1606,7 @@ function SideChatComposer({
   };
 
   const submit = ({ queue = false }: ComposerSendOptions = {}) => {
-    if (dictation.isFinishing() || settingsSavePending()) return;
+    if (dictation.deferSend() || settingsSavePending()) return;
     const trimmed = outgoingText;
     const refused = () => {
       if (highlight.refusal === null) return false;

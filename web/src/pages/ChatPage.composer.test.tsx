@@ -8273,6 +8273,19 @@ describe("Composer reply quotes", () => {
     return { recognizer, props };
   }
 
+  it("cancels a dictation send when the user replaces the draft before speech ends", async () => {
+    const { recognizer, props } = startVoiceDuringTurn(false);
+    fireEvent.change(textarea(), { target: { value: "prefix" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(recognizer.stop).toHaveBeenCalledOnce();
+    fireEvent.change(textarea(), { target: { value: "replacement" } });
+    await act(async () => {
+      recognizer.dispatchEvent(new Event("end"));
+    });
+    expect(props.onSend).not.toHaveBeenCalled();
+    expect(textarea()).toHaveValue("replacement");
+  });
+
   it("holds ordinary Send until the pending dictation tail arrives", async () => {
     const { recognizer, props } = startVoiceDuringTurn(false);
     fireEvent.change(textarea(), { target: { value: "prefix" } });

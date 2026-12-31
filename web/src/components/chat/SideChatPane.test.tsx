@@ -1432,7 +1432,7 @@ describe("side-chat interrupt", () => {
     conversationRegistry.acquire(childId).setState({ sessionStatus: "running" });
     renderPane(<SideChatPane childId={childId} />);
     act(() => mic.current!.onInterim!("first correction"));
-    act(() => mic.current!.onFinishStart!());
+    act(() => mic.current!.onFinishStart!({ action: "send" }));
     act(() => mic.current!.onListeningChange!(false));
     act(() => mic.current!.onVoiceStart!());
     act(() => mic.current!.onTranscript("second correction"));

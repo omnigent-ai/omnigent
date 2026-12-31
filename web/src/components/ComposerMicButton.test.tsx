@@ -26,7 +26,8 @@ import { setEmbedRoot } from "@/lib/host";
 import { isMacPlatform } from "@/lib/hotkeys";
 import { AskUserQuestionForm } from "./blocks/AskUserQuestionForm";
 import { useChatStore } from "@/store/chatStore";
-import { useRef } from "react";
+import { useRef, useState } from "react";
+import { useDictationInsert } from "@/hooks/useDictationInsert";
 import { ComposerMicButton } from "./ComposerMicButton";
 
 /** Hovers the mic button and returns the tooltip it opens. */
@@ -548,7 +549,7 @@ describe("ComposerMicButton", () => {
       fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
       act(() => handlers.start?.({}));
 
-      fireEvent.keyDown(screen.getByTestId("ask-user-question-section"), { key: keyName });
+      fireEvent.keyDown(document.body, { key: keyName });
 
       expect(stopSpy).toHaveBeenCalledTimes(1);
       expect(onSubmit).not.toHaveBeenCalled();
@@ -1062,6 +1063,117 @@ describe("ComposerMicButton (server dictation)", () => {
       fireEvent.keyUp(editor, { key: "Enter" });
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(send).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("leaves Enter on workspace controls and menu items to their owners", async () => {
+    const activate = vi.fn();
+    const controls = render(
+      <>
+        <code role="button" tabIndex={0} onKeyDown={activate} />
+        <a role="button" tabIndex={0} onKeyDown={activate} />
+        <div role="menuitem" tabIndex={0} onKeyDown={activate} />
+      </>,
+    );
+    renderServerMode();
+    await clickMic();
+    for (const control of controls.container.querySelectorAll<HTMLElement>("[role]")) {
+      control.focus();
+      expect(fireEvent.keyDown(control, { key: "Enter" })).toBe(true);
+    }
+    expect(activate).toHaveBeenCalledTimes(3);
+    expect(sessionStopMock).not.toHaveBeenCalled();
+  });
+
+  async function delayedFinish(shortcut = false) {
+    vi.stubGlobal("SpeechRecognition", undefined);
+    vi.stubGlobal("webkitSpeechRecognition", undefined);
+    let acknowledge!: (tail: string | null) => void;
+    sessionStopMock.mockReturnValue(
+      new Promise<string | null>((resolve) => {
+        acknowledge = resolve;
+      }),
+    );
+    const send = vi.fn();
+    function Composer() {
+      const [draft, setDraft] = useState("draft");
+      const inputRef = useRef<HTMLTextAreaElement>(null);
+      const dictation = useDictationInsert(draft, setDraft, inputRef);
+      const submit = () => {
+        if (!dictation.deferSend()) send(draft);
+      };
+      return (
+        <CapabilitiesContext.Provider value={DICTATION_INFO}>
+          <textarea
+            ref={inputRef}
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+          />
+          <ComposerMicButton
+            enableHotkey
+            inputRef={inputRef}
+            onTranscript={dictation.appendFinal}
+            onInterim={dictation.replaceInterim}
+            onFinishStart={dictation.beginFinish}
+            onListeningChange={(listening) => {
+              if (!listening) dictation.release();
+            }}
+            onVoiceDiscard={() => setDraft("draft")}
+            onVoiceSend={submit}
+          />
+          <button type="button" onClick={submit}>
+            Send
+          </button>
+        </CapabilitiesContext.Provider>
+      );
+    }
+    render(<Composer />);
+    await clickMic();
+    const editor = screen.getByRole("textbox");
+    if (shortcut) fireEvent(window, dictationChord());
+    else fireEvent.keyDown(editor, { key: "Enter" });
+    expect(sessionStopMock).toHaveBeenCalledOnce();
+    return { editor, send, acknowledge, submit: () => fireEvent.click(screen.getByText("Send")) };
+  }
+
+  it.each(["", "last words"])(
+    "keeps edits after Enter unsent when the tail is %s",
+    async (tail) => {
+      const { editor, send, acknowledge } = await delayedFinish();
+      fireEvent.change(editor, { target: { value: "replacement" } });
+      await act(async () => acknowledge(tail));
+      expect(editor).toHaveValue("replacement");
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
+
+  it("releases Send immediately on Escape during a flush", async () => {
+    const { editor, send, acknowledge, submit } = await delayedFinish();
+    fireEvent.keyDown(editor, { key: "Escape" });
+    submit();
+    expect(send).toHaveBeenCalledWith("draft");
+    await act(async () => acknowledge("late"));
+    expect(send).toHaveBeenCalledOnce();
+    expect(editor).toHaveValue("draft");
+  });
+
+  it("upgrades a shortcut stop on Enter without starting a second flush", async () => {
+    const { editor, send, acknowledge } = await delayedFinish(true);
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(sessionStopMock).toHaveBeenCalledOnce();
+    await act(async () => acknowledge("tail"));
+    expect(send).toHaveBeenCalledExactlyOnceWith("draft tail");
+  });
+
+  it.each(["tail", null])(
+    "defers explicit Send during shortcut stop until acknowledgment %s",
+    async (tail) => {
+      const { send, acknowledge, submit } = await delayedFinish(true);
+      submit();
+      expect(send).not.toHaveBeenCalled();
+      await act(async () => acknowledge(tail));
+      expect(send).toHaveBeenCalledTimes(tail ? 1 : 0);
+      if (tail) expect(send).toHaveBeenCalledWith("draft tail");
     },
   );
 
