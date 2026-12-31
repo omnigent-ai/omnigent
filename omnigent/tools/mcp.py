@@ -608,10 +608,12 @@ class McpServerConnection:
         check.
 
         :returns: List of MCP tool definitions exposed by this
-            server (cached or freshly discovered).
+            server (cached or freshly discovered). For unbounded
+            discovery, a failure on a later ``tools/list`` page keeps
+            the tools collected so far instead of raising.
         :raises Exception: Any failure during transport open,
-            session initialize, or tool discovery is propagated
-            here via the ready future.
+            session initialize, or first-page tool discovery is
+            propagated here via the ready future.
         """
         loop = asyncio.get_running_loop()
         self._ready_future = loop.create_future()
@@ -945,8 +947,6 @@ class McpServerConnection:
                     if close_event.is_set() or not (reopen or self._reopen_after_partial):
                         raise
                     reopen = True
-                    if not ready.done():
-                        partial_tools = self._discovered_tools
                 self._reopen_after_partial = False
                 self._session = None
                 discover = False
