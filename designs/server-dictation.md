@@ -255,13 +255,17 @@ turns the mic off. The parent sends that draft once and does not use the
 agent Interrupt control. A busy side chat keeps the draft for later.
 If multiple mics listen, the focused mic or its editor owns Enter and
 Escape. With neutral page focus the most recent visible take owns the keys.
-Other fields, terminals and the host page keep their keyboard input.
+Other controls, terminals and the host page keep their initial keypresses.
 A held Enter stays consumed until release or window blur. While the tail
 is pending, ordinary Send waits for the same finish.
-A sentence that arrives after the send is dropped. Escape restores the
-pre-take snapshot without sending or interrupting a running turn.
-Shift+Enter and Alt+Enter stay newlines. The ⌘⌥V hotkey still only toggles the take: stopping with the
-chord keeps the text so it can be edited.
+Changing attachments while waiting keeps the completed draft for review.
+Replacing text cancels submission and drops the pending tail. A failed flush
+leaves the draft unsent. Results after a send are ignored.
+
+Escape cancels the take without interrupting the agent. New Chat and the
+main textarea restore the snapshot. The main document editor only reverts
+an untouched take. Shift+Enter and Alt+Enter insert newlines. In main chat
+and New Chat, ⌘⌥V (Ctrl+Alt+V elsewhere) stops and keeps the text.
 
 ## Testing
 

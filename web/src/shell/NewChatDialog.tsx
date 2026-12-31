@@ -3123,6 +3123,8 @@ function NewChatLandingContent({
         : undefined,
     chipTokens: () => chipTokensRef.current(),
   });
+  const { keepPendingDraft } = dictation;
+  useLayoutEffect(() => keepPendingDraft(), [files, keepPendingDraft]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // The panel's prompt takes the keyboard each time the panel does, after any kept draft.
   useEffect(() => {

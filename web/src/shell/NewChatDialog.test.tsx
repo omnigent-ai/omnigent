@@ -4480,6 +4480,54 @@ describe("NewChatLandingScreen", () => {
     expect(tooltip).not.toHaveTextContent("Status:");
   });
 
+  it.each(["add", "remove"])(
+    "requires explicit Send after a file %s during dictation finish",
+    async (action) => {
+      vi.stubGlobal("SpeechRecognition", undefined);
+      vi.stubGlobal("webkitSpeechRecognition", undefined);
+      let acknowledge!: (tail: string) => void;
+      const stop = vi.fn(
+        () =>
+          new Promise<string>((resolve) => {
+            acknowledge = resolve;
+          }),
+      );
+      vi.spyOn(DictationSession, "start").mockResolvedValue({
+        stop,
+        cancel: vi.fn(),
+      } as unknown as DictationSession);
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_new" }),
+      } as Response);
+      setPendingInitialPromptMock.mockReset();
+      renderLanding({ dictation_available: true, durable_initial_input: false });
+      const input = screen.getByTestId("new-chat-landing-input");
+      const file = new File(["hello"], "notes.txt", { type: "text/plain" });
+      const attach = () => fireEvent.drop(input, { dataTransfer: fileDrag([file]) });
+      fireEvent.change(input, { target: { value: "prefix" } });
+      if (action === "remove") attach();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+      });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(stop).toHaveBeenCalledOnce();
+      if (action === "add") attach();
+      else fireEvent.click(screen.getByRole("button", { name: "Remove notes.txt" }));
+      await act(async () => acknowledge(""));
+      const creates = () =>
+        authenticatedFetchMock.mock.calls.filter(([url]) => url === "/v1/sessions");
+      expect(creates()).toHaveLength(0);
+      expect(input).toHaveValue("prefix");
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await waitFor(() => expect(setPendingInitialPromptMock).toHaveBeenCalledOnce());
+      expect(creates()).toHaveLength(1);
+      const prompt = setPendingInitialPromptMock.mock.calls[0]![1];
+      expect(prompt.text).toBe("prefix");
+      expect(prompt.files ?? []).toEqual(action === "add" ? [file] : []);
+    },
+  );
+
   it("keeps the failed dictation draft when a second take starts", async () => {
     vi.stubGlobal("SpeechRecognition", undefined);
     vi.stubGlobal("webkitSpeechRecognition", undefined);

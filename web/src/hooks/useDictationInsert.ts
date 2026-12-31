@@ -108,6 +108,7 @@ export function useDictationInsert(
   readDraft?: () => string | null,
 ): {
   beginFinish: (finish: DictationFinish) => void;
+  keepPendingDraft: () => void;
   deferSend: () => boolean;
   /** Pin a final utterance, replacing any pending interim region. */
   appendFinal: (text: string) => void;
@@ -272,6 +273,10 @@ export function useDictationInsert(
   return {
     beginFinish: useCallback((finish: DictationFinish) => {
       finishing.current = finish;
+    }, []),
+    // A changed attachment tray needs fresh consent, but the transcript can still finish.
+    keepPendingDraft: useCallback(() => {
+      if (finishing.current?.action === "send") finishing.current.action = "keep";
     }, []),
     deferSend: useCallback(() => {
       const finish = finishing.current;

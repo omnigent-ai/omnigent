@@ -3289,6 +3289,8 @@ function ComposerImpl(
         : undefined,
     chipTokens: () => chipTokensRef.current(),
   });
+  const { keepPendingDraft } = dictation;
+  useLayoutEffect(() => keepPendingDraft(), [files, keepPendingDraft]);
   const filesRef = useRef(files);
   filesRef.current = files;
   // The restore effects below key off conversation state and reach the

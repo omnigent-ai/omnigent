@@ -461,9 +461,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Changes, and X deletes the saved comment. Failed deletion retains the chip.
   See [local review](pull-request-conversations.md) for all four entry points.
 - `dictation`: the microphone button beside the message box dictates speech
-  into the composer at the caret; ⌘/Ctrl+Alt+V toggles it unless focus is in a
-  terminal or code editor. While a browser or server take is listening, Enter
-  keeps the dictated text and Escape discards it. The button is absent when
+  into the composer at the caret. In main chat and New Chat, ⌘/Ctrl+Alt+V
+  toggles it and keeps the text on stop unless a terminal or code editor owns focus.
+  During browser or server dictation, Enter or a second mic click finishes
+  and sends. Escape cancels the take. The button is absent when
   neither the browser nor the server can transcribe; the desktop app's browser
   engine cannot, so there the button uses the connected server's dictation.
   Without it, the button starts macOS Dictation in the message box on a Mac,
@@ -720,9 +721,9 @@ N quotes` badge on the Open session button (in the space's header on a
   A plugin catalog the host could not read is named in the Skills section with
   a Retry link.
 - Click the microphone button, or press ⌘/Ctrl+Alt+V, to dictate into the
-  message box. For browser or server dictation, press Enter to keep the text or
-  Escape to discard it. In the desktop app the button uses the connected
-  server's dictation; without it, a Mac opens macOS Dictation in the message
+  message box. For browser or server dictation, press Enter to send,
+  repeat the shortcut to keep editing, or press Escape to cancel. In the desktop
+  app the button uses the connected server's dictation; without it, a Mac opens macOS Dictation in the message
   box (stop it with the macOS Dictation controls), and other platforms show no
   button. A side chat's composer ("Ask a side question...") shows the same
   button under the same rule; the shortcut belongs to the main composer.
@@ -1431,13 +1432,13 @@ composer with its prompt`).
   `tests/e2e_ui/chat/test_dictation.py` streams a fake microphone through the
   server's fake transcription engine, which only the test's own server enables;
   run it with plain `uv run pytest`. It covers the button, the hotkey, Enter
-  keeping the text, Escape discarding it, and insertion at the caret.
+  sending the text, Escape discarding it, and insertion at the caret.
 - **`dictation`, both composers and side chat (own environment):**
   `tests/e2e_ui/chat/test_dictation.py::test_speech_service_denial_falls_back_to_client_audio`
   covers a browser speech service refusing access while the client microphone
   remains available, through the buttons on both composers and in side chat.
   It streams client audio through the fake server
-  engine and keeps the transcript on Enter.
+  engine and cancels with Escape.
   Manually on the landing page: dictate with ⌘/Ctrl+Alt+V, then press Escape
   to restore the previous draft.
 - **`dictation`, desktop:**

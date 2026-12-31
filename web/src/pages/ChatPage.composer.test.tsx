@@ -442,6 +442,13 @@ const CLAUDE_MODEL_OPTIONS = [
   { id: "haiku", displayName: "Haiku" },
 ];
 
+/** The hidden attachment file <input> (the paperclip button proxies to it). */
+function fileInput(): HTMLInputElement {
+  const el = document.querySelector('input[type="file"]') as HTMLInputElement | null;
+  if (!el) throw new Error("file input not found");
+  return el;
+}
+
 /** The composer textarea, located by its aria-label. */
 function textarea() {
   return screen.getByLabelText("Message the agent") as HTMLTextAreaElement;
@@ -8286,6 +8293,40 @@ describe("Composer reply quotes", () => {
     expect(textarea()).toHaveValue("replacement");
   });
 
+  it.each(["add", "remove"])(
+    "keeps dictation for review after a file %s during finish",
+    async (action) => {
+      const { recognizer, props } = startVoiceDuringTurn(false);
+      const file = new File(["hello"], "notes.txt", { type: "text/plain" });
+      const attach = () =>
+        fireEvent.change(fileInput(), {
+          target: { files: [file] },
+        });
+      fireEvent.change(textarea(), { target: { value: "prefix" } });
+      if (action === "remove") attach();
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      expect(recognizer.stop).toHaveBeenCalledOnce();
+      if (action === "add") attach();
+      else fireEvent.click(screen.getByRole("button", { name: "Remove notes.txt" }));
+      await act(async () => {
+        recognizer.dispatchEvent(
+          Object.assign(new Event("result"), {
+            resultIndex: 0,
+            results: [{ isFinal: true, 0: { transcript: "tail" } }],
+          }),
+        );
+        recognizer.dispatchEvent(new Event("end"));
+      });
+      expect(props.onSend).not.toHaveBeenCalled();
+      expect(textarea()).toHaveValue("prefix tail");
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(props.onSend).toHaveBeenCalledExactlyOnceWith(
+        "prefix tail",
+        action === "add" ? [file] : undefined,
+      );
+    },
+  );
+
   it("holds ordinary Send until the pending dictation tail arrives", async () => {
     const { recognizer, props } = startVoiceDuringTurn(false);
     fireEvent.change(textarea(), { target: { value: "prefix" } });
@@ -10252,13 +10293,6 @@ describe("Composer file-attachment focus", () => {
     cleanup();
     vi.restoreAllMocks();
   });
-
-  /** The hidden attachment file <input> (the paperclip button proxies to it). */
-  function fileInput(): HTMLInputElement {
-    const el = document.querySelector('input[type="file"]') as HTMLInputElement | null;
-    if (!el) throw new Error("file input not found");
-    return el;
-  }
 
   it("keeps the file input laid out inside the + trigger's wrapper, invisible and out of the way", async () => {
     render(<Composer {...composerProps()} />);
