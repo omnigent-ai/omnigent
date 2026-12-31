@@ -511,16 +511,18 @@ async def test_parent_wake_follows_child_ownership(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("origin", ["dispatch", "snapshot", "init-envelope", "restart"])
 @pytest.mark.parametrize(
-    ("parent_harness", "fenced", "accepted", "expects_wake"),
+    ("origin", "parent_harness", "fenced", "accepted", "expects_wake"),
     [
-        ("codex-native", True, True, False),
-        ("claude-sdk", True, True, False),
+        *(
+            (origin, parent_harness, True, True, False)
+            for origin in ("dispatch", "snapshot", "init-envelope", "restart")
+            for parent_harness in ("codex-native", "claude-sdk")
+        ),
         # An older server's interrupt carries no fence.
-        ("codex-native", False, True, True),
+        ("dispatch", "codex-native", False, True, True),
         # With no terminal to stop, the parent's interrupt fails and leaves wakes on.
-        ("claude-native", True, False, True),
+        ("dispatch", "claude-native", True, False, True),
     ],
 )
 async def test_interrupted_parent_keeps_sub_agent_results_without_waking(
