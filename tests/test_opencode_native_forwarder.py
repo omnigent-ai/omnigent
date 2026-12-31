@@ -1479,7 +1479,7 @@ async def test_prompt_into_a_child_session_keeps_the_root(tmp_path: Path) -> Non
 async def test_web_prompt_landing_in_the_root_the_tui_left_keeps_the_mirror(
     tmp_path: Path,
 ) -> None:
-    """A web prompt sent just before the TUI switched runs in the old root without moving back."""
+    """A web prompt sent before the TUI switched runs in the old root without moving the mirror."""
     _bridge_on(tmp_path, _SESSION)
     record_web_prompt_id(tmp_path, "msg_web")
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
@@ -1489,8 +1489,23 @@ async def test_web_prompt_landing_in_the_root_the_tui_left_keeps_the_mirror(
     }
     fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
 
-    await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2")
+    await fwd.handle_event(_enqueued("msg_u2", "prompt msg_u2", session_id="ses_2"))
+    await fwd.handle_event(_event("session.execution.started", sessionID="ses_2"))
+    await fwd.handle_event(_event("session.inbox.delivered", sessionID="ses_2", inboxID="msg_u2"))
+    await fwd.handle_event(_step_started("msg_a2", sessionID="ses_2"))
     await _tui_turn(fwd, _SESSION, "msg_web", "msg_a3", cost=0.01, tokens=_tokens(10))
+    assert [edge["status"] for edge in _status_edges(server.posts)] == ["running"]
+    await fwd.handle_event(
+        _event(
+            "session.text.ended",
+            sessionID="ses_2",
+            assistantMessageID="msg_a2",
+            ordinal=0,
+            text="reply msg_a2",
+        )
+    )
+    await fwd.handle_event(_step_ended("msg_a2", sessionID="ses_2"))
+    await fwd.handle_event(_event("session.execution.succeeded", sessionID="ses_2"))
 
     state = read_bridge_state(tmp_path)
     assert state is not None
