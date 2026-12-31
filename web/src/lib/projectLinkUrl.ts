@@ -1,5 +1,9 @@
 import { parseHttpUrl } from "./openLinkInApp";
-import { projectFileLinkWithoutSliceKey, projectViewerLinkWithoutSliceKey } from "./projectUrl";
+import {
+  projectFileContentViewerUrl,
+  projectFileLinkWithoutSliceKey,
+  projectViewerLinkWithoutSliceKey,
+} from "./projectUrl";
 
 /** Stored destinations must be absolute and safe to open without reinterpretation. */
 export function safeProjectLinkUrl(destination: string | null | undefined): string | null {
@@ -30,4 +34,28 @@ export function projectLinkHref(destination: string | null | undefined): string 
 export function projectLinkName(destination: string | null | undefined, name?: string): string {
   const safe = safeProjectLinkUrl(destination);
   return name?.trim() || (safe ? new URL(safe).hostname.slice(0, 200) : "Link");
+}
+
+/** Keep the authored href available while plain clicks use authenticated viewer reads. */
+export function openProjectLinkViewer(
+  event: Pick<
+    MouseEvent,
+    "defaultPrevented" | "button" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey" | "preventDefault"
+  >,
+  href: string,
+  rebasePath: (path: string) => string,
+): void {
+  if (
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.shiftKey ||
+    event.altKey
+  )
+    return;
+  const viewer = projectFileContentViewerUrl(href, rebasePath);
+  if (!viewer) return;
+  event.preventDefault();
+  window.open(viewer.href, "_blank", "noopener,noreferrer");
 }

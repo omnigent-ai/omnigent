@@ -2,7 +2,7 @@
 
 Registered unless the agent spec sets ``tool_groups.user_inbox: false``, and
 kept by the runner only when the server offers the Inbox to the session's
-owner. The runner forwards both to the server's ``/v1/inbox/items`` endpoints.
+owner. The runner forwards them to the server's ``/v1/inbox/items`` endpoints.
 Not to be confused with ``sys_read_inbox``, which drains an agent's own
 queue of background-work results.
 
@@ -11,6 +11,9 @@ queue of background-work results.
 
 ``sys_user_inbox_list``
     List the agent's recent suggestions with the owner's responses.
+
+``sys_user_inbox_withdraw``
+    Take back an open item this session posted.
 """
 
 from __future__ import annotations
@@ -43,7 +46,8 @@ class SysUserInboxPostTool(Tool):
             "you already said here, or to ask a question you can ask in this conversation. "
             "Call sys_user_inbox_list first and skip anything the user already has. Reuse an "
             "existing item's topic when posting about the same thing. If the server reports "
-            "duplicate: true, the item already exists; do not post it again."
+            "duplicate: true, the item already exists; do not post it again. To change your "
+            "open item, withdraw it with sys_user_inbox_withdraw and post the new version."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -100,9 +104,12 @@ class SysUserInboxPostTool(Tool):
                         "actions": {
                             "type": "array",
                             "description": (
-                                "Up to three buttons. Each opens a new session prefilled "
-                                "with its prompt for the user to edit and send, e.g. a "
-                                "reply to draft or a change to make."
+                                "Up to three buttons. By default each opens a new session "
+                                "prefilled with its prompt for the user to edit and send, "
+                                "e.g. a reply to draft or a change to make. Set target to "
+                                "'source_session' to make the button reply to this session "
+                                "instead. Put the answer you recommend first: the card highlights "
+                                "the first button."
                             ),
                             "items": {
                                 "type": "object",
@@ -113,7 +120,26 @@ class SysUserInboxPostTool(Tool):
                                     },
                                     "prompt": {
                                         "type": "string",
-                                        "description": "Prompt the new session starts with.",
+                                        "description": (
+                                            "Prompt the new session starts with, or, for "
+                                            "target 'source_session', the message sent to "
+                                            "this session."
+                                        ),
+                                    },
+                                    "target": {
+                                        "type": "string",
+                                        "enum": ["source_session", "new_session"],
+                                        "description": (
+                                            "Where the prompt goes; default 'new_session'. "
+                                            "Use 'source_session' when the button answers "
+                                            "something you asked or tells this session to "
+                                            "go on. The prompt is sent as is, as the user's "
+                                            "own message to this session, with no editing, "
+                                            "and the card shows it before the click, so "
+                                            "write it as the user's reply; shell (!) and slash "
+                                            "(/) commands are refused. Use "
+                                            "'new_session' for separate work."
+                                        ),
                                     },
                                 },
                                 "required": ["label", "prompt"],
@@ -166,7 +192,8 @@ class SysUserInboxListTool(Tool):
             f"List the user's Inbox items from the last {USER_INBOX_LIST_WINDOW_DAYS} days in "
             "every status, with each item's topic and how the user responded: read, done (an "
             "action taken, or already done), or a Dismiss reason (useful, not relevant, "
-            "incorrect, not now). Use it before posting to avoid repeats and to learn what the "
+            "incorrect, not now). A withdrawn item was taken back by its posting agent. "
+            "Use it before posting to avoid repeats and to learn what the "
             "user wants."
         )
 
@@ -181,6 +208,48 @@ class SysUserInboxListTool(Tool):
                     "type": "object",
                     "properties": {},
                     "required": [],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+
+class SysUserInboxWithdrawTool(Tool):
+    """Take back an open item. Dispatched to ``POST /v1/inbox/items/{id}/withdraw``."""
+
+    @classmethod
+    def name(cls) -> str:
+        """:returns: ``"sys_user_inbox_withdraw"``."""
+        return "sys_user_inbox_withdraw"
+
+    @classmethod
+    def description(cls) -> str:
+        """:returns: Human-readable description of the tool."""
+        return (
+            "Withdraw an open Inbox item you posted when it was answered here or events "
+            "overtook it. The user will no longer see it in their Inbox. To change an item, "
+            "withdraw it and post the new version. If withdrawn is false, the item was "
+            "already closed; read its resolution to see how the user responded."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        """:returns: The OpenAI-format tool schema."""
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "item_id": {
+                            "type": "string",
+                            "description": (
+                                "The item's id, from sys_user_inbox_post or sys_user_inbox_list."
+                            ),
+                        },
+                    },
+                    "required": ["item_id"],
                     "additionalProperties": False,
                 },
             },

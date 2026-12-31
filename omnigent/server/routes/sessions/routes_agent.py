@@ -877,7 +877,7 @@ def register_agent_routes(
             if registry is not None and not params.get("_omnigent_skip_registry"):
                 import json
 
-                from omnigent.server.registry_gateway import registry_tools
+                from omnigent.server.registry_gateway import registry_tools, team_session
                 from omnigent.server.routes._sessions.helpers import _load_agent_spec_for_session
 
                 data = json.loads(bytes(response.body))
@@ -886,8 +886,10 @@ def register_agent_routes(
                 conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
                 if conv is not None and not conv.archived:
                     spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)
-                    if spec is not None and any(
-                        c.transport == "registry" for c in spec.mcp_servers
+                    if (
+                        spec is not None
+                        and any(c.transport == "registry" for c in spec.mcp_servers)
+                        and not await team_session(request, conv, ancestry)
                     ):
                         extra = await registry_tools(
                             registry,
