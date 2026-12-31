@@ -8111,6 +8111,55 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     }
   });
 
+  it.each([
+    { bound: "idle", withinMs: 3_000 },
+    { bound: "running", withinMs: 60_000 },
+  ])(
+    "shows a reply saved between the $bound bind's history read and its first stream open",
+    async ({ bound, withinMs }) => {
+      const id = "conv_first_open_gap";
+      const prompt = userMessage("resp_1", "do the plan");
+      seedSession(id, [prompt]);
+      let status = bound;
+      let itemReads = 0;
+      const sink = pushableStream();
+      let openStream!: () => void;
+      const streamOpen = new Promise<void>((resolve) => {
+        openStream = resolve;
+      });
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const path = url.split("?")[0];
+        if (path === `/v1/sessions/${id}/stream`) {
+          await streamOpen;
+          return mockResponse(null, { bodyStream: sink.stream });
+        }
+        if (path === `/v1/sessions/${id}/items`) itemReads += 1;
+        if (path === `/v1/sessions/${id}` && !init?.method) {
+          return mockResponse({ id, agent_id: "agent_xyz", status, created_at: 0 });
+        }
+        return defaultFetchHandler(input, init);
+      });
+      const bind = useChatStore.getState().switchTo(id);
+      await vi.advanceTimersByTimeAsync(50);
+      await bind;
+      seedSession(id, [prompt, assistantMessage("resp_1", "Done")]);
+      status = "idle";
+      openStream();
+      const heartbeat = sse("session.heartbeat", { type: "session.heartbeat" });
+      await vi.advanceTimersByTimeAsync(withinMs / 2);
+      sink.push(heartbeat);
+      await vi.advanceTimersByTimeAsync(withinMs / 2);
+      sink.push(heartbeat);
+      expect(useChatStore.getState().blocks).toContainEqual(
+        expect.objectContaining({ type: "text_done", fullText: "Done" }),
+      );
+      expect(useChatStore.getState().sessionStatus).toBe("idle");
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(itemReads).toBe(2);
+    },
+  );
+
   it("clears a stale 'running' via the reconnect catch-up burst, before the 60s reconcile", async () => {
     // Reproduces the mid-turn server-restart bug: the reconnect's immediate
     // reconcile reads a still-"running" snapshot (the restarted server hasn't
