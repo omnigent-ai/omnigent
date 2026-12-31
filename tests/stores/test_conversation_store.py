@@ -15597,3 +15597,401 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+def test_session_connectivity_empty_and_unknown_sql_budget(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = split_db_conversation_store
+    engines = [store._engine, store._conv_engine]
+    missing = [f"{i:032x}" for i in range(201)]
+    for bounded in (False, True):
+        with serving_features({Feature.BOUNDED_STORE_READS_P1} if bounded else set()):
+            with recorded_statements(engines=engines) as empty:
+                assert store.get_session_connectivity([]) == {}
+            assert empty == []
+
+            with recorded_statements(engines=engines) as statements:
+                assert store.get_session_connectivity(missing) == {}
+            reads = [s for s in statements if not s.startswith("PRAGMA")]
+            assert len(reads) == 2
+            assert all(s.startswith("SELECT") for s in reads)
+            assert sum("FROM omnigent_conversation_metadata" in s for s in reads) == (
+                2 if bounded else 1
+            )
+            assert sum("FROM conversation_labels" in s for s in reads) == (0 if bounded else 1)
+
+
+@pytest.mark.parametrize(
+    ("count", "missing", "metadata_chunks", "label_chunks"),
+    [
+        (1, 0, [1], [1]),
+        (99, 0, [99], [99]),
+        (100, 0, [100], [100]),
+        (101, 0, [101], [100, 1]),
+        (199, 0, [199], [100, 99]),
+        (200, 0, [200], [100, 100]),
+        (201, 0, [200, 1], [100, 100, 1]),
+        (450, 0, [200, 200, 50], [100, 100, 100, 100, 50]),
+        (100, 101, [200, 1], [100]),
+    ],
+)
+def test_session_connectivity_bounded_parity_and_query_sizes(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+    count: int,
+    missing: int,
+    metadata_chunks: list[int],
+    label_chunks: list[int],
+) -> None:
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import (
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        current_workspace_id,
+    )
+    from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY, SessionConnectivity
+
+    store = split_db_conversation_store
+    ws = current_workspace_id()
+    ids = [f"{i + 1:032x}" for i in range(count)]
+    unknown = [f"{10000 + i:032x}" for i in range(missing)]
+    expected = {
+        cid: SessionConnectivity(
+            runner_id=f"runner-{i}" if i % 3 == 0 else None,
+            host_id=f"{i + 500:032x}" if i % 3 == 1 else None,
+            runner_last_seen=1000 + i if i % 3 == 0 else None,
+            needs_workspace=i % 4 in (0, 2),
+            imported=i % 4 in (1, 2),
+        )
+        for i, cid in enumerate(ids)
+    }
+    with store._engine.begin() as conn:
+        conn.execute(
+            insert(SqlConversationMetadata),
+            [
+                {
+                    "id": cid,
+                    "runner_id": row.runner_id,
+                    "host_id": row.host_id,
+                    "workspace": "/work" if row.host_id else None,
+                    "runner_last_seen": row.runner_last_seen,
+                }
+                for cid, row in expected.items()
+            ],
+        )
+    with store._conv_engine.begin() as conn:
+        conn.execute(
+            insert(SqlConversationLabel),
+            [
+                {"conversation_id": cid, "key": key, "value": "", "updated_at": 1}
+                for cid, row in expected.items()
+                for key, present in (
+                    (FORK_SOURCE_LABEL_KEY, row.needs_workspace),
+                    (IMPORT_SOURCE_LABEL_KEY, row.imported),
+                    ("unrelated", True),
+                )
+                if present
+            ],
+        )
+
+    requested = unknown + ids[::-1]
+    with serving_features(set()) as active:
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            off = store.get_session_connectivity(requested)
+        reads = [s for s in statements if not s.startswith("PRAGMA")]
+        assert len(reads) == 2
+        assert all(s.startswith("SELECT") and "FORCE INDEX" not in s for s in reads)
+        assert "FROM omnigent_conversation_metadata" in reads[0]
+        assert "FROM conversation_labels" in reads[1]
+
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        with (
+            _capture_sql_with_params(store._engine) as meta,
+            _capture_sql_with_params(store._conv_engine) as labels,
+        ):
+            on = store.get_session_connectivity(requested)
+    assert on == off == expected
+    meta_params = [p for sql, p in meta if "FROM omnigent_conversation_metadata" in sql]
+    label_params = [p for sql, p in labels if "FROM conversation_labels" in sql]
+    assert [len(p) - 1 for p in meta_params] == metadata_chunks
+    assert [len(p) - 3 for p in label_params] == label_chunks
+    assert all(p[0] == ws for p in meta_params + label_params)
+    assert all(
+        set(p[-2:]) == {FORK_SOURCE_LABEL_KEY, IMPORT_SOURCE_LABEL_KEY} for p in label_params
+    )
+    assert [bytes(v).hex() for p in meta_params for v in p[1:]] == ids + unknown
+    assert [bytes(v).hex() for p in label_params for v in p[1:-2]] == ids
+
+
+def test_session_connectivity_uuid_aliases_and_malformed_binds(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.util.uuid import InvalidUuidError
+
+    store = split_db_conversation_store
+    ids = [f"abcdef{i:026x}" for i in range(4)]
+    for i, cid in enumerate(ids):
+        store.create_conversation(conversation_id=cid, runner_id=f"runner-{i}")
+    aliases = [
+        ids[0],
+        ids[0],
+        ids[0].upper(),
+        str(uuid.UUID(ids[0])),
+        f"conv_{ids[0]}",
+        ids[1].upper(),
+        str(uuid.UUID(ids[2])),
+        f"conv_{ids[3]}",
+        " " * 32,
+        " " * 30 + "ab",
+    ]
+    with serving_features(set()) as active:
+        off = store.get_session_connectivity(aliases)
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        with (
+            _capture_sql_with_params(store._engine) as meta,
+            _capture_sql_with_params(store._conv_engine) as labels,
+        ):
+            on = store.get_session_connectivity(aliases)
+    assert on == off
+    assert {cid: row.runner_id for cid, row in on.items()} == {
+        cid: f"runner-{i}" for i, cid in enumerate(ids)
+    }
+    # bytes.fromhex accepts whitespace, producing short binds that must stay misses.
+    [meta_params] = [p for sql, p in meta if "FROM omnigent_conversation_metadata" in sql]
+    [label_params] = [p for sql, p in labels if "FROM conversation_labels" in sql]
+    canonical = sorted(bytes.fromhex(cid) for cid in ids)
+    assert list(meta_params[1:]) == [*canonical, b"", b"\xab"]
+    assert list(label_params[1:-2]) == canonical
+
+    errors = []
+    for flags in (set(), {Feature.BOUNDED_STORE_READS_P1}):
+        with serving_features(flags), pytest.raises(StatementError) as exc:
+            store.get_session_connectivity([*aliases, "not-a-uuid"])
+        assert isinstance(exc.value.orig, InvalidUuidError)
+        errors.append(exc.value.orig.args)
+    assert errors[0] == errors[1]
+
+
+def test_session_connectivity_isolates_metadata_and_labels_by_workspace(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY, SessionConnectivity
+
+    store = conversation_store
+    ws = current_workspace_id()
+    shared = store.create_conversation(runner_id="first").id
+    store.set_labels(shared, {FORK_SOURCE_LABEL_KEY: "source"})
+    local = store.create_conversation().id
+    with workspace_scope(ws + 1):
+        other = store.create_conversation().id
+        store.create_conversation(
+            conversation_id=shared, runner_id="second", labels={IMPORT_SOURCE_LABEL_KEY: "import"}
+        )
+
+    requested = [local, shared, other]
+    plain = SessionConnectivity(runner_id=None, host_id=None, needs_workspace=False)
+    for flags in (set(), {Feature.BOUNDED_STORE_READS_P1}):
+        with serving_features(flags):
+            assert store.get_session_connectivity(requested) == {
+                local: plain,
+                shared: SessionConnectivity(runner_id="first", host_id=None, needs_workspace=True),
+            }
+            with workspace_scope(ws + 1):
+                assert store.get_session_connectivity(requested) == {
+                    other: plain,
+                    shared: SessionConnectivity(
+                        runner_id="second", host_id=None, needs_workspace=False, imported=True
+                    ),
+                }
+
+
+@pytest.mark.parametrize(("count", "chunk_count"), [(101, 3), (201, 5)])
+def test_session_connectivity_independent_transactions_in_warmed_one_connection_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    count: int,
+    chunk_count: int,
+) -> None:
+    from sqlalchemy import insert
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+
+    uri = f"sqlite:///{tmp_path / 'connectivity.db'}"
+    engine = create_small_pool_engine(uri, pool_size=1, pool_timeout=1)
+    transactions = []
+
+    def capture(conn, _cursor, sql, *_args):
+        if sql.startswith("SELECT"):
+            transactions.append(conn.get_transaction())
+
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(engine.dispose)
+        cache = cleanup.enter_context(monkeypatch.context())
+        cache.setitem(db_utils._engine_cache, uri, engine)
+        store = SqlAlchemyConversationStore(uri)
+        assert store._engine is store._conv_engine is engine
+        ids = [f"{i + 1:032x}" for i in range(count)]
+        with engine.begin() as conn:
+            conn.execute(insert(SqlConversationMetadata), [{"id": cid} for cid in ids])
+        with serving_features(set()) as active:
+            off = store.get_session_connectivity(ids)
+            assert len(off) == count
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            event.listen(engine, "before_cursor_execute", capture)
+            cleanup.callback(event.remove, engine, "before_cursor_execute", capture)
+            with shared_read_scope():
+                first = {ids[0]: off[ids[0]]}
+                assert store.get_session_connectivity(ids[:1]) == first
+                warm = transactions[-1]
+                assert warm.is_active and engine.pool.checkedout() == 1
+                transactions.clear()
+                assert store.get_session_connectivity(ids) == off
+                assert len(transactions) == len(set(transactions)) == chunk_count
+                # Only the single metadata chunk at 101 can reuse the warm transaction.
+                assert (transactions[0] is warm) == (count == 101)
+                assert not warm.is_active
+                assert all(not txn.is_active for txn in transactions)
+                assert engine.pool.checkedout() == 0
+                assert store.get_session_connectivity(ids[:1]) == first
+                assert transactions[-1].is_active
+            assert engine.pool.checkedout() == 0
+
+
+def test_session_connectivity_d1_bind_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine, insert
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import (
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        current_workspace_id,
+    )
+    from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY
+
+    uri = "cloudflare_d1://acct:token@db"
+    base = "http://d1.test/db"
+    reads = []
+
+    # Serve D1's /raw endpoint locally so we can count the binds after dialect conversion.
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        if sql.lstrip().upper().startswith("SELECT"):
+            reads.append((sql, params))
+        cursor = backing.execute(sql, params)
+        columns = [col[0] for col in cursor.description or ()]
+        results = {"columns": columns, "rows": cursor.fetchall()}
+        return httpx.Response(
+            200,
+            json={"success": True, "result": [{"success": True, "results": results, "meta": {}}]},
+        )
+
+    with contextlib.ExitStack() as cleanup:
+        backing = cleanup.enter_context(
+            contextlib.closing(sqlite3.connect(":memory:", isolation_level=None))
+        )
+        router = cleanup.enter_context(respx.mock())
+        router.post(f"{base}/raw").mock(side_effect=handle)
+        patcher = cleanup.enter_context(monkeypatch.context())
+        patcher.setenv("CF_D1_BASE_URL", base)
+        engine = create_engine(uri)
+        cleanup.callback(engine.dispose)
+        assert isinstance(engine.dialect, CloudflareD1Dialect)
+        patcher.setitem(db_utils._engine_cache, uri, engine)
+        store = SqlAlchemyConversationStore(uri)
+        ids = [f"{i + 1:032x}" for i in range(105)]
+        with engine.begin() as conn:
+            SqlConversationMetadata.__table__.create(conn)
+            SqlConversationLabel.__table__.create(conn)
+            conn.execute(
+                insert(SqlConversationMetadata),
+                [{"id": cid, "runner_id": f"r-{i}"} for i, cid in enumerate(ids)],
+            )
+            conn.execute(
+                insert(SqlConversationLabel),
+                [
+                    {
+                        "conversation_id": cid,
+                        "key": IMPORT_SOURCE_LABEL_KEY if i % 2 else FORK_SOURCE_LABEL_KEY,
+                        "value": "source",
+                        "updated_at": 1,
+                    }
+                    for i, cid in enumerate(ids)
+                ],
+            )
+
+        with serving_features(set()) as active:
+            off = store.get_session_connectivity(ids)
+            reads.clear()
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            on = store.get_session_connectivity(ids)
+
+    assert on == off
+    assert set(on) == set(ids)
+    for i, cid in enumerate(ids):
+        assert on[cid].runner_id == f"r-{i}"
+        assert on[cid].needs_workspace == (i % 2 == 0)
+        assert on[cid].imported == (i % 2 == 1)
+    assert len(reads) == 4
+    assert all(len(p) <= 100 and p[0] == current_workspace_id() for _, p in reads)
+    metadata = [p for sql, p in reads if "FROM omnigent_conversation_metadata" in sql]
+    labels = [p for sql, p in reads if "FROM conversation_labels" in sql]
+    assert [len(p) - 1 for p in metadata] == [99, 6]
+    assert [len(p) - 3 for p in labels] == [97, 8]
+    assert all(set(p[-2:]) == {FORK_SOURCE_LABEL_KEY, IMPORT_SOURCE_LABEL_KEY} for p in labels)
+
+
+def test_session_connectivity_mysql_hints_and_sqlite_plans(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlConversationMetadata
+
+    store = split_db_conversation_store
+    # Fill both IN lists to their limits while keeping one statement per table.
+    ids = [f"{i + 1:032x}" for i in range(200)]
+    with store._engine.begin() as conn:
+        conn.execute(insert(SqlConversationMetadata), [{"id": cid} for cid in ids[:100]])
+    queries = []
+
+    def capture(conn, _cursor, sql, params, context, _many):
+        if sql.startswith("SELECT"):
+            compiled = context.compiled.statement.compile(dialect=mysql.dialect())
+            queries.append((conn.engine, sql, params, str(compiled)))
+
+    with contextlib.ExitStack() as cleanup, serving_features(set()) as active:
+        for engine in (store._engine, store._conv_engine):
+            event.listen(engine, "before_cursor_execute", capture)
+            cleanup.callback(event.remove, engine, "before_cursor_execute", capture)
+        off = store.get_session_connectivity(ids)
+        assert len(queries) == 2
+        assert all("FORCE INDEX" not in compiled for _, _, _, compiled in queries)
+        queries.clear()
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        assert store.get_session_connectivity(ids) == off
+
+    assert len(queries) == 2
+    lookups = [
+        ("omnigent_conversation_metadata", "workspace_id=? AND id=?"),
+        ("conversation_labels", "workspace_id=? AND conversation_id=? AND key=?"),
+    ]
+    for (engine, sql, params, compiled), (table, predicates) in zip(queries, lookups, strict=True):
+        assert f"FROM {table} FORCE INDEX (PRIMARY)" in compiled
+        assert "FORCE INDEX" not in sql
+        with engine.connect() as conn:
+            plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()
+        assert any(
+            f"SEARCH {table} USING INDEX" in row[3] and predicates in row[3] for row in plan
+        ), plan
