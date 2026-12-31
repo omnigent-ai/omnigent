@@ -21,8 +21,14 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
 from omnigent.factory.module import gate
+from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import TicketActivityChange, collect_ticket_writes
-from omnigent.factory.ticket_card_status import enrich_ticket_page, name_linked_sessions
+from omnigent.factory.stages import project_stages
+from omnigent.factory.ticket_card_status import (
+    derived_ticket_phase,
+    enrich_ticket_page,
+    name_linked_sessions,
+)
 from omnigent.factory.ticket_outputs import OUTPUT_URL_MAX_CHARS, OUTPUTS_MAX
 from omnigent.factory.ticket_store import (
     DELETE_BATCH,
@@ -187,6 +193,15 @@ class TicketEdit(BaseModel):
     )
     audience: Audience | None = Field(default=None, description=_AUDIENCE)
     final: StrictBool = Field(default=False, description=_FINAL)
+    verification_evidence: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=tickets.VERIFICATION_EVIDENCE_MAX_CHARS,
+        description="Evidence checked before completing this ticket.",
+    )
+    allow_open_asks: StrictBool = Field(
+        default=False, description="Allow completion with an open needs-human ask."
+    )
     outputs: list[Output] = Field(
         default_factory=list, max_length=OUTPUTS_MAX, description=_OUTPUTS
     )
@@ -796,7 +811,16 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
                 for url in provider_urls:
                     by_url[url] = {"url": url, "availability": "unavailable", "reason": reason}
         statuses = [by_url[url] for url in urls if url in by_url]
-        return {"object": "list", "data": statuses}
+        ticket = await run(request, caller, tickets.get_ticket, ticket_id)
+        settings = await asyncio.to_thread(factory_settings, caller.project.config)
+        stage = project_stages(settings).get(ticket["stage_id"])
+        phase = derived_ticket_phase(stage.is_complete if stage is not None else False, statuses)
+        return {
+            "object": "list",
+            "data": statuses,
+            "phase": phase,
+            "needs_verification": phase == "verifying",
+        }
 
     @router.get(ticket_path + "/sessions")
     async def list_sessions(

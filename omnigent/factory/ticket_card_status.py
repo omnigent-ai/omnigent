@@ -38,6 +38,26 @@ _logger = logging.getLogger(__name__)
 CARD_CANDIDATES_MAX = 200
 
 
+def derived_ticket_phase(
+    stage_is_complete: bool, pr_statuses: Sequence[Mapping[str, Any]]
+) -> str | None:
+    """Derive a phase from the stage and observed pull request states."""
+    if stage_is_complete:
+        return "complete"
+    known = [
+        status for status in pr_statuses if status.get("state") in {"OPEN", "MERGED", "CLOSED"}
+    ]
+    if not known:
+        return None
+    opened = [status for status in known if status.get("state") == "OPEN"]
+    if not opened:
+        return "verifying"
+    ready = [status for status in opened if status.get("is_draft") is False]
+    if any(status.get("merge_state_status") == "CLEAN" for status in ready):
+        return "landing"
+    return "review" if ready else "building"
+
+
 def _readable(
     access: FactoryAccess, user_id: str | None, sessions: Sequence[Conversation]
 ) -> set[str]:

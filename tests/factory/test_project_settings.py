@@ -824,6 +824,7 @@ def test_manager_settings_need_manage_from_anyone_but_the_owner(
         REVIEWER_CHOICE_OPEN_SETTING: LEVEL_MANAGE,
         "retired_roles": LEVEL_MANAGE,
         MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
+        "require_verification_to_close": LEVEL_MANAGE,
     }
     # No key needs more than MANAGE, so the owner's rights are only the owner-only keys.
     assert set(NON_OWNER_SETTINGS.values()) <= set(GRANTABLE_LEVELS)
@@ -841,6 +842,7 @@ def test_manager_settings_need_manage_from_anyone_but_the_owner(
             }
         },
         {MAX_CONCURRENT_HELPERS_SETTING: 4},
+        {"require_verification_to_close": True},
         {REVIEWER_CHOICE_OPEN_SETTING: None},
     ):
         if allowed:
@@ -1306,3 +1308,29 @@ def test_a_same_workspace_read_of_opened_settings_makes_no_key_call(
     finally:
         set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
         clear_opened_settings_cache()
+
+
+def test_verification_setting_validation_and_forward_compatibility(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    """An older setting edit preserves unknown keys and refuses non-boolean values."""
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    with settings._session("simulate_newer_setting") as session:
+        row = session.get(SqlProject, (current_workspace_id(), project_id))
+        assert row is not None
+        row.config = encode_config({"factory": {"enabled": True, "future_setting": "kept"}})
+    for value in (0, 1, "true", [], {}):
+        with pytest.raises(OmnigentError) as error:
+            settings.update(
+                project_id, actor_user_id=OWNER, changes={"require_verification_to_close": value}
+            )
+        assert error.value.code == ErrorCode.INVALID_INPUT
+    settings.update(
+        project_id, actor_user_id=OWNER, changes={"require_verification_to_close": True}
+    )
+    stored = projects.get(project_id, user_id=OWNER)
+    assert stored is not None
+    assert factory_settings(stored.config)["future_setting"] == "kept"
+    assert factory_settings(stored.config)["require_verification_to_close"] is True

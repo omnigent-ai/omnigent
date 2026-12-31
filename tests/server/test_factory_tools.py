@@ -3357,3 +3357,36 @@ async def test_priority_tools_round_trip_and_order(
     assert page["next_cursor"] is None
     failed, error = await _call(client, agent, "ticket_list", after=cursor)
     assert failed and "cursor" in error, error
+
+
+async def test_ticket_update_verification_gate_through_mcp(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """The tool carries evidence and the ask override through the write boundary."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    response = await client.patch(
+        f"/v1/projects/{project_id}/factory/settings",
+        headers=HEADERS,
+        json={"require_verification_to_close": True},
+    )
+    assert response.status_code == 200, response.text
+    agent = _agent_in(db_uri, project_id)
+    failed, ticket = await _call(client, agent, "ticket_create", title="Verify work")
+    assert not failed, ticket
+    failed, message = await _call(
+        client, agent, "ticket_update", ticket_id=ticket["id"], stage_id="done"
+    )
+    assert failed and "verification_evidence" in message
+    failed, result = await _call(
+        client,
+        agent,
+        "ticket_update",
+        ticket_id=ticket["id"],
+        stage_id="done",
+        verification_evidence="Tests passed",
+        allow_open_asks=True,
+    )
+    assert not failed and result["stage_id"] == "done", result

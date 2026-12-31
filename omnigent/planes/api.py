@@ -471,6 +471,8 @@ class TicketUpdateRequest(TicketWriteRequest):
     ask_options: list[str] | None = None
     audience: str | None = None
     final: bool = False
+    verification_evidence: str | None = None
+    allow_open_asks: bool = False
     outputs: list[dict[str, JsonValue]] = Field(default_factory=list)
 
 
