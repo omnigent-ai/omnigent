@@ -7467,7 +7467,9 @@ def _session_usage_projection(snap: _JsonObject) -> _JsonObject | None:
     Project a usage-inclusive session snapshot into ``sys_session_get_info``'s ``usage``.
 
     Token totals sum the per-model buckets the server reports; a bucket no
-    model recorded stays ``None`` rather than reading as zero.
+    model recorded stays ``None`` rather than reading as zero. ``cost_partial``
+    is emitted only for a visible numeric total with known unpriced model
+    tokens; its absence does not establish completeness.
 
     :param snap: ``GET /v1/sessions/{id}?include_usage=true`` body, e.g.
         ``{"total_cost_usd": 0.42, "usage_by_model": {"m": {"input_tokens": 12}}}``.
@@ -7490,7 +7492,7 @@ def _session_usage_projection(snap: _JsonObject) -> _JsonObject | None:
         ]
         token_totals[field] = sum(recorded) if recorded else None
     cost = snap.get("total_cost_usd")
-    return {
+    result: _JsonObject = {
         # Null means unpriced or hidden by the operator, never a priced $0.
         "total_cost_usd": (
             float(cost) if isinstance(cost, int | float) and not isinstance(cost, bool) else None
@@ -7499,6 +7501,23 @@ def _session_usage_projection(snap: _JsonObject) -> _JsonObject | None:
         **token_totals,
         "by_model": by_model,
     }
+
+    if (
+        result["total_cost_usd"] is not None
+        and not result["cost_hidden"]
+        and any(
+            usage.get("total_cost_usd") is None
+            and any(
+                isinstance(count := usage.get(field), int)
+                and not isinstance(count, bool)
+                and count > 0
+                for field in _SESSION_USAGE_TOKEN_FIELDS
+            )
+            for usage in by_model.values()
+        )
+    ):
+        result["cost_partial"] = True
+    return result
 
 
 def _session_turn_state(
