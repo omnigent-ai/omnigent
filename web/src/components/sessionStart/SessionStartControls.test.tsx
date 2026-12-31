@@ -7,6 +7,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useHostFilesystem } from "@/hooks/useHostFilesystem";
 import { type Host, useHostModelOptions, useHosts } from "@/hooks/useHosts";
+import type * as HostsModule from "@/hooks/useHosts";
 import { useSandboxModelOptions } from "@/hooks/useSandboxModelOptions";
 import type * as SandboxModelOptionsModule from "@/hooks/useSandboxModelOptions";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -23,7 +24,11 @@ import {
 } from "./SessionStartControls";
 import { useSessionStart } from "./SessionStartFields";
 
-vi.mock("@/hooks/useHosts", () => ({ useHosts: vi.fn(), useHostModelOptions: vi.fn() }));
+vi.mock("@/hooks/useHosts", async (original) => ({
+  isHostModelCheckPending: (await original<typeof HostsModule>()).isHostModelCheckPending,
+  useHosts: vi.fn(),
+  useHostModelOptions: vi.fn(),
+}));
 vi.mock("@/hooks/useAvailableAgents", () => ({
   useAvailableAgents: vi.fn(),
   // The agent menu warms each row's details as it opens.

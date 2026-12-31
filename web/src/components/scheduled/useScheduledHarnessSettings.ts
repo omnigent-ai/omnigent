@@ -4,7 +4,7 @@ import {
   readModelCatalogCache,
   writeModelCatalogCache,
 } from "@/lib/modelCatalogCache";
-import { useHostModelOptions, type Host } from "@/hooks/useHosts";
+import { isHostModelCheckPending, useHostModelOptions, type Host } from "@/hooks/useHosts";
 import { useSandboxModelOptions, previewIsUnsupported } from "@/hooks/useSandboxModelOptions";
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -131,7 +131,9 @@ export function useScheduledHarnessSettings(
           approvalSkippingAccepted || !APPROVAL_SKIPPING_PERMISSION_MODES.has(option.value),
       )
     : [];
-  const loading = sandbox ? sandboxModels.isLoading : hostModels.isLoading;
+  const loading = sandbox
+    ? sandboxModels.isLoading
+    : hostModels.isLoading || isHostModelCheckPending(hostModels.error);
   const error = sandbox
     ? (sandboxModels.error ??
       (sandboxData?.status === "unavailable" ? sandboxData.error || "Models unavailable" : null))

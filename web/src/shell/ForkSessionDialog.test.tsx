@@ -34,6 +34,7 @@ import {
 import { useSessionAgent } from "@/hooks/useAgents";
 import { useSession } from "@/hooks/useSession";
 import { useHosts, useHostModelOptions, type Host } from "@/hooks/useHosts";
+import type * as HostsModule from "@/hooks/useHosts";
 import { useDirectorySessions } from "@/hooks/useDirectorySessions";
 import { useRunnerHealthRegistration } from "@/hooks/RunnerHealthProvider";
 import {
@@ -77,7 +78,11 @@ vi.mock("@/hooks/useSession", async (importOriginal) => ({
     .sessionQueryOptions,
   useSession: vi.fn(),
 }));
-vi.mock("@/hooks/useHosts", () => ({ useHosts: vi.fn(), useHostModelOptions: vi.fn() }));
+vi.mock("@/hooks/useHosts", async (original) => ({
+  isHostModelCheckPending: (await original<typeof HostsModule>()).isHostModelCheckPending,
+  useHosts: vi.fn(),
+  useHostModelOptions: vi.fn(),
+}));
 vi.mock("@/hooks/useDirectorySessions", () => ({ useDirectorySessions: vi.fn() }));
 vi.mock("@/hooks/RunnerHealthProvider", () => ({ useRunnerHealthRegistration: vi.fn() }));
 vi.mock("@/hooks/useHostFilesystem", () => ({
