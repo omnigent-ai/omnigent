@@ -3749,6 +3749,7 @@ def create_app(
                     batch_size=dispatch_config.batch_size,
                     max_startups=dispatch_config.max_startups,
                     recovery_seconds=dispatch_config.recovery_seconds,
+                    ci_babysit_enabled=app_inst.state.ci_babysit_enabled,
                     failure_backoff=lambda: app_inst.state.feature_flags.enabled(
                         Feature.AUTOMATION_FAILURE_BACKOFF
                     ),
@@ -4389,6 +4390,11 @@ def create_app(
         and automations_v2_enabled
         and scheduled_task_store is not None
         and resolved_feature_flags.enabled(Feature.SESSION_TIMERS)
+    )
+    app.state.ci_babysit_enabled = lambda: (
+        app.state.session_timers_enabled
+        and (scheduled_task_dispatch is None or scheduled_task_dispatch.on_fire is None)
+        and app.state.feature_flags.enabled(Feature.CI_BABYSIT)
     )
     # Separate from dispatch: schedulers accept one-time rules from this release on,
     # and creating them waits until every scheduler on the database does.
@@ -5732,6 +5738,8 @@ def create_app(
         # Resolve the gate per request with the same resolver used by route enforcement.
         current_harness_install_enabled = harness_install_enabled(app.state.harness_install)
         frontend_features = app.state.feature_flags.frontend_dict()
+        if frontend_features.get(Feature.CI_BABYSIT.value):
+            frontend_features[Feature.CI_BABYSIT.value] = app.state.ci_babysit_enabled()
         frontend_features[Feature.HARNESS_INSTALL.value] = current_harness_install_enabled
         owner_gate = app.state.sidebar_owner_filter_all_default
         if owner_gate is not None:
@@ -6057,6 +6065,7 @@ def create_app(
             register_initial_file_upload=lambda handler: setattr(
                 app.state, "initial_file_upload", handler
             ),
+            register_ci_reader=lambda handler: setattr(app.state, "read_ci_pull_request", handler),
             register_runner_ingest=lambda handler: setattr(
                 app.state, "runner_event_ingest", handler
             ),

@@ -1044,6 +1044,23 @@ whether new loops are enabled. Cancellation remains available when creation is o
   timer rows before the feature is turned on; turning it off stops new timers, while
   existing ones keep firing and can still be cancelled.
 
+### CI babysitting
+
+With `ci_babysit` and `session_timers` enabled on the built-in database scheduler,
+the session owner can start or stop a watch on each linked GitHub PR they authored.
+Each watch is a repeating timer with a `pull_request_ci` trigger. Schedulers that
+skip event triggers skip this timer too. A server with the feature off skips its
+occurrences without reading GitHub or waking the session.
+
+The first scheduler pass checks for existing failures. Further checks run every
+two minutes through the session's runner or connected host, even with the tab closed.
+Drafts wait. An unreachable host can catch up when it reconnects. Closing, merging
+or unlinking the PR retires the watch on its next check.
+
+Only new failing runs on the current head wake an idle session, subject to its
+input policies. A watch allows six wakes in a rolling hour and pauses after 30.
+Stopping a watch does not interrupt a turn already in progress.
+
 ## Custom callbacks
 
 A deployment can replace parts of the scheduler by passing

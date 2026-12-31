@@ -141,6 +141,7 @@ def _build_app(
     queue: bool = False,
     timers: bool = False,
     loops: bool = False,
+    ci_babysit: bool = False,
     local_single_user: bool = False,
     projects: bool = True,
     automations: bool | Callable[[], bool] | None = None,
@@ -187,6 +188,7 @@ def _build_app(
                     + (",automation_overlap_queue" if queue else "")
                     + (",session_timers" if timers else "")
                     + (",session_loops" if loops else "")
+                    + (",ci_babysit" if ci_babysit else "")
                     + (",workflows" if workflows else ",-workflows")
                     + (",automation_policies" if policies else "")
                 )
@@ -195,7 +197,7 @@ def _build_app(
         server_config={"scheduled_task_scheduler": {"startup_retry_seconds": 0.01}},
         scheduled_task_dispatch=(
             ScheduledTaskDispatchHooks(AsyncMock(), AsyncMock(return_value=None))
-            if persistent
+            if persistent and not ci_babysit
             else None
         ),
     )
@@ -13391,6 +13393,45 @@ async def test_turning_timers_off_stops_new_ones_but_still_cancels_existing_ones
     tasks = SqlAlchemyScheduledTaskStore(db_uri)
     assert tasks.list_due_tasks(int(time.time()) + 3600) == []
     assert [task.id for task in tasks.list(kinds=("timer",))] == []
+
+
+async def test_ci_babysit_requires_the_owner_and_their_own_pr(
+    runtime_init: None, db_uri: str, tmp_path: Path, mock_llm: ControllableMockClient
+) -> None:
+    app = _build_app(db_uri, tmp_path, persistent=True, timers=True, ci_babysit=True)
+    _make_user(db_uri)
+    _make_user(db_uri, "bob@example.com")
+    session_id = _owned_session(db_uri)
+    SqlAlchemyPermissionStore(db_uri).grant("bob@example.com", session_id, LEVEL_EDIT)
+    path = f"/v1/sessions/{session_id}/pull-requests/ci-babysit"
+    body = {"url": "https://github.com/example/app/pull/42", "enabled": True}
+    # This route test doesn't start a host. The selected account is not the PR's author.
+    read = AsyncMock(
+        return_value={
+            "selected_account": "alice",
+            "pr": {
+                "url": body["url"],
+                "author": "bob",
+                "state": "OPEN",
+            },
+        }
+    )
+    app.state.read_ci_pull_request = read
+    async with _serve(app, mock_llm, tmp_path) as client:
+        info = await client.get("/v1/info", headers=_headers())
+        assert info.json()["features"]["ci_babysit"] is True
+        editor = await client.put(path, json=body, headers=_headers("bob@example.com"))
+        assert editor.status_code == 403
+        read.assert_not_awaited()
+        wrong_account = await client.put(path, json=body, headers=_headers())
+        assert wrong_account.status_code == 403
+        assert "GitHub account" in wrong_account.text
+        assert not SqlAlchemyScheduledTaskStore(db_uri).list(kinds=("timer",))
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "session_timers"})
+        info = await client.get("/v1/info", headers=_headers())
+        assert info.json()["features"]["ci_babysit"] is False
+        assert (await client.put(path, json=body, headers=_headers())).status_code == 404
+        read.assert_awaited_once()
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)

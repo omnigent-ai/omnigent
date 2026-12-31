@@ -18,7 +18,7 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import current_session_id_scope, debug_event, log_attributes_scope
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.server.proactive_agent import is_proactive_task
-from omnigent.server.scheduled import session_triggers
+from omnigent.server.scheduled import ci_babysit, session_triggers
 from omnigent.server.scheduled.config import DEFAULT_SCHEDULER_CONFIG, ScheduledTaskSchedulerConfig
 from omnigent.server.scheduled.rrule import RRuleSearchError, RRuleValidationError, validate_rrule
 from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
@@ -681,6 +681,7 @@ class PersistentTaskScheduler:
         poll_interval: PollInterval | None = None,
         fire_stagger: FireStagger | None = None,
         trigger_poll_policy: Callable[[], Callable[[ScheduledTask], int]] | None = None,
+        ci_babysit_enabled: Callable[[], bool] | None = None,
         busy_until: BusyUntil | None = None,
         session_busy: SessionBusy | None = None,
         session_awaits_answer: SessionAwaitsAnswer | None = None,
@@ -709,6 +710,7 @@ class PersistentTaskScheduler:
             TRIGGER_POLL_SECONDS
         )
         self._trigger_poll_policy = trigger_poll_policy
+        self._ci_babysit_enabled = ci_babysit_enabled
         self._store = store
         self._on_fire = on_fire
         self._on_expired = on_expired
@@ -1685,16 +1687,22 @@ class PersistentTaskScheduler:
                     if self._stopped:
                         return
                     if task.trigger_config is not None and next_run is not None:
-                        # An event-triggered task's rule is for servers that can't read its
-                        # trigger; this one runs it on events only.
+                        # Older schedulers skip a CI watch as an event trigger. Only an
+                        # executor that checks CI before sending may claim its timer.
                         with workspace_scope(task.workspace_id):
-                            await asyncio.to_thread(
-                                self._store.skip_scheduled_occurrence,
-                                task,
-                                now=now,
-                                next_run_at=next_run,
+                            poll_ci = (
+                                ci_babysit.is_watch(task)
+                                and self._ci_babysit_enabled is not None
+                                and await asyncio.to_thread(self._ci_babysit_enabled)
                             )
-                        continue
+                            if not poll_ci:
+                                await asyncio.to_thread(
+                                    self._store.skip_scheduled_occurrence,
+                                    task,
+                                    now=now,
+                                    next_run_at=next_run,
+                                )
+                                continue
                     ready_at = self._stagger_ready_at(
                         task, next_run=next_run, stagger_seconds=stagger_seconds
                     )

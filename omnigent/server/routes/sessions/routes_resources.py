@@ -700,6 +700,7 @@ def register_resources_routes(
     permission_store: PermissionStore | None = None,
     host_registry: HostRegistry | None = None,
     register_initial_file_upload: Callable[..., None] | None = None,
+    register_ci_reader: Callable[..., None] | None = None,
     pull_request_refresher: server_prs.PullRequestRefresher | None = None,
     read_only_code_hosts: Sequence[str] = (),
 ) -> None:
@@ -707,6 +708,7 @@ def register_resources_routes(
 
     :param read_only_code_hosts: Host patterns whose pull requests are served read-only,
         from the server config's ``read_only_code_hosts``.
+    :param register_ci_reader: Receives a reader that checks the PR is still linked.
     """
     pull_request_store = server_prs.open_store(conversation_store)
     read_only_patterns = parse_patterns(list(read_only_code_hosts))
@@ -4625,7 +4627,9 @@ def register_resources_routes(
 
         :raises HTTPException: 400 when the request names a PR the session doesn't link.
         """
-        vouched = await _vouched_github_params(session_id, params)
+        return _stamp_github_params(await _vouched_github_params(session_id, params))
+
+    def _stamp_github_params(vouched: dict[str, Any]) -> dict[str, Any]:
         stamps = {
             Feature.GITHUB_READ_BUDGET.value: github_read_budget_stamp(),
             Feature.GITHUB_ETAG_READS.value: github_etag_reads_stamp(),
@@ -4865,6 +4869,37 @@ def register_resources_routes(
 
     if pull_request_refresher is not None and pull_request_store is not None:
         pull_request_refresher.bind(_refresh_session_pull_requests)
+
+    async def _read_ci_pull_request(
+        conv: Conversation, url: str, owner: str | None
+    ) -> dict[str, Any] | None:
+        """Read through the session's machine only while its owner can act on this link."""
+        if pull_request_store is None or refuses_change(url, read_only_patterns):
+            return None
+        if not await asyncio.to_thread(
+            _is_session_owner,
+            owner,
+            conv,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        ):
+            return None
+        stored = await asyncio.to_thread(pull_request_store.read, conv.id)
+        link = stored.get(url) if stored is not None else None
+        if link is None or link.provider != "github":
+            return None
+        params = _stamp_github_params({"pr_url": url, "server_tracked": True})
+        return await _fs_get_with_host_fallback(
+            conv.id,
+            conv,
+            op="github_info",
+            host_params=params,
+            runner_params=params,
+            runner_path=f"/v1/sessions/{conv.id}/resources/github",
+        )
+
+    if register_ci_reader is not None:
+        register_ci_reader(_read_ci_pull_request)
 
     @router.get("/sessions/{session_id}/pull-requests", response_model=SessionPullRequestList)
     async def list_session_pull_requests(

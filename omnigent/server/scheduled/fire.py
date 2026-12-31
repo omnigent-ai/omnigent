@@ -148,7 +148,7 @@ from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _session_status_from_cache,
 )
-from omnigent.server.scheduled import session_triggers
+from omnigent.server.scheduled import ci_babysit, session_triggers
 from omnigent.server.scheduled.dispatch_scheduler import (
     TRIGGER_POLL_SECONDS,
     FireIdentity,
@@ -706,12 +706,19 @@ def _task_event(task: ScheduledTask) -> SessionEventInput:
                 "content": [{"type": "input_text", "text": task.prompt}],
             },
         )
+    # A retry after losing the delivery acknowledgement must identify the same CI wake.
+    identity = _scheduled_input_identity()
+    if ci_babysit.is_watch(task):
+        watch = ci_babysit.Watch.model_validate(task.trigger_config)
+        identity = {
+            "stable_id": uuid.uuid5(uuid.NAMESPACE_URL, f"{task.id}:{watch.head}:{watch.seen}").hex
+        }
     # Hidden from transcripts, but still a user message, so it starts or steers a turn.
     return SessionEventInput(
         type="message",
         data={
             "role": "user",
-            **_scheduled_input_identity(),
+            **identity,
             "is_meta": True,
             "content": [{"type": "input_text", "text": task.prompt}],
         },
@@ -5315,9 +5322,18 @@ async def _fire_timer(
             )
             await recorder.hand_back_timer_firing(route, due_at=due_at)
             return
+    saved = task
     try:
+        if ci_babysit.is_watch(task):
+            wake = await ci_babysit.prepare_wake(deps, task, conv, int(now()))
+            if wake is None or await build_session_busy(deps)(task):
+                await recorder.finish("skipped", conversation_id=conv.id)
+                return
+            task = wake
         await dispatch(conv, task)
     except TimerWakeRefused as refused:
+        if ci_babysit.is_watch(task):
+            await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
         _logger.info("scheduled fire: a policy refused timer %s's wake: %s", task.id, refused)
         await recorder.finish(
             "skipped",
@@ -5373,6 +5389,17 @@ async def _fire_timer(
             error_code="launch_failed",
         )
         return
+    # A timer's next firing waits for this one to finish. Only consume a failure
+    # once the session took the message, so an offline runner can catch up.
+    if ci_babysit.is_watch(task):
+        watch = ci_babysit.Watch.model_validate(task.trigger_config)
+        await asyncio.to_thread(
+            deps.scheduled_task_store.update,
+            task.id,
+            expected_schedule=saved,
+            trigger_config=task.trigger_config,
+            state="paused" if len(watch.wakes) >= ci_babysit.MAX_WAKES else None,
+        )
     failures_key = TIMER_WAKE_FAILURE_LABEL_PREFIX + task.id
     # Cleared with the feature off too, so turning it on never resumes an old count.
     if failures_key in conv.labels:
