@@ -93,10 +93,11 @@ async def test_post_forwards_the_body_with_the_source_session() -> None:
 @pytest.mark.asyncio
 async def test_ask_posts_a_decision_and_says_how_a_repeated_one_stands() -> None:
     answered = {"status": "done", "resolution": "answered", "feedback_text": "Q: Ship?\nA: Yes"}
+    repeated = {"id": "i1", "title": "Ship it", **answered, "resolved_at": 1_798_000_000}
     client = _RecordingClient(
         _Resp({"item": {"id": "i1"}, "duplicate": False}),
-        _Resp({"item": {"id": "i1", "title": "Ship it", **answered}, "duplicate": True}),
-        _Resp({"item": {"id": "i2"}, "duplicate": False}),
+        _Resp({"item": repeated, "duplicate": True}),
+        *(_Resp({"item": {"id": "i2"}, "duplicate": False}) for _ in range(3)),
     )
     question = {
         "question": "Ship?",
@@ -104,22 +105,31 @@ async def test_ask_posts_a_decision_and_says_how_a_repeated_one_stands() -> None
         "options": [{"label": "Yes"}, {"label": "No"}],
     }
 
-    async def ask(question: dict[str, Any]) -> dict[str, Any]:
-        arguments = {"title": "Ship it", "context_md": "Tests pass.", "questions": [question]}
+    async def ask(
+        question: dict[str, Any], context: str = "Tests pass.", session: str = "conv_source"
+    ) -> dict[str, Any]:
+        arguments = {"title": "Ship it", "context_md": context, "questions": [question]}
         return json.loads(
             await execute_tool(
                 tool_name="sys_user_inbox_ask",
                 arguments=json.dumps(arguments),
                 server_client=client,
-                conversation_id="conv_source",
+                conversation_id=session,
             )
         )
 
     first = await ask(question)
     assert (first["item_id"], first["duplicate"]) == ("i1", False)
     assert "arrives here as a new message" in first["detail"]
-    assert await ask(question) == {"item_id": "i1", "duplicate": True, **answered}
+    assert await ask(question) == {
+        "item_id": "i1",
+        "duplicate": True,
+        **answered,
+        "resolved_at": "2026-12-23T04:26:40+00:00",
+    }
     await ask({**question, "question": "Ship on Friday?"})
+    await ask(question, context="Another release.")
+    await ask(question, session="conv_other")
 
     posts = [call["json"] for call in client.calls]
     assert {key: value for key, value in posts[0].items() if key != "topic"} == {
@@ -129,8 +139,11 @@ async def test_ask_posts_a_decision_and_says_how_a_repeated_one_stands() -> None
         "links": [],
         "media": [{"type": "questions", "questions": [question]}],
     }
-    # Only the same questions count as a repeat.
-    assert posts[0]["topic"] == posts[1]["topic"] != posts[2]["topic"]
+    # Only the same call from the same session is a repeat: the answer to any other question
+    # must never pass for the answer to this one.
+    first_topic, repeat, *others = [post["topic"] for post in posts]
+    assert first_topic == repeat
+    assert len({first_topic, *others}) == 4
     assert client.calls[0]["headers"] == {ORCHESTRATION_SOURCE_HEADER: "conv_source"}
 
 
