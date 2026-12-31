@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import threading
 import uuid
@@ -237,11 +238,16 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
 
 
 async def _project_with_identity(
-    client: httpx.AsyncClient, db_uri: str, *, factory_on: bool, owner: str | None = ALICE
+    client: httpx.AsyncClient,
+    db_uri: str,
+    *,
+    factory_on: bool,
+    owner: str | None = ALICE,
+    name: str = "Board",
 ) -> tuple[str, str]:
     response = await client.post(
         "/v1/projects",
-        json={"name": "Board", "config": {"agent_id": PROJECT_AGENT_ID, "workspace": "/work/p"}},
+        json={"name": name, "config": {"agent_id": PROJECT_AGENT_ID, "workspace": "/work/p"}},
         headers=HEADERS if owner is None else {"X-Forwarded-Email": owner},
     )
     assert response.status_code == 200, response.text
@@ -6195,7 +6201,6 @@ OWNER_LABEL_SPELLING_EDITS: list[dict[str, Any]] = [
 ]
 
 
-@pytest.mark.parametrize("path", ["multipart", "json"])
 @pytest.mark.parametrize(
     ("harness", "settings", "expected_args", "keeps_approval", "request_options", "role_refused"),
     [
@@ -6542,14 +6547,53 @@ OWNER_LABEL_SPELLING_EDITS: list[dict[str, Any]] = [
         ),
     ],
 )
-@pytest.mark.parametrize(
-    "actor", ["agent", "agent-child", "role", "person", "project-off", "flag-off", "outside"]
-)
 async def test_factory_session_create_preserves_approval(
     client_for: Any,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    subtests: Any,
+    harness: str,
+    settings: str,
+    expected_args: list[str] | dict[tuple[str, bool], list[str]] | None,
+    keeps_approval: bool,
+    request_options: dict[str, Any],
+    role_refused: bool,
+) -> None:
+    """Both create formats preserve Factory approval across specs, origins and filing."""
+    agent_id = uuid.uuid4().hex
+    executor = f"harness: {harness}\n    {settings}"
+    monkeypatch.setitem(AGENT_SPECS, agent_id, ("approval-worker", executor))
+    # Building an app is most of a case's time, so cases with the same flags share one.
+    for features, actors in (
+        ("factory", ("agent", "agent-child", "role", "person", "project-off", "outside")),
+        ("", ("flag-off",)),
+    ):
+        client = client_for(features)
+        for actor, path in itertools.product(actors, ("multipart", "json")):
+            with subtests.test(actor=actor, path=path):
+                await _check_create_preserves_approval(
+                    client,
+                    db_uri,
+                    monkeypatch,
+                    path=path,
+                    agent_id=agent_id,
+                    harness=harness,
+                    settings=settings,
+                    expected_args=expected_args,
+                    keeps_approval=keeps_approval,
+                    request_options=request_options,
+                    role_refused=role_refused,
+                    actor=actor,
+                )
+
+
+async def _check_create_preserves_approval(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
     path: str,
+    agent_id: str,
     harness: str,
     settings: str,
     expected_args: list[str] | dict[tuple[str, bool], list[str]] | None,
@@ -6558,12 +6602,10 @@ async def test_factory_session_create_preserves_approval(
     role_refused: bool,
     actor: str,
 ) -> None:
-    """Both create formats preserve Factory approval across specs, origins and filing."""
-    agent_id = uuid.uuid4().hex
     executor = f"harness: {harness}\n    {settings}"
-    monkeypatch.setitem(AGENT_SPECS, agent_id, ("approval-worker", executor))
-    client = client_for("" if actor == "flag-off" else "factory")
-    project_id, _ = await _project_with_identity(client, db_uri, factory_on=actor != "project-off")
+    project_id, _ = await _project_with_identity(
+        client, db_uri, factory_on=actor != "project-off", name=f"{actor} {path}"
+    )
     host_id = _online_host(client._transport.app, monkeypatch)
     source = _agent_in(db_uri, None if actor == "outside" else project_id, host_id=host_id)
     conversations = SqlAlchemyConversationStore(db_uri)
