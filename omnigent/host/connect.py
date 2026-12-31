@@ -873,10 +873,24 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # otherwise a background daemon silently disables Claude Code
         # telemetry that a foreground run exports fine.
         "CLAUDE_CODE_ENABLE_TELEMETRY",
-        # The matching beta switch, which adds the enhanced claude_code.* event
-        # attributes to that same export. Stripping it leaves the opt-in above
-        # working but silently drops the beta attributes. Not a secret: a boolean.
+        # Claude Code's beta tracing switch and the alias it also accepts, both
+        # non-secret booleans. Without them metrics and logs still export, but
+        # Claude Code emits no trace spans.
         "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
+        "ENABLE_ENHANCED_TELEMETRY_BETA",
+        # Claude Code's own OTEL exporter knobs: flush and shutdown timeouts,
+        # the captured-content cap, the exporter's stderr diagnostics and the
+        # headers-helper debounce. Non-secret numbers and booleans that tune
+        # the same export as the two switches above, so they have to survive
+        # the same strips. Deliberately exact names, NOT a CLAUDE_CODE_OTEL_
+        # prefix: nothing Claude Code reads today would leak through one, but
+        # naming them keeps the next addition under review before it travels,
+        # as with the CLOUDSDK_ config selectors below.
+        "CLAUDE_CODE_OTEL_FLUSH_TIMEOUT_MS",
+        "CLAUDE_CODE_OTEL_SHUTDOWN_TIMEOUT_MS",
+        "CLAUDE_CODE_OTEL_CONTENT_MAX_LENGTH",
+        "CLAUDE_CODE_OTEL_DIAG_STDERR",
+        "CLAUDE_CODE_OTEL_HEADERS_HELPER_DEBOUNCE_MS",
         # Non-secret Claude Code flags the native-claude provider path reads from
         # os.environ. If stripped, the runner re-adds CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1,
         # which turns off MCP tool search and loads every tool schema eagerly.

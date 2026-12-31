@@ -446,33 +446,49 @@ def test_runner_env_strips_gcloud_auth_tokens() -> None:
     assert not set(_GCLOUD_TOKEN_ENV) & set(env)
 
 
+# Every Claude Code telemetry name the harness reads, with a representative
+# value. Each is allowlisted by exact name, so each needs its own case: a typo
+# in one would otherwise ride on another entry passing.
+_CLAUDE_TELEMETRY_FLAGS: Final = (
+    ("CLAUDE_CODE_ENABLE_TELEMETRY", "1"),
+    ("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "1"),
+    ("ENABLE_ENHANCED_TELEMETRY_BETA", "1"),
+    ("CLAUDE_CODE_OTEL_FLUSH_TIMEOUT_MS", "5000"),
+    ("CLAUDE_CODE_OTEL_SHUTDOWN_TIMEOUT_MS", "5000"),
+    ("CLAUDE_CODE_OTEL_CONTENT_MAX_LENGTH", "4096"),
+    ("CLAUDE_CODE_OTEL_DIAG_STDERR", "1"),
+    ("CLAUDE_CODE_OTEL_HEADERS_HELPER_DEBOUNCE_MS", "1000"),
+)
+
+
+@pytest.mark.parametrize(("name", "value"), _CLAUDE_TELEMETRY_FLAGS)
 @pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
 def test_host_daemon_env_preserves_claude_telemetry_opt_in(
     monkeypatch: pytest.MonkeyPatch,
     server_url: str | None,
+    name: str,
+    value: str,
 ) -> None:
-    """The Claude Code telemetry flags survive the CLI→daemon strip in both modes."""
+    """Claude Code telemetry flags survive the CLI→daemon strip in both modes."""
     # Given
-    monkeypatch.setenv("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
-    monkeypatch.setenv("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "1")
+    monkeypatch.setenv(name, value)
     monkeypatch.setenv("OTEL_METRICS_EXPORTER", "otlp")
 
     # When
     env = _build_host_daemon_env(server_url=server_url)
 
-    # Then: both flags travel with the OTEL exporter config they belong to.
+    # Then: the flag travels with the OTEL exporter config it belongs to.
     assert env.get("OTEL_METRICS_EXPORTER") == "otlp"
-    assert env.get("CLAUDE_CODE_ENABLE_TELEMETRY") == "1"
-    assert env.get("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA") == "1"
+    assert env.get(name) == value
 
 
-def test_runner_env_preserves_claude_telemetry_opt_in() -> None:
-    """The Claude Code telemetry flags survive the daemon→runner strip."""
+@pytest.mark.parametrize(("name", "value"), _CLAUDE_TELEMETRY_FLAGS)
+def test_runner_env_preserves_claude_telemetry_opt_in(name: str, value: str) -> None:
+    """Claude Code telemetry flags survive the daemon→runner strip."""
     # Given
     base_env = {
         "PATH": "/usr/bin",
-        "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
-        "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+        name: value,
         "OTEL_METRICS_EXPORTER": "otlp",
     }
 
@@ -488,8 +504,7 @@ def test_runner_env_preserves_claude_telemetry_opt_in() -> None:
 
     # Then
     assert env.get("OTEL_METRICS_EXPORTER") == "otlp"
-    assert env.get("CLAUDE_CODE_ENABLE_TELEMETRY") == "1"
-    assert env.get("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA") == "1"
+    assert env.get(name) == value
 
 
 _IDLE_TIMEOUT_KNOBS: Final = {
