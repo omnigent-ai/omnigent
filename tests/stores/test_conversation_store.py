@@ -15597,3 +15597,355 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize("run_delete_hooks", [True, False])
+@pytest.mark.parametrize("size", [0, 1, 220], ids=["missing", "empty", "subtree"])
+async def test_delete_conversation_bounded_parity(
+    tmp_path: Path, size: int, run_delete_hooks: bool
+) -> None:
+    """Compare all rows and both consumers of the AP result with P1 off and on."""
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        current_workspace_id,
+        workspace_scope,
+    )
+    from omnigent.server.scheduled.schedule import continued_sandbox_host_id
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        DeletedConversation,
+    )
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    ws = 17
+    root, survivor, project = "a" * 32, "b" * 32, "c" * 32
+    ids = [root, *(f"{i:032x}" for i in range(1, size))] if size else []
+    # The grandchild is discovered last, in the tail of every ID batch.
+    roles = {root: "lead", ids[-1]: "member"} if size > 1 else {}
+    origins = {cid: f"task-{role}" for cid, role in roles.items()}
+    expected_tasks = {continued_sandbox_host_id(task, ws): task for task in origins.values()}
+    expected_labels = (
+        {cid: {PROJECT_IDENTITY_LABEL_KEY: role} for cid, role in roles.items()}
+        if run_delete_hooks
+        else {}
+    )
+
+    def seed(session: Session, cid: str, parent: str | None, count: int) -> None:
+        session.add(
+            SqlConversation(
+                id=cid,
+                parent_conversation_id=parent,
+                root_conversation_id=root if parent else cid,
+                created_at=1,
+                updated_at=2,
+                title=cid,
+                next_position=count,
+            )
+        )
+        session.add(SqlConversationMetadata(id=cid, project_id=project))
+        # Repeat an item ID across timestamps, conversations and workspaces.
+        session.add_all(
+            SqlConversationItem(
+                conversation_id=cid,
+                id="d" * 32,
+                created_at=i + 1,
+                position=i,
+                response_id="resp_delete",
+                type=encode_item_type("message"),
+                data="{}",
+                search_text="",
+            )
+            for i in range(count)
+        )
+        labels = {f"key-{i}": str(i) for i in range(count)}
+        if current_workspace_id() != ws or cid == survivor:
+            labels[PROJECT_IDENTITY_LABEL_KEY] = "unrelated"
+            labels[SCHEDULED_TASK_ORIGIN_LABEL_KEY] = "other-task"
+        elif cid in roles:
+            labels[PROJECT_IDENTITY_LABEL_KEY] = roles[cid]
+            labels[SCHEDULED_TASK_ORIGIN_LABEL_KEY] = origins[cid]
+        session.add_all(
+            SqlConversationLabel(conversation_id=cid, key=key, value=value, updated_at=1)
+            for key, value in labels.items()
+        )
+
+    def snapshot(store: SqlAlchemyConversationStore, *, exclude_subtree: bool = False):
+        tables = {
+            SqlConversation: "id",
+            SqlConversationItem: "conversation_id",
+            SqlConversationLabel: "conversation_id",
+            SqlConversationMetadata: "id",
+        }
+        with store._engine.connect() as conn:
+            return {
+                model.__tablename__: {
+                    tuple(row)
+                    for row in conn.execute(select(model.__table__))
+                    if not (
+                        exclude_subtree
+                        and row.workspace_id == ws
+                        and row._mapping[id_column] in ids
+                    )
+                }
+                for model, id_column in tables.items()
+            }
+
+    async def run(enabled: bool):
+        store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path}/{enabled}.db")
+        with workspace_scope(ws), Session(store._engine) as session, session.begin():
+            seed(session, survivor, None, 2)
+            for i, cid in enumerate(ids):
+                parent = None if i == 0 else ids[1] if i == size - 1 else root
+                seed(session, cid, parent, 450 if i == 1 else 0)
+        with workspace_scope(ws + 1), Session(store._engine) as session, session.begin():
+            seed(session, root, None, 2)
+            if size > 1:
+                seed(session, ids[1], root, 2)
+
+        expected = snapshot(store, exclude_subtree=True)
+        notifications = []
+        store.on_delete(notifications.append)
+        ap_results = []
+        transact = store_mod.run_write_transaction
+
+        def observe_transaction(maker, operation, callback):
+            # Hooks only see project labels. Capture the origin map at the metadata handoff.
+            result = transact(maker, operation, callback)
+            if operation == "delete_conversation_rows":
+                ap_results.append(result)
+            return result
+
+        with (
+            workspace_scope(ws),
+            serving_features({Feature.BOUNDED_STORE_READS_P1} if enabled else set()),
+            patch.object(store_mod, "run_write_transaction", observe_transaction),
+            recorded_statements(engines=[store._engine, store._conv_engine]) as statements,
+            _capture_sql_with_params(store._conv_engine) as captured,
+        ):
+            result = await store.delete_conversation(root, run_delete_hooks=run_delete_hooks)
+
+        assert result is bool(size)
+        after = snapshot(store)
+        assert after == expected
+        assert len(ap_results) == 1
+        if size:
+            deleted_ids, retained_tasks, deleted_labels = ap_results[0]
+            assert sorted(deleted_ids) == sorted(ids)
+            assert retained_tasks == expected_tasks
+            assert deleted_labels == expected_labels
+        else:
+            assert ap_results == [None]
+        if expected_labels:
+            assert len(notifications) == 1
+            assert sorted(notifications[0], key=lambda entry: entry.id) == [
+                DeletedConversation(
+                    cid, project if cid in roles else None, expected_labels.get(cid, {})
+                )
+                for cid in sorted(ids)
+            ]
+        else:
+            assert notifications == []
+
+        if not enabled:
+            # Include session setup, metadata and journals (one entry probe per ID).
+            budget = {0: 4, 1: 28, 220: 285 if run_delete_hooks else 281}
+            assert len(statements) == budget[size], statements
+            assert all("/*+ INDEX(" not in sql and "FORCE INDEX" not in sql for sql in statements)
+        elif size:
+            # SQLite visits children by descending rowid, placing the grandchild's parent last.
+            discovery = [
+                len(params) - 1
+                for sql, params in captured
+                if "conversations.parent_conversation_id IN" in sql
+            ]
+            assert discovery == ([1, 200, 18, 1] if size > 1 else [1])
+            item_batches, label_batches, child_batches, root_deletes = [], [], [], []
+            for sql, params in captured:
+                if sql.startswith("DELETE FROM conversation_items "):
+                    assert "(conversation_items.id, conversation_items.created_at) IN" in sql
+                    assert len(params[2:]) % 2 == 0
+                    item_batches.append(len(params[2:]) // 2)
+                elif sql.startswith("DELETE FROM conversation_labels "):
+                    assert 'conversation_labels."key" IN' in sql
+                    label_batches.append(len(params[2:]))
+                elif sql.startswith("DELETE FROM conversations "):
+                    if "conversations.id IN" in sql:
+                        assert bytes.fromhex(root) not in params[1:]
+                        child_batches.append(len(params[1:]))
+                    else:
+                        root_deletes.append(params)
+            assert root_deletes == [(ws, bytes.fromhex(root))]
+            for batches, total in (
+                (item_batches, 450 if size > 1 else 0),
+                (label_batches, 454 if size > 1 else 0),
+                (child_batches, size - 1),
+            ):
+                assert all(0 < count <= 200 for count in batches), batches
+                assert sum(batches) == total
+        return result, after, ap_results, notifications
+
+    assert await run(False) == await run(True)
+
+
+@pytest.mark.parametrize("run_delete_hooks", [True, False])
+@pytest.mark.parametrize("bounded_discovery", [True, False])
+async def test_delete_conversation_bounded_d1_bind_limit(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, run_delete_hooks: bool, bounded_discovery: bool
+) -> None:
+    """Exercise expanded parameters at the D1 HTTP boundary, including discovery and FTS."""
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils
+    from omnigent.db.db_models import SqlConversation, SqlConversationLabel
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    monkeypatch.setattr(utils, "_engine_cache", utils._engine_cache.copy())
+    requests = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params", [])
+        requests.append((sql, len(params)))
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        response = _d1_response([col[0] for col in cursor.description or ()], cursor.fetchall())
+        response["result"][0]["meta"]["changes"] = cursor.rowcount
+        return httpx.Response(200, json=response)
+
+    # delete_conversation runs the transaction on a worker thread.
+    with (
+        contextlib.closing(
+            sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+        ) as backing,
+        respx.mock() as router,
+        contextlib.ExitStack() as cleanup,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        store = SqlAlchemyConversationStore(db_uri, "cloudflare_d1://acct:token@db")
+        cleanup.callback(store._conv_engine.dispose)
+        assert isinstance(store._conv_engine.dialect, CloudflareD1Dialect)
+        root = "a" * 32
+        children = [f"{i:032x}" for i in range(1, 106)]
+        flags = {Feature.BOUNDED_STORE_READS_P1}
+        if bounded_discovery:
+            flags.add(Feature.BOUNDED_STORE_READS)
+        with Session(store._conv_engine) as session, session.begin():
+            session.add_all(
+                SqlConversation(
+                    id=cid,
+                    root_conversation_id=root,
+                    parent_conversation_id=None if cid == root else root,
+                    created_at=1,
+                    updated_at=1,
+                )
+                for cid in [root, *children]
+            )
+            session.add_all(
+                SqlConversationItem(
+                    conversation_id=root,
+                    id=f"{i:032x}",
+                    created_at=1,
+                    position=i,
+                    response_id="resp_delete",
+                    type=encode_item_type("message"),
+                    data="{}",
+                    search_text="",
+                )
+                for i in range(60)
+            )
+            keys = [PROJECT_IDENTITY_LABEL_KEY, SCHEDULED_TASK_ORIGIN_LABEL_KEY]
+            keys.extend(f"key-{i}" for i in range(108))
+            session.add_all(
+                SqlConversationLabel(conversation_id=root, key=key, value="test", updated_at=1)
+                for key in keys
+            )
+            for cid in (root, children[0]):
+                utils.insert_fts(session, "b" * 32, cid, "test")
+
+        notifications = []
+        store.on_delete(notifications.append)
+        with serving_features(flags):
+            assert await store.delete_conversation(root, run_delete_hooks=run_delete_hooks)
+        assert not [(sql, count) for sql, count in requests if count > 100]
+        if not bounded_discovery:
+            # One workspace bind plus 1 root, then 99 and 6 sibling IDs.
+            assert [
+                count
+                for sql, count in requests
+                if "conversations.parent_conversation_id IN" in sql
+            ] == [2, 100, 7]
+        assert [len(batch) for batch in notifications] == ([106] if run_delete_hooks else [])
+        for table, counts in (
+            ("conversation_items", [98, 26]),
+            ("conversation_labels", [100, 14]),
+            ("conversations", [100, 7, 2]),
+            ("conversation_items_fts", [99, 7]),
+        ):
+            assert [
+                count for sql, count in requests if sql.startswith(f"DELETE FROM {table} ")
+            ] == counts
+            assert backing.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("run_delete_hooks", [True, False])
+async def test_delete_conversation_bounded_mysql_hints(
+    split_db_conversation_store: SqlAlchemyConversationStore, run_delete_hooks: bool
+) -> None:
+    """Compile the AP statements for MySQL, including both label capture paths."""
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
+
+    store = split_db_conversation_store
+    store.on_delete(lambda _: None)
+    dialect = mysql.dialect()
+    compiled = []
+
+    def capture(execution) -> None:
+        if execution.is_select or execution.is_delete:
+            compiled.append(" ".join(str(execution.statement.compile(dialect=dialect)).split()))
+
+    for enabled in (False, True):
+        root = store.create_conversation(
+            labels={PROJECT_IDENTITY_LABEL_KEY: "lead", SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task"}
+        )
+        store.create_conversation(kind="sub_agent", parent_conversation_id=root.id)
+        store.append(root.id, [_message("delete")])
+        compiled.clear()
+        # ORM execution captures explicit batch deletes, excluding the root flush.
+        event.listen(Session, "do_orm_execute", capture)
+        try:
+            with serving_features({Feature.BOUNDED_STORE_READS_P1} if enabled else set()):
+                assert await store.delete_conversation(root.id, run_delete_hooks=run_delete_hooks)
+        finally:
+            event.remove(Session, "do_orm_execute", capture)
+
+        for table in ("conversation_items", "conversation_labels", "conversations"):
+            reads = [
+                sql for sql in compiled if f"FROM {table} " in sql and sql.startswith("SELECT")
+            ]
+            deletes = [
+                sql for sql in compiled if f"FROM {table} " in sql and sql.startswith("DELETE")
+            ]
+            assert deletes, compiled
+            assert all("FORCE INDEX" not in sql for sql in deletes), deletes
+            if not enabled:
+                assert all(
+                    "/*+ INDEX(" not in sql and "FORCE INDEX" not in sql for sql in reads + deletes
+                )
+                continue
+            prefix = f"DELETE /*+ INDEX({table} PRIMARY) */ FROM {table} "
+            assert all(sql.startswith(prefix) for sql in deletes), deletes
+            if table != "conversations":
+                assert reads and all(
+                    f"FROM {table} FORCE INDEX (PRIMARY)" in sql for sql in reads
+                ), reads
