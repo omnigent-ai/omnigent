@@ -1505,3 +1505,114 @@ def test_get_by_name_reads_at_most_two_rows_and_refuses_a_duplicate(
             agent_store.get_by_name("shared-native")
     lookups = [statement for statement in statements if "FROM agents" in statement]
     assert lookups and all("LIMIT" in statement.upper() for statement in lookups), lookups
+
+
+@pytest.mark.parametrize("name", ["user-only", "other-workspace", "fresh"])
+def test_create_server_name_conflict_parity(
+    agent_store: SqlAlchemyAgentStore, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Only a server in the current workspace can reserve a name."""
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    monkeypatch.setattr("omnigent.stores.agent_store.sqlalchemy_store.now_epoch", lambda: 1_000)
+    ws = current_workspace_id()
+    foreign = agent_store.create(uuid.uuid4().hex, "other-workspace", "foreign/hash")
+    candidate_id, duplicate_id = uuid.uuid4().hex, uuid.uuid4().hex
+
+    def create_then_retry() -> tuple[Agent, str]:
+        created = agent_store.create(candidate_id, name, "server/hash", description="original")
+        assert created == Agent(candidate_id, 1_000, name, "server/hash", description="original")
+        assert agent_store.get_by_name(name) == created
+
+        with pytest.raises(IntegrityError) as error:
+            agent_store.create(duplicate_id, name, "duplicate/hash")
+        assert error.value.statement == "Duplicate template agent name"
+        assert error.value.params == {"name": name}
+        assert str(error.value.orig) == f"UNIQUE constraint: name={name!r}"
+        assert agent_store.get(duplicate_id) is None
+        assert agent_store.get_by_name(name) == created
+        return created, str(error.value)
+
+    with workspace_scope(ws + 1), serving_features(set()) as active:
+        unrelated = agent_store.create(uuid.uuid4().hex, "unrelated", "other/hash")
+        users = [_user_agent(agent_store, "user-only", owner=owner) for owner in (_OWNER, None)]
+        off = create_then_retry()
+        assert agent_store.delete(candidate_id)
+        active.add(Feature.BOUNDED_STORE_READS_P2)
+        assert create_then_retry() == off
+        for existing in [unrelated, *users]:
+            assert agent_store.get(existing.id) == existing
+    assert agent_store.get_by_name(foreign.name) == foreign
+
+
+@pytest.mark.parametrize("bounded", [False, True], ids=["off", "on"])
+def test_create_conflict_select_limit_and_index(
+    agent_store: SqlAlchemyAgentStore, db_uri: str, bounded: bool
+) -> None:
+    """Legacy duplicates make the SQL row bound observable independently of Result.first()."""
+    from sqlalchemy.dialects import mysql
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.enum_codecs import encode_agent_kind
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    engine = get_or_create_engine(db_uri)
+    name = "legacy-duplicate"
+    ids = [uuid.uuid4().hex for _ in range(2)]
+    with engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlAgent).values(
+                workspace_id=current_workspace_id(),
+                name=name,
+                kind=encode_agent_kind("server"),
+                created_at=1_000,
+                bundle_location="legacy/hash",
+                version=1,
+            ),
+            [{"id": agent_id} for agent_id in ids],
+        )
+
+    reads: list[tuple[sa.Select, Any]] = []
+
+    def capture(
+        _conn: Any, _cursor: Any, sql: str, params: Any, context: Any, _many: bool
+    ) -> None:
+        if "FROM agents" in sql:
+            reads.append((context.compiled.statement, params))
+
+    features = {Feature.BOUNDED_STORE_READS_P2} if bounded else set()
+    sa.event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with serving_features(features), recorded_statements(db_uri) as statements:
+            with pytest.raises(IntegrityError, match="Duplicate template agent name"):
+                agent_store.create(uuid.uuid4().hex, name, "new/hash")
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", capture)
+
+    (sql,) = [s for s in statements if "FROM agents" in s]
+    ((query, params),) = reads
+    assert "SELECT agents.id" in sql
+    assert ("LIMIT" in sql.upper()) is bounded
+
+    mysql_sql = str(query.compile(dialect=mysql.dialect(), compile_kwargs={"literal_binds": True}))
+    assert "FROM agents FORCE INDEX (ix_agents_name)" in mysql_sql
+    if bounded:
+        assert mysql_sql.rstrip().endswith("LIMIT 1")
+    else:
+        assert "LIMIT" not in mysql_sql
+
+    d1 = query.compile(dialect=CloudflareD1Dialect())
+    assert "FORCE INDEX" not in d1.string
+    assert d1.positiontup and len(d1.positiontup) <= 100
+    d1_params = tuple(d1.params[key] for key in d1.positiontup)
+
+    if engine.dialect.name == "sqlite":
+        with engine.connect() as connection:
+            plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()
+            assert "SEARCH agents USING COVERING INDEX ix_agents_name" in str(plan), plan
+            for statement, binds in ((sql, params), (d1.string, d1_params)):
+                matches = connection.exec_driver_sql(statement, binds).scalars().all()
+                assert len(matches) == (1 if bounded else 2)
+                assert set(matches) <= {bytes.fromhex(agent_id) for agent_id in ids}
