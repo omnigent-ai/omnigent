@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p1_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -4534,6 +4537,80 @@ class SqlAlchemyConversationStore(ConversationStore):
         families: dict[str, list[Conversation]] = {family_id: [] for family_id in family_ids}
         if not families:
             return families
+        if bounded_store_reads_p1_enabled():
+            workspace_id = current_workspace_id()
+            dialect_name = self._engine.dialect.name
+            wrap_branches = dialect_name in {"sqlite", "cloudflare_d1"}
+            per_family_limit = MAX_SESSION_FAMILY_MEMBERS + 1
+            # Map canonical 16-byte hex family_id back to all caller spellings so the
+            # returned dict preserves caller keys even for uppercase/hyphenated/conv_ spellings.
+            unique_batches_input: list[str] = []
+            seen_bytes: set[bytes] = set()
+            canonical_to_callers: dict[str, list[str]] = {}
+            for raw_fid in families:
+                try:
+                    decoded = uuid_to_bytes(raw_fid)
+                except ValueError:
+                    unique_batches_input.append(raw_fid)
+                    continue
+                hex_id = decoded.hex()
+                canonical_to_callers.setdefault(hex_id, []).append(raw_fid)
+                if decoded in seen_bytes:
+                    continue
+                seen_bytes.add(decoded)
+                unique_batches_input.append(hex_id if len(decoded) == 16 else raw_fid)
+            batches = list(batched(unique_batches_input, _FAMILY_READ_BATCH_SIZE))
+            multi_batch = len(batches) > 1
+            session_maker = self._unshared_session if multi_batch else self._session
+            for family_batch in batches:
+                if multi_batch:
+                    # Release any shared_read_scope() checkout (including one re-opened by
+                    # the previous batch's get_conversations call when P0 flag is off) before
+                    # acquiring an unshared connection so pool_size=1 never deadlocks.
+                    release_shared_read_session(self._engine)
+                branches = []
+                for idx, fid in enumerate(family_batch):
+                    branch = (
+                        select(SqlConversationMetadata.id, SqlConversationMetadata.family_id)
+                        .with_hint(
+                            SqlConversationMetadata,
+                            "FORCE INDEX (ix_conversation_metadata_family_id)",
+                            dialect_name="mysql",
+                        )
+                        .where(
+                            SqlConversationMetadata.workspace_id == workspace_id,
+                            SqlConversationMetadata.family_id == fid,
+                        )
+                        .order_by(SqlConversationMetadata.id.asc())
+                        .limit(per_family_limit)
+                    )
+                    if wrap_branches and len(family_batch) > 1:
+                        subq = branch.subquery(f"family_branch_{idx}")
+                        branches.append(select(subq.c.id, subq.c.family_id))
+                    else:
+                        branches.append(branch)
+                stmt = branches[0] if len(branches) == 1 else union_all(*branches)
+                with session_maker("read_session_families") as session:
+                    rows = list(session.execute(stmt).all())
+                if not rows:
+                    continue
+                members = self.get_conversations([row.id for row in rows])
+                for row in rows:
+                    if row.id in members:
+                        for caller_fid in canonical_to_callers.get(row.family_id, [row.family_id]):
+                            families[caller_fid].append(members[row.id])
+            for family_id, family in families.items():
+                if len(family) > MAX_SESSION_FAMILY_MEMBERS:
+                    raise OmnigentError("Session family is too large", code=ErrorCode.CONFLICT)
+                try:
+                    canonical_fid = uuid_to_bytes(family_id).hex()
+                except ValueError:
+                    canonical_fid = family_id
+                family.sort(
+                    key=lambda member: (member.id != canonical_fid, member.created_at, member.id)
+                )
+            return families
+
         for family_batch in batched(families, _FAMILY_READ_BATCH_SIZE):
             with self._session("read_session_families") as session:
                 rows = session.execute(
