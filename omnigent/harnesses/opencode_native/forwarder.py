@@ -669,6 +669,8 @@ class OpenCodeNativeForwarder:
         self._inbox_items: dict[str, _JsonObject] = {}
         # Child session id -> subagent start details until its conversation exists.
         self._pending_children: dict[str, _PendingChild] = {}
+        # Subagents a left root spawned; their requests are answered but not mirrored.
+        self._left_children: set[str] = set()
         # Newest history message known settled; the reconnect catch-up cursor.
         self._last_seen_message_id: str | None = None
         # Prompt a followed root joined at while its history was unreadable.
@@ -873,24 +875,32 @@ class OpenCodeNativeForwarder:
 
         Events carry ``data.sessionID`` (``form.created`` nests it under
         ``form``). The root session and known subagent children pass; a
-        ``session.created`` whose ``parentID`` is mirrored passes so the child
-        can be registered. Events without a session id pass through, as do
-        requests from a root the TUI left, which can still be running, and
-        answers to requests still parked from it.
+        ``session.created`` whose ``parentID`` is mirrored or left passes so the
+        child can be registered. Events without a session id pass through, as do
+        requests from a root the TUI left or its subagents, which can still be
+        running, and answers to requests still parked from them.
         """
         session_id = _event_session_id(event)
         if session_id is None or session_id in self._turns:
             return True
         if event.type in ("permission.asked", "form.created"):
-            return session_id in self._usage_by_root
+            return self._is_left_session(session_id)
         if event.type == "permission.replied":
             return _str_field(event.data, "requestID") in self._permission_tasks
         if event.type in ("form.replied", "form.cancelled"):
             return _str_field(event.data, "id") in self._form_tasks
         if event.type == "session.created":
             parent_id = _str_field(event.data, "parentID")
-            return parent_id is not None and parent_id in self._turns
+            return parent_id is not None and (
+                parent_id in self._turns or self._is_left_session(parent_id)
+            )
         return False
+
+    def _is_left_session(self, session_id: str) -> bool:
+        """Whether *session_id* is an unmirrored root the TUI left or a subagent one spawned."""
+        if session_id in self._turns:
+            return False
+        return session_id in self._usage_by_root or session_id in self._left_children
 
     async def _active_turn(self, event: OpenCodeEvent) -> _SessionTurn | None:
         """Return the event's session state once its Omnigent conversation exists."""
@@ -2114,6 +2124,9 @@ class OpenCodeNativeForwarder:
         parent_id = _str_field(event.data, "parentID")
         if child_id is None or parent_id is None or child_id in self._turns:
             return
+        if self._is_left_session(parent_id):
+            self._left_children.add(child_id)
+            return
         self._turns[child_id] = _SessionTurn(session_id=child_id, conversation_id=None)
         self._pending_children[child_id] = _PendingChild(
             parent_id=parent_id,
@@ -2392,16 +2405,21 @@ class OpenCodeNativeForwarder:
         Answer permission requests and forms raised while the stream was down.
 
         Neither event is persisted in message history, and OpenCode blocks on
-        each until it is answered, including in roots the TUI left. Dedupe keys
-        make a request already handled live a no-op. Best effort per session.
+        each until it is answered, including in roots the TUI left and their
+        subagents. Dedupe keys make a request already handled live a no-op.
+        Best effort per session.
         """
         mirrored = [
             session_id
             for session_id, turn in self._turns.items()
             if turn.conversation_id is not None
         ]
-        left_roots = [root_id for root_id in self._usage_by_root if root_id not in self._turns]
-        for session_id in [*mirrored, *left_roots]:
+        left = [
+            session_id
+            for session_id in (*self._usage_by_root, *self._left_children)
+            if self._is_left_session(session_id)
+        ]
+        for session_id in [*mirrored, *left]:
             try:
                 permissions = await self._opencode.list_pending_permissions(session_id)
                 forms = await self._opencode.list_pending_forms(session_id)

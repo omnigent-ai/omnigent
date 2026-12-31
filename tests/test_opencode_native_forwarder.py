@@ -2403,12 +2403,13 @@ async def test_tui_answer_in_a_left_root_withdraws_its_parked_card(
     assert opencode.form_replies == opencode.form_cancels == []
 
 
+@pytest.mark.parametrize("requester", [_SESSION, "ses_late_child"])
 @pytest.mark.parametrize("delivery", ["live", "replayed"])
 @pytest.mark.parametrize("request_kind", ["permission", "form"])
 async def test_new_request_in_a_left_root_is_still_answered(
-    request_kind: str, delivery: str
+    request_kind: str, delivery: str, requester: str
 ) -> None:
-    """A root the TUI left can keep running, so a request it raises later is still answered."""
+    """A left root can keep running, so a request it or a new subagent raises is answered."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     opencode.sessions["ses_2"] = OpenCodeSession(id="ses_2")
     server.hook_response = {"action": "accept", "content": {"q0": "Tabs"}}
@@ -2418,21 +2419,32 @@ async def test_new_request_in_a_left_root_is_still_answered(
 
     fwd = _forwarder(server, opencode, policy_evaluator=allow)
     await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2")
-    request = _asked("per_a") if request_kind == "permission" else _form_event("frm_a", _SINGLE)
+    if requester != _SESSION:
+        await fwd.handle_event(_child_created(requester, parent_id=_SESSION))
+    if request_kind == "permission":
+        request = _asked("per_a", sessionID=requester)
+    else:
+        request = _form_event("frm_a", _SINGLE)
+        request.data["form"]["sessionID"] = requester
     if delivery == "live":
         await fwd.handle_event(request)
     elif request_kind == "permission":
-        opencode.pending_permissions[_SESSION] = [request.data]
+        opencode.pending_permissions[requester] = [request.data]
         await fwd.replay_pending_requests()
     else:
-        opencode.pending_forms[_SESSION] = [request.data["form"]]
+        opencode.pending_forms[requester] = [request.data["form"]]
         await fwd.replay_pending_requests()
     await _drain(fwd)
 
     if request_kind == "permission":
-        assert opencode.permission_replies == [(_SESSION, "per_a", "once")]
+        assert opencode.permission_replies == [(requester, "per_a", "once")]
     else:
-        assert opencode.form_replies == [(_SESSION, "frm_a", {"q0": "Tabs"})]
+        assert opencode.form_replies == [(requester, "frm_a", {"q0": "Tabs"})]
+        cards = [url for url, _ in server.posts if url.endswith("/native-permission-request")]
+        assert cards == ["/v1/sessions/conv_1/hooks/native-permission-request"]
+    assert fwd._permission_tasks == fwd._form_tasks == {}
+    assert fwd._opencode_session_id == "ses_2"
+    assert _datas(server.posts, "external_subagent_start") == []
 
 
 async def test_form_replied_echo_of_our_own_reply_is_ignored() -> None:
