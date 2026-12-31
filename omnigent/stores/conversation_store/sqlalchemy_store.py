@@ -6813,7 +6813,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             and item.response_id == PENDING_INPUT_RESPONSE_ID
             and isinstance(item.data, MessageData)
             and item.data.startup_options is not None
-            and item.data.startup_options.factory_delivery
+            and (item.data.startup_options.factory_delivery or item.data.peer_message is not None)
         ]
         input_candidates: set[int] = set()
         interruption_notices: set[int] = set()

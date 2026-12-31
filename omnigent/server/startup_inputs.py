@@ -828,12 +828,15 @@ class ManagedStartupInputs:
         delivery_claim: DeliveryClaim | None = None,
         factory_delivery: bool = False,
         factory_connection_delivery: dict[str, str] | None = None,
+        track_startup_state: bool = True,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
         :param automatic: What sends an input nobody typed, e.g. ``"ticket_update"``.
             Allowlisted automatic kinds are counted into a catch-up note;
             other kinds fail visibly.
+        :param track_startup_state: Maintain startup settlement state for queued follow-ups.
+            Ordinary native turns leave this off when the session has no startup state.
         """
         # Older startup drainers cannot revalidate a saved question wake.
         if event.question_wake is not None:
@@ -911,14 +914,16 @@ class ManagedStartupInputs:
                 append,
             )
         if saved[0].deduplicated:
-            if factory_delivery:
+            if factory_delivery or (
+                isinstance(item.data, MessageData) and item.data.peer_message is not None
+            ):
                 return saved[0]
             if not _stable_id_reuse_is_exact_retry(saved[0], item):
                 raise OmnigentError(
                     "This input id already belongs to a different message",
                     code=ErrorCode.CONFLICT,
                 )
-        if not first:
+        if not first and track_startup_state:
             conv = await asyncio.to_thread(
                 self.conversations.get_conversation,
                 session_id,
@@ -1715,6 +1720,10 @@ class ManagedStartupInputs:
         """Clear a drained session's startup state so later reads skip it."""
         await to_thread_joined(self.conversations.settle_pending_inputs, session_id)
 
+    async def deliver_item(self, app: Any, session_id: str, item: ConversationItem) -> None:
+        """Attempt immediate delivery of one saved item using the session's delivery guard."""
+        await self._deliver(app, session_id, item)
+
     async def _deliver(
         self,
         app: Any,
@@ -1896,14 +1905,18 @@ class ManagedStartupInputs:
                                 session_id,
                                 exc_info=True,
                             )
-                # A Stop committed during delivery must remain cancelled.
-                await asyncio.to_thread(
-                    self.conversations.replace_label_if,
-                    session_id,
-                    STARTUP_LABEL,
-                    expected=conv.labels.get(STARTUP_LABEL),
-                    value="ready",
+                # Ordinary peer turns do not create startup state; a Stop stays cancelled.
+                peer_turn = (
+                    isinstance(item.data, MessageData) and item.data.peer_message is not None
                 )
+                if STARTUP_LABEL in conv.labels or not peer_turn:
+                    await asyncio.to_thread(
+                        self.conversations.replace_label_if,
+                        session_id,
+                        STARTUP_LABEL,
+                        expected=conv.labels.get(STARTUP_LABEL),
+                        value="ready",
+                    )
         except asyncio.CancelledError:
             log_delivery(
                 "scheduled_run_prompt_dispatch_interrupted",

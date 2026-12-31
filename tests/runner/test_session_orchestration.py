@@ -811,6 +811,8 @@ async def test_message_routing_lookup_and_keyless_delivery(outcome):
     lookups = []
 
     def respond(request):
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={})
         if request.method == "GET":
             lookups.append(request)
             if outcome == "lookup_http_error":
@@ -998,10 +1000,9 @@ async def test_managed_message_resolves_host_after_wrong_replica(target_kind, mo
         ("POST", f"/v1/sessions/{destination}/events"),
     ]
     assert requests[-1].headers[ORCHESTRATION_SOURCE_HEADER] == parent
-    assert json.loads(requests[-1].content) == {
-        "type": "session_message",
-        "data": {"message": "Work"},
-    }
+    payload = json.loads(requests[-1].content)
+    assert len(payload["data"].pop("idempotency_key")) == 32
+    assert payload == {"type": "session_message", "data": {"message": "Work", "hop_count": 0}}
 
 
 @pytest.mark.asyncio
@@ -1866,6 +1867,12 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
         handlers.add(asyncio.current_task())
         try:
             headers = (await reader.readuntil(b"\r\n\r\n")).decode().split("\r\n")
+            if headers[0].startswith("GET /v1/info "):
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                )
+                await writer.drain()
+                return
             state.hold_headers.append(
                 "x-omnigent-hold-when-host-offline: on" in [line.lower() for line in headers]
             )
@@ -2034,3 +2041,55 @@ async def test_pr_link_tool_answers_with_a_short_summary(answer: dict[str, objec
     }
     assert json.loads(unlinked) == {"unlinked": _OTHER_PR, "linked_count": 2}
     assert len(linked) < 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability", [True, False, None, "true"])
+@pytest.mark.parametrize("failure", ["timeout", "reset", "500", "503"])
+async def test_peer_message_ambiguous_retry_requires_idempotency(capability, failure, monkeypatch):
+    posts = []
+    probes = []
+
+    async def pause(_delay):
+        pass
+
+    monkeypatch.setattr(http_retry, "_sleep", pause)
+
+    def respond(request):
+        if request.url.path == "/v1/info":
+            probes.append(request)
+            return httpx.Response(200, json={"peer_message_idempotency": capability})
+        posts.append(json.loads(request.content))
+        if len(posts) == 1:
+            if failure == "timeout":
+                raise httpx.ReadTimeout("Acknowledgement lost", request=request)
+            if failure == "reset":
+                raise httpx.ReadError("Connection reset", request=request)
+            return httpx.Response(int(failure))
+        return httpx.Response(202, json={"queued": True, "deduplicated": True})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_message_tool(
+                {
+                    "session_id": uuid4().hex,
+                    "message": "Work",
+                    "correlation_id": "job",
+                    "reply_to": "987654321",
+                    "hop_count": 2,
+                },
+                client,
+                "sender",
+            )
+        )
+    assert len(probes) == 1
+    assert len(posts[0]["data"]["idempotency_key"]) == 32
+    assert posts[0]["data"]["hop_count"] == 2
+    if capability is True:
+        assert result == {"queued": True, "deduplicated": True}
+        assert posts == [posts[0], posts[0]]
+    else:
+        assert result["delivery"] == "unconfirmed"
+        assert len(posts) == 1

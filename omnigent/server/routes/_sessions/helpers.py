@@ -10687,6 +10687,7 @@ class _SessionEventDispatchResult:
     pending_id: str | None
     accepted: bool = True
     rejected: str | None = None
+    deduplicated: bool = False
 
 
 async def _relay_persist_error_once(

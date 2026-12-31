@@ -399,6 +399,15 @@ def message_label(label: object) -> str | None:
     return None
 
 
+class PeerMessageMetadata(BaseModel):
+    """Peer envelope metadata, never an authorization signal."""
+
+    source_session_id: str
+    correlation_id: str | None = None
+    reply_to: str | None = None
+    hop_count: int = 0
+
+
 class MessageData(BaseModel):
     """
     Data for a message item (user or assistant).
@@ -434,6 +443,9 @@ class MessageData(BaseModel):
         when unset, not a string, or longer than 64 characters.
     """
 
+    peer_message: PeerMessageMetadata | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     role: Literal["user", "assistant"]
     # Heterogeneous content blocks (input_text, output_text, input_image, etc.)
     content: list[dict[str, Any]]
@@ -476,6 +488,13 @@ class MessageData(BaseModel):
         if self.role == "user" and self.phase is not None:
             raise ValueError("user messages cannot carry 'phase'")
         return self
+
+
+def peer_message_id(target_id: str, source_id: str, key: str) -> str:
+    """Scope a peer send's stable ID to both endpoints and its caller key."""
+    return uuid.uuid5(
+        uuid.NAMESPACE_URL, f"omnigent-peer-message:{target_id}:{source_id}:{key}"
+    ).hex
 
 
 def external_item_id(session_id: str, source_id: str) -> str:

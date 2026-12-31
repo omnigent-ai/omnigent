@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from pydantic import BaseModel, Field, field_validator
+
 from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.tools.base import Tool
 
@@ -18,6 +20,35 @@ PEER_WAKE_RETRY_HEADER = "x-omnigent-peer-wake-retry"
 LAUNCH_FAILED_MESSAGE_PREFIX = "The session's managed sandbox failed to launch"
 SESSION_MESSAGE_ROUTER_ALIASES = frozenset({"lead", "orchestrator"})
 INVALID_SESSION_MESSAGE_TARGET = "Provide a valid session_id (UUID or numeric managed ID)"
+
+
+MAX_PEER_MESSAGE_HOPS = 8
+PEER_MESSAGE_IDEMPOTENCY_CAPABILITY = "peer_message_idempotency"
+
+
+class PeerMessageOptions(BaseModel):
+    """Optional peer envelope; hop_count is supplied by relay callers."""
+
+    idempotency_key: str | None = Field(default=None, strict=True, max_length=128)
+    correlation_id: str | None = Field(default=None, strict=True, max_length=128)
+    reply_to: str | None = Field(default=None, strict=True, max_length=128)
+    hop_count: int = Field(default=0, strict=True, ge=0, le=MAX_PEER_MESSAGE_HOPS)
+
+    @field_validator("idempotency_key", "correlation_id", "reply_to", mode="before")
+    @classmethod
+    def validate_identifier(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Expected a non-blank string")
+        return value.strip()
+
+    @field_validator("reply_to")
+    @classmethod
+    def validate_reply_session(cls, value: str | None) -> str | None:
+        from omnigent.session_host import normalize_session_id
+
+        return normalize_session_id(value) if value is not None else None
 
 
 def peer_session_messaging_enabled() -> bool:
@@ -64,6 +95,15 @@ class SysSessionMessageTool(Tool):
                                 "Destination session ID; an associated Slack manager may use "
                                 "lead or orchestrator."
                             ),
+                        },
+                        "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
+                        "correlation_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                        "reply_to": {"type": "string", "minLength": 1, "maxLength": 128},
+                        "hop_count": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": MAX_PEER_MESSAGE_HOPS,
+                            "description": "Relay hook: pass the inbound peer hop_count plus one.",
                         },
                         "message": {
                             "type": "string",

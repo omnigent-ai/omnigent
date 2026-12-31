@@ -5060,6 +5060,24 @@ async def _persist_external_conversation_item_unlocked(
             }
         )
     if drained is not None:
+        if (
+            drained.stable_id is not None
+            and isinstance(item.data, MessageData)
+            and match_method != "fifo_fallback"
+        ):
+            submitted = saved_inputs.get(drained.stable_id)
+            if submitted is None and STARTUP_LABEL not in conv.labels:
+                submitted = await asyncio.to_thread(
+                    conversation_store.get_item, session_id, drained.stable_id
+                )
+            if submitted is not None and isinstance(submitted.data, MessageData):
+                item = item.model_copy(
+                    update={
+                        "data": item.data.model_copy(
+                            update={"peer_message": submitted.data.peer_message}
+                        )
+                    }
+                )
         item = item.model_copy(update={"replaces_pending_id": drained.stable_id})
     # Build the batch: skipped entries first (their positions must precede
     # the matched item to match broadcast order), then the anchor. Each
@@ -10989,6 +11007,7 @@ async def _forward_event_to_runner(
     factory_live: bool | None = None,
     actor_factory_live: bool | None = None,
     runs_genie: bool = False,
+    dispatch_result: _SessionEventDispatchResult | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -11040,6 +11059,7 @@ async def _forward_event_to_runner(
         if (
             item.stable_id is not None
             and persisted[0].deduplicated
+            and not body.data.get("peer_message")
             and not _stable_id_reuse_is_exact_retry(persisted[0], item)
         ):
             # An edited restored draft reusing a stable ID is a new message.
@@ -11055,6 +11075,10 @@ async def _forward_event_to_runner(
         if body.workflow_run_id is None and body.question_wake is None
         else None
     )
+    if persisted_items and persisted_items[0].deduplicated and body.data.get("peer_message"):
+        if dispatch_result is not None:
+            dispatch_result.deduplicated = True
+        return persisted_items[0].id
     await _seed_missing_title_from_user_message(
         conv,
         item,
@@ -12241,7 +12265,9 @@ async def _dispatch_session_event_to_runner_impl(
                         session_id, repeated_pending_id
                     ),
                 )
-                return _SessionEventDispatchResult(item_id=None, pending_id=repeated_pending_id)
+                return _SessionEventDispatchResult(
+                    item_id=None, pending_id=repeated_pending_id, deduplicated=True
+                )
         if startup_input is not None and not await startup_input.claim(
             conversation_store, session_id, conversation=conv
         ):
@@ -12549,6 +12575,7 @@ async def _dispatch_session_event_to_runner_impl(
         conversation_store, session_id, conversation=conv
     ):
         return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
+    result = _SessionEventDispatchResult(item_id=None, pending_id=None)
     item_id = await _forward_event_to_runner(
         session_id,
         conv,
@@ -12570,8 +12597,10 @@ async def _dispatch_session_event_to_runner_impl(
         factory=factory,
         factory_live=factory_live,
         actor_factory_live=actor_factory_live,
+        dispatch_result=result,
     )
-    return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
+    result.item_id = item_id
+    return result
 
 
 # Test-only override. Production config files do not read this name, and an
