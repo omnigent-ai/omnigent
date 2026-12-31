@@ -6826,11 +6826,13 @@ def _rejects_action_target_only(resp: httpx.Response) -> bool:
     return True
 
 
-def _inbox_question(args: _JsonObject) -> _JsonObject:
-    """The Inbox item that asks what a ``sys_user_inbox_ask`` call's *args* ask."""
+def _inbox_question(args: _JsonObject, conversation_id: str) -> _JsonObject:
+    """The Inbox item for *conversation_id*'s ``sys_user_inbox_ask`` call with *args*."""
     questions = args.get("questions")
-    # The same questions again are a duplicate; changed ones make a new item.
-    digest = hashlib.sha256(json.dumps(questions, sort_keys=True).encode()).hexdigest()[:12]
+    # Only the same call from the same session is a repeat: a looser match would hand one
+    # question the answer to another, such as an approval meant for a different change.
+    asked = json.dumps([conversation_id, args], sort_keys=True)
+    digest = hashlib.sha256(asked.encode()).hexdigest()[:12]
     return {
         "kind": "decision",
         "title": args.get("title"),
@@ -6903,7 +6905,7 @@ async def _execute_user_inbox_tool(
                 )
                 return _server_error(resp) if resp.status_code >= 400 else json.dumps(resp.json())
             asks = tool_name == "sys_user_inbox_ask"
-            item = _inbox_question(args) if asks else args
+            item = _inbox_question(args, conversation_id) if asks else args
             resp = await wait_out_rate_limits(
                 lambda: server_client.post(
                     "/v1/inbox/items", json=item, headers=post_headers, timeout=30.0
@@ -6936,14 +6938,14 @@ async def _execute_user_inbox_tool(
             reply = resp.json()
             if asks:
                 posted = reply["item"]
-                state = (
-                    {field: posted[field] for field in ("status", "resolution", "feedback_text")}
-                    if reply["duplicate"]
-                    else {"detail": _USER_INBOX_ASKED_DETAIL}
-                )
-                return json.dumps(
-                    {"item_id": posted["id"], "duplicate": reply["duplicate"], **state}
-                )
+                asked = {"item_id": posted["id"], "duplicate": reply["duplicate"]}
+                if not reply["duplicate"]:
+                    return json.dumps({**asked, "detail": _USER_INBOX_ASKED_DETAIL})
+                asked |= {f: posted[f] for f in ("status", "resolution", "feedback_text")}
+                if posted["resolved_at"] is not None:
+                    resolved_at = datetime.fromtimestamp(posted["resolved_at"], UTC)
+                    asked["resolved_at"] = resolved_at.isoformat()
+                return json.dumps(asked)
             if note is not None and isinstance(reply, dict):
                 reply = {**reply, "note": note}
             return json.dumps(reply)
