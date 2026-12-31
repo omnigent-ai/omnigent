@@ -2657,20 +2657,18 @@ describe("SettingsPage", () => {
     });
     const select = screen.getByTestId("archived-project-filter");
     expect(within(select).getByRole("option", { name: "All projects" })).toBeInTheDocument();
-    const alphaOption = within(select).getByRole("option", { name: "Alpha" });
-    const alphaIcon = alphaOption.querySelector('[data-testid="project-icon"]');
-    expect(alphaIcon).toHaveTextContent("🚀");
-    expect(alphaIcon).toHaveAttribute("aria-hidden", "true");
-    expect(alphaIcon?.nextElementSibling).toHaveTextContent("Alpha");
+    expect(within(select).getByRole("option", { name: "Alpha" })).toBeInTheDocument();
+    expect(within(select).getByRole("option", { name: "Beta" })).toBeInTheDocument();
+    // Native <select> renders leadingContent beside the selected value (upstream #19554).
+    const wrapper = select.parentElement!;
+    expect(wrapper.querySelector('[data-testid="project-icon"]')).toBeNull();
 
-    const betaOption = within(select).getByRole("option", { name: "Beta" });
-    const betaIcon = betaOption.querySelector('svg[aria-hidden="true"]');
-    expect(betaIcon).toBeInTheDocument();
-    expect(betaIcon?.nextElementSibling).toHaveTextContent("Beta");
-
-    // Picking a project narrows the list to that project's archived sessions.
+    // Picking a project narrows the list to that project's archived sessions and shows its icon.
     // Select values are discriminated (`project:<name>`), never the raw name.
     fireEvent.change(select, { target: { value: "project:Alpha" } });
+    const alphaIcon = wrapper.querySelector('[data-testid="project-icon"]');
+    expect(alphaIcon).toHaveTextContent("🚀");
+    expect(alphaIcon).toHaveAttribute("aria-hidden", "true");
     const rows = screen.getAllByTestId("archived-row");
     expect(rows).toHaveLength(1);
     expect(within(rows[0]).getByText("Alpha chat")).toBeInTheDocument();
