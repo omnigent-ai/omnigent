@@ -3369,6 +3369,25 @@ describe("space full screen contract", () => {
     expect(sidebar()).toHaveAttribute("data-open", "true");
   });
 
+  it("opens the space the session last showed from the phone header", async () => {
+    // A phone viewport: below the md breakpoint, where the header button shows.
+    const baseMatchMedia = window.matchMedia;
+    const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      ...baseMatchMedia(query),
+      matches: query === `(max-width: ${MOBILE_BREAKPOINT_PX - 0.02}px)`,
+    }));
+    onTestFinished(() => matchMedia.mockRestore());
+    const REPORT = spaceFixture({ id: "report", name: "Report" });
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD, REPORT]);
+    writeSessionWorkspaceState("conv_abc", { selectedSpaceKey: "space:report" });
+    renderSession("/c/conv_abc");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Open space Report" }));
+    const drawer = screen.getByTestId("space-panel-drawer");
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    expect(within(drawer).getByText("shows Report")).toBeInTheDocument();
+  });
+
   it("keeps a session's saved space tab through a failed load of its spaces, then applies its remembered full screen", async () => {
     mockConversations([
       { id: "conv_abc", permission_level: null },
