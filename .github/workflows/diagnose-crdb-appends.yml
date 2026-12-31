@@ -7,7 +7,7 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -28,4 +28,6 @@ jobs:
       - name: Probe
         env:
           OMNIGENT_TEST_DB_URI: cockroachdb+psycopg://root@localhost:${{ matrix.port }}/defaultdb?sslmode=disable
-        run: uv run pytest tests/stores/test_zz_append_probe.py -s -q --timeout=900 -p no:randomly
+        run: |
+          (while true; do uv run pytest tests/stores/test_conversation_store.py tests/stores/test_scheduled_task_store.py tests/stores/test_host_store.py tests/db -m "not databricks and not crdb_schema_ddl" -n 3 --dist=loadfile -q > /dev/null 2>&1; done) &
+          uv run pytest tests/stores/test_zz_append_probe.py -s -q --timeout=900 -p no:randomly
