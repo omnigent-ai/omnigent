@@ -1,6 +1,6 @@
 import { forwardRef, useState, type ComponentPropsWithoutRef } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { ListFilterIcon, HandIcon, UserRoundIcon } from "lucide-react";
+import { ListFilterIcon, HandIcon, UserRoundIcon, ShapesIcon } from "lucide-react";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import {
   FilterMenu,
@@ -13,6 +13,7 @@ import {
   listTicketOwnerCandidates,
   writeErrorMessage,
   type TicketActions,
+  type FactoryWorkRules,
 } from "@/lib/factoryApi";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
@@ -22,6 +23,8 @@ import {
   BOARD_MENU_TRIGGER_ON_CLASS,
 } from "./factoryBoardStyles";
 import { personName } from "./factoryTicketLabels";
+import { ticketLaneLabel, ticketLanes } from "./factoryTicketLanes";
+import type { ticketFilterRestrictions } from "./factoryTicketFilters";
 
 type TicketNeeds = NonNullable<TicketActions["needs"]>;
 
@@ -35,7 +38,17 @@ export function TicketFilterMenu({
   onOwnerChange,
   ownerAvailable,
   ownerCandidatesAvailable,
+  kind,
+  kinds,
+  onKindChange,
+  kindAvailable,
+  restrictions,
 }: {
+  kind?: string;
+  kinds?: FactoryWorkRules["kinds"];
+  onKindChange: (kind: string | undefined) => void;
+  kindAvailable: boolean;
+  restrictions: ReturnType<typeof ticketFilterRestrictions>;
   projectId: string;
   viewerId: string;
   needs: TicketNeeds | undefined;
@@ -56,6 +69,28 @@ export function TicketFilterMenu({
     enabled: false,
     retry: false,
   });
+  const configuredKinds = kinds ?? (kind ? [{ id: kind, name: kind }] : []);
+  const kindCategory: FilterMenuCategory = {
+    id: "kind",
+    label: "Kind",
+    icon: <ShapesIcon aria-hidden />,
+    disabledReason: restrictions.kind,
+    options: ticketLanes("kind", [
+      {
+        lanes: [
+          ...configuredKinds.map((configured) => ({
+            value: configured.id,
+            label: configured.name,
+          })),
+          { value: "", no_value: true },
+        ],
+      },
+    ]).map((lane) => ({
+      id: lane.value,
+      label: ticketLaneLabel("kind", lane),
+      checked: kind === lane.value,
+    })),
+  };
   const owners = [
     ...new Set([
       viewerId,
@@ -68,6 +103,7 @@ export function TicketFilterMenu({
   ];
   const owner: FilterMenuCategory = {
     id: "owner",
+    disabledReason: restrictions.owner,
     label: "Owner",
     icon: <UserRoundIcon aria-hidden />,
     options: owners.map((id) => ({
@@ -135,6 +171,7 @@ export function TicketFilterMenu({
       onOwnerChange(
         ownerIds.includes(option) ? ownerIds.filter((id) => id !== option) : [...ownerIds, option],
       );
+    else if (category === "kind") onKindChange(kind === option ? undefined : option);
     // The server takes one ask filter, so picking the other replaces it.
     else onNeedsChange(needs === option ? undefined : (option as TicketNeeds));
   };
@@ -146,6 +183,7 @@ export function TicketFilterMenu({
         if (
           next &&
           ownerAvailable &&
+          !restrictions.owner &&
           ownerCandidatesAvailable &&
           !people.data &&
           !people.isFetching
@@ -153,15 +191,24 @@ export function TicketFilterMenu({
           void people.refetch();
         }
       }}
-      categories={ownerAvailable ? [owner, action] : [action]}
+      categories={[
+        ...(ownerAvailable ? [owner] : []),
+        action,
+        ...(kindAvailable ? [kindCategory] : []),
+      ]}
       onToggle={toggle}
       // A phone has no room for a submenu beside the menu.
       inline={phone}
       onClear={() => {
         onNeedsChange(undefined);
         onOwnerChange([]);
+        onKindChange(undefined);
       }}
-      trigger={<TicketFilterButton applied={(needs ? 1 : 0) + ownerIds.length} />}
+      trigger={
+        <TicketFilterButton
+          applied={(needs ? 1 : 0) + ownerIds.length + (kind !== undefined ? 1 : 0)}
+        />
+      }
     />
   );
 }

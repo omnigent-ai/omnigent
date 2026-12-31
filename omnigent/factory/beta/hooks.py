@@ -29,7 +29,7 @@ from functools import partial
 from typing import TYPE_CHECKING, TypeVar
 
 from omnigent.factory.beta.cost import record
-from omnigent.factory.beta.memory import working_state_guidance
+from omnigent.factory.beta.memory import role_memory_guidance
 from omnigent.factory.beta.slack_manager import (
     clear_manager_checkpoint,
     first_start_marker,
@@ -86,7 +86,7 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
     previous_clear = runtime.slack_manager_clear_checkpoint
     clear_checkpoint = partial(clear_manager_checkpoint, runtime)
     runtime.slack_manager_clear_checkpoint = clear_checkpoint
-    stops = [runtime.register_working_state_guidance(partial(working_state_guidance, runtime))]
+    stops = [runtime.register_working_state_guidance(partial(role_memory_guidance, runtime))]
     turn_callbacks = list(TURN_END)
     if turn_callbacks:
         stops.append(

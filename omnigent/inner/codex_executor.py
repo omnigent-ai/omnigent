@@ -1642,12 +1642,23 @@ def materialize_codex_provider_config(
                 inline_provider[key] = value
             providers[provider_name] = inline_provider
             provider_config = inline_provider
+        resolved = (effective_providers or {}).get(provider_name)
+        effective = resolved if isinstance(resolved, Mapping) else provider_config
+        display_name = provider_config.get("name")
+        if not isinstance(display_name, str) or not display_name.strip():
+            # Codex validates this file on its own when persisting hook trust, and a
+            # --remote TUI loads it without the launcher's layers, so every table
+            # needs a name. Fall back to the id once no layer names the provider.
+            inherited_name = effective.get("name")
+            provider_config["name"] = (
+                inherited_name
+                if isinstance(inherited_name, str) and inherited_name.strip()
+                else provider_name
+            )
         provider_config["request_max_retries"] = policy.max_retries
         provider_config["stream_max_retries"] = policy.max_retries
         if policy.timeout_per_request_s is not None:
             provider_config["stream_idle_timeout_ms"] = int(policy.timeout_per_request_s * 1000)
-        resolved = (effective_providers or {}).get(provider_name)
-        effective = resolved if isinstance(resolved, Mapping) else provider_config
         base_url = effective.get("base_url")
         if isinstance(base_url, str) and is_databricks_ai_gateway_url(base_url):
             configured_name = provider_config.get("name")
@@ -5448,6 +5459,8 @@ class CodexExecutor(Executor):
         base_url_override: str | None = None,
         gateway_auth_command: str | None = None,
         gateway_auth_refresh_interval_ms: str | None = None,
+        gateway_auth_config: Mapping[str, object] | None = None,
+        gateway_profile_config_file: str | None = None,
         enable_web_search: bool = True,
         disable_native_tools: bool = False,
         retry_policy: RetryPolicy | None = None,
@@ -5504,6 +5517,8 @@ class CodexExecutor(Executor):
         :param gateway_auth_refresh_interval_ms: Refresh cadence as a string,
             e.g. ``"900000"``. Set from
             ``HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS``.
+        :param gateway_auth_config: Structured gateway auth command and timeout, when present.
+        :param gateway_profile_config_file: Selected profile file for direct gateway auth.
         :param enable_web_search: Leave Codex's built-in ``web_search`` tool
             enabled.  Set ``False`` to force the model to use only
             Omnigent-bridged tools.
@@ -5564,6 +5579,30 @@ class CodexExecutor(Executor):
         self._home_env_var = home_env_var
         self._home_dir_name = home_dir_name
         self._cli_owns_config = cli_owns_config
+        if gateway_auth_config is not None and (
+            not gateway
+            or brokered_gateway
+            or signer_launch_config is not None
+            or gateway_auth_command == BROKERED_CODEX_AUTH_COMMAND
+        ):
+            raise ValueError(
+                "structured Codex auth requires an unbrokered gateway with non-placeholder auth"
+            )
+        if gateway_profile_config_file is not None and (
+            not gateway
+            or not gateway_host
+            or brokered_gateway
+            or signer_launch_config is not None
+            or gateway_auth_command == BROKERED_CODEX_AUTH_COMMAND
+            or os_env is None
+            or os_env.sandbox is None
+            or os_env.sandbox.type != "none"
+            or not Path(gateway_profile_config_file).is_absolute()
+        ):
+            raise ValueError(
+                "Codex profile file forwarding requires an absolute path "
+                "on an unsandboxed direct gateway"
+            )
         resolved_codex = codex_path or self._find_cli()
         if not resolved_codex:
             raise ImportError(self._cli_missing_message())
@@ -5576,6 +5615,8 @@ class CodexExecutor(Executor):
         self._env = _clean_codex_env(
             () if brokered_gateway else declared_passthrough(self._os_env_spec)
         )
+        if gateway_profile_config_file is not None:
+            self._env["DATABRICKS_CONFIG_FILE"] = gateway_profile_config_file
         if self._brokered_gateway:
             if os_env is None or os_env.sandbox is None or os_env.sandbox.type == "none":
                 raise ValueError("brokered Codex gateway requires an active sandbox")
@@ -5722,6 +5763,7 @@ class CodexExecutor(Executor):
                     base_url=base_url,
                     auth_command=auth_command,
                     auth_refresh_interval_ms=self._gateway_auth_refresh_interval_ms,
+                    auth_config=gateway_auth_config,
                 )
             )
         if not enable_web_search and signer_launch_config is None:
