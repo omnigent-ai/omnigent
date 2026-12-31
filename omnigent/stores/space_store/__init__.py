@@ -45,6 +45,7 @@ __all__ = [
     "MAX_SPACE_NAME_CHARS",
     "OWNS_ANY_PAGES",
     "SPACE_ID_PATTERN",
+    "AccessWithheld",
     "BatchResult",
     "Busy",
     "CapacityExceeded",
@@ -84,6 +85,13 @@ class NotFound(StoreError):
     """The space, record or file does not exist."""
 
     code = "NOT_FOUND"
+
+
+class AccessWithheld(NotFound):
+    """The deployment's policy keeps it from the viewer for now, or couldn't be read.
+
+    Answered exactly like :class:`NotFound`; links the viewer saved to it are kept.
+    """
 
 
 class Conflict(StoreError):

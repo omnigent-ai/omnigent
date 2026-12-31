@@ -1384,7 +1384,7 @@ not have the new delivery correlation.
 
 | Event | Logged when | Extra attributes |
 | --- | --- | --- |
-| `scheduled_run_occurrence_observed` | A replica reads a due occurrence, before schedule validation or host ownership lookup. Repeated polls are suppressed by a per-replica LRU cache of 4,096 tasks. May repeat across replicas, restarts, or cache eviction. | `target`, `observed_at`, `rrule`, `timezone`, `schedule_anchor` |
+| `scheduled_run_occurrence_observed` | A replica reads a valid due occurrence it owns, before the page's startup capacity and stagger checks. No new page is read while startup capacity is full. Repeated polls are suppressed by a per-replica LRU cache of 4,096 tasks. May repeat with overlapping or changed ownership, restarts, or cache eviction; an occurrence with no owner is not logged. | `target`, `observed_at`, `rrule`, `timezone`, `schedule_anchor` |
 | `scheduled_run_claim_attempted` | The owning replica tries a due schedule occurrence, before the DB claim. May repeat on later polls. | `target` |
 | `scheduled_run_claimed` | A due occurrence or Run now request was claimed. | `target`, `host_id`, `claim_delay_seconds` |
 | `scheduled_run_claim_skipped` | The occurrence was already claimed, or the task changed, paused, or was deleted. | `target` |
