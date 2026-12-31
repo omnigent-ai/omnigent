@@ -920,10 +920,11 @@ def test_has_pending_from_matches_live_metadata_without_copying_content(
         "conv_expired", [_text_block("second")], origin=origin, created_by=author
     )
 
-    def unexpected_copy(_value: object) -> None:
-        raise AssertionError("metadata lookup must not copy message content")
+    def unexpected_read(_value: object) -> None:
+        raise AssertionError("metadata lookup must not read message content")
 
-    monkeypatch.setattr(pending_inputs.copy, "deepcopy", unexpected_copy)
+    monkeypatch.setattr(pending_inputs.copy, "deepcopy", unexpected_read)
+    monkeypatch.setattr(pending_inputs, "_content_text", unexpected_read)
     assert pending_inputs.has_pending_from("conv_a", origin=origin, created_by=author)
     assert not pending_inputs.has_pending_from(
         "conv_a", origin=origin, created_by="editor@example.com"

@@ -1306,8 +1306,8 @@ def has_pending_from(conversation_id: str, *, origin: str | None, created_by: st
         has not cancelled it by interrupting (see :func:`mark_interrupted`).
     """
     with _lock:
+        # Skip eviction: it reads message text; _active_entries already drops expired entries.
         now = _now()
-        _evict_stale_locked(conversation_id, now)
         return any(
             not entry.interrupted and entry.origin == origin and entry.created_by == created_by
             for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now)
