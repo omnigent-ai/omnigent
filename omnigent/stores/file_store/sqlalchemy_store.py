@@ -6,7 +6,7 @@ import builtins
 import json
 from typing import Any
 
-from sqlalchemy import Engine, asc, desc, func, select
+from sqlalchemy import Engine, asc, delete, desc, func, select
 from sqlalchemy.orm import Session, load_only
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -23,6 +23,7 @@ from omnigent.db.utils import (
     schema_options,
 )
 from omnigent.entities import PagedList, StoredFile
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.stores.file_store import FileStore
 
 
@@ -53,20 +54,61 @@ def _effective_blob_key(row: SqlFile) -> str:
 
 
 def _delete_rows_returning_orphans(
-    session: Session, rows: builtins.list[SqlFile]
+    session: Session,
+    rows: builtins.list[SqlFile],
+    *,
+    session_id: str | None = None,
+    batch_limit: int | None = None,
 ) -> builtins.list[str]:
-    """Delete *rows* and return the blob keys no surviving row (any session) still uses."""
-    blob_keys = {_effective_blob_key(row) for row in rows}
-    for row in rows:
-        session.delete(row)
-    session.flush()
+    """Delete *rows* (or a session's rows in bounded batches) and return orphaned blob keys."""
+    workspace_id = current_workspace_id()
+    if session_id is not None and batch_limit is not None:
+        blob_keys: set[str] = set()
+        while True:
+            stmt = (
+                select(SqlFile.id, SqlFile.blob_key)
+                .with_hint(
+                    SqlFile,
+                    "FORCE INDEX (ix_files_session_id_created_at)",
+                    dialect_name="mysql",
+                )
+                .where(
+                    SqlFile.workspace_id == workspace_id,
+                    SqlFile.session_id == session_id,
+                )
+                .order_by(asc(SqlFile.created_at), asc(SqlFile.id))
+                .limit(batch_limit)
+            )
+            with query_name_scope("omnigent.file_store.list_session_files_for_delete"):
+                batch = list(session.execute(stmt).all())
+            if not batch:
+                break
+            file_ids = [row_id for row_id, _ in batch]
+            for row_id, blob_key in batch:
+                blob_keys.add(blob_key if blob_key is not None else row_id)
+            session.execute(
+                delete(SqlFile)
+                .prefix_with("/*+ INDEX(files PRIMARY) */", dialect="mysql")
+                .where(
+                    SqlFile.workspace_id == workspace_id,
+                    SqlFile.id.in_(file_ids),
+                )
+            )
+            if len(batch) < batch_limit:
+                break
+        session.flush()
+    else:
+        blob_keys = {_effective_blob_key(row) for row in rows}
+        for row in rows:
+            session.delete(row)
+        session.flush()
     orphaned: builtins.list[str] = []
     for blob_key in blob_keys:
         with query_name_scope("omnigent.file_store.count_blob_key_refs"):
             still_referenced = session.execute(
                 select(SqlFile.id)
                 .where(
-                    SqlFile.workspace_id == current_workspace_id(),
+                    SqlFile.workspace_id == workspace_id,
                     func.coalesce(SqlFile.blob_key, SqlFile.id, type_=Uuid16())
                     == normalize_uuid(blob_key),
                 )
@@ -366,6 +408,13 @@ class SqlAlchemyFileStore(FileStore):
         """
 
         def write(session: Session) -> builtins.list[str]:
+            if bounded_store_reads_p2_enabled():
+                # D1 caps binds at 100 (workspace_id + <=99 file IDs).
+                batch_limit = 99 if self._engine.dialect.name == "cloudflare_d1" else 200
+                return _delete_rows_returning_orphans(
+                    session, [], session_id=session_id, batch_limit=batch_limit
+                )
+
             stmt = select(SqlFile).where(
                 SqlFile.workspace_id == current_workspace_id(),
                 SqlFile.session_id == session_id,
