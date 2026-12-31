@@ -1496,17 +1496,16 @@ async def test_relaunch_after_a_tui_switch_keeps_the_usage_of_the_root_it_left(
     tmp_path: Path,
 ) -> None:
     """A relaunched forwarder on the root the TUI switched to still counts the root it left."""
-    _bridge_on(tmp_path, _SESSION)
+    # The root left is the captured session; its history includes a billed compaction.
+    _bridge_on(tmp_path, _FIX_SESSION)
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     opencode.sessions["ses_2"] = OpenCodeSession(id="ses_2")
-    fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
-    await _tui_turn(fwd, _SESSION, "msg_u1", "msg_a1", cost=0.01, tokens=_tokens(100))
+    fwd = _forwarder(server, opencode, opencode_session_id=_FIX_SESSION, bridge_dir=tmp_path)
+    final_usage = _fixture("session.usage.updated", -1)
+    await fwd.handle_event(final_usage)
     await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2", cost=0.02, tokens=_tokens(20))
     opencode.history = {
-        _SESSION: [
-            {"id": "msg_u1", "type": "user"},
-            _assistant_message("msg_a1", cost=0.01, tokens=_tokens(100)),
-        ],
+        _FIX_SESSION: list(reversed(load_messages()["data"])),
         "ses_2": [
             {"id": "msg_u2", "type": "user"},
             _assistant_message("msg_a2", cost=0.02, tokens=_tokens(20)),
@@ -1520,10 +1519,33 @@ async def test_relaunch_after_a_tui_switch_keeps_the_usage_of_the_root_it_left(
     await relaunched.seed_dedupe_from_history()
     await _tui_turn(relaunched, "ses_2", "msg_u3", "msg_a3", cost=0.04, tokens=_tokens(3))
 
-    usage = _datas(relaunched_server.posts, "external_session_usage")
-    assert [(post["cumulative_cost_usd"], post["cumulative_input_tokens"]) for post in usage] == [
-        (0.03, 120),
-        (0.07, 123),
+    def cumulative(post: dict[str, Any]) -> tuple[float, int, int, int]:
+        return (
+            post["cumulative_cost_usd"],
+            post["cumulative_input_tokens"],
+            post["cumulative_output_tokens"],
+            post["cumulative_cache_read_input_tokens"],
+        )
+
+    totals = final_usage.data
+    tokens = totals["tokens"]
+    before_relaunch = (
+        round(totals["cost"] + 0.02, 6),
+        tokens["input"] + 20,
+        tokens["output"] + 1,
+        tokens["cache"]["read"],
+    )
+    assert cumulative(_datas(server.posts, "external_session_usage")[-1]) == before_relaunch
+    assert [
+        cumulative(post) for post in _datas(relaunched_server.posts, "external_session_usage")
+    ] == [
+        before_relaunch,
+        (
+            round(totals["cost"] + 0.06, 6),
+            tokens["input"] + 23,
+            tokens["output"] + 2,
+            tokens["cache"]["read"],
+        ),
     ]
 
 

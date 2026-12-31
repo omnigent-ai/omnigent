@@ -2146,7 +2146,11 @@ class OpenCodeNativeForwarder:
                 continue
             usage: dict[str, _AssistantUsage] = {}
             for message in messages:
-                if not isinstance(message, Mapping) or message.get("type") != "assistant":
+                # Assistant and compaction records together sum to the session's billed totals.
+                if not isinstance(message, Mapping) or message.get("type") not in (
+                    "assistant",
+                    "compaction",
+                ):
                     continue
                 message_id = _str_field(message, "id")
                 step = _step_usage(message, _model_ref(message.get("model")))
