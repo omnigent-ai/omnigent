@@ -1966,7 +1966,8 @@ def _prepare_opencode_native_fork(
 
     Copies the source conversation's OpenCode DB into *bridge_dir* so the
     clone's ``opencode serve`` can fork the source session, the one its bridge
-    state last targeted after any TUI switch. Only an unbound
+    state last targeted after any TUI switch. A retry forks the session its
+    earlier copy was staged for. Only an unbound
     clone whose source ran opencode in the same workspace qualifies; every
     other case returns ``None`` and the launch falls back to the preamble.
 
@@ -1980,6 +1981,7 @@ def _prepare_opencode_native_fork(
         copy_opencode_database_for_fork,
         opencode_db_path_for_bridge_dir,
         read_bridge_state,
+        staged_fork_source_session,
     )
 
     source_conversation = launch_config.fork_source_id
@@ -1997,13 +1999,14 @@ def _prepare_opencode_native_fork(
     # A forked session inherits the parent's directory, so only fork in place.
     if source_state is not None and source_state.workspace not in (None, workspace):
         return None
-    if source_state is not None:
-        source_session = source_state.opencode_session_id
     # A relaunch before the clone recorded its own session id finds the earlier
     # copy in place; re-copying would delete the turns run on it since the fork.
+    # The source's TUI may have switched since; an older runner's copy used the label.
     if opencode_db_path_for_bridge_dir(bridge_dir).exists():
-        return source_session
-    if not copy_opencode_database_for_fork(source_bridge_dir, bridge_dir):
+        return staged_fork_source_session(bridge_dir) or source_session
+    if source_state is not None:
+        source_session = source_state.opencode_session_id
+    if not copy_opencode_database_for_fork(source_bridge_dir, bridge_dir, source_session):
         return None
     return source_session
 

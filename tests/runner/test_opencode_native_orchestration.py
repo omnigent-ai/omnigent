@@ -13,6 +13,7 @@ from omnigent.harnesses.opencode_native import bridge as opencode_bridge
 from omnigent.harnesses.opencode_native.bridge import (
     OpenCodeNativeBridgeState,
     opencode_db_path_for_bridge_dir,
+    update_opencode_session_id,
     write_bridge_state,
 )
 from omnigent.runner.native.orchestration import (
@@ -176,23 +177,32 @@ def test_prepare_native_fork_keeps_an_existing_clone_db(bridge_root: Path) -> No
     """A relaunch before the clone saved its session id must not wipe its turns."""
     import sqlite3
 
-    _seed_source("/repo")
+    _seed_source("/repo", "ses_switched_in_tui")
     clone_dir = opencode_bridge.prepare_bridge_dir("conv_clone")
-    assert _prepare_opencode_native_fork(_fork_config(), bridge_dir=clone_dir, workspace="/repo")
+    assert (
+        _prepare_opencode_native_fork(_fork_config(), bridge_dir=clone_dir, workspace="/repo")
+        == "ses_switched_in_tui"
+    )
     clone_db = opencode_db_path_for_bridge_dir(clone_dir)
     with sqlite3.connect(clone_db) as conn:
         conn.execute("INSERT INTO session_v2 VALUES ('ses_clone', NULL)")
     conn.close()
+    # Before the retry, the source's TUI switches to a session the staged copy lacks.
+    source_dir = opencode_bridge.bridge_dir_for_bridge_id("conv_source")
+    with sqlite3.connect(opencode_db_path_for_bridge_dir(source_dir)) as conn:
+        conn.execute("INSERT INTO session_v2 VALUES ('ses_after_staging', 1)")
+    conn.close()
+    update_opencode_session_id(source_dir, "ses_after_staging")
 
     relaunched = _prepare_opencode_native_fork(
         _fork_config(), bridge_dir=clone_dir, workspace="/repo"
     )
 
-    assert relaunched == "ses_src"
+    assert relaunched == "ses_switched_in_tui"
     with sqlite3.connect(clone_db) as conn:
         ids = {row[0] for row in conn.execute("SELECT id FROM session_v2")}
     conn.close()
-    assert ids == {"ses_src", "ses_clone"}
+    assert ids == {"ses_src", "ses_switched_in_tui", "ses_clone"}
 
 
 def test_prepare_native_fork_skips_unreachable_source(bridge_root: Path) -> None:

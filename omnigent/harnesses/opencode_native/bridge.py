@@ -69,6 +69,8 @@ OPENCODE_DB_FILENAME = "opencode.db"
 _STATE_FILE = "state.json"
 # The last published state, kept while a relaunch runs so a failed launch loses nothing.
 _RETIRED_STATE_FILE = "state.retired.json"
+# The source session a staged fork copy was taken for, so a retry forks the same one.
+_FORK_SOURCE_FILE = "fork_source_session"
 _AUTH_SECRET_FILE = "auth.secret"
 _XDG_DATA_DIR = "xdg-data"
 _XDG_CONFIG_DIR = "xdg-config"
@@ -620,20 +622,50 @@ def snapshot_opencode_database(source: Path, dest_bridge_dir: Path) -> bool:
     return True
 
 
-def copy_opencode_database_for_fork(source_bridge_dir: Path, dest_bridge_dir: Path) -> bool:
+def copy_opencode_database_for_fork(
+    source_bridge_dir: Path, dest_bridge_dir: Path, source_session_id: str
+) -> bool:
     """
     Snapshot a source conversation's OpenCode DB into a fork's bridge dir.
 
     The fork's own ``opencode serve`` must see the source session to run
     ``POST /api/session/{id}/fork``; see :func:`snapshot_opencode_database`.
+    *source_session_id* is recorded with the copy for
+    :func:`staged_fork_source_session`.
 
     :param source_bridge_dir: Bridge dir of the conversation being forked.
     :param dest_bridge_dir: Bridge dir of the new (forked) conversation.
-    :returns: ``True`` when the copy is in place, else ``False``.
+    :param source_session_id: Source session the fork will copy, e.g.
+        ``"ses_abc123"``.
+    :returns: ``True`` when the copy and its source session are in place,
+        else ``False`` with no copy left behind.
     """
-    return snapshot_opencode_database(
+    dest = opencode_db_path_for_bridge_dir(dest_bridge_dir)
+    if not snapshot_opencode_database(
         opencode_db_path_for_bridge_dir(source_bridge_dir), dest_bridge_dir
-    )
+    ):
+        return False
+    try:
+        _atomic_write_text(dest_bridge_dir / _FORK_SOURCE_FILE, source_session_id)
+    except OSError:
+        _remove_database_files(dest)
+        return False
+    return True
+
+
+def staged_fork_source_session(bridge_dir: Path) -> str | None:
+    """
+    Return the source session a fork copy in *bridge_dir* was staged for.
+
+    :param bridge_dir: Bridge dir of the forked conversation.
+    :returns: The session :func:`copy_opencode_database_for_fork` recorded,
+        or ``None`` when there is none (e.g. a copy an older runner staged).
+    """
+    try:
+        session_id = (bridge_dir / _FORK_SOURCE_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return session_id or None
 
 
 def user_opencode_config_paths() -> list[Path]:

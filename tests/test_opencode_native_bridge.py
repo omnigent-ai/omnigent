@@ -31,6 +31,7 @@ from omnigent.harnesses.opencode_native.bridge import (
     record_web_prompt_id,
     retire_bridge_state,
     snapshot_opencode_database,
+    staged_fork_source_session,
     update_active_message_id,
     update_last_applied_model,
     update_last_event_id,
@@ -844,8 +845,9 @@ def test_copy_opencode_database_for_fork_releases_claims(tmp_path: Path) -> None
     )
     writer.commit()
 
-    assert copy_opencode_database_for_fork(source_dir, dest_dir) is True
+    assert copy_opencode_database_for_fork(source_dir, dest_dir, "ses_src") is True
 
+    assert staged_fork_source_session(dest_dir) == "ses_src"
     dest = opencode_db_path_for_bridge_dir(dest_dir)
     with sqlite3.connect(dest) as conn:
         rows = conn.execute("SELECT id, time_suspended FROM session_v2").fetchall()
@@ -892,7 +894,7 @@ def test_copy_opencode_database_for_fork_preserves_uncheckpointed_source_wal(
     }
     assert "-wal" in before, "the fixture must leave rows sitting in an uncheckpointed WAL"
 
-    assert copy_opencode_database_for_fork(source_dir, dest_dir) is True
+    assert copy_opencode_database_for_fork(source_dir, dest_dir, "ses_src") is True
 
     with sqlite3.connect(opencode_db_path_for_bridge_dir(dest_dir)) as conn:
         rows = conn.execute("SELECT id FROM session_v2").fetchall()
@@ -910,8 +912,11 @@ def test_copy_opencode_database_for_fork_preserves_uncheckpointed_source_wal(
 
 def test_copy_opencode_database_for_fork_missing_source(tmp_path: Path) -> None:
     (tmp_path / "dest").mkdir()
-    assert copy_opencode_database_for_fork(tmp_path / "source", tmp_path / "dest") is False
+    assert (
+        copy_opencode_database_for_fork(tmp_path / "source", tmp_path / "dest", "ses_src") is False
+    )
     assert not opencode_db_path_for_bridge_dir(tmp_path / "dest").exists()
+    assert staged_fork_source_session(tmp_path / "dest") is None
 
 
 def test_copy_opencode_database_for_fork_unknown_schema_leaves_no_copy(tmp_path: Path) -> None:
@@ -923,7 +928,7 @@ def test_copy_opencode_database_for_fork_unknown_schema_leaves_no_copy(tmp_path:
         conn.execute("CREATE TABLE unrelated (id TEXT)")
     conn.close()
 
-    assert copy_opencode_database_for_fork(source_dir, dest_dir) is False
+    assert copy_opencode_database_for_fork(source_dir, dest_dir, "ses_src") is False
     assert not opencode_db_path_for_bridge_dir(dest_dir).exists()
 
 
