@@ -1110,7 +1110,9 @@ describe("New space tab", () => {
     fireEvent.click(within(content).getByRole("button", { name: "Build" }));
 
     await waitFor(() => expect(openSpaceSession).toHaveBeenCalled());
-    expect(createSpace).toHaveBeenCalledWith("An incident tracker for my team");
+    expect(createSpace).toHaveBeenCalledWith("An incident tracker for my team", undefined, {
+      source: "session_rail",
+    });
     expect(linkSpaceToSession).toHaveBeenCalledWith("3", "conv_1", true, { handlesActions: true });
     const [space, message, , options] = vi.mocked(openSpaceSession).mock.calls[0];
     expect(space).toBe(created);

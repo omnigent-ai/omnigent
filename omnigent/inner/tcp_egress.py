@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from . import tcp_egress_wire
 from .datamodel import TcpEgressLoopbackBinding, TcpEgressRoute
+from .egress.grants import GrantEnforcementStatus, SandboxNetworkGrants
 from .sandbox import cleanup_private_tmpdir, create_private_tmpdir
 from .tcp_egress_policy import (
     is_blocked_tcp_address,
@@ -238,6 +239,10 @@ class TcpEgressBroker:
     affected opens and streams immediately. The existing server loop also checks
     active streams on its 50 ms serve loop, so idle expiry needs no controller update. Without
     the option there is no policy tracking, callback, timer or extra task.
+
+    Optional ``network_grants`` owns that predicate and its update notification.
+    It requires distinct host/port pairs; ``baseline_routes`` names static routes
+    whose access remains independent of approvals. No production caller opts in.
     """
 
     def __init__(
@@ -246,12 +251,32 @@ class TcpEgressBroker:
         socket_path: Path,
         *,
         destination_allowed: Callable[[str, int], bool] | None = None,
+        network_grants: SandboxNetworkGrants | None = None,
+        baseline_routes: frozenset[str] = frozenset(),
     ) -> None:
         if sys.platform == "win32":
             raise TcpEgressDenied("TCP egress requires a Unix sandbox backend")
         if destination_allowed is not None and not callable(destination_allowed):
             raise ValueError("destination_allowed must be callable")
         self.routes = {route.name: route for route in normalize_tcp_egress(routes)}
+        if baseline_routes and network_grants is None:
+            raise ValueError("baseline routes require owned network grants")
+        if network_grants is not None and destination_allowed is not None:
+            raise ValueError("owned grants and a custom destination policy are mutually exclusive")
+        self.network_grants = network_grants
+        self._baseline_destinations: frozenset[tuple[str, int]] = frozenset()
+        if network_grants is not None:
+            destinations = {(route.host, route.port) for route in self.routes.values()}
+            if len(destinations) != len(self.routes):
+                raise ValueError("owned grants require distinct TCP host and port pairs")
+            if not baseline_routes <= self.routes.keys():
+                raise ValueError("baseline routes must belong to the static route set")
+            for host, port in destinations:
+                network_grants.inspect(host, port)
+            self._baseline_destinations = frozenset(
+                (self.routes[name].host, self.routes[name].port) for name in baseline_routes
+            )
+            destination_allowed = self._granted_destination_allowed
         self.socket_path = socket_path
         self.token = secrets.token_urlsafe(32)
         self._condition = threading.Condition()
@@ -268,7 +293,11 @@ class TcpEgressBroker:
         self._server.broker = self
         if destination_allowed is not None:
             self._server.service_actions = self.policy_changed
+        claimed_grants = False
         try:
+            if network_grants is not None:
+                network_grants._claim(self.policy_changed)
+                claimed_grants = True
             os.chmod(socket_path, 0o600)
             self._thread = threading.Thread(
                 target=self._server.serve_forever,
@@ -277,9 +306,40 @@ class TcpEgressBroker:
             )
             self._thread.start()
         except BaseException:
+            if claimed_grants and network_grants is not None:
+                network_grants.close()
             self._server.server_close()
             socket_path.unlink(missing_ok=True)
             raise
+
+    def _granted_destination_allowed(self, host: str, port: int) -> bool:
+        # The broker condition is held: never wait for a grant writer's lock.
+        assert self.network_grants is not None
+        return (
+            host,
+            port,
+        ) in self._baseline_destinations or self.network_grants.allows_without_waiting(host, port)
+
+    @property
+    def network_control_available(self) -> bool:
+        """Require the owned broker lifetime to be serving."""
+        return self.network_grants is not None and not self._closed and self._thread.is_alive()
+
+    def network_grant_status(self, route: TcpEgressRoute) -> GrantEnforcementStatus | None:
+        """Observe an exact owned route, retaining draining handlers as uncertain."""
+        if self.network_grants is None or self.routes.get(route.name) != route:
+            return None
+        with self._condition:
+            assert self._policy_streams is not None
+            enforcing = self.network_control_available
+            streams = [stream for stream in self._policy_streams.values() if stream.route == route]
+            baseline = enforcing and (route.host, route.port) in self._baseline_destinations
+            return GrantEnforcementStatus(
+                enforcing=enforcing and not any(stream.denied for stream in streams),
+                optional=True,
+                baseline=baseline,
+                traffic_stopped=baseline or not streams,
+            )
 
     def policy_changed(self) -> None:
         """Recheck live effective access after a trusted in-process policy update.
@@ -500,6 +560,8 @@ class TcpEgressBroker:
             self.hosts_path = None
 
     def stop(self) -> None:
+        if self.network_grants is not None:
+            self.network_grants.close()
         with self._condition:
             if self._closed:
                 return

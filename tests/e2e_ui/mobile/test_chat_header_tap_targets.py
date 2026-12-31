@@ -184,6 +184,8 @@ def test_header_kebab_meets_mobile_tap_target(
         _beat(page)
         page.keyboard.press("Escape")
         expect(menu).not_to_be_visible(timeout=5_000)
+        # The closed menu hands focus back late, which would close a menu reopened before that.
+        expect(kebab).to_be_focused(timeout=5_000)
 
         # Journey step 2: press inside the 44px minimum zone, 1px outside a
         # 40px hit box (21px left of centre: |offset| > 40/2, < 44/2, with a

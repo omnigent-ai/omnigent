@@ -5,6 +5,8 @@ from __future__ import annotations
 import pytest
 
 from omnigent.spaces import service as service_module
+from omnigent.spaces.access import WITHHELD
+from omnigent.stores.space_store import NotFound
 from tests.spaces.conftest import READ, Fixture, GrantedAccess, person
 from tests.spaces.test_space_service import publish_board
 
@@ -96,6 +98,27 @@ def test_the_list_keeps_the_most_recent_and_doesnt_rewrite_on_every_open(
     # Opening an older one again brings it to the front.
     reader.content(apps[1]["id"])
     assert opened_ids(reader) == [apps[1]["id"], apps[2]["id"]]
+
+
+def test_a_withheld_space_is_hidden_but_its_entry_is_kept(unlisted: Fixture) -> None:
+    owner = unlisted.service(1)
+    app, revoked = publish_board(owner), publish_board(owner)
+    unlisted.access.share(app, 2, READ)
+    unlisted.access.share(revoked, 2, READ)
+    reader = unlisted.service(2)
+    reader.content(app["id"])
+    reader.content(revoked["id"])
+
+    unlisted.access.share(app, 2, WITHHELD)
+    del unlisted.access.grants[person(2), revoked["id"]]
+    assert reader.shared()["items"] == []
+    with pytest.raises(NotFound):
+        reader.content(app["id"])
+    # The revoked one is forgotten; the withheld one only hidden.
+    assert opened_ids(reader) == [app["id"]]
+
+    unlisted.access.share(app, 2, READ)
+    assert [item["id"] for item in reader.shared()["items"]] == [app["id"]]
 
 
 def test_shared_pages_through_the_opened_list(unlisted: Fixture) -> None:

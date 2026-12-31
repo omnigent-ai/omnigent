@@ -34,6 +34,10 @@ ROUTER = "No agent on the ticket could take it, so it comes to you as the projec
 MENTIONED_AWAY = (
     "The roles they @mentioned aren't running, so it comes to you as the project's router."
 )
+FINISHED_COMMENT_NOTE = (
+    "This ticket is in an end stage; if the comment asks for more work, "
+    "move it back to an active stage first."
+)
 #: Longest text a turn quotes; the ticket holds all of it.
 QUOTE_MAX_CHARS = 3_000
 _REPLY = (
@@ -83,13 +87,16 @@ def _ticket_text(ticket: Ticket, text: str) -> str:
 
 
 # web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
-def comment_turn(ticket: Ticket, author: str | None, text: str, why: str) -> str:
+def comment_turn(
+    ticket: Ticket, author: str | None, text: str, why: str, *, finished: bool = False
+) -> str:
     """The turn a session gets for a person's comment."""
     person = author or "The project owner"
+    finished_note = f"{FINISHED_COMMENT_NOTE}\n\n" if finished else ""
     return (
         f"{person} commented on ticket `{ticket.id}`. {why}\n\n"
         f"{fenced('TICKET_COMMENT', f'Ticket comment from {person}', _ticket_text(ticket, text))}"
-        f"\n\nOnly you were asked to answer it. {_REPLY}"
+        f"\n\n{finished_note}Only you were asked to answer it. {_REPLY}"
     )
 
 

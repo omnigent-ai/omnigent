@@ -341,6 +341,146 @@ async def test_memory_routes_round_trip_and_share_levels(make: Any, db_uri: str)
 
 
 @pytest.mark.asyncio
+async def test_memory_edit_route_atomicity_limits_and_access(make: Any, db_uri: str) -> None:
+    """PATCH preserves entries on refusal and admits the same project editors as PUT."""
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    endpoint = f"/v1/projects/{project}/memory/entry"
+    path, text = "/project/progress", "draft ready ready\nNext: review"
+    assert (await client.put(endpoint, json={"path": path, "text": text})).status_code == 200
+    for edits, append, expected in (
+        ([{"old_text": "draft", "new_text": "é"}], None, "é ready ready\nNext: review"),
+        (
+            [
+                {"old_text": "review", "new_text": "approved"},
+                {"old_text": "approved", "new_text": "shipped"},
+            ],
+            "!",
+            "é ready ready\nNext: shipped!",
+        ),
+        ([], "\nSaved.", "é ready ready\nNext: shipped!\nSaved."),
+    ):
+        response = await client.patch(
+            endpoint, json={"path": path, "edits": edits, "append_text": append}
+        )
+        assert response.status_code == 200, response.text
+        assert response.json() == {"path": path, "bytes": len(expected.encode("utf-8"))}
+        assert (await client.get(endpoint, params={"path": path})).json() == {
+            "path": path,
+            "text": expected,
+        }
+    for old_text, reason in (
+        ("missing", "matched nothing"),
+        ("ready", "matched more than one place"),
+    ):
+        response = await client.patch(
+            endpoint,
+            json={
+                "path": path,
+                "edits": [
+                    {"old_text": "é", "new_text": "changed"},
+                    {"old_text": old_text, "new_text": "replacement"},
+                ],
+            },
+        )
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["message"] == f"Memory edit 1 {reason}"
+    response = await client.patch(endpoint, json={"path": path, "append_text": "x" * 16_384})
+    assert response.status_code == 409, response.text
+    assert "16,384 bytes" in response.json()["error"]["message"]
+    assert (await client.get(endpoint, params={"path": path})).json()["text"] == expected
+    response = await client.patch(
+        endpoint, json={"path": "/project/missing", "append_text": "cannot create"}
+    )
+    assert response.status_code == 404, response.text
+    assert (await client.get(endpoint, params={"path": "/project/missing"})).status_code == 404
+    for invalid in (
+        {"path": path},
+        {"path": path, "edits": [{"old_text": "", "new_text": "x"}]},
+        {
+            "path": path,
+            "edits": [{"old_text": "a" * 16_384, "new_text": "b" * 16_384}],
+            "append_text": "x",
+        },
+    ):
+        assert (await client.patch(endpoint, json=invalid)).status_code == 422
+    shares = SqlProjectShareProvider(db_uri)
+    entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+    assert entity is not None
+    bob, body = {"X-Forwarded-Email": BOB}, {"path": path, "append_text": "\nEditor."}
+    shares.grant(entity, BOB, LEVEL_READ, actor=ALICE)
+    assert (await client.patch(endpoint, json=body, headers=bob)).status_code == 403
+    shares.grant(entity, BOB, LEVEL_EDIT, actor=ALICE)
+    assert (await client.patch(endpoint, json=body, headers=bob)).status_code == 200
+    assert (await client.get(endpoint, params={"path": path})).json()[
+        "text"
+    ] == expected + "\nEditor."
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    assert (await client.patch(endpoint, json=body)).status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lead", [False, True], ids=["role", "lead"])
+async def test_memory_edit_tool_role_permissions(make: Any, lead: bool) -> None:
+    """Edits share write's role boundaries, including replaced and unassigned sessions."""
+    from omnigent.factory.beta.memory import ProjectMemory
+    from omnigent.factory.beta.tools import BetaToolProvider
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    app, _, project, session_id = await make("factory", opted_in=True)
+    runtime = app.state.factory
+    role = (
+        runtime.identities.get_identity(project, LEAD_IDENTITY_UUID)
+        if lead
+        else runtime.identities.create_identity(project, actor_user_id=None, name="Builder")
+    )
+    sessions = runtime.conversation_store
+    sessions.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+    assert runtime.identities.set_active_session(project, role.id, session_id, expected=None)
+    session = sessions.get_conversation(session_id)
+    provider = BetaToolProvider(runtime)
+    memory = ProjectMemory(runtime.beta, project)
+    own_path = f"/identities/{'orchestrator' if lead else role.id}/working-state"
+    for path, permitted in (
+        ("/project/progress", lead),
+        ("/identities/other/progress", False),
+        (own_path, True),
+    ):
+        memory.write(path, "Status: pending")
+        result = await provider.call(
+            session,
+            "memory_edit",
+            {
+                "path": "working-state" if path == own_path else path,
+                "edits": [{"old_text": "pending", "new_text": "done"}],
+            },
+            None,
+        )
+        assert bool(result.get("isError")) is not permitted, result
+        assert memory.read(path)["text"] == ("Status: done" if permitted else "Status: pending")
+        if permitted:
+            assert result["result"]["output"] == "Memory edited (12 bytes)."
+        else:
+            assert (
+                "Only the Lead" in result["result"]["output"]
+                or "another role" in result["result"]["output"]
+            )
+    replacement = sessions.create_conversation(
+        project_id=project, agent_id=session.agent_id, labels={PROJECT_IDENTITY_LABEL_KEY: role.id}
+    )
+    assert runtime.identities.set_active_session(
+        project, role.id, replacement.id, expected=session_id
+    )
+    ordinary = sessions.create_conversation(project_id=project, agent_id=session.agent_id)
+    for author in (session, ordinary):
+        result = await provider.call(
+            author, "memory_edit", {"path": own_path, "append_text": "must not append"}, None
+        )
+        assert result.get("isError"), result
+    assert memory.read(own_path)["text"] == "Status: done"
+
+
+@pytest.mark.asyncio
 async def test_kpi_definitions_routes_and_numeric_history(make: Any) -> None:
     """KPI revisions and role heads retain numeric history and recover unreadable definitions."""
     app, client, project, _ = await make("factory", opted_in=True)
