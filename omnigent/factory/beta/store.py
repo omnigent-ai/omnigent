@@ -43,7 +43,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import batched
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast, overload
 
 import zstandard
 from sqlalchemy import (
@@ -1975,6 +1975,7 @@ class SqlAlchemyBetaFactoryStore:
 
         return self._write("reserve_doc", write)
 
+    @overload
     def update_doc(
         self,
         project_id: str,
@@ -1988,7 +1989,41 @@ class SqlAlchemyBetaFactoryStore:
         claim_kind: str | None = None,
         take_quota: bool = True,
         conflict_message: str | None = None,
-    ) -> bool:
+        return_payload: Literal[False] = False,
+    ) -> bool: ...
+
+    @overload
+    def update_doc(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        change: Callable[[dict[str, Any]], dict[str, Any] | None],
+        *,
+        matches: Callable[[dict[str, Any]], bool] | None = None,
+        renew: bool = False,
+        create: dict[str, Any] | None = None,
+        claim_kind: str | None = None,
+        take_quota: bool = True,
+        conflict_message: str | None = None,
+        return_payload: Literal[True],
+    ) -> dict[str, Any] | None: ...
+
+    def update_doc(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        change: Callable[[dict[str, Any]], dict[str, Any] | None],
+        *,
+        matches: Callable[[dict[str, Any]], bool] | None = None,
+        renew: bool = False,
+        create: dict[str, Any] | None = None,
+        claim_kind: str | None = None,
+        take_quota: bool = True,
+        conflict_message: str | None = None,
+        return_payload: bool = False,
+    ) -> bool | dict[str, Any] | None:
         """Change an existing payload under its row lock, keeping its original expiry
         unless ``renew`` restarts its kind's time to live from now.
 
@@ -2001,6 +2036,8 @@ class SqlAlchemyBetaFactoryStore:
         Without *take_quota*, the write doesn't spend a write token. With
         *conflict_message*, a missing or damaged document, or one ``matches`` refuses,
         raises :class:`BetaRevisionConflictError` under the lock instead of returning False.
+        With *return_payload*, return the final payload from the successful transaction,
+        including on a no-op, or None when refused, rather than whether it wrote.
 
         :raises BetaCapError: When ``create`` would pass a cap. Don't retry it in a loop.
         """
@@ -2018,18 +2055,18 @@ class SqlAlchemyBetaFactoryStore:
                 raise BetaStoreError("create can't be combined with matches or claim_kind")
             _require_version(create)
         if not self._gate(project):
-            return False
+            return None if return_payload else False
         workspace, now = current_workspace_id(), int(self._clock())
         if take_quota:
             self._take_write(workspace, project, kind, spec)
         pk = _doc_pk(workspace, project, spec.code, raw_key)
 
-        def refused() -> bool:
+        def refused() -> bool | None:
             if conflict_message is not None:
                 raise BetaRevisionConflictError(conflict_message)
-            return False
+            return None if return_payload else False
 
-        def write(session: Session) -> bool:
+        def write(session: Session) -> bool | dict[str, Any] | None:
             current = _compare_locked(session, pk, matches)
             if not current:
                 if create is None:
@@ -2040,16 +2077,16 @@ class SqlAlchemyBetaFactoryStore:
                 self._upsert(
                     session, workspace, project, spec, raw_key, now, create, exists=exists
                 )
-                return True
+                return create if return_payload else True
             changed = change(current)
             if changed is None:
-                return False
+                return current if return_payload else False
             _require_version(changed)
             values: dict[str, Any] = {"payload": changed, "updated_at": now}
             if renew and spec.ttl_days is not None:
                 values["expires_day"] = day_of(now) + spec.ttl_days
             session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))
-            return True
+            return changed if return_payload else True
 
         return self._write("update_claim_metadata" if claim_kind else "update_doc", write)
 
@@ -2223,12 +2260,13 @@ class SqlAlchemyBetaFactoryStore:
         kind: str,
         key: str,
         *,
-        claim_kind: str,
+        claim_kind: str | None,
         expected_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Delete a project's *kind* document and, in the same transaction, the
         workspace-wide *claim_kind* claim its payload names, while that claim still
-        names this document.
+        names this document. With *claim_kind* None, a document that holds no claim is
+        deleted under the same check.
 
         A damaged document is deleted without its claim, which the retention sweep
         then releases. Expected metadata is compared under the document lock before
@@ -2240,12 +2278,15 @@ class SqlAlchemyBetaFactoryStore:
             opened now. Nothing is deleted.
         """
         project = _project(project_id)
-        pair = _pair(kind, project, claim_kind)
-        raw_key = _key(pair.holder, key)
+        if claim_kind is None:
+            _refuse_paired(kind)
+        pair = _pair(kind, project, claim_kind) if claim_kind else None
+        holder = pair.holder if pair is not None else _doc_kind(kind, project)
+        raw_key = _key(holder, key)
         if not self._gate(project):
             return None
         workspace, now = current_workspace_id(), int(self._clock())
-        pk = _doc_pk(workspace, project, pair.holder.code, raw_key)
+        pk = _doc_pk(workspace, project, holder.code, raw_key)
 
         def write(session: Session) -> dict[str, Any] | None:
             current = _locked_payload(session, pk)
@@ -2253,11 +2294,12 @@ class SqlAlchemyBetaFactoryStore:
                 return None
             if _metadata_changed(current, expected_metadata):
                 raise BetaRevisionConflictError("The document changed before deletion")
-            self._release(
-                session, workspace, (project, key), pair, current.get(pair.key_field), now
-            )
+            if pair is not None:
+                self._release(
+                    session, workspace, (project, key), pair, current.get(pair.key_field), now
+                )
             session.execute(delete(SqlBetaFactoryDoc).where(*pk))
-            self._count(session, workspace, project, pair.holder, -1, now)
+            self._count(session, workspace, project, holder, -1, now)
             return current
 
         return self._write("delete_doc_with_claim", write)

@@ -54,12 +54,8 @@ class ConnectionProvider:
     remove: str
     #: The document field naming a watcher the connection created, which it may delete.
     created_task_field: str
-    #: Where its document names whose account it runs as; cleanup acts as them.
-    owner_path: tuple[str, ...]
     #: The audit stream for its watcher's lifecycle, if it has one.
     audit_stream: str | None
-    #: Has a Repair route in Connections.
-    repairable: bool = False
     #: The MCP services its watcher's agent may load.
     mcp_services: tuple[str, ...] = ()
     #: Whether its replies can post as the Omnigent bot instead of the Lead's account.
@@ -77,10 +73,17 @@ class ConnectionProvider:
     live: bool = False
 
     def owner(self, payload: Mapping[str, Any]) -> str | None:
-        """The account a document's watcher runs as, or None when it isn't a string."""
-        value: Any = payload
-        for name in self.owner_path:
-            value = value.get(name) if isinstance(value, Mapping) else None
+        """The account a document's watcher runs as, which cleanup acts as too, or None when
+        it isn't a string.
+
+        Every connection records it as ``account_ref.principal_user_id``. A Slack link saved
+        before links recorded it ran as the person who linked it, its ``linked_by``.
+        """
+        account = payload.get("account_ref")
+        if account is None and self.kind == "slack_binding":
+            value = payload.get("linked_by")
+        else:
+            value = account.get("principal_user_id") if isinstance(account, Mapping) else None
         return value if isinstance(value, str) else None
 
 
@@ -92,7 +95,6 @@ def _rule(source: str, name: str, source_name: str, **details: Any) -> Connectio
         "connection",
         "disconnect",
         "manager_task_id",
-        ("account_ref", "principal_user_id"),
         None,
         source_name=source_name,
         **details,
@@ -137,9 +139,7 @@ PROVIDERS = {
             "link",
             "unlink",
             "created_manager_task_id",
-            ("linked_by",),
             "slack_audit",
-            repairable=True,
             mcp_services=("slack",),
             bot_sender=True,
         ),
@@ -166,7 +166,10 @@ PROVIDERS = {
             account_instructions=GITHUB_ACCOUNT_INSTRUCTIONS,
             poll_instructions={
                 "issue_opened": (
-                    "List the issues opened in {source} since your check time, oldest first, "
+                    "Read the repository only by its id, {repository_id}: its name {source} is "
+                    "only a label. On the first run, look it up by that id with gh api "
+                    "repositories/{repository_id}. Each run, list the issues opened since your "
+                    "check time with gh api repositories/{repository_id}/issues, oldest first, "
                     "reading every result page. Pull requests are not issues: leave them out."
                 )
             },
@@ -180,6 +183,8 @@ SLACK = PROVIDERS["slack"]
 RULE_PROVIDERS = tuple(
     source for source, provider in PROVIDERS.items() if provider.kind == "connection_rule"
 )
+#: The rule providers whose rules may be saved and started.
+LIVE_RULE_PROVIDERS = tuple(source for source in RULE_PROVIDERS if PROVIDERS[source].live)
 _logger = logging.getLogger(__name__)
 
 

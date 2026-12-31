@@ -1,6 +1,6 @@
 import { UNSAFE_NavigationContext } from "react-router-dom";
 import { isIOSShell } from "@/lib/nativeBridge";
-import { FileViewer } from "@/shell/FileViewer";
+import { FileViewer } from "@/shell/lazyWorkspaceViews";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import {
   ProjectFileScopeContext,
@@ -15,9 +15,8 @@ import {
   useLocation,
   useReplaceSearchParams,
 } from "@/lib/routing";
-import { projectHomePath } from "./projectHomeNavigation";
 import { stripBasePath, withBasePath } from "@/lib/basePath";
-import { projectHrefWithoutSliceKey } from "@/lib/projectUrl";
+import { projectFileViewerUrl, projectHrefWithoutSliceKey } from "@/lib/projectUrl";
 import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import {
@@ -259,21 +258,6 @@ interface ProjectReadRefusal {
   error: Error;
   queryHash: string;
   refusedAt: number;
-}
-
-/** The project home URL that opens one file in the viewer, under the deployment prefix. */
-function projectFileViewerUrl(
-  rebasePath: (path: string) => string,
-  projectName: string | undefined,
-  projectId: string,
-  fileId: string,
-): URL {
-  const link = new URL(
-    withBasePath(rebasePath(projectHomePath(projectName ?? projectId, projectId))),
-    document.baseURI,
-  );
-  link.searchParams.set("artifact", fileId);
-  return link;
 }
 
 function ProjectFileDialog({
@@ -648,7 +632,7 @@ function ProjectDocumentBody({
   const [readRefused, setReadRefused] = useState(false);
   const mime = mimeEssence(file.content_type);
   const text = isProjectTextFile(mime, file.filename);
-  // Only explicit preview types select a renderer. Extension fallbacks stay plain text.
+  // Unrelated MIME types keep their own renderer even with a Markdown filename.
   const textExtension: Record<string, string> = {
     "text/html": "html",
     "text/markdown": "md",
@@ -659,7 +643,13 @@ function ProjectDocumentBody({
     "application/xml": "xml",
   };
   const extension =
-    mime === "text/plain" && /\.(md|markdown)$/i.test(file.filename)
+    [
+      "text/plain",
+      "application/octet-stream",
+      "text/md",
+      "text/x-web-markdown",
+      "application/markdown",
+    ].includes(mime) && /\.(md|markdown)$/i.test(file.filename)
       ? "md"
       : (textExtension[mime] ?? "txt");
   const renderPath = text ? `${file.id}.${extension}` : file.filename;
