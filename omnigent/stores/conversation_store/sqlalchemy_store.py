@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p2_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -11955,6 +11958,46 @@ class SqlAlchemyConversationStore(ConversationStore):
 
     def count_sessions_for_agent(self, agent_id: str, cap: int) -> int:
         """Unordered ``LIMIT`` over ``ix_conversations_agent_id``; reads at most *cap* rows."""
+        if bounded_store_reads_p2_enabled():
+            if cap <= 0:
+                return 0
+            workspace_id = current_workspace_id()
+            conv_dialect = self._conv_engine.dialect.name
+            page_cap = 500
+            multi_page = cap > page_cap
+            if multi_page:
+                release_shared_read_session(self._conv_engine)
+            conv_maker = self._conv_unshared_session if multi_page else self._conv_session
+            counted = 0
+            after_id: str | None = None
+            while counted < cap:
+                page_limit = min(page_cap, cap - counted)
+                stmt = (
+                    select(SqlConversation.id)
+                    .with_hint(
+                        SqlConversation,
+                        "FORCE INDEX (ix_conversations_agent_id)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlConversation.workspace_id == workspace_id,
+                        SqlConversation.agent_id == agent_id,
+                    )
+                    .order_by(SqlConversation.id.asc())
+                    .limit(page_limit)
+                )
+                if after_id is not None:
+                    stmt = stmt.where(
+                        keyset_after(conv_dialect, (SqlConversation.id,), (after_id,))
+                    )
+                with conv_maker("count_sessions_for_agent") as session:
+                    page = list(session.scalars(stmt).all())
+                counted += len(page)
+                if len(page) < page_limit:
+                    break
+                after_id = page[-1]
+            return counted
+
         with self._conv_session("count_sessions_for_agent") as session:
             rows = (
                 select(SqlConversation.id)
