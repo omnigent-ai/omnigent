@@ -67,6 +67,8 @@ OPENCODE_DB_ENV_VAR = "OPENCODE_DB"
 OPENCODE_DB_FILENAME = "opencode.db"
 
 _STATE_FILE = "state.json"
+# The last published state, kept while a relaunch runs so a failed launch loses nothing.
+_RETIRED_STATE_FILE = "state.retired.json"
 _AUTH_SECRET_FILE = "auth.secret"
 _XDG_DATA_DIR = "xdg-data"
 _XDG_CONFIG_DIR = "xdg-config"
@@ -345,6 +347,8 @@ class OpenCodeNativeBridgeState:
         ``"opencode/big-pickle"``; ``None`` until the first switch.
     :param prior_opencode_session_ids: Root sessions the TUI left for
         ``opencode_session_id``, oldest first, so their usage still counts.
+    :param web_prompt_ids: Recent ``msg_`` ids of prompts the web sent, oldest
+        first, so the forwarder never follows one into another session.
     """
 
     session_id: str
@@ -362,6 +366,7 @@ class OpenCodeNativeBridgeState:
     server_pid: int | None = None
     server_start_id: str | None = None
     prior_opencode_session_ids: tuple[str, ...] = ()
+    web_prompt_ids: tuple[str, ...] = ()
 
     def auth_headers(self) -> dict[str, str]:
         """
@@ -919,6 +924,7 @@ def _write_bridge_state_unlocked(bridge_dir: Path, state: OpenCodeNativeBridgeSt
                     "server_pid": state.server_pid,
                     "server_start_id": state.server_start_id,
                     "prior_opencode_session_ids": list(state.prior_opencode_session_ids),
+                    "web_prompt_ids": list(state.web_prompt_ids),
                 },
                 handle,
                 sort_keys=True,
@@ -951,6 +957,7 @@ def clear_bridge_state(bridge_dir: Path) -> None:
     id, but the old ``state.json`` may point at a server URL from a
     previous process. Clear it under the cross-process bridge lock so an
     in-flight state update cannot recreate ``state.json`` after a clear.
+    The copy :func:`retire_bridge_state` kept is removed too.
 
     :param bridge_dir: Native OpenCode bridge directory.
     :returns: None.
@@ -958,10 +965,29 @@ def clear_bridge_state(bridge_dir: Path) -> None:
     if not bridge_dir.is_dir():
         return
     with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
-        try:
-            state_path(bridge_dir).unlink()
-        except FileNotFoundError:
-            return
+        state_path(bridge_dir).unlink(missing_ok=True)
+        (bridge_dir / _RETIRED_STATE_FILE).unlink(missing_ok=True)
+
+
+def retire_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
+    """
+    Clear ``state.json`` for a relaunch and return the state last published.
+
+    Like :func:`clear_bridge_state`, web prompts wait for the new launch. The
+    state moves to a retired copy instead of being deleted, so a launch that
+    fails before publishing still lets the next one resume the session the TUI
+    last switched to and count the roots it left.
+
+    :param bridge_dir: Native OpenCode bridge directory.
+    :returns: The newest published state, or ``None`` when none exists.
+    """
+    if not bridge_dir.is_dir():
+        return None
+    retired = bridge_dir / _RETIRED_STATE_FILE
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        with contextlib.suppress(FileNotFoundError):
+            os.replace(state_path(bridge_dir), retired)
+        return _read_state_file(retired)
 
 
 def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
@@ -974,7 +1000,11 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
     :param bridge_dir: Native OpenCode bridge directory.
     :returns: Parsed state, or ``None`` when no valid state exists.
     """
-    path = state_path(bridge_dir)
+    return _read_state_file(state_path(bridge_dir))
+
+
+def _read_state_file(path: Path) -> OpenCodeNativeBridgeState | None:
+    """Parse one bridge state file; ``None`` when it is missing or invalid."""
     if not path.is_file():
         return None
     try:
@@ -997,6 +1027,12 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
         value = raw.get(key)
         return value if isinstance(value, str) and value else None
 
+    def _str_tuple(key: str) -> tuple[str, ...]:
+        value = raw.get(key)
+        if not isinstance(value, list):
+            return ()
+        return tuple(item for item in value if isinstance(item, str) and item)
+
     raw_pid = raw.get("server_pid")
     server_pid = (
         raw_pid
@@ -1004,7 +1040,6 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
         else None
     )
     status = raw.get("status")
-    raw_prior = raw.get("prior_opencode_session_ids")
     return OpenCodeNativeBridgeState(
         session_id=session_id,
         server_base_url=server_base_url,
@@ -1020,11 +1055,8 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
         last_applied_model=_opt_str("last_applied_model"),
         server_pid=server_pid,
         server_start_id=_opt_str("server_start_id"),
-        prior_opencode_session_ids=tuple(
-            root for root in raw_prior if isinstance(root, str) and root
-        )
-        if isinstance(raw_prior, list)
-        else (),
+        prior_opencode_session_ids=_str_tuple("prior_opencode_session_ids"),
+        web_prompt_ids=_str_tuple("web_prompt_ids"),
     )
 
 
@@ -1102,6 +1134,33 @@ def update_opencode_session_id(bridge_dir: Path, opencode_session_id: str) -> No
                 prior_opencode_session_ids=sessions_before(state, opencode_session_id),
             ),
         )
+
+
+# Enough for prompts still in flight when the TUI switches sessions.
+_WEB_PROMPT_IDS_KEPT = 32
+
+
+def record_web_prompt_id(bridge_dir: Path, message_id: str) -> None:
+    """
+    Record a prompt the web is about to send, before OpenCode receives it.
+
+    A web prompt can land in a session the TUI left after the web resolved
+    it. The forwarder skips recorded prompts when following the TUI.
+
+    :param bridge_dir: Native OpenCode bridge directory.
+    :param message_id: Client-chosen prompt id, e.g. ``"msg_0ddd82649001SdBAotpbnyOiDx"``.
+    :returns: None.
+    """
+    if not bridge_dir.is_dir():
+        return
+    import dataclasses
+
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if state is None:
+            return
+        recent = (*state.web_prompt_ids, message_id)[-_WEB_PROMPT_IDS_KEPT:]
+        _write_bridge_state_unlocked(bridge_dir, dataclasses.replace(state, web_prompt_ids=recent))
 
 
 def update_last_event_id(bridge_dir: Path, last_event_id: str) -> None:

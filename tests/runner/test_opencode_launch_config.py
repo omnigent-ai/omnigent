@@ -316,17 +316,23 @@ async def _launch_with_client(
 
 
 @pytest.mark.parametrize(
-    "fresh,expected_session,expected_prior",
-    [(False, "ses_switched", ("ses_first",)), (True, "ses_launch", ())],
+    "fresh,failed_launch_first,expected_session,expected_prior",
+    [
+        (False, False, "ses_switched", ("ses_first",)),
+        (False, True, "ses_switched", ("ses_first",)),
+        (True, False, "ses_launch", ()),
+    ],
+    ids=["relaunch", "after-failed-launch", "clear"],
 )
 async def test_relaunch_keeps_the_sessions_the_tui_left(
     launch_env: Path,
     monkeypatch: pytest.MonkeyPatch,
     fresh: bool,
+    failed_launch_first: bool,
     expected_session: str,
     expected_prior: tuple[str, ...],
 ) -> None:
-    """A relaunch keeps the roots the TUI left so their usage counts; ``/clear`` starts over."""
+    """A relaunch, even after one that failed to boot, keeps the roots the TUI left."""
     bridge_dir = bridge.prepare_bridge_dir("conv_launch")
     bridge.write_bridge_state(
         bridge_dir,
@@ -339,6 +345,9 @@ async def test_relaunch_keeps_the_sessions_the_tui_left(
     bridge.update_opencode_session_id(bridge_dir, "ses_switched")
     client = _FakeOpenCodeClient()
     client.sessions["ses_switched"] = OpenCodeSession(id="ses_switched")
+    if failed_launch_first:
+        await _launch_until_boot()
+        assert bridge.read_bridge_state(bridge_dir) is None
 
     assert await _launch_with_client(monkeypatch, client, fresh=fresh) == expected_session
     state = bridge.read_bridge_state(bridge_dir)

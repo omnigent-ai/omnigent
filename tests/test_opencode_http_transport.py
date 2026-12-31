@@ -8,6 +8,7 @@ opencode-native HTTP/SSE wire surface stays covered without a live server.
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -157,7 +158,7 @@ async def test_send_prompt_builds_payload_and_closes() -> None:
     assert out == {"id": "msg_1"}
     assert (
         "prompt",
-        ("ses_1", {"text": "hi", "files": [], "delivery": "steer"}),
+        ("ses_1", {"text": "hi", "files": [], "delivery": "steer", "message_id": None}),
     ) in client.calls
     assert client.closed
 
@@ -169,8 +170,35 @@ async def test_send_prompt_honors_queue_delivery() -> None:
     )
     assert client.calls[-1] == (
         "prompt",
-        ("ses_1", {"text": "later", "files": [], "delivery": "queue"}),
+        ("ses_1", {"text": "later", "files": [], "delivery": "queue", "message_id": None}),
     )
+
+
+async def test_send_prompt_records_its_id_before_sending(tmp_path: Path) -> None:
+    """The forwarder can tell a web prompt from a TUI prompt by the id recorded first."""
+    write_bridge_state(
+        tmp_path,
+        OpenCodeNativeBridgeState(
+            session_id="conv_1", server_base_url="http://127.0.0.1:1", opencode_session_id="ses_1"
+        ),
+    )
+    client = _FakeClient()
+    recorded: list[tuple[str, ...]] = []
+
+    async def prompt(session_id: str, **kwargs: Any) -> dict[str, Any]:
+        state = read_bridge_state(tmp_path)
+        assert state is not None
+        recorded.append(state.web_prompt_ids)
+        return await _FakeClient.prompt(client, session_id, **kwargs)
+
+    client.prompt = prompt  # type: ignore[method-assign]
+    transport = OpenCodeHttpTransport(bridge_dir=tmp_path, client_factory=lambda: client)
+    await transport.send_prompt("ses_1", NativePrompt(text="a"))
+    await transport.send_prompt("ses_1", NativePrompt(text="b"))
+
+    sent = [call[1][1]["message_id"] for call in client.calls if call[0] == "prompt"]
+    assert recorded == [tuple(sent[:1]), tuple(sent)]
+    assert all(re.fullmatch(r"msg_[0-9a-f]{12}[0-9A-Za-z]{14}", message_id) for message_id in sent)
 
 
 async def test_send_prompt_drops_system_prompt() -> None:

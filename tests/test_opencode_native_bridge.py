@@ -28,6 +28,8 @@ from omnigent.harnesses.opencode_native.bridge import (
     opencode_db_path_for_bridge_dir,
     prepare_bridge_dir,
     read_bridge_state,
+    record_web_prompt_id,
+    retire_bridge_state,
     snapshot_opencode_database,
     update_active_message_id,
     update_last_applied_model,
@@ -112,6 +114,26 @@ def test_clear_state_removes_file(bridge_dir: Path) -> None:
     clear_bridge_state(bridge_dir)
 
 
+def test_retired_state_outlives_a_launch_that_never_publishes(bridge_dir: Path) -> None:
+    write_bridge_state(bridge_dir, _state(bridge_dir))
+    update_opencode_session_id(bridge_dir, "ses_switched")
+    retired = retire_bridge_state(bridge_dir)
+    assert retired is not None
+    assert (retired.opencode_session_id, retired.prior_opencode_session_ids) == (
+        "ses_switched",
+        ("ses_abc",),
+    )
+    assert read_bridge_state(bridge_dir) is None
+    # The next launch still finds it, and a published state then replaces it.
+    assert retire_bridge_state(bridge_dir) == retired
+    write_bridge_state(bridge_dir, _state(bridge_dir, opencode_session_id="ses_relaunched"))
+    relaunched = retire_bridge_state(bridge_dir)
+    assert relaunched is not None
+    assert relaunched.opencode_session_id == "ses_relaunched"
+    clear_bridge_state(bridge_dir)
+    assert retire_bridge_state(bridge_dir) is None
+
+
 def test_update_active_message_id(bridge_dir: Path) -> None:
     write_bridge_state(bridge_dir, _state(bridge_dir))
     update_active_message_id(bridge_dir, "msg_1", status="busy")
@@ -145,6 +167,18 @@ def test_update_opencode_session_id_records_each_root_left_once(bridge_dir: Path
     assert loaded is not None
     assert loaded.opencode_session_id == "ses_abc"
     assert loaded.prior_opencode_session_ids == ("ses_b", "ses_c")
+
+
+def test_record_web_prompt_id_keeps_the_most_recent(bridge_dir: Path) -> None:
+    record_web_prompt_id(bridge_dir, "msg_without_state")
+    assert read_bridge_state(bridge_dir) is None
+    write_bridge_state(bridge_dir, _state(bridge_dir))
+    for index in range(40):
+        record_web_prompt_id(bridge_dir, f"msg_{index}")
+    update_opencode_session_id(bridge_dir, "ses_next")
+    loaded = read_bridge_state(bridge_dir)
+    assert loaded is not None
+    assert loaded.web_prompt_ids == tuple(f"msg_{index}" for index in range(8, 40))
 
 
 def test_update_model_override(bridge_dir: Path) -> None:

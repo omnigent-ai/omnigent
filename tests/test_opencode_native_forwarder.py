@@ -17,6 +17,7 @@ import omnigent.harnesses.opencode_native.forwarder as fwd_mod
 from omnigent.harnesses.opencode_native.bridge import (
     OpenCodeNativeBridgeState,
     read_bridge_state,
+    record_web_prompt_id,
     write_bridge_state,
 )
 from omnigent.harnesses.opencode_native.client import (
@@ -862,6 +863,7 @@ async def test_authoritative_usage_does_not_rescan_step_history(
     fwd = _forwarder(server, opencode)
     for index in range(history_size):
         fwd._record_step_usage(
+            _SESSION,
             f"msg_{index}",
             {
                 "cost": 0.01,
@@ -906,6 +908,7 @@ async def test_usage_keeps_latest_inserted_step_when_an_older_step_changes() -> 
     fwd = _forwarder(server, opencode)
     for message_id, input_tokens in [("msg_first", 10), ("msg_last", 20), ("msg_first", 30)]:
         fwd._record_step_usage(
+            _SESSION,
             message_id,
             {"cost": 0.01, "tokens": {"input": input_tokens, "output": 1}},
             None,
@@ -1473,8 +1476,40 @@ async def test_prompt_into_a_child_session_keeps_the_root(tmp_path: Path) -> Non
     assert server.posts == []
 
 
+async def test_web_prompt_landing_in_the_root_the_tui_left_keeps_the_mirror(
+    tmp_path: Path,
+) -> None:
+    """A web prompt sent just before the TUI switched runs in the old root without moving back."""
+    _bridge_on(tmp_path, _SESSION)
+    record_web_prompt_id(tmp_path, "msg_web")
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    opencode.sessions = {
+        "ses_2": OpenCodeSession(id="ses_2"),
+        _SESSION: OpenCodeSession(id=_SESSION),
+    }
+    fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
+
+    await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2")
+    await _tui_turn(fwd, _SESSION, "msg_web", "msg_a3", cost=0.01, tokens=_tokens(10))
+
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    assert (state.opencode_session_id, state.prior_opencode_session_ids) == ("ses_2", (_SESSION,))
+    assert fwd._opencode_session_id == "ses_2"
+    assert [(edge["status"], edge["response_id"]) for edge in _status_edges(server.posts)] == [
+        ("running", "msg_a2"),
+        ("idle", "msg_a2"),
+    ]
+    assert [item["item_data"]["content"] for item in _items(server.posts)] == [
+        [{"type": "input_text", "text": "prompt msg_u2"}],
+        [{"type": "output_text", "text": "reply msg_a2"}],
+    ]
+    # The reply it ran in the old root still bills.
+    assert _datas(server.posts, "external_session_usage")[-1]["cumulative_cost_usd"] == 0.01
+
+
 async def test_usage_accumulates_across_tui_session_switches() -> None:
-    """Each root's usage counts once, including a root the TUI returns to."""
+    """Each root's usage counts once, including usage it bills after the TUI left it."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     opencode.sessions = {
         "ses_2": OpenCodeSession(id="ses_2"),
@@ -1482,9 +1517,21 @@ async def test_usage_accumulates_across_tui_session_switches() -> None:
     }
     fwd = _forwarder(server, opencode)
 
-    await _tui_turn(fwd, _SESSION, "msg_u1", "msg_a1", cost=0.01, tokens=_tokens(100))
+    # The TUI switches away while the first root is still replying.
+    await fwd.handle_event(_enqueued("msg_u1", "prompt msg_u1"))
+    await fwd.handle_event(_event("session.execution.started"))
+    await fwd.handle_event(_event("session.inbox.delivered", inboxID="msg_u1"))
+    await fwd.handle_event(_step_started("msg_a1"))
     await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2", cost=0.02, tokens=_tokens(20))
+    await fwd.handle_event(_step_ended("msg_a1", cost=0.01, tokens=_tokens(100)))
+    late = _datas(server.posts, "external_session_usage")[-1]
+    assert (late["cumulative_cost_usd"], late["cumulative_input_tokens"]) == (0.03, 120)
+
     await _tui_turn(fwd, _SESSION, "msg_u3", "msg_a3", cost=0.04, tokens=_tokens(3))
+    # The returned-to root's session totals replace its steps rather than adding to them.
+    await fwd.handle_event(
+        _event("session.usage.updated", cost=0.05, tokens={**_tokens(103), "output": 2})
+    )
 
     usage = _datas(server.posts, "external_session_usage")[-1]
     assert usage["cumulative_cost_usd"] == 0.07

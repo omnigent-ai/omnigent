@@ -2155,8 +2155,8 @@ async def _auto_create_opencode_terminal(
         clear_bridge_state,
         connect_env_provider_keys,
         prepare_bridge_dir,
-        read_bridge_state,
         restore_user_api_keys,
+        retire_bridge_state,
         seed_opencode_auth,
         seeded_provider_ids,
         sessions_before,
@@ -2187,8 +2187,12 @@ async def _auto_create_opencode_terminal(
     if leftover is not None:
         with contextlib.suppress(Exception):
             await leftover.close()
-    previous_bridge_state = await to_thread_joined(read_bridge_state, bridge_dir)
-    await to_thread_joined(clear_bridge_state, bridge_dir)
+    # /clear starts over; other launches keep the roots the TUI switched between.
+    previous_bridge_state: OpenCodeNativeBridgeState | None = None
+    if fresh:
+        await to_thread_joined(clear_bridge_state, bridge_dir)
+    else:
+        previous_bridge_state = await to_thread_joined(retire_bridge_state, bridge_dir)
 
     model_override = launch_config.model_override or _opencode_native_model_from_spec(agent_spec)
     # executor.variant pins the bundle's own model, so a session/CLI override drops it.
@@ -2465,10 +2469,9 @@ async def _auto_create_opencode_terminal(
         finally:
             await client.aclose()
 
-        # /clear starts over; other relaunches keep the roots the TUI left so their usage counts.
         prior_session_ids = (
             sessions_before(previous_bridge_state, opencode_session_id)
-            if previous_bridge_state is not None and not fresh
+            if previous_bridge_state is not None
             else ()
         )
         # Joined: a cancelled launch must not publish state after its server closes.

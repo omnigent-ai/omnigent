@@ -246,6 +246,16 @@ class _UsageSums(NamedTuple):
     cache_read_tokens: int
 
 
+@dataclass
+class _RootUsage:
+    """Usage one root session reported, kept after the TUI switches away from it."""
+
+    # assistantMessageID -> step usage.
+    steps: dict[str, _AssistantUsage] = field(default_factory=dict)
+    # Authoritative cumulative totals from ``session.usage.updated``.
+    totals: _UsageTotals | None = None
+
+
 def _step_usage(data: Mapping[str, Any], model: str | None) -> _AssistantUsage | None:
     """One assistant message's ``cost`` (USD), ``tokens`` and model, if it reports any."""
     tokens = data.get("tokens")
@@ -262,6 +272,18 @@ def _step_usage(data: Mapping[str, Any], model: str | None) -> _AssistantUsage |
     }
 
 
+def _usage_totals(data: Mapping[str, Any]) -> _UsageTotals | None:
+    """A ``session.usage.updated`` payload's cumulative ``cost`` (USD) and ``tokens``."""
+    tokens = data.get("tokens")
+    cost = data.get("cost")
+    if not isinstance(tokens, Mapping) or not isinstance(cost, (int, float)):
+        return None
+    return {
+        "cost": float(cost),
+        "tokens": {key: value for key, value in tokens.items() if isinstance(key, str)},
+    }
+
+
 def _int_or_zero(value: object) -> int:
     """Coerce an OpenCode token count (int or float) to a non-negative int."""
     if isinstance(value, bool):
@@ -271,22 +293,20 @@ def _int_or_zero(value: object) -> int:
     return 0
 
 
-def _usage_sums(
-    usage_by_message: Mapping[str, _AssistantUsage], session_totals: _UsageTotals | None
-) -> _UsageSums:
+def _usage_sums(usage: _RootUsage) -> _UsageSums:
     """Cumulative usage of one root: its session totals, else its summed steps."""
-    if session_totals is not None:
-        totals = session_totals["tokens"]
+    if usage.totals is not None:
+        totals = usage.totals["tokens"]
         cache = totals.get("cache")
         return _UsageSums(
-            cost_usd=session_totals["cost"],
+            cost_usd=usage.totals["cost"],
             input_tokens=_int_or_zero(totals.get("input")),
             output_tokens=_int_or_zero(totals.get("output")),
             cache_read_tokens=_int_or_zero(cache.get("read")) if isinstance(cache, Mapping) else 0,
         )
     cost = 0.0
     input_tokens = output_tokens = cache_read_tokens = 0
-    for entry in usage_by_message.values():
+    for entry in usage.steps.values():
         cost += entry["cost"]
         tokens = entry["tokens"]
         input_tokens += _int_or_zero(tokens.get("input"))
@@ -635,14 +655,8 @@ class OpenCodeNativeForwarder:
         self._answered_elsewhere: set[str] = set()
         # Request/form id -> session and turn generation showing a failed reply.
         self._blocked_replies: dict[str, tuple[str, int]] = {}
-        # assistantMessageID -> step usage (root session only).
-        self._usage_by_message: dict[str, _AssistantUsage] = {}
-        # Authoritative session totals from ``session.usage.updated``.
-        self._session_totals: _UsageTotals | None = None
-        # Usage of each root the TUI switched away from, restored if it switches back.
-        self._prior_root_usage: dict[
-            str, tuple[dict[str, _AssistantUsage], _UsageTotals | None]
-        ] = {}
+        # Root session id -> its usage, including roots the TUI switched away from.
+        self._usage_by_root: dict[str, _RootUsage] = {}
         self._last_usage_signature: tuple[tuple[str, object], ...] | None = None
         # Last model mirrored to Omnigent (``provider/id``), to dedupe switches.
         self._last_model: str | None = None
@@ -836,6 +850,7 @@ class OpenCodeNativeForwarder:
         if event.type == "session.inbox.enqueued":
             await self._follow_prompted_root(event)
         if not self._event_targets_session(event):
+            await self._count_left_root_usage(event)
             return
         handler = _HANDLERS.get(event.type)
         if handler is None:
@@ -1155,7 +1170,7 @@ class OpenCodeNativeForwarder:
         message_id = _str_field(event.data, "assistantMessageID")
         if message_id is None or not self._is_root(turn):
             return
-        self._record_step_usage(message_id, event.data, turn.step_model)
+        self._record_step_usage(turn.session_id, message_id, event.data, turn.step_model)
         await self._post_session_usage()
 
     async def _on_reasoning_delta(self, event: OpenCodeEvent) -> None:
@@ -1352,26 +1367,42 @@ class OpenCodeNativeForwarder:
         )
 
     def _record_step_usage(
-        self, message_id: str, data: Mapping[str, Any], model: str | None
+        self, root_id: str, message_id: str, data: Mapping[str, Any], model: str | None
     ) -> None:
-        """Cache one assistant message's ``cost`` (USD) + ``tokens`` + model."""
+        """Cache one assistant message's ``cost`` (USD) + ``tokens`` + model for *root_id*."""
         usage = _step_usage(data, model)
         if usage is not None:
-            self._usage_by_message[message_id] = usage
+            self._usage_by_root.setdefault(root_id, _RootUsage()).steps[message_id] = usage
 
     async def _on_usage_updated(self, event: OpenCodeEvent) -> None:
         """Handle ``session.usage.updated`` — authoritative cumulative totals."""
         turn = await self._active_turn(event)
         if turn is None or not self._is_root(turn):
             return
-        tokens = event.data.get("tokens")
-        cost = event.data.get("cost")
-        if not isinstance(tokens, Mapping) or not isinstance(cost, (int, float)):
+        totals = _usage_totals(event.data)
+        if totals is None:
             return
-        self._session_totals = {
-            "cost": float(cost),
-            "tokens": {key: value for key, value in tokens.items() if isinstance(key, str)},
-        }
+        self._usage_by_root.setdefault(turn.session_id, _RootUsage()).totals = totals
+        await self._post_session_usage()
+
+    async def _count_left_root_usage(self, event: OpenCodeEvent) -> None:
+        """Count usage a root the TUI left still bills, such as a reply it was finishing."""
+        usage = self._usage_by_root.get(_event_session_id(event) or "")
+        if usage is None:
+            return
+        if event.type == "session.usage.updated":
+            totals = _usage_totals(event.data)
+            if totals is None:
+                return
+            usage.totals = totals
+        elif event.type in ("session.step.ended", "session.step.failed"):
+            message_id = _str_field(event.data, "assistantMessageID")
+            step = _step_usage(event.data, None)
+            if message_id is None or step is None:
+                return
+            usage.steps[message_id] = step
+        else:
+            return
         await self._post_session_usage()
 
     async def _post_session_usage(self) -> None:
@@ -1381,13 +1412,13 @@ class OpenCodeNativeForwarder:
         the sum of per-step usage; the latest step's input + cache tokens drive
         the context ring. Deduped so repeated edges don't spam identical posts.
         """
-        if not self._usage_by_message and self._session_totals is None:
+        if not any(
+            usage.steps or usage.totals is not None for usage in self._usage_by_root.values()
+        ):
             return
-        latest = next(reversed(self._usage_by_message.values()), None)
-        sums = [
-            _usage_sums(self._usage_by_message, self._session_totals),
-            *(_usage_sums(*usage) for usage in self._prior_root_usage.values()),
-        ]
+        current = self._usage_by_root.get(self._opencode_session_id)
+        latest = next(reversed(current.steps.values()), None) if current is not None else None
+        sums = [_usage_sums(usage) for usage in self._usage_by_root.values()]
         data: _JsonObject = {
             "cumulative_cost_usd": round(sum(entry.cost_usd for entry in sums), 6),
             "cumulative_input_tokens": sum(entry.input_tokens for entry in sums),
@@ -1969,6 +2000,14 @@ class OpenCodeNativeForwarder:
             or item.get("type") != "user"
         ):
             return
+        # A web prompt sent just before the switch can land in the root the TUI left.
+        state = (
+            await asyncio.to_thread(read_bridge_state, self._bridge_dir)
+            if self._bridge_dir is not None
+            else None
+        )
+        if state is not None and prompt_id in state.web_prompt_ids:
+            return
         try:
             session = await self._opencode.get_session(session_id)
         except OpenCodeListenerOwnershipError:
@@ -1987,13 +2026,8 @@ class OpenCodeNativeForwarder:
         """Mirror *root_id* into this conversation instead of the root the TUI left."""
         previous = self._turns[self._opencode_session_id]
         await self._finish_turn(previous)
-        self._prior_root_usage[previous.session_id] = (
-            self._usage_by_message,
-            self._session_totals,
-        )
-        self._usage_by_message, self._session_totals = self._prior_root_usage.pop(
-            root_id, ({}, None)
-        )
+        # The root left keeps its usage, so later billing counts and a return resumes it.
+        self._usage_by_root.setdefault(previous.session_id, _RootUsage())
         del self._turns[previous.session_id]
         self._opencode_session_id = root_id
         self._turns[root_id] = _SessionTurn(session_id=root_id, conversation_id=self._session_id)
@@ -2133,7 +2167,7 @@ class OpenCodeNativeForwarder:
             return
         state = await asyncio.to_thread(read_bridge_state, self._bridge_dir)
         for root_id in sessions_before(state, self._opencode_session_id) if state else ():
-            if root_id in self._prior_root_usage:
+            if root_id in self._usage_by_root:
                 continue
             try:
                 messages = await self._opencode.list_messages(root_id)
@@ -2144,7 +2178,7 @@ class OpenCodeNativeForwarder:
                     "OpenCode forwarder could not read usage of session=%s", root_id, exc_info=True
                 )
                 continue
-            usage: dict[str, _AssistantUsage] = {}
+            steps: dict[str, _AssistantUsage] = {}
             for message in messages:
                 # Assistant and compaction records together sum to the session's billed totals.
                 if not isinstance(message, Mapping) or message.get("type") not in (
@@ -2155,8 +2189,8 @@ class OpenCodeNativeForwarder:
                 message_id = _str_field(message, "id")
                 step = _step_usage(message, _model_ref(message.get("model")))
                 if message_id is not None and step is not None:
-                    usage[message_id] = step
-            self._prior_root_usage[root_id] = (usage, None)
+                    steps[message_id] = step
+            self._usage_by_root[root_id] = _RootUsage(steps=steps)
 
     def _mark_history_message(self, message: Mapping[str, Any]) -> None:
         """Pre-mark one history message's dedupe keys and record its usage."""
@@ -2170,7 +2204,7 @@ class OpenCodeNativeForwarder:
         if kind != "assistant":
             return
         model = _model_ref(message.get("model"))
-        self._record_step_usage(message_id, message, model)
+        self._record_step_usage(self._opencode_session_id, message_id, message, model)
         if model is not None:
             self._last_model = model
         content = message.get("content")
@@ -2253,7 +2287,9 @@ class OpenCodeNativeForwarder:
             return
         if kind != "assistant":
             return
-        self._record_step_usage(message_id, message, _model_ref(message.get("model")))
+        self._record_step_usage(
+            turn.session_id, message_id, message, _model_ref(message.get("model"))
+        )
         content = message.get("content")
         text_ordinal = 0
         for item in content if isinstance(content, list) else []:

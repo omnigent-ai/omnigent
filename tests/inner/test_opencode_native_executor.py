@@ -113,7 +113,12 @@ async def test_run_turn_injects_prompt_and_completes(
     executor = _executor(tmp_path, monkeypatch)
     events = await _run(executor, "hello")
     assert [type(e) for e in events] == [TurnComplete]
-    assert _prompts(fake_server) == [{"text": "hello", "delivery": "steer"}]
+    # Sent under the id it recorded, so the forwarder knows it came from the web.
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    assert _prompts(fake_server) == [
+        {"text": "hello", "delivery": "steer", "id": state.web_prompt_ids[-1]}
+    ]
 
 
 async def test_run_turn_with_blocks(
@@ -296,7 +301,11 @@ async def test_enqueue_message_injects_queued_prompt(
     _seed_state(tmp_path)
     executor = _executor(tmp_path, monkeypatch)
     assert await executor.enqueue_session_message("k", "steer me") is True
-    assert _prompts(fake_server) == [{"text": "steer me", "delivery": "queue"}]
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    assert _prompts(fake_server) == [
+        {"text": "steer me", "delivery": "queue", "id": state.web_prompt_ids[-1]}
+    ]
 
 
 async def _run_with_system_prompt(
