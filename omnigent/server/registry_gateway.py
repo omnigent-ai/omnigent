@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
 from fastapi import Request
 
 from omnigent.entities import Conversation
+from omnigent.server.agent_session_scope import lineage_parent_id
 from omnigent.server.auth import RESERVED_USER_LOCAL, local_single_user_enabled
 from omnigent.server.mcp_gateway import gateway_backend
 from omnigent.server.mcp_registry import McpRegistry, McpUpstreamError
@@ -24,6 +26,49 @@ def registry_user(actor: dict[str, str] | None) -> str:
     if local_single_user_enabled():
         return RESERVED_USER_LOCAL
     raise ConnectionError("An authenticated user is required for registry MCP services")
+
+
+#: A team project's session's refusal of a registry service.
+NO_PERSONAL_SERVICES = "A team project's sessions use no personal MCP services"
+
+
+async def team_session(
+    request: Request, conv: Conversation, ancestry: dict[str, Conversation | None] | None = None
+) -> bool:
+    """Whether *conv* runs for a verified team, so it uses no person's own MCP services: by its
+    watcher's recorded team first, then its nearest project. Fails closed; reuses *ancestry*."""
+    from omnigent.factory.team import (
+        factory_team,
+        family_root,
+        may_be_a_watchers,
+        watcher_records_a_team,
+    )
+
+    state = request.app.state
+    factory = getattr(state, "factory", None)
+    if factory is None or factory.factory_team is None:
+        return False
+    known = dict(ancestry or {})
+    if may_be_a_watchers(conv):
+        # A watcher's team holds wherever its session is filed.
+        root = await asyncio.to_thread(family_root, state, conv, known)
+        if root is None or await asyncio.to_thread(watcher_records_a_team, state, root):
+            return True
+        known[root.id] = root  # read with the lineage labels filed_project needs
+    project_id = conv.project_id
+    if project_id is None and lineage_parent_id(conv) is not None:
+        scope = state.agent_session_scope
+        found, project_id = await asyncio.to_thread(
+            scope.filed_project, conv.id, loaded=conv, cache=known
+        )
+        if not found:
+            # Parents that can't be read can't show the session is personal.
+            return True
+    if project_id is None:
+        return False
+    project = await asyncio.to_thread(factory.project, project_id, refresh_gate=False)
+    # A project that's gone can't show it's personal, so it fails closed.
+    return project is None or await asyncio.to_thread(factory_team, factory, project) is not None
 
 
 async def registry_tools(
@@ -65,11 +110,18 @@ async def execute_registry_tool(
     name: str,
     arguments: dict[str, Any],
     credential_user: str | None,
+    *,
+    team_checked: bool = False,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> dict[str, Any]:
+    """Run a registry tool for *conv*. *team_checked* says the caller already found *conv*
+    isn't a team project's session; *ancestry* is as for :func:`team_session`."""
     try:
         registry = getattr(request.app.state, "mcp_registry", None) if request else None
         if registry is None or request is None or conv.archived:
             raise ConnectionError("Registry MCP is unavailable for this session")
+        if not team_checked and await team_session(request, conv, ancestry):
+            raise ConnectionError(NO_PERSONAL_SERVICES)
         tool = name[len(config.name) + 2 :]
         if config.tools is not None and tool not in config.tools:
             raise ConnectionError("Tool is not enabled for this session")

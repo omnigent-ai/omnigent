@@ -435,6 +435,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 rule_target(rule),
                 manager_agent_resolver(request, caller, placement, provider),
                 placement=placement,
+                actor=caller.user_id,
             )
             return await rule_view_after(request, caller, rule.id)
 

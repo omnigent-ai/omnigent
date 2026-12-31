@@ -6065,6 +6065,43 @@ def test_unattended_run_note_opens_with_the_run_time_in_utc(scheduled: bool, lab
     )
 
 
+def test_trigger_note_is_the_note_the_web_hides() -> None:
+    """The chat hides the trigger check's note only by this exact text."""
+    web_note = Path(__file__).resolve().parents[3] / "web/src/lib/systemMessage.ts"
+    if not web_note.exists():
+        pytest.skip("web/src is not in this checkout")
+    source = web_note.read_text()
+    earlier = re.search(
+        r"EARLIER_AUTOMATION_CONTEXT_NOTES: readonly string\[\] = \[\n  \"(.*)\",\n\];",
+        source,
+    ).group(1)
+    earlier = earlier.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
+    assert earlier == fire_mod.TRIGGER_UNATTENDED_RUN_NOTE
+
+    current = re.search(r"export const AUTOMATION_CONTEXT_NOTE =\n  \"(.*)\";\n", source).group(1)
+    current = current.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
+    assert current == fire_mod.UNATTENDED_RUN_NOTE
+
+
+@pytest.mark.parametrize("trigger", [False, True])
+def test_task_event_note_by_automation_kind(
+    monkeypatch: pytest.MonkeyPatch, trigger: bool
+) -> None:
+    """A trigger check's message carries the note without the journal steps."""
+    monkeypatch.setattr(fire_mod.time, "time", lambda: 1_794_895_414.9)
+    trigger_body = "This automation watches Jira and starts one Omnigent session"
+    task = _task(
+        prompt=(TRIGGER_HEADER + trigger_body) if trigger else "do the thing",
+        session_mode="continue",
+    )
+
+    [block] = fire_mod._task_event(task).data["content"]
+
+    expected_note = fire_mod.unattended_run_note(1_794_895_414, trigger_check=trigger)
+    assert block["text"] == f"{trigger_body if trigger else 'do the thing'}\n\n{expected_note}"
+    assert ("sys_journal_read" in block["text"]) is not trigger
+
+
 def test_new_session_run_titles_carry_the_fire_time_in_the_task_timezone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -7470,6 +7507,29 @@ async def test_sandbox_continuation_binding_checks_the_host_owner(owner_matches:
     )
     problem = fire_mod.continued_session_placement_problem(task, conv, host_store=hosts)
     assert (problem[1] if problem else None) == (None if owner_matches else "host_not_owned")
+
+
+@pytest.mark.parametrize(
+    ("owner_team", "host_user", "problem"),
+    [
+        ("team-a", "principal", None),
+        ("team-a", "owner", "continued_session_incompatible"),
+        (None, "owner", "continued_session_incompatible"),
+    ],
+    ids=["team_box", "team_task_owners_sandbox", "personal_task_sandbox"],
+)
+def test_a_team_task_continues_on_its_sandbox_marked_team_host(
+    owner_team: str | None, host_user: str, problem: str | None
+) -> None:
+    """A team's box may be marked as a sandbox, but it's the team task's lasting host. The
+    owner's own sandbox is never a connected-host task's, team or not."""
+    task = _task(user_id="owner", account_generation="generation", owner_team=owner_team)
+    generation = "generation" if host_user == "owner" else None
+    host = _FakeHost("host_1", host_user, account_generation=generation, sandbox_provider="box")
+    found = fire_mod.continued_session_placement_problem(
+        task, _continued_session(), host_store=FakeHostStore({"host_1": host})
+    )
+    assert (found[1] if found else None) == problem
 
 
 @pytest.mark.asyncio

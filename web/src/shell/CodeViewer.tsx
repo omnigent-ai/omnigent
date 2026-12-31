@@ -1367,7 +1367,12 @@ function CodeViewerBody({
                 data-project-document={projectFile.projectId}
                 data-project-file={projectFile.file.id}
               >
-                <ProjectMarkdown linkComponent={ProjectMarkdownLink} allowLongTokens>
+                {/* Unchunked Markdown above the large-preview size would freeze the tab. */}
+                <ProjectMarkdown
+                  allowLongTokens
+                  linkComponent={ProjectMarkdownLink}
+                  maxMarkdownLength={largeMarkdownPreview ? 0 : Number.POSITIVE_INFINITY}
+                >
                   {content}
                 </ProjectMarkdown>
               </div>

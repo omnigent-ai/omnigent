@@ -2294,7 +2294,7 @@ def create_runner_app(
     _last_rewake_notice: dict[str, str] = {}
     # Parents whose wake POST exhausted its bounded retries while their inbox
     # still held a sub-agent result (typically: the server was down when the
-    # child finished). The catch-up scan re-attempts these on tunnel reconnect.
+    # child finished). Periodic reconciliation and reconnects retry them.
     _stranded_wake_parents: set[str] = set()
     # actors whose wake a session's server recorded as
     # not run (they lost edit access), so a re-wake announces other actors' results instead.
@@ -6901,7 +6901,7 @@ def create_runner_app(
             _logger.warning(
                 "Sub-agent wake POST failed for parent=%s child=%s after %d attempt(s); "
                 "result remains in the parent inbox; the wake will be re-attempted "
-                "after the next tunnel reconnect or parent turn",
+                "on a periodic pass, tunnel reconnect, or parent turn",
                 parent_id,
                 child_id,
                 _WAKE_POST_MAX_ATTEMPTS,
@@ -7164,32 +7164,26 @@ def create_runner_app(
             return
         _schedule_latest_inbox_wake(parent_session_id, is_rewake=True)
 
+    def _retry_stranded_wake_pass() -> None:
+        if _shutting_down.is_set():
+            return
+        for parent_id in list(_stranded_wake_parents):
+            _stranded_wake_parents.discard(parent_id)
+            inbox = _session_inboxes.get(parent_id)
+            if inbox is None or inbox.empty():
+                _stranded_wake_kinds.pop(parent_id, None)
+                continue
+            # Keep the failed trigger's identity across periodic and reconnect retries.
+            _schedule_latest_inbox_wake(parent_id)
+
     async def _retry_stranded_wakes_soon() -> None:
-        # Paced rounds: a failed re-attempt lands the parent back in
-        # _stranded_wake_parents (see _post_subagent_wake_notice), so a later
-        # round picks it up once the handshake has had more time. In-flight
-        # attempts are deduped by _subagent_wake_pending. Recovery is bounded:
-        # a parent still failing after the last round stays stranded until the
-        # NEXT tunnel reconnect or an explicit parent turn re-attempts it.
+        # Reconnect rounds reuse failed deliveries; periodic reconciliation
+        # remains the backstop after these paced rounds are exhausted.
         for delay_s in _STRANDED_WAKE_RETRY_DELAYS_S:
             await _subagent_work._wake_retry_sleep(delay_s)
             if not _stranded_wake_parents:
                 return
-            for parent_id in list(_stranded_wake_parents):
-                _stranded_wake_parents.discard(parent_id)
-                inbox = _session_inboxes.get(parent_id)
-                if inbox is None or inbox.empty():
-                    _stranded_wake_kinds.pop(parent_id, None)
-                    continue
-                _logger.info(
-                    "Re-attempting stranded sub-agent wake for parent=%s after reconnect",
-                    parent_id,
-                    extra={"session_id": runner_primary_session_id()},
-                )
-                # Deliberately not is_rewake=True: skip the _last_rewake_notice
-                # dedup so the notice always re-sends after a reconnect; the
-                # drained-inbox check above prevents true duplicates.
-                _schedule_latest_inbox_wake(parent_id)
+            _retry_stranded_wake_pass()
 
     def _retry_stranded_wakes() -> None:
         # A wake POST that exhausted its bounded retries (the server was down
@@ -7297,6 +7291,7 @@ def create_runner_app(
         _session_sub_agent_names=_session_sub_agent_names,
         _subagent_recovery_tasks=_subagent_recovery_tasks,
         server_client=server_client,
+        retry_stranded_wakes=_retry_stranded_wake_pass,
     )
     _cancel_subagent_recovery = _subagent_recovery.cancel_subagent_recovery
     _deliver_retained_subagent_results = _subagent_recovery.deliver_retained_subagent_results
