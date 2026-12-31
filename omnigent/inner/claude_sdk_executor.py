@@ -810,8 +810,8 @@ def _parse_data_uri(uri: str) -> tuple[str, str]:
     """
     if not uri.startswith("data:"):
         raise ValueError(f"Not a data URI: {uri[:40]!r}")
-    header, _, payload = uri[5:].partition(",")
-    media_type = header.replace(";base64", "")
+    header, _, payload = uri.partition(",")
+    media_type = header[5:].replace(";base64", "")
     return media_type, payload
 
 

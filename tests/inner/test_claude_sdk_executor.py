@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tracemalloc
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -6519,6 +6520,21 @@ def test_prepare_claude_cli_path_probe_passes_target_and_still_wraps(
 
 def _b64(text: str) -> str:
     return base64.b64encode(text.encode()).decode()
+
+
+def test_image_data_uri_parsing_avoids_payload_sized_temporary_copy() -> None:
+    from omnigent.inner.claude_sdk_executor import _parse_data_uri
+
+    payload = "A" * (2 * 1024 * 1024)
+    uri = f"data:image/png;base64,{payload}"
+    tracemalloc.start()
+    try:
+        media_type, data = _parse_data_uri(uri)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert (media_type, data) == ("image/png", payload)
+    assert peak < len(payload) * 3 // 2
 
 
 def test_to_anthropic_content_blocks_pdf_uses_base64_source() -> None:
