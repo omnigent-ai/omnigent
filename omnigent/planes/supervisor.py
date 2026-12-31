@@ -180,6 +180,26 @@ def recorded_local_pair(root: Path, *, signature: str | None, pid: int) -> bool:
     )
 
 
+def local_pair_is_running(root: Path) -> bool:
+    """Whether the local pair record names a supervisor that is still running."""
+    record = _read(root / "plane-pair.json")
+    parent = record.get("parent")
+    return (
+        bool(record.get("local_signature"))
+        and isinstance(parent, dict)
+        and _process(parent) is not None
+    )
+
+
+def local_pair_has_live_process(root: Path) -> bool:
+    """Whether the local pair record names any process that is still running."""
+    record = _read(root / "plane-pair.json")
+    entries = [record.get("parent"), *record.get("children", [])]
+    return bool(record.get("local_signature")) and any(
+        isinstance(entry, dict) and _process(entry) is not None for entry in entries
+    )
+
+
 def adoptable(
     root: Path, *, expected_pid: int | None = None, expected_signature: str | None = None
 ) -> str | None:

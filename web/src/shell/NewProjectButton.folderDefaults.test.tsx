@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Host } from "@/hooks/useHosts";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import {
   readLastProjectWorkspace,
   writeLastProjectWorkspace,
@@ -31,7 +31,7 @@ const hosts = [
 const folderCheckbox = () =>
   screen.getByRole("checkbox", { name: "Create a folder using the project name" });
 
-function openProject(factory = true, modesSaved = true) {
+function openProject(factory = true, modesSaved = true, info: Partial<ServerInfo> = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   // StrictMode, as main.tsx renders, runs state updaters twice in development.
   render(
@@ -42,6 +42,7 @@ function openProject(factory = true, modesSaved = true) {
             ...FALLBACK_SERVER_INFO,
             features: { factory, project_repository_creation: true },
             factory_project_permission_modes: modesSaved,
+            ...info,
           }}
         >
           <SidebarDataProvider identityReady={false}>
@@ -320,10 +321,12 @@ async function chooseAgent(name: string) {
 }
 
 function chooseDefault(field: string, label: string) {
-  fireEvent.pointerDown(screen.getByTestId(`new-project-${field}`), {
-    button: 0,
-    pointerType: "mouse",
-  });
+  if (field === "model") fireEvent.click(screen.getByTestId(`new-project-${field}`));
+  else
+    fireEvent.pointerDown(screen.getByTestId(`new-project-${field}`), {
+      button: 0,
+      pointerType: "mouse",
+    });
   fireEvent.click(screen.getByRole("option", { name: label }));
 }
 
@@ -345,6 +348,88 @@ function factoryRequests(onCreate?: (body: unknown) => void) {
 }
 
 describe("Factory project shared agent defaults", () => {
+  it("uses the selected sandbox catalog and rejects a model left over from another provider", async () => {
+    const created = vi.fn();
+    const fallback = factoryRequests(created);
+    let resolvePreview!: (response: Response) => void;
+    const preview = new Promise<Response>((resolve) => {
+      resolvePreview = resolve;
+    });
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (
+        url ===
+        "/v1/sandbox-providers/second/harnesses/claude-native/model-options?agent_id=ag_claude"
+      )
+        return preview;
+      if (
+        url ===
+        "/v1/sandbox-providers/first/harnesses/claude-native/model-options?agent_id=ag_claude"
+      )
+        return Response.json({ configured: true, status: "unsupported", models: [] });
+      return fallback(input, init);
+    });
+    vi.stubGlobal("fetch", fetch);
+    openProject(true, true, {
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "first",
+      sandbox_providers: ["first", "second"],
+      sandbox_provider_capabilities: {
+        first: { inference_models: true },
+        second: { inference_models: true },
+      },
+    });
+    chooseHost("Second Sandbox");
+    await chooseAgent("claude");
+    const trigger = () => screen.getByTestId("new-project-model");
+    expect(trigger()).toBeDisabled();
+    expect(
+      screen.getByText(/loading models for Claude Code on Second Sandbox/i),
+    ).toBeInTheDocument();
+    resolvePreview(
+      Response.json({
+        configured: true,
+        status: "ready",
+        models: [{ id: "sample", displayName: "Example sandbox model" }],
+      }),
+    );
+    await waitFor(() => expect(trigger()).toBeEnabled());
+    fireEvent.click(trigger());
+    const list = within(screen.getByRole("dialog")).getByRole("listbox");
+    expect(within(list).getAllByRole("option")).toHaveLength(2);
+    fireEvent.click(within(list).getByRole("option", { name: "Example sandbox model" }));
+    chooseHost("First Sandbox");
+    await screen.findByText(/no models are available for Claude Code on First Sandbox/i);
+    expect(screen.getByTestId("new-project-confirm")).toBeDisabled();
+    expect(
+      fetch.mock.calls.some(
+        ([url]) => String(url).includes("/hosts/") && String(url).includes("/model-options"),
+      ),
+    ).toBe(false);
+    chooseHost("Laptop");
+    expect(screen.getByTestId("new-project-confirm")).toBeDisabled();
+    fireEvent.click(trigger());
+    fireEvent.click(screen.getByRole("option", { name: "No default" }));
+    expect(screen.getByTestId("new-project-confirm")).toBeEnabled();
+
+    chooseHost("Second Sandbox");
+    fireEvent.click(trigger());
+    fireEvent.click(screen.getByRole("option", { name: "Example sandbox model" }));
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() =>
+      expect(created).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            host_id: "__sandbox__",
+            sandbox_provider: "second",
+            agent_id: "ag_claude",
+            model: "sample",
+          }),
+        }),
+      ),
+    );
+  });
+
   it.each([
     ["codex", true, true, true],
     ["cursor", true, false, true],

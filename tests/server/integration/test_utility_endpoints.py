@@ -122,6 +122,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "workspace_direct_access": False,
         "workspace_api_server_access": False,
         "main_session": False,
+        "default_system_prompt": False,
         "floating_composer": False,
         "factory_home_ideas": False,
         "chrome_browser": False,
