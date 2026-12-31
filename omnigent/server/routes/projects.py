@@ -31,6 +31,10 @@ from omnigent.factory.session_overlay import auto_compact_window_value
 from omnigent.runner.identity import PROJECT_MOVE_TARGET_HEADER
 from omnigent.server.agent_session_scope import agent_scope_enabled
 from omnigent.server.auth import LEVEL_MANAGE, AuthProvider
+from omnigent.server.owner_system_prompt import (
+    AGENT_SYSTEM_PROMPT_REFUSAL,
+    PROJECT_SYSTEM_PROMPT_KEY,
+)
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
     factory_project_runtime_target,
@@ -55,6 +59,7 @@ from omnigent.stores.project_store import (
     apply_project_order,
 )
 from omnigent.stores.project_store.factory_seal import open_factory_settings_batch
+from omnigent.stores.user_settings_store import SYSTEM_PROMPT_MAX_CHARS
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
@@ -173,6 +178,21 @@ async def _shared_page(
     return [shared_project_response(project, level) for project, level in shared], cursor
 
 
+def _check_system_prompt(config: Mapping[str, Any] | None) -> None:
+    """Refuse a saved project system prompt that is not text within the limit; null is unset.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for a non-string or too-long value.
+    """
+    prompt = (config or {}).get(PROJECT_SYSTEM_PROMPT_KEY)
+    if prompt is not None and (
+        not isinstance(prompt, str) or len(prompt.strip()) > SYSTEM_PROMPT_MAX_CHARS
+    ):
+        raise OmnigentError(
+            f"System prompt must be text of at most {SYSTEM_PROMPT_MAX_CHARS} characters",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
 def _check_auto_compact_window(config: Mapping[str, Any] | None) -> None:
     """Refuse a saved project ``auto_compact_window`` the identity override would refuse.
 
@@ -245,6 +265,9 @@ def create_projects_router(
                 {"project_id": ""},
             )
         _check_auto_compact_window(body.config)
+        _check_system_prompt(body.config)
+        if request_from_agent(request) and body.config.get(PROJECT_SYSTEM_PROMPT_KEY) is not None:
+            raise OmnigentError(AGENT_SYSTEM_PROMPT_REFUSAL, code=ErrorCode.FORBIDDEN)
         if body.factory_enabled:
             await _validate_factory_runtime(request, user_id, body.config)
         project = await asyncio.to_thread(
@@ -392,6 +415,13 @@ def create_projects_router(
         await _require_private_source(request, user_id)
         expected_runtime_config: dict[str, Any] | None = None
         _check_auto_compact_window(body.config)
+        _check_system_prompt(body.config)
+        if request_from_agent(request) and body.config is not None:
+            # An agent may resave the prompt it can already see, e.g. when it changes the icon.
+            current = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+            saved_prompt = current.config.get(PROJECT_SYSTEM_PROMPT_KEY) if current else None
+            if body.config.get(PROJECT_SYSTEM_PROMPT_KEY) != saved_prompt:
+                raise OmnigentError(AGENT_SYSTEM_PROMPT_REFUSAL, code=ErrorCode.FORBIDDEN)
         if body.config is not None:
             factory_enabled_for = getattr(request.app.state, "factory_enabled_for", None)
             if callable(factory_enabled_for) and factory_enabled_for(user_id):

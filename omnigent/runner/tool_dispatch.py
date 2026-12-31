@@ -182,6 +182,7 @@ from omnigent.util.reasoning_effort import validate_effort_for_harness
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
+    blocked_on_asks_person,
     is_session_closed,
     title_without_closed_marker,
 )
@@ -557,7 +558,9 @@ _JOURNAL_TOOLS = JOURNAL_TOOL_NAMES
 _SPACE_TOOLS = SPACE_TOOL_NAMES
 # Priority 5l.2: Owner Inbox — the runner proxies /v1/inbox/items. Registered
 # only for agents that opt into ``tool_groups.user_inbox``.
-_USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
+_USER_INBOX_TOOLS = frozenset(
+    {"sys_user_inbox_post", "sys_user_inbox_list", "sys_user_inbox_withdraw"}
+)
 
 # Priority 5l.3: Long-term memory — proxied to the server's /v1/memory routes, which
 # decide whose memory it is. Proxy them only for memory-enabled specs; otherwise
@@ -855,8 +858,17 @@ _RUNNER_STATUS_CONCURRENCY = 8
 _SESSION_LIST_DEFAULT_VISIBILITY = "mine"
 # Newest sessions ``sys_session_list`` returns when the agent passes no ``limit``.
 _SESSION_LIST_DEFAULT_LIMIT = 50
-# Most sessions one ``created_by_this_session`` call scans before it returns a cursor.
-_CREATED_SESSIONS_SCAN_LIMIT = 5 * _AGENT_LIST_PAGE_LIMIT
+# Most sessions one ``created_by_this_session`` or ``needs_user`` call scans before it
+# returns a cursor.
+_FILTERED_SESSIONS_SCAN_LIMIT = 5 * _AGENT_LIST_PAGE_LIMIT
+# A failed turn older than this no longer counts as needing the user. Prompts have no
+# age limit, since the ones that waited longest matter most.
+_NEEDS_USER_FAILURE_MAX_AGE_S = 7 * 24 * 60 * 60
+# Per ``needs_user`` call: sessions whose prompts are read, and prompts kept for each.
+_NEEDS_USER_PROMPT_READS = 25
+_NEEDS_USER_PROMPTS_PER_SESSION = 3
+_NEEDS_USER_PROMPT_KEYS = ("elicitation_id", "prompt", "questions", "preview")
+_NEEDS_USER_PROMPT_MAX_CHARS = 500
 _SESSION_LIST_VISIBILITIES = ("mine", "shared", "all")
 
 _DISCOVERY_LIST_MAX_LIMIT = 100
@@ -6810,13 +6822,13 @@ async def _execute_user_inbox_tool(
     conversation_id: str | None,
 ) -> str:
     """
-    Runner-local handler for ``sys_user_inbox_post`` and ``sys_user_inbox_list``.
+    Runner-local handler for the owner-Inbox tools.
 
-    Proxies the server's ``/v1/inbox/items`` endpoints. Posts carry the
+    Proxies the server's ``/v1/inbox/items`` endpoints. Writes carry the
     session as the orchestration source, which the server requires and
     checks against this runner.
 
-    :param tool_name: ``"sys_user_inbox_post"`` or ``"sys_user_inbox_list"``.
+    :param tool_name: The owner-Inbox tool to dispatch.
     :param arguments: JSON-encoded arguments string from the LLM.
     :param server_client: HTTP client pointed at the Omnigent server; ``None``
         returns an error string.
@@ -6835,11 +6847,13 @@ async def _execute_user_inbox_tool(
         return json.dumps({"error": f"{tool_name}: arguments must be an object"})
 
     def _server_error(resp: httpx.Response) -> str:
-        if resp.status_code == 404:
+        if message := _omnigent_error_message(resp):
+            return json.dumps({"error": message})
+        if resp.status_code in (404, 405):
             return json.dumps(
                 {
-                    "error": f"{tool_name}: this server does not support Inbox items "
-                    "(the proactive_agent feature is off or the server is older)"
+                    "error": f"{tool_name}: this server does not support this Inbox operation "
+                    "(the user_inbox feature is off or the server is older)"
                 }
             )
         return json.dumps(
@@ -6847,10 +6861,20 @@ async def _execute_user_inbox_tool(
         )
 
     try:
-        if tool_name == "sys_user_inbox_post":
+        if tool_name in ("sys_user_inbox_post", "sys_user_inbox_withdraw"):
             if conversation_id is None:
                 return json.dumps({"error": f"{tool_name} requires a session"})
             post_headers = {ORCHESTRATION_SOURCE_HEADER: conversation_id}
+            if tool_name == "sys_user_inbox_withdraw":
+                item_id = args.get("item_id")
+                if not isinstance(item_id, str) or not re.fullmatch(r"[0-9a-f]{32}", item_id):
+                    return json.dumps({"error": "item_id must be a 32-character lowercase hex ID"})
+                resp = await wait_out_rate_limits(
+                    lambda: server_client.post(
+                        f"/v1/inbox/items/{item_id}/withdraw", headers=post_headers, timeout=30.0
+                    )
+                )
+                return _server_error(resp) if resp.status_code >= 400 else json.dumps(resp.json())
             resp = await wait_out_rate_limits(
                 lambda: server_client.post(
                     "/v1/inbox/items", json=args, headers=post_headers, timeout=30.0
@@ -7003,10 +7027,12 @@ async def _execute_memory_tool(
             )
         elif tool_name == "memory_list":
             params: dict[str, str] = {}
-            for arg, param in (("path_prefix", "prefix"), ("page_token", "page_token")):
-                value = args.get(arg)
-                if isinstance(value, str):
-                    params[param] = value
+            prefix = args.get("path_prefix")
+            if isinstance(prefix, str):
+                params["prefix"] = prefix
+            page_token = args.get("page_token")
+            if isinstance(page_token, str) and page_token:
+                params["page_token"] = page_token
             resp = await server_client.get(
                 "/v1/memory/entries", params=params or None, headers=headers, timeout=30.0
             )
@@ -7283,12 +7309,18 @@ async def _execute_session_query_tool(
                 }
             )
         created_by_this_session = args.get("created_by_this_session") is True
+        needs_user = args.get("needs_user") is True
         window = _discovery_list_window(
             args,
             tool_name,
             ("sessions",),
             _session_list_filters(
-                agent_name, include_archived, visibility, project, created_by_this_session
+                agent_name,
+                include_archived,
+                visibility,
+                project,
+                created_by_this_session,
+                needs_user,
             ),
         )
         if isinstance(window, str):
@@ -7302,6 +7334,7 @@ async def _execute_session_query_tool(
             visibility=visibility,
             project=project,
             created_by_this_session=created_by_this_session,
+            needs_user=needs_user,
             limit=limit,
             cursor_state=cursor_state,
             continued=continued,
@@ -7468,6 +7501,23 @@ def _session_usage_projection(snap: _JsonObject) -> _JsonObject | None:
     }
 
 
+def _session_turn_state(
+    status: object, *, prompt_waiting: bool, background_waiting: bool = False
+) -> str:
+    """The ``turn_state`` :func:`_session_lifecycle_projection` describes."""
+    if status == "failed":
+        return "failed"
+    if status not in ("idle", "running", "waiting"):
+        return "unknown"
+    if prompt_waiting:
+        return "waiting_on_input"
+    # A server may forward the raw status instead of collapsing it to
+    # ``running`` plus the ``waiting`` flag.
+    if status == "waiting" or (status == "running" and background_waiting):
+        return "waiting_on_background"
+    return str(status)
+
+
 def _session_lifecycle_projection(
     snap: _JsonObject,
     pending: list[object],
@@ -7509,26 +7559,12 @@ def _session_lifecycle_projection(
         runner_state = "disconnected"
     else:
         runner_state = "unknown"
-    status = snap.get("status")
-    if status == "failed":
-        turn_state = "failed"
-    elif status == "running":
-        if pending:
-            turn_state = "waiting_on_input"
-        elif snap.get("waiting") is True:
-            turn_state = "waiting_on_background"
-        else:
-            turn_state = "running"
-    elif status == "waiting":
-        # A server may forward the raw status instead of collapsing it to
-        # ``running`` plus the ``waiting`` flag.
-        turn_state = "waiting_on_input" if pending else "waiting_on_background"
-    elif status == "idle":
-        turn_state = "waiting_on_input" if pending else "idle"
-    else:
-        turn_state = "unknown"
     return {
-        "turn_state": turn_state,
+        "turn_state": _session_turn_state(
+            snap.get("status"),
+            prompt_waiting=bool(pending),
+            background_waiting=snap.get("waiting") is True,
+        ),
         "runner_state": runner_state,
         "observed_at": int(time.time()),
     }
@@ -8506,6 +8542,7 @@ def _session_list_filters(
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
     created_by_this_session: bool = False,
+    needs_user: bool = False,
 ) -> _JsonObject:
     """
     The ``sys_session_list`` filters a continuation cursor is bound to.
@@ -8518,6 +8555,7 @@ def _session_list_filters(
     :param include_archived: Whether archived sessions are listed.
     :param visibility: Which sessions the global view covers, e.g. ``"mine"``.
     :param created_by_this_session: Whether only the caller's workers are listed.
+    :param needs_user: Whether only sessions that need the user are listed.
     :returns: The filter mapping, e.g. ``{"agent_name": None}``.
     """
     filters: _JsonObject = {
@@ -8531,7 +8569,19 @@ def _session_list_filters(
         filters["project"] = project
     if created_by_this_session:
         filters["created_by_this_session"] = True
+    if needs_user:
+        filters["needs_user"] = True
     return filters
+
+
+def _row_needs_user(row: _JsonObject, failed_since: float) -> bool:
+    """Whether a listed session waits on the user, or failed after *failed_since*."""
+    if row["turn_state"] == "waiting_on_input":
+        return True
+    last_activity = row.get("last_activity_at")
+    return row["turn_state"] == "failed" and (
+        not isinstance(last_activity, (int, float)) or last_activity >= failed_since
+    )
 
 
 async def _session_list_via_rest(
@@ -8543,6 +8593,7 @@ async def _session_list_via_rest(
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
     created_by_this_session: bool = False,
+    needs_user: bool = False,
     limit: int | None,
     cursor_state: dict[str, _DiscoveryState],
     continued: bool,
@@ -8569,6 +8620,8 @@ async def _session_list_via_rest(
         ownership filter for the global view.
     :param created_by_this_session: List only sessions the caller started, and
         skip the ``sub_agents`` view.
+    :param needs_user: List only sessions that need the user, with what each waiting
+        one asks, and skip the ``sub_agents`` view.
     :param limit: Optional maximum rows returned from the global sessions view;
         :data:`_SESSION_LIST_DEFAULT_LIMIT` when omitted.
     :param cursor_state: Opaque continuation position for the global sessions view.
@@ -8576,12 +8629,25 @@ async def _session_list_via_rest(
         :data:`_SESSION_LIST_DEFAULT_LIMIT` sessions exist, otherwise a bounded
         page with continuation metadata.
     """
-    # Finding this session's workers doesn't need its named children.
-    sub_agents = (
-        []
-        if created_by_this_session
-        else await _collect_sub_agents(conversation_id, server_client)
+    # A filtered listing doesn't need this session's named children.
+    filtered = created_by_this_session or needs_user
+    sub_agents = [] if filtered else await _collect_sub_agents(conversation_id, server_client)
+    failed_since = time.time() - _NEEDS_USER_FAILURE_MAX_AGE_S
+    scope_locally = (
+        cursor_state["sessions"][0] != _DISCOVERY_END
+        and include_archived
+        and visibility != "all"
+        and not await _server_scopes_archives(server_client)
     )
+    viewer_id: str | None = None
+    viewer_resolved = True
+    if scope_locally:
+        viewer_resolved, viewer_id = await _session_list_viewer(server_client)
+
+    def _keep(row: _JsonObject) -> bool:
+        if created_by_this_session and row.get("created_by_session_id") != conversation_id:
+            return False
+        return not needs_user or _row_needs_user(row, failed_since)
 
     async def _fetch(
         source_limit: int | None,
@@ -8589,17 +8655,24 @@ async def _session_list_via_rest(
         page_limit = source_limit or limit or _SESSION_LIST_DEFAULT_LIMIT
         if cursor_state["sessions"][0] == _DISCOVERY_END:
             sessions_page = _DiscoveryPage([], False)
-        elif created_by_this_session:
-            sessions_page = await _collect_created_sessions(
+        elif not viewer_resolved:
+            sessions_page = _DiscoveryPage([], False, failed=True)
+        elif filtered:
+            sessions_page = await _collect_filtered_sessions(
                 conversation_id,
                 server_client,
                 agent_name,
+                keep=_keep,
                 include_archived=include_archived,
                 visibility=visibility,
+                scope_locally=scope_locally,
+                viewer_id=viewer_id,
                 project=project,
                 after=cursor_state["sessions"][1],
                 limit=page_limit,
             )
+            if needs_user:
+                await _fill_waiting_for(sessions_page.rows[:page_limit], server_client)
         else:
             sessions_page = await _collect_global_sessions(
                 server_client,
@@ -8607,6 +8680,8 @@ async def _session_list_via_rest(
                 conversation_id=conversation_id,
                 include_archived=include_archived,
                 visibility=visibility,
+                scope_locally=scope_locally,
+                viewer_id=viewer_id,
                 project=project,
                 after=cursor_state["sessions"][1],
                 limit=page_limit,
@@ -8624,7 +8699,12 @@ async def _session_list_via_rest(
         continued=continued,
         tool_name="sys_session_list",
         filters=_session_list_filters(
-            agent_name, include_archived, visibility, project, created_by_this_session
+            agent_name,
+            include_archived,
+            visibility,
+            project,
+            created_by_this_session,
+            needs_user,
         ),
         page_sections=("sessions",),
         default_limit=_SESSION_LIST_DEFAULT_LIMIT,
@@ -8632,31 +8712,68 @@ async def _session_list_via_rest(
     return await _fill_returned_runner_online(result, server_client)
 
 
-async def _collect_created_sessions(
+async def _fill_waiting_for(rows: list[_JsonObject], server_client: httpx.AsyncClient) -> None:
+    """
+    Add ``waiting_for``, what the session asks, to the first waiting rows.
+
+    The list is empty when the prompt was answered meanwhile or can't be read, so
+    one unreadable session never hides the others.
+
+    :param rows: Listed sessions, changed in place.
+    :param server_client: HTTP client pointed at the Omnigent server.
+    """
+    from omnigent.runtime import pending_elicitations
+
+    slots = asyncio.Semaphore(_RUNNER_STATUS_CONCURRENCY)
+
+    async def _fill(row: _JsonObject) -> None:
+        async with slots:
+            meta = await _fetch_peek_meta(str(row["session_id"]), server_client)
+        row["waiting_for"] = [
+            {
+                key: value[:_NEEDS_USER_PROMPT_MAX_CHARS] if isinstance(value, str) else value
+                for key, value in pending_elicitations.project_for_peek(event).items()
+                if key in _NEEDS_USER_PROMPT_KEYS
+            }
+            for event in meta.pending_elicitations[:_NEEDS_USER_PROMPTS_PER_SESSION]
+        ]
+
+    waiting = [
+        row for row in rows if row["turn_state"] == "waiting_on_input" and "blocked_on" not in row
+    ]
+    await asyncio.gather(*(_fill(row) for row in waiting[:_NEEDS_USER_PROMPT_READS]))
+
+
+async def _collect_filtered_sessions(
     conversation_id: str,
     server_client: httpx.AsyncClient,
     agent_name: object,
     *,
+    keep: Callable[[_JsonObject], bool],
     include_archived: bool,
     visibility: str,
+    scope_locally: bool,
+    viewer_id: str | None,
     project: str | None,
     after: str | None,
     limit: int,
 ) -> _DiscoveryPage:
     """
-    The global session view narrowed to sessions *conversation_id* started.
+    The global session view narrowed to the rows *keep* accepts.
 
-    Pages ``GET /v1/sessions`` in large source pages here, so a trigger manager
-    makes one call instead of following a cursor through every session it owns.
-    Stops after more than ``limit`` matches, at the end of the listing, or once
-    :data:`_CREATED_SESSIONS_SCAN_LIMIT` rows were scanned.
+    Pages ``GET /v1/sessions`` in large source pages here, so an agent makes one
+    call instead of following a cursor through every session it owns. Stops after
+    more than ``limit`` matches, at the end of the listing, or once
+    :data:`_FILTERED_SESSIONS_SCAN_LIMIT` rows were scanned.
 
-    :param conversation_id: The caller; rows whose ``created_by_session_id`` is
-        this id are kept, e.g. ``"conv_manager"``.
+    :param conversation_id: The caller, e.g. ``"conv_manager"``.
     :param server_client: HTTP client pointed at the Omnigent server.
     :param agent_name: Optional agent-name filter, as for the global view.
+    :param keep: Whether a projected row belongs in the result.
     :param include_archived: Also list archived sessions.
     :param visibility: The server's ownership filter, e.g. ``"mine"``.
+    :param scope_locally: Apply the legacy archive ownership filter with *viewer_id*.
+    :param viewer_id: Resolved caller identity; ``None`` on an unauthenticated server.
     :param project: Optional project-name filter.
     :param after: Position from a previous call (:func:`_created_scan_position`), if any.
     :param limit: Rows the caller asked for; one extra match proves more remain.
@@ -8679,6 +8796,8 @@ async def _collect_created_sessions(
             conversation_id=conversation_id,
             include_archived=include_archived,
             visibility=visibility,
+            scope_locally=scope_locally,
+            viewer_id=viewer_id,
             project=project,
             after=server_after,
             limit=_AGENT_LIST_PAGE_LIMIT,
@@ -8686,7 +8805,7 @@ async def _collect_created_sessions(
         if page.cursor_expired:
             return page
         if page.failed:
-            # A failed read can't prove a worker is absent, so never report "none".
+            # A failed read can't prove a match is absent, so never report "none".
             return _DiscoveryPage(
                 matches,
                 True,
@@ -8704,7 +8823,7 @@ async def _collect_created_sessions(
                 rows = rows[seen.index(skip_through) + 1 :]
             skip_through = None
         for row in rows:
-            if row.get("created_by_session_id") == conversation_id:
+            if keep(row):
                 matches.append(row)
                 positions.append(_created_scan_position(server_after, str(row["session_id"])))
         scanned += _AGENT_LIST_PAGE_LIMIT
@@ -8715,7 +8834,7 @@ async def _collect_created_sessions(
             not page.has_more
             or next_position is None
             or len(matches) > limit
-            or scanned >= _CREATED_SESSIONS_SCAN_LIMIT
+            or scanned >= _FILTERED_SESSIONS_SCAN_LIMIT
         ):
             return _DiscoveryPage(
                 matches,
@@ -8730,7 +8849,7 @@ async def _collect_created_sessions(
 
 def _created_scan_position(server_after: str | None, skip_through: str | None) -> str:
     """
-    Encode where a ``created_by_this_session`` scan resumes.
+    Encode where a filtered scan resumes.
 
     Only cursors the server issued are ever sent as ``after``, since a server
     may issue opaque page tokens that reject a session id. Resuming inside a
@@ -9032,6 +9151,26 @@ async def _resolve_runner_online_map(
     return dict(zip(unique_ids, results, strict=True))
 
 
+def _session_row_signals(row: _JsonObject) -> _JsonObject:
+    """What a ``GET /v1/sessions`` row says its session is doing or waiting for."""
+    prompts = row.get("pending_elicitations_count")
+    on_web = isinstance(prompts, int) and prompts > 0
+    # Why a running session with no web prompt is parked: a prompt only its terminal shows,
+    # or a provider retry, which asks nobody.
+    parked = not on_web and row.get("status") == "running"
+    reason = _optional_string(row.get("blocked_on")) if parked else None
+    signals: _JsonObject = {
+        "turn_state": _session_turn_state(
+            row.get("status"), prompt_waiting=on_web or blocked_on_asks_person(reason)
+        )
+    }
+    if reason:
+        signals["blocked_on"] = reason
+    if row.get("background_work_running") is True:
+        signals["background_work_running"] = True
+    return signals
+
+
 async def _collect_global_sessions(
     server_client: httpx.AsyncClient,
     agent_name: object,
@@ -9039,6 +9178,8 @@ async def _collect_global_sessions(
     conversation_id: str | None = None,
     include_archived: bool = False,
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
+    scope_locally: bool,
+    viewer_id: str | None,
     project: str | None = None,
     after: str | None,
     limit: int,
@@ -9047,7 +9188,7 @@ async def _collect_global_sessions(
     Fetch the global session list via ``GET /v1/sessions``.
 
     Projects each listed session to ``{session_id, agent_name, title,
-    status, runner_id, runner_online, parent_session_id}``.
+    status, turn_state, runner_id, runner_online, parent_session_id}``.
     ``runner_online`` holds :data:`_RUNNER_ONLINE_SIZING_PLACEHOLDER` until
     :func:`_fill_returned_runner_online` resolves it for the rows that
     survive paging. An optional ``agent_name``
@@ -9058,7 +9199,8 @@ async def _collect_global_sessions(
     An archive-inclusive ``mine``/``shared`` listing against a server that does
     not advertise ``session_list_scoped_archives`` lists ``all`` and keeps the
     rows whose ``owner`` matches the scope (see :func:`_session_row_in_scope`).
-    It fails closed when the caller's identity cannot be read.
+    The caller resolves capabilities and identity once before paging, failing
+    closed when the identity cannot be read.
 
     :param server_client: HTTP client pointed at the Omnigent server.
     :param agent_name: Optional agent-name filter; applied only when a
@@ -9069,26 +9211,18 @@ async def _collect_global_sessions(
     :param visibility: The server's ownership filter. ``"mine"`` (the
         sidebar's default) keeps other users' sessions out of an agent's
         view; ``"shared"`` / ``"all"`` rows also carry ``owner``.
+    :param scope_locally: Apply the legacy archive ownership filter with *viewer_id*.
+    :param viewer_id: Resolved caller identity; ``None`` on an unauthenticated server.
     :param after: Server cursor from the previous page, if any.
     :param limit: Maximum number of source rows to fetch.
     :returns: Projected global session entries and continuation metadata.
     """
     server_visibility = visibility
-    scope_locally = False
-    viewer_id: str | None = None
-    if (
-        include_archived
-        and visibility != "all"
-        and not await _server_scopes_archives(server_client)
-    ):
+    if scope_locally:
         # An older server drops archived rows under mine/shared, which would
         # hide a trigger manager's archived workers. List every accessible
         # session as before and apply the scope here, as the sidebar does.
-        resolved, viewer_id = await _session_list_viewer(server_client)
-        if not resolved:
-            return _DiscoveryPage([], False, failed=True)
         server_visibility = "all"
-        scope_locally = True
         limit = _AGENT_LIST_PAGE_LIMIT
     params: dict[str, str | int] = {
         "limit": limit,
@@ -9129,6 +9263,7 @@ async def _collect_global_sessions(
                 "agent_name": public_agent_name(_optional_string(r.get("agent_name"))),
                 "title": r.get("title"),
                 "status": r.get("status"),
+                **_session_row_signals(r),
                 "runner_id": r.get("runner_id"),
                 "runner_online": _RUNNER_ONLINE_SIZING_PLACEHOLDER,
                 "parent_session_id": r.get("parent_session_id"),
@@ -9578,11 +9713,9 @@ async def _fetch_peek_meta(
     """
     try:
         snap = await _get_session_metadata(server_client, target_id, timeout=30.0)
+        body = _string_object_dict(snap.json()) if snap.status_code == 200 else None
     except Exception:  # noqa: BLE001
-        return _PeekMeta(agent=None, title=None, pending_elicitations=[])
-    if snap.status_code != 200:
-        return _PeekMeta(agent=None, title=None, pending_elicitations=[])
-    body = _string_object_dict(snap.json())
+        body = None
     if body is None:
         return _PeekMeta(agent=None, title=None, pending_elicitations=[])
     parsed = _parse_session_title(_optional_string(body.get("title")), target_id)

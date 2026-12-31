@@ -146,9 +146,10 @@ function TicketMarkdownImage({
   );
 }
 function TicketMarkdownLink({
-  openProjectFiles = false,
+  openProjectFiles = true,
   ...props
 }: ComponentProps<"a"> & { openProjectFiles?: boolean }) {
+  if (props.title === TEXT_ATTACHMENT_TITLE) delete props.title;
   const projectId = useContext(TicketMediaProjectContext);
   const pullRequests = useContext(TicketPullRequestsContext);
   const reference = pullRequests && parsePullRequestRefHref(props.href);
@@ -172,34 +173,31 @@ function TicketMarkdownLink({
   const match = /^\/v1\/projects\/([0-9a-f]{32})\/files\/([0-9a-f]{32})\/content$/.exec(
     fileHref ?? "",
   );
-  return projectId &&
-    match?.[1] === projectId &&
-    (props.title === TEXT_ATTACHMENT_TITLE || openProjectFiles) ? (
+  return projectId && match?.[1] === projectId && openProjectFiles ? (
     <FactoryTicketFileLink
       projectId={projectId}
       fileId={match[2]}
-      renderTrigger={
-        props.title === TEXT_ATTACHMENT_TITLE
-          ? undefined
-          : (open) => (
-              <MarkdownLink
-                {...props}
-                onClick={(event) => {
-                  if (pullRequests) event.stopPropagation();
-                  if (
-                    event.button !== 0 ||
-                    event.ctrlKey ||
-                    event.metaKey ||
-                    event.shiftKey ||
-                    event.altKey
-                  )
-                    return;
-                  event.preventDefault();
-                  open();
-                }}
-              />
+      renderTrigger={(open) => (
+        <MarkdownLink
+          {...props}
+          onClick={(event) => {
+            props.onClick?.(event);
+            if (pullRequests) event.stopPropagation();
+            if (
+              event.defaultPrevented ||
+              event.currentTarget.hasAttribute("download") ||
+              event.button !== 0 ||
+              event.ctrlKey ||
+              event.metaKey ||
+              event.shiftKey ||
+              event.altKey
             )
-      }
+              return;
+            event.preventDefault();
+            open();
+          }}
+        />
+      )}
     >
       {props.children}
     </FactoryTicketFileLink>
@@ -218,14 +216,13 @@ function containsMarkdownMedia(node: ElementContent): boolean {
       node.children.some(containsMarkdownMedia))
   );
 }
-// Linked previews keep their author's link; other same-project file links in activity open the viewer.
+// Linked previews keep their author's action without nesting a viewer trigger.
 function TicketMediaLink(props: ComponentProps<"a"> & { node?: Element }) {
-  const opensViewer = useContext(ActivityMediaOpensViewer);
   return (
     <ActivityMediaOpensViewer.Provider value={false}>
       <TicketMarkdownLink
         {...props}
-        openProjectFiles={opensViewer && !props.node?.children.some(containsMarkdownMedia)}
+        openProjectFiles={!props.node?.children.some(containsMarkdownMedia)}
       />
     </ActivityMediaOpensViewer.Provider>
   );
@@ -246,6 +243,7 @@ export function TicketMarkdown({
   linkComponent,
   linkedPullRequests,
   incompleteAt,
+  maxMarkdownLength,
 }: {
   children: string;
   sessionId?: string | null;
@@ -257,6 +255,7 @@ export function TicketMarkdown({
   linkComponent?: NonNullable<ComponentProps<typeof ProseMarkdown>["components"]>["a"];
   linkedPullRequests?: LoadedTicketPullRequests;
   incompleteAt?: number;
+  maxMarkdownLength?: number;
 }) {
   const pullRequests = useTicketPullRequestReferences(linkedPullRequests);
   return (
@@ -273,9 +272,7 @@ export function TicketMarkdown({
                     ? TICKET_MEDIA_COMPONENTS
                     : linkComponent
                       ? { a: linkComponent }
-                      : linkedPullRequests
-                        ? TICKET_LINK_COMPONENTS
-                        : undefined
+                      : TICKET_LINK_COMPONENTS
                 }
                 // References resolve only through the ticket link component; a caller's own
                 // link component gets them as plain text.
@@ -288,6 +285,7 @@ export function TicketMarkdown({
                 allowLongTokens={allowLongTokens}
                 personMentions={personMentions}
                 roleMentions={roleMentions}
+                maxMarkdownLength={maxMarkdownLength}
               >
                 {document}
               </ProseMarkdown>
