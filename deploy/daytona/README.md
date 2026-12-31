@@ -21,6 +21,12 @@ later launches reuse the image and start in seconds.
 pip install 'omnigent[daytona]'   # installs the daytona SDK extra
 ```
 
+The provider needs Daytona SDK
+[2.20](https://www.daytona.com/changelog/capacity-waits-mac-reservation-terms-and-tls-passthrough-domains)
+or later. From 6 January 2027 Daytona
+[queues sandbox starts](https://www.daytona.com/docs/lifecycle#capacity-queue)
+while it has no free capacity, and earlier releases can't wait for them.
+
 Omnigent uses the Daytona SDK's v2 client, which connects to Daytona Cloud.
 To stay on Daytona v0 until Daytona retires it, pin Omnigent 0.26, the last
 release on Daytona v0. For a self-hosted Daytona, use Omnigent 0.25, the last
@@ -373,6 +379,11 @@ the Modal guide.
   hours by default) after its last keepalive and keeps its disk, which
   still bills while stopped. Omnigent deletes a managed sandbox when its
   session is deleted.
+- **Waiting for capacity.** While Daytona has no free capacity, Omnigent
+  waits up to 15 minutes for a new sandbox (image import included) and 10
+  minutes for a stopped one. The launch or wake then fails and says so. A
+  new sandbox that did not start is deleted; a stopped one keeps its files,
+  and the next message or `connect` tries again.
 - **First launch per image is slow.** Omnigent imports each image
   reference once per project and region (about a minute for the ~4 GB host
   image); later launches reuse it (seconds). A moving tag such as `:latest`

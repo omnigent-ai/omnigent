@@ -196,9 +196,11 @@ darwin-seatbelt = ["h2>=4.0,<5"]
 modal = ["modal>=1.0,<2"]
 # Daytona sandbox launcher (`omnigent sandbox --provider daytona` and
 # server-managed `sandbox.provider: daytona`).
-# Same lazy-import posture as the modal extra. The launcher uses the SDK's
-# Daytona v2 client; 2.8 is the first release with every v2 call it makes.
-daytona = ["daytona>=2.8,<3"]
+# Same lazy-import posture as the modal extra. From 2027-01-06 Daytona queues
+# sandbox starts while it has no free capacity; 2.20 is the first SDK release
+# that waits for them.
+# custom-lint: disable-next=young-dependency-floor -- older SDKs break on 2027-01-06
+daytona = ["daytona>=2.20,<3"]
 # Blaxel sandbox launcher (`omnigent sandbox --provider blaxel` and
 # server-managed `sandbox.provider: blaxel`).
 blaxel = ["blaxel>=0.4.1,<0.5"]
