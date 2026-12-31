@@ -2,7 +2,7 @@
 
 Journey: four Claude Code sessions mirror their transcripts to a server through a front
 door that rate-limits ``POST /v1/sessions/{id}/events`` with HTTP 429 until each session's
-first transcript item has been rejected three times. Three sessions are told
+first transcript item gets the session's third rejection, or a later one. Three sessions are told
 ``Retry-After: 6``; the fourth gets ``Retry-After: 1``, what the platform's own limiter
 sends. Each session runs the real transcript forwarder over its own bridge directory and
 transcript, exactly as the runner does; only the transcript lines come from the test.
@@ -45,7 +45,8 @@ _RETRY_AFTER_S = 6
 _SHORT_RETRY_AFTER_S = 1
 # One session per hint; sessions sharing a hint must not retry in lockstep.
 _HINTS = (_RETRY_AFTER_S, _RETRY_AFTER_S, _RETRY_AFTER_S, _SHORT_RETRY_AFTER_S)
-_LIMITED_ITEM_ATTEMPTS = 3
+# Every rejection doubles the session's shared backoff, so the third is past the short hint.
+_LIMITED_POSTS = 3
 _DELIVERY_TIMEOUT_S = 90.0
 _CLOCK_SLACK_S = 0.05
 _EVENTS_PATH = re.compile(r"^/v1/sessions/([^/?]+)/events")
@@ -57,9 +58,10 @@ _ITEM_FAILURE = "Failed to forward Claude transcript item"
 class _RateLimitingDoor:
     """HTTP reverse proxy for the live server that can rate-limit sessions' event POSTs.
 
-    A limited session gets 429s until its transcript item has failed enough times, or
-    for a fixed duration when ``for_s`` is supplied. Each event POST is recorded with
-    its arrival time, status and event: a re-post carries the same body.
+    A limited session gets 429s until its transcript item is rejected after enough
+    rejections of any of its events, or for a fixed duration when ``for_s`` is supplied.
+    Each event POST is recorded with its arrival time, status and event: a re-post
+    carries the same body.
     """
 
     def __init__(self, backend: str) -> None:
@@ -68,7 +70,8 @@ class _RateLimitingDoor:
         self._client = httpx.Client(timeout=30.0, trust_env=False)
         self._lock = threading.Lock()
         self._hints: dict[str, int] = {}
-        self._remaining_item_rejections: dict[str, int] = {}
+        self._rejections: dict[str, int] = {}
+        self._limited: set[str] = set()
         self._limit_until: float | None = None
         # (monotonic seconds, session id, event, answered status)
         self.posts: list[tuple[float, str, str, int]] = []
@@ -93,7 +96,8 @@ class _RateLimitingDoor:
     def limit(self, hints: dict[str, int], *, for_s: float | None = None) -> None:
         with self._lock:
             self._hints = dict(hints)
-            self._remaining_item_rejections = dict.fromkeys(hints, _LIMITED_ITEM_ATTEMPTS)
+            self._rejections = dict.fromkeys(hints, 0)
+            self._limited = set(hints)
             self._limit_until = None if for_s is None else time.monotonic() + for_s
 
     def _forward(self, handler: BaseHTTPRequestHandler) -> None:
@@ -108,14 +112,15 @@ class _RateLimitingDoor:
             limited = tracked and (
                 time.monotonic() < self._limit_until
                 if self._limit_until is not None
-                else self._remaining_item_rejections[session_id or ""] > 0
+                else session_id in self._limited
             )
-            if (
-                limited
-                and self._limit_until is None
-                and event_payload.get("type") == "external_conversation_item"
-            ):
-                self._remaining_item_rejections[session_id or ""] -= 1
+            if limited and session_id is not None:
+                self._rejections[session_id] += 1
+                if (
+                    self._rejections[session_id] >= _LIMITED_POSTS
+                    and event_payload.get("type") == "external_conversation_item"
+                ):
+                    self._limited.discard(session_id)
         if limited:
             payload = json.dumps(
                 {"error": {"code": "rate_limited", "message": "Too many requests."}}
@@ -296,7 +301,7 @@ def test_forwarders_honor_retry_after_and_spread_retries_when_rate_limited(
         statuses = [
             status for posts in door.posts_for(session_id).values() for _at, status in posts
         ]
-        assert statuses.count(429) >= _LIMITED_ITEM_ATTEMPTS, (session_id, statuses)
+        assert statuses.count(429) >= _LIMITED_POSTS, (session_id, statuses)
         expected = [f"{prefix}{item:02d}" for item in range(_ITEMS)]
         assert committed.get(session_id) == expected, (session_id, committed.get(session_id))
 

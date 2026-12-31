@@ -1,7 +1,7 @@
 // A `?prompt=` link must survive the landing composer being remounted or the
 // page reloading right after the link is consumed, as an embedding host can do.
 // Unsent text, typed or linked, must survive a reload too.
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as SandboxModelOptionsModule from "@/hooks/useSandboxModelOptions";
 import type * as HostModule from "@/lib/host";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
@@ -292,6 +292,9 @@ function showFactoryIdeas(): void {
 }
 
 describe("embedded prompt link", () => {
+  // The cards load on demand; a slow first load must not use up a test's wait.
+  beforeAll(() => import("./newSessionHome/FactoryHomeIdeas"));
+
   // Choosing an idea must not let a host remount restore an older linked prompt.
   it.each([true, false])(
     "replaces the draft and survives a host remount (linked prompt: %s)",
@@ -304,10 +307,10 @@ describe("embedded prompt link", () => {
       expect(composer()).toHaveValue(
         "Build a factory that migrates a codebase from an old framework, API, or build target to a new one. Have an orchestrator build a dependency graph and spawn parallel workers in isolated worktrees once upstream targets are green. Run the build and test suite with bounded retries, then open small reviewable PRs for human merge. Ask me for the repo, source and target patterns, and validation commands.",
       );
-      fireEvent.click(screen.getByRole("button", { name: /^Ticket-to-PR delivery line/ }));
+      fireEvent.click(screen.getByRole("button", { name: /^Feature development/ }));
       const draft = (composer() as HTMLTextAreaElement).value;
       expect(draft).toBe(
-        "Build a factory that watches a Jira or Linear queue for labeled tickets and splits each one into small dependency-ordered slices. Assign isolated workers to write the spec, implementation, and tests for each slice. Gate every slice on green CI and an independent review pass before opening stacked draft PRs for human approval. Ask me for the tracker filter, repo, and team rules.",
+        "Build a factory where a team of agents builds features. Have a Lead turn each feature request or spec into small tickets, engineer agents build them in parallel on their own branches with tests, and reviewer agents check every PR against its ticket before the owner approves and merges it. Track the work on the project board, where our team can follow along and add requests, and save decisions and conventions to project memory so each new feature goes faster. Ask me for the repo and the first feature to build.",
       );
       expect(composer()).toHaveFocus();
       rerender(<Landing visit={2} />);

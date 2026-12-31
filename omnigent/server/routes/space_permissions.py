@@ -222,7 +222,8 @@ def register_space_permissions_routes(
             or a caller who cannot manage it; 400 for an empty or over-long ID, the
             owner, ``__public__`` or the local user.
         """
-        store = require_granting(request)
+        # A deployment's feature gate may read it over the network, so check it off the loop.
+        store: PermissionStore = await asyncio.to_thread(require_granting, request)
         space = await asyncio.to_thread(load_manageable, request, space_id)
         # IDs come from people typing them; whitespace around one is never part of it.
         user_id = body.user_id.strip()

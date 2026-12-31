@@ -5,6 +5,7 @@ import {
   PROJECT_TOOL_PARAM,
   sessionPanelSurfaceChanged,
   projectHomePath,
+  projectConnectionPath,
   projectBoardSessionPanelSearch,
   projectNameFromHomePath,
   projectSessionPanelSearch,
@@ -23,18 +24,22 @@ describe("project home navigation", () => {
     expect(projectNameFromHomePath(`${mount}/c/session`)).toBeNull();
   });
 
-  it("links the side panel to a session by an encoded query parameter", () => {
+  it("encodes connection and session navigation targets", () => {
+    const connection = projectConnectionPath("a/b", "project id", "slack", "channel&1");
+    expect(connection).toBe(
+      "/projects/a%2Fb?projectId=project+id&connections=slack&connection=channel%261",
+    );
     const search = projectSessionPanelSearch("a b/c&d");
     expect(search).toBe("?session=a+b%2Fc%26d");
     expect(new URLSearchParams(search).get(PROJECT_PANEL_SESSION_PARAM)).toBe("a b/c&d");
   });
 
-  it("opens a team session panel on the board and closes conflicting side surfaces", () => {
+  it("opens a team session panel beside the view and closes conflicting side surfaces", () => {
     const search = new URLSearchParams(
-      "tab=summary&ticket=t1&chat=s1&event=3&tool=team&owner=owner%40example.com",
+      "tab=rules&ticket=t1&chat=s1&event=3&tool=team&owner=owner%40example.com",
     );
     expect(projectBoardSessionPanelSearch(search, "agent/1")).toBe(
-      "owner=owner%40example.com&session=agent%2F1",
+      "tab=rules&owner=owner%40example.com&session=agent%2F1",
     );
   });
 
