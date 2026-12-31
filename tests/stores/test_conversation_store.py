@@ -44,11 +44,14 @@ from omnigent.session_import import (
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, record_expired_automatic
 from omnigent.stores.conversation_store import (
+    ARCHIVED_AT_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
     PROJECT_IDENTITY_LABEL_KEY,
     RETIRED_PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_FAILURE_LABEL_PREFIX,
@@ -57,6 +60,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_SETTLED_BY_LABEL,
     ConversationUpdateResult,
     LabelChange,
+    project_cleanup_launch_withdrawn,
 )
 from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
@@ -69,6 +73,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.import_host_harness import serving_features
 from tests._helpers.statements import is_write_statement, recorded_statements
 
@@ -9151,21 +9156,164 @@ def test_fork_of_sub_agent_is_top_level(
     assert fork.id not in child_ids, "Promoted fork must not appear in the parent's children"
 
 
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
 def test_fork_conversation_files_into_project(
-    conversation_store: SqlAlchemyConversationStore,
+    request: pytest.FixtureRequest,
+    store_fixture: str,
 ) -> None:
     """``project_id=`` files the fork; the default leaves it unfiled even
     when the source itself is filed (the route resolves ownership)."""
-    project_id = "b" * 32
-    source = conversation_store.create_conversation(title="src")
-    conversation_store.set_conversation_project(source.id, project_id)
+    from sqlalchemy import func, select
 
-    filed_fork = conversation_store.fork_conversation(source.id, project_id=project_id)
+    from omnigent.db import current_query_name
+    from omnigent.db.db_models import SqlConversationItem, SqlSessionJournalHead
+    from omnigent.db.utils import _supports_fts5
+    from omnigent.factory.file_lifecycle import FactoryFileLifecycle
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    conversation_store = request.getfixturevalue(store_fixture)
+    project_id = "b" * 32
+    projects = SqlAlchemyProjectStore(conversation_store.storage_location)
+    lifecycle = FactoryFileLifecycle(
+        SqlAlchemyFileStore(conversation_store.storage_location),
+        conversation_store.storage_location,
+    )
+    projects.create(project_id, "Board", None)
+    source = conversation_store.create_conversation(title="source")
+    conversation_store.set_conversation_project(source.id, project_id)
+    history = conversation_store.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=f"saved-response-{index}",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": "Saved source history"}]
+                ),
+            )
+            for index in range(101)
+        ],
+    )
+    project_reads: list[tuple[str, str]] = []
+
+    def record_project_read(execution):
+        if execution.is_select:
+            sql = str(execution.statement.compile(dialect=mysql.dialect()))
+            if "FROM projects" in sql:
+                project_reads.append((current_query_name() or "", sql))
+
+    event.listen(Session, "do_orm_execute", record_project_read)
+    try:
+        filed_fork = conversation_store.fork_conversation(
+            source.id, project_id=project_id, fence_project=True
+        )
+    finally:
+        event.remove(Session, "do_orm_execute", record_project_read)
+    assert [
+        (operation.rsplit(".", 1)[-1], sql.endswith("FOR UPDATE"))
+        for operation, sql in project_reads
+    ] == [("fork_conversation", False), ("insert_fork_metadata", True)]
     assert filed_fork.project_id == project_id
     assert conversation_store.get_conversation(filed_fork.id).project_id == project_id
+    unrelated = conversation_store.fork_conversation(source.id)
+    assert unrelated.project_id is None
+    unrelated_history = conversation_store.list_items(unrelated.id, limit=len(history)).data
 
-    unfiled_fork = conversation_store.fork_conversation(source.id)
-    assert unfiled_fork.project_id is None
+    lifecycle.mark_project_deleting(project_id)
+    for missing in (False, True):
+        if missing:
+            assert projects.delete(project_id, user_id=None)
+        rejected_id = uuid.uuid4().hex
+        with (
+            recorded_statements(
+                engines=[conversation_store._engine, conversation_store._conv_engine]
+            ) as statements,
+            pytest.raises(
+                OmnigentError, match="Project not found" if missing else "deletion is in progress"
+            ),
+        ):
+            conversation_store.fork_conversation(
+                source.id, conversation_id=rejected_id, project_id=project_id, fence_project=True
+            )
+        assert not any(sql.startswith("INSERT") for sql in statements), statements
+        assert conversation_store.get_conversation(rejected_id) is None
+        with conversation_store._engine.connect() as connection:
+            assert (
+                connection.scalar(
+                    select(func.count())
+                    .select_from(SqlSessionJournalHead)
+                    .where(SqlSessionJournalHead.conversation_id == rejected_id)
+                )
+                == 0
+            )
+        with conversation_store._conv_engine.connect() as connection:
+            assert (
+                connection.scalar(
+                    select(func.count())
+                    .select_from(SqlConversationItem)
+                    .where(SqlConversationItem.conversation_id == rejected_id)
+                )
+                == 0
+            )
+        assert conversation_store.list_items(source.id, limit=len(history)).data == history
+
+    for continue_source in (False, True):
+        projects.create(project_id, "Board", None)
+        raced = False
+
+        def start_deletion(_connection, _cursor, _sql, *_args):
+            nonlocal raced
+            if not raced and (current_query_name() or "").endswith("insert_fork_metadata"):
+                raced = True
+                lifecycle.mark_project_deleting(project_id)
+
+        event.listen(conversation_store._engine, "before_cursor_execute", start_deletion)
+        try:
+            fork = conversation_store.fork_conversation(
+                source.id,
+                project_id=project_id,
+                continue_source=continue_source,
+                fence_project=True,
+            )
+        finally:
+            event.remove(conversation_store._engine, "before_cursor_execute", start_deletion)
+        assert raced
+        assert fork.project_id is None
+        assert conversation_store.get_conversation(fork.id).project_id is None
+        copied = conversation_store.list_items(fork.id, limit=len(history)).data
+        assert [item.data for item in copied] == [item.data for item in history]
+        assert conversation_store.list_items(source.id, limit=len(history)).data == history
+        assert (
+            conversation_store.list_items(unrelated.id, limit=len(history)).data
+            == unrelated_history
+        )
+        with conversation_store._engine.connect() as connection:
+            assert (
+                connection.scalar(
+                    select(func.count())
+                    .select_from(SqlSessionJournalHead)
+                    .where(SqlSessionJournalHead.conversation_id == fork.id)
+                )
+                == 1
+            )
+        with conversation_store._conv_engine.connect() as connection:
+            for session_id, items in (
+                (source.id, history),
+                (unrelated.id, unrelated_history),
+                (fork.id, copied),
+            ):
+                if not _supports_fts5(connection.dialect.name):
+                    continue
+                rows = connection.execute(
+                    text(
+                        "SELECT item_id, search_text FROM conversation_items_fts "
+                        "WHERE conversation_id = :id"
+                    ),
+                    {"id": session_id},
+                ).all()
+                assert len(rows) == len(items)
+                assert set(rows) == {(item.id, "Saved source history") for item in items}
+        assert projects.delete(project_id, user_id=None)
 
 
 def test_fork_copies_terminal_launch_args_by_default(
@@ -13187,21 +13335,35 @@ def test_runner_write_checks_expected_binding(
 
 
 @pytest.mark.parametrize(
-    "binding_state", ["missing", "matching", "profile_conflict", "host_conflict"]
+    ("binding_state", "guarded"),
+    [
+        ("missing", False),
+        ("matching", False),
+        ("profile_conflict", False),
+        ("host_conflict", False),
+        # A Factory launch on split stores accepts the profile in the guard's transaction.
+        ("missing", True),
+        # The launch read the archived session in one project; it then moved to another,
+        # whose cleanup certified it.
+        ("project_conflict", True),
+    ],
 )
 def test_reassign_runner_accepts_profile_and_host_atomically(
-    conversation_store: SqlAlchemyConversationStore, db_uri: str, binding_state: str
+    db_uri: str, tmp_path: Path, binding_state: str, guarded: bool
 ) -> None:
     from omnigent.stores.sandbox_profile_store import SandboxProfileStore
 
-    store = conversation_store
+    store = SqlAlchemyConversationStore(
+        db_uri, f"sqlite:///{tmp_path / 'history.db'}" if guarded else None
+    )
+    factory = _enable_factory_binding(store, "c" * 32, "e" * 32) if guarded else None
     profiles = SandboxProfileStore(store)
     host_id = "a" * 32
     _register_host(db_uri, host_id)
     store.create_conversation(runner_id="profile-runner", host_id=host_id, workspace="/trusted")
-    target = store.create_conversation()
+    target = store.create_conversation(project_id="c" * 32 if guarded else None)
     snapshot = {**_ACCEPTED_PROFILE, "revision": "accepted"}
-    if binding_state != "missing":
+    if binding_state not in ("missing", "project_conflict"):
         profiles.bind_session(
             target.id,
             {**snapshot, "revision": "other"} if binding_state == "profile_conflict" else snapshot,
@@ -13210,7 +13372,22 @@ def test_reassign_runner_accepts_profile_and_host_atomically(
         _register_host(db_uri, "b" * 32)
         store.set_host_id(target.id, "b" * 32, "/other")
         target = store.get_conversation(target.id)
+    stale_launch = None
+    if binding_state == "project_conflict":
+        from omnigent.stores.conversation_store import (
+            PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
+            project_cleanup_certificate,
+        )
+
+        store.update_conversation(target.id, archived=True)
+        stale_launch = store.get_conversation(target.id)
+        assert store.set_conversation_project(target.id, "e" * 32, fence_project=True)
+        store.set_labels(
+            target.id,
+            {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: project_cleanup_certificate("e" * 32, "f")},
+        )
     target = store.get_conversation(target.id)
+    assert target is not None
     before_profile = profiles.get_session_snapshot(target.id)
     before_host = profiles.get_session_host_id(target.id)
 
@@ -13221,6 +13398,7 @@ def test_reassign_runner_accepts_profile_and_host_atomically(
             "profile-runner",
             expected_runner_id=None,
             profile_snapshot=snapshot,
+            launch_binding=(stale_launch or target) if guarded else None,
         )
 
     if binding_state.endswith("conflict"):
@@ -13230,12 +13408,30 @@ def test_reassign_runner_accepts_profile_and_host_atomically(
         assert profiles.get_session_snapshot(target.id) == before_profile
         assert profiles.get_session_host_id(target.id) == before_host
     else:
+        if guarded:
+            from omnigent.db import current_query_name
+
+            def fail_history_commit(_connection) -> None:
+                if (current_query_name() or "").endswith("claim_factory_runner"):
+                    raise RuntimeError("history commit failed")
+
+            # The profile labels commit before metadata, so their failure binds no runner.
+            event.listen(store._conv_engine, "commit", fail_history_commit)
+            try:
+                with pytest.raises(RuntimeError, match="history commit failed"):
+                    rotate()
+            finally:
+                event.remove(store._conv_engine, "commit", fail_history_commit)
+            assert store.get_conversation(target.id) == target
+            assert profiles.get_session_snapshot(target.id) == before_profile
         rotate()
         saved = store.get_conversation(target.id)
         assert saved is not None and saved.runner_id == "profile-runner"
         assert saved.host_id == host_id and saved.workspace == "/trusted"
         assert profiles.get_session_snapshot(target.id) == snapshot
         assert profiles.get_session_host_id(target.id) == host_id
+    if factory is not None:
+        factory.close()
 
 
 def test_clear_host_binding_requires_the_expected_host(
@@ -13352,40 +13548,74 @@ def test_profiled_host_binding_recovers_after_shared_host_deletion(
         assert profiles.get_session_snapshot(conversation.id) == _ACCEPTED_PROFILE
 
 
-@pytest.mark.parametrize("failure_table", ["omnigent_conversation_metadata"])
-def test_profiled_host_binding_commits_atomically(conversation_store, db_uri, failure_table):
+@pytest.mark.parametrize("failure", ["metadata_update", "guarded_split_history_commit"])
+def test_profiled_host_binding_commits_atomically(db_uri, tmp_path, failure):
     from sqlalchemy import event
 
-    from omnigent.db.utils import get_or_create_engine
+    from omnigent.db import current_query_name
     from omnigent.stores.sandbox_profile_store import SandboxProfileStore
 
-    engine = get_or_create_engine(db_uri)
+    # A guarded bind on split stores commits history first, so its failure binds nothing.
+    guarded = failure == "guarded_split_history_commit"
+    conversation_store = SqlAlchemyConversationStore(
+        db_uri, f"sqlite:///{tmp_path / 'history.db'}" if guarded else None
+    )
+    factory = _enable_factory_binding(conversation_store, "c" * 32) if guarded else None
     profiles = SandboxProfileStore(conversation_store)
-    conversation = conversation_store.create_conversation()
+    conversation = conversation_store.create_conversation(project_id="c" * 32 if guarded else None)
     snapshot = _ACCEPTED_PROFILE
     profiles.bind_session(conversation.id, snapshot)
     conversation = conversation_store.get_conversation(conversation.id)
+    assert conversation is not None
+    runner_id = "d" * 32 if guarded else None
     host_id = uuid.uuid4().hex
     writes = []
 
     def interrupt(connection, cursor, statement, parameters, context, executemany):
-        if statement.startswith("UPDATE ") and failure_table in statement:
+        if statement.startswith("UPDATE ") and "omnigent_conversation_metadata" in statement:
             writes.append(statement)
             raise RuntimeError("interrupted binding transaction")
 
-    event.listen(engine, "after_cursor_execute", interrupt)
+    def fail_history_commit(_connection) -> None:
+        if (current_query_name() or "").endswith("accept_sandbox_profile"):
+            writes.append("COMMIT")
+            raise RuntimeError("interrupted binding transaction")
+
+    engine, name, listener = (
+        (conversation_store._conv_engine, "commit", fail_history_commit)
+        if guarded
+        else (conversation_store._engine, "after_cursor_execute", interrupt)
+    )
+    event.listen(engine, name, listener)
     try:
         with pytest.raises(RuntimeError, match="interrupted binding"):
-            conversation_store.bind_profiled_host(conversation.id, host_id, "/workspace", snapshot)
+            conversation_store.bind_profiled_host(
+                conversation.id,
+                host_id,
+                "/workspace",
+                snapshot,
+                runner_id=runner_id,
+                launch_binding=conversation if guarded else None,
+            )
     finally:
-        event.remove(engine, "after_cursor_execute", interrupt)
+        event.remove(engine, name, listener)
     assert writes
     assert conversation_store.get_conversation(conversation.id) == conversation
     assert profiles.get_session_snapshot(conversation.id) == snapshot
     assert profiles.get_session_host_id(conversation.id) is None
-    conversation_store.bind_profiled_host(conversation.id, host_id, "/workspace", snapshot)
+    conversation_store.bind_profiled_host(
+        conversation.id,
+        host_id,
+        "/workspace",
+        snapshot,
+        runner_id=runner_id,
+        launch_binding=conversation if guarded else None,
+    )
     bound = conversation_store.get_conversation(conversation.id)
+    assert bound is not None and bound.runner_id == runner_id
     assert bound.host_id == profiles.get_session_host_id(conversation.id) == host_id
+    if factory is not None:
+        factory.close()
 
 
 @pytest.mark.parametrize("accepted", [False, True])
@@ -14266,6 +14496,9 @@ def test_move_one_session_between_nests(request, store_name, monkeypatch):
     from omnigent.stores.conversation_store import family_pinned_label_key, pinned_label_key
 
     store = request.getfixturevalue(store_name)
+    projects = SqlAlchemyProjectStore(store.storage_location)
+    projects.create("a" * 32, "Board", None)
+    projects.create("d" * 32, "Other board", None)
     clock = [100]
     monkeypatch.setattr(
         "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: clock[0]
@@ -14307,17 +14540,33 @@ def test_move_one_session_between_nests(request, store_name, monkeypatch):
         store.set_session_nest(child.id, head.id, user_id="owner")
     assert store.get_conversation(child.id).family_id is None
 
+    assert projects.delete("d" * 32, user_id=None)
+    assert store.get_conversation(head.id).project_id == "d" * 32
+    store.set_session_nest(moved.id, head.id, user_id="owner", fence_project=True)
+    nested = store.get_conversation(moved.id)
+    assert nested.family_id == head.id and nested.project_id == "d" * 32
+    with pytest.raises(OmnigentError, match="Project not found"):
+        store.set_conversation_project(head.id, "d" * 32, fence_project=True)
+
     # Another creation can commit after this caller reads the standalone source.
     later = store.create_conversation()
+    from dataclasses import replace
+
     get_conversation = store.get_conversation
+    current_head = get_conversation(head.id)
+    assert current_head is not None
+    stale_head = replace(current_head, family_id=None)
     with monkeypatch.context() as patch:
         patch.setattr(
             store,
             "get_conversation",
-            lambda session_id: head if session_id == head.id else get_conversation(session_id),
+            lambda session_id, **options: (
+                stale_head if session_id == head.id else get_conversation(session_id, **options)
+            ),
         )
-        store.add_new_sibling(head.id, later.id, user_id="owner")
+        store.add_new_sibling(head.id, later.id, user_id="owner", fence_project=True)
     assert store.get_conversation(later.id).family_id == head.id
+    assert store.get_conversation(later.id).project_id == "d" * 32
 
 
 @pytest.mark.parametrize("split_database", [False, True])
@@ -14377,3 +14626,287 @@ def test_family_membership_is_independent_of_labels(conversation_store) -> None:
         source.id,
         sibling.id,
     }
+
+
+@pytest.mark.parametrize("split_database", [False, True])
+def test_sqlite_cleanup_archive_holds_metadata_lock_until_archive_commits(
+    tmp_path, split_database
+):
+    from sqlalchemy import create_engine, update
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path / 'metadata.db'}",
+        f"sqlite:///{tmp_path / 'conversations.db'}" if split_database else None,
+    )
+    SqlAlchemyProjectStore(store.storage_location).create("a" * 32, "Board", None)
+    session = store.create_conversation(project_id="a" * 32)
+    probe_engine = create_engine(store._engine.url, connect_args={"timeout": 0})
+    move_attempt: list[OperationalError | None] = []
+
+    def attempt_move_before_archive_commit(_connection):
+        try:
+            with probe_engine.begin() as probe:
+                probe.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id == session.id,
+                    )
+                    .values(project_id=None)
+                )
+        except OperationalError as error:
+            move_attempt.append(error)
+        else:
+            move_attempt.append(None)
+
+    event.listen(store._conv_engine, "commit", attempt_move_before_archive_commit)
+    try:
+        assert store.archive_conversation_if_project(session.id, expected_project_id="a" * 32)
+    finally:
+        event.remove(store._conv_engine, "commit", attempt_move_before_archive_commit)
+        probe_engine.dispose()
+
+    # A move can't land between the project check and the archive's commit.
+    assert len(move_attempt) == 1 and isinstance(move_attempt[0], OperationalError), move_attempt
+    assert "locked" in str(move_attempt[0]).lower()
+    archived = store.get_conversation(session.id)
+    assert archived.archived and archived.project_id == "a" * 32
+    assert store.set_conversation_project(session.id, None)
+
+
+def test_unarchive_clears_cleanup_withdrawal_with_mains_label_delete(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Every unarchive runs main's label delete, which also drops cleanup's withdrawal."""
+    SqlAlchemyProjectStore(conversation_store.storage_location).create("a" * 32, "Board", None)
+    session = conversation_store.create_conversation(project_id="a" * 32)
+    assert conversation_store.archive_conversation_if_project(
+        session.id, expected_project_id="a" * 32
+    )
+    archived = conversation_store.get_conversation(session.id)
+    withdrawal = project_cleanup_launch_withdrawn(session.id)
+    assert archived.labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY] == withdrawal
+    deleted_keys: list[list[str]] = []
+
+    def capture(_connection, _cursor, statement, parameters, *_args):
+        if statement.startswith("DELETE FROM conversation_labels"):
+            values = parameters.values() if isinstance(parameters, dict) else parameters
+            deleted_keys.append([value for value in values if str(value).startswith("omnigent.")])
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        conversation_store.update_conversation(session.id, archived=False)
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+    # Main's keys exactly: a cleanup key here would change every Factory-off unarchive.
+    assert deleted_keys == [
+        [ARCHIVED_AT_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY, ROLE_LAUNCH_WITHDRAWN_LABEL_KEY]
+    ]
+    restored = conversation_store.get_conversation(session.id)
+    assert not restored.archived and ROLE_LAUNCH_WITHDRAWN_LABEL_KEY not in restored.labels
+
+
+def test_cleanup_and_role_withdrawals_keep_each_others_value(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Each withdrawal is written only with its own archive, so neither replaces the other."""
+    store = conversation_store
+    SqlAlchemyProjectStore(store.storage_location).create("a" * 32, "Board", None)
+    withdrawn, control, cleaned = (store.create_conversation(project_id="a" * 32) for _ in "abc")
+    for session in (withdrawn, control):
+        assert store.archive_conversation_if_runner(
+            session.id, expected_runner=session, withdraw_startup=True
+        )
+    # Cleanup finds the role's archive already in place and writes nothing over its "1".
+    assert (
+        store.archive_conversation_if_project(
+            withdrawn.id, expected_project_id="a" * 32, return_transition=True
+        )
+        is False
+    )
+    assert store.get_conversation(withdrawn.id).labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY] == "1"
+    # A role withdrawal never lands on cleanup's archive.
+    assert store.archive_conversation_if_project(cleaned.id, expected_project_id="a" * 32)
+    assert (
+        store.archive_conversation_if_runner(
+            cleaned.id, expected_runner=cleaned, withdraw_startup=True
+        )
+        is None
+    )
+    assert store.get_conversation(cleaned.id).labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY] == (
+        project_cleanup_launch_withdrawn(cleaned.id)
+    )
+    for session in (withdrawn, control, cleaned):
+        store.update_conversation(session.id, archived=False)
+    # Unarchived, cleanup's pass leaves what the role's archive alone leaves, as on main.
+    assert store.get_conversation(withdrawn.id).labels == store.get_conversation(control.id).labels
+    assert ROLE_LAUNCH_WITHDRAWN_LABEL_KEY not in store.get_conversation(cleaned.id).labels
+
+
+def _enable_factory_binding(store: SqlAlchemyConversationStore, *project_ids: str):
+    """Create Factory-enabled projects and resolve launches through cleanup's real resolver."""
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server.project_session_cleanup import runner_binding_project
+
+    location = store.storage_location
+    projects = SqlAlchemyProjectStore(location)
+    factory = FactoryRuntime(
+        location,
+        enabled_for=lambda _owner: True,
+        may_be_enabled=lambda: True,
+        access_provider=SqlProjectShareProvider(location),
+        conversation_store=store,
+        project_store=projects,
+    )
+    for project_id in project_ids:
+        projects.create(project_id, f"Board {project_id[0]}", None)
+        factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
+    store.runner_binding_project = lambda member, read_project: runner_binding_project(
+        factory, member, refuse_missing=True, read_project=read_project
+    )
+    return factory
+
+
+@pytest.mark.parametrize("shape", ["standalone", "family"])
+def test_failed_move_on_split_stores_keeps_the_certified_session_guarded(
+    split_db_conversation_store: SqlAlchemyConversationStore, shape: str
+) -> None:
+    from omnigent.db import current_query_name
+    from omnigent.stores.conversation_store import (
+        PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
+        CleanupArchivedLaunchError,
+        project_cleanup_certificate,
+    )
+
+    store = split_db_conversation_store
+    certified, elsewhere = "a" * 32, "b" * 32
+    factory = _enable_factory_binding(store, certified, elsewhere)
+    members = [store.create_conversation(project_id=certified)]
+    if shape == "family":
+        members.append(store.create_conversation(project_id=certified))
+        store.add_new_sibling(members[0].id, members[1].id, user_id="owner")
+    for member in members:
+        store.update_conversation(member.id, archived=True)
+        store.set_labels(
+            member.id,
+            {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: project_cleanup_certificate(certified, "f")},
+        )
+
+    def fail_move_commit(_connection) -> None:
+        if (current_query_name() or "").endswith(("move_session", "move_session_family")):
+            raise RuntimeError("metadata commit failed")
+
+    # The history store commits apart from metadata, so a failed move must change nothing.
+    event.listen(store._engine, "commit", fail_move_commit)
+    try:
+        with pytest.raises(RuntimeError, match="metadata commit failed"):
+            store.set_conversation_project(members[0].id, elsewhere, fence_project=True)
+    finally:
+        event.remove(store._engine, "commit", fail_move_commit)
+    for member in members:
+        current = store.get_conversation(member.id)
+        assert current is not None and current.project_id == certified
+        with pytest.raises(CleanupArchivedLaunchError):
+            store.set_runner_id(member.id, "c" * 32, launch_binding=current)
+    # Once the move commits, the certificate names another project and the resume binds.
+    assert store.set_conversation_project(members[0].id, elsewhere, fence_project=True)
+    moved = store.get_conversation(members[0].id)
+    assert moved is not None and store.set_runner_id(moved.id, "c" * 32, launch_binding=moved)
+    factory.close()
+
+
+@pytest.mark.parametrize("proof", ["withdrawal", "certificate", "owner"])
+@pytest.mark.parametrize("bind", ["set_runner_id", "replace_runner_id"])
+def test_bind_guard_reads_cleanup_labels_as_a_current_read(
+    conversation_store: SqlAlchemyConversationStore, bind: str, proof: str
+) -> None:
+    """The guard locks the labels it reads, so a MySQL snapshot can't hide cleanup's mark.
+    Compiled for MySQL only: SQLite runs no concurrent cleanup to race."""
+    from omnigent.stores.conversation_store import (
+        PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
+        ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
+        CleanupArchivedLaunchError,
+        project_cleanup_certificate,
+    )
+
+    store, project_id = conversation_store, "c" * 32
+    factory = _enable_factory_binding(store, project_id)
+    session_id = store.create_conversation(project_id=project_id).id
+    launch = store.get_conversation(session_id)
+    if proof == "withdrawal":
+        assert store.archive_conversation_if_project(session_id, expected_project_id=project_id)
+    else:
+        store.update_conversation(session_id, archived=True)
+        launch = store.get_conversation(session_id)
+    if proof == "certificate":
+        certificate = project_cleanup_certificate(project_id, "f")
+        store.set_labels(session_id, {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: certificate})
+    guarded_key = (
+        ROLE_LAUNCH_WITHDRAWN_LABEL_KEY
+        if proof == "withdrawal"
+        else PROJECT_CLEANUP_COMPLETED_LABEL_KEY
+    )
+    reads: list[str] = []
+
+    def record_guard_read(execution) -> None:
+        if execution.is_select and guarded_key in (execution.parameters or {}).get("keys", ()):
+            reads.append(str(execution.statement.compile(dialect=mysql.dialect())))
+
+    def run_bind() -> None:
+        if bind == "set_runner_id":
+            assert store.set_runner_id(session_id, "r" * 32, launch_binding=launch)
+        else:
+            store.replace_runner_id(session_id, "r" * 32, expected_runner=launch)
+
+    event.listen(Session, "do_orm_execute", record_guard_read)
+    try:
+        if proof == "owner":
+            run_bind()
+        else:
+            refusal = CleanupArchivedLaunchError if bind == "set_runner_id" else ValueError
+            with pytest.raises(refusal):
+                run_bind()
+    finally:
+        event.remove(Session, "do_orm_execute", record_guard_read)
+    assert reads and all(sql.endswith("FOR UPDATE") for sql in reads), reads
+    bound = store.get_conversation(session_id)
+    assert bound is not None and bound.runner_id == ("r" * 32 if proof == "owner" else None)
+    factory.close()
+
+
+def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.stores.conversation_store import (
+        PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
+        PROJECT_CLEANUP_MEMBER_LABEL_KEY,
+        project_cleanup_certificate,
+    )
+
+    store = conversation_store
+    project_id = "a" * 32
+    SqlAlchemyProjectStore(store.storage_location).create(project_id, "Board", None)
+    source = store.create_conversation(project_id=project_id)
+    store.set_labels(
+        source.id,
+        {
+            PROJECT_CLEANUP_MEMBER_LABEL_KEY: "teardown",
+            PROJECT_CLEANUP_COMPLETED_LABEL_KEY: project_cleanup_certificate(project_id, "f"),
+        },
+    )
+    assert store.archive_conversation_if_project(source.id, expected_project_id=project_id)
+    proofs = {
+        PROJECT_CLEANUP_MEMBER_LABEL_KEY,
+        PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
+        ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
+    }
+    assert proofs <= store.get_conversation(source.id).labels.keys()
+    for continue_source in (False, True):
+        fork = store.fork_conversation(
+            source.id, project_id=project_id, continue_source=continue_source
+        )
+        assert not proofs & fork.labels.keys()
+        assert not proofs & store.get_conversation(fork.id).labels.keys()

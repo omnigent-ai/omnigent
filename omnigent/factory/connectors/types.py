@@ -9,6 +9,8 @@ from typing import Any, Literal
 from omnigent.util.http_retry import is_rate_limited
 
 RuleProvider = Literal["jira", "linear", "github", "pagerduty"]
+#: Providers whose item numbers are unique only within their source, as GitHub's per repository.
+SOURCE_SCOPED_ITEM_IDS: frozenset[str] = frozenset({"github"})
 
 
 @dataclass(frozen=True)
@@ -83,6 +85,7 @@ class SourceOccurrence:
         return (
             self.provider,
             self.provider_instance,
+            *((self.source_id,) if self.provider in SOURCE_SCOPED_ITEM_IDS else ()),
             self.item_id,
             self.event,
             self.occurrence_id,
@@ -100,6 +103,12 @@ class Item:
 
 class CheckpointState(Enum):
     COMPLETE = "complete"
+
+
+#: Why a page left a hole in the source's history that retrying can't fill.
+COVERAGE_GAP_REASONS = frozenset({"cursor_expired", "late_occurrence", "oversized_occurrence"})
+#: Why a page must be fetched again before its checkpoint can advance.
+RETRY_REASONS = frozenset({"delayed_indexing", "rate_limited", "provider_unavailable"})
 
 
 @dataclass(frozen=True)
@@ -222,6 +231,6 @@ def unseen_occurrences(
 def interrupted_page(
     reason: Literal["cursor_expired", "delayed_indexing", "rate_limited"],
 ) -> PageResult:
-    if reason == "cursor_expired":
+    if reason in COVERAGE_GAP_REASONS:
         return PageResult(coverage_gap=reason)
     return PageResult(retry_reason=reason)

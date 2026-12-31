@@ -14,17 +14,21 @@ import pytest
 
 from omnigent.errors import OmnigentError
 from omnigent.factory import identities, sign_off_actions, tickets
-from omnigent.factory.access import FactoryCaller
+from omnigent.factory.access import FactoryCaller, agent_caller
 from omnigent.factory.agent_rules import agent_owner
 from omnigent.factory.beta import usage
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore, day_of
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.stage_edits import StageEdit, set_stages
+from omnigent.factory.stages import Stage
 from omnigent.factory.work_rules import default_work_rules, work_rules_fingerprint
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
@@ -177,6 +181,49 @@ def test_ticket_writes_count_committed_changes_asks_and_comments(service: Any) -
         assert commented["session_id"] == session_id
 
 
+def test_stage_moves_log_the_outcome_a_ticket_reached(service: Any) -> None:
+    factory, owner = service
+    project = owner.project.id
+    ends = {"done": "done", "shipped": "done", "cancelled": "cancelled"}
+    set_stages(
+        factory,
+        owner,
+        StageEdit(
+            stages=[
+                Stage(id="open", name="Open", is_complete=False, outcome=None),
+                *(
+                    Stage(id=stage, name=stage.title(), is_complete=True, outcome=outcome)
+                    for stage, outcome in ends.items()
+                ),
+            ],
+            moves={"in_progress": "open", "review": "open"},
+        ),
+    )
+    owner = replace(owner, project=factory.project(project))
+    filed = tickets.create_ticket(factory, owner, title="Private title")
+    # Filing straight into an end stage finishes nothing, so it logs no outcome.
+    tickets.create_ticket(factory, owner, title="Private import", stage_id="done")
+    # Usage is delivered on a worker thread, so wait for each event before the next write.
+    _events(factory, project)
+    with capture_debug_rows("server") as rows:
+        for stage in ("done", "shipped", "open", "cancelled", "done"):
+            tickets.update_ticket(factory, owner, filed["id"], stage_id=stage)
+            _events(factory, project)
+        tickets.update_ticket(factory, owner, filed["id"], title="Private new title")
+        events = _events(factory, project)
+    mirrors = [row["attributes"] for row in rows if row.get("event_name") == "factory_usage"]
+    outcomes = ["done", None, "reopened", "cancelled", "done", None]
+    assert [attrs.get("outcome") for attrs in mirrors] == outcomes
+    assert {attrs["subject_id"] for attrs in mirrors} == {filed["id"]}
+    stored = [
+        event["props"].get("outcome") for event in events if event["name"] == "ticket.updated"
+    ]
+    assert sorted(stored, key=str) == sorted(outcomes, key=str)
+    assert not any(
+        "outcome" in event["props"] for event in events if event["name"] == "ticket.filed"
+    )
+
+
 @pytest.mark.parametrize("custom", [False, True], ids=["builtin", "custom"])
 def test_sign_offs_count_approvals_and_withdrawals_without_names(
     service: Any, custom: bool
@@ -291,6 +338,7 @@ def test_role_writes_count_once_and_keep_only_field_names(
         ("ticket.asked", {"reason": "private question"}, {}),
         ("ticket.approved", {"action": "private action", "kind": "private kind"}, {}),
         ("ticket.commented", {"audience": "private comment"}, {}),
+        ("ticket.updated", {"outcome": "private outcome"}, {}),
     ],
 )
 def test_usage_and_debug_mirror_share_the_text_allowlist(
@@ -304,6 +352,7 @@ def test_usage_and_debug_mirror_share_the_text_allowlist(
             project_id=owner.project.id,
             subject_id="a" * 32,
             session_id="a" * 32,
+            author="private author",
             props={
                 **props,
                 "title": "private title",
@@ -321,9 +370,39 @@ def test_usage_and_debug_mirror_share_the_text_allowlist(
     assert attrs["event"] == name and attrs["subject_id"] == "a" * 32
     for key, value in expected.items():
         assert attrs[key] == str(value)
-    assert "private" not in json.dumps(mirrors)
+    assert "author" not in attrs and "private" not in json.dumps(mirrors)
     assert "session.started" in usage.EVENT_PROPERTIES
     assert not {"message.sent", "board.read"} & usage.EVENT_PROPERTIES.keys()
+
+
+@pytest.mark.parametrize(
+    "author,labels",
+    [
+        ("person", None),
+        ("agent", {}),
+        ("lead", {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}),
+        ("role", {PROJECT_IDENTITY_LABEL_KEY: "b" * 32}),
+    ],
+)
+def test_debug_mirror_names_the_author_without_storing_it(
+    service: Any, author: str, labels: dict[str, str] | None
+) -> None:
+    factory, caller = service
+    project = caller.project
+    if labels is not None:
+        session = factory.conversation_store.create_conversation(
+            project_id=project.id, labels=labels
+        )
+        caller = agent_caller(factory, project, session.id, None)
+    with capture_debug_rows("server") as rows:
+        filed = tickets.create_ticket(factory, caller, title="Private title")
+        [event] = _events(factory, project.id)
+    [mirror] = [row for row in rows if row.get("event_name") == "factory_usage"]
+    assert mirror["attributes"]["event"] == "ticket.filed"
+    assert mirror["attributes"]["subject_id"] == filed["id"]
+    assert mirror["attributes"]["author"] == author
+    assert event["session_id"] == caller.source_session_id
+    assert event["props"] == {} and "author" not in event
 
 
 @pytest.mark.parametrize("refusal", ["disabled", "expired", "duplicate", "invalid_id"])

@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-libra
 import { useState } from "react";
 import { useLocation, useNavigationType } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { onlineManager } from "@tanstack/react-query";
+import { onlineManager, QueryClient } from "@tanstack/react-query";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import userEvent from "@testing-library/user-event";
@@ -101,6 +101,70 @@ describe("Factory files", () => {
       ["/?folder=design%2Fresearch"],
     );
     expect(await screen.findByText("This folder is empty.")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Saved project files: uploads and ticket attachments. Files that the Lead and roles write in their working folders are in their sessions.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  const readableLead = {
+    active_session_id: "session-lead",
+    active_session: {
+      id: "session-lead",
+      title: "Lead",
+      state: "idle",
+      pending_elicitations_count: 0,
+      blocked_on: null,
+      updated_at: 0,
+    },
+  };
+  it.each([
+    { roster: "a readable session", session: readableLead, canEdit: true, linked: true },
+    { roster: "a readable session", session: readableLead, canEdit: false, linked: true },
+    {
+      roster: "no session",
+      session: { active_session_id: null, active_session: null },
+      canEdit: true,
+      linked: false,
+    },
+    // Only the server's readable summary links; a bare id may name an unreadable session.
+    {
+      roster: "an id without its readable session",
+      session: { active_session_id: "session-lead" },
+      canEdit: true,
+      linked: false,
+    },
+  ])(
+    "offers the cached Lead session for $roster with edit access $canEdit",
+    async ({ session, canEdit, linked }) => {
+      const state = await serve();
+      const client = new QueryClient();
+      client.setQueryData(
+        factoryKeys.identities("project"),
+        page([{ id: "lead", name: "Lead", is_lead: true, ...session }]),
+      );
+      mount(
+        <ProjectFilesView projectId="project" projectName="Example" canEdit={canEdit} level={2} />,
+        client,
+      );
+      await screen.findByRole("button", { name: /Design notes/ });
+      const link = screen.queryByRole("link", { name: "Open the Lead's session" });
+      if (linked) expect(link).toHaveAttribute("href", "/c/session-lead");
+      else expect(link).not.toBeInTheDocument();
+      expect(state.requests.some(({ url }) => url.pathname.endsWith("/identities"))).toBe(false);
+    },
+  );
+
+  it("keeps the unsupported-server state unchanged", async () => {
+    const state = await serve();
+    state.onRequest = ({ url }) =>
+      url.pathname.endsWith("/files")
+        ? json({ error: { code: "not_found", message: "Not found" } }, 404)
+        : undefined;
+    mount(<ProjectFilesView projectId="project" projectName="Example" canEdit level={2} />);
+    await screen.findByText("Files are not available on this server.");
+    expect(screen.queryByText(/Saved project files:/)).not.toBeInTheDocument();
   });
 
   it.each(["files", "folders"])(
@@ -521,9 +585,10 @@ describe("Factory files", () => {
         fireEvent.click(open);
       }
       await screen.findByRole("heading", { name: "Design notes" });
-      if (source === "video")
+      if (source === "video") {
+        fireEvent.click(await screen.findByRole("button", { name: /^Play video:/ }));
         await waitFor(() => expect(document.querySelector("video")).not.toBeNull());
-      else await screen.findByText(state.content as string);
+      } else await screen.findByText(state.content as string);
       if (source === "factory-off") {
         fill("File comment", "Draft before Factory turns off");
         await waitFor(() => expect(client.isFetching()).toBe(0));
@@ -634,6 +699,9 @@ describe("Factory files", () => {
     const state = await serve();
     Object.assign(state.file, { content_type: mime, bytes: limit * 1024 * 1024 });
     mount();
+    // A video's bytes load on Play, not with the preview.
+    if (mime.startsWith("video/"))
+      fireEvent.click(await screen.findByRole("button", { name: /^Play video:/ }));
     await waitFor(() =>
       expect(state.requests.some((r) => r.url.pathname.endsWith("/content"))).toBe(true),
     );
@@ -1315,6 +1383,35 @@ describe("Factory files", () => {
       expect(screen.getByText("2 / 2")).toBeVisible();
       fireEvent.keyDown(search, { key: "Escape" });
       await waitFor(() => expect(screen.queryByPlaceholderText("Find…")).toBeNull());
+    },
+  );
+
+  it("renders a project Markdown file over 50,000 characters in Preview", async () => {
+    const state = await serve();
+    state.content =
+      "# Execution design\n\n| Prerequisite | Current evidence |\n|---|---|\n" +
+      `| Pipeline access | Read-only |\n\n${"Confirm each item before claiming readiness. ".repeat(1200)}`;
+    mount();
+    await mode("Preview");
+    const preview = within(await screen.findByRole("region", { name: "File preview" }));
+    expect(await preview.findByRole("heading", { name: "Execution design" })).toBeVisible();
+    expect(preview.getByRole("table")).toBeVisible();
+  });
+
+  // The multibyte file is under 256 Ki characters but over 256 KiB of UTF-8.
+  it.each([
+    ["ASCII", "Confirm each item before claiming readiness. ".repeat(6000)],
+    ["multibyte", "确认每一项后再声明就绪。\n".repeat(8000)],
+  ])(
+    "keeps a project Markdown file over the large-preview size as plain text (%s)",
+    async (_, body) => {
+      const state = await serve();
+      state.content = `# Execution design\n\n${body}`;
+      mount();
+      await mode("Preview");
+      const preview = within(await screen.findByRole("region", { name: "File preview" }));
+      expect(await preview.findByText(/^# Execution design/)).toBeVisible();
+      expect(preview.queryByRole("heading", { name: "Execution design" })).toBeNull();
     },
   );
 
