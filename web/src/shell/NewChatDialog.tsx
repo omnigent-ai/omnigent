@@ -31,6 +31,7 @@ import {
   HarnessPickerEntry,
   HarnessPickerConfigPage,
   HarnessPickerSubContent,
+  HarnessPickerSubTrigger,
 } from "@/components/composer/HarnessPicker";
 import {
   type ReactNode,
@@ -150,7 +151,6 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuSub,
-  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { MenuItem } from "@/components/ui/menu-item";
@@ -2184,22 +2184,12 @@ export function AgentHarnessPicker({
                       if (next) onPrefetchEntries?.(moreHarnessEntries.map((agent) => agent.id));
                     }}
                   >
-                    <DropdownMenuSubTrigger
+                    <HarnessPickerSubTrigger
                       data-testid="new-chat-landing-harness-more"
                       className="mobile-touch-target cursor-pointer items-center"
-                      onPointerLeave={(event) => {
-                        const target = event.relatedTarget;
-                        if (
-                          target instanceof Element &&
-                          target.closest('[role="menu"]')?.getAttribute("aria-labelledby") ===
-                            event.currentTarget.id
-                        ) {
-                          event.preventDefault();
-                        }
-                      }}
                     >
                       <HarnessMenuNavigationLabel>{otherHarnessLabel}</HarnessMenuNavigationLabel>
-                    </DropdownMenuSubTrigger>
+                    </HarnessPickerSubTrigger>
                     <HarnessPickerSubContent
                       sideOffset={-4}
                       className="composer-agent-menu max-h-[var(--radix-dropdown-menu-content-available-height)] w-[17.5rem] min-w-0 max-w-[calc(100vw-2rem)] overflow-y-auto p-2"
@@ -2243,12 +2233,12 @@ export function AgentHarnessPicker({
             ) : (
               // Desktop: hover flyout submenu.
               <DropdownMenuSub>
-                <DropdownMenuSubTrigger
+                <HarnessPickerSubTrigger
                   data-testid="new-chat-landing-custom-agents"
                   className="mobile-touch-target cursor-pointer items-center"
                 >
                   <HarnessMenuNavigationLabel>Other...</HarnessMenuNavigationLabel>
-                </DropdownMenuSubTrigger>
+                </HarnessPickerSubTrigger>
                 <HarnessPickerSubContent
                   sideOffset={-4}
                   className="composer-agent-menu max-h-[var(--radix-dropdown-menu-content-available-height)] w-[17.5rem] min-w-0 max-w-[calc(100vw-2rem)] overflow-y-auto p-2"

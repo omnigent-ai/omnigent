@@ -7,6 +7,7 @@ import {
   HarnessPickerConfigPage,
   HarnessPickerEntry,
   HarnessPickerSubContent,
+  HarnessPickerSubTrigger,
 } from "./HarnessPicker";
 import {
   DropdownMenuItem,
@@ -106,7 +107,7 @@ function GraceAreaPicker() {
       testId="menu"
     >
       <DropdownMenuSub>
-        <DropdownMenuSubTrigger data-testid="other">Other...</DropdownMenuSubTrigger>
+        <HarnessPickerSubTrigger data-testid="other">Other...</HarnessPickerSubTrigger>
         <HarnessPickerSubContent data-testid="other-menu">
           <DropdownMenuItem data-testid="last-harness">Last harness</DropdownMenuItem>
         </HarnessPickerSubContent>
@@ -356,9 +357,13 @@ describe("HarnessPicker", () => {
     },
   );
 
-  it.each(["right", "left"])(
-    "keeps a %s submenu open while crossing a harness row toward its lower items",
-    (side) => {
+  it.each([
+    ["right", "sideways"],
+    ["left", "sideways"],
+    ["left", "vertical"],
+  ])(
+    "keeps a %s submenu open while crossing a harness row toward its lower items after a %s approach",
+    (side, approach) => {
       render(<GraceAreaPicker />);
       fireEvent.pointerDown(screen.getByRole("button", { name: "Harness" }), { button: 0 });
       const other = screen.getByTestId("other");
@@ -371,7 +376,13 @@ describe("HarnessPicker", () => {
       );
       submenu.dataset.side = side;
       const x = (rightX: number) => (side === "right" ? rightX : 300 - rightX);
-      fireEvent.pointerMove(other, { pointerType: "mouse", clientX: x(60), clientY: 80 });
+      // A vertical approach leaves the trigger on the pointer's first move toward the flyout.
+      const vertical = approach === "vertical";
+      fireEvent.pointerMove(other, {
+        pointerType: "mouse",
+        clientX: vertical ? x(80) : x(60),
+        clientY: vertical ? 60 : 80,
+      });
       fireEvent.pointerMove(other, { pointerType: "mouse", clientX: x(80), clientY: 80 });
       const sibling = screen.getByTestId("sibling");
       fireEvent.pointerLeave(other, {
@@ -399,6 +410,28 @@ describe("HarnessPicker", () => {
       expect(screen.queryByTestId("menu")).not.toBeInTheDocument();
     },
   );
+
+  it("keeps a left flyout open when it opens under a resting pointer", () => {
+    render(<GraceAreaPicker />);
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Harness" }), { button: 0 });
+    const other = screen.getByTestId("other");
+    fireEvent.pointerMove(other, { pointerType: "mouse", clientX: 202, clientY: 80 });
+    fireEvent.click(other);
+    const submenu = screen.getByTestId("other-menu");
+    vi.spyOn(submenu, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 204, 300));
+    submenu.dataset.side = "left";
+    const last = screen.getByTestId("last-harness");
+    // The flyout overlaps the row's edge, so it appears under the pointer without any movement.
+    fireEvent.pointerLeave(other, {
+      pointerType: "mouse",
+      clientX: 202,
+      clientY: 80,
+      relatedTarget: last,
+    });
+    fireEvent.pointerMove(last, { pointerType: "mouse", clientX: 202, clientY: 80 });
+    expect(submenu).toBeInTheDocument();
+    expect(last).toHaveFocus();
+  });
 
   it("focuses a hovered harness without opening configuration, then allows keyboard editing", async () => {
     render(<GraceAreaPicker />);
