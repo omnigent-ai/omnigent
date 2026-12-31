@@ -79,6 +79,15 @@ ROLE_SESSION_PATH = "/internal/v1/role-sessions"
 DELEGATED_ROLE_SESSION_PATH = ROLE_SESSION_PATH + "/delegated"
 ROLE_DELEGATION_HEADER = "X-Omnigent-Role-Delegation"
 TICKET_WRITE_PATH = "/internal/v1/ticket-writes"
+# Older receivers ignore unknown request fields, so they would drop priority and still
+# report success. A write that sets priority goes to these operations instead, which
+# older receivers answer with an unmarked 404 before writing, so the sender falls back.
+# No proxy may retry ticket writes: a retry that reached an older receiver after the first
+# attempt ran would get that 404, and the fallback would apply the write a second time.
+PRIORITY_CREATE_OPERATION = "create-with-priority"
+PRIORITY_UPDATE_OPERATION = "update-with-priority"
+GUARDED_UPDATE_OPERATION = "update-guarded"
+GUARDED_COMMENT_OPERATION = "comment-guarded"
 TICKET_WRITE_HEADER = "X-Omnigent-Ticket-Write"
 SESSION_PROMPT_ANSWER_PATH = "/internal/v1/session-prompts/answer"
 
@@ -153,6 +162,10 @@ class TurnDeliveryRequest(BaseModel):
     automatic: str | None = None
     label_keys: tuple[str, ...] | None = None
     delivery_claim: DeliveryClaim | None = None
+    #: A connection's saved ``ConnectionDelivery``, whose notice dispatch adds to the turn.
+    connection_delivery: dict[str, str] | None = None
+    #: The most the turn may do in the project, kept as a forwarded input's cap until it ends.
+    level_cap: int | None = None
 
 
 class TurnDeliveryReply(BaseModel):
@@ -219,6 +232,15 @@ class TurnDelivery(Protocol):
         A session plane that predates this request drops nothing, which is logged.
         """
         ...
+
+
+def delivery_keeps_level_cap(delivery: object) -> bool:
+    """Whether *delivery* keeps a turn's level cap until the turn ends.
+
+    A delivery says so with a ``keeps_level_cap = True`` class attribute, which a delivery
+    that wraps another can declare or forward. Any other delivery would run the turn uncapped.
+    """
+    return getattr(delivery, "keeps_level_cap", False) is True
 
 
 class CrossReplicaInterrupt(Protocol):
@@ -425,6 +447,7 @@ class TicketCreateRequest(TicketWriteRequest):
     title: str
     description: str = ""
     stage_id: str | None = None
+    priority: int = Field(default=0, ge=0, le=4)
     labels: list[dict[str, JsonValue]] = Field(default_factory=list)
     related_ids: list[str] = Field(default_factory=list)
     source_ticket_id: Annotated[str | None, Field(min_length=1, max_length=64)] = None
@@ -435,10 +458,12 @@ class TicketCreateRequest(TicketWriteRequest):
 class TicketUpdateRequest(TicketWriteRequest):
     """Edit a ticket; null related_ids keeps links, while an empty list clears them."""
 
+    expected_last_position: int | None = Field(default=None, strict=True, ge=0, le=2**31 - 1)
     ticket_id: str
     title: str | None = None
     description: str | None = None
     stage_id: str | None = None
+    priority: int | None = Field(default=None, ge=0, le=4)
     add_labels: list[dict[str, JsonValue]] = Field(default_factory=list)
     remove_labels: list[str] = Field(default_factory=list)
     related_ids: list[str] | None = None
@@ -452,6 +477,7 @@ class TicketUpdateRequest(TicketWriteRequest):
 class TicketCommentRequest(TicketWriteRequest):
     """Post a comment and its reported outputs."""
 
+    expected_last_position: int | None = Field(default=None, strict=True, ge=0, le=2**31 - 1)
     ticket_id: str
     text: str
     audience: str | None = None
@@ -559,7 +585,12 @@ class TicketWriteError(BaseModel):
 
 
 class TicketWrites(Protocol):
-    """Dispatch each write once; unknown outcomes permit no retry or local fallback."""
+    """Dispatch each write once; unknown outcomes permit no retry or local fallback.
+
+    A writer may set ``supports_expected_last_position = True`` only if guarded
+    updates and comments enforce the position atomically, including across any
+    transport or wrapped writer. Absence of this capability means unsupported.
+    """
 
     async def create(self, request: TicketCreateRequest) -> TicketReceipt | TicketWriteError: ...
 
