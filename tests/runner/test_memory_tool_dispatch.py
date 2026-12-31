@@ -110,6 +110,17 @@ async def _call(client: _RecordingClient, name: str, args: dict[str, object]) ->
         ),
         ("memory_get", {"path": "/a"}, ("GET", "/v1/memory/entry", {"path": "/a"})),
         ("memory_list", {"path_prefix": "/p"}, ("GET", "/v1/memory/entries", {"prefix": "/p"})),
+        ("memory_list", {"page_token": ""}, ("GET", "/v1/memory/entries", None)),
+        (
+            "memory_list",
+            {"path_prefix": "/p", "page_token": ""},
+            ("GET", "/v1/memory/entries", {"prefix": "/p"}),
+        ),
+        (
+            "memory_list",
+            {"page_token": " "},
+            ("GET", "/v1/memory/entries", {"page_token": " "}),
+        ),
         (
             "memory_list",
             {"path_prefix": "/p", "page_token": "/p/a"},
