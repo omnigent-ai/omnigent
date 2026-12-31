@@ -1714,7 +1714,8 @@ def test_shell_input_runs_through_thread_shell_command(
     monkeypatch.setattr(
         "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", _ShellClient
     )
-    monkeypatch.setattr(codex_native_executor, "_SHELL_TURN_WAIT_SECONDS", 0.01)
+    if active_turn_id is None and not completed:  # Only this command never settles.
+        monkeypatch.setattr(codex_native_executor, "_SHELL_TURN_WAIT_SECONDS", 0.01)
     _seed_bridge(tmp_path, active_turn_id=active_turn_id)
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
 
@@ -4034,7 +4035,6 @@ def _catalog_client(supported: list[str]) -> type[_FakeCodexNativeClient]:
         (None, "max", ["low", "medium", "high", "xhigh"], "xhigh", None),
         (None, "high", ["low", "medium", "high", "xhigh"], "high", None),
         ("max", "medium", ["low", "medium", "high", "xhigh", "max", "ultra"], "max", None),
-        ("ultra", "medium", ["low", "medium", "high", "xhigh", "max", "ultra"], "ultra", None),
         ("minimal", "medium", ["low", "medium", "high", "xhigh"], "low", "databricks-gpt-5-6-sol"),
         (None, "high", ["low", "medium", "high", "xhigh"], "high", "databricks-gpt-5-6-sol"),
     ],

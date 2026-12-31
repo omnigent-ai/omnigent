@@ -40,6 +40,14 @@ from tests.server.test_factory_lifecycle import _app
 TOKEN = "plane-test-token"
 PROJECT = "a" * 32
 WORKSPACE = 41
+#: A connection's saved delivery, which a turn carries to its saved input for dispatch.
+CONNECTION_DELIVERY = {
+    "provider": "jira",
+    "provider_instance": "example",
+    "connection_id": "f" * 32,
+    "project_id": PROJECT,
+    "record_id": "0" * 64,
+}
 FIXTURE_HASHES = {
     "role-created.request.json": (
         "509cfa78d832d93fa9476cfd4d3a903170ab0f419a3b0240e014626758cb08b8"
@@ -121,6 +129,7 @@ async def test_a_session_closed_after_an_earlier_delivery_is_refused_at_delivery
         ("no-agent", False, 404, 0),
         ("other-workspace", False, 404, 0),
         ("missing", False, 404, 0),
+        ("level-cap", False, 422, 0),
     ],
 )
 async def test_delivery_acceptance_grid(
@@ -161,7 +170,7 @@ async def test_delivery_acceptance_grid(
         app.state.session_inputs = inputs
         app.state.tunnel_registry = (
             {"plane-runner": object()}
-            if target in ("local", "other-project", "archived", "closed", "no-agent")
+            if target in ("local", "other-project", "archived", "closed", "no-agent", "level-cap")
             else {}
         )
         SqlAlchemyProjectStore(db_uri).create(PROJECT, "Delivery project", None)
@@ -174,7 +183,12 @@ async def test_delivery_acceptance_grid(
             user_id="u" * 128 if target == "local" else None,
             automatic="ticket_update",
             label_keys=() if target == "closed" else None,
+            connection_delivery=CONNECTION_DELIVERY,
+            level_cap=LEVEL_READ if target == "level-cap" else None,
         )
+        if target == "level-cap" and form == "inprocess":
+            # The private API can't keep a turn's cap, so only the in-process delivery saves one.
+            expected, pending_count = True, 1
         source = None
         pin = f"{request.stable_id}:{conv.id}"
         if target in {"claim", "lost-claim"}:
@@ -419,6 +433,9 @@ async def test_delivery_acceptance_grid(
                 assert pending[0].id == request.stable_id
                 assert pending[0].created_by == ("u" * 128 if target == "local" else None)
                 assert pending[0].data.startup_options.automatic == "ticket_update"
+                options = pending[0].data.startup_options
+                assert options.factory_connection_delivery == CONNECTION_DELIVERY
+                assert options.factory_level_cap == (LEVEL_READ if target == "level-cap" else None)
             if target == "lost-claim":
                 store.set_labels(source.id, {STUCK_NOTIFIED_LABEL_KEY: pin})
                 assert await delivery.deliver(session_id, request) is True

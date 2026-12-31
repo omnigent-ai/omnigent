@@ -18,13 +18,15 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
+import resource
 import secrets
 import shutil
 import signal
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import httpx
@@ -39,6 +41,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 _HEALTH_TIMEOUT_S = 60.0
 # Allow slow CI startup while still requiring the specific parser error.
 _TURN_OUTCOME_TIMEOUT_S = 150.0
+# A turn whose TUI the runner can't check must fail well before any startup budget.
+_REFUSED_PROBE_OUTCOME_TIMEOUT_S = 60.0
+_RUNNER_PROCESS_LOG = "runner-process.log"
 _ERROR_PILL = '[data-testid="error-pill"]'
 _BAD_FLAG = "--omni-telemetry-invalid-flag"
 
@@ -67,6 +72,7 @@ def _codex_startup_rig(
     work: Path,
     harness_yaml: str,
     capture_enabled: bool,
+    runner_pids: list[int] | None = None,
 ) -> Iterator[tuple[str, str]]:
     """Run a dedicated server + runner whose codex-native TUI is set up to fail.
 
@@ -78,6 +84,7 @@ def _codex_startup_rig(
     :param harness_yaml: The ``harness.codex-native`` body, indented four spaces,
         e.g. ``'    args:\n      - "--bad"\n'``.
     :param capture_enabled: Value of ``OMNIGENT_HARNESS_STDERR_ENABLED``.
+    :param runner_pids: Receives the runner's pid once it is online, when given.
     :returns: ``(base_url, session_id)``.
     """
     config_home = work / "config-home"
@@ -127,6 +134,8 @@ def _codex_startup_rig(
         "OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN": binding_token,
         "OMNIGENT_RUNNER_PARENT_PID": str(os.getpid()),
         "RUNNER_SERVER_URL": base_url,
+        # The runner's logger writes here, not to its captured output.
+        "OMNIGENT_PROCESS_LOG_FILE": str(work / _RUNNER_PROCESS_LOG),
     }
 
     server_log = work / "server.log"
@@ -187,6 +196,8 @@ def _codex_startup_rig(
                 f"Runner log:\n{runner_log.read_text()[-3000:]}"
             )
 
+        if runner_pids is not None:
+            runner_pids.append(runner_proc.pid)
         session_id = _create_native_codex_session(base_url, runner_id)
         yield (base_url, session_id)
     finally:
@@ -266,6 +277,61 @@ def process_limited_codex_session(
         mock_llm_server_url, work, f"    command: {wrapper}\n", capture_enabled=True
     ) as rig:
         yield rig
+
+
+@pytest.fixture
+def probe_refused_codex_session(
+    built_spa: None,
+    mock_llm_server_url: str,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[tuple[str, str, Callable[[], None], Path]]:
+    """A codex-native session whose TUI starts but never starts a thread.
+
+    The configured command is a stand-in TUI that stays up without starting a
+    thread. The yielded callable drops the runner's ``RLIMIT_NPROC`` to zero, so
+    the kernel refuses every tmux probe the runner starts with ``EAGAIN``, as on
+    a host at its process limit. The limit is restored before teardown.
+
+    :returns: ``(base_url, session_id, refuse_runner_processes, runner_log)``.
+    """
+    if shutil.which("codex") is None:
+        pytest.skip("codex CLI is required for the codex-native early-startup rig")
+    if not hasattr(resource, "prlimit"):
+        pytest.skip("lowering another process's limit needs Linux prlimit")
+    if os.geteuid() == 0:
+        pytest.skip("RLIMIT_NPROC does not limit root, so the runner would not be refused")
+    work = tmp_path_factory.mktemp("codex_probe_refused")
+    started = work / "tui-started"
+    stand_in = work / "codex-never-starts"
+    stand_in.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, time\n"
+        f"pathlib.Path({str(started)!r}).touch()\n"
+        "print('Codex (stand-in) starting', flush=True)\n"
+        "time.sleep(3600)\n",
+        encoding="utf-8",
+    )
+    stand_in.chmod(0o755)
+    runner_pids: list[int] = []
+    with _codex_startup_rig(
+        mock_llm_server_url,
+        work,
+        f"    command: {stand_in}\n",
+        capture_enabled=True,
+        runner_pids=runner_pids,
+    ) as (base_url, session_id):
+        [runner_pid] = runner_pids
+        limits = resource.prlimit(runner_pid, resource.RLIMIT_NPROC)
+
+        def refuse_runner_processes() -> None:
+            assert started.exists(), "the stand-in Codex TUI never started"
+            resource.prlimit(runner_pid, resource.RLIMIT_NPROC, (0, limits[1]))
+
+        try:
+            yield base_url, session_id, refuse_runner_processes, work / _RUNNER_PROCESS_LOG
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                resource.prlimit(runner_pid, resource.RLIMIT_NPROC, limits)
 
 
 @pytest.mark.timeout(400)
@@ -370,3 +436,53 @@ def test_codex_tui_at_host_process_limit_reports_host_cause(
     [limited] = [item for item in errors if item.get("code") == "host_process_limit"]
     assert "The host ran out of processes" in str(limited.get("message", ""))
     expect(page.locator(_ERROR_PILL).first).to_contain_text("ran out of processes")
+
+
+def _raised_in(log: Path) -> list[str]:
+    """The code locations and error types of the tracebacks in *log*, without messages."""
+    return re.findall(
+        r'^ *File ".*?", line \d+, in \S+|^[\w.]*(?:Error|Exception)\b',
+        log.read_text(errors="replace"),
+        re.MULTILINE,
+    )
+
+
+@pytest.mark.timeout(300)
+def test_codex_startup_the_runner_cannot_check_fails_with_host_cause(
+    page: Page,
+    probe_refused_codex_session: tuple[str, str, Callable[[], None], Path],
+) -> None:
+    """A starting TUI the runner is refused processes to check fails fast, naming the limit.
+
+    Journey: open a codex-native session whose TUI never starts a thread, send
+    the first chat message, then let the host refuse the runner every new
+    process. The turn must fail with ``host_process_limit`` within a minute
+    instead of waiting on a pane the runner can no longer check.
+    """
+    base_url, session_id, refuse_runner_processes, runner_log = probe_refused_codex_session
+    page.goto(f"{base_url}/c/{session_id}")
+    _ensure_chat_view(page)
+
+    _send(page, "Run a harmless command and report the result.")
+    deadline = time.monotonic() + _HEALTH_TIMEOUT_S
+    # Until this event the runner is still setting up the turn, which needs new threads.
+    while "native_input_execution_started" not in runner_log.read_text(errors="replace"):
+        assert time.monotonic() < deadline, "the turn never started"
+        time.sleep(0.2)
+    refuse_runner_processes()
+    try:
+        expect(page.locator(_ERROR_PILL).first).to_contain_text(
+            "ran out of processes", timeout=int(_REFUSED_PROBE_OUTCOME_TIMEOUT_S * 1000)
+        )
+    except AssertionError as error:
+        # Only the runner log names an unexpected cause. CI logs are public, so show no messages.
+        raised = _raised_in(runner_log)
+        error.add_note("\n".join(["Raised in the runner:", *raised[-40:]]))
+        raise
+
+    items = _client.get(f"{base_url}/v1/sessions/{session_id}/items?limit=50", timeout=10.0)
+    items.raise_for_status()
+    codes = [
+        str(item.get("code", "")) for item in items.json()["data"] if item.get("type") == "error"
+    ]
+    assert "host_process_limit" in codes, codes

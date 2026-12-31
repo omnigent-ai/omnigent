@@ -61,20 +61,23 @@ export function buildFusionSections({
     onSelect: change({ effort: rung }),
     testId: `${testIdPrefix}-fusion-effort-${rung}`,
   }));
-  if (fusionFastAvailable(descriptor, current.lead, current.effort)) {
-    effortChoices.push({
-      key: "__fast__",
-      label: "Fast",
-      checked: current.fast,
-      disabled,
-      onSelect: change({ fast: !current.fast }),
-      testId: `${testIdPrefix}-fusion-fast`,
-    });
-  }
   const effort: ComposerConfigSection = {
     testId: `${testIdPrefix}-fusion-efforts`,
     header: "Effort",
+    control: "effort-slider",
     choices: effortChoices,
+    toggles: fusionFastAvailable(descriptor, current.lead, current.effort)
+      ? [
+          {
+            key: "__fast__",
+            label: "Fast",
+            checked: current.fast,
+            disabled,
+            onSelect: change({ fast: !current.fast }),
+            testId: `${testIdPrefix}-fusion-fast`,
+          },
+        ]
+      : undefined,
   };
 
   const sidekickChoices = fusionSidekickChoices(
