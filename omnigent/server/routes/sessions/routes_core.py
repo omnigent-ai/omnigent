@@ -95,7 +95,6 @@ from omnigent.native._native_supersession import (
     supersession_notice_text,
 )
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
-from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
 from omnigent.planes.api import RoleSessionRequest
 from omnigent.planes.session_harness import resolve_continuation_harness
@@ -151,6 +150,7 @@ from omnigent.server.creation_logging import creation_metadata, creation_stage, 
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
 from omnigent.server.feature_flags import Feature, factory_enabled
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
+from omnigent.server.launch_resolver import _derive_terminal_launch_args_from_spec
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
 from omnigent.server.permissions import (
@@ -325,8 +325,10 @@ from omnigent.server.routes._sessions.orchestration import (
     _spawn_archive_stop,
     _spec_leaves_permission_mode_open,
     _validate_session_model_selection,
+    agent_creator_requires_role_approval,
     agent_home_factory_active,
     ensure_runner_connected,
+    require_agent_create_keeps_approval,
 )
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.runner_session_init import complete_session_init
@@ -720,16 +722,23 @@ def _project_acl_levels(
 def _update_skips_approval(body: UpdateSessionRequest, *, harness: str | None = None) -> bool:
     """Whether a session edit asks for a mode or launch args that skip approval, or turns
     on Codex's sandbox bypass."""
+    from omnigent.server.routes._session_create_validation import permission_mode_skips_approval
     from omnigent.server.scheduled.fire import launch_args_skip_approval
 
     labels = body.labels or {}
     return (
-        body.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
-        or body.approval_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+        (
+            body.permission_mode is not None
+            and permission_mode_skips_approval(body.permission_mode, harness=harness)
+        )
+        or (
+            body.approval_mode is not None
+            and permission_mode_skips_approval(body.approval_mode, harness="codex-native")
+        )
         or launch_args_skip_approval(body.terminal_launch_args or [], harness=harness)
         or "1" in _owner_only_label_values(labels, _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY)
         or any(
-            value in APPROVAL_SKIPPING_PERMISSION_MODES
+            permission_mode_skips_approval(value, harness="claude-native")
             for value in _owner_only_label_values(labels, _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
         )
     )
@@ -778,6 +787,7 @@ def _validate_session_approval_edit(
     agent_scoped: bool,
     agent_store: AgentStore,
     agent_cache: AgentCache | None,
+    request: Request | None = None,
 ) -> bool:
     """Validate role edits and interpret launch settings once, in a worker thread."""
     from omnigent.factory.role_launch import require_role_launch_flags, role_requires_approval
@@ -804,9 +814,10 @@ def _validate_session_approval_edit(
         or body.approval_mode is not None
         or body.terminal_launch_args is not None
     )
+    pi_edit = agent_scoped and not role_edit and body.terminal_launch_args is not None
     harness = None
     if (
-        agent_scoped and (skips_approval or codex_might_skip or genie_might_skip)
+        agent_scoped and (skips_approval or codex_might_skip or genie_might_skip or pi_edit)
     ) or role_needs_harness:
         harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
     if codex_might_skip:
@@ -820,6 +831,16 @@ def _validate_session_approval_edit(
             and session is not None
             and genie_permission_mode_from_launch_args(session.terminal_launch_args) is not None
         )
+    if pi_edit and canonicalize_harness(harness) == "pi-native":
+        from omnigent.factory.role_launch import agent_approval_launch_args
+
+        try:
+            launch_args = agent_approval_launch_args("pi-native", body.terminal_launch_args)
+        except ValueError:
+            skips_approval = True
+        else:
+            if request is not None and agent_home_factory_active(request):
+                body.terminal_launch_args = launch_args
     _validate_factory_role_edit(session, body, harness=harness, skips_approval=skips_approval)
     return skips_approval
 
@@ -3487,7 +3508,16 @@ def register_core_routes(
 
         from omnigent.factory.role_launch import role_requires_approval
 
-        if parent_conv is not None and role_requires_approval(parent_conv.labels):
+        approval_required = parent_conv is not None and role_requires_approval(parent_conv.labels)
+        factory_agent_create = not approval_required and agent_scope_enabled(request)
+        if factory_agent_create:
+            approval_required = await asyncio.to_thread(
+                agent_creator_requires_role_approval, request, parent_conv
+            ) and await asyncio.to_thread(
+                agent_home_factory_active, request, project_resolution.project
+            )
+            factory_agent_create = not approval_required
+        if approval_required:
             from omnigent.factory.agent_rules import role_spec_launch_args
 
             role_spec_launch_args(
@@ -3495,6 +3525,36 @@ def register_core_routes(
                 parsed_metadata.labels,
                 parsed_metadata.terminal_launch_args,
                 "This role's child",
+            )
+            from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+
+            parsed_metadata.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
+        elif factory_agent_create:
+            try:
+                launch_args = (
+                    parsed_metadata.terminal_launch_args
+                    if parsed_metadata.terminal_launch_args is not None
+                    else _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
+                )
+            except ValueError as exc:
+                raise OmnigentError(
+                    f"invalid terminal_launch_args in bundled spec: {exc}",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from exc
+            await asyncio.to_thread(
+                require_agent_create_keeps_approval,
+                spec,
+                parsed_metadata.labels,
+                launch_args,
+                permission_mode=(
+                    spec.executor.config.get("permission_mode")
+                    if parsed_metadata.terminal_launch_args is None
+                    or not _spec_harness(spec).endswith("-native")
+                    else None
+                ),
+                factory_active=lambda: agent_home_factory_active(
+                    request, project_resolution.project
+                ),
             )
 
         # Caller-supplied external host: validate the workspace against
@@ -3696,6 +3756,8 @@ def register_core_routes(
                         agent_cache=agent_cache,
                         request=request,
                         project=project_resolution.project,
+                        approval_required=approval_required,
+                        factory_agent_create=factory_agent_create,
                     )
                 )
                 try:
@@ -5908,8 +5970,7 @@ def register_core_routes(
             raise OmnigentError(
                 f"invalid terminal_launch_args: {exc}", code=ErrorCode.INVALID_INPUT
             ) from exc
-        # An agent in a Factory project never switches any session to a mode that skips
-        # approval. Its project is read only for an edit that asks for one.
+        # The home project controls refusals and approval-asking rewrites of agents' Pi args.
         if set_launch_args:
             agent_scoped = agent_scope_enabled(request)
             skips_approval = await asyncio.to_thread(
@@ -5919,6 +5980,7 @@ def register_core_routes(
                 agent_scoped=agent_scoped,
                 agent_store=agent_store,
                 agent_cache=agent_cache,
+                request=request,
             )
             if (
                 agent_scoped
@@ -5926,7 +5988,8 @@ def register_core_routes(
                 and await asyncio.to_thread(agent_home_factory_active, request)
             ):
                 raise OmnigentError(
-                    "An agent can't switch a session to a mode that skips approval",
+                    "An agent can't switch a session to a mode that skips approval; "
+                    "use an approval-asking mode such as ask or default.",
                     code=ErrorCode.INVALID_INPUT,
                 )
         # Agent tools refile, rename, pin or archive only from a calling session the
