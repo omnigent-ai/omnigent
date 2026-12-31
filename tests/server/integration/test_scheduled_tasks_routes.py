@@ -13418,6 +13418,8 @@ async def test_ci_babysit_requires_the_owner_and_their_own_pr(
     )
     app.state.read_ci_pull_request = read
     async with _serve(app, mock_llm, tmp_path) as client:
+        info = await client.get("/v1/info", headers=_headers())
+        assert info.json()["features"]["ci_babysit"] is True
         editor = await client.put(path, json=body, headers=_headers("bob@example.com"))
         assert editor.status_code == 403
         read.assert_not_awaited()
@@ -13426,6 +13428,8 @@ async def test_ci_babysit_requires_the_owner_and_their_own_pr(
         assert "GitHub account" in wrong_account.text
         assert not SqlAlchemyScheduledTaskStore(db_uri).list(kinds=("timer",))
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "session_timers"})
+        info = await client.get("/v1/info", headers=_headers())
+        assert info.json()["features"]["ci_babysit"] is False
         assert (await client.put(path, json=body, headers=_headers())).status_code == 404
         read.assert_awaited_once()
 
