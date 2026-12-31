@@ -1248,8 +1248,13 @@ class SpaceService:
                 # left out of the list either way, so the list doesn't wait for it.
                 try:
                     listed = self._publication(space) is not None
-                except CorruptData:
+                except (NotFound, CorruptData):
                     listed = False
+                except (StoreError, OSError) as error:
+                    # Whether it is listed can't be told now either: retried, like the repair.
+                    raise Busy(
+                        "A template's owner couldn't be corrected just now; retry"
+                    ) from error
                 if listed:
                     raise Busy(
                         "A template's owner couldn't be corrected just now; retry"
@@ -2050,7 +2055,13 @@ class SpaceService:
             _log.warning("could not record an opened template on the shelf", exc_info=True)
 
     def _owns_template(self, settings: dict) -> bool:
-        return self._is_viewer(settings.get("owner_id"), settings.get("owner_registration"))
+        # Exact, not :meth:`_is_viewer`: whether the viewer's own templates list has it, which
+        # the store looks up by their exact username. An owner under another case keeps the
+        # link they opened, or the template would be in neither list.
+        return (
+            settings.get("owner_id") == self.viewer.user_id
+            and settings.get("owner_registration") == self.viewer.registration
+        )
 
     def _is_viewer(self, user_id: Any, registration: Any) -> bool:
         """Whether the owner *user_id* and *registration* (a space's, or the ones its settings

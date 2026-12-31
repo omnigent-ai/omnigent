@@ -26,7 +26,6 @@ from tests.spaces.conftest import (
     ON_PRODUCTION_HANDLES,
     READ,
     Fixture,
-    GrantedAccess,
     person,
 )
 
@@ -928,13 +927,6 @@ def _name_another_owner(spaces: Fixture, app: dict) -> Callable[[], str]:
     return named
 
 
-class CaseBlindAccess(GrantedAccess):
-    """The fixture's grants for a deployment whose usernames ignore case."""
-
-    def same_user(self, left: str, right: str) -> bool:
-        return left.casefold() == right.casefold()
-
-
 def test_listing_templates_repairs_one_whose_settings_name_someone_else(spaces: Fixture) -> None:
     from omnigent.stores.space_store.deadline import write_fence
 
@@ -1013,6 +1005,31 @@ def test_a_template_list_whose_owner_repair_fails_is_retried_not_short(
     assert named() == person(1)
 
 
+def test_a_template_list_that_cant_tell_whether_a_failed_repair_matters_is_retried(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.space_store import Busy
+
+    app = publish_template(spaces)
+    named = _name_another_owner(spaces, app)
+    read = ImmutableDocumentStore.get
+
+    def unreadable_publication(self, collection, id):  # type: ignore[no-untyped-def]
+        if collection == "publication":
+            raise OSError(5, "Input/output error")
+        return read(self, collection, id)
+
+    with _failing_repairs(spaces, monkeypatch, app["id"], "write fails"):
+        with monkeypatch.context() as unreadable:
+            # Nor can its publication be read, to tell whether the list needs it.
+            unreadable.setattr(ImmutableDocumentStore, "get", unreadable_publication)
+            with pytest.raises(Busy):
+                spaces.service(1).templates()
+    assert named() == person(3)
+    items = spaces.service(1).templates()["items"]
+    assert [item["template_id"] for item in items] == [app["template_id"]]
+
+
 @pytest.mark.parametrize("failure", ["write fails", "lock busy"])
 @pytest.mark.parametrize("other", ["published ordinary space", "unpublished template"])
 def test_a_failed_repair_of_a_space_not_on_the_list_leaves_the_template_list(
@@ -1037,9 +1054,18 @@ def test_a_failed_repair_of_a_space_not_on_the_list_leaves_the_template_list(
 def test_where_usernames_ignore_case_the_owner_under_another_case_repairs_and_uses_it(
     spaces: Fixture,
 ) -> None:
+    from tests.spaces.test_space_opened import UnlistedAccess
+
+    class CaseBlindUnlistedAccess(UnlistedAccess):
+        """Usernames that ignore case, and shares that can't be listed, as where access
+        comes from folder permissions."""
+
+        def same_user(self, left: str, right: str) -> bool:
+            return left.casefold() == right.casefold()
+
     app = publish_template(spaces)
     named = _name_another_owner(spaces, app)
-    access = CaseBlindAccess(spaces.store)
+    access = CaseBlindUnlistedAccess(spaces.store)
     access.grants = spaces.access.grants
     # The deployment's grants give the owner their space under any case.
     spaces.access.grants[person(1).upper(), app["id"]] = FULL_ACCESS
@@ -1050,8 +1076,13 @@ def test_where_usernames_ignore_case_the_owner_under_another_case_repairs_and_us
     # Without the grant, only the owner check can let them use it.
     del spaces.access.grants[person(1).upper(), app["id"]]
     assert owner.template(app["template_id"])["template_id"] == app["template_id"]
-    # Their own template, so not noted among the templates shared with them.
-    assert owner._shelf.get("templates", "all") is None
+    # Their own spaces are found by their exact username, so the link they opened is what
+    # keeps the template in their list, and listing doesn't drop it as their own.
+    for _ in range(2):
+        items = owner.templates()["items"]
+        assert [(item["template_id"], item["shared_via"]) for item in items] == [
+            (app["template_id"], "opened")
+        ]
 
 
 def test_by_default_usernames_differing_by_case_or_registration_are_someone_else(
