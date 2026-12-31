@@ -7,6 +7,7 @@ import contextlib
 import copy
 import hashlib
 import io
+import itertools
 import json
 import logging
 import os
@@ -4484,6 +4485,11 @@ async def supervise_forwarder(
         backoff_s = min(backoff_s * 2.0, _SUPERVISOR_MAX_BACKOFF_S)
 
 
+def _is_clear_hook_record(record: ClaudeHookRecord) -> bool:
+    """Return whether Claude reported a ``/clear`` with this record."""
+    return record.event_name == "SessionStart" and record.source == "clear"
+
+
 async def _maybe_rotate_session_on_clear(
     *,
     client: httpx.AsyncClient,
@@ -4505,11 +4511,7 @@ async def _maybe_rotate_session_on_clear(
     """
     result = await asyncio.to_thread(_read_hook_events_for_state, bridge_dir, state)
     clear_record = next(
-        (
-            record
-            for record in result.records
-            if record.event_name == "SessionStart" and record.source == "clear"
-        ),
+        (record for record in result.records if _is_clear_hook_record(record)),
         None,
     )
     if clear_record is None:
@@ -5947,12 +5949,21 @@ async def _forward_available_status_events(
     # does not drop the parent's own failure as a subagent event.
     parent_claude_session_ids = read_seen_claude_session_ids(bridge_dir)
     # Hold records written after the transcript read for the next poll.
+    filtered = result.records
     if hooks_cutoff_byte_offset is not None:
-        filtered = [r for r in result.records if (r.byte_offset or 0) <= hooks_cutoff_byte_offset]
-        if filtered != result.records:
-            cursor = filtered[-1].event_cursor if filtered else state.event_cursor
-            offset = filtered[-1].byte_offset if filtered else (state.byte_offset or 0)
-            result = replace(result, records=filtered, event_cursor=cursor, byte_offset=offset)
+        filtered = [r for r in filtered if (r.byte_offset or 0) <= hooks_cutoff_byte_offset]
+    # A /clear or /fork recorded since this poll looked for one is the next poll's to follow.
+    transcript_root = sandboxed_transcript_root(bridge_dir)
+    filtered = list(
+        itertools.takewhile(
+            lambda r: not (_is_clear_hook_record(r) or _is_fork_hook_record(r, transcript_root)),
+            filtered,
+        )
+    )
+    if filtered != result.records:
+        cursor = filtered[-1].event_cursor if filtered else state.event_cursor
+        offset = filtered[-1].byte_offset if filtered else (state.byte_offset or 0)
+        result = replace(result, records=filtered, event_cursor=cursor, byte_offset=offset)
     if not result.records:
         if result.event_cursor == state.event_cursor and result.byte_offset == (
             state.byte_offset or 0

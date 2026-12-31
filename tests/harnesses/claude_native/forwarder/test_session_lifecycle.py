@@ -689,6 +689,61 @@ async def test_clear_hook_consumes_hook_rotated_session_without_duplicate_fork(
 
 
 @pytest.mark.asyncio
+async def test_clear_recorded_during_a_poll_still_moves_the_open_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``/clear`` recorded after a poll looked for one is followed by the next poll."""
+    bridge_dir = tmp_path / "bridge"
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("", encoding="utf-8")
+    session_start = {
+        "hook_event_name": "SessionStart",
+        "session_id": "claude-session",
+        "transcript_path": str(transcript),
+    }
+    record_hook_event(bridge_dir, {**session_start, "source": "startup"})
+    take_snapshot = forwarder._poll_snapshot
+    cleared = threading.Event()
+
+    def clear_then_snapshot(*args: Any) -> tuple[int | None, int]:
+        if not cleared.is_set():
+            cleared.set()
+            record_hook_event(
+                bridge_dir,
+                {**session_start, "source": "clear", "omnigent_clear_rotated_to": "conv_new"},
+            )
+        return take_snapshot(*args)
+
+    monkeypatch.setattr(forwarder, "_poll_snapshot", clear_then_snapshot)
+    server, thread, base_url = _start_recording_server()
+    task = asyncio.create_task(
+        forwarder.forward_claude_transcript_to_session(
+            base_url=base_url,
+            headers={},
+            session_id="conv_old",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        request = await _get_recorded_request(server)
+        while request["body"]["type"] != "external_session_superseded":
+            request = await _get_recorded_request(server)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+    assert request["path"] == "/v1/sessions/conv_old/events"
+    assert request["body"]["data"] == {"target_conversation_id": "conv_new"}
+
+
+@pytest.mark.asyncio
 async def test_fork_hook_creates_omnigent_fork_and_consumes_hook(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
