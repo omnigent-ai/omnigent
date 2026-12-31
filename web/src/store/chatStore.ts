@@ -2058,22 +2058,22 @@ async function adoptSnapshotModel(conversationId: string): Promise<void> {
 }
 
 /**
- * Read one conversation's server-side status from the sidebar cache.
+ * Read one conversation's row from the sidebar cache.
  *
  * The `["conversations"]` cache is kept live by the WS `/v1/sessions/updates`
  * overlay and the poll, so it is the one view of a session's real status that
  * does not depend on this tab's own send lifecycle.
  *
- * @returns the row's status, or `undefined` when no loaded page holds the row.
+ * @returns the row, or `undefined` when no loaded page holds it.
  */
-function cachedConversationStatus(conversationId: string): string | undefined {
+function cachedConversationRow(conversationId: string): Conversation | undefined {
   if (queryClient === null) return undefined;
   for (const [, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
     queryKey: ["conversations"],
   })) {
     for (const page of data?.pages ?? []) {
       for (const row of page.data) {
-        if (row.id === conversationId) return row.status;
+        if (row.id === conversationId) return row;
       }
     }
   }
@@ -2097,7 +2097,7 @@ function sendLatchIsStranded(s: ChatState): boolean {
   if (s.sendLatchedAt === null || Date.now() - s.sendLatchedAt < SEND_CHAIN_MAX_WAIT_MS)
     return false;
   if (s.activeResponse?.state === "streaming") return false;
-  return s.conversationId !== null && cachedConversationStatus(s.conversationId) === "idle";
+  return s.conversationId !== null && cachedConversationRow(s.conversationId)?.status === "idle";
 }
 
 // One send chain per conversation, keyed by conversation id. A `send` waits on
@@ -8638,6 +8638,7 @@ export async function startStreamPump(
       window.setTimeout(() => {
         if (controller.signal.aborted || isConversationDisposed(id)) return;
         if (withStatus) runGuardedStatusReconcile();
+        else void recoverPromptMissedByFirstOpen(id, get);
         const launch = get().sandboxStatus;
         if (launch !== null && launch.stage !== "failed") void reconcileLaunchStatus(id, set, get);
       }, delayMs),
@@ -8879,6 +8880,7 @@ export async function startStreamPump(
         } else {
           // A launch's `ready` sent before this first open subscribed is in no snapshot
           // read yet, so re-read its stage over the next ~20 s while it still shows.
+          // A prompt raised in that same gap is looked for then too.
           scheduleStatusCatchup(false);
         }
         let reason = await pumpPromise;
@@ -9550,6 +9552,37 @@ function queueAnsweredElicitationRechecks(
       void recheckAnsweredElicitation(conversationId, b.elicitationId);
     }
   }
+}
+
+/**
+ * Show a prompt raised between the bind's session read and the first stream open, which is in
+ * neither. Reads the session only when the sidebar counts a prompt and the chat shows none.
+ */
+async function recoverPromptMissedByFirstOpen(id: string, get: Getter): Promise<void> {
+  if ((cachedConversationRow(id)?.pending_elicitations_count ?? 0) === 0) return;
+  if (get().blocks.some((b) => b.type === "elicitation" && b.status === "pending")) return;
+  const revisionBeforeFetch = streamEventRevisions.get(id) ?? 0;
+  let session: Session;
+  try {
+    session = await getSessionSlim(id);
+  } catch {
+    return;
+  }
+  // An event during the read can be newer than it; a later check reads again.
+  if (isConversationDisposed(id) || (streamEventRevisions.get(id) ?? 0) !== revisionBeforeFetch)
+    return;
+  const prompts = pendingElicitationBlocksFromSnapshot(session);
+  setterFor(id)((s) => {
+    const blocks = reconcileElicitationBlocks(
+      s.blocks,
+      prompts,
+      new Set(),
+      new Map(),
+      new Map(),
+      id,
+    );
+    return blocks === null ? {} : { blocks };
+  });
 }
 
 /** Reopen an answered card if a fresh snapshot still lists its prompt. */

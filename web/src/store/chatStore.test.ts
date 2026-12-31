@@ -8111,6 +8111,54 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     }
   });
 
+  it.each([{ waiting: 1 }, { waiting: 0 }])(
+    "shows a prompt raised before the first stream open, reading again only if one waits ($waiting)",
+    async ({ waiting }) => {
+      const id = "conv_prompt_gap";
+      seedSession(id, []);
+      const sink = pushableStream();
+      let openStream!: () => void;
+      const streamOpen = new Promise<void>((resolve) => {
+        openStream = resolve;
+      });
+      let sessionReads = 0;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input).split("?")[0];
+        if (path === `/v1/sessions/${id}/stream`) {
+          await streamOpen;
+          return mockResponse(null, { bodyStream: sink.stream });
+        }
+        if (path === `/v1/sessions/${id}` && !init?.method) sessionReads += 1;
+        return defaultFetchHandler(input, init);
+      });
+      const bind = useChatStore.getState().switchTo(id);
+      await vi.advanceTimersByTimeAsync(50);
+      await bind;
+      const bindReads = sessionReads;
+
+      seedPendingElicitations(id, [
+        {
+          type: "response.elicitation_request",
+          elicitation_id: "elic_gap",
+          params: { mode: "form", message: "Run it?", requestedSchema: {}, phase: "tool_call" },
+        },
+      ]);
+      client.setQueryData(["conversations"], {
+        pages: [{ data: [{ id, status: "idle", pending_elicitations_count: waiting }] }],
+        pageParams: [undefined],
+      });
+      openStream();
+      await vi.advanceTimersByTimeAsync(3_100);
+
+      const cards = useChatStore.getState().blocks.filter((b) => b.type === "elicitation");
+      expect(cards).toHaveLength(waiting);
+      if (waiting) expect(cards[0]).toMatchObject({ elicitationId: "elic_gap", status: "pending" });
+      sink.push(sse("session.heartbeat", { type: "session.heartbeat" }));
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(sessionReads - bindReads).toBe(waiting);
+    },
+  );
+
   it("clears a stale 'running' via the reconnect catch-up burst, before the 60s reconcile", async () => {
     // Reproduces the mid-turn server-restart bug: the reconnect's immediate
     // reconcile reads a still-"running" snapshot (the restarted server hasn't
