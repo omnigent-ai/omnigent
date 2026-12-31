@@ -9,6 +9,7 @@ import {
   usePaletteCommandsStore,
 } from "@/store/paletteCommands";
 import { useRecentSessionSwitchStore } from "@/hooks/useRecentSessionSwitch";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { conversationPage } from "@/test/sidebarMockHelpers";
 import { renderSidebar } from "@/test/sidebarTestHelpers";
 import { resetArchiveNavigationForTests } from "./sessionCommands/archiveNavigation";
@@ -199,6 +200,25 @@ describe("Sidebar selection in ⌘K", () => {
     expect([...ids].sort()).toEqual(["conv_a", "conv_b"]);
     expect(archived).toBe(true);
     expect(screen.getByTestId("location").textContent).toBe("/c/conv_c");
+  });
+
+  it("archives all but a Factory role's current sessions, and offers nothing for only those", async () => {
+    const labels = { "omnigent.project_identity_id": "reviewer-role" };
+    const page = conversationPage([{ ...ROWS[0], labels }, { ...ROWS[1], labels }, ROWS[2]]);
+    vi.mocked(useConversations).mockImplementation(() => page);
+    renderSidebar({
+      info: { ...FALLBACK_SERVER_INFO, factory_available: true, features: QUICK_PICK },
+    });
+    await screen.findByRole("link", { name: /Alpha/ });
+    startSelecting();
+    fireEvent.click(screen.getByRole("link", { name: /Alpha/ }));
+    fireEvent.click(screen.getByRole("link", { name: /Beta/ }));
+    expect(listed()).not.toContain("Archive selected");
+    expectCommandsMatchBar();
+    fireEvent.click(screen.getByRole("link", { name: /Gamma/ }));
+    expectCommandsMatchBar();
+    act(() => command("Archive selected").run());
+    expect(writes.archive.mutate.mock.calls[0][0].ids).toEqual(["conv_c"]);
   });
 
   it("names the selection in each action's ID, so an action picked before it changed does nothing", async () => {

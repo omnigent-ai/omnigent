@@ -141,6 +141,13 @@ class McpService(BaseModel):
     def permits(self, user_id: str) -> bool:
         return self.allowed_users is None or user_id in self.allowed_users
 
+    def allowed_tool_names(self, selected: list[str] | None = None) -> set[str]:
+        """Index the current allowlist, optionally narrowed by the session's selection."""
+        allowed = set(self.tools)
+        if selected is not None:
+            allowed.intersection_update(selected)
+        return allowed
+
 
 class McpRegistryConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -370,11 +377,12 @@ class McpRegistry:
                     await session.initialize()
                     if tool is not None:
                         return await session.call_tool(tool, arguments or {})
+                    allowed = service.allowed_tool_names()
                     tools = []
                     cursor = None
                     for _ in range(100):
                         result = await session.list_tools(cursor=cursor)
-                        tools.extend(t for t in result.tools if t.name in service.tools)
+                        tools.extend(t for t in result.tools if t.name in allowed)
                         cursor = result.nextCursor
                         if not cursor:
                             return tools

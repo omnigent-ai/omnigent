@@ -1046,7 +1046,7 @@ const PAGE_SCRIPT = `
           v.updated_at ? h("span", { class: "muted small-text" }, "· updated " + rel(v.updated_at)) : null),
         h("h2", { style: "margin-top:6px" }, v.title),
         v.description ? md(v.description, "sub") : null),
-      stepper(v.stage),
+      running ? null : stepper(v.stage),
       running ? renderWatching(w) : renderPre(w),
     ];
   }

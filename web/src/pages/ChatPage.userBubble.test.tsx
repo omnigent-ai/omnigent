@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,7 +7,8 @@ import type { MessageContentBlock } from "@/lib/blocks";
 import type { Bubble } from "@/lib/renderItems";
 import { AUTOMATION_CONTEXT_NOTE } from "@/lib/systemMessage";
 import { FileViewerContext } from "@/shell/FileViewerContext";
-import { SessionSharedContext } from "@/components/chat/chatBubbleParts";
+import { buildRateLimitedBubbles, SessionSharedContext } from "@/components/chat/chatBubbleParts";
+import type { QueuedMessage } from "@/store/chatStore";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { EditSentMessageContext, type SentMessage } from "@/components/chat/editSentMessage";
 import type * as IdentityModule from "@/lib/identity";
@@ -691,7 +692,7 @@ describe("UserBubble edit button", () => {
     ];
     const editMessage = renderEditable(userBubble("", { content }));
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy to composer" }));
 
     // The composer turns the sent mention markers back into tags.
     expect(editMessage).toHaveBeenCalledWith({
@@ -705,12 +706,12 @@ describe("UserBubble edit button", () => {
     renderEditable(
       userBubble("", { content: [{ type: "input_image", file_id: "img_1", filename: "a.png" }] }),
     );
-    expect(screen.queryByRole("button", { name: "Edit and resend" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy to composer" })).toBeNull();
   });
 
   it("is absent without a composer to take the message", () => {
     renderBubble(userBubble("hello"));
-    expect(screen.queryByRole("button", { name: "Edit and resend" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy to composer" })).toBeNull();
   });
 
   const pendingSend = (posted: boolean, sentMidTurn = true) =>
@@ -728,24 +729,24 @@ describe("UserBubble edit button", () => {
 
   it("is absent until the server accepts the message", () => {
     renderEditable(pendingSend(false, false));
-    expect(screen.queryByRole("button", { name: "Edit and resend" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy to composer" })).toBeNull();
     cleanup();
     // Sent mid-turn, but the send request hasn't succeeded yet.
     renderEditable(pendingSend(false));
     expect(screen.getByText("The agent will read this after its current step")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Edit and resend" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy to composer" })).toBeNull();
   });
 
   it("offers Edit on a mid-turn message the agent hasn't read yet", () => {
     const onEdit = renderEditable(pendingSend(true));
     expect(screen.getByText("The agent will read this after its current step")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy to composer" }));
     expect(onEdit).toHaveBeenCalledWith({ text: "hello" });
   });
 
   it("offers Edit on an accepted send that started a turn", () => {
     renderEditable(pendingSend(true, false));
-    expect(screen.getByRole("button", { name: "Edit and resend" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy to composer" })).toBeInTheDocument();
   });
 
   describe("with a signed-in viewer", () => {
@@ -758,7 +759,7 @@ describe("UserBubble edit button", () => {
 
     it("is offered on the viewer's own attributed message", () => {
       renderEditable(userBubble("hello", { createdBy: "me@example.com" }), { shared: true });
-      expect(screen.getByRole("button", { name: "Edit and resend" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Copy to composer" })).toBeInTheDocument();
     });
 
     // Grid panes and sub-agent tabs render without the shared-session context.
@@ -766,7 +767,7 @@ describe("UserBubble edit button", () => {
       "is absent on another contributor's message (session shared: %s)",
       (shared) => {
         renderEditable(userBubble("hello", { createdBy: "teammate@example.com" }), { shared });
-        expect(screen.queryByRole("button", { name: "Edit and resend" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Copy to composer" })).toBeNull();
       },
     );
   });
@@ -951,6 +952,110 @@ describe("UserBubble still-sending note", () => {
       </FileViewerContext.Provider>,
     );
     expect(screen.queryByTestId("message-still-sending")).toBeNull();
+  });
+});
+
+describe("UserBubble rate-limited note", () => {
+  const queued = (overrides: Partial<QueuedMessage> = {}): QueuedMessage => ({
+    queueId: "q_1",
+    text: "ship it",
+    conversationId: "conv_x",
+    ...overrides,
+  });
+  const actions = () => ({ retry: vi.fn(), remove: vi.fn() });
+
+  it("keeps a refused send in the transcript, counting down to its resend", () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    try {
+      const [bubble] = buildRateLimitedBubbles(
+        [queued({ rateLimit: { retries: 1, since: 1_000_000, resendAt: 1_002_500, order: 1 } })],
+        null,
+        actions(),
+      );
+      renderBubble(bubble!);
+      expect(screen.getByText("ship it")).toBeInTheDocument();
+      const note = screen.getByTestId("message-rate-limited");
+      expect(note).toHaveTextContent("Rate limited, retrying in 3s");
+      // While it waits it can be dropped, but there's nothing to retry yet.
+      expect(screen.getByRole("button", { name: "Remove this unsent message" })).toBeEnabled();
+      expect(screen.queryByRole("button", { name: "Retry sending this message" })).toBeNull();
+      act(() => vi.advanceTimersByTime(1_000));
+      expect(note).toHaveTextContent("Rate limited, retrying in 2s");
+      act(() => vi.advanceTimersByTime(2_000));
+      expect(note).toHaveTextContent("Rate limited, sending…");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("offers Retry and Remove, calmly, once a send ran out of tries", () => {
+    const handlers = actions();
+    const [bubble] = buildRateLimitedBubbles(
+      [
+        queued({
+          requiresRetry: true,
+          rateLimit: { retries: 4, since: 1, resendAt: null, order: 1 },
+        }),
+      ],
+      null,
+      handlers,
+    );
+    renderBubble(bubble!);
+    const note = screen.getByTestId("message-rate-limited");
+    expect(note).toHaveTextContent("Rate limited: not sent.");
+    expect(note).not.toHaveClass("text-destructive");
+    fireEvent.click(screen.getByRole("button", { name: "Retry sending this message" }));
+    expect(handlers.retry).toHaveBeenCalledWith("q_1");
+    fireEvent.click(screen.getByRole("button", { name: "Remove this unsent message" }));
+    expect(handlers.remove).toHaveBeenCalledWith("q_1");
+  });
+
+  it("reads as a failure when a resend failed for another reason", () => {
+    const [bubble] = buildRateLimitedBubbles(
+      [
+        queued({
+          requiresRetry: true,
+          rateLimit: { retries: 1, since: 1, resendAt: null, order: 1, failed: true },
+        }),
+      ],
+      null,
+      actions(),
+    );
+    renderBubble(bubble!);
+    const note = screen.getByTestId("message-rate-limited");
+    expect(note).toHaveTextContent("Not sent.");
+    expect(note).toHaveClass("text-destructive");
+  });
+
+  it("shows a send held behind a refused one as sending", () => {
+    const bubbles = buildRateLimitedBubbles(
+      [
+        queued({
+          queueId: "q_a",
+          rateLimit: { retries: 1, since: 1, resendAt: Date.now() + 5_000, order: 1 },
+        }),
+        queued({
+          queueId: "q_b",
+          text: "after it",
+          rateLimit: { retries: 0, resendAt: null, order: 2 },
+        }),
+      ],
+      null,
+      actions(),
+    );
+    expect(bubbles).toHaveLength(2);
+    renderBubble(bubbles[1]!);
+    expect(screen.getByTestId("message-rate-limited")).toHaveTextContent("Sending…");
+    expect(screen.getByTestId("message-rate-limited")).not.toHaveTextContent("Rate limited");
+  });
+
+  it("leaves a send that was held behind a refused one to the queue once that one went", () => {
+    const held = queued({ rateLimit: { retries: 0, resendAt: null, order: 2 } });
+    expect(buildRateLimitedBubbles([held], null, actions())).toEqual([]);
+  });
+
+  it("leaves a message queued behind a running turn to the composer's queue", () => {
+    expect(buildRateLimitedBubbles([queued()], null, actions())).toEqual([]);
   });
 });
 

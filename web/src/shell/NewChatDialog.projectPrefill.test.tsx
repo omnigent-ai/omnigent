@@ -96,6 +96,7 @@ vi.mock("@/lib/identity", () => ({
   resolveIdentity: vi.fn(async () => null),
 }));
 vi.mock("@/hooks/useHosts", () => ({
+  useHostFileMentions: () => null,
   useHosts: vi.fn(),
   useHostModelOptions: vi.fn(() => ({ data: [] })),
   useInstallHarness: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
@@ -137,6 +138,8 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => ({
 }));
 vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabelsModule>()),
+  // The harness-capability read is not under test here; keep it from fetching /v1/harnesses.
+  useWorkspaceTrustPreAnsweredHarnesses: () => new Set<string>(),
   useBrainHarnessLabels: () => ({}),
   // Stub so the setup dialog's hook doesn't fire its own /v1/harnesses fetch
   // (which would skew the create-flow call-count assertions here).
@@ -213,6 +216,7 @@ function renderLanding(onClose?: () => void): {
     sandbox_provider: null,
     sharing_mode: "on",
     public_sharing_enabled: true,
+    comment_sharing_enabled: false,
     server_version: null,
     smart_routing_enabled: false,
     smart_routing_sources: { external: false, oss: false },
@@ -257,6 +261,7 @@ function renderSandboxLanding(
     sandbox_providers: sandboxProviders,
     sharing_mode: "on",
     public_sharing_enabled: true,
+    comment_sharing_enabled: false,
     server_version: null,
     smart_routing_enabled: false,
     smart_routing_sources: { external: false, oss: false },
@@ -292,6 +297,7 @@ function renderRoutingLanding(): { rerender: (ui: ReactNode) => void; unmount: (
     enabled_connections: [],
     sharing_mode: "on",
     public_sharing_enabled: true,
+    comment_sharing_enabled: false,
     server_version: null,
     smart_routing_enabled: true,
     smart_routing_sources: { external: true, oss: false },
@@ -1096,6 +1102,48 @@ describe("NewChatLandingScreen project prefill", () => {
       expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(/Codex/),
     );
   }
+
+  it("names the project's default custom agent ahead of its harness model", async () => {
+    setCodexAgentAndModels(["low", "medium", "high"]);
+    vi.mocked(useAvailableAgents).mockReturnValue({
+      data: [
+        agent(),
+        agent({
+          id: CODEX_AGENT_ID,
+          name: "codex-native-ui",
+          display_name: "Codex",
+          harness: "codex-native",
+        }),
+        agent({
+          id: "ag_reviewer",
+          name: "reviewer",
+          display_name: "Reviewer",
+          harness: "codex-native",
+          builtin: false,
+        }),
+      ],
+    } as ReturnType<typeof useAvailableAgents>);
+    setProjectConfig({ host_id: "host_1", agent_id: "ag_reviewer", model: "gpt-5.5" });
+    renderLanding();
+
+    const picker = screen.getByTestId("new-chat-landing-agent-select");
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-name-value")).toHaveTextContent("Reviewer"),
+    );
+    expect(screen.getByTestId("new-chat-landing-agent-model-value")).toHaveTextContent("GPT-5.5");
+    fireEvent.focus(picker);
+    const tooltip = await screen.findByTestId("new-chat-landing-agent-tooltip");
+    expect(tooltip).toHaveTextContent("Agent: Reviewer");
+    expect(tooltip).toHaveTextContent("Harness: Codex");
+    fireEvent.blur(picker);
+
+    // The bare Codex harness is still shown by its glyph and model alone.
+    selectAgent(CODEX_AGENT_ID);
+    await waitFor(() =>
+      expect(screen.queryByTestId("new-chat-landing-agent-name-value")).not.toBeInTheDocument(),
+    );
+    expect(picker).toHaveAccessibleName(/^Codex, /);
+  });
 
   async function waitForClaudeAgent(): Promise<void> {
     await waitFor(() =>

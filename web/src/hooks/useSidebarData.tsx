@@ -21,7 +21,7 @@ import {
   type SidebarShowField,
   type SidebarViewPreferences,
 } from "@/lib/sidebarViewPreferences";
-import { parseProjectSessionsQueryKey, recentlyCreatedSessions } from "@/lib/sessionListCache";
+import { isMarkedNew, parseProjectSessionsQueryKey } from "@/lib/sessionListCache";
 import { customSortOrder, isPinOrderUnit, sidebarSortBy } from "@/shell/sidebarNav";
 import type { SessionFilter } from "@/lib/sessionFilterPreferences";
 import {
@@ -48,6 +48,7 @@ import {
 } from "@/lib/sessionVisibility";
 import { useIdentityReady, useViewerId } from "./useViewerId";
 import { sumPendingApprovals } from "@/lib/inbox";
+import { useInterruptedRuns } from "./useInterruptedRuns";
 import { useAutomationInbox } from "./useAutomationInbox";
 import { useProactiveInbox } from "./useProactiveInbox";
 import { useCommentInbox } from "./useCommentInbox";
@@ -164,6 +165,22 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
       return next;
     });
   }, []);
+  const [summaryWatches, setSummaryWatches] = useState<Map<string, string[]>>(() => new Map());
+  const registerSummarySessions = useCallback((key: string, ids: string[] | null) => {
+    setSummaryWatches((previous) => {
+      if (ids === null && !previous.has(key)) return previous;
+      if (ids !== null && replaceEqualDeep(previous.get(key), ids) === previous.get(key))
+        return previous;
+      const next = new Map(previous);
+      if (ids === null) next.delete(key);
+      else next.set(key, ids);
+      return next;
+    });
+  }, []);
+  const summarySessionIds = useMemo(
+    () => [...new Set([...summaryWatches.values()].flat())].sort(),
+    [summaryWatches],
+  );
   const rawMineRows = useMemo(() => mine.data?.pages.flatMap((p) => p.data) ?? [], [mine.data]);
   const rawSharedRows = useMemo(
     () => (sharedActive ? (shared.data?.pages.flatMap((p) => p.data) ?? []) : []),
@@ -231,8 +248,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     if (!order) return;
     const saved = new Set(order.ids);
     const arrivals = loadedRows.filter(
-      (row) =>
-        row.created_at === order.since && recentlyCreatedSessions.has(row.id) && !saved.has(row.id),
+      (row) => row.created_at === order.since && isMarkedNew(row.id) && !saved.has(row.id),
     );
     if (arrivals.length > 0)
       updateView({ custom: { ...order, ids: [...arrivals.map((row) => row.id), ...order.ids] } });
@@ -254,11 +270,13 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   );
   const comments = useCommentInbox(inboxRows);
   const automationInbox = useAutomationInbox(identityReady);
+  const interruptedRuns = useInterruptedRuns(inboxRows);
   const proactiveInbox = useProactiveInbox(identityReady);
   const inboxCount =
     sumPendingApprovals(inboxRows) +
     comments.items.length +
     automationInbox.items.length +
+    interruptedRuns.items.length +
     proactiveInbox.unreadCount;
   // The server stops counting unread suggestions at its limit.
   const inboxCountCapped = proactiveInbox.unreadCountCapped;
@@ -410,8 +428,11 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     inboxCountCapped,
     comments,
     automationInbox,
+    interruptedRuns,
     proactiveInbox,
     watchedIds,
+    summarySessionIds,
+    registerSummarySessions,
     registerFolder,
     applyLocalResolutions,
     watermark: merged.watermark,

@@ -6,11 +6,19 @@ import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from omnigent.host.workspace_git import ignored as ignored_module
 from omnigent.host.workspace_git.ignored import DirectoryIgnores
-from omnigent.host.workspace_git.runner import Deadline, GitError, GitRepository
+from omnigent.host.workspace_git.runner import (
+    Deadline,
+    GitError,
+    GitOutput,
+    GitProblem,
+    GitRepository,
+)
 from tests.host.test_workspace_git_runner import _fake_git, _git, _repository
 
 pytestmark = pytest.mark.skipif(
@@ -67,6 +75,66 @@ async def test_paths_below_the_directory_answer_like_its_own_entries(tmp_path: P
 
     # src/gen holds a tracked file, so only its untracked folder is ignored.
     assert ignored == {"src/gen/out"}
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 64 * 1024])
+async def test_tracked_exceptions_consume_real_git_output_in_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chunk_size: int
+) -> None:
+    root = _ignoring_repository(tmp_path / "repo")
+    path = root / "vendor" / "caf\u00e9.txt"
+    path.write_text("x")
+    _git(root, "add", "-f", "vendor")
+    run = GitRepository.run_unchecked
+    listed_bytes = 0
+
+    async def observe(self: GitRepository, arguments: Sequence[str], **kwargs: Any) -> GitOutput:
+        nonlocal listed_bytes
+        if arguments[0] == "ls-files":
+            consume = kwargs.get("stdout_sink")
+            assert consume is not None, "Tracked exceptions must not retain Git's full output"
+
+            def feed(chunk: bytes) -> None:
+                nonlocal listed_bytes
+                listed_bytes += len(chunk)
+                for start in range(0, len(chunk), chunk_size):
+                    consume(chunk[start : start + chunk_size])
+
+            kwargs["stdout_sink"] = feed
+        result = await run(self, arguments, **kwargs)
+        if arguments[0] == "ls-files":
+            assert result.stdout == b""
+        return result
+
+    monkeypatch.setattr(GitRepository, "run_unchecked", observe)
+
+    assert await _ignored(root, ["build", "vendor/caf\u00e9.txt", "tracked.log"]) == {"build"}
+    assert listed_bytes > len(os.fsencode("vendor/caf\u00e9.txt"))
+
+
+async def test_tracked_exceptions_stop_parsing_when_all_names_are_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _ignoring_repository(tmp_path / "repo")
+    for index in range(128):
+        (root / "vendor" / f"file-{index:03}.txt").write_text("x")
+    _git(root, "add", "-f", "vendor")
+    ancestors = ignored_module._path_and_folders
+    examined: list[str] = []
+
+    def observe(path: str, maximum_depth: int) -> list[str]:
+        examined.append(path)
+        return ancestors(path, maximum_depth)
+
+    monkeypatch.setattr(ignored_module, "_path_and_folders", observe)
+
+    assert await _ignored(root, ["vendor"]) == set()
+    assert len(examined) == 1
+
+    monkeypatch.setattr(ignored_module, "LISTING_OUTPUT_BYTES", 64)
+    with pytest.raises(GitError) as refused:
+        await _ignored(root, ["vendor"])
+    assert refused.value.problem is GitProblem.OUTPUT_TOO_LARGE
 
 
 async def test_finding_tracked_files_reads_no_other_folders_ignore_rules(

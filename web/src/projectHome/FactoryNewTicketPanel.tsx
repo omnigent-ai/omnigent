@@ -1,11 +1,19 @@
-import { useId, type FormEvent } from "react";
+import { useId, type ComponentProps, type FormEvent } from "react";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { createTicket, factoryKeys, writeErrorMessage } from "@/lib/factoryApi";
+import {
+  createTicket,
+  factoryKeys,
+  writeErrorMessage,
+  type FactoryWorkRules,
+} from "@/lib/factoryApi";
+import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
 import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { ticketMediaEditorText, replaceTicketMediaText } from "./factoryTicketMediaFormat";
+import { TicketFileLevel } from "./FactoryTicketFileLink";
+import { FactoryRuleMenu } from "./FactoryRuleMenu";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { FactoryTicketMediaEditor, useFactoryTicketMedia } from "./FactoryTicketMediaEditor";
 import {
@@ -19,12 +27,26 @@ import { PROJECT_PANEL_CHAT_PARAM, PROJECT_PANEL_TICKET_PARAM } from "./projectH
 
 /** A single creation surface beside the still-mounted board; no ticket is made by attaching media. */
 export function FactoryNewTicketPanel({
+  level,
+  ...props
+}: ComponentProps<typeof FactoryNewTicketPanelBody> & { level?: number }) {
+  const viewerLevel = level ?? (props.canEdit ? LEVEL_EDIT : LEVEL_READ);
+  return (
+    <TicketFileLevel.Provider value={viewerLevel}>
+      <FactoryNewTicketPanelBody {...props} />
+    </TicketFileLevel.Provider>
+  );
+}
+
+function FactoryNewTicketPanelBody({
   projectId,
   canEdit,
+  kinds,
   ...layout
 }: {
   projectId: string;
   canEdit: boolean;
+  kinds: FactoryWorkRules["kinds"];
   boardHref: string;
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
@@ -33,6 +55,8 @@ export function FactoryNewTicketPanel({
   const formId = useId();
   const [title, setTitle] = useFactoryDraft(projectId, null, "title");
   const [description, setDescription] = useFactoryDraft(projectId, null, "description");
+  const [kind, setKind] = useFactoryDraft(projectId, null, "kind");
+  const unavailable = !!kind && !kinds.some((item) => item.id === kind);
   const media = useFactoryTicketMedia(projectId, null, "description", setDescription);
   const mutationKey = [...factoryKeys.board(projectId), "create"];
   const creating = useIsMutating({ mutationKey }) > 0;
@@ -41,8 +65,17 @@ export function FactoryNewTicketPanel({
   const replace = useReplaceSearchParams();
   const create = useMutation({
     mutationKey,
-    mutationFn: (sent: { title: string; description: string; sender: FactoryDraftSender }) =>
-      createTicket(projectId, { title: sent.title.trim(), description: sent.description }),
+    mutationFn: (sent: {
+      title: string;
+      description: string;
+      kind: string;
+      sender: FactoryDraftSender;
+    }) =>
+      createTicket(projectId, {
+        title: sent.title.trim(),
+        description: sent.description,
+        ...(sent.kind ? { labels: [{ key: "kind", value: sent.kind }] } : {}),
+      }),
     onSuccess: (_ticket, { sender, ...sent }) => {
       void client.invalidateQueries({ queryKey: factoryKeys.board(projectId) });
       clearSentFactoryDrafts(projectId, null, sent, sender);
@@ -52,6 +85,7 @@ export function FactoryNewTicketPanel({
     event.preventDefault();
     if (
       !canEdit ||
+      unavailable ||
       !title.trim() ||
       description.length > 3000 ||
       media.isBlocked() ||
@@ -59,7 +93,7 @@ export function FactoryNewTicketPanel({
     )
       return;
     create.mutate(
-      { title, description, sender: factoryDraftSender() },
+      { title, description, kind, sender: factoryDraftSender() },
       {
         onSuccess: (ticket) => {
           const next = new URLSearchParams(search);
@@ -90,6 +124,24 @@ export function FactoryNewTicketPanel({
               onChange={(event) => setTitle(event.target.value)}
               onKeyDown={submitOnCommandEnter}
             />
+            {(kinds.length > 0 || unavailable) && (
+              <div className="flex flex-col items-start gap-1">
+                <span className="text-sm font-medium">Ticket kind (optional)</span>
+                <FactoryRuleMenu
+                  label="Ticket kind"
+                  value={kind}
+                  options={Object.fromEntries([
+                    ["", "No kind"],
+                    ...kinds.map(({ id, name }) => [id, name]),
+                  ])}
+                  disabled={creating}
+                  onChange={setKind}
+                />
+                {unavailable && (
+                  <p role="alert">This kind is unavailable. Choose another or select No kind.</p>
+                )}
+              </div>
+            )}
             <label htmlFor={`${formId}-description`} className="text-sm font-medium">
               Description
             </label>
@@ -129,7 +181,13 @@ export function FactoryNewTicketPanel({
               </Button>
               <Button
                 type="submit"
-                disabled={!title.trim() || creating || media.blocked || description.length > 3000}
+                disabled={
+                  unavailable ||
+                  !title.trim() ||
+                  creating ||
+                  media.blocked ||
+                  description.length > 3000
+                }
               >
                 {creating ? "Creating…" : "Create ticket"}
               </Button>

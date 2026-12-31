@@ -43,6 +43,7 @@ export interface OpenOptions {
 /** The resource a bound tab owns for its whole life. */
 export type TabBinding =
   | { kind: "browser-view"; viewKey: string }
+  | { kind: "chrome" }
   | { kind: "terminal"; key: string }
   | { kind: "chat"; id?: string }
   | { kind: "agent"; id: string }
@@ -121,6 +122,8 @@ export function bindingForPlace(place: WorkspacePlace): TabBinding | undefined {
       return place.id === undefined ? { kind: "chat" } : { kind: "chat", id: place.id };
     case "web":
       return { kind: "browser-view", viewKey: "" };
+    case "chrome":
+      return { kind: "chrome" };
     case "space":
       return place.id === undefined ? { kind: "space" } : { kind: "space", id: place.id };
     default:
@@ -135,6 +138,7 @@ export function canShow(tab: PlanTab, place: WorkspacePlace): boolean {
   if (tab.binding.kind !== needed.kind) return false;
   switch (tab.binding.kind) {
     case "browser-view":
+    case "chrome":
       return true;
     case "terminal":
       return needed.kind === "terminal" && needed.key === tab.binding.key;
@@ -153,6 +157,8 @@ function refusalFor(place: WorkspacePlace, tab: PlanTab): string {
       return "That tab shows a shell.";
     case "browser-view":
       return "That tab shows a web page.";
+    case "chrome":
+      return "That tab shows the Chrome browser.";
     case "chat":
       return "That tab shows a side chat.";
     case "agent":
@@ -193,6 +199,8 @@ function sameShownPlace(left: WorkspacePlace, right: WorkspacePlace): boolean {
  */
 function broughtForward(state: OpenState, tab: PlanTab, asked: WorkspacePlace): WorkspacePlace {
   const shown = tab.place;
+  // The list asked for shows as the list, from the app's tab on its only pull request too.
+  if (asked.kind === "pulls" && asked.chosen) return asked;
   if (shown.kind !== "changes" || tab.id === state.selectedTabId) return shown;
   const { comparison: _recorded, comparisonRoot: _recordedRoot, ...rest } = shown;
   if (asked.kind !== "changes" || asked.comparison === undefined) return rest;
@@ -243,7 +251,9 @@ function navigate(
   let history: HistoryEffect = "none";
   if (select) {
     if (!selected) history = "append";
-    else if (samePlace(tab.place, place)) history = "none";
+    // Asking for the list marks the visit it shows as asked for, though it's the same place.
+    else if (samePlace(tab.place, place))
+      history = listChosenNow(tab.place, place) ? "replace" : "none";
     else history = isPositionOnlyMove(tab.place, place) ? "replace" : "append";
   }
   return {
@@ -299,6 +309,11 @@ function preferredTab(state: OpenState, predicate: (tab: PlanTab) => boolean): P
 
 function tabIdentity(tab: PlanTab): string | null {
   return placeIdentity(tab.place);
+}
+
+/** `next` asks for the list `current` shows without having been asked for. */
+function listChosenNow(current: WorkspacePlace, next: WorkspacePlace): boolean {
+  return current.kind === "pulls" && !current.chosen && next.kind === "pulls" && !!next.chosen;
 }
 
 /** The tab this place reuses by identity or binding, if one is open. */

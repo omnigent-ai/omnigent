@@ -160,6 +160,13 @@ describe("shouldShowModelPicker", () => {
     expect(modelPickerKindForConv({ labels: {}, harness: "acp" }, catalog)).toBe("acp");
   });
 
+  it("shows the picker for builtin ACP rows the harness catalog marks as ACP", () => {
+    const catalog = [{ id: "model-a" }, { id: "model-b" }];
+    const conv = { labels: {}, harness: "jcode" };
+    expect(modelPickerKindForConv(conv, catalog, new Set(["jcode"]))).toBe("acp");
+    expect(modelPickerKindForConv(conv, catalog)).toBeNull();
+  });
+
   it("hides the ACP picker until there are models to choose between", () => {
     const conv = { labels: {}, harness: "acp" };
     expect(shouldShowModelPicker(conv)).toBe(false);

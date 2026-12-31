@@ -13,12 +13,15 @@ import contextlib
 import hashlib
 import json
 import uuid
+import weakref
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
+from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.session_host import REQUEST_HOST_EXTENSION
 from omnigent.stores.space_store import is_space_id
 from omnigent.tools.builtins.spaces import SPACE_RECORD_OPS, SPACE_TOOL_NAMES
 
@@ -95,12 +98,46 @@ def _is_unrouted(response: httpx.Response) -> bool:
         return False
 
 
+def _space_of(path: str) -> str | None:
+    """The space ID a route path names (``/<space>/rpc``), or ``None`` for a collection route."""
+    segment = path.strip("/").split("/", 1)[0]
+    return segment if is_space_id(segment) else None
+
+
+# Learned keys live as long as the client they were learned on, across tool invocations.
+_ROUTING_KEYS_BY_CLIENT: weakref.WeakKeyDictionary[httpx.AsyncClient, dict[str, str]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _routing_keys_of(client: httpx.AsyncClient) -> dict[str, str]:
+    keys = _ROUTING_KEYS_BY_CLIENT.get(client)
+    if keys is None:
+        keys = _ROUTING_KEYS_BY_CLIENT[client] = {}
+    return keys
+
+
+def _wrong_replica_key(error: Any) -> str | None:
+    """The routing key a ``wrong_replica`` refusal names, or ``None`` for any other error."""
+    if not isinstance(error, dict) or error.get("code") != "wrong_replica":
+        return None
+    details = error.get("details")
+    key = details.get("routing_key") if isinstance(details, dict) else None
+    return key if isinstance(key, str) else None
+
+
 class _Server:
-    """The session owner's calls to the space routes."""
+    """The session owner's calls to the space routes.
+
+    A space's responses carry its routing key once the server's owner cache is on. The client
+    then sends it with every later call for that space, and a ``wrong_replica`` refusal is retried
+    once with the key the refusal names.
+    """
 
     def __init__(self, client: httpx.AsyncClient, conversation_id: str) -> None:
         self._client = client
         self._headers = {ORCHESTRATION_SOURCE_HEADER: conversation_id}
+        self._routing_keys = _routing_keys_of(client)
 
     async def call(
         self,
@@ -111,31 +148,54 @@ class _Server:
         params: dict[str, Any] | None = None,
     ) -> Any:
         """The route's JSON, or raise :class:`_ToolError` with the server's error."""
-        try:
-            response = await self._client.request(
-                method,
-                f"{_BASE}{path}",
-                json=body,
-                params={key: value for key, value in (params or {}).items() if value is not None}
-                or None,
-                headers=self._headers,
-                timeout=_TIMEOUT,
-            )
-        except httpx.HTTPError as exc:
-            raise _ToolError(f"could not reach the server: {exc}") from exc
-        if _is_unrouted(response):
-            raise _ToolError(_UNSUPPORTED)
-        try:
-            payload = response.json()
-        except ValueError:
-            payload = None
-        if response.status_code >= 400:
-            error = payload.get("error") if isinstance(payload, dict) else None
-            if isinstance(error, dict) and error.get("message") == "Not found":
-                # The spaces feature is off on this server.
+        space_id = _space_of(path)
+        for attempt in range(2):
+            key = self._routing_keys.get(space_id) if space_id is not None else None
+            # The key travels as the host-key extension, which the auth flow turns into the routing
+            # header. The header is also set here, so a key still reaches the server when the
+            # runner's own routing-header emission is turned off.
+            headers = dict(self._headers)
+            extensions = None
+            if key is not None:
+                headers[OMNIGENT_SLICE_KEY_HEADER] = key
+                extensions = {REQUEST_HOST_EXTENSION: key}
+            try:
+                response = await self._client.request(
+                    method,
+                    f"{_BASE}{path}",
+                    json=body,
+                    params={
+                        key: value for key, value in (params or {}).items() if value is not None
+                    }
+                    or None,
+                    headers=headers,
+                    extensions=extensions,
+                    timeout=_TIMEOUT,
+                )
+            except httpx.HTTPError as exc:
+                raise _ToolError(f"could not reach the server: {exc}") from exc
+            if _is_unrouted(response):
                 raise _ToolError(_UNSUPPORTED)
-            raise _ToolError(error if error is not None else response.text[:500])
-        return payload
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+            if space_id is not None and isinstance(payload, dict):
+                learned = payload.get("routing_key")
+                if isinstance(learned, str):
+                    self._routing_keys[space_id] = learned
+            if response.status_code >= 400:
+                error = payload.get("error") if isinstance(payload, dict) else None
+                refused_key = _wrong_replica_key(error)
+                if space_id is not None and refused_key is not None and attempt == 0:
+                    self._routing_keys[space_id] = refused_key
+                    continue
+                if isinstance(error, dict) and error.get("message") == "Not found":
+                    # The spaces feature is off on this server.
+                    raise _ToolError(_UNSUPPORTED)
+                raise _ToolError(error if error is not None else response.text[:500])
+            return payload
+        raise _ToolError("This space is served by another replica; try again")
 
 
 async def _record(

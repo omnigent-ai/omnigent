@@ -10,7 +10,7 @@ from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
 from omnigent.spaces.service import SpaceService, SpaceViewer
 from omnigent.stores.space_store import Conflict, NotFound, SpaceFiles
 from omnigent.stores.space_store.local import LocalSpaceStore
-from tests.spaces.conftest import READ, Fixture, person
+from tests.spaces.conftest import ON_EACH_STORE, READ, Fixture, person
 from tests.spaces.test_space_viewer_scope import call, publish
 
 CATALOG_PROGRESS = {
@@ -84,16 +84,6 @@ def _version(service: SpaceService, app: dict, record_id: str = "c1") -> str:
         "data.v1.get",
         {"collection": "catalog", "id": record_id},
     )["version"]
-
-
-def test_a_create_moves_its_collection(spaces: Fixture) -> None:
-    owner = spaces.service(1)
-    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
-    start = changes(owner, app)["cursor"]
-
-    call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
-
-    assert advance(owner, app, start)["changed"] == ["catalog"]
 
 
 def test_a_replace_moves_its_collection(spaces: Fixture, clock: list[float]) -> None:
@@ -309,32 +299,40 @@ def test_a_cursor_ahead_of_the_sequence_end_is_answered_with_resync(
     assert advance(owner, app, answer["cursor"])["changed"] == ["catalog"]
 
 
+@ON_EACH_STORE
 def test_a_second_replica_over_the_same_store_sees_the_write(spaces: Fixture) -> None:
     writer = spaces.service(1)
     app = publish(writer, scopes={}, collections=CATALOG_PROGRESS)
-    second = SpaceService(LocalSpaceStore(str(spaces.root)), spaces.access, SpaceViewer(person(1)))
-    start = changes(second, app)["cursor"]
+    start = changes(writer, app)["cursor"]
+    second = SpaceService(spaces.second_store(), spaces.access, SpaceViewer(person(1)))
 
     call(writer, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
 
+    # The create's own change-log entry names the collection it moved.
+    assert advance(writer, app, start)["changed"] == ["catalog"]
+    # A second replica over the same storage sees the same write.
     assert advance(second, app, start)["changed"] == ["catalog"]
 
 
+@ON_EACH_STORE
 def test_a_write_that_fails_before_its_revision_commits_leaves_no_change(
-    spaces: Fixture,
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
     start = changes(owner, app)["cursor"]
 
-    def crash_on_record_commit(path: str) -> None:
-        if path.startswith("data/catalog/") and path.endswith("00000001.json"):
-            raise RuntimeError("simulated crash before the record commits")
-
-    spaces.store.before_create = crash_on_record_commit
-    with pytest.raises(RuntimeError):
-        call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
-    spaces.store.before_create = None
+    crash = RuntimeError("simulated crash before the record commits")
+    with monkeypatch.context() as patch:
+        if spaces.layout.fake is not None:
+            # The fault lands at the SDK: the record's own upload fails, so the
+            # write stops where the commit would have happened.
+            _fail_uploads(patch, spaces, crash, "data/catalog/c1/00000001.json")
+        else:
+            # The fault lands at the filesystem: the record's own link fails.
+            _fail_local_links(patch, crash, "data/catalog/c1/00000001.json")
+        with pytest.raises(RuntimeError):
+            call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
 
     # A change is noted only after its commit, so nothing is noted for this write.
     assert advance(owner, app, start)["changed"] == []
@@ -439,12 +437,10 @@ def test_a_damaged_change_entry_does_not_fail_a_committed_write(
 ) -> None:
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
-    files = spaces.root / "spaces" / app["id"] / "files"
     entry = ChangeLog(spaces.store.space_files(app["id"]), "data")._path(
         ChangeLog.current_bucket(), 1
     )
-    (files / entry).parent.mkdir(parents=True)
-    (files / entry).write_bytes(b"not json")
+    spaces.write_bytes(f"spaces/{app['id']}/files/{entry}", b"not json")
 
     created = call(
         owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1"
@@ -454,27 +450,73 @@ def test_a_damaged_change_entry_does_not_fail_a_committed_write(
     assert call(owner, app, "get", "catalog", id="c1") is not None
 
 
+def _fail_local_links(monkeypatch: pytest.MonkeyPatch, failure: Exception, marker: str) -> None:
+    """Fail the local store's commits — its file links — into paths holding
+    *marker*; every other link goes through."""
+    import omnigent.stores.space_store.local as local_module
+
+    real_link = local_module.os.link
+
+    def link(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if marker in str(target):
+            raise failure
+        return real_link(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(local_module.os, "link", link)
+
+
+def _fail_uploads(
+    monkeypatch: pytest.MonkeyPatch, spaces: Fixture, failure: Exception, marker: str
+) -> None:
+    """Fail the volume SDK's uploads whose path contains *marker*, so the
+    fault lands inside the store's own write rather than above it."""
+    assert spaces.layout.fake is not None
+    real_upload = spaces.layout.fake.upload
+
+    def failing_upload(file_path: str, contents: object, *, overwrite: bool = False) -> None:
+        if marker in file_path:
+            raise failure
+        real_upload(file_path, contents, overwrite=overwrite)
+
+    monkeypatch.setattr(spaces.layout.fake, "upload", failing_upload)
+
+
+@ON_EACH_STORE
 @pytest.mark.parametrize(
     "failure",
     [Conflict("slot taken by another writer", reason="concurrent_write"), OSError("disk full")],
     ids=["slots-taken", "io-error"],
 )
 def test_a_note_that_loses_every_slot_after_the_commit_does_not_fail_the_write(
-    spaces: Fixture, failure: Exception
+    spaces: Fixture, failure: Exception, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
     start = changes(owner, app)["cursor"]
 
-    def fail_change_writes(path: str) -> None:
-        if "/.changes/" in path:
-            raise failure
+    with monkeypatch.context() as patch:
+        if spaces.layout.fake is not None:
+            # The fault lands at the SDK: every change-note upload fails, after
+            # the record's own upload committed. A slot collision arrives as the
+            # SDK's own error, so the store's collision translation runs; an I/O
+            # failure is an SDK server error, which the store passes through.
+            from databricks.sdk.errors import AlreadyExists, InternalError
 
-    spaces.store.before_create = fail_change_writes
-    try:
+            if isinstance(failure, Conflict):
+                sdk_failure: Exception = AlreadyExists("slot taken by another writer")
+            else:
+                sdk_failure = InternalError("the files service failed")
+            _fail_uploads(patch, spaces, sdk_failure, "/.changes/")
+        else:
+            # The fault lands at the filesystem: every change-note link fails, a
+            # slot collision as the link's own FileExistsError.
+            local_failure = (
+                FileExistsError("slot taken by another writer")
+                if isinstance(failure, Conflict)
+                else failure
+            )
+            _fail_local_links(patch, local_failure, "/.changes/")
         call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
-    finally:
-        spaces.store.before_create = None
 
     # The write committed; its change is not noted, so the periodic re-read is what delivers it.
     assert call(owner, app, "get", "catalog", id="c1") is not None
@@ -491,3 +533,39 @@ def test_tracking_is_opt_in_so_other_roots_keep_no_change_log(tmp_path) -> None:
 
     with pytest.raises(NotFound):
         files.list_paths("state/.changes")
+
+
+def test_an_index_retirement_deletes_a_fixed_window_by_number(spaces: Fixture) -> None:
+    """The rebuild's own retirement, driven directly through the real guard
+    and store: the committed generation survives, exactly the four before it
+    go by number — older leftovers stay until the space's own deletion — and
+    nothing lists the index root."""
+    from omnigent.spaces.constraints import ConstraintGuard
+
+    app = spaces.service(1).create("Rules")
+    files = spaces.store.space_files(app["id"])
+    data = ImmutableDocumentStore(files, "data")
+    guard = ConstraintGuard(files, "data/_guard", data, rules=[], actor=person(1))
+    root = guard._index_root()
+    for number in range(7):
+        files.mkdirs(f"{root}/g{number}")
+        files.create_json(f"{root}/g{number}/entry.json", {"n": number})
+
+    listed: list[str] = []
+    spaces.store.after_list = lambda path, entries: listed.append(path)
+    try:
+        guard._retire_index_generations(6)
+    finally:
+        spaces.store.after_list = None
+
+    # The committed generation survives.
+    assert files.read_json(f"{root}/g6/entry.json") == {"n": 6}
+    # The window is exactly the four before it, each addressed by number.
+    for number in range(2, 6):
+        with pytest.raises(NotFound):
+            files.read_json(f"{root}/g{number}/entry.json")
+    # Older leftovers remain unread, not removed.
+    assert files.read_json(f"{root}/g0/entry.json") == {"n": 0}
+    assert files.read_json(f"{root}/g1/entry.json") == {"n": 1}
+    # No retirement lists the index root or anything under it.
+    assert not [path for path in listed if path.startswith(root)], listed

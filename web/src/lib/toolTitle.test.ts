@@ -134,6 +134,16 @@ describe("formatToolTitle", () => {
     });
   });
 
+  it("formats sys_reminder_set with its title", () => {
+    expect(
+      formatToolTitle("sys_reminder_set", {
+        message: "x",
+        title: "Check CI on PR #123",
+        delay_seconds: 2700,
+      }),
+    ).toEqual({ verb: "Set reminder 'Check CI on PR #123':", body: "in 2700s" });
+  });
+
   it("formats terminal tools with `<terminal>:<session>` identity", () => {
     const args = { terminal: "tmux", session: "dev" };
     expect(formatToolTitle("sys_terminal_launch", args)).toEqual({
@@ -333,6 +343,15 @@ describe("formatToolRunLabel", () => {
     );
     expect(formatToolRunLabel([call("Grep")])).toBe("Ran 1 search");
     expect(formatToolRunLabel([call("Grep"), call("Glob")])).toBe("Ran 2 searches");
+  });
+
+  it("names the active work before the first result arrives", () => {
+    expect(formatToolRunLabel([call("shell"), call("Bash")], "running")).toBe("Running 2 commands");
+    expect(formatToolRunLabel([call("Bash"), call("Read")], "running")).toBe(
+      "Running 1 command, reading 1 file",
+    );
+    expect(formatToolRunLabel([call("mcp__tracker__get_issue")], "running")).toBe("Get issue");
+    expect(formatToolRunLabel([call("")], "running")).toBe("Working");
   });
 
   it("recategorizes ls / cat shell commands like the native TUIs", () => {

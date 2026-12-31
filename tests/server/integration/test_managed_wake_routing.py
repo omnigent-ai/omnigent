@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
@@ -29,7 +30,9 @@ from omnigent.server.routes._sessions.common import (
     _COMPACT_TYPE,
 )
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle
 from tests.server.integration.test_sessions_subagent_context import (
     two_replica_stack as two_replica_stack,
@@ -104,8 +107,10 @@ def managed_wake(
             registered_with_managed_token=True,
         )
 
-    async def fake_launch(*_args: object, **_kwargs: object) -> object:
+    async def fake_launch(*_args: object, **kwargs: object) -> object:
         events.append("launch")
+        if "original_launch" in kwargs:
+            events.append("original_launch")
         return sessions_module._HostLaunchAttempt(runner_id="runner_woken")
 
     async def fake_wait(*_args: object, **_kwargs: object) -> object:
@@ -211,22 +216,29 @@ async def test_unkeyed_host_keyed_request_gets_plain_wrong_replica(
 
 
 @pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
-@pytest.mark.parametrize("entry_point", ["message", "compact", "terminal"])
+@pytest.mark.parametrize("entry_point", ["message", "compact", "terminal", "filed-message"])
 async def test_matching_key_wakes_and_launches_runner_before_ready(
-    two_replica_stack: Any, managed_wake: Any, entry_point: str
+    two_replica_stack: Any, managed_wake: Any, db_uri: str, entry_point: str
 ) -> None:
     arrange, events = managed_wake
     session_id = await arrange(keyed=True, wrapper=entry_point == "compact")
-    method, path, body = _route(entry_point, session_id)
+    if entry_point.startswith("filed-"):
+        project = SqlAlchemyProjectStore(db_uri).create(uuid4().hex, "Wake", OWNER)
+        assert two_replica_stack.conv_store.set_conversation_project(session_id, project.id)
+    method, path, body = _route(entry_point.removeprefix("filed-"), session_id)
 
-    response = await two_replica_stack.tunnel_client.request(
-        method, path, headers=_headers(HOST_ID), json=body
-    )
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        response = await two_replica_stack.tunnel_client.request(
+            method, path, headers=_headers(HOST_ID), json=body
+        )
 
     assert not _wrong_replica(response), response.text
     assert "resume" in events and "launch" in events and "ready" in events, events
     assert events.index("resume") < events.index("launch") < events.index("ready"), events
     assert "slice_key_enabled=True" in events, events
+    # With Factory off, the wake neither reads the session's project nor passes it on.
+    assert not any("FROM projects" in statement for statement in statements)
+    assert "original_launch" not in events, events
 
 
 @pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
@@ -558,3 +570,50 @@ async def test_server_internal_wake_is_not_guarded(
     # No request means no routing key to check, so the wake runs here as before.
     assert "resume" in events, events
     assert "slice_key_enabled=True" in events, events
+
+
+@pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
+@pytest.mark.parametrize("fails_during_hint", [False, True])
+async def test_message_that_outwaits_a_wake_is_refused_without_being_recorded(
+    two_replica_stack: Any,
+    managed_wake: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    fails_during_hint: bool,
+) -> None:
+    """The routed wake preserves a failure that arrives while provider advice is being read."""
+    arrange, _events = managed_wake
+    session_id = await arrange(keyed=True)
+    monkeypatch.setattr(managed_hosts, "MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.2)
+    resume_finishes = asyncio.Event()
+    tracker = two_replica_stack.tunnel_replica.state.managed_launches
+    loop = asyncio.get_running_loop()
+
+    async def fail_launch() -> None:
+        tracker.fail(session_id, "resume failed")
+
+    def provider_hint() -> str:
+        if fails_during_hint:
+            asyncio.run_coroutine_threadsafe(fail_launch(), loop).result(timeout=5)
+        return "Check the sandbox's network."
+
+    async def resume(*_args: object, **_kwargs: object) -> None:
+        tracker.get(session_id).host_online_failure_hint = provider_hint
+        await resume_finishes.wait()
+
+    monkeypatch.setattr(managed_hosts, "resume_managed_host", resume)
+    headers = {**_headers(HOST_ID), "x-omnigent-hold-when-host-offline": "on"}
+    try:
+        response = await two_replica_stack.tunnel_client.post(
+            f"/v1/sessions/{session_id}/events", headers=headers, json=MESSAGE
+        )
+    finally:
+        await sessions_module.cancel_managed_launch_tasks()
+
+    assert response.status_code == 503, response.text
+    error = response.json()["error"]
+    assert error["code"] == ("runner_unavailable" if fails_during_hint else "sandbox_starting")
+    assert ("resume failed" if fails_during_hint else "Check the sandbox's network.") in error[
+        "message"
+    ]
+    assert two_replica_stack.conv_store.list_items(session_id, type="message").data == []
+    assert two_replica_stack.conv_store.list_pending_inputs(session_id) == []

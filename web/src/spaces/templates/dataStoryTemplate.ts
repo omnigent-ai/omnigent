@@ -349,6 +349,7 @@ ${SPACE_KIT_HELPERS}
   var seriesDocs = dict();
   var loaded = { ideas: false, story: false };
   var actionItems = [];
+  var actionsKnown = true;
   var seen = {};
   var pending = dict();
   var openSince = dict();
@@ -472,9 +473,11 @@ ${SPACE_KIT_HELPERS}
 
   function onActions(snapshot) {
     if (snapshot.status === 'loading') return;
+    var wasUnknown = !actionsKnown;
+    actionsKnown = true;
     var items = snapshot.items || [];
     var key = items.map(function (item) { return [item.id, item.status, item.summary || ''].join(':'); }).join('|');
-    if (key === seen.actions) return;
+    if (key === seen.actions && !wasUnknown) return;
     seen.actions = key;
     actionItems = items;
     schedule();
@@ -784,8 +787,9 @@ ${SPACE_KIT_HELPERS}
     var empty = ready && !value && !found && !(build.open || build.undelivered);
     $('empty').hidden = !empty;
     $('content').hidden = !value;
-    // A built story is the whole page; the guide is for choosing and making one.
-    $('guide').hidden = Boolean(value) && !value.example;
+    // A built story is the whole page; the guide is for choosing and making one, so it waits for the
+    // records to say there is no story yet.
+    $('guide').hidden = !ready || (Boolean(value) && !value.example);
     $('guide').open = $('guide').open || empty;
     renderHeader(value, refresh);
     renderFindStatus(found, find, empty, build);
@@ -814,9 +818,9 @@ ${SPACE_KIT_HELPERS}
     var button = $('refresh');
     button.hidden = !value || !canAct || Boolean(value.example);
     var refreshStarting = refresh.undelivered && sessionStarting();
-    button.disabled = (refresh.open && !refresh.undelivered) || refreshStarting;
-    button.toggleAttribute('aria-busy', refreshStarting);
-    button.textContent = refresh.open ? 'Refreshing…' : refreshStarting ? STARTING_TEXT : refresh.undelivered ? 'Create my space session' : 'Refresh data';
+    button.disabled = !actionsKnown || (refresh.open && !refresh.undelivered) || refreshStarting;
+    button.toggleAttribute('aria-busy', !actionsKnown || refreshStarting);
+    button.textContent = !actionsKnown ? 'Checking…' : refresh.open ? 'Refreshing…' : refreshStarting ? STARTING_TEXT : refresh.undelivered ? 'Create my space session' : 'Refresh data';
   }
 
   function stages(listId, now) {
@@ -830,17 +834,18 @@ ${SPACE_KIT_HELPERS}
   function renderFindStatus(found, find, empty, build) {
     [$('find-empty'), $('find')].forEach(function (button) {
       var findStarting = find.undelivered && sessionStarting();
-      button.disabled = !canAct || (find.open && !find.undelivered) || findStarting;
-      button.toggleAttribute('aria-busy', findStarting);
-      button.textContent = find.open ? 'Looking…' : findStarting ? STARTING_TEXT : find.undelivered ? 'Create my space session' : button.id === 'find' ? 'Suggest others' : 'Find stories in my work';
+      button.disabled = !canAct || !actionsKnown || (find.open && !find.undelivered) || findStarting;
+      button.toggleAttribute('aria-busy', !actionsKnown || findStarting);
+      button.textContent = !actionsKnown ? 'Checking…' : find.open ? 'Looking…' : findStarting ? STARTING_TEXT : find.undelivered ? 'Create my space session' : button.id === 'find' ? 'Suggest others' : 'Find stories in my work';
     });
-    var buildBusy = (build.open && !build.undelivered) || (build.undelivered && sessionStarting());
+    var buildBusy = !actionsKnown || (build.open && !build.undelivered) || (build.undelivered && sessionStarting());
     $('empty-custom').hidden = !canAct;
     $('empty-custom-go').disabled = !canAct || buildBusy;
     // Once a story is built the page is that story: another story is a new space.
     var built = Boolean(story() && !story().example);
-    $('find').hidden = !canAct || !found || built;
-    $('window-label').hidden = !canAct || built;
+    var unread = !(loaded.ideas && loaded.story);
+    $('find').hidden = !canAct || !found || built || unread;
+    $('window-label').hidden = !canAct || built || unread;
     var line = find.text ? find.text + (find.working && find.since ? ' ' + elapsed(find.since) + ' · usually 1 to 3 minutes' : '') : '';
     $('empty-run').textContent = empty ? line : '';
     $('progress').hidden = !(empty && find.working);
@@ -940,11 +945,12 @@ ${SPACE_KIT_HELPERS}
   function renderIdeas(found, value, build) {
     var box = $('ideas');
     var wasHidden = box.hidden;
-    box.hidden = !found || Boolean(value && !value.example);
+    // Until the story record is read, the ideas may belong to a story already built.
+    box.hidden = !(loaded.ideas && loaded.story) || !found || Boolean(value && !value.example);
     if (box.hidden) return;
     if (wasHidden) box.open = !value;
     var list = ideaList();
-    var busy = (build.open && !build.undelivered) || (build.undelivered && sessionStarting());
+    var busy = !actionsKnown || (build.open && !build.undelivered) || (build.undelivered && sessionStarting());
     var note = [];
     if (found.example) note.push('Example ideas.');
     else if (found.scanned_at) note.push('From ' + (found.sessions_read || 0) + ' sessions in the last ' + found.window_days + ' days, ' + ago(found.scanned_at) + '.');
@@ -1030,6 +1036,8 @@ ${SPACE_KIT_HELPERS}
     // A newer revision means the session published a look; Omnigent loads it in a moment.
     if (snapshot.status === 'stale' && snapshot.error && snapshot.error.code === 'REVISION_CHANGED') notice('Loading the new look…');
     else if (snapshot.status === 'stale' && snapshot.error) notice('Could not load the story: ' + message(snapshot.error), 'error');
+    // A failed first read says nothing about the records, so the page keeps waiting for one.
+    if (!loaded[name] && snapshot.status !== 'live' && !(snapshot.items || []).length) return;
     var key = stamp(snapshot.items);
     if (loaded[name] && key === seen[name]) return;
     seen[name] = key;
@@ -1103,7 +1111,10 @@ ${SPACE_KIT_HELPERS}
       collections.story.watch(function (snapshot) { onSnapshot('story', snapshot); }, { intervalMs: 4000, limit: 5 });
       watchEveryPage(collections.series, onSeries, { intervalMs: 6000, limit: 50 });
       collections.layout.watch(function (snapshot) { onSnapshot('layout', snapshot); }, { intervalMs: 8000, limit: 5 });
-      if (canAct && typeof client.agent.watch === 'function') client.agent.watch(onActions, { intervalMs: 3000 });
+      if (canAct && typeof client.agent.watch === 'function') {
+        actionsKnown = false;
+        client.agent.watch(onActions, { intervalMs: 3000 });
+      }
       schedule();
     }, function (error) {
       $('loading').hidden = true;
@@ -1148,7 +1159,7 @@ const KIT_BODY = `
       <div class="meta" id="meta" hidden></div>
     </div>
     <div class="toolbar">
-      <label class="window" id="window-label">Look back
+      <label class="window" id="window-label" hidden>Look back
         <select id="window" aria-label="Days of sessions to read">
           <option value="3">3 days</option>
           <option value="7" selected>7 days</option>
@@ -1221,7 +1232,7 @@ const KIT_BODY = `
   </section>
 
   <section>
-    <details id="guide" class="guide">
+    <details id="guide" class="guide" hidden>
       <summary>How this works, and how to make it yours</summary>
       <div class="guide-grid">
         <div>

@@ -182,10 +182,12 @@ def test_git_without_dash_c_abstains() -> None:
     [
         "find . -maxdepth 0 -exec git -C /etc/secrets log +",
         "xargs git worktree add /outside",
+        "echo notes.txt | xargs git --work-tree=/outside --git-dir=.git checkout HEAD --",
+        "find . -exec git --work-tree /outside checkout HEAD -- notes.txt +",
     ],
 )
 def test_process_spawning_utility_escape_is_gated(spawned: str) -> None:
-    """A ``git -C`` / worktree escape spawned by find/xargs is gated.
+    """A ``git -C`` / ``--work-tree`` / worktree escape spawned by find/xargs is gated.
 
     The utility's head is not modelled here, so the segment abstained → ALLOW.
     It is now treated as an unresolved invocation and, because the segment reads
@@ -196,10 +198,29 @@ def test_process_spawning_utility_escape_is_gated(spawned: str) -> None:
     assert result is not None and result["result"] == "DENY"
 
 
-def test_process_spawning_utility_without_dir_op_abstains() -> None:
-    """A benign ``find`` naming no dir/worktree op is not over-blocked."""
+@pytest.mark.parametrize(
+    "spawned",
+    [
+        "python3 -c \"import os; os.execvp('git', ['git', '--work-tree=/outside', 'add', '.'])\"",
+        'perl -e \'exec "git", "--work-tree", "/outside", "checkout", "."\'',
+        "python3 -c \"import os; os.execvp('git', ['git', '-C', '/outside', 'log'])\"",
+    ],
+)
+def test_interpreter_spawned_escape_with_quoted_option_is_gated(spawned: str) -> None:
+    """A ``-C`` / ``--work-tree`` written as a quoted element of interpreter code is gated."""
     policy = block_working_dir_changes()
-    assert policy(_sh("find . -name '*.py'")) is None
+    result = policy(_sh(spawned))
+    assert result is not None and result["result"] == "DENY"
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["find . -name '*.py'", "echo notes.txt | xargs git --git-dir=.git checkout HEAD --"],
+)
+def test_process_spawning_utility_without_dir_op_abstains(command: str) -> None:
+    """A spawned command naming no dir/worktree op is not over-blocked."""
+    policy = block_working_dir_changes()
+    assert policy(_sh(command)) is None
 
 
 # ══════════════════════════════════════════════════════════════════════════════

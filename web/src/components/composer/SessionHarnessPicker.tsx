@@ -241,12 +241,13 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   const changeModel = async (modelId: string | null, nextEffort?: string) => {
     const store = useChatStore.getState();
     const sourceSessionId = currentConversationId();
-    await store.setModel(modelId, {
+    const landed = await store.setModel(modelId, {
       expectConfirmation:
         (modelPickerKind === "claude" || modelPickerKind === "codex") && !modelsFromLaunchPreview,
       ...(sessionId === undefined ? {} : { sessionId }),
     });
-    if (currentConversationId() !== sourceSessionId) return;
+    // A newer pick replaced this one, so the effort and routing steps below are its call.
+    if (!landed || currentConversationId() !== sourceSessionId) return;
     if (
       selectedEffort !== null &&
       (isFusionModelUid(modelId) ||
@@ -346,6 +347,7 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   ): ComposerConfigSection => ({
     testId: "composer-agent-efforts",
     header: modelPickerKind === "pi" ? "Thinking level" : "Effort",
+    unselectedLabel: routed ? SMART_ROUTING_LABEL : undefined,
     choices: levels.map((effort) => ({
       key: effort,
       label: formatStatusEffortLabel(effort) ?? effort,
@@ -472,7 +474,7 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   };
   const { preview, dismissPreview } = useComposerConfigCycleHotkeys(
     cycleModelSection?.choices,
-    cycleEffortSection?.choices.filter(({ key }) => key !== "__fast__"),
+    cycleEffortSection?.choices,
     // The window-wide hotkeys belong to the main composer's picker.
     sessionId === undefined && !disabled && !busy && pendingModelChange === null,
     busy || pendingModelChange !== null,

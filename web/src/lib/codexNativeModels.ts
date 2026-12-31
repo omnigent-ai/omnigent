@@ -32,8 +32,9 @@ function comparableModelId(model: string | null | undefined): string {
 /**
  * Find a native picker option by its UI alias or provider-facing model id.
  *
- * Falls back to comparing folded spellings so a session bound to a catalog id
- * still resolves to the Codex row naming the same model.
+ * Exact matches win, followed by prefix/dot aliases. Finally, a unique
+ * three-part namesake across the system.ai boundary matches, mirroring the
+ * runner's ``qualified_codex_namesake``; ambiguous namesakes do not match.
  *
  * @param options - Native model options from the session snapshot.
  * @param model - Candidate model id, e.g. ``"gpt-5.5"``.
@@ -48,13 +49,36 @@ export function findNativeModelOption(
   const exact = options.find((option) => option.id === raw || option.model === raw);
   if (exact !== undefined) return exact;
   const target = comparableModelId(raw);
-  return (
-    options.find(
-      (option) =>
-        (option.id != null && comparableModelId(option.id) === target) ||
-        (option.model != null && comparableModelId(option.model) === target),
-    ) ?? null
-  );
+  const folded = target
+    ? options.find(
+        (option) =>
+          (option.id != null && comparableModelId(option.id) === target) ||
+          (option.model != null && comparableModelId(option.model) === target),
+      )
+    : undefined;
+  if (folded !== undefined) return folded;
+
+  const pickParts = raw.split(".");
+  if (pickParts.length !== 3 || pickParts.some((part) => !part.trim())) return null;
+  const pickIsSystem = raw.startsWith("system.ai.");
+  let namesake: NativeModelOption | null = null;
+  for (const option of options) {
+    const matches = [option.id, option.model].some((value) => {
+      if (typeof value !== "string") return false;
+      const parts = value.split(".");
+      return (
+        parts.length === 3 &&
+        parts.every((part) => part.trim()) &&
+        parts[2] === pickParts[2] &&
+        value.startsWith("system.ai.") !== pickIsSystem
+      );
+    });
+    if (matches) {
+      if (namesake !== null) return null;
+      namesake = option;
+    }
+  }
+  return namesake;
 }
 
 /**

@@ -181,12 +181,7 @@ def finish(
         )
     if turn is not None:
         check_turn_completes(report, driver, turn)
-    next_turn = eventually_round_trip(driver)
-    report.check(
-        "next_turn_round_trips",
-        next_turn is not None,
-        "" if next_turn else "a new message after recovery got no reply",
-    )
+    eventually_round_trip(driver, report)
     check_settled_idle(
         report, lab, driver.session_id, gap=(racy_gaps or {}).get("status_settles_idle")
     )
@@ -262,12 +257,20 @@ def eventually(predicate: Callable[[], object | None], *, timeout: float) -> obj
         return None
 
 
-def eventually_round_trip(driver: SessionDriver) -> Turn | None:
-    """Run a fresh turn; ``None`` when it does not complete in time."""
+def eventually_round_trip(driver: SessionDriver, report: ScenarioReport) -> None:
+    """Wait for the host and runner, then check that a fresh turn completes."""
+
+    def _online() -> bool | None:
+        snapshot = driver.lab.snapshot(driver.session_id)
+        return True if snapshot.get("host_online") and snapshot.get("runner_online") else None
+
     try:
-        return driver.round_trip(timeout=RECOVERY_S)
-    except (AssertionError, TimeoutError):
-        return None
+        wait_for(_online, timeout=SETTLE_S, what="the host and runner to reconnect")
+        driver.round_trip(timeout=RECOVERY_S)
+    except (AssertionError, TimeoutError) as exc:
+        report.check("next_turn_round_trips", False, str(exc))
+    else:
+        report.check("next_turn_round_trips", True)
 
 
 @contextlib.contextmanager

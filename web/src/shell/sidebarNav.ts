@@ -2,7 +2,8 @@ import { arrayMove } from "@dnd-kit/sortable";
 import type { Conversation, SessionSortBy } from "@/hooks/useConversations";
 import { nativeCodingAgentForWrapper, WRAPPER_LABEL_KEY } from "@/lib/nativeCodingAgents";
 import { getOptimisticTitle } from "@/lib/optimisticTitles";
-import { PROJECT_LABEL_KEY, PINNED_LABEL_KEY } from "@/lib/sessionListCache";
+import { isOwnerLevel } from "@/lib/permissionsApi";
+import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
 import {
   DEFAULT_AUTOMATION_PROJECT,
   SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -112,6 +113,10 @@ export const COLLAPSED_SESSION_FAMILIES_STORAGE_KEY = "omnigent:collapsed-sessio
 // A family deleted while collapsed never leaves the list, so keep only the newest ids.
 export const MAX_STORED_COLLAPSED_SESSION_FAMILIES = 500;
 
+// Ids of automation families the user has expanded. Automation families default to
+// collapsed, so their runs don't fill the sidebar; this is the inverse of the collapsed set.
+export const EXPANDED_AUTOMATION_FAMILIES_STORAGE_KEY = "omnigent:expanded-automation-families";
+
 // Snapshot of the active chat's updated_at at the moment the user
 // entered it. Used as the sort key for the active row so subsequent
 // updated_at bumps (the user sending a message) don't move it.
@@ -173,26 +178,19 @@ export function getConversationAgentType(conversation: Conversation): string {
 }
 
 /**
- * Whether the viewer owns a session. A row with no ``owner`` (single-user mode,
- * or a store with no permission grants wired) reads as owned. ``viewerId`` is
- * ``null`` until identity resolves and is then treated as "not the owner" for
- * shared rows, so they never flash into the viewer's own lists.
+ * Whether the viewer owns a session. Prefer an explicit owner; otherwise use the
+ * permission level, with null preserving single-user ownership.
  */
 export function isOwnedByViewer(
-  conversation: Pick<Conversation, "owner">,
+  conversation: Pick<Conversation, "owner"> & Partial<Pick<Conversation, "permission_level">>,
   viewerId: string | null,
 ): boolean {
   const owner = conversation.owner ?? null;
-  if (owner === null) return true;
-  return owner === viewerId;
+  if (owner !== null) return owner === viewerId;
+  return isOwnerLevel(conversation.permission_level ?? null);
 }
 
-/**
- * Dual-read project membership shared by the sidebar folders and the Canvas
- * tabs: the session carries the first-class ``project_id`` OR the legacy
- * ``omni_project`` label of this name, and — filing being owner-only — the
- * viewer owns it.
- */
+/** Project folders and Canvas tabs contain only viewer-owned members. */
 export function sessionBelongsToProject(
   conversation: Pick<Conversation, "owner" | "project_id"> & {
     labels?: Record<string, string> | null;
@@ -202,8 +200,8 @@ export function sessionBelongsToProject(
 ): boolean {
   return (
     isOwnedByViewer(conversation, viewerId) &&
-    ((project.id !== null && conversation.project_id === project.id) ||
-      conversation.labels?.[PROJECT_LABEL_KEY] === project.name)
+    project.id !== null &&
+    conversation.project_id === project.id
   );
 }
 
@@ -236,7 +234,8 @@ export function sessionInSidebarFolder(
   includeSharedRuns: boolean,
 ): boolean {
   return (
-    sessionBelongsToProject(conversation, project, viewerId) ||
+    (project.id !== null &&
+      sessionBelongsToProject(conversation, { ...project, id: project.id }, viewerId)) ||
     (includeSharedRuns &&
       project.name === DEFAULT_AUTOMATION_PROJECT &&
       isSharedAutomationRun(conversation, viewerId))

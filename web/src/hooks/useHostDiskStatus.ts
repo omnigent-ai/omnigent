@@ -1,8 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useReducer } from "react";
-import { authenticatedFetch } from "@/lib/identity";
-import { apiErrorFromResponse } from "@/lib/sessionsApi";
-import type { Host } from "./useHosts";
+import { fetchHostDetail, type Host } from "./useHosts";
 
 const REPORT_LIFETIME_MS = 10 * 60_000;
 
@@ -17,12 +15,8 @@ export function useHostDiskStatus(
     // Older servers omit disk_status from their host list and have no report to read.
     enabled: supported && Boolean(hostId),
     queryFn: async ({ signal }) => {
-      const response = await authenticatedFetch(`/v1/hosts/${encodeURIComponent(hostId!)}`, {
-        signal,
-      });
-      if (!response.ok) throw await apiErrorFromResponse(response);
       // Shared host-readiness updates expect arrays in every hosts cache entry.
-      const host = (await response.json()) as Host;
+      const host = await fetchHostDetail(hostId!, signal);
       return [{ ...host, diskStatusReceivedAt: Date.now() }];
     },
     staleTime: 0,

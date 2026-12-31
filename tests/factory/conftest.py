@@ -17,6 +17,7 @@ from omnigent.factory.beta.kinds import (
     key_format,
 )
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+from tests._helpers.factory_key import sealed_settings_open_audit  # noqa: F401
 from tests.factory._beta_helpers import FakeClock
 
 #: Test kinds' keys: short readable tokens, so the tests read plainly.

@@ -15,14 +15,22 @@ resume the original's current transcript instead of the snapshot.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import Any
 
-from omnigent.entities import NON_CONTENT_ITEM_TYPES, Agent, Conversation, ScheduledTask
+from omnigent.entities import NON_CONTENT_ITEM_TYPES, Conversation, ScheduledTask
+from omnigent.factory.managed_tasks import WatcherTarget, watcher_target
+from omnigent.factory.slack_trigger import (
+    MANAGER_FORWARD_NOTE,
+    MANAGER_SENDER_FACTS_NOTE,
+    TEAM_SLACK_READ_NOTE,
+)
 from omnigent.stores.conversation_store import (
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
+    ProjectFence,
 )
 
 # Sent when an automation that starts from a session has no instructions of its own.
@@ -50,17 +58,51 @@ class SourceCopyIncompleteError(RuntimeError):
         self.copy = copy
 
 
+# The replaced-manager checkpoint a manager run's prompt names; set per run by the fire path.
+MANAGER_CHECKPOINT: ContextVar[str | None] = ContextVar("manager_checkpoint", default=None)
+# The (target, task id) whose checkpoint this run named; cleared once its prompt is accepted.
+MANAGER_CHECKPOINT_CLAIM: ContextVar[tuple[WatcherTarget, str] | None] = ContextVar(
+    "manager_checkpoint_claim", default=None
+)
+# A replaced sandbox manager's saved record, already fenced; set per run by the fire path.
+MANAGER_RECOVERY: ContextVar[str | None] = ContextVar("manager_recovery", default=None)
+
+
 def run_prompt_text(task: ScheduledTask) -> str:
     """The message a run sends, before the unattended-run note.
 
     :param task: The task being fired.
     :returns: The task's prompt. A task with a source session sends its
         instructions as typed, e.g. ``"Do it"``, or :data:`SOURCE_RUN_OPENER`
-        when it has none.
+        when it has none. A Factory Slack manager's run also carries the sender
+        facts and forwards notes, which its saved prompt doesn't hold. A team
+        project's manager gets the bot read tool's note in place of sender facts.
     """
-    if task.source_session_id is None:
-        return task.prompt
-    return task.prompt.strip() or SOURCE_RUN_OPENER
+    text = task.prompt
+    if task.source_session_id is not None:
+        text = task.prompt.strip() or SOURCE_RUN_OPENER
+    target = watcher_target(task.prompt)
+    if target is None:
+        return text
+    checkpoint = MANAGER_CHECKPOINT.get()
+    if checkpoint is not None:
+        text = f"{text.rstrip()}\n\n{_checkpoint_note(checkpoint)}"
+    recovery = MANAGER_RECOVERY.get()
+    if recovery is not None:
+        text = f"{text.rstrip()}\n\n{recovery}"
+    if target.kind != "slack_binding":
+        return text
+    sender = MANAGER_SENDER_FACTS_NOTE if task.owner_team is None else TEAM_SLACK_READ_NOTE
+    return f"{text.rstrip()}\n\n{sender}\n\n{MANAGER_FORWARD_NOTE}"
+
+
+def _checkpoint_note(checkpoint: str) -> str:
+    return (
+        "<omnigent-slack-checkpoint>\n"
+        f"The manager this one replaces checked Slack through CHECKED_THROUGH: {checkpoint}. "
+        "Do not forward messages at or before it, unless your own record is later.\n"
+        "</omnigent-slack-checkpoint>"
+    )
 
 
 def source_copy_title(source_title: str | None, name: str) -> str:
@@ -68,27 +110,24 @@ def source_copy_title(source_title: str | None, name: str) -> str:
     return source_title or name
 
 
-def carries_native_history(agent: Agent) -> bool:
-    """Whether a copy bound to *agent* needs the native carry-history marker.
+def carries_native_history(harness: str | None) -> bool:
+    """Whether the selected harness needs the native carry-history marker.
 
-    Blocking: loads the agent's bundle, so call it off the event loop.
-
-    :param agent: The agent the copy runs.
     :returns: ``True`` for native harnesses that rebuild or replay a copied
         history, ``False`` for SDK agents, which replay the Omnigent
         transcript themselves.
     :raises SourceHistoryUnsupportedError: For a native harness that cannot
         carry a copied history at all.
     """
-    from omnigent.server.routes._sessions.helpers import (
-        _agent_carries_cursor_fork_history,
-        _agent_carries_native_fork_history,
-        _agent_is_native,
+    from omnigent.harness_aliases import is_native_harness
+    from omnigent.server.routes._sessions.common import (
+        _CURSOR_FORK_HISTORY_HARNESSES,
+        _FORK_HISTORY_NATIVE_HARNESSES,
     )
 
-    if _agent_carries_native_fork_history(agent) or _agent_carries_cursor_fork_history(agent):
+    if harness in _FORK_HISTORY_NATIVE_HARNESSES or harness in _CURSOR_FORK_HISTORY_HARNESSES:
         return True
-    if _agent_is_native(agent):
+    if is_native_harness(harness):
         raise SourceHistoryUnsupportedError(
             "This agent can't start a session from a copy of another session's history"
         )
@@ -154,6 +193,7 @@ def copy_session(
     copy_journal: bool = True,
     terminal_launch_args: list[str] | None = None,
     override_terminal_launch_args: bool = False,
+    fence_project: ProjectFence = False,
 ) -> Conversation:
     """Copy a session's history, files and settings into a new top-level session.
 
@@ -190,7 +230,12 @@ def copy_session(
     :raises SourceCopyIncompleteError: When a file row could not be created.
     """
     from omnigent.db.utils import generate_file_id
+    from omnigent.server.routes._sessions.common import (  # noqa: FlagLocalImports
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+    )
+    from omnigent.stores.conversation_store import ProjectFenceOptions
 
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     file_id_map: dict[str, str] = {}
     source_files: list[Any] = []
     if file_store is not None and artifact_store is not None:
@@ -214,12 +259,17 @@ def copy_session(
         copy_journal=copy_journal,
         override_terminal_launch_args=terminal_launch_args,
         override_terminal_launch_args_set=override_terminal_launch_args,
-        dropped_label_keys=_NEVER_COPIED_LABEL_KEYS | dropped_label_keys,
+        dropped_label_keys=(
+            _NEVER_COPIED_LABEL_KEYS
+            | dropped_label_keys
+            | {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY}
+        ),
         extra_labels=labels,
         carry_history_into_native=carry_history_into_native,
         resume_source_native_session=False,
         up_to_response_id=up_to_response_id,
         project_id=project_id,
+        **fence_options,
         file_id_map=file_id_map,
         created_by=created_by,
     )
@@ -276,6 +326,7 @@ def run_copy_dropped_label_keys(
     from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
     from omnigent.mcp_selection import MCP_SELECTION_PREFIX
     from omnigent.server.routes._sessions.common import (
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
         _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
         _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
     )
@@ -283,6 +334,7 @@ def run_copy_dropped_label_keys(
     dropped = {
         FORK_SOURCE_LABEL_KEY,
         # A run launches with the task's permission mode; its runtime reports the mode.
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
         _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
         _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
         UI_MODE_LABEL_KEY,

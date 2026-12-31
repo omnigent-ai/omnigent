@@ -13,8 +13,10 @@ import textwrap
 import threading
 import time
 import weakref
+from collections.abc import Iterator
 from pathlib import Path
 
+import httpx
 import pytest
 
 from omnigent import process_logging
@@ -22,6 +24,7 @@ from omnigent._platform import IS_POSIX
 from omnigent.debug_logging import record_to_row
 from omnigent.process_logging import (
     DATA_DIR_ENV_VAR,
+    HTTP_CLIENT_LOGGER_NAMES,
     LOG_FORCE_COLOR_ENV_VAR,
     LOG_TO_STDERR_ENV_VAR,
     LOG_TTY_FD_ENV_VAR,
@@ -41,6 +44,7 @@ from omnigent.process_logging import (
     nonblocking_terminal_stdio,
     process_log_dir_reference,
     process_log_reference,
+    quiet_http_client_loggers,
     redact_log_text,
     redact_log_text_with_hits,
     terminal_stream_handler,
@@ -1260,6 +1264,67 @@ def test_configure_process_logging_forwards_custom_debug_log_send(
         for handler in list(logger.handlers):
             logger.removeHandler(handler)
             handler.close()
+
+
+@pytest.fixture
+def fresh_root_and_http_client_loggers() -> Iterator[None]:
+    """Give the HTTP client loggers a new process's state, and undo root setup after.
+
+    A test-only plugin gives httpx its own handler; a server process has none.
+    """
+    root = logging.getLogger()
+    root_level = root.level
+    root_handlers = list(root.handlers)
+    client_loggers = [logging.getLogger(name) for name in HTTP_CLIENT_LOGGER_NAMES]
+    saved = [(logger.level, logger.propagate, logger.handlers) for logger in client_loggers]
+    for logger in client_loggers:
+        logger.setLevel(logging.NOTSET)
+        logger.propagate = True
+        logger.handlers = []
+    yield
+    for handler in list(root.handlers):
+        if handler not in root_handlers and hasattr(handler, "_omnigent_process_log_path"):
+            root.removeHandler(handler)
+            handler.close()
+    root.setLevel(root_level)
+    for logger, (level, propagate, handlers) in zip(client_loggers, saved, strict=True):
+        logger.setLevel(level)
+        logger.propagate = propagate
+        logger.handlers = handlers
+
+
+@pytest.mark.usefixtures("fresh_root_and_http_client_loggers")
+def test_server_logging_keeps_http_client_request_urls_out_of_the_log(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """httpx's INFO request line, which carries the full URL, stays out of a server log.
+
+    The server logs the root logger at INFO; httpx warnings must still reach the file.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Pytest temp dir holding the log file.
+    """
+    monkeypatch.setattr("omnigent.process_logging._current_process_log_path", None)
+    log_path = tmp_path / "server.log"
+    configure_process_logging(
+        "server",
+        log_path=log_path,
+        level=logging.INFO,
+        log_to_stderr=False,
+        logger_names=(),
+    )
+    quiet_http_client_loggers()
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200))
+    with httpx.Client(transport=transport) as client:
+        client.get("https://example.com/items/123")
+    logging.getLogger("httpx").warning("HTTP client warning")
+
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "example.com/items/123" not in log_text
+    assert "HTTP client warning" in log_text
+    assert logging.getLogger("httpx").getEffectiveLevel() == logging.WARNING
 
 
 def test_unlink_if_empty_sweeps_only_empty_files(tmp_path: Path) -> None:

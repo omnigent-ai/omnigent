@@ -14,6 +14,8 @@ from pydantic.version import version_short
 
 from omnigent.db.utils import builtin_agent_id
 from omnigent.errors import OmnigentError
+from omnigent.harnesses.claude_native import main as claude_native
+from omnigent.harnesses.codex_native import main as codex_native
 from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
@@ -191,6 +193,171 @@ async def test_full_session_family_reuses_archived_workers(
         )
         assert archive.status_code == 200, archive.text
         assert {oldest, newer} <= {row["id"] for row in archive.json()["data"]}
+
+
+@pytest.mark.parametrize("precheck", [True, False], ids=["precheck", "join-only"])
+async def test_full_session_family_refusal_with_and_without_the_precheck(
+    project_create_app: FastAPI,
+    project_create_client: httpx.AsyncClient,
+    db_uri: str,
+    precheck: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # With the precheck a full family is refused before anything is stored; without it
+    # the create runs no precheck query and is refused by the family join, as before.
+    import sqlalchemy as sa
+
+    from omnigent.db.query_context import current_query_name
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+    from tests._helpers.statements import is_write_statement
+
+    project_create_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "sibling_room_precheck" if precheck else "-sibling_room_precheck"}
+    )
+    client = project_create_client
+    created = await client.post(
+        "/v1/sessions", json={"agent_id": CUSTOM_AGENT_ID}, headers=_headers()
+    )
+    assert created.status_code == 201, created.text
+    source_id = created.json()["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+        worker = store.create_conversation(agent_id=CUSTOM_AGENT_ID)
+        store.add_new_sibling(source_id, worker.id, user_id=ALICE)
+    family = {member.id for member in store.get_session_family(source_id)}
+    executed, in_check = _record_precheck_scope(monkeypatch)
+
+    def record(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        executed.append((statement, current_query_name(), getattr(in_check, "on", False)))
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        refused = await client.post(
+            "/v1/sessions",
+            json={"agent_id": CUSTOM_AGENT_ID, "sibling_source_id": source_id},
+            headers=_headers(),
+        )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"]["message"].startswith("Session family full")
+    assert {member.id for member in store.get_session_family(source_id)} == family
+    precheck_reads = [
+        name
+        for _, name, _ in executed
+        if name and name.rsplit(".", 1)[-1] in {"count_sibling_family", "check_sibling_room"}
+    ]
+    writes = [statement for statement, _, _ in executed if is_write_statement(statement)]
+    if precheck:
+        assert precheck_reads
+        # The source lookup reads metadata only, never the source's labels.
+        in_precheck = [statement for statement, _, scoped in executed if scoped]
+        assert in_precheck
+        assert not [st for st in in_precheck if "conversation_labels" in st], in_precheck
+        # Only the family lock row is upserted, in the check's rolled-back transaction.
+        stored = [
+            w for w in writes if not w.lstrip().upper().startswith("INSERT INTO PREFERENCES")
+        ]
+        assert not stored, stored
+    else:
+        assert not precheck_reads, precheck_reads
+        # The join refuses after the insert, and the create's undo deletes the session.
+        assert any(statement.lstrip().upper().startswith("INSERT") for statement in writes)
+
+
+def _record_precheck_scope(monkeypatch: pytest.MonkeyPatch):
+    """Mark the statements the precheck itself runs, on whichever thread runs it."""
+    import threading
+
+    in_check = threading.local()
+    precheck = SqlAlchemyConversationStore.check_sibling_room
+
+    def scoped(self: SqlAlchemyConversationStore, source_id: str) -> None:
+        in_check.on = True
+        try:
+            precheck(self, source_id)
+        finally:
+            in_check.on = False
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "check_sibling_room", scoped)
+    executed: list[tuple[str, str | None, bool]] = []
+    return executed, in_check
+
+
+async def test_sibling_create_precheck_adds_only_its_own_reads(
+    project_create_app: FastAPI,
+    project_create_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A successful sibling create with the precheck runs exactly what it runs without it,
+    # plus the precheck's reads of a family with room: no extra writes or commits.
+    import sqlalchemy as sa
+
+    from omnigent.db.query_context import current_query_name
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from tests._helpers.statements import is_write_statement
+
+    client = project_create_client
+    created = await client.post(
+        "/v1/sessions", json={"agent_id": CUSTOM_AGENT_ID}, headers=_headers()
+    )
+    assert created.status_code == 201, created.text
+    body = {"agent_id": CUSTOM_AGENT_ID, "sibling_source_id": created.json()["id"]}
+    executed, in_check = _record_precheck_scope(monkeypatch)
+
+    commits: list[bool] = []
+
+    def record(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        if not statement.lstrip().upper().startswith("PRAGMA"):
+            executed.append((statement, current_query_name(), getattr(in_check, "on", False)))
+
+    def record_commit(_conn: object) -> None:
+        commits.append(getattr(in_check, "on", False))
+
+    async def create(precheck: bool) -> tuple[list[tuple[str, str | None, bool]], list[bool]]:
+        project_create_app.state.feature_flags = resolve_feature_flags(
+            {
+                "OMNIGENT_FEATURES": "sibling_room_precheck"
+                if precheck
+                else "-sibling_room_precheck"
+            }
+        )
+        executed.clear()
+        commits.clear()
+        engine = get_or_create_engine(db_uri)
+        sa.event.listen(engine, "before_cursor_execute", record)
+        sa.event.listen(engine, "commit", record_commit)
+        try:
+            response = await client.post("/v1/sessions", json=body, headers=_headers())
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", record)
+            sa.event.remove(engine, "commit", record_commit)
+        assert response.status_code == 201, response.text
+        return list(executed), list(commits)
+
+    await create(precheck=False)  # warm caches the first sibling create fills
+    off, off_commits = await create(precheck=False)
+    on, on_commits = await create(precheck=True)
+    off_again, _ = await create(precheck=False)
+    assert len(off) == len(off_again)
+    assert off_commits, "the create commits its session"
+    precheck = [statement for statement, _, scoped in on if scoped]
+    assert len(precheck) == 3, precheck
+    assert not [statement for statement in precheck if is_write_statement(statement)]
+    assert len(on) == len(off) + len(precheck)
+    writes = [statement for statement, _, _ in on if is_write_statement(statement)]
+    assert len(writes) == len(
+        [statement for statement, _, _ in off if is_write_statement(statement)]
+    )
+    # The precheck commits nothing, and the create commits as often as without it.
+    assert not any(on_commits), on_commits
+    assert len(on_commits) == len(off_commits), (on_commits, off_commits)
 
 
 async def test_explicit_values_are_not_overridden(
@@ -600,6 +767,34 @@ async def test_multipart_create_defaults_workspace_and_files_atomically(
     assert session.status_code == 200, session.text
     assert session.json()["workspace"] == "/work/upload"
     assert session.json()["project_id"] == project_id
+
+
+@pytest.mark.parametrize(
+    "create_native_session",
+    [claude_native._create_claude_session, codex_native._create_codex_session],
+)
+async def test_native_cli_create_files_the_session_without_folder_defaults(
+    project_create_client: httpx.AsyncClient, create_native_session
+) -> None:
+    project_id = await _project(
+        project_create_client,
+        {"workspace": "/work/project", "git": {"branch_name": "project-default"}},
+    )
+    project_create_client.headers.update(_headers())
+
+    session_id = await create_native_session(
+        project_create_client,
+        build_agent_bundle(name="native-cli-launch"),
+        bridge_id=None,
+        project_id=project_id,
+    )
+
+    session = await project_create_client.get(f"/v1/sessions/{session_id}")
+    assert session.status_code == 200, session.text
+    assert session.json()["project_id"] == project_id
+    # The CLI's launch directory, not the project's saved folder or branch, is used.
+    assert session.json()["workspace"] is None
+    assert session.json().get("git") is None
 
 
 async def test_multipart_malformed_project_config_is_structured_400(

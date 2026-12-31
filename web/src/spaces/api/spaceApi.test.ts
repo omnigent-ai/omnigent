@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type * as IdentityModule from "@/lib/identity";
+import { SLICE_KEY_HEADER } from "@/lib/routingKey";
 import { ApiError } from "@/lib/sessionsApi";
 
 import {
+  createSpace,
   createSpaceFromTemplate,
   createSpaceRevision,
   getSpaceRevision,
@@ -18,6 +20,9 @@ import {
   listSpaceComments,
   listSpaces,
   listSharedSpaces,
+  callSpaceRpc,
+  spaceRoutingKey,
+  type SpaceRpcRequest,
 } from "./spaceApi";
 
 const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>();
@@ -322,6 +327,34 @@ describe("per-viewer collections", () => {
   });
 });
 
+describe("createSpace", () => {
+  it("transmits optional attribution fields, omits them when unset, and returns the parsed space", async () => {
+    fetchMock
+      .mockResolvedValueOnce(json({ ...WIRE_SPACE, id: "sp-tpl", name: "Where was I?" }, 201))
+      .mockResolvedValueOnce(json({ ...WIRE_SPACE, id: "sp-draft", name: "Board" }, 201));
+
+    const fromTemplate = await createSpace("Where was I?", undefined, {
+      source: "new_dialog_builtin_template",
+      builtinTemplate: "where-was-i",
+    });
+    expect(fromTemplate).toMatchObject({ id: "sp-tpl", name: "Where was I?" });
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/spaces");
+    expect(fetchMock.mock.calls[0][1]?.method).toBe("POST");
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      name: "Where was I?",
+      source: "new_dialog_builtin_template",
+      builtin_template: "where-was-i",
+    });
+
+    const legacy = await createSpace("Board", "Track incidents");
+    expect(legacy).toMatchObject({ id: "sp-draft", name: "Board" });
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
+      name: "Board",
+      description: "Track incidents",
+    });
+  });
+});
+
 describe("space templates", () => {
   it("makes a space from a template with the name and sample-data choice it is given", async () => {
     fetchMock.mockResolvedValueOnce(json(WIRE_SPACE, 201));
@@ -461,5 +494,88 @@ describe("a template draft", () => {
       capabilities: ["data.read"],
       collection_defaults: { lessons: [{ id: "lesson-1", value: { title: "Made up" } }] },
     });
+  });
+});
+
+describe("owner routing", () => {
+  const KEY = "0123456789abcdef0123456789abcdef";
+  const OWNER = "fedcba9876543210fedcba9876543210";
+  const RPC: SpaceRpcRequest = {
+    protocol: 1,
+    request_id: "r1",
+    revision_id: "rev-1",
+    method: "data.v1.list",
+    params: { collection: "cards" },
+  };
+  const sentKey = (call: number): string | null =>
+    new Headers(fetchMock.mock.calls[call]?.[1]?.headers).get(SLICE_KEY_HEADER);
+
+  it("captures the key a space response names and sends it on later requests for that space", async () => {
+    fetchMock.mockResolvedValueOnce(json({ ...WIRE_SPACE, id: "owned-1", routing_key: KEY }));
+    await getSpace("owned-1");
+    expect(spaceRoutingKey("owned-1")).toBe(KEY);
+
+    fetchMock.mockResolvedValueOnce(json({ result: { items: [], next_cursor: null } }));
+    await callSpaceRpc("owned-1", RPC);
+    expect(sentKey(1)).toBe(KEY);
+  });
+
+  it("sends no key for a space whose responses named none", async () => {
+    fetchMock.mockResolvedValueOnce(json({ result: { items: [], next_cursor: null } }));
+    await callSpaceRpc("unkeyed-1", RPC);
+    expect(sentKey(0)).toBeNull();
+    expect(spaceRoutingKey("unkeyed-1")).toBeUndefined();
+  });
+
+  it("retries once with the key a wrong_replica refusal names, and keeps it", async () => {
+    fetchMock.mockResolvedValueOnce(json({ ...WIRE_SPACE, id: "moved-1", routing_key: KEY }));
+    await getSpace("moved-1");
+    fetchMock.mockResolvedValueOnce(
+      json(
+        {
+          error: {
+            code: "wrong_replica",
+            message: "Not this replica.",
+            details: { routing_key: OWNER },
+          },
+        },
+        400,
+      ),
+    );
+    fetchMock.mockResolvedValueOnce(json({ result: { items: [], next_cursor: null } }));
+
+    await expect(callSpaceRpc("moved-1", RPC)).resolves.toEqual({ items: [], next_cursor: null });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(sentKey(2)).toBe(OWNER);
+    expect(spaceRoutingKey("moved-1")).toBe(OWNER);
+  });
+
+  it("gives up after one wrong_replica retry rather than looping", async () => {
+    // Each refusal names a different key, so only the single-retry limit can stop the loop.
+    const OTHER = "11111111111111111111111111111111";
+    const refusal = (key: string) =>
+      json(
+        {
+          error: {
+            code: "wrong_replica",
+            message: "Not this replica.",
+            details: { routing_key: key },
+          },
+        },
+        400,
+      );
+    fetchMock.mockImplementationOnce(async () => refusal(OWNER));
+    fetchMock.mockImplementationOnce(async () => refusal(OTHER));
+    await expect(callSpaceRpc("loop-1", RPC)).rejects.toMatchObject({ code: "wrong_replica" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(spaceRoutingKey("loop-1")).toBe(OWNER);
+  });
+
+  it("does not retry a refusal that names no key", async () => {
+    fetchMock.mockResolvedValueOnce(
+      json({ error: { code: "wrong_replica", message: "Not this replica." } }, 400),
+    );
+    await expect(callSpaceRpc("plain-1", RPC)).rejects.toMatchObject({ code: "wrong_replica" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

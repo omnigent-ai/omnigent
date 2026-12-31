@@ -6,17 +6,20 @@
 // layout effect disposes it on unmount (React 18 never calls a ref's
 // returned cleanup).
 
+import { QueryClientContext } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
 import {
   useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
 import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
+import { useTouchClient } from "@/hooks/useTouchClient";
 import { Button } from "@/components/ui/button";
 import { FileDropOverlay } from "@/components/FileDropOverlay";
 import { FindBar } from "@/components/FindBar";
@@ -39,6 +42,7 @@ import {
   type TerminalClipboardPreference,
 } from "@/lib/terminalClipboardPreferences";
 import { subscribeCodeFont } from "@/lib/codeFontPreferences";
+import { resolveSessionHost } from "@/lib/identity";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useDesktopHostId, useDesktopHostIdRead } from "@/lib/desktopHostId";
@@ -52,7 +56,16 @@ import { hasTerminalLocalPathsBridge } from "@/lib/nativeBridge";
 import { terminalLocalPathsAvailable } from "@/lib/terminalLocalPaths";
 import { type TerminalDropTarget, useTerminalFileInput } from "./useTerminalFileInput";
 import { useTerminalFind } from "./useTerminalFind";
-import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
+import {
+  fetchWorkspaceFileExists,
+  useWorkspaceServeable,
+  type WorkspaceAvailability,
+} from "@/hooks/useWorkspaceChangedFiles";
+import {
+  useFileViewer,
+  useFileViewerConversationId,
+  useWorkspacePaths,
+} from "@/shell/FileViewerContext";
 import { CLAUDE_TERMINAL_ID, registerClaudeDraftTerminal } from "@/lib/claudeTerminalDraft";
 import { ShellCommandDraftContext } from "@/shell/ShellCommandContext";
 import {
@@ -70,16 +83,22 @@ import {
   type TerminalClipboardDecision,
   type TerminalClipboardPromptReason,
 } from "./TerminalClipboardPrompt";
+import { TerminalKeyBar } from "./TerminalKeyBar";
 import {
   type ConnectionState,
   type TerminalActivityListener,
   type TerminalInputListener,
   applyTerminalCopy,
   isUnexpectedTerminalClose,
+  resolveTerminalWorkspaceFileCitation,
   resolveTerminalWorkspaceFileLink,
   TerminalSession,
+  type TerminalTouchKey,
+  type TerminalWorkspaceFileTarget,
   WS_CLOSE_WRONG_REPLICA,
 } from "./TerminalSession";
+import type { TerminalFilePathLinks } from "./TerminalLinkProvider";
+import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 
 /**
  * Backoff schedule for automatic re-attach after a transport-level
@@ -176,9 +195,11 @@ interface TerminalViewProps {
   active?: boolean;
   /**
    * Whether the terminal is on screen, holding the keyboard or not: a split's other panes
-   * are shown but not active. Drops bind to a shown terminal. Defaults to ``active``.
+   * are shown but not active. Defaults to ``active``.
    */
   shown?: boolean;
+  /** Whether a file dropped on the terminal is taken, as on a grid's unselected cell. Defaults to ``shown``. */
+  takesDrops?: boolean;
   /**
    * Whether the terminal grabs keyboard focus when its WS connects. Defaults
    * to ``active`` — a foreground surface claims the keyboard as it comes up.
@@ -230,26 +251,84 @@ export function TerminalView({
   resumeGeneration,
   active = true,
   shown = active,
+  takesDrops = shown,
   focusOnConnect = active,
   directAttachUrl,
 }: TerminalViewProps) {
   const openFile = useFileViewer();
   const workspacePaths = useWorkspacePaths();
-  const fileLinkRef = useRef({ openFile, ...workspacePaths });
-  fileLinkRef.current = { openFile, ...workspacePaths };
-  const notifyFileLink = useCallback((uri: string): boolean => {
+  const fileViewerConversationId = useFileViewerConversationId();
+  const queryClient = useContext(QueryClientContext);
+  const availability: WorkspaceAvailability = {
+    serveable: useWorkspaceServeable(fileViewerConversationId),
+    runnerOnline: useSessionRunnerOnline(fileViewerConversationId),
+  };
+  const fileLinkRef = useRef({
+    openFile,
+    queryClient,
+    conversationId: fileViewerConversationId,
+    availability,
+    ...workspacePaths,
+  });
+  fileLinkRef.current = {
+    openFile,
+    queryClient,
+    conversationId: fileViewerConversationId,
+    availability,
+    ...workspacePaths,
+  };
+  const openFileTarget = useCallback((target: TerminalWorkspaceFileTarget) => {
     const current = fileLinkRef.current;
-    if (current.openFile === null) return false;
-    const target = resolveTerminalWorkspaceFileLink(uri, current.root, current.home);
-    if (target === null) return false;
+    if (current.openFile === null) return;
     if (target.line === null) current.openFile(target.path);
     else {
       const { line, endLine } = target;
       current.openFile(target.path, { line, ...(endLine ? { endLine } : {}) });
     }
-    return true;
   }, []);
+  const notifyFileLink = useCallback(
+    (uri: string): boolean => {
+      const current = fileLinkRef.current;
+      if (current.openFile === null) return false;
+      const target = resolveTerminalWorkspaceFileLink(uri, current.root, current.home);
+      if (target === null) return false;
+      openFileTarget(target);
+      return true;
+    },
+    [openFileTarget],
+  );
+  // A printed path links only once the session's files confirm it, as chat's paths do.
+  const filePathLinks = useMemo<TerminalFilePathLinks>(
+    () => ({
+      resolve: async (citation) => {
+        const current = fileLinkRef.current;
+        if (current.openFile === null || !current.queryClient || !current.conversationId) {
+          return null;
+        }
+        const target = resolveTerminalWorkspaceFileCitation(citation, current.root, current.home);
+        if (target === null) return null;
+        const exists = await fetchWorkspaceFileExists(
+          current.queryClient,
+          current.conversationId,
+          target.path,
+          current.availability,
+        );
+        return exists ? target : null;
+      },
+      open: openFileTarget,
+    }),
+    [openFileTarget],
+  );
   const [state, setState] = useState<ConnectionState>({ kind: "connecting" });
+  // The connection state belongs to the session and terminal that produced it.
+  // A retarget resets it during render, so no effect sees the new target paired
+  // with the old target's close (a stale 4400 would mark the new host keyless).
+  const connectionTarget = `${sessionId}:${terminalId}`;
+  const [stateTarget, setStateTarget] = useState(connectionTarget);
+  if (stateTarget !== connectionTarget) {
+    setStateTarget(connectionTarget);
+    setState({ kind: "connecting" });
+  }
   const commandDrafts = useContext(ShellCommandDraftContext);
   const draftKey = `${sessionId}:${terminalId}`;
   const draft = commandDrafts?.drafts[draftKey];
@@ -359,8 +438,8 @@ export function TerminalView({
   onInputRef.current = onInput;
   const activeRef = useRef(active);
   activeRef.current = active;
-  const shownRef = useRef(shown);
-  shownRef.current = shown;
+  const takesDropsRef = useRef(takesDrops);
+  takesDropsRef.current = takesDrops;
   const focusOnConnectRef = useRef(focusOnConnect);
   focusOnConnectRef.current = focusOnConnect;
   useEffect(() => {
@@ -371,12 +450,16 @@ export function TerminalView({
     }
     const session = sessionRef.current;
     if (state.kind !== "connected" || !session || pastedCommandRef.current === draftKey) return;
-    return session.pasteCommand(draft, (error) => {
-      pastedCommandRef.current = draftKey;
-      setDraft(draftKey, null);
-      if (error) toast.error(error);
-      else session.focus();
-    });
+    return session.pasteCommand(
+      draft,
+      (error) => {
+        pastedCommandRef.current = draftKey;
+        setDraft(draftKey, null);
+        if (error) toast.error(error);
+        else session.focus();
+      },
+      { submit: true },
+    );
   }, [draft, draftKey, setDraft, active, readOnly, state.kind]);
   useEffect(() => {
     const session = sessionRef.current;
@@ -389,6 +472,11 @@ export function TerminalView({
   // 4400 wrong-replica close. If keyless still fails with 4400, the host is
   // genuinely unreachable — stop retrying.
   const keylessRef = useRef(false);
+  // Reset this view's keyless fallback on a retarget, before the deferred attach
+  // reads it. The shared host-level keyless mark is kept.
+  useLayoutEffect(() => {
+    keylessRef.current = false;
+  }, [sessionId, terminalId]);
   // Bumped by every attach so an in-flight attach can tell it has been
   // superseded — a ref callback can re-run for the *same* node, which
   // leaves no other way to retire the previous attempt's async work.
@@ -686,6 +774,14 @@ export function TerminalView({
         // every await.
         await Promise.resolve();
         if (superseded()) return;
+        // Wait for the session's host before the first dial, so a keyed dial does
+        // not reach the wrong replica and cost a 4400 round-trip. A keyless dial
+        // sends no key, so there is nothing to wait for.
+        if (!keylessRef.current) {
+          const hostResolve = resolveSessionHost(sessionId);
+          if (hostResolve !== null) await hostResolve;
+          if (superseded()) return;
+        }
         // Browser WebSockets carry the host ID in the query string so they
         // reach the replica holding the runner tunnel. A host proven keyless
         // dials unkeyed; a hostless session carries the client's own key.
@@ -732,6 +828,7 @@ export function TerminalView({
           terminalId === "terminal_codex_main",
           notifyFileLink,
           terminalColorsRef.current,
+          filePathLinks,
         );
         sessionRef.current = terminalSession;
         // Relay-connected with a direct URL on offer: negotiate the
@@ -765,6 +862,7 @@ export function TerminalView({
       notifyInput,
       notifyClipboardRequest,
       notifyFileLink,
+      filePathLinks,
       disposeActiveSession,
       waitingForCreate,
     ],
@@ -781,6 +879,17 @@ export function TerminalView({
 
   const stateRef = useRef(state);
   stateRef.current = state;
+
+  const touchClient = useTouchClient();
+  const sendTouchKey = useCallback((key: TerminalTouchKey) => {
+    sessionRef.current?.sendTouchKey(key);
+  }, []);
+  const armTouchCtrl = useCallback((onUsed: (() => void) | null) => {
+    const session = sessionRef.current;
+    session?.armCtrl(onUsed);
+    // The chord's letter comes from the on-screen keyboard, so bring it up.
+    if (onUsed !== null) session?.focus();
+  }, []);
   const readOnlyRef = useRef(readOnly);
   readOnlyRef.current = readOnly;
 
@@ -813,8 +922,8 @@ export function TerminalView({
     const session = sessionRef.current;
     const sessionHostId = getSessionHost(sessionId) ?? null;
     if (!session) return null;
-    // Shown is enough: a drop on a split's unfocused pane is meant for that pane.
-    if (!shownRef.current || stateRef.current.kind !== "connected" || readOnlyRef.current) {
+    // takesDrops, not focus: a drop on an unfocused pane or unselected grid cell is meant for it.
+    if (!takesDropsRef.current || stateRef.current.kind !== "connected" || readOnlyRef.current) {
       return null;
     }
     const generation = attachGenerationRef.current;
@@ -827,7 +936,7 @@ export function TerminalView({
       // Only this session's terminal: the server and its runner check that again.
       send: (file, guard) => sendTerminalFile(sessionId, terminalId, file, guard),
       isCurrent: () =>
-        shownRef.current &&
+        takesDropsRef.current &&
         sessionRef.current === session &&
         attachGenerationRef.current === generation &&
         stateRef.current.kind === "connected" &&
@@ -1054,6 +1163,16 @@ export function TerminalView({
           <FileDropOverlay container={filePane} label={dropLabel} />
         )}
       </div>
+      {touchClient && !readOnly && (
+        <TerminalKeyBar
+          // A new attach starts with Ctrl disarmed, so the bar does too.
+          key={`${connectAttempt}:${state.kind}`}
+          backgroundColor={terminalBackground}
+          enabled={state.kind === "connected"}
+          onKey={sendTouchKey}
+          onArmCtrl={armTouchCtrl}
+        />
+      )}
     </div>
   );
 }

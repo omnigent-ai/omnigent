@@ -47,18 +47,22 @@ def parse_automatic_expiry(raw: str | None) -> ExpiredAutomatic:
     return _parse_automatic_expiry(raw).model_copy()
 
 
+def advance_expired_automatic(raw: str | None, *, trigger: str, since: int) -> str:
+    """Return the ledger value after counting one more expired input over *raw*."""
+    ledger = parse_automatic_expiry(raw)
+    ledger.since = min(ledger.since, since) if ledger.count else since
+    ledger.count += 1
+    ledger.trigger = uuid5(NAMESPACE_URL, f"{ledger.trigger}:{trigger}").hex
+    ledger.at = int(time.time())
+    return ledger.model_dump_json(by_alias=True)
+
+
 def record_expired_automatic(
     store: "ConversationStore", session_id: str, *, trigger: str, since: int
 ) -> None:
     """Count only after this caller wins the input deletion or outbox settlement."""
     while True:
         raw = store.get_automatic_expiry(session_id)
-        ledger = parse_automatic_expiry(raw)
-        ledger.since = min(ledger.since, since) if ledger.count else since
-        ledger.count += 1
-        ledger.trigger = uuid5(NAMESPACE_URL, f"{ledger.trigger}:{trigger}").hex
-        ledger.at = int(time.time())
-        if store.replace_automatic_expiry(
-            session_id, expected=raw, value=ledger.model_dump_json(by_alias=True)
-        ):
+        value = advance_expired_automatic(raw, trigger=trigger, since=since)
+        if store.replace_automatic_expiry(session_id, expected=raw, value=value):
             return

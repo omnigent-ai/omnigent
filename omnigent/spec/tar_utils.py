@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import tarfile
+import zlib
 from pathlib import Path, PurePosixPath
 
 # 500 MB default limit to guard against decompression bombs
@@ -68,27 +70,31 @@ def extract_safe(
     total_bytes = 0
     entry_count = 0
 
-    with _open_tar(source) as tf:
-        for member in tf:
-            entry_count += 1
-            if entry_count > max_entries:
-                raise ExtractionError(f"tarball exceeds max entry count ({max_entries})")
+    try:
+        with _open_tar(source) as tf:
+            for member in tf:
+                entry_count += 1
+                if entry_count > max_entries:
+                    raise ExtractionError(f"tarball exceeds max entry count ({max_entries})")
 
-            _check_member_safety(member, resolved_dest)
+                _check_member_safety(member, resolved_dest)
 
-            if member.isfile():
-                total_bytes += member.size
-                if total_bytes > max_bytes:
-                    raise ExtractionError(
-                        f"tarball exceeds max extracted size ({max_bytes} bytes)"
-                    )
+                if member.isfile():
+                    total_bytes += member.size
+                    if total_bytes > max_bytes:
+                        raise ExtractionError(
+                            f"tarball exceeds max extracted size ({max_bytes} bytes)"
+                        )
 
-            # Defense in depth on top of _check_member_safety: only
-            # regular files and directories reach this point, so
-            # ``filter='data'`` (Python >= 3.12) is a no-op for valid
-            # members but rejects anything malicious that slipped past
-            # the explicit checks above.
-            tf.extract(member, dest, set_attrs=False, filter="data")
+                # Defense in depth on top of _check_member_safety: only
+                # regular files and directories reach this point, so
+                # ``filter='data'`` (Python >= 3.12) is a no-op for valid
+                # members but rejects anything malicious that slipped past
+                # the explicit checks above.
+                tf.extract(member, dest, set_attrs=False, filter="data")
+    except (tarfile.TarError, zlib.error, EOFError, gzip.BadGzipFile) as exc:
+        bundle_name = source.name if isinstance(source, Path) else "uploaded bundle"
+        raise ExtractionError(f"cannot read bundle: {bundle_name}") from exc
 
     return dest
 

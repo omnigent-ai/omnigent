@@ -13,9 +13,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { usePickerDraft } from "@/hooks/usePickerDraft";
 import { pickerDraftSummary, pickerDraftTargets } from "@/lib/pickerDraft";
 import { cn } from "@/lib/utils";
-import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
 import { labelPickerGroups } from "@/lib/labelPickerList";
-import { reconcileRecentLabels, useRecentLabels } from "@/lib/recentLabels";
+import { reconcileRecentLabels, recentLabelsScopeOf, useRecentLabels } from "@/lib/recentLabels";
 import { Loader2Icon, PlusIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -188,10 +187,7 @@ function PullRequestLabelPicker({
   const repoLabels = usePullRequestRepoLabels(conversationId, prUrl, open);
   const labels = repoLabels.data?.data ?? NO_LABELS;
   const hasMore = repoLabels.data?.has_more ?? false;
-  const scope = useMemo(() => {
-    const target = parseCodeHostPullRequestUrl(prUrl);
-    return target ? { host: target.host, repository: target.repository } : null;
-  }, [prUrl]);
+  const scope = useMemo(() => recentLabelsScopeOf(prUrl), [prUrl]);
   const recent = useRecentLabels(scope);
   const searchOffered = usePullRequestLabelSearchOffered(conversationId, prUrl);
   const search = usePullRequestLabelSearch(conversationId, prUrl, query, open && hasMore);
@@ -212,6 +208,9 @@ function PullRequestLabelPicker({
       edit={edits.get(labelKey(label))}
       onToggle={onToggle}
     />
+  );
+  const recentGroup = groups.recent.length > 0 && (
+    <CommandGroup heading="Recent">{groups.recent.map(option)}</CommandGroup>
   );
   return (
     <Popover
@@ -241,9 +240,20 @@ function PullRequestLabelPicker({
         <Command label="Filter labels">
           <CommandInput placeholder="Filter labels…" value={query} onValueChange={setQuery} />
           <CommandList>
+            {/* The labels added recently are on this device, so they show before GitHub's list.
+                Recent keeps one place in every state, so a label highlighted while the rest
+                load stays highlighted once they arrive. */}
+            {recentGroup}
             {repoLabels.isPending ? (
-              <p role="status" className="py-6 text-center text-ui text-muted-foreground">
-                Loading labels…
+              <p
+                role="status"
+                className={
+                  recentGroup
+                    ? cn(PICKER_NOTE_CLASS, "text-muted-foreground")
+                    : "py-6 text-center text-ui text-muted-foreground"
+                }
+              >
+                {recentGroup ? "Loading the rest of the labels…" : "Loading labels…"}
               </p>
             ) : repoLabels.isError && !repoLabels.data ? (
               <p role="alert" className="px-2 py-6 text-center text-ui text-destructive">
@@ -258,9 +268,6 @@ function PullRequestLabelPicker({
                       ? "No listed labels match."
                       : "No labels match."}
                 </CommandEmpty>
-                {groups.recent.length > 0 && (
-                  <CommandGroup heading="Recent">{groups.recent.map(option)}</CommandGroup>
-                )}
                 {groups.listed.length > 0 && (
                   <CommandGroup heading={groups.recent.length > 0 ? "All labels" : undefined}>
                     {groups.listed.map(option)}

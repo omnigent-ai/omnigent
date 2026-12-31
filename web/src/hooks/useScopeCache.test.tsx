@@ -13,6 +13,11 @@ import {
 import { ApiError } from "@/lib/sessionsApi";
 import { sessionRowsPage, type ScopeCacheData } from "@/lib/sidebarData";
 import {
+  noteRateLimited,
+  resetRateLimitWindowForTests,
+  runRateLimitRecoveries,
+} from "@/lib/throttleWindow";
+import {
   clearSessionTombstones,
   fetchConversationsPage,
   useRenameConversation,
@@ -78,6 +83,7 @@ afterEach(() => {
   setOmnigentHostConfig({});
   clearSessionTombstones();
   clearRecentlyCreated();
+  resetRateLimitWindowForTests();
 });
 const wrapper = ({ children }: { children: ReactNode }) => (
   <QueryClientProvider client={client}>{children}</QueryClientProvider>
@@ -373,6 +379,58 @@ it("retries a transient refresh failure but not a client error", async () => {
   });
   await waitFor(() => expect(result.current.isError).toBe(true));
   expect(fetchPage).toHaveBeenCalledTimes(1);
+});
+
+describe("a next page refused with 429", () => {
+  // The page's response observer counts each refusal before the read fails.
+  const refuse = async (): Promise<never> => {
+    noteRateLimited(1_000);
+    throw new ApiError("Too Many Requests", 429, null, 1_000);
+  };
+
+  it("is fetched again by the page's rate-limit recovery once the limit lifts", async () => {
+    const { result } = renderHook(() => useScopeCache("mine", 60_000), { wrapper });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    fetchPage.mockImplementationOnce(refuse);
+    await act(async () => {
+      await result.current.fetchNextPage().catch(() => {});
+    });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    // Still refused: the recovery says so, and the page stays failed.
+    fetchPage.mockImplementationOnce(refuse);
+    await act(async () => {
+      expect(await runRateLimitRecoveries()).toBe(true);
+    });
+    expect(result.current.isError).toBe(true);
+
+    await act(async () => {
+      expect(await runRateLimitRecoveries()).toBe(false);
+    });
+    await waitFor(() => expect(result.current.isError).toBe(false));
+    expect(cached().pages.flatMap((page) => page.data)).toHaveLength(60);
+    // Recovered: nothing is left for a later pass.
+    fetchPage.mockClear();
+    await act(async () => {
+      expect(await runRateLimitRecoveries()).toBe(false);
+    });
+    expect(fetchPage).not.toHaveBeenCalled();
+  });
+
+  it("isn't retried by the recovery when it failed for another reason", async () => {
+    const { result } = renderHook(() => useScopeCache("mine", 60_000), { wrapper });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    fetchPage.mockRejectedValueOnce(new ApiError("Server error", 500, null));
+    await act(async () => {
+      await result.current.fetchNextPage().catch(() => {});
+    });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    fetchPage.mockClear();
+    await act(async () => {
+      expect(await runRateLimitRecoveries()).toBe(false);
+    });
+    expect(fetchPage).not.toHaveBeenCalled();
+  });
 });
 
 it("recovers a stale pagination cursor by restarting the window", async () => {

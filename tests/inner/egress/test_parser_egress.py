@@ -22,10 +22,26 @@ def test_parse_egress_rules_empty_list() -> None:
 
 
 def test_parse_egress_rules_valid() -> None:
-    """Valid rules are returned as-is after validation."""
-    rules = ["GET api.github.com/repos/**", "* pypi.org/**"]
+    """Valid HTTP and gRPC rules are parsed and normalized."""
+    from omnigent.inner.datamodel import GrpcEgressRuleSpec
+
+    rules = [
+        "GET api.github.com/repos/**",
+        "* pypi.org/**",
+        {
+            "grpc": "cache.internal.example.com:444",
+            "methods": ["build.bazel.remote.asset.v1.Fetch/*"],
+        },
+    ]
     result = _parse_egress_rules(rules)
-    assert result == rules
+    assert result == [
+        "GET api.github.com/repos/**",
+        "* pypi.org/**",
+        GrpcEgressRuleSpec(
+            grpc="cache.internal.example.com:444",
+            methods=("build.bazel.remote.asset.v1.Fetch/*",),
+        ),
+    ]
 
 
 def test_parse_egress_rules_not_a_list() -> None:

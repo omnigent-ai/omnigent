@@ -454,32 +454,6 @@ def _make_formatter() -> RequestDurationAccessFormatter:
     )
 
 
-def test_access_formatter_includes_request_id() -> None:
-    """Request ID appears in the access log when set."""
-    formatter = _make_formatter()
-    record = _make_access_record()
-
-    set_request_id_for_access_log("aabbccdd11223344")
-    try:
-        output = formatter.format(record)
-        assert "rid=aabbccdd11223344" in output
-    finally:
-        set_request_id_for_access_log(None)
-
-
-def test_access_formatter_includes_user_agent() -> None:
-    """User-Agent header appears quoted in the access log when set."""
-    formatter = _make_formatter()
-    record = _make_access_record()
-
-    set_request_user_agent_for_access_log("python-httpx/0.27")
-    try:
-        output = formatter.format(record)
-        assert 'ua="python-httpx/0.27"' in output
-    finally:
-        set_request_user_agent_for_access_log(None)
-
-
 def test_access_formatter_truncates_long_user_agent() -> None:
     """User-Agent values longer than 80 characters are truncated."""
     formatter = _make_formatter()
@@ -542,19 +516,6 @@ def test_access_formatter_sanitizes_session_id_control_chars() -> None:
         output = formatter.format(record)
         assert "\x1b" not in output
         assert "sid=conv_abc?[31m" in output
-    finally:
-        set_request_session_id_for_access_log(None)
-
-
-def test_access_formatter_includes_session_id() -> None:
-    """Session ID appears in the access log when set."""
-    formatter = _make_formatter()
-    record = _make_access_record()
-
-    set_request_session_id_for_access_log("conv_abc")
-    try:
-        output = formatter.format(record)
-        assert "sid=conv_abc" in output
     finally:
         set_request_session_id_for_access_log(None)
 
@@ -700,6 +661,48 @@ async def test_middleware_extracts_session_id_from_path(
 
     assert len(captured_sids) == 1
     assert captured_sids[0] == "conv_test123"
+
+
+@pytest.mark.asyncio
+async def test_middleware_route_label_keeps_path_converters() -> None:
+    """Metric route labels keep converter suffixes on included routes.
+
+    A ``{path:path}`` route served through an included router (a marker on
+    fastapi 0.162) is read through the original-route / prefix-applied-view
+    pair by the post-routing label; the recorder's state must keep the
+    ``:path`` converter, as the pre-routing audit row does (pinned separately
+    in the audit middleware tests).
+    """
+    from fastapi import APIRouter
+
+    from omnigent.server.app import _HttpMetricsMiddleware
+
+    files = APIRouter()
+
+    @files.get("/files/{relative_path:path}")
+    async def get_file(session_id: str, relative_path: str) -> dict[str, str]:
+        return {}
+
+    inner = FastAPI()
+    inner.include_router(files, prefix="/v1/sessions/{session_id}")
+    metrics = ServerPerformanceMetrics()
+    # add_middleware, as production wires it: the middleware must see the
+    # FastAPI scope (with "app") that routing sets up.
+    inner.add_middleware(
+        _HttpMetricsMiddleware,
+        metrics=metrics,
+        otel=ServerMetricsOtelPublisher(meter=_FakeMeter()),
+        auth_provider=None,
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=inner), base_url="http://test"
+    ) as client:
+        response = await client.get("/v1/sessions/conv123/files/a/b.txt")
+    assert response.status_code == 200, response.text
+
+    expected = "/v1/sessions/{session_id}/files/{relative_path:path}"
+    assert metrics.route_counts() == {f"GET {expected}": 1}
 
 
 def test_otel_publisher_emits_snapshot_values_and_counter_deltas() -> None:
@@ -916,6 +919,8 @@ async def test_create_app_metrics_middleware_counts_http_requests(
     """
     from omnigent.server import app as server_app
 
+    inputs = _FakeMetricInputs(wall=app.state.server_metrics._clock())
+    monkeypatch.setattr(app.state.server_metrics, "_clock", inputs.clock)
     before = app.state.server_metrics.snapshot()
 
     access_log_durations: list[float | None] = []

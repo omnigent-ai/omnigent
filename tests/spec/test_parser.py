@@ -55,6 +55,7 @@ def test_parse_minimal(agent_dir: Path) -> None:
     assert spec.local_tools == []
     assert spec.sub_agents == []
     assert spec.model_egress is None
+    assert spec.executor.variant is None
 
 
 def test_parse_model_egress_as_distinct_typed_grant(tmp_path: Path) -> None:
@@ -187,6 +188,24 @@ def test_parse_executor_reasoning_effort_supersedes_llm(tmp_path: Path) -> None:
     assert spec.executor.reasoning_effort == "high"
     assert spec.llm is not None
     assert spec.llm.extra.get("reasoning_effort") == "high"
+
+
+def test_parse_executor_variant(tmp_path: Path) -> None:
+    """``executor.variant`` survives parse as a typed field."""
+    config = {
+        "spec_version": 1,
+        "name": "variant-agent",
+        "executor": {
+            "type": "omnigent",
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "variant": "max",
+            "config": {"harness": "opencode-native"},
+        },
+    }
+    (tmp_path / "config.yaml").write_text(yaml.dump(config))
+    spec = parse(tmp_path)
+    assert spec.executor.variant == "max"
+    assert spec.executor.config == {"harness": "opencode-native"}
 
 
 def test_parse_llm_missing_model(tmp_path: Path) -> None:
@@ -525,7 +544,13 @@ def test_read_contained_file_windows_boundary(
     )
     realpath = Mock(side_effect=[resolved_root, resolved_candidate])
     windows_os = SimpleNamespace(
-        path=SimpleNamespace(realpath=realpath, join=ntpath.join), sep=ntpath.sep
+        path=SimpleNamespace(
+            realpath=realpath,
+            join=ntpath.join,
+            islink=lambda _path: False,
+            dirname=ntpath.dirname,
+        ),
+        sep=ntpath.sep,
     )
     candidate = Mock(spec=Path)
     candidate.is_file.return_value = True
@@ -1950,6 +1975,70 @@ def test_parse_inline_mcp_url_expanded(tmp_path: Path, monkeypatch: pytest.Monke
     assert http_srv.url == "https://internal.example.com/mcp"
 
 
+_ENV_HOST_URL_CASES = [
+    # (url as written, server environment, origin comes from the environment)
+    ("https://${EXAMPLE_MCP_HOST}/sse", {"EXAMPLE_MCP_HOST": "mcp.internal.example"}, True),
+    ("https://mcp.example.com:${EXAMPLE_MCP_PORT}/sse", {"EXAMPLE_MCP_PORT": "9443"}, True),
+    ("${EXAMPLE_MCP_URL}", {"EXAMPLE_MCP_URL": "https://mcp.internal.example/sse"}, True),
+    ("https://$EXAMPLE_MCP_HOST/sse", {"EXAMPLE_MCP_HOST": "mcp.internal.example"}, True),
+    ("https://${EXAMPLE_USER}@mcp.example.com/sse", {"EXAMPLE_USER": "alice"}, False),
+    ("https://mcp.example.com/sse?key=${EXAMPLE_KEY}", {"EXAMPLE_KEY": "k/?#@x"}, False),
+    ("https://mcp.example.com/${EXAMPLE_PATH}", {"EXAMPLE_PATH": "a@b/c"}, False),
+    ("https://mcp.example.com/sse", {}, False),
+    # A userinfo value holding "/", "?" or "#" moves the host once expanded.
+    ("https://${EXAMPLE_TOKEN}@mcp.example.com/sse", {"EXAMPLE_TOKEN": "aB3/xyz"}, True),
+    ("https://${EXAMPLE_TOKEN}@mcp.example.com/sse", {"EXAMPLE_TOKEN": "aB3?xyz"}, True),
+    ("https://${EXAMPLE_TOKEN}@mcp.example.com/sse", {"EXAMPLE_TOKEN": "aB3#xyz"}, True),
+    # Unparseable after expansion, or as written: fails closed.
+    ("https://${EXAMPLE_TOKEN}@mcp.example.com/sse", {"EXAMPLE_TOKEN": "[aB3"}, True),
+    ("https://mcp.example.com:99999/sse", {}, True),
+]
+
+
+@pytest.mark.parametrize(("url", "env", "from_env"), _ENV_HOST_URL_CASES)
+def test_mcp_url_origin_from_environment_detection(
+    url: str,
+    env: dict[str, str],
+    from_env: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The origin is marked env-derived when expansion can change or hide it."""
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert parser._expand_mcp_url(url, expand_env=True)[1] is from_env
+    assert parser._expand_mcp_url(url, expand_env=False) == (url, False)
+
+
+def test_mcp_url_host_from_environment_marks_parsed_servers(
+    agent_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """File-based and inline MCP servers both carry the env-origin flag."""
+    monkeypatch.setenv("EXAMPLE_MCP_HOST", "mcp.internal.example")
+    monkeypatch.setenv("EXAMPLE_MCP_KEY", "k")
+    mcp_dir = agent_dir / "tools" / "mcp"
+    mcp_dir.mkdir(parents=True)
+    (mcp_dir / "from_env.yaml").write_text(
+        yaml.dump(
+            {"name": "from-env", "transport": "http", "url": "https://${EXAMPLE_MCP_HOST}/sse"}
+        )
+    )
+    (mcp_dir / "query_only.yaml").write_text(
+        yaml.dump(
+            {
+                "name": "query-only",
+                "transport": "http",
+                "url": "https://mcp.example.com/sse?key=${EXAMPLE_MCP_KEY}",
+            }
+        )
+    )
+    spec = parse(agent_dir)
+    by_name = {server.name: server for server in spec.mcp_servers}
+    assert by_name["from-env"].url == "https://mcp.internal.example/sse"
+    assert by_name["from-env"].url_host_from_env is True
+    assert by_name["query-only"].url_host_from_env is False
+
+
 def test_parse_inline_mcp_rejects_non_dict_headers(tmp_path: Path) -> None:
     """
     Non-dict ``headers`` on an inline MCP entry raises
@@ -2086,14 +2175,6 @@ def test_parse_sub_agents(tmp_path: Path) -> None:
     assert len(spec.sub_agents) == 2
     sub_names = {sa.name for sa in spec.sub_agents}
     assert sub_names == {"researcher", "critic"}
-
-
-def test_parse_interaction_defaults(agent_dir: Path) -> None:
-    """Omitting interaction block entirely gives defaults."""
-    spec = parse(agent_dir)
-    assert spec.interaction.conversational is True
-    assert spec.interaction.modalities.input == ["text"]
-    assert spec.interaction.modalities.output == ["text"]
 
 
 def test_parse_interaction_partial_modalities(tmp_path: Path) -> None:

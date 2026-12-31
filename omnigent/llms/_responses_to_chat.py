@@ -10,7 +10,8 @@ Responses API format that the public ``Client`` exposes.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from typing import Any
+from io import StringIO
+from typing import Any, TypedDict
 
 from omnigent.llms.types import (
     FunctionCallOutput,
@@ -316,6 +317,12 @@ def _extract_delta_content(
     return "".join(text_pieces), "".join(reasoning_pieces)
 
 
+class _StreamingToolCall(TypedDict):
+    id: str
+    name: str
+    arguments: StringIO
+
+
 async def chat_stream_to_response_events(
     chunks: AsyncIterator[dict[str, Any]],
     model: str,
@@ -337,8 +344,7 @@ async def chat_stream_to_response_events(
         e.g. ``"kimi-k2-instruct"``.
     """
     accumulated_text = ""
-    # tool_calls_by_index: {index: {"id": ..., "name": ..., "arguments": ...}}
-    tool_calls_by_index: dict[int, dict[str, str]] = {}
+    tool_calls_by_index: dict[int, _StreamingToolCall] = {}
     usage_dict: dict[str, Any] | None = None
     # Tracks whether a reasoning.started event has been emitted for the
     # current reasoning run; reset when a text delta arrives (reasoning
@@ -386,12 +392,10 @@ async def chat_stream_to_response_events(
         for tc_delta in delta.get("tool_calls") or []:
             idx = tc_delta.get("index", 0)
             if idx not in tool_calls_by_index:
-                # Accumulator: id/name are overwritten on first chunk,
-                # arguments is appended to across chunks.
                 tool_calls_by_index[idx] = {
                     "id": "",
                     "name": "",
-                    "arguments": "",
+                    "arguments": StringIO(),
                 }
             entry = tool_calls_by_index[idx]
             if tc_id := tc_delta.get("id"):
@@ -400,7 +404,7 @@ async def chat_stream_to_response_events(
                 if name := func.get("name"):
                     entry["name"] = name
                 if args := func.get("arguments"):
-                    entry["arguments"] += args
+                    entry["arguments"].write(args)
 
         # Capture usage from final chunk
         if chunk.get("usage"):
@@ -416,7 +420,7 @@ async def chat_stream_to_response_events(
             FunctionCallOutput(
                 call_id=tc["id"],
                 name=tc["name"],
-                arguments=tc["arguments"],
+                arguments=tc["arguments"].getvalue(),
             )
         )
 

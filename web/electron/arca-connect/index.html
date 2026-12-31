@@ -759,6 +759,15 @@
         width: 100%;
         background: var(--secondary);
       }
+      /* A failed run offers Cancel and Retry side by side, both secondary. */
+      body[data-result="error"] #cancel,
+      body[data-result="error"] #confirm {
+        display: inline-flex;
+        flex: 1;
+        width: auto;
+        background: var(--secondary);
+        color: var(--popover-foreground);
+      }
       body[data-result="success"] {
         height: 200px;
       }

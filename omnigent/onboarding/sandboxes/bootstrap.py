@@ -41,12 +41,13 @@ from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 
 import click
-import httpx
 
 from omnigent.cli_invocation import cli_invocation
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+
+    import httpx
 
     from omnigent.onboarding.sandboxes.base import RemoteProcess, SandboxLauncher
 
@@ -335,6 +336,9 @@ def _probe_server(server_url: str) -> httpx.Response | None:
         unreachable — the caller treats that as "shape unknown" and
         lets the in-sandbox login surface the real connectivity error.
     """
+    # Local import: httpx is only needed once a sandbox is actually bootstrapped.
+    import httpx
+
     try:
         from omnigent.telemetry.request_headers import client_identity_headers
 
@@ -379,6 +383,8 @@ def _workspace_org_id(workspace_host: str) -> str | None:
     :returns: The id, e.g. ``"4168070633950167"``, or ``None`` when
         the header is absent or the workspace is unreachable.
     """
+    import httpx
+
     try:
         response = httpx.get(f"{workspace_host}/login.html", timeout=10.0)
     except httpx.HTTPError:
@@ -682,6 +688,7 @@ def connect_sandbox_host(
         f"▸ Registering sandbox '{sandbox_id}' as a host with {display_server_url(server_url)}"
     )
     # The executed command keeps the wire URL — it must work verbatim in-sandbox.
+    launcher.prepare_connect(sandbox_id)
     if host_name is not None:
         set_sandbox_host_name(launcher, sandbox_id, host_name)
     click.echo(f"  → running `{cli_invocation()} host` in the sandbox (Ctrl-C to detach)")

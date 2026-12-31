@@ -1,91 +1,147 @@
 /**
- * A space's link (`/space/:spaceId`). Opening it fresh in a new tab fills the screen and collapses
- * the sidebar; opening it from inside Omnigent restores its last full-screen mode (default full
- * screen) and leaves the sidebar as it is.
+ * A space's link (`/space/:spaceId`). It opens the space in the mode the viewer last chose for it
+ * (default full screen), and never changes the sidebar.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { joinTitle, useDocumentTitle } from "@/lib/documentTitle";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
 
 import { PageScroll } from "@/components/PageScroll";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-import { Link, useLocation, useNavigate, useParams } from "@/lib/routing";
+import { SidebarDataContext } from "@/hooks/useSidebarData";
+import { Link, useLocation, useNavigate, useParams, useRebasePath } from "@/lib/routing";
 import {
   beginSpaceOpening,
   endSpaceOpening,
-  rememberSpaceFullScreen,
+  SPACE_FULL_SCREEN_PARAM,
   spaceOpensFullScreen,
   withSpaceFullScreen,
 } from "@/lib/spaceRailTabs";
-import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
+import { startSpaceOpen } from "./openSpace";
+import { onSpaceOpenStart } from "./useOpenSpaceInPlace";
 import { SpaceUnavailable } from "./SpaceUnavailable";
-import { appPathFromUrl, spaceOpenKeepsSidebar } from "./spaceNavigation";
-import { spaceContentQuery, useLinkedSpacesSync, useSpace } from "./spaceQueries";
+import { appPathFromUrl, onSpaceNavigation, spaceOpenIsInApp } from "./spaceNavigation";
+import { useLinkedSpacesSync, useSpace } from "./spaceQueries";
 
 export function SpaceOpenPage() {
   const { spaceId = "" } = useParams<{ spaceId: string }>();
   const location = useLocation();
-  const keepSidebar = spaceOpenKeepsSidebar(location);
   const isMobile = useIsMobileViewport();
   const fullScreen = useMemo(
-    () => (!keepSidebar || isMobile ? true : spaceOpensFullScreen(spaceId)),
+    () => (isMobile ? true : spaceOpensFullScreen(spaceId)),
     // Capture once per navigation so updating the remembered mode during open does not re-trigger it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [keepSidebar, isMobile, spaceId, location.key],
+    [isMobile, spaceId, location.key],
   );
   const space = useSpace(spaceId);
+  useDocumentTitle(joinTitle(space.data?.name, "Spaces"));
   // Showing the space here links it to the session it opens; that session's panel must list it
   // before the page moves there, so the link's answer is kept in the cache.
   useLinkedSpacesSync();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const rebasePath = useRebasePath();
   const go = useCallback(
     (url: string) => {
       const path = appPathFromUrl(url);
-      navigate(fullScreen ? withSpaceFullScreen(path, spaceId) : path, {
-        replace: true,
-        // The session's URL is a new entry, so its state carries the decision made here.
-        state: { keepSidebar },
-      });
+      navigate(fullScreen ? withSpaceFullScreen(path, spaceId) : path, { replace: true });
     },
-    [navigate, spaceId, keepSidebar, fullScreen],
+    [navigate, spaceId, fullScreen],
   );
   const [openError, setOpenError] = useState<unknown>(undefined);
   const [attempt, setAttempt] = useState(0);
+  // The sessions the sidebar has loaded, read as the open begins: a session among them exists.
+  const loadedRows = useContext(SidebarDataContext)?.loadedRows;
+  const loadedRowsRef = useRef(loadedRows);
+  // A menu open started while this page is up wins; each navigation here, or Retry, starts over.
+  const supersededRef = useRef(false);
+  useEffect(() => {
+    supersededRef.current = false;
+    setOpenError(undefined);
+  }, [location.key, spaceId]);
+  useEffect(
+    () =>
+      onSpaceOpenStart(() => {
+        supersededRef.current = true;
+      }),
+    [],
+  );
+  loadedRowsRef.current = loadedRows;
 
   const data = space.data;
   const error = space.isError ? space.error : openError;
   const failed = error !== undefined;
   // A link opened in this tab shows the opening screen until the space is on screen beside its
   // session, instead of the session it moves to (see `opening` in the space rail's store). Each
-  // attempt begins it again, so Retry is covered too.
+  // attempt begins it again, so Retry is covered too. Read in the effect, after the app root
+  // records the committed path in its layout effect.
   useEffect(() => {
-    if (!keepSidebar && !failed) beginSpaceOpening(spaceId, data?.name ?? null);
-  }, [spaceId, keepSidebar, data?.name, attempt, failed]);
+    if (!failed && !spaceOpenIsInApp(location)) beginSpaceOpening(spaceId, data?.name ?? null);
+  }, [spaceId, location, data?.name, attempt, failed]);
   useEffect(() => {
     if (failed) endSpaceOpening(spaceId);
   }, [failed, spaceId]);
-  // The content loads while the viewer's session is looked up, so its frame finds it there.
-  useEffect(() => {
-    if (data?.published_revision) {
-      void queryClient.prefetchQuery(spaceContentQuery(data, data.published_revision));
-    }
-  }, [data, queryClient]);
   useEffect(() => {
     if (data === undefined) return undefined;
     let cancelled = false;
-    setOpenError(undefined);
-    if (!keepSidebar && !isMobile) rememberSpaceFullScreen(spaceId, true);
-    const open = (url: string) => {
-      if (!cancelled) go(url);
+    // A space opened from the Spaces menu meanwhile wins: this open then changes nothing more.
+    // Watched past this page's unmount too, for the open's remembered-session correction.
+    let supersededLater = false;
+    let ownedPath: string | null = null;
+    let left = false;
+    const stopWatchingOpen = onSpaceOpenStart(() => {
+      supersededLater = true;
+    });
+    const stopWatchingNavigation = onSpaceNavigation((pathname, search) => {
+      if (ownedPath === null || left) return;
+      const shownSpace = new URLSearchParams(search).get(SPACE_FULL_SCREEN_PARAM);
+      if (pathname !== ownedPath || (shownSpace !== null && shownSpace !== spaceId)) left = true;
+    });
+    const stopWatching = () => {
+      stopWatchingOpen();
+      stopWatchingNavigation();
     };
-    openSpaceFullScreen(data, open, { keepSidebar, fullScreen }).catch((failure: unknown) => {
-      if (!cancelled) setOpenError(failure);
+    const superseded = () => supersededRef.current || supersededLater || left;
+    let atKnownSession = false;
+    setOpenError(undefined);
+    // StrictMode mounts effects twice. Start only after its first cleanup has run, so it cannot
+    // send duplicate link requests or create two new-session handoffs.
+    queueMicrotask(() => {
+      if (cancelled || superseded()) {
+        stopWatching();
+        return;
+      }
+      const opening = startSpaceOpen(
+        data,
+        (url) => {
+          if (cancelled || superseded()) return;
+          const pathname = new URL(appPathFromUrl(url), window.location.origin).pathname;
+          ownedPath = rebasePath(pathname).replace(/\/+$/, "") || "/";
+          go(url);
+        },
+        {
+          fullScreen,
+          loadedRows: loadedRowsRef.current,
+          queryClient,
+          wanted: () => !cancelled && !superseded(),
+        },
+      );
+      atKnownSession = opening.atKnownSession;
+      void opening.done.finally(stopWatching).catch(() => {});
+      void opening.done.catch((failure: unknown) => {
+        if (!cancelled && !superseded()) setOpenError(failure);
+      });
     });
     return () => {
-      cancelled = true;
+      // A known session opens immediately; its background correction checks the current page.
+      if (!atKnownSession) {
+        cancelled = true;
+        stopWatching();
+      }
     };
-  }, [data, go, keepSidebar, isMobile, fullScreen, spaceId, attempt]);
+    // Each navigation to this page opens the space again, even when its details are cached.
+  }, [data, go, fullScreen, attempt, queryClient, location.key, rebasePath, spaceId]);
 
   if (error === undefined) {
     return (
@@ -106,6 +162,8 @@ export function SpaceOpenPage() {
         spaceId={spaceId}
         error={error}
         onRetry={() => {
+          // The viewer asks for this space again, over any earlier choice.
+          supersededRef.current = false;
           if (space.isError) void space.refetch();
           else {
             // Cleared here, so the opening screen begins before the attempt opens the space.

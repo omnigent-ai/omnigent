@@ -1,4 +1,8 @@
-import { useCallback, useEffect, type KeyboardEvent, type ReactNode } from "react";
+import { joinTitle, useDocumentTitle } from "@/lib/documentTitle";
+import { useQuery } from "@tanstack/react-query";
+import { getProject, projectByIdKey } from "@/lib/projectsApi";
+import { ProjectFileViewerHost } from "@/projectHome/ProjectFileViewer";
+import { useCallback, useEffect, useMemo, type KeyboardEvent, type ReactNode } from "react";
 import { PageScroll } from "@/components/PageScroll";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
@@ -39,7 +43,15 @@ const SESSION_PANEL_MIN_WIDTH_PX = 360;
 export function ProjectHomePage() {
   const { projectName = "" } = useParams<{ projectName: string }>();
   const isMobile = useIsMobileViewport();
-  const { projectId, canCreateSession } = useFactoryProject(projectName);
+  const { projectId, canCreateSession, permissionLevel, owner } = useFactoryProject(projectName);
+  // Share the open project's display record with navigation, including its owner.
+  useQuery({
+    queryKey: projectByIdKey(projectId),
+    queryFn: () => getProject(projectId!),
+    enabled: projectId !== null && !owner,
+    staleTime: 30_000,
+    retry: false,
+  });
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -66,35 +78,42 @@ export function ProjectHomePage() {
   // Each project starts unfiltered.
   useEffect(() => () => setSearchQuery(""), [projectName, requestedId, setSearchQuery]);
 
-  function closeComposerOnEscape(event: KeyboardEvent<HTMLDivElement>) {
-    // Portaled menus bubble through React too; they handle their own Escape.
-    if (
-      event.key === "Escape" &&
-      !event.defaultPrevented &&
-      event.currentTarget.contains(event.target as Node)
-    ) {
-      // Handled here, so an open session panel stays.
-      event.preventDefault();
-      setComposerOpen(false);
-    }
-  }
+  const closeComposerOnEscape = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>) => {
+      // Portaled menus bubble through React too; they handle their own Escape.
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        event.currentTarget.contains(event.target as Node)
+      ) {
+        // Handled here, so an open session panel stays.
+        event.preventDefault();
+        setComposerOpen(false);
+      }
+    },
+    [setComposerOpen],
+  );
 
-  const composer = composerOpen ? (
-    <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex justify-center px-4 pb-6">
-      <div
-        data-testid="project-floating-composer"
-        // drop-shadow() takes no spread, so this can't use the spread-based shadow tokens.
-        className="project-floating-composer pointer-events-auto w-full max-w-3xl [filter:drop-shadow(0_16px_48px_rgb(var(--ui-shadow-neutral-rgb)/0.2))]"
-        onKeyDown={closeComposerOnEscape}
-      >
-        <NewChatLandingScreen
-          projectName={projectName}
-          onSessionStarted={() => setComposerOpen(false)}
-          onClose={() => setComposerOpen(false)}
-        />
-      </div>
-    </div>
-  ) : null;
+  const composer = useMemo(
+    () =>
+      composerOpen ? (
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex justify-center px-4 pb-6">
+          <div
+            data-testid="project-floating-composer"
+            // drop-shadow() takes no spread, so this can't use the spread-based shadow tokens.
+            className="project-floating-composer pointer-events-auto w-full max-w-3xl [filter:drop-shadow(0_16px_48px_rgb(var(--ui-shadow-neutral-rgb)/0.2))]"
+            onKeyDown={closeComposerOnEscape}
+          >
+            <NewChatLandingScreen
+              projectName={projectName}
+              onSessionStarted={() => setComposerOpen(false)}
+              onClose={() => setComposerOpen(false)}
+            />
+          </div>
+        </div>
+      ) : null,
+    [composerOpen, projectName, closeComposerOnEscape, setComposerOpen],
+  );
   const overlayClearance = composerOpen ? "10rem" : undefined;
   const sessionsBoard = (
     <ProjectSessionsHome
@@ -108,6 +127,7 @@ export function ProjectHomePage() {
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
+      <ProjectFileViewerHost projectId={projectId} level={permissionLevel} />
       {/* Only the lanes and the panel scroll; the page stays put. */}
       <PageScroll
         className="overflow-hidden"
@@ -148,6 +168,7 @@ function ProjectSessionsHome({
   composer: ReactNode;
   overlayClearance?: string;
 }) {
+  useDocumentTitle(joinTitle(projectName, "Board"));
   // Phones have no room beside the board; their cards open the full session.
   const [searchParams] = useSearchParams();
   const panelSessionId = isMobile ? null : searchParams.get(PROJECT_PANEL_SESSION_PARAM);
