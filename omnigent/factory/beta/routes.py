@@ -47,7 +47,7 @@ from omnigent.factory.beta.store import (
     cipher_unavailable,
 )
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
-from omnigent.factory.team import FactoryTeam
+from omnigent.factory.team import FactoryTeam, require_factory_team
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
@@ -97,6 +97,21 @@ async def owner_scope(
             request.app.state.factory_owner_scope, caller.project.user_id
         )
     return nullcontext()
+
+
+async def creator_write(
+    request: Request,
+    caller: BetaCaller,
+    action: Callable[..., Awaitable[dict[str, Any]]],
+    *args: Any,
+) -> dict[str, Any]:
+    """Run *action*, a change only the creator's controls allow, with the team read once.
+    A Manager's change acts on watchers that run as the owner, so all of it runs in the
+    owner's account scope."""
+    team = await asyncio.to_thread(require_factory_team, request.app.state.factory, caller.project)
+    require_creator_controls(caller, team)
+    with await owner_scope(request, caller, True):
+        return await action(request, caller, team, *args)
 
 
 def _not_found() -> OmnigentError:

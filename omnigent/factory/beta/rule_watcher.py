@@ -57,8 +57,10 @@ def save_rule(
     rule: ConnectionRule,
     agent: tuple[str, tuple[str, ...]] | None,
     placement: ManagerPlacement | None,
+    actor: str | None,
 ) -> None:
-    """Insert *rule* once per source and start its watcher, as Slack's link save does.
+    """Insert *rule* once per source and start its watcher, as Slack's link save does. The
+    rule and its watcher are its owner's; *actor* asked.
 
     With no *placement*, :func:`saved_watcher` found the stored rule's task, so a retry reads
     it and writes nothing. A retry whose earlier start left no task starts the watcher again.
@@ -72,7 +74,7 @@ def save_rule(
         factory.queue_usage(
             "connection.added",
             project_id=rule.project_id,
-            user_id=rule.created_by,
+            user_id=actor,
             author="person",
             props={"provider": rule.provider},
         )
@@ -94,7 +96,7 @@ def save_rule(
         rule_target(rule),
         agent_id,
         placement=placement,
-        actor=project.user_id,
+        actor=actor,
         mcp_services=mcp_services,
     )
 

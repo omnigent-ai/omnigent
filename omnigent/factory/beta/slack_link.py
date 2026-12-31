@@ -22,7 +22,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
@@ -46,6 +46,7 @@ from omnigent.factory.beta.reply_settings import (
 from omnigent.factory.beta.routes import (
     BetaCaller,
     BetaGate,
+    creator_write,
     owner_scope,
     require_creator_controls,
 )
@@ -778,22 +779,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
     def beta(request: Request) -> SqlAlchemyBetaFactoryStore:
         return request.app.state.factory.beta
-
-    async def creator_write(
-        request: Request,
-        caller: BetaCaller,
-        action: Callable[..., Awaitable[dict[str, Any]]],
-        *args: Any,
-    ) -> dict[str, Any]:
-        """Run *action*, a change only the creator's controls allow, with the team read once.
-        A Manager's change acts on watchers that run as the owner, so all of it runs in the
-        owner's account scope."""
-        team = await asyncio.to_thread(
-            require_factory_team, request.app.state.factory, caller.project
-        )
-        require_creator_controls(caller, team)
-        with await owner_scope(request, caller, True):
-            return await action(request, caller, team, *args)
 
     async def add_manager_states(
         request: Request,
