@@ -117,7 +117,7 @@ async function connectTickets() {
   return { list, name, reads, response, lookupStarted, show };
 }
 
-it.each(["Allow", "Don’t allow", "Not now", "Escape", "overlay"])(
+it.each(["Allow", "Not now", "Escape", "overlay"])(
   "answers only the visible request when stale %s input arrives before the next project is named",
   async (input) => {
     const { list, name, reads, response, lookupStarted } = await connectTickets();
@@ -214,3 +214,59 @@ it("arms the queued visible request afresh after allowing the previous project",
   await waitFor(() => expect(response("project-b")).toMatchObject({ ok: true }));
   expect(reads).toEqual(["project-a", "project-b"]);
 });
+
+it.each(["Not now", "Escape", "overlay"])(
+  "ignores repeated %s dismissal input after the next request is armed",
+  async (input) => {
+    const { list, name, reads, response } = await connectTickets();
+    list("project-a");
+    await name("project-a", "Project A");
+    list("project-b");
+    await name("project-b", "Project B");
+    const dismiss = (repeated: boolean) => {
+      if (input === "Escape") {
+        fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape", repeat: repeated });
+      } else if (input === "overlay") {
+        const overlay = document.querySelector('[data-slot="dialog-overlay"]')!;
+        fireEvent.pointerDown(overlay, { button: 0, pointerType: "mouse", isPrimary: true });
+        fireEvent.click(overlay, { detail: repeated ? 2 : 1 });
+      } else {
+        fireEvent.click(screen.getByRole("button", { name: "Not now" }), {
+          detail: repeated ? 2 : 1,
+        });
+      }
+    };
+    now += SPACE_PENDING_INPUT_ARM_DELAY_MS;
+    dismiss(false);
+    await waitFor(() => expect(response("project-a")).toMatchObject({ ok: false }));
+    expect(screen.getByRole("dialog")).toHaveTextContent("Project B");
+    now += SPACE_PENDING_INPUT_ARM_DELAY_MS;
+    await act(async () => dismiss(true));
+    expect(screen.getByRole("dialog")).toHaveTextContent("Project B");
+    expect(response("project-b")).toBeUndefined();
+    expect(reads).toEqual([]);
+    dismiss(false);
+    await waitFor(() => expect(response("project-b")).toMatchObject({ ok: false }));
+  },
+);
+
+it.each(["Escape", "Not now"])(
+  "waits for the visible request to arm before dismissing with %s",
+  async (input) => {
+    const { list, name, reads, response } = await connectTickets();
+    list("project-a");
+    await name("project-a", "Project A");
+    const dismiss = () => {
+      if (input === "Escape") fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      else fireEvent.click(screen.getByRole("button", { name: "Not now" }), { detail: 1 });
+    };
+    await act(async () => dismiss());
+    expect(screen.getByRole("dialog")).toHaveTextContent("Project A");
+    expect(response("project-a")).toBeUndefined();
+    now += SPACE_PENDING_INPUT_ARM_DELAY_MS;
+    dismiss();
+    await waitFor(() => expect(response("project-a")).toMatchObject({ ok: false }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(reads).toEqual([]);
+  },
+);
