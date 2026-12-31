@@ -3074,15 +3074,16 @@ async def test_host_tunnel_session_stop_status_round_trip(host_app) -> None:
             runner_id=frame.runner_id,
             status="stopped",
         )
-        await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(reply)})
-        assert await asyncio.wait_for(task, timeout=budget(2.0)) == "stopped"
-        assert not connection.pending_session_stop_status
         second = asyncio.create_task(
             query_session_stop_status(registry, _HOST_ID, "second-session", "second-generation")
         )
         outbound = await comm.receive_output(timeout=budget(2.0))
         next_frame = decode_host_frame(outbound["text"])
         assert isinstance(next_frame, HostSessionStopStatusFrame)
+        await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(reply)})
+        assert await asyncio.wait_for(task, timeout=budget(2.0)) == "stopped"
+        assert list(connection.pending_session_stop_status) == [next_frame.request_id]
+        assert not second.done()
         # Duplicate and unsolicited results cannot complete another pending query.
         await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(reply)})
         reply.request_id = "unknown"

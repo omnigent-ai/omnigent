@@ -1774,6 +1774,8 @@ async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
         ("no_grant", "not_found"),
         ("family_nonowner", "session_not_owner"),
         ("agent", "not_found"),
+        ("wrong_replica", "wrong_replica"),
+        ("spans_replicas", "family_spans_replicas"),
         ("deleted", "host_deleted"),
         ("unknown", "unknown"),
         ("offline", "host_not_connected"),
@@ -1789,7 +1791,9 @@ async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
         ("opted_out", "not_found"),
     ],
 )
-async def test_missing_history_owner_repair(runtime_init, db_uri, tmp_path, case, code) -> None:
+async def test_missing_history_owner_repair(
+    runtime_init, db_uri, tmp_path, monkeypatch, case, code
+) -> None:
     sessions = SqlAlchemyConversationStore(
         db_uri, f"sqlite:///{tmp_path / 'history.db'}" if case == "split_store" else None
     )
@@ -1800,6 +1804,12 @@ async def test_missing_history_owner_repair(runtime_init, db_uri, tmp_path, case
     hosts = HostStore(db_uri)
     app.state.host_store = hosts
     registry = app.state.host_registry
+    remote_host_id = _HOST_ID if case == "wrong_replica" else "c" * 32
+    monkeypatch.setattr(
+        app.state.runner_router,
+        "host_is_on_another_replica",
+        lambda host_id: case in {"wrong_replica", "spans_replicas"} and host_id == remote_host_id,
+    )
     comm = None
     task = None
     try:
@@ -1841,7 +1851,11 @@ async def test_missing_history_owner_repair(runtime_init, db_uri, tmp_path, case
                             else runner,
                             host_id=None
                             if case in {"empty", "no_host", "project_nonowner"}
-                            else _HOST_ID,
+                            else (
+                                remote_host_id
+                                if case == "spans_replicas" and member_id == sibling.id
+                                else _HOST_ID
+                            ),
                             workspace="/tmp/example",
                         )
                     )
@@ -1861,7 +1875,7 @@ async def test_missing_history_owner_repair(runtime_init, db_uri, tmp_path, case
             # The history loss is at the storage boundary; metadata and grants survive.
             with sessions._conv_engine.begin() as connection:
                 connection.execute(sa.delete(SqlConversation).where(SqlConversation.id == root))
-            if case not in {"offline", "other_host_owner"}:
+            if case not in {"offline", "other_host_owner", "wrong_replica"}:
                 host_app = FastAPI()
                 host_app.include_router(
                     create_host_tunnel_router(
@@ -2021,8 +2035,12 @@ async def test_missing_history_owner_repair(runtime_init, db_uri, tmp_path, case
                 )
                 assert sessions.get_labels(root, ("example",))["example"] == "value"
             else:
-                assert response.status_code == (404 if code == "not_found" else 409), response.text
+                status = {"not_found": 404, "wrong_replica": 400}.get(code, 409)
+                assert response.status_code == status, response.text
                 assert code in response.text
+                if case == "wrong_replica":
+                    assert response.json()["error"]["code"] == "wrong_replica"
+                    assert response.json()["error"]["slice_key"] == _HOST_ID
                 assert sessions.get_session_repair_members(root) == expected
                 assert "example" not in sessions.get_labels(root, ("example",))
             assert sessions.get_conversation(root) is None

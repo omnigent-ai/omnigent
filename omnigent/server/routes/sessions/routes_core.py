@@ -5986,6 +5986,16 @@ def register_core_routes(
             labels[muted_label_key(user_id)] = labels.pop(MUTED_LABEL_KEY)
         host_store = getattr(request.app.state, "host_store", None)
         registry = getattr(request.app.state, "host_registry", None)
+        host_ids = {member.host_id for member in members if member.host_id}
+        for host_id in host_ids:
+            if (
+                (registry is None or registry.get(host_id) is None)
+                and runner_router is not None
+                and await asyncio.to_thread(runner_router.host_is_on_another_replica, host_id)
+            ):
+                if len(host_ids) > 1:
+                    refuse("family_spans_replicas")
+                raise WrongReplicaError("session host is on another replica", host_id=host_id)
         semaphore = asyncio.Semaphore(4)
 
         async def verify(member: SessionRepairMember) -> None:
