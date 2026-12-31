@@ -64,6 +64,7 @@ from tests.server.helpers import (
     build_agent_bundle,
     create_test_agent,
     install_recording_runner,
+    observe_activity,
 )
 from tests.server.integration.test_managed_launch_failure_teardown import (
     _Env,
@@ -112,6 +113,20 @@ def auth_app(
     startup_permissions: SqlAlchemyPermissionStore,
 ) -> FastAPI:
     """The shared auth-enabled app, with managed sandboxes configured."""
+    return _auth_app(
+        db_uri, tmp_path, startup_permissions, local_single_user=getattr(request, "param", False)
+    )
+
+
+def _auth_app(
+    db_uri: str,
+    tmp_path: Path,
+    permissions: SqlAlchemyPermissionStore,
+    *,
+    local_single_user: bool = False,
+    **options: Any,
+) -> FastAPI:
+    """Build the auth-enabled sandbox app; *options* go to ``create_app``."""
     from omnigent.server.auth import UnifiedAuthProvider
 
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
@@ -121,10 +136,8 @@ def auth_app(
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifact_store,
         agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
-        permission_store=startup_permissions,
-        auth_provider=UnifiedAuthProvider(
-            source="header", local_single_user=getattr(request, "param", False)
-        ),
+        permission_store=permissions,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=local_single_user),
         host_store=HostStore(db_uri),
         sandbox_config=parse_sandbox_config(
             {
@@ -133,7 +146,22 @@ def auth_app(
                 "modal": {"image": "docker.io/test/omnigent-host:latest"},
             }
         ),
+        **options,
     )
+
+
+def test_runner_recovery_option_reaches_the_sandbox_startup_inputs(
+    auth_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    startup_permissions: SqlAlchemyPermissionStore,
+) -> None:
+    """With sandboxes configured, create_app builds its startup inputs with the option."""
+    assert auth_app.state.startup_inputs.runner_recovery_enabled is True
+    app = _auth_app(db_uri, tmp_path / "off", startup_permissions, runner_inputs_recovery=False)
+    inputs = app.state.startup_inputs
+    assert inputs is app.state.session_inputs
+    assert inputs.runner_recovery_enabled is False
 
 
 @pytest_asyncio.fixture
@@ -172,7 +200,7 @@ async def _create(env: _Env, *, name: str = "startup-probe", **options: Any) -> 
     "case", ["failed", "cancelled", "settle", "retry", "ceiling", "snapshot", "flag_off"]
 )
 async def test_saved_queue_admission_matches_visible_waiting_inputs(
-    teardown_env: _Env, case: str
+    teardown_env: _Env, case: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # This real-store journey guards hidden leftovers filling admission while the view is empty.
     env = teardown_env
@@ -198,6 +226,10 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
 
     startup = env.app.state.startup_inputs
     if case == "flag_off":
+        updated_at = env.conv_store.get_conversation(session_id).updated_at
+        monkeypatch.setattr(
+            "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: updated_at
+        )
         with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:
             accepted = env.conv_store.append(session_id, [saved("in_progress")])[0]
         appends = [
@@ -868,6 +900,29 @@ async def test_saved_input_survives_service_recreation_and_dispatches_once(
         await runner.aclose()
 
 
+async def test_a_delivered_saved_input_logs_no_http_status(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The server delivers a saved first message itself, with no HTTP response of its own.
+    env = startup_env
+    forwarded: list[dict[str, Any]] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    try:
+        session_id = await _create(env)
+        entry = _bind(env, session_id)
+        observer = observe_activity()
+
+        await env.app.state.startup_inputs._deliver(env.app, session_id, entry)
+
+        assert len([event for event in forwarded if event.get("type") == "message"]) == 1
+        (delivered,) = observer.named("session.input")
+        assert (delivered.session_id, delivered.http_status) == (session_id, None)
+        assert delivered.attributes["outcome"] == "accepted"
+        assert delivered.body.type == "message"
+    finally:
+        await runner.aclose()
+
+
 @pytest.mark.parametrize("origin", [None, "loop"])
 async def test_refused_delivery_retains_input_until_explicit_retry(
     startup_env: _Env,
@@ -1254,6 +1309,7 @@ async def test_multipart_input_keeps_attachment_in_session_namespace(
         )
     else:
         metadata["agent_id"] = agent["id"]
+    observer = observe_activity()
     create = env.client.post(
         "/v1/sessions",
         data={"metadata": json.dumps(metadata)},
@@ -1302,6 +1358,21 @@ async def test_multipart_input_keeps_attachment_in_session_namespace(
     assert blocks[0]["type"] == "input_file" and blocks[0]["filename"] == "context.txt"
     stored = SqlAlchemyFileStore(db_uri).get(blocks[0]["file_id"], session_id=session_id)
     assert stored is not None and stored.session_id == session_id
+    # A JSON create logs itself even once its request was cancelled, as it finishes
+    # unattended; a multipart create with an agent upload logs nothing then. The
+    # initial file isn't an upload of its own.
+    created = observer.named("session.created")
+    if cancelled and bundled:
+        assert created == []
+    else:
+        [activity] = created
+        assert (activity.session_id, activity.http_status, activity.error) == (
+            session_id,
+            201,
+            None,
+        )
+        assert activity.attributes.get("bundled", False) is bundled
+    assert observer.named("file.uploaded") == []
     downloaded = await env.client.get(
         f"/v1/sessions/{session_id}/resources/files/{stored.id}/content"
     )
@@ -1693,6 +1764,7 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
 
     env = startup_env
     session_id = await _create(env, initial_input=_INPUT if with_first else None)
+    observer = observe_activity()
     texts = [_TEXT] if with_first else []
     for text in ("Second startup instruction", "Third startup instruction"):
         event = {
@@ -1784,6 +1856,19 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
     turns = [event for event in forwarded if event.get("type") == "message"]
     assert [turn["content"][-1]["text"] for turn in turns] == texts
     assert env.conv_store.list_pending_inputs(session_id) == []
+    for text in ("Second startup instruction", "Third startup instruction"):
+        # Saving a follow-up logs 202 with no outcome, as its retry does, and
+        # delivering it logs its outcome with no HTTP status.
+        logs = [
+            (r.session_id, r.http_status, r.attributes.get("outcome"))
+            for r in observer.named("session.input")
+            if r.body.data["content"][-1]["text"] == text
+        ]
+        assert logs == [
+            (session_id, 202, None),
+            (session_id, 202, None),
+            (session_id, None, "accepted"),
+        ]
     if question_wake:
         assert wake_rejection is not None
         assert wake_rejection.http_status == 409
@@ -2320,6 +2405,7 @@ async def test_undelivered_inputs_name_the_transcript_items_around_them(
     assert response.json()["failed_inputs"] == [second]
 
 
+@pytest.mark.usefixtures("frozen_recurrence_clock")
 async def test_registration_timeout_fences_prompt_before_provider_hint(
     startup_env: _Env, db_uri: str
 ) -> None:

@@ -14,11 +14,12 @@ and so do spaces, keyed by ``space_id``, behind
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TypeVar
 
 from omnigent.entities import (
     Account,
+    Project,
     ResolvedAccess,
     ScheduledTaskPermission,
     SessionPermission,
@@ -265,7 +266,11 @@ class PermissionStore(ABC):
 
     @abstractmethod
     def list_for_sessions(
-        self, conversation_ids: list[str], *, user_id: str | None = None
+        self,
+        conversation_ids: list[str],
+        *,
+        user_id: str | None = None,
+        after_user_ids: Mapping[str, str] | None = None,
     ) -> dict[str, list[SessionPermission]]:
         """Return all grants for multiple sessions in one batched query.
 
@@ -274,6 +279,10 @@ class PermissionStore(ABC):
         Without that filter, it includes all users, including
         the ``"__public__"`` sentinel. Callers filter in memory
         for the specific user or owner they care about.
+
+        :param after_user_ids: Per-session exclusive user-id bounds from ordered
+            grant prefixes. Other sessions are unrestricted; callers merge
+            their prefixes with the returned grants.
 
         :param conversation_ids: List of conversation IDs to fetch,
             e.g. ``["conv_abc123", "conv_def456"]``.  An empty list
@@ -444,6 +453,8 @@ class PermissionStore(ABC):
         user_id: str | None,
         conversation_id: str,
         required_level: int,
+        *,
+        project_id: str | None = None,
     ) -> bool:
         """Check whether *user_id* has a grant at *required_level* or above.
 
@@ -454,9 +465,77 @@ class PermissionStore(ABC):
         :param user_id: The authenticated user, or ``None`` if unauthenticated.
         :param conversation_id: The session to check.
         :param required_level: Minimum numeric level needed.
+        :param project_id: The loaded root session's project, when checking session access.
+            Apply :meth:`filter_session_access` before accepting its stored grants.
         :returns: ``True`` if a sufficient grant exists, ``False`` otherwise.
         """
         ...
+
+    def check_access_with_snapshot(
+        self, user_id: str | None, root_id: str, required_level: int, *, project_id: str | None
+    ) -> tuple[bool, Callable[[], ResolvedAccess]]:
+        """:meth:`check_access` on a root, and a getter of the grants its live project leaves."""
+        # Called as stores that predate its keywords take it; the getter reads the grants again.
+        options = {"project_id": project_id} if project_id else {}
+
+        def snapshot() -> ResolvedAccess:
+            access = self.resolve_access(user_id, root_id)
+            return self.filter_session_access(
+                user_id, root_id, access, project_id=project_id, factory_project=True
+            )
+
+        return self.check_access(user_id, root_id, required_level, **options), snapshot
+
+    def factory_projects(self, project_ids: list[str]) -> dict[str, Project]:
+        """The projects among *project_ids* the live Factory policy governs; none read when off."""
+        from omnigent.server.session_sharing import factory_projects
+
+        return factory_projects(self.storage_location, project_ids)
+
+    def session_policy_project(self, project_id: str) -> Project | None:
+        """The project row this access check already read, whatever its flags; no store read."""
+        from omnigent.server.session_sharing import read_session_policy_project
+
+        return read_session_policy_project(self.storage_location, project_id)
+
+    def filter_session_access(
+        self,
+        user_id: str | None,
+        conversation_id: str,
+        access: ResolvedAccess,
+        *,
+        project_id: str | None,
+        factory_project: bool | None = None,
+    ) -> ResolvedAccess:
+        """Keep ownership and inherited access, ignoring session shares in Factory projects.
+
+        The default SQL policy drops non-owner and public session grants. A store
+        providing folder inheritance must override this to retain that inherited
+        level. No grant rows are deleted. Only a granted non-owner in a project
+        incurs one project primary-key read, and none while Factory is off.
+        A list page that already decided the project passes *factory_project* and reads nothing.
+        """
+        del user_id, conversation_id
+        from omnigent.server.auth import LEVEL_OWNER
+        from omnigent.server.session_sharing import factory_project_ids
+        from omnigent.server.sharing_settings import effective_public_level
+
+        if (
+            project_id is None
+            or access.user_grant_level == LEVEL_OWNER
+            or (
+                access.user_grant_level is None
+                and effective_public_level(access.public_grant_level) is None
+            )
+        ):
+            return access
+        if factory_project is None:
+            factory_project = project_id in factory_project_ids(
+                self.storage_location, [project_id]
+            )
+        if not factory_project:
+            return access
+        return ResolvedAccess(access.is_admin, None, None)
 
     @abstractmethod
     def get_permission_level(

@@ -33,6 +33,7 @@ from omnigent.factory.beta.kpi_values import (
 from omnigent.factory.beta.kpis import get_tool, set_tool
 from omnigent.factory.beta.mandates import propose_tool
 from omnigent.factory.beta.memory import (
+    MemoryEdit,
     MemoryList,
     MemoryRead,
     MemorySearch,
@@ -55,6 +56,9 @@ from omnigent.factory.beta.slack_threads import (
 )
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
+from omnigent.factory.beta.work_rules_tools import SetWorkRules
+from omnigent.factory.beta.work_rules_tools import get_tool as get_work_rules_tool
+from omnigent.factory.beta.work_rules_tools import set_tool as set_work_rules_tool
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
 from omnigent.factory.memory_layout import (
@@ -89,6 +93,7 @@ class BetaToolCall:
     project: Project
     arguments: dict[str, Any]
     actor: dict[str, str] | None
+    level: int | None = None
 
 
 @dataclass(frozen=True)
@@ -113,6 +118,8 @@ TOOLS: dict[str, BetaTool] = {
         "Reserve one Slack reply for a ticket's slack-thread label. Only the current "
         "router session may call. Give the ticket UUID and exact text to post. "
         "No slot, no post: post once to the returned channel_id and thread_ts only. "
+        "With top_level=true, it reserves a post at the top level of the ticket's linked "
+        "channel instead, and returns no thread_ts. "
         "Duplicates and hourly limits are refused. Then call slack_thread_reply_record.",
         ReplySlot.model_json_schema(),
         reserve_slack_reply,
@@ -136,6 +143,24 @@ TOOLS: dict[str, BetaTool] = {
         RecordLineStats.model_json_schema(),
         record_tool,
         min_level=LEVEL_EDIT,
+    ),
+    "work_rules_get": BetaTool(
+        "Read work rules and their revision before changing kinds or approvals. "
+        "Needs Viewer access.",
+        {"type": "object", "properties": {}, "additionalProperties": False},
+        get_work_rules_tool,
+    ),
+    "work_rules_set": BetaTool(
+        "Replace kinds and approvals. Only the current Lead may call; the asker is recorded. "
+        "Read work_rules_get first and pass its revision as base_revision. "
+        "Kinds without an id are new; kinds left out are removed. Adding kinds, custom approvals "
+        "without chosen approvers, or conditions applies directly. Other approval changes, "
+        "new built-in approvals or chosen approvers, and renaming, removing or reusing the "
+        "name of a kind an approval references become owner proposals and aren't applied. "
+        "Needs Manager access.",
+        SetWorkRules.model_json_schema(),
+        set_work_rules_tool,
+        min_level=LEVEL_MANAGE,
     ),
     "kpis_get": BetaTool(
         "Read this project's KPI definitions, or a role's with identity_id.",
@@ -275,7 +300,9 @@ class BetaToolProvider:
         if caller.level < tool.min_level:
             return _result("You need more access to the project for this tool", error=True)
         try:
-            output = tool.run(BetaToolCall(runtime, conversation, project, arguments, actor))
+            output = tool.run(
+                BetaToolCall(runtime, conversation, project, arguments, actor, caller.level)
+            )
         except OmnigentError as exc:
             return _result(f"Refused: {exc.message}", error=True)
         except MemorySizeError as exc:
@@ -331,6 +358,7 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
         "read": MemoryRead,
         "delete": MemoryRead,
         "write": MemoryWrite,
+        "edit": MemoryEdit,
         "list": MemoryList,
         "search": MemorySearch,
     }[operation]
@@ -342,7 +370,7 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
         return _memory_output(memory.list_entries(options))
     if isinstance(options, MemorySearch):
         return _memory_output(memory.search(options))
-    writing = operation in {"write", "delete"}
+    writing = operation in {"write", "edit", "delete"}
     role = _memory_role(call, writing=writing)
     if writing and role is None:
         raise BetaStoreError("Only the current session of a project role can change memory.")
@@ -352,6 +380,9 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
             raise BetaStoreError("Only the Lead writes shared memory; send it a suggestion.")
         if not any(in_prefix(path, area) for area in ("/project", f"/identities/{role}")):
             raise BetaStoreError("A role cannot change another role's memory")
+        if isinstance(options, MemoryEdit):
+            result = memory.edit(path, options.edits, options.append_text)
+            return f"Memory edited ({result['bytes']} bytes)."
         if isinstance(options, MemoryWrite):
             memory.write(path, options.text)
             if in_prefix(path, "/project") and not any(
@@ -373,6 +404,8 @@ _PATH_HELP = (
     "Each role's notes are under /identities/<role>/. "
     "A path under neither is taken to be in your role's own area."
     " Save a checkpoint at working-state to restore it in your role's next session."
+    " Keep working-state under about 7 KB because launch shows only the first part;"
+    " put stable notes in other entries."
     f" {PROJECT_MEMORY_LAYOUT_HELP} {PROJECT_MEMORY_ENTRY_CONVENTIONS}"
 )
 _PAGING_HELP = (
@@ -395,7 +428,17 @@ for _operation, _model, _level, _description, _help in (
         "write",
         MemoryWrite,
         LEVEL_EDIT,
-        "Save or replace one entry in this project's memory.",
+        "Save or replace one entry in this project's memory. "
+        "Prefer memory_edit for small changes.",
+        _PATH_HELP,
+    ),
+    (
+        "edit",
+        MemoryEdit,
+        LEVEL_EDIT,
+        "Change parts of an existing memory entry without resending its full text. "
+        "Prefer memory_edit over memory_write for small changes. Each old_text must match "
+        "exactly once; the whole call is refused if any edit fails.",
         _PATH_HELP,
     ),
     (

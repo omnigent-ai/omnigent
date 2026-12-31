@@ -2173,9 +2173,12 @@ def create_app(
     # claude-sdk SDK merges os.environ. The deny-by-default env scrubbers
     # (os_env, codex, pi) allowlist it so it survives their scrub.
     os.environ[OMNIGENT_SESSION_ENV_VAR] = OMNIGENT_SESSION_ENV_VALUE
-    # Only the server's per-session value may reach a harness, never one this
+    from omnigent.runner.resource_registry import SCHEDULED_TASK_ID_ENV_VAR
+
+    # Only the server's per-session values may reach a harness, never ones this
     # runner inherited (for example from a session that launched it).
     os.environ.pop(EXECUTION_SOURCE_ENV_VAR, None)
+    os.environ.pop(SCHEDULED_TASK_ID_ENV_VAR, None)
 
     # Keep the harness manager on its default /tmp/omnigent root.
     # Nesting harness UDS paths under caller-provided temp dirs can
@@ -2343,9 +2346,14 @@ def create_app(
             from omnigent.harnesses.codex_native.process_registry import (
                 reconcile_codex_native_process_registry,
             )
+            from omnigent.harnesses.opencode_native.process_registry import (
+                reconcile_opencode_native_process_registry,
+            )
 
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(reconcile_codex_native_process_registry)
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(reconcile_opencode_native_process_registry)
         # Liveness backstop for sub-agent dispatches wedged in ``launching``:
         # a child that never emits any edge would otherwise hold the parent's
         # work handle open forever with no error surfaced. The app's

@@ -53,15 +53,17 @@ def _mock_server_version(version: object = "0.22.0") -> respx.Route:
     )
 
 
+def _mock_server_info(server_version: object = None, **fields: object) -> respx.Route:
+    """Mock ``/v1/info``; without ``server_version`` it is an older server's reply."""
+    if server_version is not None:
+        fields["server_version"] = server_version
+    return respx.get(f"{_BASE}/v1/info").mock(return_value=httpx.Response(200, json=fields))
+
+
 def _mock_smart_routing(*, enabled: bool) -> None:
-    respx.get(f"{_BASE}/v1/info").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "smart_routing_enabled": enabled,
-                "smart_routing_sources": {"external": enabled, "oss": False},
-            },
-        )
+    _mock_server_info(
+        smart_routing_enabled=enabled,
+        smart_routing_sources={"external": enabled, "oss": False},
     )
     respx.get(f"{_BASE}/v1/hosts").mock(
         return_value=httpx.Response(
@@ -82,6 +84,7 @@ def _mock_projects(*projects: dict[str, str]) -> respx.Route:
 def test_an_existing_project_is_passed_to_the_new_session(
     command: str, launcher: str, launch_env: dict[str, Any]
 ) -> None:
+    _mock_server_info()
     listed = _mock_projects(
         {"id": "proj_other", "name": "factory"},
         {"id": _PROJECT_ID, "name": "factory workers"},
@@ -105,6 +108,7 @@ def test_an_existing_project_is_passed_to_the_new_session(
 def test_a_missing_project_is_created_and_announced(
     command: str, launcher: str, launch_env: dict[str, Any]
 ) -> None:
+    _mock_server_info()
     _mock_projects({"id": "proj_other", "name": "Factory Workers"})
     created = respx.post(f"{_BASE}/v1/projects").mock(
         return_value=httpx.Response(200, json={"id": _PROJECT_ID, "name": "factory workers"})
@@ -134,6 +138,7 @@ def test_a_project_that_cannot_be_resolved_stops_the_launch(
     detail: str,
     launch_env: dict[str, Any],
 ) -> None:
+    _mock_server_info()
     _mock_server_version()
     respx.get(f"{_BASE}/v1/projects").mock(**listing)
 
@@ -296,6 +301,7 @@ def test_unavailable_smart_routing_stops_the_launch_before_the_project_is_create
 @respx.mock
 @pytest.mark.parametrize("reported", ["0.22.0", "0.22.1", "0.23.0.dev0"])
 async def test_a_project_aware_server_version_is_accepted(reported: str) -> None:
+    _mock_server_info()
     _mock_server_version(reported)
 
     async with httpx.AsyncClient(base_url=_BASE) as client:
@@ -314,8 +320,67 @@ async def test_a_project_aware_server_version_is_accepted(reported: str) -> None
     ],
 )
 async def test_an_older_or_unversioned_server_is_refused(payload: object, message: str) -> None:
+    _mock_server_info()
     respx.get(f"{_BASE}/api/version").mock(return_value=httpx.Response(200, json=payload))
 
     async with httpx.AsyncClient(base_url=_BASE) as client:
         with pytest.raises(click.ClickException, match=re.escape(message)):
+            await _require_project_aware_session_create(client)
+
+
+@respx.mock
+async def test_the_info_version_is_used_when_the_version_route_says_source() -> None:
+    # Managed servers answer /api/version with "source" but report the release in /v1/info.
+    _mock_server_info("0.28.0.dev0+db.20261224.53547457")
+    legacy = _mock_server_version("source")
+
+    async with httpx.AsyncClient(base_url=_BASE) as client:
+        await _require_project_aware_session_create(client)
+
+    assert not legacy.called
+
+
+@respx.mock
+async def test_an_older_info_version_is_refused_without_the_fallback() -> None:
+    _mock_server_info("0.21.0")
+    legacy = _mock_server_version("0.22.0")
+
+    async with httpx.AsyncClient(base_url=_BASE) as client:
+        with pytest.raises(click.ClickException, match=re.escape("server (0.21.0) can't file")):
+            await _require_project_aware_session_create(client)
+
+    assert not legacy.called
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "info_response",
+    [
+        httpx.Response(200, json={"smart_routing_enabled": False}),
+        httpx.Response(200, json={"server_version": "source"}),
+        # Too many digits for int(): the parser raises a plain ValueError.
+        httpx.Response(200, json={"server_version": "1." + "9" * 4301}),
+        httpx.Response(500, text="unavailable"),
+        httpx.Response(200, text="not json"),
+    ],
+)
+async def test_the_version_route_decides_when_info_has_no_usable_version(
+    info_response: httpx.Response,
+) -> None:
+    respx.get(f"{_BASE}/v1/info").mock(return_value=info_response)
+    legacy = _mock_server_version("0.22.0")
+
+    async with httpx.AsyncClient(base_url=_BASE) as client:
+        await _require_project_aware_session_create(client)
+
+    assert legacy.called
+
+
+@respx.mock
+async def test_a_source_version_route_is_refused_when_info_has_no_version() -> None:
+    _mock_server_info()
+    _mock_server_version("source")
+
+    async with httpx.AsyncClient(base_url=_BASE) as client:
+        with pytest.raises(click.ClickException, match=re.escape("this server reported 'source'")):
             await _require_project_aware_session_create(client)

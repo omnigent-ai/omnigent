@@ -20,6 +20,8 @@ vi.mock("@/hooks/useCuratedOutHarnesses", async (importOriginal) => ({
   ...(await importOriginal<typeof CuratedOutHarnessesModule>()),
   useCuratedOutHarnesses: () => curation.curatedOut,
 }));
+const viewer = vi.hoisted(() => ({ isAdmin: false }));
+vi.mock("@/hooks/useIsAdmin", () => ({ useIsAdmin: () => viewer.isAdmin }));
 
 const HARNESSES = NATIVE_CODING_AGENTS.map((spec) => spec.harness);
 
@@ -52,6 +54,7 @@ function offeredHarnesses() {
 
 beforeEach(() => {
   curation.curatedOut = new Set();
+  viewer.isAdmin = false;
 });
 
 it.each([
@@ -64,6 +67,61 @@ it.each([
   const results = searchSettings("memory", targets, matchers);
   expect(results.some(({ target }) => target.entry.section === "managed-memory")).toBe(enabled);
   expect(targets.some(({ entry }) => entry.section === "import")).toBe(true);
+});
+
+it.each([
+  [false, true, ["members", "policies", "sharing"]],
+  [false, false, ["policies", "sharing"]],
+  [false, undefined, ["members", "policies", "sharing"]],
+  [true, true, ["policies"]],
+] as const)(
+  "with single_user %j and user_directory_available %j, offers an admin search for %j",
+  (singleUser, available, sections) => {
+    viewer.isAdmin = true;
+    // A server with a login page; settingsNav's tests cover header auth.
+    const { targets } = searchTargets({
+      ...FALLBACK_SERVER_INFO,
+      login_url: "/login",
+      single_user: singleUser,
+      user_directory_available: available,
+    });
+    const admin = new Set(
+      targets
+        .map(({ entry }) => entry.section)
+        .filter((section) => ["members", "policies", "sharing"].includes(section)),
+    );
+    expect([...admin].sort()).toEqual(sections);
+  },
+);
+
+it.each([
+  [true, true],
+  [false, false],
+  [undefined, true],
+] as const)(
+  "with sharing_settings_editable %j, offers an admin a Sharing search: %j",
+  (editable, offered) => {
+    viewer.isAdmin = true;
+    const { targets } = searchTargets({
+      ...FALLBACK_SERVER_INFO,
+      login_url: "/login",
+      single_user: false,
+      sharing_settings_editable: editable,
+    });
+    const sections = new Set(targets.map(({ entry }) => entry.section));
+    expect(sections.has("sharing")).toBe(offered);
+    expect(sections.has("policies")).toBe(true);
+  },
+);
+
+it("offers an admin no Members or Sharing search until /v1/info answers", () => {
+  // Search follows the Settings nav, which waits for the server to say whether
+  // it has a user directory and a sharing setting an admin can change.
+  viewer.isAdmin = true;
+  const sections = new Set(searchTargets("loading").targets.map(({ entry }) => entry.section));
+  expect(sections.has("members")).toBe(false);
+  expect(sections.has("sharing")).toBe(false);
+  expect(sections.has("policies")).toBe(true);
 });
 
 describe("useSettingsSearchTargets and harness curation", () => {

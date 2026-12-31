@@ -281,6 +281,9 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
             row: { "data-settings-region-row": true },
             select: { "data-settings-row-action": "select" },
             view: { "data-settings-row-action": "view" },
+            folder: { "data-settings-row-action": "folder" },
+            retryFolder: { "data-settings-row-action": "retryFolder" },
+            moreInFolder: { "data-settings-row-action": "moreInFolder" },
             deleteDialog: settingsOverlayProps(MANAGED_MEMORY_ENTRY, "delete"),
             cancelDelete: { "data-settings-dialog-action": "Cancel" },
           }}

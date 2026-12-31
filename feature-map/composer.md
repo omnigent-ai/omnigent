@@ -61,12 +61,20 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   copy replaces the whole parked draft, even with no text or no attachments; the
   token leaves the URL and is released once the composer takes it. An agent
   suggestion's action button in the Inbox uses the same handoff with the action's
-  prompt, so the viewer edits and sends it.
+  prompt, so the viewer edits and sends it. An action with `target: "source_session"`
+  does not open the composer: it sends its prompt as the viewer's message to the
+  posting session, in place (see `automation-failures.md`). Omni Advisor
+  items never carry that target (the server refuses it) and keep the composer handoff.
 - `offline-hosts`: the new-session host picker keeps other offline hosts collapsed,
   revealing five at a time in server recency order in a scrollable list. The selected
   offline host and desktop reconnect action stay visible. Closing the menu resets it.
 - `pill-tooltip`: hovering the pill shows one tooltip with Harness, Model, and
   Connection rows (plus effort when the harness has it).
+- `agent-name-pill`: when New Chat's pick is a named agent rather than a
+  harness's stock wrapper (a custom agent on Codex, say, whether it sits under
+  Agents or Harnesses), the pill names the agent before its model and effort,
+  and its tooltip shows Agent and Harness rows. Bare harness picks keep the
+  glyph, model and effort only.
 - `pill-tooltip-suppressed`: the tooltip stays hidden while the model picker is
   open and does not reappear when the picker closes.
 - `pill-opens-config`: clicking anywhere on the highlighted pill label opens the
@@ -131,12 +139,17 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (`restrict_to_agent_names`, see `native-harnesses.md`) does not offer, which
   New Chat reports as unavailable until the user picks an offered agent while
   project settings keeps storing it.
-- `project-factory-slack-links`: Connections → **Manage channel links** shows
-  **Slack channels** only to the project owner when Factory and beta storage
-  are available. The owner can page through linked channels and link or unlink
-  one immediately. Conflicts and other failures retain the
-  current list and form draft; unavailable or older servers make no Slack-link
-  request.
+- `project-system-prompt`: Project settings' **System prompt** (up to 8,000
+  characters) is added to the instructions of every session filed in that
+  project, for its owner only, behind `default_system_prompt`. Agents can't set it.
+- `project-factory-slack-links`: **Connections → Slack → Open** shows linked
+  channels to project readers when Factory and beta storage are available.
+  **Connection details** starts collapsed. The owner, or a Manager on a team project,
+  gets **Link channel**, **Pause**/**Resume**, **Repair** and immediate **Disconnect**
+  via the server’s `creator_controls`; `slack_connection_available` hides only new linking. **Show more**
+  pages through links; failures show **Retry** and retain existing rows and the
+  form draft. A direct connection link selects its row without granting access.
+  Unavailable settings make no Slack-links request.
 - `config-cycle-hotkeys`: Ctrl+Alt+M cycles models and Ctrl+Alt+E cycles effort
   in both composers (Ctrl on every platform). The relevant menu briefly opens
   with the selected choice highlighted, preserving draft and input focus. In an
@@ -440,6 +453,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   containing only links the user pinned. Pin or unpin an HTTP(S) link from its
   message control, or paste an address into the menu. Bare local or IP addresses
   use HTTP; credentials are rejected. Each row opens its link and can unpin it.
+  Project-file content pins open the in-app file viewer, including in embedded
+  deployments, and keep comment targets. Query-based downloads keep their content URL.
   Up to eight pins are kept per session in owner-scoped browser storage, for the
   200 most recently pinned sessions. Pins are not displayed as composer chips.
 - `review-context`: submitting an Agent comment in PR Changes attaches a chip
@@ -555,14 +570,14 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   session. Up/Down at the text boundaries browse recalled messages; editing one
   returns to normal caret navigation. Whitespace and queued messages recalled
   for editing remain drafts.
-- `edit-sent-message`: Edit and resend (pencil) on your own sent message copies
+- `edit-sent-message`: Copy to composer (arrow) on your own sent message copies
   its text and "@"-mentions into that pane's composer; attachments stay with the
   original message, which the agent already has. The transcript is unchanged.
-  Sending is a new message, steered or queued like any mid-turn send, and Edit
+  Sending is a new message, steered or queued like any mid-turn send, and copying
   never stops the agent. A non-empty draft asks "Replace your draft?" first.
-  Side chats and writable sub-agent Workspace tabs edit into their own composer,
+  Side chats and writable sub-agent Workspace tabs copy into their own composer,
   where "@"-mentions return as attachment markers. A grid session pane edits its
-  session's shared draft, where "@"-mentions return as tokens. Edit
+  session's shared draft, where "@"-mentions return as tokens. The button
   is hidden on messages the server hasn't accepted yet, messages with no text,
   other contributors' messages (shared session or not), and read-only composers.
 - `delivered-send-recovery`: a sent message stays out of the composer when its
@@ -640,7 +655,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   reply quotes or other message context. A tall draft's quotes and
   attachments scroll within the room the popover has, so Send stays in view.
   Escape, a click elsewhere or going back into the space closes it, a `Draft ·
-  N quotes` badge on the Open session button (in the space's header on a
+N quotes` badge on the Open session button (in the space's header on a
   phone) reopens it, its exit button leaves full screen with the same draft,
   and sending closes it. A parked attachment failure shows "Couldn't send a
   message · Leave full screen to retry" in it, and a "Couldn't send" badge while
@@ -721,7 +736,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - While the agent is working, type a message and press ⌘⌥↵ (Ctrl+Alt+↵): the
   turn stops and the message is answered next. Or click the zap button on a
   queued message to do the same with it.
-- Hover one of your sent messages and click Edit and resend (pencil) to copy
+- Hover one of your sent messages and click Copy to composer (arrow) to copy
   its text into the message box, revise, and send it as a new message.
   Attachments stay on the original message.
 - With the in-session message box empty, press Up to recall a previous prompt
@@ -790,7 +805,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   time-of-day greeting. With Factory on for you and `factory_home_ideas` on
   (off by default), choose an idea card under **Build your Agent Factory**: it
   replaces the draft and focuses the composer without sending
-  (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`). The composer is then in
+  (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`). **Custom**, above the
+  cards, enters the same mode with an empty prompt asking what the factory
+  should do; it clears a card's untouched prompt but keeps typed text and tags.
+  Its name, **My project**, skips one a saved project has (**My project 2**, …),
+  even once the list loads late, until renamed or created. The composer is then in
   project mode: Send reads **Create project**, and a bar above the prompt names
   the project and its folder. Click the name to rename it (Enter keeps, Escape
   discards), or open the folder to choose a new folder, the current one, or
@@ -881,7 +900,8 @@ and opens the composer with its prompt`).
   Claude Code, Codex, or Pi as the agent, then set **Model** and **Effort**.
   Click **New session in project** and check the pill shows both.
 - As the project owner with Factory and beta storage enabled, open **Connections
-  → Manage channel links** to page through, link and unlink Slack channels. Confirm
+  → Slack → Open** to page through links with **Show more**, **Link channel** or
+  **Disconnect**. Confirm
   changes save immediately and a channel-claim conflict preserves every field.
 - Attach files or type `/` before the first send.
 - For a managed sandbox, submit a prompt and close the browser once the session
@@ -959,7 +979,7 @@ pill; later selections apply on the next turn. For other supported harnesses,
 open the side-chat model pill to choose model/effort before or after its
 first message. Follow the **Side-chat settings** recipe in [Sessions](sessions.md)
 for draft persistence and parent-isolation checks. The microphone beside
-**Ask a side question...** starts dictation. Edit and resend (pencil) on a sent
+**Ask a side question...** starts dictation. Copy to composer (arrow) on a sent
 side-chat message loads it into that side chat's composer, not the main one.
 
 **Grid cell** (desktop session grids, see [Sessions](sessions.md)): each cell's
@@ -993,6 +1013,7 @@ inert while the session is unreachable or structurally read-only, such as a Clau
 Code sub-agent. A cell whose managed sandbox is still launching lists no models until
 its host is bound, unlike the full-screen composer, which previews the sandbox's
 catalog.
+
 - In a space filling the screen beside a session, select text and choose
   **Reply**: the session's composer opens next to the selection. On a phone it is
   a sheet along the bottom.
@@ -1167,7 +1188,7 @@ composer with its prompt`).
   ladder and precedence cases in `web/src/shell/ProjectSettingsDialog.test.tsx`
   and `web/src/shell/NewChatDialog.projectPrefill.test.tsx`.
 - **`project-factory-slack-links`:**
-  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers the main link/unlink
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers the main **Link channel**/**Disconnect**
   flow and the project Factory opt-in boundary. The server authorization and
   uniqueness contract is covered by `tests/server/test_factory_beta_slack_link.py`.
 - **`effort-picker`, SDK in-session composer:**
