@@ -22,15 +22,18 @@ from omnigent.db.enum_codecs import (
     encode_policy_scope,
     encode_policy_type,
 )
+from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
     SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
 from omnigent.entities import Policy
+from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
 from omnigent.stores import policy_store as policy_store_module
 from omnigent.stores.policy_store import (
     ManagedSessionPolicy,
@@ -38,6 +41,9 @@ from omnigent.stores.policy_store import (
     SessionPolicyLimitExceeded,
     SessionPolicyNameConflict,
 )
+
+# Keyset page size for bounded ``list_for_session`` reads over ``ix_policies_scope_session``.
+_LIST_SESSION_POLICIES_PAGE_SIZE = 500
 
 
 def _to_entity(row: SqlPolicy) -> Policy:
@@ -143,6 +149,11 @@ class SqlAlchemyPolicyStore(PolicyStore):
             self._engine,
             query_name_prefix="omnigent.policy_store",
         )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.policy_store",
+            reuse_shared_reads=False,
+        )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.policy_store",
@@ -216,6 +227,37 @@ class SqlAlchemyPolicyStore(PolicyStore):
         session_id in that key). Without it the planner falls back to a
         full workspace scan.
         """
+        if bounded_store_reads_p1_enabled():
+            workspace_id = current_workspace_id()
+            session_scope = encode_policy_scope("session")
+            dialect_name = self._engine.dialect.name
+            release_shared_read_session(self._engine)
+            policies: list[Policy] = []
+            after_id: str | None = None
+            while True:
+                stmt = (
+                    select(SqlPolicy)
+                    .with_hint(SqlPolicy, "FORCE INDEX (ix_policies_scope_session)", "mysql")
+                    .where(
+                        SqlPolicy.workspace_id == workspace_id,
+                        SqlPolicy.scope == session_scope,
+                        SqlPolicy.session_id == session_id,
+                    )
+                )
+                if after_id is not None:
+                    stmt = stmt.where(keyset_after(dialect_name, (SqlPolicy.id,), (after_id,)))
+                stmt = stmt.order_by(asc(SqlPolicy.id)).limit(_LIST_SESSION_POLICIES_PAGE_SIZE)
+                with self._unshared_session("list_session_policies") as session:
+                    page = list(session.execute(stmt).scalars().all())
+                policies.extend(_to_entity(row) for row in page)
+                if len(page) < _LIST_SESSION_POLICIES_PAGE_SIZE:
+                    break
+                after_id = page[-1].id
+            # Rows already arrive in SQL ``id`` order (including D1 base64 text order),
+            # so a stable sort on ``created_at`` alone preserves exact SQL tie-breaking.
+            policies.sort(key=lambda policy: policy.created_at)
+            return policies
+
         with self._session("list_session_policies") as session:
             stmt = (
                 select(SqlPolicy)
