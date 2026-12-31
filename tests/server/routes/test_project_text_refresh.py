@@ -16,11 +16,17 @@ from typing import Any
 import httpx
 import pytest
 import pytest_asyncio
+import sqlalchemy as sa
+from starlette.applications import Starlette
 
 from omnigent.db.utils import generate_agent_id
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.beta.memory import ProjectMemory
+from omnigent.factory.connection_deliveries import CONNECTION_DELIVERY_AUTHORITY
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, api_identity_id
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+from omnigent.runner import session_instructions as runner_instructions
+from omnigent.runner.session_instructions_refresh import refresh_only
 from omnigent.runtime import get_artifact_store
 from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
 from omnigent.server.bundles import bundle_location
@@ -232,17 +238,30 @@ async def test_a_mandate_edit_pushes_the_latest_text_once_to_each_live_session_o
     requests: list[httpx.Request] = []
     _attach_runner(app, requests, capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH])
     project_id = await _project(client, db_uri)
-    first = _live_session(db_uri, project_id)
-    second = _live_session(db_uri, project_id)
+    # Role sessions also carry the shared memory index, read once for the whole pass, and
+    # their checkpoint, which each session reads afresh.
+    app.state.factory.start_beta_hooks()
+    checkpoint = f"/identities/{api_identity_id(LEAD_IDENTITY_UUID)}/working-state"
+    ProjectMemory(app.state.factory.beta, project_id).write(checkpoint, "Resume the review.")
+    first = _live_session(db_uri, project_id, identity_id=LEAD_IDENTITY_UUID)
+    second = _live_session(db_uri, project_id, identity_id=LEAD_IDENTITY_UUID)
     elsewhere = _live_session(db_uri, await _project(client, db_uri))
     for session_id in (first, second):
         await _initialize(app, db_uri, session_id)
     requests.clear()
 
-    await _edit_mandate(client, project_id, "Ship weekly.")
+    with recorded_statements(db_uri) as statements:
+        await _edit_mandate(client, project_id, "Ship weekly.")
+    docs = [sql for sql in statements if "FROM beta_factory_docs" in sql]
+    # The first session takes its checkpoint from its index page; the second reads it by key.
+    assert sum("ORDER BY beta_factory_docs.doc_key" in sql for sql in docs) == 1
+    assert sum("ORDER BY" not in sql for sql in docs) == 1
     pushed = _pushed(requests)
     assert sorted(session_id for session_id, _ in pushed) == sorted([first, second])
-    assert all("Ship weekly." in text for _, text in pushed)
+    assert all(
+        "Ship weekly." in text and "memory index" in text and "Resume the review." in text
+        for _, text in pushed
+    )
 
     await _edit_mandate(client, project_id, "Ship daily.")
     pushed = _pushed(requests)
@@ -263,6 +282,58 @@ async def test_a_mandate_edit_pushes_the_latest_text_once_to_each_live_session_o
     accepted_texts = dict(_pushed(requests)[4:])
     assert set(accepted_texts) == {first, second}
     assert all("Ship hourly." in text for text in accepted_texts.values())
+
+
+@pytest.mark.asyncio
+async def test_refresh_carries_update_text_without_resending_checkpoint(
+    factory_app: tuple[httpx.AsyncClient, Any], db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refresh transport must preserve launch-only checkpoints across a mandate edit."""
+    for state in ("_latest", "_latest_update", "_given", "_pending"):
+        monkeypatch.setattr(runner_instructions, state, {})
+    client, app = factory_app
+    requests: list[httpx.Request] = []
+    _attach_runner(app, requests, capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH])
+    project_id = await _project(client, db_uri)
+    app.state.factory.start_beta_hooks()
+    memory = ProjectMemory(app.state.factory.beta, project_id)
+    path = f"/identities/{api_identity_id(LEAD_IDENTITY_UUID)}/working-state"
+    memory.write(path, "Earlier checkpoint.")
+    session_id = _live_session(db_uri, project_id, identity_id=LEAD_IDENTITY_UUID)
+    await _initialize(app, db_uri, session_id)
+    initial = _init_bodies(requests)[0]["session_init"]
+    runner_instructions.remember_session_instructions(
+        session_id, initial["session_instructions"], initial["session_update_instructions"]
+    )
+    runner_instructions.remember_given_instructions(
+        session_id, initial["session_update_instructions"]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=refresh_only(Starlette())), base_url="http://runner"
+    ) as runner:
+        await _edit_mandate(client, project_id, "Ship daily.")
+        body = json.loads(requests[-1].content)
+        assert "Earlier checkpoint." in body["session_instructions"]
+        assert "Earlier checkpoint." not in body["session_update_instructions"]
+        response = await runner.post(f"/v1/sessions/{session_id}/instructions", json=body)
+        assert response.status_code == 200
+        update = runner_instructions.session_instructions_update(session_id)
+        assert update is not None and "Ship daily." in update
+        assert "Earlier checkpoint." not in update
+        runner_instructions.remember_given_instructions(
+            session_id, body["session_update_instructions"]
+        )
+        memory.write(path, "Latest checkpoint.")
+        project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+        assert project is not None
+        refresh_after_project_text_edit(app, project)
+        await _settle()
+        body = json.loads(requests[-1].content)
+        assert "Latest checkpoint." in body["session_instructions"]
+        response = await runner.post(f"/v1/sessions/{session_id}/instructions", json=body)
+        assert response.status_code == 200
+        assert "Latest checkpoint." in runner_instructions.latest_session_instructions(session_id)
+        assert runner_instructions.session_instructions_update(session_id) is None
 
 
 def _dashed_upper(identity_id: str) -> str:
@@ -298,6 +369,24 @@ async def test_a_persona_edit_pushes_only_the_sessions_of_that_role(
     pushed = _pushed(requests)
     assert [session_id for session_id, _ in pushed] == [lead_session]
     assert "Own the release." in pushed[0][1]
+
+    # Only the router's text carries the connection authority, so a router choice pushes all.
+    url = f"/v1/projects/{project_id}/factory/router"
+    router = await client.put(url, json={"identity_id": None}, headers=AS_ALICE)
+    assert router.status_code == 200, router.text
+    await _settle()
+    assert {session_id for session_id, _ in _pushed(requests)[1:]} == {lead_session, other_session}
+    assert CONNECTION_DELIVERY_AUTHORITY in dict(_pushed(requests))[lead_session]
+
+    # Choosing another router moves the authority off the Lead; deleting that role moves it back.
+    identities = f"/v1/projects/{project_id}/identities"
+    role = (await client.post(identities, json={"name": "Triage"}, headers=AS_ALICE)).json()["id"]
+    assert (await client.put(url, json={"identity_id": role}, headers=AS_ALICE)).is_success
+    await _settle()
+    assert CONNECTION_DELIVERY_AUTHORITY not in dict(_pushed(requests))[lead_session]
+    assert (await client.delete(f"{identities}/{role}", headers=AS_ALICE)).is_success
+    await _settle()
+    assert CONNECTION_DELIVERY_AUTHORITY in dict(_pushed(requests))[lead_session]
 
 
 @pytest.mark.asyncio
@@ -356,7 +445,6 @@ async def test_an_edit_handles_at_most_the_cap_and_logs_the_rest(
     factory_app: tuple[httpx.AsyncClient, Any],
     db_uri: str,
     caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
     client, app = factory_app
@@ -364,7 +452,12 @@ async def test_an_edit_handles_at_most_the_cap_and_logs_the_rest(
     _attach_runner(app, requests, capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH])
     project_id = await _project(client, db_uri)
     sessions = [
-        _live_session(db_uri, project_id, session_id=f"{index:032x}")
+        _live_session(
+            db_uri,
+            project_id,
+            session_id=f"{index:032x}",
+            identity_id=LEAD_IDENTITY_UUID if provider == "fails" else None,
+        )
         for index in range(MAX_SESSIONS_PER_EDIT + 5)
     ]
     for session_id in sessions:
@@ -375,16 +468,31 @@ async def test_an_edit_handles_at_most_the_cap_and_logs_the_rest(
         _live_session(db_uri, project_id, harness=None, session_id=f"f{index:031x}")
     if provider == "fails":
         # A provider that can't read the text still costs its work, so the cap holds.
-        reads: list[str] = []
+        identity_reads = 0
 
-        def fail(_provider: Any, conversation: Any) -> None:
-            reads.append(conversation.id)
-            raise RuntimeError("provider unavailable")
+        def unavailable(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            nonlocal identity_reads
+            if "FROM project_identities" in statement:
+                identity_reads += 1
+                raise sa.exc.OperationalError(statement, None, RuntimeError("Storage unavailable"))
 
-        monkeypatch.setattr(FactoryInstructionsProvider, "current_instructions", fail)
-        await _edit_mandate(client, project_id, "Ship weekly.")
+        app.state.factory.settings.update(
+            project_id, actor_user_id=ALICE, changes={"mandate": "Ship weekly."}
+        )
+        project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+        assert project is not None
+        engine = app.state.factory.identities._engine
+        sa.event.listen(engine, "before_cursor_execute", unavailable)
+        try:
+            with caplog.at_level(logging.INFO, logger="omnigent.server.project_text_refresh"):
+                refresh_after_project_text_edit(app, project)
+                await _settle()
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", unavailable)
+        assert 0 < identity_reads <= MAX_SESSIONS_PER_EDIT
         assert _pushed(requests) == []
-        assert len(reads) == MAX_SESSIONS_PER_EDIT
+        past_cap = f"{5 + _UNLABELLED_PAST_CAP} matching session(s)"
+        assert any(past_cap in record.getMessage() for record in caplog.records)
         return
 
     with caplog.at_level(logging.INFO, logger="omnigent.server.project_text_refresh"):

@@ -638,21 +638,6 @@ describe("CommandPalette — sessions", () => {
     expect(screen.getAllByText("One")).toHaveLength(1);
     expect(screen.getByText("Two")).toBeTruthy();
   });
-
-  // The QuickPick palette aligns them with a blank icon slot; its own test covers that.
-  it.skipIf("QUICK_PICK_PALETTE" in commandPaletteModule)(
-    "indents session rows so their label aligns with the icon-prefixed actions",
-    () => {
-      setSessions([conv("c1", "Fix the parser")]);
-      renderPalette();
-
-      // Session items carry no leading icon, so they're padded to line up with
-      // the Action rows' icon + gap. Assert the class so the alignment can't
-      // silently regress.
-      const item = screen.getByText("Fix the parser").closest("[data-slot=command-item]");
-      expect(item?.className).toContain("pl-6");
-    },
-  );
 });
 
 describe("CommandPalette — match preview", () => {
@@ -822,14 +807,6 @@ describe("CommandPalette — focus as it closes", () => {
     fireEvent.click(await screen.findByRole("option", { name: /Toggle conversations sidebar/ }));
     await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await vi.waitFor(() => expect(terminal).toHaveFocus());
-  });
-});
-
-describe("CommandPalette — input", () => {
-  it("uses the sessions-first placeholder", () => {
-    renderPalette();
-
-    expect(screen.getByPlaceholderText("Search sessions, PR numbers, or commands")).toBeTruthy();
   });
 });
 

@@ -94,6 +94,9 @@ describe("permissionModeConcept", () => {
     expect(harnessAccountKey("native-claude")).toBe("claude");
     expect(harnessAccountKey("pi-native")).toBe("pi");
     expect(harnessAccountKey("opencode-native")).toBe("opencode");
+    // A key inherited from Object.prototype is not an alias.
+    expect(canonicalNativeHarness("constructor")).toBe("constructor");
+    expect(harnessAccountKey("constructor")).toBe("constructor");
   });
 
   it("falls back safely for missing or future values", () => {

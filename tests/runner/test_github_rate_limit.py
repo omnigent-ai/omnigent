@@ -46,7 +46,6 @@ _UNAUTHORIZED = (1, "", "HTTP 401: Bad credentials")
         ),
         ((75, "", "Rate limit reached; retry in 2 min"), RateLimit("local", 120.0)),
         ((75, "", ""), None),
-        ((1, "", "HTTP 401: Bad credentials"), None),
         ((1, "", "The client certificate is missing or expired"), None),
         ((0, '{"data": {}}', ""), None),
         ((None, "", "timed out"), None),

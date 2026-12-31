@@ -4938,7 +4938,7 @@ async def test_runner_keeps_user_inbox_tools_only_when_the_server_turns_them_on(
 
     def advertised(spec):
         names = {schema["function"]["name"] for schema in ToolManager(spec).get_tool_schemas()}
-        return {"sys_user_inbox_post", "sys_user_inbox_list"} <= names
+        return {"sys_user_inbox_post", "sys_user_inbox_list", "sys_user_inbox_withdraw"} <= names
 
     assert [advertised(result.spec) for result in results] == [False, True, False]
 

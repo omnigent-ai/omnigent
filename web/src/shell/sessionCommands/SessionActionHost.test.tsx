@@ -609,7 +609,10 @@ describe("SessionActionHost", () => {
       const leave = deferred();
       server.revokePermission.mockReturnValue(leave.promise);
       ui.viewing = "c1";
-      const host = renderHost();
+      const host = renderHost(new QueryClient(), {
+        ...FALLBACK_SERVER_INFO,
+        session_leave_enabled: true,
+      });
       act(() => requestSessionAction(SHARED, "leave"));
       fireEvent.click(await screen.findByTestId("confirm-leave-conversation"));
       await waitFor(() => expect(server.revokePermission).toHaveBeenCalledWith("c1", "viewer"));

@@ -56,6 +56,27 @@ export const SESSION_TITLE_INSTRUCTIONS_ENTRY = settingsEntry({
   },
 });
 
+export const DEFAULT_SYSTEM_PROMPT_ENTRY = settingsEntry({
+  id: "default-system-prompt",
+  section: "general",
+  available: (availability) => availability.defaultSystemPrompt,
+  label: "Default system prompt",
+  description:
+    "Added to the agent's own instructions in all your sessions, from the next time each one starts. Some agents, such as Cursor, don't receive it yet.",
+  keywords: ["system prompt", "custom instructions", "personal instructions", "default prompt"],
+  parts: {
+    save: "Save default system prompt",
+    clear: "Clear default system prompt",
+    retry: "Retry loading default system prompt",
+  },
+  // Each is revealed in place; while it isn't shown, the reveal lands on the field or Retry.
+  presence: {
+    save: { states: ["loaded", "saved"] },
+    clear: { states: ["saved"] },
+    retry: { states: ["load failed"] },
+  },
+});
+
 export const OPEN_SUBAGENTS_IN_PANEL_ENTRY = settingsEntry({
   id: "open-subagents-in-panel",
   section: "general",
@@ -237,7 +258,7 @@ export const MANAGED_MEMORY_ENTRY = settingsEntry({
     pathPrefix: "Path prefix",
     filter: "Filter",
     search: "Search memories",
-    selectPage: "Select all on this page",
+    selectPage: "Select all shown",
     previous: "Previous page",
     next: "Next page",
     delete: "Delete selected memories",
@@ -262,7 +283,13 @@ export const MANAGED_MEMORY_ENTRY = settingsEntry({
   overlays: { delete: { captured: true, dialogActions: ["Cancel"] } },
   regions: {
     entries: {
-      rowActions: { view: "View memory", select: { dataName: true } },
+      rowActions: {
+        view: { dataName: true },
+        select: { dataName: true },
+        folder: { dataName: true },
+        retryFolder: { dataName: true },
+        moreInFolder: { dataName: true },
+      },
     },
   },
 });
@@ -380,6 +407,7 @@ export const GENERAL_SETTINGS = [
   ALWAYS_STEER_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
   SESSION_TITLE_INSTRUCTIONS_ENTRY,
+  DEFAULT_SYSTEM_PROMPT_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,

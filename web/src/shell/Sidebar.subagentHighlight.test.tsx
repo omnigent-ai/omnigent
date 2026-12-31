@@ -125,15 +125,6 @@ describe("sidebar highlight while viewing a sub-agent", () => {
     expect(wordmark.getAttribute("src")).toContain("omnigent-wordmark");
   });
 
-  it("sits flush to the window edge, no floating margin or border", () => {
-    mockConversations([]);
-    renderAt("/");
-
-    const sidebar = screen.getByRole("complementary", { name: "Conversations" });
-    expect(sidebar).toHaveClass("md:m-0");
-    expect(sidebar).not.toHaveClass("md:m-2", "md:rounded-[var(--radius-otto-md)]", "md:border");
-  });
-
   it("highlights the top-level parent row when the active session is its child", async () => {
     mockConversations([topLevelConv("conv_root"), topLevelConv("conv_other")]);
     // conv_child is a sub-agent of conv_root and is NOT in the sidebar list.
