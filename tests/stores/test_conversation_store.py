@@ -15597,3 +15597,285 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+def test_labels_parity_at_conversation_id_boundaries(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        current_workspace_id,
+        workspace_scope,
+    )
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
+    from omnigent.stores.factory_delivery import RECEIPT_LABEL_PREFIX
+
+    store = split_db_conversation_store
+    engines = [store._conv_engine, store._engine]
+    ws = current_workspace_id()
+    ids = [f"abcdef{index:026x}" for index in range(450)]
+    expected = {cid: {"owner": cid} for cid in ids}
+    expected[ids[1]] = {}
+    expected[ids[2]] = {}
+    expected[ids[200]] = {f"z_{index:03}": str(index) for index in range(501)}
+    hidden = {f"{RECOVERY_LABEL_PREFIX}phase": "private", f"{RECEIPT_LABEL_PREFIX}001": "{}"}
+    with store._conv_engine.begin() as conn:
+        conn.execute(
+            insert(SqlConversation),
+            [
+                {"id": cid, "root_conversation_id": cid, "created_at": index, "updated_at": index}
+                for index, cid in enumerate(ids, 1)
+            ],
+        )
+        conn.execute(
+            insert(SqlConversationLabel),
+            [
+                {"conversation_id": cid, "key": key, "value": value, "updated_at": 1}
+                for cid, labels in expected.items()
+                for key, value in (labels | (hidden if cid in (ids[2], ids[200]) else {})).items()
+            ],
+        )
+    with workspace_scope(ws + 1):
+        store.create_conversation(conversation_id=ids[0], labels={"owner": "other"})
+
+    aliases = [
+        str(uuid.UUID(cid)).upper() if index % 2 else cid.upper() for index, cid in enumerate(ids)
+    ]
+    for count in (0, 1, 199, 200, 201, 450):
+        requested = aliases[:count]
+        with serving_features(set()) as active:
+            with recorded_statements(engines=engines) as statements:
+                off = store.get_conversations(requested)
+            queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
+            assert len(queries) == (3 if count else 0), queries
+            assert all("FORCE INDEX" not in sql for sql in statements)
+            active.add(Feature.BOUNDED_STORE_READS)
+            with recorded_statements(engines=engines) as bounded:
+                on = store.get_conversations(requested)
+            assert on == off
+            assert {cid: row.labels for cid, row in on.items()} == {
+                cid: expected[cid] for cid in ids[:count]
+            }
+            assert sum("FROM conversations" in sql for sql in bounded) == (count + 199) // 200
+            if not count:
+                assert not bounded
+
+    for features in (set(), {Feature.BOUNDED_STORE_READS}):
+        with serving_features(features):
+            duplicates = store.get_conversations([*aliases, ids[0], aliases[200], ids[-1]])
+            assert {cid: row.labels for cid, row in duplicates.items()} == expected
+            page = store.list_conversations(limit=len(ids))
+            assert {row.id: row.labels for row in page.data} == expected
+            for index in (0, 1, 2, 200):
+                assert store.get_conversation(aliases[index]) == duplicates[ids[index]]
+            with workspace_scope(ws + 1):
+                other = store.get_conversations(aliases)
+                assert {cid: row.labels for cid, row in other.items()} == {
+                    ids[0]: {"owner": "other"}
+                }
+                assert store.get_labels(aliases[0], ("owner",)) == {"owner": "other"}
+                assert store.get_labels(aliases[200], ("z_000",)) == {}
+
+
+def test_fetch_labels_parity_warm_single_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db import utils as db_utils
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+
+    uri = f"sqlite:///{tmp_path / 'labels.db'}"
+    engine = create_small_pool_engine(uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setitem(db_utils._engine_cache, uri, engine)
+            store = SqlAlchemyConversationStore(uri)
+            labels = {f"label_{index:03}": str(index) for index in range(501)}
+            cid = store.create_conversation(labels=labels).id
+            alias = str(uuid.UUID(cid)).upper()
+            keys = tuple(reversed(labels))
+            with shared_read_scope(), serving_features(set()) as active:
+                assert store.get_labels(cid, keys[:1]) == {keys[0]: labels[keys[0]]}
+                assert engine.pool.checkedout() == 1
+                cases = {0: 0, 1: 1, 199: 1, 200: 1, 201: 2, 450: 3, 501: 4}
+                for count, chunks in cases.items():
+                    requested = keys[:count]
+                    expected = {key: labels[key] for key in requested}
+                    active.discard(Feature.BOUNDED_STORE_READS)
+                    with recorded_statements(engines=[engine]) as statements:
+                        off = store.get_labels(alias, requested)
+                    assert len(statements) == (count + 499) // 500
+                    assert all("FORCE INDEX" not in sql for sql in statements)
+                    active.add(Feature.BOUNDED_STORE_READS)
+                    with recorded_statements(engines=[engine]) as bounded:
+                        on = store.get_labels(alias, requested)
+                    assert on == off == expected
+                    assert len(bounded) == chunks
+                repeated = (*keys[:200], keys[0], keys[199])
+                active.clear()
+                off = store.get_labels(cid, repeated)
+                active.add(Feature.BOUNDED_STORE_READS)
+                with recorded_statements(engines=[engine]) as deduplicated:
+                    on = store.get_labels(cid, repeated)
+                assert on == off == {key: labels[key] for key in repeated}
+                assert len(deduplicated) == 1
+                active.clear()
+                with recorded_statements(engines=[engine]) as reads:
+                    original = store.get_conversation(cid)
+                assert len(reads) == 3 and all("FORCE INDEX" not in sql for sql in reads)
+                assert original.labels == labels
+                ids = [f"{index:032x}" for index in range(200)] + [alias]
+                assert store.get_conversations(ids) == {cid: original}
+                active.add(Feature.BOUNDED_STORE_READS)
+                assert store.get_conversations(ids) == {cid: original}
+                assert store.get_conversation(cid).labels == labels
+            assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+def test_fetch_labels_parity_d1_raw_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Legacy D1 overflows at 99 keys or 105 IDs, so use safe OFF reads as the oracle."""
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine, insert
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+    )
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    uri = "cloudflare_d1://acct:token@db"
+    ids = [f"abcdef{index:026x}" for index in range(105)]
+    expected = {cid: {"owner": cid} for cid in ids}
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    bind_counts = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql = body["sql"]
+        params = body.get("params") or []
+        assert len(params) <= 100, (len(params), sql)
+        bind_counts.append(len(params))
+        if sql.split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+        monkeypatch.context() as scoped,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            scoped.setitem(db_utils._engine_cache, uri, engine)
+            for model in (SqlConversation, SqlConversationMetadata, SqlConversationLabel):
+                model.__table__.create(engine)
+            store = SqlAlchemyConversationStore(uri)
+            with engine.begin() as conn:
+                conn.execute(
+                    insert(SqlConversation),
+                    [
+                        {"id": cid, "root_conversation_id": cid, "created_at": 1, "updated_at": 1}
+                        for cid in ids
+                    ],
+                )
+                conn.execute(
+                    insert(SqlConversationLabel),
+                    [
+                        {"conversation_id": cid, "key": "owner", "value": cid, "updated_at": 1}
+                        for cid in ids
+                    ],
+                )
+            keys = (*(f"absent_{index}" for index in range(98)), "owner")
+            with serving_features(set()) as active:
+                off = {cid: store.get_conversation(cid).labels for cid in ids}
+                off_keys = store.get_labels(ids[-1], keys[:98])
+                off_keys.update(store.get_labels(ids[-1], keys[98:]))
+                active.add(Feature.BOUNDED_STORE_READS)
+                on = {cid: store.get_conversation(cid).labels for cid in ids}
+                assert on == off == expected
+                bind_counts.clear()
+                assert store.get_labels(ids[-1], keys) == off_keys == expected[ids[-1]]
+                assert bind_counts == [100, 3]
+                for selection in (None, ("owner", "absent")):
+                    bind_counts.clear()
+                    rows = store.get_conversations(ids, label_keys=selection)
+                    assert {cid: row.labels for cid, row in rows.items()} == off
+                    assert max(bind_counts) == 100
+        finally:
+            engine.dispose()
+
+
+def test_fetch_labels_parity_mysql_hints_and_sqlite_plans(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
+    from omnigent.stores.conversation_store.sqlalchemy_store import _fetch_labels
+    from omnigent.stores.factory_delivery import RECEIPT_LABEL_PREFIX
+
+    store = split_db_conversation_store
+    engine = store._conv_engine
+    visible = {"a": "first", "z": "last"}
+    cid = store.create_conversation(labels=visible).id
+    hidden = [f"{RECOVERY_LABEL_PREFIX}z{index:03}" for index in range(500)]
+    hidden.append(f"{RECEIPT_LABEL_PREFIX}000")
+    with engine.begin() as conn:
+        conn.execute(
+            insert(SqlConversationLabel),
+            [
+                {"conversation_id": cid, "key": key, "value": "private", "updated_at": 1}
+                for key in hidden
+            ],
+        )
+    captured = []
+
+    def capture(conn, cursor, statement, params, context, executemany):
+        if context.compiled is not None and "FROM conversation_labels" in statement:
+            compiled = context.compiled.statement.compile(dialect=mysql.dialect())
+            captured.append((statement, params, str(compiled)))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with serving_features(set()) as active:
+            for bounded in (False, True):
+                if bounded:
+                    active.add(Feature.BOUNDED_STORE_READS)
+                captured.clear()
+                with store._conv_session("test_label_plans") as session:
+                    assert _fetch_labels(session, cid, keys=(), for_update=True) == {}
+                    assert not captured
+                    assert _fetch_labels(session, cid, for_update=True) == visible
+                    assert len(captured) == (3 if bounded else 1)
+                    keys = ("z", *hidden, "missing", "a", "z")
+                    assert _fetch_labels(session, cid, keys=keys, for_update=True) == visible
+                assert len(captured) == (6 if bounded else 2)
+                with engine.connect() as conn:
+                    for statement, params, mysql_sql in captured:
+                        assert "FOR UPDATE" in mysql_sql
+                        if not bounded:
+                            assert "FORCE INDEX" not in mysql_sql
+                            continue
+                        assert "FORCE INDEX (PRIMARY)" in mysql_sql
+                        plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params)
+                        details = " ".join(row[-1] for row in plan)
+                        assert "SEARCH conversation_labels" in details, details
+                        assert "workspace_id=? AND conversation_id=? AND key" in details, details
+                        assert "SCAN" not in details and "TEMP B-TREE" not in details, details
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)

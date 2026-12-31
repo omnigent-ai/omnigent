@@ -1355,12 +1355,16 @@ def _fetch_labels(
     with query_name_scope("omnigent.conversation_store.select_conversation_labels"):
         if keys is not None:
             # Sort keys so chunked FOR UPDATE reads lock rows in primary-key order.
+            # Cloudflare D1 caps binds at 100 (workspace_id + conversation_id + <=98 keys).
             unique_keys = sorted(set(keys))
+            key_chunk_size = (
+                98 if session.get_bind().dialect.name == "cloudflare_d1" else _LABEL_KEY_CHUNK_SIZE
+            )
             statement = _SELECT_LABELS_WITH_KEYS_ORDERED
             if for_update:
                 statement = statement.with_for_update()
-            for start in range(0, len(unique_keys), _LABEL_KEY_CHUNK_SIZE):
-                chunk = unique_keys[start : start + _LABEL_KEY_CHUNK_SIZE]
+            for start in range(0, len(unique_keys), key_chunk_size):
+                chunk = unique_keys[start : start + key_chunk_size]
                 collected.extend(
                     session.execute(statement, {**params, "keys": chunk}).tuples().all()
                 )
