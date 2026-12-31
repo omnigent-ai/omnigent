@@ -110,7 +110,7 @@ function renderHeader(props: {
   rightPanelOpen?: boolean;
   showFilesPanel?: boolean;
   pending?: boolean;
-  mobileMenu?: typeof mobileMenu & { openSpace?: { label: string; onOpen: () => void } | null };
+  mobileMenu?: typeof mobileMenu;
   onOpenSidebar?: (peek?: boolean) => void;
   onFork?: () => void;
   settingsMode?: boolean;
@@ -1499,36 +1499,5 @@ describe("ChatHeader — right panel toggle beside Share", () => {
     expect(share.nextElementSibling).toBe(toggle);
     expect(toggle).toHaveAttribute("data-size", "icon-xs");
     expect(toggle).toHaveClass("hidden", "md:inline-flex");
-  });
-});
-
-describe("ChatHeader — phone space button", () => {
-  it("opens the session's space in one tap on a phone", () => {
-    isMobileMock.mockReturnValue(true);
-    const onOpen = vi.fn();
-    renderHeader({
-      sidebarOpen: true,
-      conversationId: "conv-1",
-      mobileMenu: { ...mobileMenu, openSpace: { label: "Board", onOpen } },
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Open space Board" }));
-    expect(onOpen).toHaveBeenCalledTimes(1);
-  });
-
-  it("shows no space button when the session shows no space", () => {
-    isMobileMock.mockReturnValue(true);
-    renderHeader({ sidebarOpen: true, conversationId: "conv-1", mobileMenu });
-    expect(screen.queryByRole("button", { name: /^Open space/ })).toBeNull();
-  });
-
-  it("shows no space button on desktop", () => {
-    isMobileMock.mockReturnValue(false);
-    renderHeader({
-      sidebarOpen: true,
-      conversationId: "conv-1",
-      mobileMenu: { ...mobileMenu, openSpace: { label: "Board", onOpen: () => {} } },
-    });
-    expect(screen.queryByRole("button", { name: /^Open space/ })).toBeNull();
   });
 });

@@ -3369,7 +3369,7 @@ describe("space full screen contract", () => {
     expect(sidebar()).toHaveAttribute("data-open", "true");
   });
 
-  it("opens the space the session last showed from the phone header", async () => {
+  it("runs the phone journey: the header opens the last-shown space, the drawer returns to the chat, and the header reopens it", async () => {
     // A phone viewport: below the md breakpoint, where the header button shows.
     const baseMatchMedia = window.matchMedia;
     const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
@@ -3385,6 +3385,15 @@ describe("space full screen contract", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Open space Report" }));
     const drawer = screen.getByTestId("space-panel-drawer");
     await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    expect(within(drawer).getByRole("heading", { name: "Report" })).toBeInTheDocument();
+    expect(within(drawer).getByText("shows Report")).toBeInTheDocument();
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Show chat" }));
+    expect(drawer).toHaveAttribute("data-state", "closed");
+
+    fireEvent.click(screen.getByRole("button", { name: "Open space Report" }));
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    expect(within(drawer).getByRole("heading", { name: "Report" })).toBeInTheDocument();
     expect(within(drawer).getByText("shows Report")).toBeInTheDocument();
   });
 

@@ -74,15 +74,6 @@ describe("MobilePanelDrawer", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("names the dismiss button from closeLabel", () => {
-    const onClose = vi.fn();
-    renderDrawer({ onClose, closeLabel: "Show chat" });
-
-    expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Show chat" }));
-    expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
   it("mounts children only while open", () => {
     const { rerender } = renderDrawer({ open: false });
     expect(screen.queryByTestId("drawer-body")).toBeNull();

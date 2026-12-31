@@ -1033,21 +1033,31 @@ describe("space tabs in a session's side panel", () => {
     saveSessionWorkspaceState("conv_lazy", { selectedSpaceKey: "space:1" });
     renderWithSpaces(<Rail conversationId="conv_lazy" mobile />);
     await screen.findByRole("tab", { name: "Board" });
-    expect(screen.getByTestId("space-panel-drawer")).toHaveAttribute("data-state", "closed");
+    const drawer = screen.getByTestId("space-panel-drawer");
+    expect(drawer).toHaveAttribute("data-state", "closed");
     expect(screen.queryByText("shows Board")).toBeNull();
+
+    act(() => requestSpaceRailTab("conv_lazy", "space:1", { maximize: true }));
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    expect(within(drawer).getByText("shows Board")).toBeInTheDocument();
   });
 
-  it("keeps a phone's opened space mounted once the viewer shows the chat", async () => {
+  it("keeps a phone's opened space as the same page once the viewer shows the chat", async () => {
     renderWithSpaces(<Rail conversationId="conv_keep" mobile />);
     await screen.findByRole("tab", { name: "Board" });
     act(() => requestSpaceRailTab("conv_keep", "space:1", { maximize: true }));
     const drawer = await screen.findByTestId("space-panel-drawer");
     await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
-    expect(within(drawer).getByText("shows Board")).toBeInTheDocument();
+    const view = within(drawer).getByText("shows Board");
 
     fireEvent.click(within(drawer).getByRole("button", { name: "Show chat" }));
     expect(drawer).toHaveAttribute("data-state", "closed");
-    expect(within(drawer).getByText("shows Board")).toBeInTheDocument();
+    expect(within(drawer).getByText("shows Board")).toBe(view);
+
+    act(() => requestSpaceRailTab("conv_keep", "space:1", { maximize: true }));
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    // The same node: a remount would have built a new one.
+    expect(within(drawer).getByText("shows Board")).toBe(view);
   });
 
   it("drops a phone's kept space when the viewer opens another space", async () => {
@@ -1062,21 +1072,37 @@ describe("space tabs in a session's side panel", () => {
     await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
     expect(within(drawer).getByText("shows Report")).toBeInTheDocument();
     expect(within(drawer).queryByText("shows Board")).toBeNull();
+    const report = within(drawer).getByText("shows Report");
+    fireEvent.click(within(drawer).getByRole("button", { name: "Show chat" }));
+
+    act(() => requestSpaceRailTab("conv_other", "space:2", { maximize: true }));
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    expect(within(drawer).getByText("shows Report")).toBe(report);
   });
 
   it("drops a phone's kept space when the panel switches to another session", async () => {
+    // Session B's spaces are cached, so its selection is known in the switching render itself.
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    act(() => queryClient.setQueryData(sessionSpacesKey("conv_switch_b"), [BOARD]));
     saveSessionWorkspaceState("conv_switch_b", { selectedSpaceKey: "space:1" });
-    const { rerender } = renderWithSpaces(<Rail conversationId="conv_switch_a" mobile />);
+    const { rerender } = renderWithSpaces(<Rail conversationId="conv_switch_a" mobile />, {
+      queryClient,
+    });
     await screen.findByRole("tab", { name: "Board" });
     act(() => requestSpaceRailTab("conv_switch_a", "space:1", { maximize: true }));
     const drawer = await screen.findByTestId("space-panel-drawer");
     await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    const viewA = within(drawer).getByText("shows Board");
     fireEvent.click(within(drawer).getByRole("button", { name: "Show chat" }));
 
     rerender(<Rail conversationId="conv_switch_b" mobile />);
-    await screen.findByRole("tab", { name: "Board" });
+    expect(screen.getByRole("tab", { name: "Board" })).toBeInTheDocument();
     expect(drawer).toHaveAttribute("data-state", "closed");
     expect(screen.queryByText("shows Board")).toBeNull();
+
+    act(() => requestSpaceRailTab("conv_switch_b", "space:1", { maximize: true }));
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    expect(within(drawer).getByText("shows Board")).not.toBe(viewA);
   });
 
   it("reopens the session composer's sheet from a badge in the phone's space header", async () => {
