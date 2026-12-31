@@ -19385,6 +19385,7 @@ async def _handle_mcp_tools_call(
             namespaced_name,
             arguments,
             credential_user,
+            ancestry=ancestry,
         )
     else:
         # ── Execute on the runner via WS tunnel ──────────────────────────

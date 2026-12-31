@@ -4,13 +4,17 @@ it."""
 
 import asyncio
 import json
+import re
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 import sqlalchemy as sa
+from mcp.types import CallToolResult, TextContent, Tool
 
 from omnigent.db.account_authority import AccountAuthority, account_authority_scope
 from omnigent.db.db_models import SqlHost
@@ -25,9 +29,16 @@ from omnigent.factory.team import (
     watcher_records_a_team,
 )
 from omnigent.host.frames import HostHelloFrame
+from omnigent.mcp_selection import MCP_SELECTION_PREFIX
 from omnigent.server.agent_session_scope import SESSION_SCOPE_LABEL_KEYS
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.host_registry import HostRegistry, _expected_host_owner, host_owner_scope
+from omnigent.server.mcp_registry import McpRegistry, McpRegistryConfig, McpService
+from omnigent.server.registry_gateway import (
+    NO_PERSONAL_SERVICES,
+    execute_registry_tool,
+    team_session,
+)
 from omnigent.server.routes import _workspace_validation
 from omnigent.server.scheduled import fire as fire_mod
 from omnigent.server.scheduled.fire import (
@@ -38,6 +49,7 @@ from omnigent.server.scheduled.fire import (
     _resolve_effective_task,
     _validate_fire_session_inputs,
 )
+from omnigent.spec.types import MCPServerConfig
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 from omnigent.stores.host_store import HostStore
 from tests._helpers.statements import recorded_statements
@@ -61,7 +73,37 @@ TEAM = FactoryTeam("team-a", PRINCIPAL, str(uuid.UUID(TEAM_HOST)))
 NOT_THE_TEAMS = "The Lead runs on a host other than the team's"
 
 
+def _slack_registry() -> McpRegistry:
+    """A registry whose one service needs no account, so any owner may select it."""
+    service = McpService(
+        id="slack",
+        title="Slack",
+        url="https://slack.example.test/mcp",
+        auth="none",
+        tools=["read"],
+    )
+    return McpRegistry(McpRegistryConfig(services=[service]), None)
+
+
 NOT_YOURS = "The Lead runs on a host you don't own"
+
+
+class _OneTool:
+    """A registry gateway whose every service lists one tool, ``read``."""
+
+    def __init__(self) -> None:
+        #: The services it was asked to list or call a tool of, in order.
+        self.asked: list[str] = []
+
+    async def list_tools(self, service: McpService, user_id: str) -> list[Tool]:
+        self.asked.append(service.id)
+        return [Tool(name="read", inputSchema={"type": "object"})]
+
+    async def call_tool(
+        self, service: McpService, user_id: str, tool: str, arguments: dict[str, Any]
+    ) -> CallToolResult:
+        self.asked.append(service.id)
+        return CallToolResult(content=[TextContent(type="text", text=f"{service.id} {tool}")])
 
 
 # The host stat RPC itself, before any test stubs it.
@@ -379,6 +421,8 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
         "factory", opted_in=True, people=True, executor={"config": {"harness": "claude-native"}}
     )
     factory = app.state.factory
+    app.state.mcp_registry = _slack_registry()
+    app.state.mcp_gateway_backend = _OneTool()
     lead = factory.live_router_session(factory.project(project))
     host = lead.host_id
     if team:
@@ -399,6 +443,8 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
         assert saved.status_code == 200, saved.text
         assert saved.json()["manager_state"] == "active"
         task = app.state.scheduled_task_store.get(saved.json()["manager_task_id"])
+        # A team's watcher uses no person's own Slack account; a personal one keeps it.
+        assert task.mcp_services == (() if team else ("slack",))
     else:
         saved = await save(client, project, _body())
         assert saved.status_code == 200, saved.text
@@ -466,6 +512,9 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
     assert factory.conversation_store.get_conversation(task.session_id).host_id == host
     assert app.state.permission_store.check_access(ALICE, task.session_id, LEVEL_OWNER)
     await _no_one_prompts_a_team_watcher(app, client, task, team, calls)
+    await _a_team_watchers_session_uses_no_personal_service(
+        app, client, monkeypatch, task, team, calls
+    )
     if team:
         # Filed into its owner's personal project, a team watcher's session stays its team's.
         personal = (await client.post("/v1/projects", json={"name": "Personal"})).json()["id"]
@@ -475,6 +524,11 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
         )
         assert filed.status_code == 200, filed.text
         await _no_one_prompts_a_team_watcher(app, client, task, team, calls)
+        await _a_team_watchers_session_uses_no_personal_service(
+            app, client, monkeypatch, task, team, calls
+        )
+    # A team watcher's session never reached the outside MCP service.
+    assert (app.state.mcp_gateway_backend.asked == []) is team
     if not team:
         # With a team hook set, a deleted automation's kept session stays its owner's.
         _team_hook(factory, None)
@@ -520,3 +574,245 @@ async def _no_one_prompts_a_team_watcher(
     assert family_root(app.state, sub_agent).labels == {
         key: value for key, value in full.items() if key in kept
     }
+
+
+async def _a_team_watchers_session_uses_no_personal_service(
+    app: Any,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    task: Any,
+    team: bool,
+    calls: list[str],
+) -> None:
+    """A team watcher's session and its sub-agents, wherever they're filed, use no person's
+    account, even through a registry server its agent declares, by the team its task records
+    rather than by asking for the team now. A personal one's keeps its services."""
+    conversations = app.state.factory.conversation_store
+    watcher = conversations.get_conversation(task.session_id)
+    calls.clear()
+    request = SimpleNamespace(app=app)
+    child = replace(watcher, id=uuid.uuid4().hex, parent_conversation_id=watcher.id, labels={})
+    assert [await team_session(request, conv) for conv in (watcher, child)] == [team, team]
+    config = MCPServerConfig(name="slack", transport="registry")
+    result = await execute_registry_tool(request, watcher, config, "slack__read", {}, ALICE)
+    assert (result.get("error", {}).get("message") == NO_PERSONAL_SERVICES) is team, result
+    # Selected on the session, the service still isn't listed for a team's watcher, and the
+    # runner's gateway route refuses it the same way.
+    conversations.set_labels(watcher.id, {MCP_SELECTION_PREFIX + "slack": "1"})
+    tools_list = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    own_tools = httpx.Response(200, json={"result": {"schemas": []}})
+    async with _fake_runner(monkeypatch, [], {"/mcp/execute": own_tools}):
+        listed = await client.post(f"/v1/sessions/{watcher.id}/mcp", json=tools_list)
+    names = [tool["name"] for tool in listed.json()["result"]["tools"]]
+    assert names == ([] if team else ["slack__read"]), listed.text
+    session = {"X-Omnigent-Session-Id": watcher.id}
+    for method, params, reached in (
+        ("tools/list", {}, '"name": "read"'),
+        ("tools/call", {"name": "read"}, '"text": "slack read"'),
+    ):
+        body = {"jsonrpc": "2.0", "id": 2, "method": method, "params": params}
+        answer = await client.post("/v1/mcp/slack", headers=session, json=body)
+        assert (NO_PERSONAL_SERVICES in answer.text, reached in answer.text) == (
+            team,
+            not team,
+        ), answer.text
+    assert calls == []
+    # A watcher whose task is gone can't show it's personal.
+    gone = {**watcher.labels, SCHEDULED_TASK_ORIGIN_LABEL_KEY: uuid.uuid4().hex}
+    assert await team_session(request, replace(watcher, labels=gone))
+    # A deployment that names no teams reads nothing for it, so even that one is personal.
+    app.state.factory.factory_team = None
+    assert not await team_session(request, replace(watcher, labels=gone))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team", [False, True], ids=["personal", "team_owner"])
+async def test_a_team_projects_lead_uses_no_personal_mcp_service(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, team: bool
+) -> None:
+    """A team project's Lead runs as its team, so it never lists or calls the owner's own
+    registry service; a personal project's Lead still does. A session with no registry
+    service lists its tools without asking for its team."""
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    factory = app.state.factory
+    calls = _team_hook(factory, FactoryTeam("team-a", PRINCIPAL, TEAM_HOST) if team else None)
+    app.state.mcp_registry = _slack_registry()
+    app.state.mcp_gateway_backend = _OneTool()
+    lead = factory.live_router_session(factory.project(project))
+    tools_list = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    own_tools = httpx.Response(200, json={"result": {"schemas": []}})
+    async with _fake_runner(monkeypatch, [], {"/mcp/execute": own_tools}):
+        with recorded_statements(db_uri) as statements:
+            listed = await client.post(f"/v1/sessions/{lead.id}/mcp", json=tools_list)
+        assert listed.json()["result"]["tools"] == [] and calls == []
+        assert not [sql for sql in statements if sql.startswith("SELECT projects.")]
+        # The owner selects the registry service, saved as the session's selection.
+        factory.conversation_store.set_labels(lead.id, {MCP_SELECTION_PREFIX + "slack": "1"})
+        listed = await client.post(f"/v1/sessions/{lead.id}/mcp", json=tools_list)
+        names = [tool["name"] for tool in listed.json()["result"]["tools"]]
+        assert names == ([] if team else ["slack__read"])
+        # The runner's gateway route refuses a team's Lead the same way, to list or to call,
+        # and asks for the session's team once a request.
+        session = {"X-Omnigent-Session-Id": lead.id}
+        for method, params, reached in (
+            ("tools/list", {}, '"name": "read"'),
+            ("tools/call", {"name": "read"}, '"text": "slack read"'),
+        ):
+            body = {"jsonrpc": "2.0", "id": 2, "method": method, "params": params}
+            calls.clear()
+            with recorded_statements(db_uri) as statements:
+                answer = await client.post("/v1/mcp/slack", headers=session, json=body)
+            assert (answer.status_code, NO_PERSONAL_SERVICES in answer.text) == (
+                (403, True) if team else (200, False)
+            ), answer.text
+            assert team or reached in answer.text, answer.text
+            reads = [sql for sql in statements if sql.startswith("SELECT projects.")]
+            assert (len(calls), len(reads)) == (1, 1), method
+        # The session's own route asks once too, before it calls the service.
+        body = {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "slack__read"},
+        }
+        calls.clear()
+        with recorded_statements(db_uri) as statements:
+            answer = await client.post(f"/v1/sessions/{lead.id}/mcp", json=body)
+        assert (NO_PERSONAL_SERVICES in answer.text, "slack read" in answer.text) == (
+            team,
+            not team,
+        ), answer.text
+        reads = [sql for sql in statements if sql.startswith("SELECT projects.")]
+        assert (len(calls), len(reads)) == (1, 1)
+    request = SimpleNamespace(app=app)
+    assert await team_session(request, lead) is team
+    # A session whose project is gone can't show it's personal, so it's refused too.
+    assert await team_session(request, replace(lead, project_id=uuid.uuid4().hex))
+    # The Lead's sub-agent, filed nowhere, is in the Lead's project.
+    child = replace(lead, id=uuid.uuid4().hex, project_id=None, parent_conversation_id=lead.id)
+    assert await team_session(request, child) is team
+    # A sub-agent whose parent can't be read can't show it's personal either.
+    orphan = replace(child, parent_conversation_id=uuid.uuid4().hex)
+    assert await team_session(request, orphan)
+    config = MCPServerConfig(name="slack", transport="registry")
+    result = await execute_registry_tool(request, lead, config, "slack__read", {}, ALICE)
+    assert (result.get("error", {}).get("message") == NO_PERSONAL_SERVICES) is team
+
+
+def _reads(statements: list[str]) -> Counter[str]:
+    """How many times *statements* select from each table, by the first table each names."""
+    selects = (re.match(r"\s*SELECT\b.*?\bFROM\W+(\w+)", sql, re.S | re.I) for sql in statements)
+    return Counter(match[1] for match in selects if match)
+
+
+@pytest.mark.asyncio
+async def test_team_checks_read_no_session_twice(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a team hook set, a filed session reads its project once a request, and one filed
+    nowhere reads nothing more than with no hook, even as a sub-agent: its parents and root
+    come from the access check's reads. A team watcher's session and its sub-agent are still
+    refused, reading only the watcher's task, and no session row twice."""
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    factory = app.state.factory
+    conversations = factory.conversation_store
+    app.state.mcp_registry = _slack_registry()
+    app.state.mcp_gateway_backend = _OneTool()
+    _team_hook(factory, None)
+    hook = factory.factory_team
+    lead = factory.live_router_session(factory.project(project))
+    task = app.state.scheduled_task_store.create(
+        uuid.uuid4().hex,
+        "watch",
+        "Check.",
+        "FREQ=HOURLY",
+        ALICE,
+        lead.agent_id,
+        "UTC",
+        workspace="/home/owner",
+        host_id=lead.host_id,
+        owner_team="team-a",
+    )
+
+    async def session(parent: str | None = None) -> str:
+        body = {"agent_id": lead.agent_id, "parent_session_id": parent}
+        made = await client.post("/v1/sessions", json={k: v for k, v in body.items() if v})
+        assert made.status_code == 201, made.text
+        return made.json()["id"]
+
+    lone = await session()
+    child = await session(lone)
+    watcher = await session()
+    conversations.set_labels(watcher, {SCHEDULED_TASK_ORIGIN_LABEL_KEY: task.id})
+    watcher_child = await session(watcher)
+    for session_id in (lead.id, lone, child, watcher, watcher_child):
+        conversations.set_labels(session_id, {MCP_SELECTION_PREFIX + "slack": "1"})
+
+    def rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+
+    async def requests(session_id: str) -> dict[str, tuple[httpx.Response, Counter, Counter]]:
+        """Each request's answer and reads with the hook set, and its reads with none."""
+        gateway = {"X-Omnigent-Session-Id": session_id}
+        peer = {"type": "session_message", "data": {"message": "Check the channel now."}}
+        sends = {
+            "tools/list": (f"/v1/sessions/{session_id}/mcp", {}, rpc("tools/list", {})),
+            "tools/call": (
+                f"/v1/sessions/{session_id}/mcp",
+                {},
+                rpc("tools/call", {"name": "slack__read"}),
+            ),
+            "gateway list": ("/v1/mcp/slack", gateway, rpc("tools/list", {})),
+            "gateway call": ("/v1/mcp/slack", gateway, rpc("tools/call", {"name": "read"})),
+            "message": (f"/v1/sessions/{session_id}/events", {}, peer),
+        }
+        found = {}
+        for name, (path, headers, body) in sends.items():
+            counted = []
+            # The first send fills what every later send reuses.
+            for factory.factory_team in (None, None, hook):
+                with recorded_statements(db_uri) as statements:
+                    answer = await client.post(path, headers=headers, json=body)
+                counted.append((answer, _reads(statements)))
+            (_, _), (_, without), (answer, reads) = counted
+            found[name] = (answer, reads, without)
+        return found
+
+    own_tools = httpx.Response(200, json={"result": {"schemas": []}})
+    async with _fake_runner(monkeypatch, [], {"/mcp/execute": own_tools}):
+        for session_id, project_read in ((lead.id, True), (lone, False), (child, False)):
+            found = await requests(session_id)
+            assert [answer.status_code for answer, _, _ in found.values()] == [
+                200,
+                200,
+                200,
+                200,
+                403,
+            ]
+            for name, (_, reads, without) in found.items():
+                # Only a filed session's MCP checks read anything, its project once.
+                team_reads = Counter(projects=1) if project_read and name != "message" else {}
+                assert (reads - without, without - reads) == (team_reads, {}), (session_id, name)
+        for session_id in (watcher, watcher_child):
+            found = await requests(session_id)
+            for name, (answer, reads, without) in found.items():
+                refusal = TEAM_EXECUTION_UNAVAILABLE if name == "message" else NO_PERSONAL_SERVICES
+                if name == "tools/list":
+                    # Listed without the service, reading only the watcher's task more.
+                    assert answer.json()["result"]["tools"] == [], answer.text
+                    assert (reads - without, without - reads) == (
+                        Counter(scheduled_tasks=1),
+                        {},
+                    ), session_id
+                else:
+                    assert refusal in answer.text, (session_id, name, answer.text)
+                # Refused, but never after reading a session row the access check read.
+                assert reads["conversations"] <= without["conversations"], (session_id, name)
+    request = SimpleNamespace(app=app)
+    # A session no other session or watcher started needs nothing but the hook to be personal.
+    bare = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(factory=factory)))
+    assert not await team_session(bare, conversations.get_conversation(lone))
+    # A sub-agent whose root is gone can't show it's personal.
+    orphan = replace(conversations.get_conversation(child), root_conversation_id=uuid.uuid4().hex)
+    assert await team_session(request, orphan)
+    assert watcher_records_a_team(app.state, orphan)
