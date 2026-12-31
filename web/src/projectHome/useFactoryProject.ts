@@ -106,6 +106,7 @@ export function useFactoryProject(projectName: string): {
   mandate?: string;
   canCreateSession: boolean;
   owner: boolean;
+  creatorControls: boolean;
   pending: boolean;
   error: Error | null;
   retry: () => void;
@@ -148,6 +149,7 @@ export function useFactoryProject(projectName: string): {
   const denied = isLastingRefusal(settings.error);
   return {
     owner: ownProject !== undefined,
+    creatorControls: settings.data?.creator_controls ?? ownProject !== undefined,
     betaAvailable: featureOn && !denied && settings.data?.beta_available === true,
     homeSpaceSupported:
       featureOn && !denied && settings.data !== undefined && "home_space_id" in settings.data,
