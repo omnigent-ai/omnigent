@@ -1,5 +1,5 @@
 import { parseHttpUrl } from "./openLinkInApp";
-import { projectFileContentViewerUrl, projectViewerLinkWithoutSliceKey } from "./projectUrl";
+import { projectFileLinkWithoutSliceKey, projectViewerLinkWithoutSliceKey } from "./projectUrl";
 
 /** Stored destinations must be absolute and safe to open without reinterpretation. */
 export function safeProjectLinkUrl(destination: string | null | undefined): string | null {
@@ -16,16 +16,13 @@ export function safeProjectLinkUrl(destination: string | null | undefined): stri
   return parsed && !parsed.username && !parsed.password ? destination : null;
 }
 
-/** Display file-content links as app routes without changing their stored destinations. */
-export function projectLinkHref(
-  destination: string | null | undefined,
-  rebasePath?: (path: string) => string,
-): string | null {
+/** Keep legacy routing keys out of displayed links without changing stored destinations. */
+export function projectLinkHref(destination: string | null | undefined): string | null {
   const safe = safeProjectLinkUrl(destination);
   return (
     safe &&
     (projectViewerLinkWithoutSliceKey(safe) ??
-      projectFileContentViewerUrl(safe, rebasePath)?.href ??
+      projectFileLinkWithoutSliceKey(safe, "navigation") ??
       safe)
   );
 }

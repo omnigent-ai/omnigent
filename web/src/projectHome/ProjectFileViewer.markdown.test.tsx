@@ -1,4 +1,5 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+// Guards authenticated Markdown file navigation, native downloads, comment targets, and preview formats.
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import { useMutation } from "@tanstack/react-query";
 import { RoutingProvider, basenamedRouting } from "@/lib/routing";
@@ -131,6 +132,7 @@ it.each(["description", "ask card", "final result", "folded comment"])(
     expect(new URL((link as HTMLAnchorElement).href).searchParams.get("artifact")).toBe(fileId);
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: /close/i }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    if (surface !== "description") return;
     for (const options of [
       { ctrlKey: true },
       { metaKey: true },
@@ -149,13 +151,14 @@ it.each(["description", "ask card", "final result", "folded comment"])(
   10000,
 );
 
-it("gives chat and saved file links a viewer route while keeping downloads in the browser", async () => {
+it("gives chat file links a viewer route while preserving saved destinations and downloads", async () => {
   await serve("reader@example.com");
   const href = `/v1/projects/${linkedProjectId}/files/${fileId}/content`;
   const routing = basenamedRouting("/workspace/omnigent");
   mount(
     <RoutingProvider value={routing}>
       <WorkspaceFileLink href={href}>report</WorkspaceFileLink>
+      <WorkspaceFileLink href={`${href}?comment=target`}>review</WorkspaceFileLink>
       <WorkspaceFileLink href={href} download="report.md">
         download
       </WorkspaceFileLink>
@@ -165,7 +168,14 @@ it("gives chat and saved file links a viewer route while keeping downloads in th
   const viewer = new URL((screen.getByRole("link", { name: "report" }) as HTMLAnchorElement).href);
   expect(viewer.pathname).toBe(`/workspace/omnigent/projects/${linkedProjectId}`);
   expect(viewer.searchParams.get("artifact")).toBe(fileId);
-  expect(projectLinkHref(`${window.location.origin}${href}`, routing.rebasePath)).toBe(viewer.href);
+  expect(projectLinkHref(`${window.location.origin}${href}`)).toBe(
+    `${window.location.origin}${href}`,
+  );
+  expect(
+    new URL(
+      (screen.getByRole("link", { name: "review" }) as HTMLAnchorElement).href,
+    ).searchParams.get("comment"),
+  ).toBe("target");
   expect(screen.getByRole("link", { name: "external" })).toHaveAttribute(
     "href",
     `https://files.example.com${href}`,
@@ -174,6 +184,37 @@ it("gives chat and saved file links a viewer route while keeping downloads in th
   expect(new URL((download as HTMLAnchorElement).href).pathname).toBe(href);
   expect(fireEvent.click(download)).toBe(true);
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("keeps query-based downloads raw in chat and Markdown Preview", async () => {
+  const state = await serve();
+  const href = "/v1/projects/project/files/other/content?download=1";
+  state.content = `[Preview download](${href})`;
+  const checkDownload = async (surface: "Chat" | "Preview") => {
+    mount(
+      surface === "Chat" ? (
+        <WorkspaceFileLink href={`${window.location.origin}${href}`}>
+          Chat download
+        </WorkspaceFileLink>
+      ) : (
+        <ProjectFileViewerHost projectId="project" level={1} />
+      ),
+      undefined,
+      ["/?artifact=file"],
+    );
+    const link = (await screen.findByRole("link", {
+      name: `${surface} download`,
+    })) as HTMLAnchorElement;
+    expect(link.href).toBe(`${window.location.origin}${href}`);
+    for (const options of [{}, { ctrlKey: true }, { metaKey: true }, { button: 1 }]) {
+      expect(fireEvent.click(link, options)).toBe(true);
+    }
+    if (surface === "Preview") expect(screen.getByRole("dialog")).toBeVisible();
+    cleanup();
+  };
+  await checkDownload("Chat");
+  await checkDownload("Preview");
+  expect(state.requests.some(({ url }) => url.pathname.endsWith("/files/other"))).toBe(false);
 });
 
 it("keeps a legacy file pin selected while its menu anchor opens the viewer page", async () => {

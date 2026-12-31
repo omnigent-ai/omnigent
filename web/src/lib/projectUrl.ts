@@ -111,8 +111,16 @@ export function projectFileContentViewerUrl(
 ): URL | null {
   if (!href || href.trimStart().startsWith("#")) return null;
   try {
-    const ids = projectFileIds(new URL(href, document.baseURI));
-    return ids ? projectFileViewerUrl(rebasePath, undefined, ids.projectId, ids.fileId) : null;
+    const url = new URL(href, document.baseURI);
+    if (url.searchParams.has("download")) return null;
+    const ids = projectFileIds(url);
+    if (!ids) return null;
+    const viewer = projectFileViewerUrl(rebasePath, undefined, ids.projectId, ids.fileId);
+    for (const parameter of ["comment", "ticket", "full"]) {
+      const value = url.searchParams.get(parameter);
+      if (value !== null) viewer.searchParams.set(parameter, value);
+    }
+    return viewer;
   } catch {
     return null;
   }

@@ -1153,8 +1153,7 @@ function FileBody({
       if (fileReadDenied(error)) void onReadDenied();
     },
   });
-  const rebasePath = useRebasePath();
-  const linkDestination = projectLinkHref(file.link_url, rebasePath);
+  const linkDestination = projectLinkHref(file.link_url);
   return (
     <div className="grid gap-4">
       {canEdit && (linkAction === "edit" || linkAction === "rename") ? (

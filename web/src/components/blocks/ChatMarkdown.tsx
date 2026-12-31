@@ -52,6 +52,7 @@ import {
   remarkFactoryTicketReferences,
   ticketReferenceFromHref,
 } from "@/lib/factoryTicketReferences";
+import { ProjectFileScopeContext } from "@/projectHome/projectFileViewerScope";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { useDisplayedTranscriptId } from "@/components/chat/displayedTranscript";
 import { ZoomableImage } from "@/components/ImageLightbox";
@@ -544,13 +545,15 @@ export function WorkspaceFileLink({
   const marked = (props as Record<string, unknown>)[WORKSPACE_FILE_LINK_ATTR];
   const rebasePath = useRebasePath();
   const download = props.download != null && props.download !== false;
+  const projectFileScope = useContext(ProjectFileScopeContext);
   // Bare project URLs also arrive marked as workspace paths.
   const target = typeof marked === "string" ? marked : href;
   const projectHref = target
     ? (projectViewerLinkWithoutSliceKey(target) ??
-      (download
-        ? projectFileLinkWithoutSliceKey(target, "navigation")
-        : (projectFileContentViewerUrl(target, rebasePath)?.href ?? null)))
+      (!download && !projectFileScope
+        ? projectFileContentViewerUrl(target, rebasePath)?.href
+        : null) ??
+      projectFileLinkWithoutSliceKey(target, "navigation"))
     : null;
   const path = typeof marked === "string" && projectHref === null ? marked : "";
   const {
