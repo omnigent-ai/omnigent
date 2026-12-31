@@ -156,6 +156,42 @@ def _ensure_antigravity_sdk() -> ModuleType:
         ) from exc
 
 
+# The SDK module that dials the bundled ``localharness`` WebSocket on loopback.
+_SDK_LOCAL_CONNECTION_MODULE = "google.antigravity.connections.local.local_connection"
+
+
+class _DirectWebsockets:
+    """The ``websockets`` module, with ``connect`` defaulting to no proxy.
+
+    websockets 15+ routes a connection through the system or environment proxy
+    by default, which would capture the SDK's loopback dial to ``localharness``.
+    """
+
+    def __init__(self, module: ModuleType) -> None:
+        self._module = module
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._module, name)
+
+    def connect(self, *args: object, **kwargs: object) -> object:
+        kwargs.setdefault("proxy", None)
+        return self._module.connect(*args, **kwargs)
+
+
+def _dial_local_harness_directly() -> None:
+    """Make the SDK's ``localharness`` WebSocket dial bypass proxies.
+
+    Idempotent; a no-op when the SDK's local connection module isn't present.
+    """
+    try:
+        local_connection = importlib.import_module(_SDK_LOCAL_CONNECTION_MODULE)
+    except ImportError:
+        return
+    sdk_websockets = getattr(local_connection, "websockets", None)
+    if isinstance(sdk_websockets, ModuleType):
+        local_connection.websockets = _DirectWebsockets(sdk_websockets)  # type: ignore[attr-defined]
+
+
 def _latest_user_text(messages: list[Message]) -> str:
     """Extract the newest user-authored text to feed the agent's next turn.
 
@@ -956,6 +992,7 @@ class AntigravityExecutor(Executor):
         :returns: The opened SDK ``Agent``.
         """
         antigravity = _ensure_antigravity_sdk()
+        _dial_local_harness_directly()
         config_kwargs: _StrAnyDict = {"system_instructions": system_prompt or None}
         sdk_tools = self._build_sdk_tools(tools)
         if sdk_tools:

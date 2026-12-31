@@ -16,11 +16,14 @@ from __future__ import annotations
 import asyncio
 import collections
 import enum
+import sys
 from dataclasses import dataclass
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
+import websockets
+from websockets.asyncio.server import ServerConnection, serve
 
 from omnigent.inner import antigravity_executor as ag
 from omnigent.inner.antigravity_executor import AntigravityExecutor, _latest_user_text
@@ -36,6 +39,7 @@ from omnigent.inner.executor import (
     TurnComplete,
 )
 from omnigent.llms._usage_observer import add_observer
+from tests._helpers.proxy_env import clear_proxy_env
 
 # ── Fakes mirroring the real SDK streaming shapes ───────────────────────
 
@@ -320,6 +324,7 @@ def _install_fake_sdk(
     *,
     scripts: list[list[_TurnAction]],
     with_policy_module: bool = True,
+    agent_cls: type[_FakeAgent] = _FakeAgent,
 ) -> dict[str, Any]:
     """Patch ``_ensure_antigravity_sdk`` to return a fake module.
 
@@ -328,6 +333,7 @@ def _install_fake_sdk(
         consumed front-to-back across turns / agent rebuilds.
     :param with_policy_module: Expose ``hooks.policy`` on the fake module; set
         ``False`` to model an SDK build without the policy API.
+    :param agent_cls: The fake ``Agent`` class ``antigravity.Agent`` builds.
     :returns: A ``captured`` dict exposing the agents / configs built, so tests
         can assert on what the executor passed to the SDK.
     """
@@ -350,7 +356,7 @@ def _install_fake_sdk(
 
         @staticmethod
         def Agent(config: Any) -> _FakeAgent:
-            agent = _FakeAgent(config, queue)
+            agent = agent_cls(config, queue)
             captured["agents"].append(agent)
             captured["configs"].append(config)
             return agent
@@ -1215,6 +1221,54 @@ async def test_conversation_access_failure_reaps_agent(
     assert any(isinstance(e, ExecutorError) for e in events)
     assert bad_agent.closed is True  # _close_agent reaped the entered agent
     assert executor._session_states == {}
+
+
+@pytest.mark.asyncio
+async def test_open_agent_dials_the_local_harness_without_the_proxy_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A configured proxy does not capture the SDK's loopback dial to ``localharness``."""
+    clear_proxy_env(monkeypatch)
+    # Port 9: nothing listens, so a proxied dial fails.
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
+    # Like the SDK module, this dials through its module-level ``websockets``.
+    local_connection = ModuleType(ag._SDK_LOCAL_CONNECTION_MODULE)
+    local_connection.websockets = websockets  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, ag._SDK_LOCAL_CONNECTION_MODULE, local_connection)
+    connections: list[ServerConnection] = []
+
+    async def handle(websocket: ServerConnection) -> None:
+        connections.append(websocket)
+        await websocket.wait_closed()
+
+    async with serve(handle, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+
+        class _DialingAgent(_FakeAgent):
+            async def __aenter__(self) -> _DialingAgent:
+                self.websocket = await local_connection.websockets.connect(  # type: ignore[attr-defined]
+                    f"ws://127.0.0.1:{port}/",
+                    additional_headers={"x-goog-api-key": "harness-key"},
+                    max_size=None,
+                )
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                await self.websocket.close()
+                await super().__aexit__(*args)
+
+        _install_fake_sdk(monkeypatch, scripts=[[_text_step("ready")]], agent_cls=_DialingAgent)
+        executor = AntigravityExecutor()
+        try:
+            events = await _drain(
+                executor, [{"role": "user", "content": "hi", "session_id": "s1"}]
+            )
+        finally:
+            await executor.close()
+
+    assert [e.response for e in events if isinstance(e, TurnComplete)] == ["ready"]
+    assert len(connections) == 1
 
 
 # ── Interrupt (cancellation) tests — real deterministic sync gates ──────
