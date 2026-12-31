@@ -373,6 +373,46 @@ def test_kimi_native_forwarder_ids_price_and_size_from_the_catalog(namespace: st
     assert fetch_model_pricing(f"{namespace}.no-such-model") is None
 
 
+@pytest.mark.parametrize("namespace", ["system.ai", "my_catalog.my_schema"])
+def test_unity_catalog_id_prefers_its_exact_system_ai_catalog_row(
+    namespace: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Unity Catalog id prices at its ``system.ai.`` row, not at the alias row."""
+    from omnigent.llms.context_window import fetch_model_pricing
+
+    def _priced(input_price: float) -> dict[str, Any]:
+        return {
+            "mode": "chat",
+            "pricing": {"input_per_million_tokens": input_price, "output_per_million_tokens": 1.0},
+        }
+
+    monkeypatch.setitem(
+        _FAKE_CATALOG,
+        "databricks",
+        {
+            "schema_version": "1.0",
+            "models": {
+                "system.ai.gpt-6-2-astra": _priced(8.0),
+                "databricks-gpt-6-2-astra": _priced(2.0),
+                "system.ai.gpt-6-3-astra": _priced(5.0),
+            },
+        },
+    )
+
+    # Listed only under its ``system.ai.`` key.
+    pricing = fetch_model_pricing(f"{namespace}.gpt-6-3-astra")
+    assert pricing is not None
+    assert pricing.input_per_token == pytest.approx(5.0e-6)
+
+    assert [(m.provider, m.name) for m in find_catalog_models(f"{namespace}.gpt-6-2-astra")] == [
+        ("databricks", "system.ai.gpt-6-2-astra")
+    ]
+    pricing = fetch_model_pricing(f"{namespace}.gpt-6-2-astra")
+    assert pricing is not None
+    assert pricing.input_per_token == pytest.approx(8.0e-6)
+
+
 @pytest.mark.parametrize(
     "model_id",
     [

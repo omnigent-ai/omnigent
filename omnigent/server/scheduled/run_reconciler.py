@@ -13,18 +13,17 @@ the same long-lived SSE relay that already persists the conversation's
 and no periodic poll.
 
 This module is the **sole orphan backstop**: a pure age-based force-fail run
-on the READ path. If a run is left ``running`` because its terminal event never
-fired (host died mid-turn, or a server restart while a fire was in flight), it
-stays ``running`` in the DB — harmless until someone looks — and the next read
-that surfaces it force-fails it. :func:`force_fail_stale_runs` is called from
-both scheduled-task read endpoints (list + detail), so a stale orphan is
-reconciled the moment it would otherwise be shown:
+on the READ path. Each list or detail read passes at most one page (100) of the
+tasks' ``running`` runs past :data:`STALE_RUN_MAX_AGE_SECONDS`, read by
+``list_stale_running_runs_for_tasks``, to :func:`force_fail_stale_runs`.
+Failed runs drop out of the next read, so later reads clear the rest. With more
+than a page of stale runs, a last-run status badge can show ``running`` until a
+later read clears it. These routes call :func:`force_fail_stale_runs`:
 
-- ``GET /v1/scheduled-tasks/{id}/runs`` — force-fails that task's runs still
-  ``running`` past :data:`STALE_RUN_MAX_AGE_SECONDS`.
-- ``GET /v1/scheduled-tasks`` — force-fails the owner's tasks' stale ``running``
-  runs, so a future Tasks-list "last-run status" badge never shows a stale
-  orphan as ``running``.
+- ``GET /v1/scheduled-tasks/{id}`` — force-fails a page of that task's stale runs.
+- ``GET /v1/scheduled-tasks`` — force-fails a page of the owner's tasks' stale runs.
+- ``GET /v1/scheduled-tasks/{id}/runs`` — force-fails stale ``running`` runs in
+  the returned history page, whose size is set by the route's ``limit``.
 
 The database scheduler's overlap check applies the same age check to a page of
 stale ``running`` runs it cannot read past (``_fail_stale_runs`` in the store),

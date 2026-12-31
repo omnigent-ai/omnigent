@@ -69,6 +69,33 @@ class GrantSnapshot:
         return not self.closed and self.expires_at is not None
 
 
+@dataclass(frozen=True)
+class GrantEnforcementStatus:
+    """Local enforcement evidence; admission removal alone is not traffic closure."""
+
+    enforcing: bool
+    optional: bool
+    baseline: bool
+    traffic_stopped: bool
+
+
+@dataclass(frozen=True)
+class _GrantMutation:
+    destination: tuple[str, int]
+    generation: object
+    expected_version: int
+    expires_at: float | None
+    approval_id: str
+
+
+class _GrantNotificationError(RuntimeError):
+    """An exact mutation applied, but its enforcement notification raised."""
+
+    def __init__(self, mutation: _GrantMutation) -> None:
+        super().__init__("grant applied but enforcement notification failed")
+        self.mutation = mutation
+
+
 @dataclass
 class _GrantState:
     version: int = 0
@@ -136,6 +163,7 @@ class SandboxNetworkGrants:
         self._closed = False
         self._lock = Lock()
         self._claimed = False
+        self._control_claimed = False
         self._on_change: Callable[[], None] | None = None
 
     def allows(self, host: str, port: int) -> bool:
@@ -145,11 +173,31 @@ class SandboxNetworkGrants:
         except ValueError:
             return False
         with self._lock:
-            if destination not in self._states:
-                return False
-            now = self._now()
-            state = self._expire(destination, now)
-            return now is not None and state.expires_at is not None
+            return self._allows_locked(destination)
+
+    def allows_without_waiting(self, host: str, port: int) -> bool:
+        """Fail closed on contention for callbacks holding an enforcement lock.
+
+        One destination has at most 32 approvals. The trusted clock must remain
+        nonblocking and must not acquire any enforcement lock.
+        """
+        try:
+            destination = _destination(host, port)
+        except ValueError:
+            return False
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            return self._allows_locked(destination)
+        finally:
+            self._lock.release()
+
+    def _allows_locked(self, destination: tuple[str, int]) -> bool:
+        if destination not in self._states:
+            return False
+        now = self._now()
+        state = self._expire(destination, now)
+        return now is not None and state.expires_at is not None
 
     def inspect(self, host: str, port: int) -> GrantSnapshot:
         """Observe a trusted destination, including its token for the next update."""
@@ -225,6 +273,13 @@ class SandboxNetworkGrants:
             self._claimed = True
             self._on_change = on_change
 
+    def _claim_control(self) -> None:
+        """Bind the generation to one trusted launch controller, without transfer."""
+        with self._lock:
+            if self._control_claimed or self._closed:
+                raise ValueError("grant generation is already controlled or closed")
+            self._control_claimed = True
+
     def _observe(self) -> tuple[float | None, dict[tuple[str, int], GrantSnapshot]]:
         """Take one bounded, consistent observation for the owning proxy timer."""
         with self._lock:
@@ -233,6 +288,15 @@ class SandboxNetworkGrants:
                 destination: self._snapshot(self._expire(destination, now))
                 for destination in self._states
             }
+
+    def _notify_change(self) -> bool:
+        """Resend current-state notification without mutating or asserting closure."""
+        with self._lock:
+            notify = self._on_change
+        if notify is None:
+            return False
+        notify()
+        return True
 
     def _snapshot(self, state: _GrantState) -> GrantSnapshot:
         return GrantSnapshot(
@@ -263,6 +327,7 @@ class SandboxNetworkGrants:
             or any(not (char.isalnum() or char in "_.-") for char in approval_id)
         ):
             raise ValueError("approval_id must contain 1 to 64 ASCII letters, digits, _, . or -")
+        mutation = None
         try:
             with self._lock:
                 self._require_trusted(destination)
@@ -291,12 +356,18 @@ class SandboxNetworkGrants:
                     if was_allowed and not state.approvals:
                         state.access_epoch += 1
                 state.version += 1
+                mutation = _GrantMutation(
+                    destination, generation, expected_version, expires_at, approval_id
+                )
                 return True
         finally:
             # Trusted updates wake the bound loop only after releasing the state lock.
-            notify = self._on_change
-            if notify is not None:
-                notify()
+            try:
+                self._notify_change()
+            except Exception as error:
+                if mutation is not None:
+                    raise _GrantNotificationError(mutation) from error
+                raise
 
     def _require_trusted(self, destination: tuple[str, int]) -> None:
         if destination not in self._states:
