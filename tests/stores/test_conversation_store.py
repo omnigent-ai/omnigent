@@ -15597,3 +15597,288 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+def test_list_child_conversation_ids_page_invalid_limit_and_empty_parent(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    parent = conversation_store.create_conversation()
+    for features in (set(), {Feature.BOUNDED_STORE_READS_P1}):
+        with serving_features(features):
+            with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+                for limit in (0, -1):
+                    with pytest.raises(ValueError, match="limit must be positive"):
+                        conversation_store.list_child_conversation_ids_page(parent.id, limit=limit)
+            assert statements == []
+            assert conversation_store.list_child_conversation_ids_page(parent.id) == []
+            assert conversation_store.list_child_conversation_ids_page(parent.id, limit=501) == []
+
+
+@pytest.mark.parametrize("older_count", [0, 451])
+def test_list_child_conversation_ids_page_ties_and_scope(
+    conversation_store: SqlAlchemyConversationStore, older_count: int
+) -> None:
+    """Cross the internal boundary within a tie, then cross timestamps with larger older IDs."""
+    from omnigent.db.db_models import SqlConversation, current_workspace_id, workspace_scope
+
+    store = conversation_store
+    parent = store.create_conversation().id
+    other = store.create_conversation().id
+    ws = current_workspace_id()
+    stamp = 1_700_000_000
+    tied = [(f"{i:032x}", stamp) for i in range(600, 0, -1)]
+    older = [(f"{1000 + i:032x}", stamp - 1) for i in range(older_count, 0, -1)]
+    expected = tied + older
+
+    def child(child_id: str, created_at: int, parent_id: str, workspace: int) -> dict[str, Any]:
+        return {
+            "workspace_id": workspace,
+            "id": child_id,
+            "parent_conversation_id": parent_id,
+            "root_conversation_id": parent_id,
+            "created_at": created_at,
+            "updated_at": stamp,
+        }
+
+    # Both decoys sort after the first 500 rows, where the internal cursor is active.
+    foreign = ("0" * 32, stamp)
+    unrelated = (f"{999:032x}", stamp - 1)
+    rows = [child(cid, created, parent, ws) for cid, created in reversed(expected)]
+    rows.extend([child(*foreign, parent, ws + 1), child(*unrelated, other, ws)])
+    with store._conv_engine.begin() as conn:
+        conn.execute(SqlConversation.__table__.insert(), rows)
+
+    read = store.list_child_conversation_ids_page
+    for features in (set(), {Feature.BOUNDED_STORE_READS_P1}):
+        with serving_features(features):
+            cursor = None
+            for start in range(0, len(expected), 128):
+                page = read(parent, after=cursor, limit=128)
+                assert page == expected[start : start + 128]
+                cursor = (page[-1][1], page[-1][0])
+            assert read(parent, after=cursor, limit=128) == []
+            assert read(other) == [unrelated]
+            with workspace_scope(ws + 1):
+                assert read(parent, limit=1050) == [foreign]
+                assert read(other) == []
+
+    for limit, sql_limits in (
+        (500, [500]),
+        (501, [500, 1]),
+        (1050, [500, 500, 50] if older_count else [500, 500]),
+    ):
+        with serving_features(set()), _capture_driver_sql(store) as legacy:
+            off = read(parent, limit=limit)
+        assert [_extract_sql_limits(*query) for query in legacy] == [[limit]]
+        with (
+            serving_features({Feature.BOUNDED_STORE_READS_P1}),
+            _capture_driver_sql(store) as bounded,
+        ):
+            on = read(parent, limit=limit)
+        assert on == off == expected[:limit]
+        assert [_extract_sql_limits(*query) for query in bounded] == [
+            [value] for value in sql_limits
+        ]
+
+
+def test_list_child_conversation_ids_page_off_budget_and_sqlite_plan(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = split_db_conversation_store
+    parent = store.create_conversation().id
+    children = [
+        store.create_conversation(kind="sub_agent", parent_conversation_id=parent)
+        for _ in range(2)
+    ]
+    first, second = sorted(((c.created_at, c.id) for c in children), reverse=True)
+    for cursor, expected in ((None, first), (first, second)):
+        limit = 1 if cursor is None else 1050
+        with (
+            serving_features(set()),
+            recorded_statements(engines=[store._engine, store._conv_engine]) as statements,
+        ):
+            off = store.list_child_conversation_ids_page(parent, after=cursor, limit=limit)
+        queries = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
+        assert len(queries) == 1, statements
+        assert "FORCE INDEX" not in queries[0]
+        if cursor is not None:
+            assert "(conversations.created_at, conversations.id) < (?, ?)" in queries[0]
+
+        with serving_features({Feature.BOUNDED_STORE_READS_P1}), _capture_driver_sql(store) as sql:
+            on = store.list_child_conversation_ids_page(parent, after=cursor, limit=limit)
+        assert on == off == [(expected[1], expected[0])]
+        assert len(sql) == 1
+        plan = _explain_driver(store, *sql[0])
+        assert re.search(
+            r"SEARCH conversations USING (?:COVERING )?INDEX idx_conversations_parent\b", plan
+        ), plan
+        assert "TEMP B-TREE" not in plan, plan
+        if cursor is not None:
+            assert "(created_at,id)<(?,?)" in "".join(plan.split()), plan
+
+
+def test_list_child_conversation_ids_page_mysql_cursor(
+    split_db_conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = split_db_conversation_store
+    parent = store.create_conversation().id
+    child = store.create_conversation(kind="sub_agent", parent_conversation_id=parent)
+    # keyset_after chooses the predicate before SQLAlchemy compiles the statement.
+    monkeypatch.setattr(store._conv_engine.dialect, "name", "mysql")
+    dialect = mysql.dialect(paramstyle="qmark")
+    for enabled in (False, True):
+        features = {Feature.BOUNDED_STORE_READS_P1} if enabled else set()
+        with serving_features(features), _capture_conversation_selects(store) as queries:
+            read = store.list_child_conversation_ids_page
+            assert read(parent) == [(child.id, child.created_at)]
+            assert read(parent, after=(child.created_at, child.id)) == []
+        first, resumed = (" ".join(str(q.compile(dialect=dialect)).split()) for q in queries)
+        pair = "(conversations.created_at, conversations.id) < (?, ?)"
+        if enabled:
+            for sql in (first, resumed):
+                assert "FORCE INDEX (idx_conversations_parent)" in sql
+            assert (
+                "conversations.created_at < ? OR conversations.created_at = ? "
+                "AND conversations.id < ?" in resumed
+            )
+            assert pair not in resumed
+        else:
+            assert "FORCE INDEX" not in first + resumed
+            assert pair in resumed
+
+
+def test_list_child_conversation_ids_page_warmed_single_connection_pool(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.pool import QueuePool
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_module
+
+    uri = db_utils.normalize_database_url(db_uri)
+    engine = create_small_pool_engine(uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as cache:
+            cache.setitem(db_utils._engine_cache, uri, engine)
+            store = SqlAlchemyConversationStore(uri)
+            assert store._conv_engine is engine
+            assert isinstance(engine.pool, QueuePool)
+            parent = store.create_conversation().id
+            stamp = 1_700_000_000
+            expected = [(f"{i:032x}", stamp) for i in range(600, 0, -1)]
+            with engine.begin() as conn:
+                conn.execute(
+                    SqlConversation.__table__.insert().values(
+                        parent_conversation_id=parent,
+                        root_conversation_id=parent,
+                        created_at=stamp,
+                        updated_at=stamp,
+                    ),
+                    [{"id": cid} for cid, _ in expected],
+                )
+
+            read = store.list_child_conversation_ids_page
+            with (
+                serving_features(set()) as active,
+                shared_read_scope(),
+                patch.object(
+                    store_module,
+                    "release_shared_read_session",
+                    wraps=store_module.release_shared_read_session,
+                ) as release,
+                patch.object(
+                    store, "_conv_unshared_session", wraps=store._conv_unshared_session
+                ) as unshared,
+            ):
+                off = read(parent, limit=600)
+                assert engine.pool.checkedout() == 1
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+                assert read(parent, limit=500) == expected[:500]
+                release.assert_not_called()
+                unshared.assert_not_called()
+                assert engine.pool.checkedout() == 1
+                on = read(parent, limit=600)
+                assert on == off == expected
+                release.assert_called_once_with(engine)
+                assert unshared.call_count == 2
+                assert engine.pool.checkedout() == 0
+                assert read(parent, limit=1) == expected[:1]
+                assert engine.pool.checkedout() == 1
+            assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+def test_list_child_conversation_ids_page_d1_tied_cursors(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlConversation
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [field[0] for field in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    def encode_id(cid: str) -> str:
+        return base64.b64encode(bytes.fromhex(cid)).decode("ascii")
+
+    uri = "cloudflare_d1://acct:token@db"
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+        contextlib.ExitStack() as cleanup,
+        monkeypatch.context() as cache,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle)
+        engine = create_engine(uri)
+        cleanup.callback(engine.dispose)
+        cache.setitem(db_utils._engine_cache, uri, engine)
+        store = SqlAlchemyConversationStore(uri)
+        assert isinstance(store._conv_engine.dialect, CloudflareD1Dialect)
+        SqlConversation.__table__.create(engine)
+
+        # Include IDs whose base64 strings sort differently from their decoded hex values.
+        parent = "f" * 32
+        stamp = 1_700_000_000
+        ids = [f"{i:032x}" for i in range(500, 1100)]
+        expected = [(cid, stamp) for cid in sorted(ids, key=encode_id, reverse=True)]
+        with engine.begin() as conn:
+            conn.execute(
+                SqlConversation.__table__.insert().values(
+                    parent_conversation_id=parent,
+                    root_conversation_id=parent,
+                    created_at=stamp,
+                    updated_at=stamp,
+                ),
+                [{"id": cid} for cid in ids],
+            )
+        read = store.list_child_conversation_ids_page
+        with serving_features(set()) as active:
+            off = read(parent, limit=600)
+            first = read(parent, limit=128)
+            after = (first[-1][1], first[-1][0])
+            tail = read(parent, after=after, limit=600)
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            with _capture_driver_sql(store) as queries:
+                on = read(parent, limit=600)
+            assert on == off == expected
+            assert [_extract_sql_limits(*query) for query in queries] == [[500], [100]]
+            assert read(parent, limit=128) == first == expected[:128]
+            assert read(parent, after=after, limit=600) == tail == expected[128:]
+            assert read(parent, after=(stamp, expected[-1][0])) == []

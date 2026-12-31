@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p1_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -3515,6 +3518,54 @@ class SqlAlchemyConversationStore(ConversationStore):
     ) -> list[tuple[str, int]]:
         if limit <= 0:
             raise ValueError("limit must be positive")
+        if bounded_store_reads_p1_enabled():
+            workspace_id = current_workspace_id()
+            dialect_name = self._conv_engine.dialect.name
+            page_cap = 500
+            multi_page = limit > page_cap
+            if multi_page:
+                release_shared_read_session(self._conv_engine)
+            session_maker = self._conv_unshared_session if multi_page else self._conv_session
+            cursor = after
+            collected: list[tuple[str, int]] = []
+            while len(collected) < limit:
+                page_limit = min(page_cap, limit - len(collected))
+                stmt = (
+                    select(SqlConversation.id, SqlConversation.created_at)
+                    .with_hint(
+                        SqlConversation,
+                        "FORCE INDEX (idx_conversations_parent)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlConversation.workspace_id == workspace_id,
+                        SqlConversation.parent_conversation_id == parent_conversation_id,
+                    )
+                )
+                if cursor is not None:
+                    stmt = stmt.where(
+                        keyset_after(
+                            dialect_name,
+                            (SqlConversation.created_at, SqlConversation.id),
+                            cursor,
+                            descending=True,
+                        )
+                    )
+                stmt = stmt.order_by(
+                    desc(SqlConversation.created_at), desc(SqlConversation.id)
+                ).limit(page_limit)
+                with session_maker("list_child_conversation_ids_page") as ap_sess:
+                    page = [
+                        (child_id, created_at)
+                        for child_id, created_at in ap_sess.execute(stmt).all()
+                    ]
+                collected.extend(page)
+                if len(page) < page_limit:
+                    break
+                last_id, last_created_at = page[-1]
+                cursor = (last_created_at, last_id)
+            return collected
+
         stmt = select(SqlConversation.id, SqlConversation.created_at).where(
             SqlConversation.workspace_id == current_workspace_id(),
             SqlConversation.parent_conversation_id == parent_conversation_id,
