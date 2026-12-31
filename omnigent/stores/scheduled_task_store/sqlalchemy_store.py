@@ -78,6 +78,7 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
@@ -85,6 +86,7 @@ from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import AGENT_REPORTED_ERROR_CODES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
 from omnigent.server.scheduled.rrule import RRuleSearchError
 from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_ERROR_CODE,
@@ -140,6 +142,7 @@ from omnigent.stores.scheduled_task_store.dispatch import (
     DispatchCursor,
     TaskCursor,
 )
+from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -1420,6 +1423,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.scheduled_task_store",
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.scheduled_task_store",
+            reuse_shared_reads=False,
         )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
@@ -2767,6 +2775,154 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             return []
         running_code = encode_scheduled_task_run_status("running")
         stale_before = now_epoch() - STALE_RUN_MAX_AGE_SECONDS
+        if bounded_store_reads_p1_enabled():
+            workspace_id = current_workspace_id()
+            dialect_name = self._engine.dialect.name
+            wrap_branches = dialect_name in {"sqlite", "cloudflare_d1"}
+            canonical_ids: set[str] = set()
+            passthrough_ids: builtins.list[str] = []
+            for tid in dict.fromkeys(scheduled_task_ids):
+                parsed = parse_uuid(tid)
+                if parsed is not None:
+                    canonical_ids.add(parsed)
+                else:
+                    passthrough_ids.append(tid)
+            query_ids = sorted(canonical_ids) + passthrough_ids
+            # Each UNION ALL branch binds (workspace_id, scheduled_task_id, status, limit) = 4
+            # binds -> <=20 branches = 80 <= 100 D1 binds and <=20*200 = 4,000 <= 10,001 rows.
+            branch_batch_size = 20
+            branch_page_size = 200
+            batches = list(batched(query_ids, branch_batch_size))
+            multi_stmt = len(batches) > 1
+            if multi_stmt:
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_stmt else self._session
+            stale_entities: builtins.list[ScheduledTaskRun] = []
+            for batch in batches:
+                branches = []
+                for idx, tid in enumerate(batch):
+                    branch = _seek_task_status(
+                        select(SqlScheduledTaskRun)
+                        .where(
+                            SqlScheduledTaskRun.workspace_id == workspace_id,
+                            SqlScheduledTaskRun.scheduled_task_id == tid,
+                            SqlScheduledTaskRun.status == running_code,
+                        )
+                        .order_by(
+                            asc(SqlScheduledTaskRun.trigger_kind),
+                            asc(SqlScheduledTaskRun.scheduled_at),
+                            asc(SqlScheduledTaskRun.id),
+                        )
+                        .limit(branch_page_size)
+                    )
+                    if wrap_branches and len(batch) > 1:
+                        branches.append(select(branch.subquery(f"running_branch_{idx}")))
+                    else:
+                        branches.append(branch)
+                stmt = branches[0] if len(branches) == 1 else union_all(*branches)
+                with session_maker("list_stale_running_runs_for_tasks") as session:
+                    if len(branches) == 1:
+                        batch_rows = list(session.scalars(stmt).all())
+                    else:
+                        batch_rows = list(
+                            session.scalars(select(SqlScheduledTaskRun).from_statement(stmt)).all()
+                        )
+                counts_by_task: dict[str, int] = {}
+                for row in batch_rows:
+                    counts_by_task[row.scheduled_task_id] = (
+                        counts_by_task.get(row.scheduled_task_id, 0) + 1
+                    )
+                    ts = row.fired_at if row.fired_at is not None else row.scheduled_at
+                    if ts <= stale_before:
+                        stale_entities.append(_run_to_entity(row))
+                        if len(stale_entities) >= _RUNNING_RUN_PAGE_SIZE:
+                            break
+                if len(stale_entities) >= _RUNNING_RUN_PAGE_SIZE:
+                    break
+                # Continue any task whose running runs hit the 200-row branch ceiling via
+                # keyset pages over ix_scheduled_task_runs_task_status.
+                full_tasks = [
+                    tid for tid, count in counts_by_task.items() if count >= branch_page_size
+                ]
+                if full_tasks and not multi_stmt:
+                    release_shared_read_session(self._engine)
+                    session_maker = self._unshared_session
+                    multi_stmt = True
+                for tid in full_tasks:
+                    # Page NULL trigger_kind first, then non-NULL trigger_kind by keyset.
+                    seen_ids = {row.id for row in batch_rows if row.scheduled_task_id == tid}
+                    for null_kind in (True, False):
+                        cursor_null: tuple[int, str] | None = None
+                        cursor_non_null: tuple[int, int, str] | None = None
+                        while len(stale_entities) < _RUNNING_RUN_PAGE_SIZE:
+                            cont = _seek_task_status(
+                                select(SqlScheduledTaskRun).where(
+                                    SqlScheduledTaskRun.workspace_id == workspace_id,
+                                    SqlScheduledTaskRun.scheduled_task_id == tid,
+                                    SqlScheduledTaskRun.status == running_code,
+                                    SqlScheduledTaskRun.trigger_kind.is_(None)
+                                    if null_kind
+                                    else SqlScheduledTaskRun.trigger_kind.is_not(None),
+                                )
+                            )
+                            if null_kind:
+                                if cursor_null is not None:
+                                    cont = cont.where(
+                                        self._cursor_after(
+                                            (
+                                                SqlScheduledTaskRun.scheduled_at,
+                                                SqlScheduledTaskRun.id,
+                                            ),
+                                            cursor_null,
+                                        )
+                                    )
+                                cont = cont.order_by(
+                                    asc(SqlScheduledTaskRun.scheduled_at),
+                                    asc(SqlScheduledTaskRun.id),
+                                ).limit(branch_page_size)
+                            else:
+                                if cursor_non_null is not None:
+                                    cont = cont.where(
+                                        self._cursor_after(
+                                            (
+                                                SqlScheduledTaskRun.trigger_kind,
+                                                SqlScheduledTaskRun.scheduled_at,
+                                                SqlScheduledTaskRun.id,
+                                            ),
+                                            cursor_non_null,
+                                        )
+                                    )
+                                cont = cont.order_by(
+                                    asc(SqlScheduledTaskRun.trigger_kind),
+                                    asc(SqlScheduledTaskRun.scheduled_at),
+                                    asc(SqlScheduledTaskRun.id),
+                                ).limit(branch_page_size)
+                            with session_maker("list_stale_running_runs_for_tasks") as session:
+                                page = list(session.scalars(cont).all())
+                            for row in page:
+                                if row.id in seen_ids:
+                                    continue
+                                seen_ids.add(row.id)
+                                ts = row.fired_at if row.fired_at is not None else row.scheduled_at
+                                if ts <= stale_before:
+                                    stale_entities.append(_run_to_entity(row))
+                                    if len(stale_entities) >= _RUNNING_RUN_PAGE_SIZE:
+                                        break
+                            if len(page) < branch_page_size:
+                                break
+                            last = page[-1]
+                            if null_kind:
+                                cursor_null = (last.scheduled_at, last.id)
+                            else:
+                                assert last.trigger_kind is not None
+                                cursor_non_null = (last.trigger_kind, last.scheduled_at, last.id)
+                        if len(stale_entities) >= _RUNNING_RUN_PAGE_SIZE:
+                            break
+                    if len(stale_entities) >= _RUNNING_RUN_PAGE_SIZE:
+                        break
+            stale_entities.sort(key=lambda r: (r.scheduled_at, r.id), reverse=True)
+            return stale_entities[:_RUNNING_RUN_PAGE_SIZE]
+
         rows: builtins.list[SqlScheduledTaskRun] = []
         with self._session("list_stale_running_runs_for_tasks") as session:
             for task_ids in batched(sorted(set(scheduled_task_ids)), _TASK_ID_BATCH_SIZE):
