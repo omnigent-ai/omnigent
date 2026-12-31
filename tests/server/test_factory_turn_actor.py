@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import uuid
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +20,7 @@ from omnigent.db.db_models import SqlConversationItem, current_workspace_id
 from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.entities.scheduled_task import ScheduledTask
 from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.host_registry import HostRegistry
@@ -38,6 +41,7 @@ from omnigent.server.startup_inputs import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.space_seed import published_space
 from tests._helpers.statements import recorded_statements
@@ -52,6 +56,13 @@ from tests.server.routes.test_factory_identity_sessions import (
 from tests.server.routes.test_factory_routes import BOB
 from tests.server.test_factory_lead_home_space_set import _lead_with_spaces
 from tests.server.test_factory_tools import _call, _session_of, _with_tools
+
+
+def _tables(statements: list[str]) -> Counter[str]:
+    """How many times each table is read across *statements*, joined tables included."""
+    return Counter(
+        table for sql in statements for table in re.findall(r"(?:FROM|JOIN) (\w+)", sql)
+    )
 
 
 async def _forward_user_input(
@@ -184,13 +195,15 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
         else ALICE
     )
     permissions = SqlAlchemyPermissionStore(db_uri)
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
     if case in {
         "revoked-author",
         "different-author-access-check-cost",
         "different-author-child-access-check-cost",
     }:
         permissions.ensure_user(opener_author)
-        permissions.grant(opener_author, parent_id or session_id, LEVEL_EDIT)
+        SqlProjectShareProvider(db_uri).grant(project, opener_author, LEVEL_EDIT, actor=ALICE)
     forwarded_item_ids: list[str] = []
 
     def accept(request: httpx.Request) -> httpx.Response:
@@ -279,7 +292,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             )
             assert not failed, before_events
             assert before_events["data"][0]["user_id"] == opener_author
-            permissions.revoke(opener_author, session_id)
+            SqlProjectShareProvider(db_uri).revoke(project, opener_author, actor=ALICE)
         elif case == "missing-item":
             with store._session("test_setup") as session:
                 session.execute(
@@ -484,6 +497,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             "different-author-access-check-cost",
             "different-author-child-access-check-cost",
         }:
+            client._transport.app.state.factory_push._clock = lambda: 0
             failed, warmup = await _call(client, agent, "ticket_create", title="Warmup")
             assert not failed, warmup
             with recorded_statements(db_uri, own_work_only=True) as baseline:
@@ -548,7 +562,18 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             assert events["data"][-1]["session_id"] == session_id
         if baseline_reads is not None:
             reads = [sql for sql in statements if sql.startswith("SELECT")]
-            extra_reads = 1 if case == "access-check-cost" else 3
+            # Every case reads the opener's item; a project grant also reads the opener's
+            # grants (own and public), admin flag and project share, and the project and its
+            # Lead once per access check.
+            added = Counter({"conversation_items": 1})
+            if case != "access-check-cost":
+                added.update(
+                    session_permissions=2,
+                    users=1,
+                    project_shares=1,
+                    projects=1,
+                    project_identities=1,
+                )
             admin_reads = sum("FROM users" in sql for sql in reads) - sum(
                 "FROM users" in sql for sql in baseline
             )
@@ -560,7 +585,8 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
                 ancestor_reads,
                 len(reads) - baseline_reads,
             )
-            assert len(reads) == baseline_reads + extra_reads, (baseline_reads, reads)
+            assert len(reads) == baseline_reads + added.total(), (baseline_reads, reads)
+            assert _tables(reads) == _tables(baseline) + added, (baseline, reads)
         item_reads = [sql for sql in statements if "FROM conversation_items" in sql]
         expected_reads = int(
             case
@@ -892,9 +918,13 @@ async def test_the_home_space_tool_acts_only_on_proof_the_owner_opened_the_turn(
     editor_opened = case.startswith("editor-opened")
     author = "editor@example.com" if editor_opened else ALICE
     permissions = SqlAlchemyPermissionStore(db_uri)
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
     if editor_opened or case == "owner-opened-shared-session":
         permissions.ensure_user("editor@example.com")
-        permissions.grant("editor@example.com", session_id, LEVEL_EDIT)
+        SqlProjectShareProvider(db_uri).grant(
+            project, "editor@example.com", LEVEL_EDIT, actor=ALICE
+        )
     store = SqlAlchemyConversationStore(db_uri)
     conversation = store.get_conversation(session_id)
     assert conversation is not None
@@ -936,7 +966,7 @@ async def test_the_home_space_tool_acts_only_on_proof_the_owner_opened_the_turn(
             factory=None,
         )
     if "grant-revoked" in case:
-        permissions.revoke("editor@example.com", session_id)
+        SqlProjectShareProvider(db_uri).revoke(project, "editor@example.com", actor=ALICE)
     called = await client.post(
         endpoint,
         headers={

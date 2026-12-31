@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import pytest
 from omnigent_client import OmnigentClient
-from omnigent_client._http import is_loopback_url, session_url
+from omnigent_client._http import is_loopback_url, project_url, session_url
 
 
 @pytest.mark.parametrize(
@@ -128,3 +128,5 @@ def test_session_url_rejects_segments_that_escape_the_session_path(
 ) -> None:
     with pytest.raises(ValueError, match="invalid session URL segment"):
         session_url("http://srv", *segments)
+    with pytest.raises(ValueError, match="invalid project URL segment"):
+        project_url("http://srv", *segments)

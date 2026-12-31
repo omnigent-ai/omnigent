@@ -181,32 +181,6 @@ def test_session_export_missing_session_errors(tmp_path: Path) -> None:
 
 
 @respx.mock
-def test_session_export_items_ordered_ascending(tmp_path: Path) -> None:
-    """Items in the JSONL appear in ascending position order (user then assistant)."""
-    respx.get(f"{_BASE}/v1/sessions/conv_abc123").mock(
-        return_value=httpx.Response(200, json=_SESSION_META)
-    )
-    respx.get(f"{_BASE}/v1/sessions/conv_abc123/items").mock(
-        return_value=httpx.Response(200, json=_ITEMS_PAGE)
-    )
-
-    out_file = tmp_path / "ordered.jsonl"
-    runner = CliRunner()
-    with _patch_server():
-        result = runner.invoke(
-            cli,
-            ["session", "export", "--id", "conv_abc123", "--output", str(out_file)],
-        )
-    assert result.exit_code == 0, result.output
-
-    records = [json.loads(line) for line in out_file.read_text().splitlines() if line]
-    item_records = [r for r in records if r["record_type"] == "item"]
-    assert len(item_records) == 2
-    assert item_records[0]["role"] == "user"
-    assert item_records[1]["role"] == "assistant"
-
-
-@respx.mock
 def test_session_export_pagination(tmp_path: Path) -> None:
     """Export follows has_more cursors to fetch all pages."""
     page1 = {

@@ -316,6 +316,8 @@ def test_agent_scheduled_task_update_requires_approval(
 
     def still_active() -> None:
         card = page.locator(_APPROVAL_CARD).first
+        # An update card shows what changes; the whole text is behind its toggle.
+        card.get_by_role("button", name="Show full instructions").click()
         expect(card).to_contain_text(_PROMPT)
         expect(card).to_contain_text("Task permission setting: auto")
         tasks = _tasks_named(base_url, task_name)

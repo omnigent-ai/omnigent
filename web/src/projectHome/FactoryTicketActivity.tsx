@@ -128,6 +128,7 @@ function useEntryActor(
 export function FactoryTicketActivity({
   projectId,
   ticketId,
+  openedAt,
   lastPosition,
   firstUnreadPosition,
   viewerId = null,
@@ -136,6 +137,7 @@ export function FactoryTicketActivity({
 }: {
   projectId: string;
   ticketId: string;
+  openedAt?: number;
   lastPosition?: number;
   firstUnreadPosition: number | null;
   viewerId?: string | null;
@@ -146,7 +148,7 @@ export function FactoryTicketActivity({
 }) {
   const [search] = useSearchParams();
   const target = parseEventPosition(search.get("event"));
-  const query = useFactoryTicketActivity(projectId, ticketId, target, lastPosition);
+  const query = useFactoryTicketActivity(projectId, ticketId, target, lastPosition, openedAt);
   const linkedPullRequests = useLoadedTicketPullRequests(projectId, ticketId);
   const identities = useFactoryIdentities(projectId);
   const roles = useMemo(() => rolesBySession(identities.data), [identities.data]);
@@ -545,7 +547,7 @@ function ActivityEntry({
     <li
       data-testid="factory-ticket-event"
       data-ticket-event-position={event.position}
-      className="relative flex scroll-mt-4 items-start gap-3 rounded-md aria-[current=true]:bg-brand-accent/[0.08] aria-[current=true]:ring-1 aria-[current=true]:ring-brand-accent/40"
+      className="relative flex scroll-mt-4 items-start gap-3 rounded-md aria-[current=true]:-mx-2 aria-[current=true]:-my-1.5 aria-[current=true]:bg-brand-accent/[0.08] aria-[current=true]:px-2 aria-[current=true]:py-1.5 aria-[current=true]:ring-1 aria-[current=true]:ring-brand-accent/40"
       aria-current={current ? "true" : undefined}
     >
       <span className="relative z-10 flex size-6 shrink-0 items-center justify-center rounded-full bg-background [&>[data-slot=avatar]]:size-6">
