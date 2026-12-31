@@ -433,7 +433,9 @@ import { canStopResponse, useStopResponsePaletteCommand } from "@/components/cha
 import {
   hasSelectedText,
   isCancelSentPromptKey,
+  trackCancelledPrompt,
   unansweredPromptText,
+  useCancelledPrompt,
 } from "@/components/chat/cancelSentPrompt";
 import {
   canRunInBackground,
@@ -3874,6 +3876,25 @@ function ComposerImpl(
     if (conversationId) setSessionDraft(conversationId, { text: "", files: [] });
   }, [restoredSendDraft, conversationId, settledConversationId, replaceText, draft]);
 
+  // Take back a prompt Ctrl+C put back if its stop didn't reach the agent, which would get
+  // it twice. Runs once its session's draft shows again; edits and attachments win.
+  const cancelledPrompt = useCancelledPrompt((state) => state.cancelled);
+  useEffect(() => {
+    if (cancelledPrompt === null || cancelledPrompt.text === null) return;
+    if (cancelledPrompt.sessionId !== conversationId) return;
+    if (settledConversationId !== conversationId) return;
+    if (!cancelledPrompt.stopFailed) {
+      if (!stopRequested) useCancelledPrompt.setState({ cancelled: null });
+      return;
+    }
+    useCancelledPrompt.setState({ cancelled: null });
+    if (valueRef.current !== cancelledPrompt.text || filesRef.current.length > 0) return;
+    replaceText("");
+    restoreTaggedMentionsRef.current(undefined);
+    dirtyRef.current = false;
+    setSessionDraft(conversationId, { text: "", files: [] });
+  }, [cancelledPrompt, conversationId, settledConversationId, stopRequested, replaceText]);
+
   /**
    * Execute a slash command by name + optional argument string.
    * Clears the last text field (where commands are typed, after any reply
@@ -4744,6 +4765,15 @@ function ComposerImpl(
     }
     // Never send without an agent, even when no reason above applies (a read-only composer).
     if (disabled) return;
+    // Sent before its stop lands, a prompt Ctrl+C put back would run twice if the stop fails.
+    if (
+      stopRequested &&
+      cancelledPrompt?.sessionId === conversationId &&
+      !cancelledPrompt.stopFailed
+    ) {
+      toast.info("Still stopping the turn. Send again once it stops.");
+      return;
+    }
     if (highlight.refusal !== null) {
       setCommandError(highlight.refusal);
       return;
@@ -5149,27 +5179,15 @@ function ComposerImpl(
       return true;
     }
     const sessionId = useChatStore.getState().conversationId;
-    let restored: string | undefined;
-    let notStopped = false;
-    // If the agent works on after all, an unedited prompt left here would be sent twice.
-    const takeBackIfUnedited = () => {
-      const textarea = tailTextareaRef.current;
-      if (!notStopped || restored === undefined || textarea === null) return;
-      if (useChatStore.getState().conversationId !== sessionId) return;
-      if (textarea.value === restored) restoreRecalledText("");
-    };
-    onStop({
-      onNotStopped: () => {
-        notStopped = true;
-        takeBackIfUnedited();
-      },
-    });
+    if (sessionId === null) {
+      onStop();
+      return true;
+    }
+    const cancelled = trackCancelledPrompt(sessionId);
+    onStop({ onNotStopped: cancelled.stopFailed });
     loadSentMessageText(prompt);
-    // The restored text as shown; a refusal that came back first is acted on here.
-    queueMicrotask(() => {
-      restored = tailTextareaRef.current?.value;
-      takeBackIfUnedited();
-    });
+    // Read once React shows the load, so the take-back compares what the user sees.
+    queueMicrotask(() => cancelled.shown(valueRef.current));
     return true;
   };
 

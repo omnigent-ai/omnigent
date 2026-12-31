@@ -1,6 +1,8 @@
 // Ctrl+C in the composer cancels the prompt the viewer just sent, as Claude Code's does:
 // the turn stops, and a prompt the agent hasn't started answering goes back to the composer.
 
+import { create } from "zustand";
+
 import type {
   ComposerKeyboardEvent,
   ComposerTextTarget,
@@ -62,4 +64,47 @@ export function unansweredPromptText(
     return text.trim() === "" ? null : text;
   }
   return null;
+}
+
+/** A prompt Ctrl+C put back in the composer while the stop it sent was on its way. */
+export interface CancelledPrompt {
+  /** Which Ctrl+C put it back, so a later one in another session isn't overwritten. */
+  restoreId: number;
+  sessionId: string;
+  /** The composer's text once the prompt showed; null until then. */
+  text: string | null;
+  /** The agent may still be working on it, so an unedited copy would be sent twice. */
+  stopFailed: boolean;
+}
+
+/** The latest prompt put back, until its stop settles; the composer takes it back on failure. */
+export const useCancelledPrompt = create<{ cancelled: CancelledPrompt | null }>(() => ({
+  cancelled: null,
+}));
+
+let lastRestoreId = 0;
+
+/** Tracks a prompt Ctrl+C put back in *sessionId*; call `stopFailed` if its stop doesn't land. */
+export function trackCancelledPrompt(sessionId: string) {
+  const restoreId = ++lastRestoreId;
+  let text: string | null = null;
+  let stopFailed = false;
+  const record = () => {
+    const current = useCancelledPrompt.getState().cancelled;
+    // Settled and cleared stops stay cleared unless this one failed after all.
+    const ours = current === null ? stopFailed : current.restoreId === restoreId;
+    if (ours)
+      useCancelledPrompt.setState({ cancelled: { restoreId, sessionId, text, stopFailed } });
+  };
+  useCancelledPrompt.setState({ cancelled: { restoreId, sessionId, text, stopFailed } });
+  return {
+    shown(composerText: string) {
+      text = composerText;
+      record();
+    },
+    stopFailed() {
+      stopFailed = true;
+      record();
+    },
+  };
 }
