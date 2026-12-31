@@ -192,8 +192,13 @@ async def test_runner_owned_session_reads_pass_trim_params(
     assert [url for url, _, _ in client.get_calls] == [
         f"/v1/sessions/{session_id}" for session_id in expected_ids
     ]
+    expected_params = (
+        {**_EXPECTED_TRIM_PARAMS, "include_mcp_project_disabled": "true"}
+        if request.node.callspec.id == "legacy_claude_launch_metadata"
+        else _EXPECTED_TRIM_PARAMS
+    )
     for url, params, _ in client.get_calls:
-        assert params == _EXPECTED_TRIM_PARAMS, (
+        assert params == expected_params, (
             f"session read {url} went out without the snapshot-trimming params: {params}"
         )
 

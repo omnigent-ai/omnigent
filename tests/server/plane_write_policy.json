@@ -18,11 +18,12 @@
     ],
     "preferences": [
       "omnigent.factory.seen:",
-      "omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.save_order",
-      "omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.delete",
-      "omnigent.factory.share_provider:SqlProjectShareProvider.revoke",
       "omnigent.factory.share_provider:SqlProjectShareProvider.on_project_deleted",
-      "omnigent.server.accounts_store:SqlAlchemyAccountStore.delete_user"
+      "omnigent.factory.share_provider:SqlProjectShareProvider.revoke",
+      "omnigent.server.accounts_store:SqlAlchemyAccountStore.delete_user",
+      "omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.delete",
+      "omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.save_order",
+      "omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.set_mcp_disabled"
     ],
     "comments": [
       "omnigent.factory.file_comments:",

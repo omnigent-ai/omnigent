@@ -610,6 +610,7 @@ PUT /v1/projects/{project_id}/files/{file_id}/content [omnigent.factory.file_rou
 PUT /v1/projects/{project_id}/files/{file_id}/content [omnigent.factory.file_routes:create_file_router.save_content] | omnigent.factory.file_lifecycle:FactoryFileLifecycle.replace.update | files
 PUT /v1/projects/{project_id}/kpis [omnigent.factory.beta.kpis:add_routes.replace] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
 PUT /v1/projects/{project_id}/kpis [omnigent.factory.beta.kpis:add_routes.replace] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
+PUT /v1/projects/{project_id}/mcp-disabled [omnigent.server.routes.projects:create_projects_router.set_project_mcp_disabled] | omnigent.db.preference_rows:upsert_preference_row | preferences
 PUT /v1/projects/{project_id}/memory/entry [omnigent.factory.beta.routes:memory_routes.memory_write] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
 PUT /v1/projects/{project_id}/memory/entry [omnigent.factory.beta.routes:memory_routes.memory_write] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
 PUT /v1/projects/{project_id}/slack/links/{binding_id}/reply-settings [omnigent.factory.beta.slack_link:add_routes.put_slack_reply_settings] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
