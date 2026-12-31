@@ -1469,8 +1469,9 @@ def _fetch_labels_bulk(
 
 # Row and chunk bounds for ``list_conversations_by_runner_id`` and ``get_conversations``
 # behind ``bounded_store_reads``.
-# Each UNION ALL label batch reads at most 10 * 2 * 500 = 10,000 rows (<= 10,001) and
-# stays <= 82 binds on both upstream D1 and the deployed SQLite-backed D1 shim (<= 100).
+# Each UNION ALL label batch reads at most 10 * 2 * 500 = 10,000 rows (<= 10,001). It has
+# 82 unique parameters but compiles to exactly 100 positional binds on SQLite-family
+# dialects, which is at (not under) the D1 100-bind ceiling: do not grow it.
 _RUNNER_SESSIONS_PAGE_SIZE = 500
 _RUNNER_SESSIONS_ID_CHUNK_SIZE = 200
 _GET_CONVERSATIONS_CHUNK_SIZE = 200

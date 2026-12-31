@@ -1506,17 +1506,27 @@ def test_bounded_get_conversations_chunks_pk_lookups_pages_labels_and_isolates_t
 def test_bounded_get_conversations_d1_dialect_compilation_stays_within_bind_limit() -> None:
     """Both upstream D1 and deployed SQLite-backed D1 shim stay <= 100 binds for 10-conv UNION."""
     from sqlalchemy.dialects.sqlite.base import SQLiteDialect
+    from sqlalchemy.engine import Dialect
 
-    d1_mod = pytest.importorskip("sqlalchemy_cloudflare_d1.dialect")
     from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
 
+    dialects: list[Dialect] = [SQLiteDialect()]
+    try:
+        from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+    except ImportError:
+        pass  # Optional D1 dialect absent: still check the SQLite-family shim compilation.
+    else:
+        dialects.append(CloudflareD1Dialect())
+
     conv_ids = [f"{idx + 1:032x}" for idx in range(store_mod._RUNNER_SESSION_LABELS_UNION_CONVS)]
-    for dialect in (d1_mod.CloudflareD1Dialect(), SQLiteDialect()):
+    for dialect in dialects:
         stmt = store_mod._build_bulk_label_union_stmt(
             0, conv_ids, store_mod._RUNNER_SESSION_LABELS_PAGE_SIZE, is_sqlite_family=True
         )
         compiled = stmt.compile(dialect=dialect)
-        assert len(compiled.params) <= 100, (type(dialect).__name__, len(compiled.params))
+        # Positional dialects bind every occurrence; unique names undercount repeated params.
+        binds = len(compiled.positiontup) if compiled.positiontup else len(compiled.params)
+        assert binds <= 100, (type(dialect).__name__, binds)
 
 
 @pytest.mark.parametrize("cost", [None, 0.0, 1.234])
