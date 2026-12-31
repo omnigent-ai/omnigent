@@ -1035,6 +1035,18 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
     return _read_state_file(state_path(bridge_dir))
 
 
+def read_last_published_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
+    """
+    Read the current state, or during a relaunch the copy :func:`retire_bridge_state` kept.
+
+    A retired copy's server details are stale; use it only for its session and workspace.
+
+    :param bridge_dir: Native OpenCode bridge directory.
+    :returns: The newest published state, or ``None`` when none exists.
+    """
+    return read_bridge_state(bridge_dir) or _read_state_file(bridge_dir / _RETIRED_STATE_FILE)
+
+
 def _read_state_file(path: Path) -> OpenCodeNativeBridgeState | None:
     """Parse one bridge state file; ``None`` when it is missing or invalid."""
     if not path.is_file():

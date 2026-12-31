@@ -28,6 +28,7 @@ from omnigent.harnesses.opencode_native.bridge import (
     opencode_db_path_for_bridge_dir,
     prepare_bridge_dir,
     read_bridge_state,
+    read_last_published_bridge_state,
     record_web_prompt_id,
     retire_bridge_state,
     snapshot_opencode_database,
@@ -125,14 +126,18 @@ def test_retired_state_outlives_a_launch_that_never_publishes(bridge_dir: Path) 
         ("ses_abc",),
     )
     assert read_bridge_state(bridge_dir) is None
+    assert read_last_published_bridge_state(bridge_dir) == retired
     # The next launch still finds it, and a published state then replaces it.
     assert retire_bridge_state(bridge_dir) == retired
     write_bridge_state(bridge_dir, _state(bridge_dir, opencode_session_id="ses_relaunched"))
+    published = read_last_published_bridge_state(bridge_dir)
+    assert published is not None and published.opencode_session_id == "ses_relaunched"
     relaunched = retire_bridge_state(bridge_dir)
     assert relaunched is not None
     assert relaunched.opencode_session_id == "ses_relaunched"
     clear_bridge_state(bridge_dir)
     assert retire_bridge_state(bridge_dir) is None
+    assert read_last_published_bridge_state(bridge_dir) is None
 
 
 def test_update_active_message_id(bridge_dir: Path) -> None:

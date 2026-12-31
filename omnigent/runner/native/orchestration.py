@@ -1980,7 +1980,7 @@ def _prepare_opencode_native_fork(
         bridge_dir_for_bridge_id,
         copy_opencode_database_for_fork,
         opencode_db_path_for_bridge_dir,
-        read_bridge_state,
+        read_last_published_bridge_state,
         staged_fork_source_session,
     )
 
@@ -1995,7 +1995,7 @@ def _prepare_opencode_native_fork(
     ):
         return None
     source_bridge_dir = bridge_dir_for_bridge_id(source_conversation)
-    source_state = read_bridge_state(source_bridge_dir)
+    source_state = read_last_published_bridge_state(source_bridge_dir)
     # A forked session inherits the parent's directory, so only fork in place.
     if source_state is not None and source_state.workspace not in (None, workspace):
         return None

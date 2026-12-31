@@ -13,6 +13,7 @@ from omnigent.harnesses.opencode_native import bridge as opencode_bridge
 from omnigent.harnesses.opencode_native.bridge import (
     OpenCodeNativeBridgeState,
     opencode_db_path_for_bridge_dir,
+    retire_bridge_state,
     update_opencode_session_id,
     write_bridge_state,
 )
@@ -118,12 +119,19 @@ def _seed_source(workspace: str, bridge_session: str = "ses_src") -> None:
     )
 
 
-@pytest.mark.parametrize("bridge_session", ["ses_src", "ses_switched_in_tui"])
-def test_prepare_native_fork_copies_source_db(bridge_root: Path, bridge_session: str) -> None:
+@pytest.mark.parametrize(
+    "bridge_session,relaunching",
+    [("ses_src", False), ("ses_switched_in_tui", False), ("ses_switched_in_tui", True)],
+)
+def test_prepare_native_fork_copies_source_db(
+    bridge_root: Path, bridge_session: str, relaunching: bool
+) -> None:
     """The clone forks the session the source's TUI is on, not its first one."""
     import sqlite3
 
     _seed_source("/repo", bridge_session)
+    if relaunching:
+        retire_bridge_state(opencode_bridge.bridge_dir_for_bridge_id("conv_source"))
     clone_dir = opencode_bridge.prepare_bridge_dir("conv_clone")
 
     source_session = _prepare_opencode_native_fork(
@@ -162,8 +170,11 @@ def test_prepare_native_fork_skips_without_directive(
     assert not opencode_db_path_for_bridge_dir(clone_dir).exists()
 
 
-def test_prepare_native_fork_skips_other_workspace(bridge_root: Path) -> None:
+@pytest.mark.parametrize("relaunching", [False, True])
+def test_prepare_native_fork_skips_other_workspace(bridge_root: Path, relaunching: bool) -> None:
     _seed_source("/elsewhere")
+    if relaunching:
+        retire_bridge_state(opencode_bridge.bridge_dir_for_bridge_id("conv_source"))
     clone_dir = opencode_bridge.prepare_bridge_dir("conv_clone")
 
     assert (
