@@ -16105,6 +16105,9 @@ async def test_named_send_registers_fresh_when_tracked_turn_already_ended(
                 assert len(event_posts) == 1
                 assert [entry.child_session_id for entry in reaped] == [child_id]
                 assert work.status == "failed"
+                await poll_until_async(
+                    lambda: len(parent_wakes) == wakes_before_timeout + 1, timeout_s=5.0
+                )
                 notice = inbox.get_nowait()
                 assert notice["status"] == "failed"
                 assert "no turn start" in notice["output"]
@@ -16112,9 +16115,6 @@ async def test_named_send_registers_fresh_when_tracked_turn_already_ended(
                 assert inbox.empty()
                 assert (
                     subagent_work.reap_stalled_subagent_launches(now=9000.0, timeout_s=180.0) == []
-                )
-                await poll_until_async(
-                    lambda: len(parent_wakes) == wakes_before_timeout + 1, timeout_s=5.0
                 )
                 assert "finished (failed)" in parent_wakes[-1]
                 response = await client.post(
@@ -16149,13 +16149,13 @@ async def test_named_send_registers_fresh_when_tracked_turn_already_ended(
                 assert subagent_work.get_subagent_work(child_id) is work
                 assert work.status == "completed"
                 assert not work.launch_timed_out
+                await poll_until_async(
+                    lambda: len(parent_wakes) == wakes_before_timeout + 2, timeout_s=5.0
+                )
                 result = inbox.get_nowait()
                 assert result["status"] == "completed"
                 assert result["output"] == "Fresh merge result."
                 assert inbox.empty()
-                await poll_until_async(
-                    lambda: len(parent_wakes) == wakes_before_timeout + 2, timeout_s=5.0
-                )
                 assert "finished (completed)" in parent_wakes[-1]
     finally:
         delivery_gate.set()

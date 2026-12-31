@@ -341,10 +341,9 @@ async def test_reaped_dispatch_wakes_parent_not_just_inbox() -> None:
         )
         assert reaped == [entry]
         assert entry.status == "failed"
+        await asyncio.wait_for(wake_seen.wait(), timeout=5.0)
         payload = inbox.get_nowait()
         assert payload["status"] == "failed"
-
-        await asyncio.wait_for(wake_seen.wait(), timeout=5.0)
     finally:
         subagent_work.unregister_subagent_work(child_id)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
