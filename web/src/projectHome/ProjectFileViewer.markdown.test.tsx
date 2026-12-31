@@ -1,14 +1,18 @@
 // Guards authenticated Markdown file navigation, native downloads, comment targets, and preview formats.
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, expect, it } from "vitest";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
 import { useMutation } from "@tanstack/react-query";
 import { RoutingProvider, basenamedRouting } from "@/lib/routing";
 import { isDatabricksWorkspace, setOmnigentHostConfig } from "@/lib/host";
 import { DisplayedTranscriptContext } from "@/components/chat/displayedTranscript";
 import { ComposerSessionLinksMenu } from "@/components/composer/ComposerSessionLinks";
-import { pinSessionLink, resetPinnedSessionLinksForTests } from "@/lib/pinnedSessionLinks";
+import {
+  pinSessionLink,
+  resetPinnedSessionLinksForTests,
+  usePinnedSessionLinks,
+} from "@/lib/pinnedSessionLinks";
 import { isProjectTextFile } from "@/lib/attachments";
-import { WorkspaceFileLink } from "@/components/blocks/ChatMarkdown";
+import { FilePathAwareMessageResponse, WorkspaceFileLink } from "@/components/blocks/ChatMarkdown";
 import { projectLinkHref } from "@/lib/projectLinkUrl";
 import { FactoryTicketDescription } from "./FactoryTicketInlineEditor";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
@@ -45,6 +49,54 @@ const fileId = "a".repeat(32);
 const reportLink = `[report](/v1/projects/${linkedProjectId}/files/${fileId}/content)`;
 const noAction = () => {};
 afterEach(resetPinnedSessionLinksForTests);
+
+function StoredPins() {
+  const pins = usePinnedSessionLinks("session");
+  return <output aria-label="Stored pins">{pins.map((pin) => pin.target).join(" ")}</output>;
+}
+
+// JSDOM cannot navigate a popup; load the actual click destination in the app router.
+async function openViewerPage(link: HTMLElement, state: Awaited<ReturnType<typeof serve>>) {
+  let destination = "";
+  const popup = vi
+    .spyOn(window, "open")
+    .mockReturnValue({ document: window.document, opener: null } as Window);
+  const navigate = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+    this: HTMLAnchorElement,
+  ) {
+    destination = this.href;
+  });
+  try {
+    expect(fireEvent.click(link)).toBe(false);
+    expect(popup).toHaveBeenCalledWith("about:blank", "_blank");
+    expect(new URL(destination).pathname).toBe(`/workspace/omnigent/projects/${linkedProjectId}`);
+  } finally {
+    popup.mockRestore();
+    navigate.mockRestore();
+  }
+  cleanup();
+  const destinationUrl = new URL(destination);
+  mount(<ProjectFileViewerHost projectId={linkedProjectId} level={1} />, undefined, [
+    destinationUrl.pathname + destinationUrl.search,
+  ]);
+  expect(await screen.findByRole("dialog")).toBeVisible();
+  expect(await screen.findByText(state.content as string, {}, { timeout: 5000 })).toBeVisible();
+  expect(state.requests.some(({ url }) => url.pathname.endsWith(`/files/${fileId}/content`))).toBe(
+    true,
+  );
+}
+
+it("hides the attachment marker without a project while preserving authored link titles", async () => {
+  mount(
+    <TicketMarkdown>
+      {
+        '[attachment](https://example.com/notes "omnigent-ticket-text-attachment") and [guide](https://example.com/guide "Guide title")'
+      }
+    </TicketMarkdown>,
+  );
+  expect(await screen.findByRole("link", { name: "attachment" })).not.toHaveAttribute("title");
+  expect(screen.getByRole("link", { name: "guide" })).toHaveAttribute("title", "Guide title");
+});
 
 function AskCard() {
   const answer = useMutation({ mutationFn: async (_text: string) => {} });
@@ -118,6 +170,7 @@ it.each(["description", "ask card", "final result", "folded comment"])(
     const link = await screen.findByRole("link", { name: "report" });
     const fileRequests = () =>
       state.requests.filter(({ url }) => url.pathname.includes(`/files/${fileId}`));
+    await act(async () => {});
     expect(fileRequests()).toHaveLength(0);
     fireEvent.click(link);
     expect(await screen.findByRole("dialog")).toBeVisible();
@@ -152,12 +205,18 @@ it.each(["description", "ask card", "final result", "folded comment"])(
 );
 
 it("gives chat file links a viewer route while preserving saved destinations and downloads", async () => {
-  await serve("reader@example.com");
+  const state = await serve("reader@example.com");
+  Object.assign(state.file, {
+    id: fileId,
+    url: `/v1/projects/${linkedProjectId}/files/${fileId}/content`,
+  });
+  state.onRequest = ({ url }) =>
+    url.pathname.endsWith(`/files/${fileId}`) ? json(state.file) : undefined;
   const href = `/v1/projects/${linkedProjectId}/files/${fileId}/content`;
   const routing = basenamedRouting("/workspace/omnigent");
   mount(
     <RoutingProvider value={routing}>
-      <WorkspaceFileLink href={href}>report</WorkspaceFileLink>
+      <FilePathAwareMessageResponse>{reportLink}</FilePathAwareMessageResponse>
       <WorkspaceFileLink href={`${href}?comment=target`}>review</WorkspaceFileLink>
       <WorkspaceFileLink href={href} download="report.md">
         download
@@ -184,6 +243,7 @@ it("gives chat file links a viewer route while preserving saved destinations and
   expect(new URL((download as HTMLAnchorElement).href).pathname).toBe(href);
   expect(fireEvent.click(download)).toBe(true);
   expect(screen.queryByRole("dialog")).toBeNull();
+  await openViewerPage(screen.getByRole("link", { name: "report" }), state);
 });
 
 it("keeps query-based downloads raw in chat and Markdown Preview", async () => {
@@ -210,6 +270,8 @@ it("keeps query-based downloads raw in chat and Markdown Preview", async () => {
       expect(fireEvent.click(link, options)).toBe(true);
     }
     if (surface === "Preview") expect(screen.getByRole("dialog")).toBeVisible();
+    await act(async () => {});
+    expect(state.requests.some(({ url }) => url.pathname.endsWith("/files/other"))).toBe(false);
     cleanup();
   };
   await checkDownload("Chat");
@@ -217,35 +279,60 @@ it("keeps query-based downloads raw in chat and Markdown Preview", async () => {
   expect(state.requests.some(({ url }) => url.pathname.endsWith("/files/other"))).toBe(false);
 });
 
-it("keeps a legacy file pin selected while its menu anchor opens the viewer page", async () => {
-  await serve("reader@example.com");
-  setOmnigentHostConfig({ fetcher: globalThis.fetch, serverIdentity: "https://app.example.com" });
-  const href = `/v1/projects/${linkedProjectId}/files/${fileId}/content`;
-  expect(
-    pinSessionLink("session", {
-      kind: "url",
-      target: `${window.location.origin}${href}`,
-      label: "report",
-    }),
-  ).toBe("pinned");
-  mount(
-    <RoutingProvider value={basenamedRouting("/workspace/omnigent")}>
-      <DisplayedTranscriptContext.Provider value="session">
-        <WorkspaceFileLink href={`${window.location.origin}${href}`}>report</WorkspaceFileLink>
-      </DisplayedTranscriptContext.Provider>
-      <ComposerSessionLinksMenu conversationId="session" />
-    </RoutingProvider>,
-  );
-  expect(screen.getByRole("button", { name: "Unpin report" })).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Session links" }));
-  const menu = await screen.findByRole("dialog", { name: "Session links" });
-  const link = within(menu).getByRole("link", { name: /report/ }) as HTMLAnchorElement;
-  expect(new URL(link.href).pathname).toBe(`/workspace/omnigent/projects/${linkedProjectId}`);
-  expect(new URL(link.href).searchParams.get("artifact")).toBe(fileId);
-});
+it.each(["legacy", "composer"])(
+  "opens a %s content pin in the viewer without changing its stored URL",
+  async (source) => {
+    const state = await serve("reader@example.com");
+    Object.assign(state.file, {
+      id: fileId,
+      url: `/v1/projects/${linkedProjectId}/files/${fileId}/content`,
+    });
+    state.onRequest = ({ url }) =>
+      url.pathname.endsWith(`/files/${fileId}`) ? json(state.file) : undefined;
+    setOmnigentHostConfig({ fetcher: globalThis.fetch, serverIdentity: "https://app.example.com" });
+    const href = `/v1/projects/${linkedProjectId}/files/${fileId}/content`;
+    if (source === "legacy")
+      expect(
+        pinSessionLink("session", {
+          kind: "url",
+          target: `${window.location.origin}${href}`,
+          label: "report",
+        }),
+      ).toBe("pinned");
+    mount(
+      <RoutingProvider value={basenamedRouting("/workspace/omnigent")}>
+        <DisplayedTranscriptContext.Provider value="session">
+          <WorkspaceFileLink href={`${window.location.origin}${href}`}>report</WorkspaceFileLink>
+        </DisplayedTranscriptContext.Provider>
+        <ComposerSessionLinksMenu conversationId="session" />
+        <StoredPins />
+      </RoutingProvider>,
+    );
+    if (source === "legacy")
+      expect(screen.getByRole("button", { name: "Unpin report" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+    fireEvent.click(screen.getByRole("button", { name: "Session links" }));
+    if (source === "composer") {
+      fireEvent.change(screen.getByRole("textbox", { name: "Link to pin" }), {
+        target: { value: `${window.location.origin}${href}` },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Pin" }));
+    }
+    expect(screen.getByTestId("chat-link-pin")).toHaveAccessibleName("Unpin report");
+    expect(screen.getByTestId("chat-link-pin")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("Stored pins").textContent).toBe(
+      `${window.location.origin}${href}`,
+    );
+    const menu = await screen.findByRole("dialog", { name: "Session links" });
+    const link = within(menu).getByRole("link") as HTMLAnchorElement;
+    if (source === "legacy") expect(link).toHaveAccessibleName(/report/);
+    expect(new URL(link.href).pathname).toBe(`/workspace/omnigent/projects/${linkedProjectId}`);
+    expect(new URL(link.href).searchParams.get("artifact")).toBe(fileId);
+    await openViewerPage(link, state);
+  },
+);
 
 it.each(cases)("renders $entry: $mime, $name", async ({ entry, mime, name }) => {
   const state = await serve();
