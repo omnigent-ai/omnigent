@@ -7,6 +7,7 @@ from itertools import pairwise
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 from playwright.sync_api import Page, expect
 
 from tests.e2e_ui.conftest import _server_state, configure_mock_llm
@@ -456,9 +457,13 @@ def _landmark_moves(
     return moves
 
 
+@pytest.mark.parametrize("rate", [1, 2, 4])
+@pytest.mark.parametrize("turn", range(6))
 def test_paging_a_tool_heavy_transcript_holds_the_view_and_stops_with_the_reader(
     page: Page,
     seeded_session: tuple[str, str],
+    rate: int,
+    turn: int,
 ) -> None:
     """Scrolling up pages older history without moving what the reader sees.
 
@@ -470,6 +475,7 @@ def test_paging_a_tool_heavy_transcript_holds_the_view_and_stops_with_the_reader
     """
     base_url, session_id = seeded_session
     _seed_tool_heavy_turns(session_id)
+    page.context.new_cdp_session(page).send("Emulation.setCPUThrottlingRate", {"rate": rate})
 
     page_fetches: list[str] = []
     page.on("request", lambda r: page_fetches.append(r.url) if "/items?" in r.url else None)
@@ -479,6 +485,20 @@ def test_paging_a_tool_heavy_transcript_holds_the_view_and_stops_with_the_reader
     expect(page.get_by_test_id("turn-worked-fold").first).to_have_attribute("data-state", "closed")
     assert page.evaluate(_TAG_TRANSCRIPT_SCROLLER), "transcript scroller not found"
     page.evaluate(_TRACK_LANDMARK, _NEWEST_TOOL_REPLY)
+    page.evaluate("""() => {
+      window.__wheels = [];
+      const el = document.querySelector('[data-pw-scroller]');
+      const now = () => Math.round(performance.now());
+      el.addEventListener('wheel', (e) => window.__wheels.push([now(), 'wheel', e.deltaY]));
+      el.addEventListener('scroll', () =>
+        window.__wheels.push([now(), 'scroll', el.scrollTop, el.scrollHeight]));
+      const by = el.scrollBy.bind(el);
+      el.scrollBy = (...a) => {
+        by(...a);
+        window.__wheels.push([now(), 'scrollBy', JSON.stringify(a), el.scrollTop]);
+      };
+      window.__wheels.push([now(), 'anchor', getComputedStyle(el).overflowAnchor]);
+    }""")
     page.mouse.move(_TALL_VIEWPORT["width"] // 2, _TALL_VIEWPORT["height"] // 2)
 
     t_up_start = page.evaluate("() => Math.round(performance.now())")
@@ -534,6 +554,17 @@ def test_paging_a_tool_heavy_transcript_holds_the_view_and_stops_with_the_reader
         (t, d) for t, d in _landmark_moves(samples, writers, t_up_start) if t <= t_up_end + 1500
     ]
     shifted = [(t, d) for t, d in up_moves if abs(d) >= 300]
+    print("PROBE", "SHIFTED" if shifted else "steady", shifted)
+    for t, _ in shifted:
+        for sample in samples:
+            if t - 80 <= sample[0] <= t + 60:
+                print("PROBE sample", sample)
+        for writer in writers:
+            if t - 80 <= int(writer[0]) <= t + 60:
+                print("PROBE write", writer)
+        for wheel in page.evaluate("() => window.__wheels"):
+            if t - 120 <= wheel[0] <= t + 60:
+                print("PROBE event", wheel)
     assert shifted == [], (
         shifted,
         [s for s in samples if shifted[0][0] - 300 <= s[0] <= shifted[0][0] + 60],
