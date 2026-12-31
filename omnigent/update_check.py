@@ -1911,8 +1911,8 @@ def _upgrade_failure_message(code: int, extras: Collection[str] = ()) -> str:
     if version is not None:
         return (
             f"Upgrade command exited with status {code}; your previous install is intact. "
-            "The installer output above gives the reason, such as a version pin or a "
-            "dependency version your package index doesn't serve."
+            "The installer output above gives the reason, such as a version pin, a "
+            "dependency version your package index doesn't serve, or uv older than 0.5.5."
         )
     extra_flags = "".join(f" --extra {extra}" for extra in sorted(extras))
     return (

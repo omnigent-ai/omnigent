@@ -1272,20 +1272,35 @@ async def test_open_agent_dials_the_local_harness_without_the_proxy_environment(
     assert len(connections) == 1
 
 
-def test_dial_local_harness_directly_patches_the_installed_sdk(
+@pytest.mark.asyncio
+async def test_installed_sdk_dials_the_local_harness_without_the_proxy_environment(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The patched module is the one holding the strategy ``LocalAgentConfig`` dials with."""
+    """The installed SDK's own ``localharness`` dial connects despite a configured proxy."""
     antigravity = pytest.importorskip("google.antigravity")
+    clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
+    # The strategy ``LocalAgentConfig`` builds locates the SDK module independently.
     strategy = antigravity.LocalAgentConfig(save_dir=str(tmp_path)).create_strategy(
         tool_runner=None, hook_runner=None
     )
-    sdk_module = sys.modules[type(strategy).__module__]
-    monkeypatch.setattr(sdk_module, "websockets", websockets)
-
+    monkeypatch.setattr(sys.modules[type(strategy).__module__], "websockets", websockets)
     ag._dial_local_harness_directly()
+    connections: list[ServerConnection] = []
 
-    assert isinstance(sdk_module.websockets, ag._DirectWebsockets)
+    async def handle(websocket: ServerConnection) -> None:
+        connections.append(websocket)
+        await websocket.wait_closed()
+
+    async with serve(handle, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        # The harness process is only read when every dial attempt fails.
+        unused_process = SimpleNamespace(kill=lambda: None, stderr=None)
+        websocket, _ = await strategy._connect_websocket(port, "harness-key", unused_process)
+        await websocket.close()
+
+    assert len(connections) == 1
 
 
 # ── Interrupt (cancellation) tests — real deterministic sync gates ──────
