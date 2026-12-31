@@ -138,6 +138,9 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 - [Automations introduction](./automations-introduction.md) covers the first-visit
   walkthrough, capability-dependent content, and browser-local dismissal.
 
+- [Inbox questions and replies](./inbox-questions.md) covers questions an agent leaves
+  in the Inbox, answers saved for a session whose host is away, and replies to other items.
+
 - [Pull request conversations](./pull-request-conversations.md) covers inline
   GitHub threads and replies through Workspace, composer, mobile and Canvas, and
   PR reference links in chat messages.
@@ -235,7 +238,7 @@ map an area, remove it here in the same change.
   composer, side-chat, model-picker, harness-visibility, reconnect, terminal,
   and tool-call journeys are mapped)
 - Approvals, permission cards, and the inbox: `tests/e2e_ui/approvals/` (only
-  native edit-tool approvals are mapped)
+  native edit-tool approvals, and Inbox questions and replies, are mapped)
 - Sub-agents and the agent info popover: `tests/e2e_ui/agents/` (only Claude-native
   discovery and idle-runner performance are mapped in Native harnesses)
 - Files and the workspace browser: `tests/e2e_ui/files/`, `tests/browser_ui/files/`

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { authenticatedFetch } from "./identity";
 import {
+  decisionQuestions,
   listSuggestions,
   applySuggestionUpdate,
   reconcileMarkAllRead,
@@ -238,6 +239,34 @@ describe("suggestionLinkTarget", () => {
     expect(suggestionLinkTarget({ type: "url", ref: "data:text/html,x" })).toBeNull();
     expect(suggestionLinkTarget({ type: "url", ref: "https://[" })).toBeNull();
     expect(suggestionLinkTarget({ type: "url", ref: " " })).toBeNull();
+  });
+});
+
+describe("decisionQuestions", () => {
+  it("leads with the recommended option and says so", () => {
+    const questions = [
+      {
+        question: "Which database?",
+        header: "Database",
+        options: [{ label: "Redis" }, { label: "Postgres", description: "We run it" }],
+        recommended: "Postgres",
+      },
+      {
+        question: "Move carts?",
+        header: "Data",
+        options: [{ label: "Yes" }, { label: "No" }],
+        recommended: null,
+      },
+    ];
+    const asked = decisionQuestions(item({ media: [{ type: "questions", questions }] }));
+    expect(asked.map(({ options }) => options.map(({ label }) => label))).toEqual([
+      ["Postgres (recommended)", "Redis"],
+      ["Yes", "No"],
+    ]);
+  });
+
+  it("asks nothing for an item without questions", () => {
+    expect(decisionQuestions(item({ media: [{ type: "chart" }] }))).toEqual([]);
   });
 });
 

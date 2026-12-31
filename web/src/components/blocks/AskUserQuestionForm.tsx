@@ -45,6 +45,7 @@ interface AskUserQuestionFormProps {
   questions: ClaudeQuestion[];
   onSubmit: (answers: AskUserQuestionAnswers) => void;
   onReject: () => void;
+  rejectLabel?: string;
 }
 
 /**
@@ -132,6 +133,7 @@ export function AskUserQuestionForm({
   questions,
   onSubmit,
   onReject,
+  rejectLabel = "Cancel",
 }: AskUserQuestionFormProps) {
   // Form state belongs to the first questions; ApprovalCard remounts the form for new ones.
   // The same question can show twice at once (in the chat and in a space's answer popover), so
@@ -731,7 +733,7 @@ export function AskUserQuestionForm({
           componentId="question.cancel"
         >
           <XIcon className="mr-1 size-3.5" />
-          Cancel
+          {rejectLabel}
         </Button>
       </div>
     </div>
