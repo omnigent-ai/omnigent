@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import httpx
 import pytest
 
-from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.routes.usage import (
     _build_usage_report,
     _day_offset,
@@ -14,6 +17,7 @@ from omnigent.server.routes.usage import (
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
 _DAY = 86_400
 # Agent ids are stored as 16-byte uuids, so tests use a valid 32-char hex id.
@@ -260,3 +264,131 @@ def test_sum_daily_cost_range(db_uri: str) -> None:
     assert store.sum_daily_cost("alice", "0000-00-00") == 7.0  # all-time
     assert store.sum_daily_cost("alice", "2026-08-01") == 0.0  # nothing in range
     assert store.sum_daily_cost("nobody", "0000-00-00") == 0.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_on", [True, False], ids=["caller-on", "caller-off"])
+async def test_usage_applies_live_factory_access_before_loading_session_costs(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    caller_on: bool,
+) -> None:
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from tests._helpers.statements import recorded_statements
+    from tests.server.test_factory_access import (
+        AS_ALICE,
+        AS_BOB,
+        _app,
+        _client,
+        _file,
+        _set_opt_in,
+        _shares,
+    )
+    from tests.server.test_project_access_provider import AGENT_ID, ALICE, BOB, _seed_session
+
+    admin = "admin@example.com"
+    enabled = {ALICE, BOB} if caller_on else {ALICE}
+    deployment_on = True
+
+    class LiveFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id in enabled
+
+        def may_be_enabled(self, feature: Feature) -> bool:
+            return deployment_on
+
+    app, _provider = _app(db_uri, tmp_path, LiveFlags())
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(admin, is_admin=True)
+
+    async def seed_project_session(
+        client: httpx.AsyncClient, *, name: str, cost: float, shared: bool
+    ) -> tuple[str, str]:
+        session_id = _seed_session(db_uri, ALICE)
+        created = await client.post("/v1/projects", json={"name": name}, headers=AS_ALICE)
+        assert created.status_code == 200, created.text
+        project_id = created.json()["id"]
+        await _file(client, session_id, project_id)
+        _set_opt_in(db_uri, project_id, enabled=True)
+        if shared:
+            _shares(db_uri, project_id, LEVEL_READ)
+        # Deliberately stale session grants: a live Factory project decides whether they count.
+        for grantee in (BOB, admin):
+            permissions.grant(grantee, session_id, LEVEL_READ)
+        conversations.set_session_usage(session_id, {"total_cost_usd": cost})
+        return session_id, project_id
+
+    async def usage(headers: dict[str, str]) -> tuple[dict[str, float], list[str]]:
+        with recorded_statements(db_uri) as statements:
+            response = await client.get("/v1/usage", headers=headers)
+        assert response.status_code == 200, response.text
+        listed = {row["id"]: row["cost_usd"] for row in response.json()["sessions"]}
+        return listed, list(statements)
+
+    def project_reads(statements: list[str]) -> list[int]:
+        return [
+            i for i, sql in enumerate(statements) if sql.lstrip().startswith("SELECT projects.")
+        ]
+
+    try:
+        async with _client(app) as client:
+            unfiled = _seed_session(db_uri, BOB)
+            conversations.set_session_usage(unfiled, {"total_cost_usd": 0.5})
+            plain, plain_statements = await usage(AS_BOB)
+            shared, _ = await seed_project_session(client, name="Shared", cost=1.25, shared=True)
+            unshared, unshared_project = await seed_project_session(
+                client, name="Unshared", cost=2.5, shared=False
+            )
+            # Bob's own session in a project he isn't shared on keeps its owner grant.
+            mine = conversations.create_conversation(
+                agent_id=AGENT_ID, project_id=unshared_project
+            ).id
+            permissions.grant(BOB, mine, LEVEL_OWNER)
+            conversations.set_session_usage(mine, {"total_cost_usd": 3.0})
+            orphaned, orphaned_project = await seed_project_session(
+                client, name="Deleted", cost=4.0, shared=False
+            )
+            assert SqlAlchemyProjectStore(db_uri).delete(orphaned_project, user_id=ALICE)
+            bob, bob_statements = await usage(AS_BOB)
+            alice, _ = await usage(AS_ALICE)
+            as_admin, admin_statements = await usage({"X-Forwarded-Email": admin})
+            _set_opt_in(db_uri, unshared_project, enabled=False)
+            after_opt_out, _ = await usage(AS_BOB)
+            enabled.discard(ALICE)
+            owner_off, owner_off_statements = await usage(AS_BOB)
+            _set_opt_in(db_uri, unshared_project, enabled=True)
+            enabled.add(ALICE)
+            deployment_on = False
+            gate_off, gate_off_statements = await usage(AS_BOB)
+    finally:
+        app.state.factory.close()
+
+    # A page without filed sessions reads nothing more than main.
+    assert plain == {unfiled: 0.5}
+    assert not any("users.is_admin" in sql for sql in plain_statements)
+    # Usage follows Alice's project ACL, whatever Bob's own flag; a deleted project's
+    # session keeps its grant. The page's projects are read once for both decisions,
+    # then the admin flag on the same connection.
+    assert bob == {unfiled: 0.5, shared: 1.25, mine: 3.0, orphaned: 4.0}
+    (projects_at,) = project_reads(bob_statements)
+    assert "users.is_admin" in bob_statements[projects_at + 1]
+    assert set(alice) == set(as_admin) == {shared, unshared, orphaned}
+    assert set(after_opt_out) == {unfiled, shared, unshared, mine, orphaned}
+    # An admin's stored grants still count, so the admin's page reads no grants.
+    assert not any(
+        sql.lstrip().startswith("SELECT session_permissions.") for sql in admin_statements
+    )
+    # With no project live, the page reads only its projects: no admin flag, no grants.
+    assert set(owner_off) == {unfiled, shared, unshared, mine, orphaned}
+    assert len(project_reads(owner_off_statements)) == 1
+    assert not any("users.is_admin" in sql for sql in owner_off_statements)
+    assert not any(
+        sql.lstrip().startswith("SELECT session_permissions.") for sql in owner_off_statements
+    )
+    # With the deployment gate off, stored grants count again and nothing more is read.
+    assert set(gate_off) == {unfiled, shared, unshared, mine, orphaned}
+    assert not any("users.is_admin" in sql for sql in gate_off_statements)
+    assert project_reads(gate_off_statements) == []

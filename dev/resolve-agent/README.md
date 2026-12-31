@@ -23,6 +23,20 @@ tests), then does one of two things:
   the PR itself, prepares a reviewer-facing body for a workflow-owned publisher,
   or stops after a local commit when `skip_push` is enabled.
 
+## Prompt trial
+
+Resolve opts into `executor.config.system_prompt_preset: claude_code`: Claude
+Code's coding prompt plus Resolve's existing instructions. Tools, permissions,
+model settings, and review requirements are unchanged. Other SDK agents keep
+their current prompt unless they opt in.
+
+After 3–5 days, compare time to a validated fix, review rounds, unresolved
+findings, and token cost with the preceding period, separating new fixes from
+reviews of existing PRs. The harness logs `system_prompt_preset=claude_code`;
+use that marker to identify trial sessions. This is a before/after observation,
+not a controlled benchmark. Remove the setting from `config.yaml` to roll back
+for new sessions; there is no automatic expiry.
+
 ## Prerequisites
 
 - A configured Claude provider (`omnigent setup` — an Anthropic API key, a
@@ -186,7 +200,8 @@ to the publisher. No new test-selection gate is introduced.
      findings, including non-blocking notes. Fixes needed changes and records
      evidenced invalid/not-needed dispositions. After every push, dispatches
      both workflows (the bot equivalent of `/review` and `/ocr`) and waits for
-     current-head completion proof. There is no fixed round cap. A bundled live
+     current-head completion proof. Without a workflow budget it stops after three
+     rounds and reassesses the approach. A bundled live
      checker rejects missing reviews, stale receipts, and missing dispositions;
      a concrete blocker or execution deadline produces an incomplete checkpoint.
    - Writes a **paste-to-an-agent live-validation prompt** into the PR body so a
@@ -194,7 +209,9 @@ to the publisher. No new test-selection gate is introduced.
      (the maintainer) to review once CI is green and the review is clean.
 8. Emits a single fenced ```json handoff block: `mode`
    (`reviewed_existing_pr` / `authored_fix`), `outcome` (`fixed` /
-   `partially_fixed` / `not_fixed` / `nothing_to_fix` / `needs_more_info`), the
+   `partially_fixed` / `not_fixed` / `nothing_to_fix` / `needs_more_info`),
+   `failure_class` (`infrastructure` when a broken runner or tooling stopped the
+   run; it requests a retry from workflows that support the signal), the
    plain-English `problem_summary` and `solution_summary` used for the Linear
    update, the per-facet fail→pass proof, the compact PR-facing `review_body` in
    review mode, the PR URL (opened or reviewed, or empty until the workflow-owned

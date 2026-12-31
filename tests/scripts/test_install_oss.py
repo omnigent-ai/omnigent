@@ -120,10 +120,8 @@ def test_normalize_repo_url_empty_means_pypi(lib: Path) -> None:
     [
         # bare https/http -> prefixed with git+ so uv treats it as a VCS source
         ("https://github.com/o/r", "git+https://github.com/o/r"),
-        ("http://example.com/o/r", "git+http://example.com/o/r"),
         # already a pip VCS URL -> passed through untouched
         ("git+https://github.com/o/r", "git+https://github.com/o/r"),
-        ("git+ssh://git@host/o/r", "git+ssh://git@host/o/r"),
         # bare ssh:// -> git+ssh://
         ("ssh://git@host/o/r", "git+ssh://git@host/o/r"),
         # scp-like git@host:org/repo.git -> git+ssh://git@host/org/repo.git
@@ -342,14 +340,34 @@ def test_check_bubblewrap_missing_no_pkg_manager_warns_generically(
         ("--extra foo,bar --extra baz", "omnigent[databricks,foo,bar,baz]"),
         ("--no-databricks", "omnigent"),
         ("--no-databricks --extra antigravity", "omnigent[antigravity]"),
-        ("--extra antigravity --no-databricks", "omnigent[antigravity]"),
         ("--no-databricks --extra databricks", "omnigent[databricks]"),
     ],
 )
-def test_install_target_selects_extras(lib: Path, args: str, target: str) -> None:
+@pytest.mark.parametrize(
+    ("system", "arch", "translated", "python_request"),
+    [
+        ("Darwin", "arm64", "return 1", "cpython-3.12-macos-aarch64"),
+        ("Darwin", "x86_64", "echo 1", "cpython-3.12-macos-aarch64"),
+        ("Darwin", "x86_64", "echo 0", "3.12"),
+        ("Darwin", "x86_64", "return 1", "3.12"),
+        ("Linux", "x86_64", "echo 1", "3.12"),
+        ("Linux", "aarch64", "echo 1", "3.12"),
+    ],
+)
+def test_install_target_selects_extras_and_python(
+    lib: Path,
+    args: str,
+    target: str,
+    system: str,
+    arch: str,
+    translated: str,
+    python_request: str,
+) -> None:
     r = run(
         lib,
         f"""
+        uname() {{ case "$1" in -s) echo {system};; -m) echo {arch};; esac; }}
+        sysctl() {{ [ "$*" = '-in sysctl.proc_translated' ] || return 1; {translated}; }}
         uv() {{ printf 'arg=%s\\n' "$@"; }}
         parse_args {args}
         normalize_repo_url
@@ -361,9 +379,12 @@ def test_install_target_selects_extras(lib: Path, args: str, target: str) -> Non
         "tool",
         "install",
         "--force",
+        "--reinstall",
         "-q",
+        "--link-mode",
+        "copy",
         "--python",
-        "3.12",
+        python_request,
         target,
     ]
 

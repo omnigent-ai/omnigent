@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shlex
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -66,7 +65,11 @@ async def test_native_hook_tracks_gitlab_mr_without_observer_io(
     monkeypatch.setenv("PATH", f"{binary}{os.pathsep}{os.environ['PATH']}")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    bridge_dir = bridge.prepare_bridge_dir("gitlab-tracking", workspace=workspace)
+    # A Claude launch names the relay's session in bridge.json; the relay refuses
+    # to record for a session the bridge does not name.
+    bridge_dir = bridge.prepare_bridge_dir(
+        "gitlab-owned", bridge_id="gitlab-tracking", workspace=workspace
+    )
     relay = bridge.start_tool_relay(
         bridge_dir=bridge_dir,
         tools=[],
@@ -74,13 +77,15 @@ async def test_native_hook_tracks_gitlab_mr_without_observer_io(
         loop=asyncio.get_running_loop(),
         session_id="gitlab-owned",
     )
-    command = shlex.split(
+    command = [
+        "/bin/sh",
+        "-c",
         str(
             hook_settings(bridge_dir, sys.executable, f"omnigent.harnesses.{harness}.hook")[
                 "command"
             ]
-        )
-    )
+        ),
+    ]
     if operation.startswith("push-stderr"):
         push = tmp_path / "git-push-fixture"
         banner = f"remote: \nremote: View merge request for feature:\nremote:   {URL}\nremote: \n"

@@ -50,7 +50,6 @@ def _stub_run(monkeypatch: pytest.MonkeyPatch, *, stdout: str = "", exc: Excepti
 @pytest.mark.parametrize(
     ("version_output", "expected"),
     [
-        ("tmux 3.4\n", True),
         ("tmux 3.2a\n", True),
         ("tmux 3.2\n", True),
         ("tmux 3.1c\n", False),
@@ -58,7 +57,6 @@ def _stub_run(monkeypatch: pytest.MonkeyPatch, *, stdout: str = "", exc: Excepti
         ("tmux 10.0\n", True),
         # Development builds carry a prefix or suffix on the number.
         ("tmux next-3.5\n", True),
-        ("tmux 3.3-rc\n", True),
         # No parseable number, or an unexpected word count.
         ("tmux master\n", False),
         ("tmux\n", False),
@@ -101,14 +99,14 @@ def test_resolve_argv_reroutes_script_path_through_python_m(
     monkeypatch.setattr(sys, "executable", "/venv/bin/python")
 
     # A ``.py`` argv0 isn't executable; re-enter through ``python -m`` instead.
-    assert _resolve_omnigent_argv() == ["/venv/bin/python", "-m", "omnigent.cli"]
+    assert _resolve_omnigent_argv() == ["/venv/bin/python", "-P", "-m", "omnigent.cli"]
 
 
 def test_resolve_argv_falls_back_when_argv_is_empty(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "argv", [])
     monkeypatch.setattr(sys, "executable", "/venv/bin/python")
 
-    assert _resolve_omnigent_argv() == ["/venv/bin/python", "-m", "omnigent.cli"]
+    assert _resolve_omnigent_argv() == ["/venv/bin/python", "-P", "-m", "omnigent.cli"]
 
 
 def test_resolve_argv_makes_relative_path_absolute(

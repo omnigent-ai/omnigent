@@ -741,7 +741,7 @@ def test_read_wheel_info_repairs_redacted_ssh_user(
     Reproduces the SSH-redaction bug: uv recorded the SSH install URL with the
     user redacted to ``****``. We assert the repair survives all the
     way through ``_build_upgrade_suggestion`` into a runnable
-    ``uv tool install --reinstall git+ssh://git@…`` command. If the
+    ``uv tool install --reinstall --link-mode copy git+ssh://git@…`` command. If the
     repair were dropped, ``info.vcs_url`` (and therefore the suggested
     command) would still contain ``****@`` and the user would hit
     ``Permission denied (publickey)`` when they confirmed the prompt.
@@ -774,8 +774,8 @@ def test_read_wheel_info_repairs_redacted_ssh_user(
     # runnable form — not the broken ``****@`` URL.
     assert suggestion.runnable is True
     assert (
-        suggestion.command
-        == f"uv tool install --reinstall{_UV_PY} git+ssh://git@github.com/omnigent-ai/omnigent.git"
+        suggestion.command == f"uv tool install --reinstall --link-mode copy{_UV_PY} "
+        "git+ssh://git@github.com/omnigent-ai/omnigent.git"
     )
 
 
@@ -870,12 +870,17 @@ def test_read_wheel_info_handles_corrupt_direct_url(
 @pytest.mark.parametrize(
     "installer,vcs_url,expected_substring,expected_runnable",
     [
-        # uv + git install — recommend ``uv tool install --reinstall``
+        # uv + git install — recommend ``uv tool install --reinstall --link-mode copy``
         # with the original URL so the user pulls a fresh commit.
-        ("uv", _FAKE_GIT_URL, f"uv tool install --reinstall{_UV_PY} {_FAKE_GIT_URL}", True),
+        (
+            "uv",
+            _FAKE_GIT_URL,
+            f"uv tool install --reinstall --link-mode copy{_UV_PY} {_FAKE_GIT_URL}",
+            True,
+        ),
         # uv + registry install — ``uv tool upgrade`` resolves from the
         # configured index. The user doesn't need to remember the spec.
-        ("uv", None, "uv tool upgrade omnigent", True),
+        ("uv", None, "uv tool upgrade --reinstall --link-mode copy omnigent", True),
         # pip + git install — pip's ``--force-reinstall`` re-pulls the
         # spec; plain ``pip install`` would no-op because the version
         # tag (or HEAD) is the same string.
@@ -1500,11 +1505,13 @@ def test_build_upgrade_suggestion_allow_prerelease() -> None:
         )
 
     # Default (no pre) is unchanged.
-    assert _build_upgrade_suggestion(_info("uv")).command == "uv tool upgrade omnigent"
+    assert _build_upgrade_suggestion(_info("uv")).command == (
+        "uv tool upgrade --reinstall --link-mode copy omnigent"
+    )
     # uv / pip registry installs get the right flag appended.
     assert (
         _build_upgrade_suggestion(_info("uv"), allow_prerelease=True).command
-        == "uv tool upgrade omnigent --prerelease allow"
+        == "uv tool upgrade --reinstall --link-mode copy omnigent --prerelease allow"
     )
     # pip pins the upgrade to the running interpreter (``<python> -m pip``)
     # so it can't land in some other env whose ``pip`` shadows ours on PATH.
@@ -1517,7 +1524,8 @@ def test_build_upgrade_suggestion_allow_prerelease() -> None:
         _build_upgrade_suggestion(
             _info("uv", vcs_url="git+https://x/omnigent.git"), allow_prerelease=True
         ).command
-        == f"uv tool install --reinstall{_UV_PY} git+https://x/omnigent.git --prerelease allow"
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} "
+        "git+https://x/omnigent.git --prerelease allow"
     )
 
 
@@ -1554,16 +1562,18 @@ def _make_info(
 
 def test_build_upgrade_suggestion_preserves_uv_tool_extras() -> None:
     """uv tool installs with extras use ``install --reinstall`` to keep them."""
-    # No extras → plain uv tool upgrade.
-    assert _build_upgrade_suggestion(_make_info("uv")).command == "uv tool upgrade omnigent"
+    # No extras → uv tool upgrade with dependency relinking.
+    assert _build_upgrade_suggestion(_make_info("uv")).command == (
+        "uv tool upgrade --reinstall --link-mode copy omnigent"
+    )
     # With extras → reinstall with the PEP 508 spec.
     assert (
         _build_upgrade_suggestion(_make_info("uv", extras=("all",))).command
-        == f"uv tool install --reinstall{_UV_PY} omnigent[all]"
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} omnigent[all]"
     )
     assert (
         _build_upgrade_suggestion(_make_info("uv", extras=("server", "all"))).command
-        == f"uv tool install --reinstall{_UV_PY} omnigent[all,server]"
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} omnigent[all,server]"
     )
 
 
@@ -1571,13 +1581,13 @@ def test_build_upgrade_suggestion_uv_target_version() -> None:
     """A pinned target version produces ``install --reinstall`` with the spec."""
     assert (
         _build_upgrade_suggestion(_make_info("uv"), target_version="0.2.0").command
-        == f"uv tool install --reinstall{_UV_PY} omnigent==0.2.0"
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} omnigent==0.2.0"
     )
     assert (
         _build_upgrade_suggestion(
             _make_info("uv", extras=("all",)), target_version="0.2.0"
         ).command
-        == f"uv tool install --reinstall{_UV_PY} omnigent==0.2.0[all]"
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} omnigent==0.2.0[all]"
     )
 
 
@@ -1587,11 +1597,11 @@ def test_build_upgrade_suggestion_extra_overrides_win() -> None:
         _build_upgrade_suggestion(
             _make_info("uv", extras=("all",)), extra_overrides=("server",)
         ).command
-        == f"uv tool install --reinstall{_UV_PY} omnigent[all,server]"
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} omnigent[all,server]"
     )
     assert (
         _build_upgrade_suggestion(_make_info("uv"), extra_overrides=("all",)).command
-        == f"uv tool install --reinstall{_UV_PY} omnigent[all]"
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} omnigent[all]"
     )
 
 
@@ -1609,11 +1619,11 @@ def test_build_upgrade_suggestion_vcs_preserves_extras() -> None:
     git_url = "git+https://github.com/example-org/omnigent.git"
     assert (
         _build_upgrade_suggestion(_make_info("uv", vcs_url=git_url)).command
-        == f"uv tool install --reinstall{_UV_PY} {git_url}"
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} {git_url}"
     )
     assert (
         _build_upgrade_suggestion(_make_info("uv", vcs_url=git_url, extras=("all",))).command
-        == f"uv tool install --reinstall{_UV_PY} {git_url}#egg=omnigent[all]"
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} {git_url}#egg=omnigent[all]"
     )
 
 
@@ -1644,6 +1654,31 @@ def test_read_uv_tool_extras_from_receipt(tmp_path: Path, monkeypatch: pytest.Mo
     )
     monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
     assert _read_uv_tool_extras() == ["all", "server"]
+
+
+def test_read_uv_tool_extras_collects_every_omnigent_requirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``uv tool install --with "omnigent[x]" omnigent`` records several ``omnigent``
+    entries, the first without ``extras``; the extras of all of them count, without
+    duplicates."""
+    tool_dir = tmp_path / "omnigent"
+    bin_dir = tool_dir / "bin"
+    bin_dir.mkdir(parents=True)
+    (tool_dir / "uv-receipt.toml").write_text(
+        textwrap.dedent(
+            """
+            [tool]
+            requirements = [
+                { name = "omnigent" },
+                { name = "omnigent", extras = ["databricks"] },
+                { name = "omnigent", extras = ["copilot", "databricks"] },
+            ]
+            """
+        )
+    )
+    monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
+    assert _read_uv_tool_extras() == ["databricks", "copilot"]
 
 
 def test_read_uv_tool_extras_missing_receipt(
@@ -1798,6 +1833,15 @@ def test_resolve_index_url_ignores_non_default_uv_index(
     """A supplementary ``[[index]]`` (no ``default``) does not override pypi.org."""
     from omnigent.update_check import _resolve_index_url
 
+    # Isolate the host's system mirror while exercising the real user config parser.
+    read_text = Path.read_text
+
+    def isolated_read_text(path: Path, *args, **kwargs):
+        if path == Path("/etc/uv/uv.toml"):
+            raise FileNotFoundError(path)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", isolated_read_text)
     _delenv_index(monkeypatch)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setattr("omnigent.update_check._index_from_pip_config", lambda: "")
@@ -1907,7 +1951,7 @@ def test_upgrade_command_for_installed(
     monkeypatch.setattr("omnigent.update_check._get_distribution", lambda: dist)
     suggestion = upgrade_command_for_installed()
     assert suggestion is not None
-    assert suggestion.command == "uv tool upgrade omnigent"
+    assert suggestion.command == "uv tool upgrade --reinstall --link-mode copy omnigent"
     assert suggestion.runnable is True
 
     monkeypatch.setattr("omnigent.update_check._get_distribution", lambda: None)
@@ -2138,12 +2182,16 @@ def test_run_upgrade_command_invokes_subprocess(
     from omnigent.update_check import _run_upgrade_command
 
     captured_args: list[list[str]] = []
+    captured_env: list[dict[str, str] | None] = []
 
     class _FakeResult:
         returncode = 7  # arbitrary value to prove it propagates
 
-    def _fake_run(args: list[str], check: bool = False) -> _FakeResult:
+    def _fake_run(
+        args: list[str], check: bool = False, env: dict[str, str] | None = None
+    ) -> _FakeResult:
         captured_args.append(args)
+        captured_env.append(env)
         # Loud failure if anyone ever flips us to shell=True.
         assert isinstance(args, list)
         assert check is False
@@ -2153,7 +2201,10 @@ def test_run_upgrade_command_invokes_subprocess(
 
     console = Console(stderr=True)
     code = _run_upgrade_command(
-        "uv tool install --reinstall git+https://example.test/repo.git", console
+        "uv tool install --reinstall --link-mode copy git+https://example.test/repo.git", console
+    )
+    upgrade_code = _run_upgrade_command(
+        "uv tool upgrade --reinstall --link-mode copy omnigent", console
     )
 
     # shlex.split tokenization is the contract — a single
@@ -2165,16 +2216,21 @@ def test_run_upgrade_command_invokes_subprocess(
             "tool",
             "install",
             "--reinstall",
+            "--link-mode",
+            "copy",
             "git+https://example.test/repo.git",
-        ]
+        ],
+        ["uv", "tool", "upgrade", "--reinstall", "--link-mode", "copy", "omnigent"],
     ]
+    assert all(env is not None and env["UV_LINK_MODE"] == "copy" for env in captured_env)
     # The exit code must propagate unchanged so the caller's
     # success/failure branching works.
-    assert code == 7
+    assert code == upgrade_code == 7
     err = _strip_rich_panel(capsys.readouterr().err)
     # User-visible "Running:" status so they know what's executing.
     assert "Running:" in err
-    assert "uv tool install --reinstall" in err
+    assert "uv tool install --reinstall --link-mode copy" in err
+    assert "uv tool upgrade --reinstall --link-mode copy" in err
 
 
 def test_run_upgrade_command_returns_minus_one_when_binary_missing(
@@ -2200,7 +2256,7 @@ def test_run_upgrade_command_returns_minus_one_when_binary_missing(
     monkeypatch.setattr(_subprocess, "run", _raise)
 
     console = Console(stderr=True)
-    code = _run_upgrade_command("uv tool upgrade omnigent", console)
+    code = _run_upgrade_command("uv tool upgrade --reinstall --link-mode copy omnigent", console)
 
     # -1 distinguishes "couldn't start" from "ran and exited
     # non-zero" — the latter would be the subprocess's own code.
@@ -2212,7 +2268,7 @@ def test_run_upgrade_command_returns_minus_one_when_binary_missing(
 
 
 # ------------------------------------------------------------------
-# Version line formatting (cli._format_version)
+# Version line formatting (update_check.format_version)
 # ------------------------------------------------------------------
 
 
@@ -2225,9 +2281,9 @@ def test_format_version_falls_back_to_bare_version_when_build_info_missing() -> 
     """
     # The autouse fixture has already blocked sys.modules['omnigent._build_info']
     # via the None sentinel, so _read_build_info returns None.
-    from omnigent.cli import _format_version
+    from omnigent.update_check import format_version
 
-    out = _format_version()
+    out = format_version()
     # Exact prefix match — if the format ever gains extra content
     # in the no-build-info case, scripts that look for "omnigent
     # X.Y.Z" at the start of the line still work.
@@ -2250,7 +2306,7 @@ def test_format_version_includes_sha_and_build_time_when_present(
     """
     import types
 
-    from omnigent.cli import _format_version
+    from omnigent.update_check import format_version
 
     fake_module = types.ModuleType("omnigent._build_info")
     # 2026-05-20T14:34:45Z exactly.
@@ -2258,7 +2314,7 @@ def test_format_version_includes_sha_and_build_time_when_present(
     fake_module.COMMIT_SHA = "0123456789abcdef" + "0" * 24  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "omnigent._build_info", fake_module)
 
-    out = _format_version()
+    out = format_version()
     # Short SHA = first 8 chars of the full SHA.
     assert "(01234567, " in out
     # UTC ISO-8601 with the "Z" suffix.
@@ -2277,14 +2333,14 @@ def test_format_version_omits_sha_when_build_info_has_empty_sha(
     """
     import types
 
-    from omnigent.cli import _format_version
+    from omnigent.update_check import format_version
 
     fake_module = types.ModuleType("omnigent._build_info")
     fake_module.BUILD_TIME_EPOCH = 1779287685  # type: ignore[attr-defined]
     fake_module.COMMIT_SHA = ""  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "omnigent._build_info", fake_module)
 
-    out = _format_version()
+    out = format_version()
     assert "built 2026-05-20T14:34:45Z" in out
     # Critical: no orphan comma or empty parens from the missing SHA.
     assert "(, " not in out
@@ -2395,22 +2451,77 @@ def _make_wheel_info(**kwargs: object) -> _InstalledWheelInfo:
     return _InstalledWheelInfo(**defaults)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    ("is_windows", "executable", "pip"),
+    [
+        (False, "/opt/omnigent/bin/python", "/opt/omnigent/bin/python -m pip"),
+        (True, r"C:\Users\me\venv\Scripts\python.exe", "pip"),
+    ],
+    ids=["posix-venv-interpreter", "windows-bare-pip"],
+)
 def test_cli_upgrade_refuses_pip_and_prints_manual_command(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, is_windows: bool, executable: str, pip: str
 ) -> None:
-    """pip installs are refused because extras cannot be recovered."""
+    """pip installs are refused because extras cannot be recovered.
+
+    On POSIX the manual command targets the interpreter running ``omni``; Windows
+    shells can't paste a POSIX-quoted path, so they keep a bare ``pip``."""
     monkeypatch.setattr(
         "omnigent.update_check._read_installed_wheel_info",
         lambda: _make_wheel_info(installer="pip", detected_installer="pip"),
     )
     monkeypatch.setattr("omnigent.update_check._find_repo_root", lambda: None)
     monkeypatch.setattr("omnigent.update_check._uv_tool_receipt_path", lambda: None)
+    monkeypatch.setattr("omnigent._platform.IS_WINDOWS", is_windows)
+    monkeypatch.setattr(sys, "executable", executable)
 
     runner = CliRunner()
     result = runner.invoke(cli, ["upgrade"])
     assert result.exit_code == 0
     assert "pip does not record which extras" in result.output
-    assert "pip install -U omnigent" in result.output
+    assert f"\n    {pip} install -U omnigent\n" in result.output
+    assert f"\n    {pip} install -U 'omnigent[" in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "exit_code", "expected_output"),
+    [
+        (["--nightly"], 0, "    brew upgrade --fetch-HEAD omnigent-ai/tap/omnigent\n"),
+        (["--dry-run"], 0, "    brew upgrade omnigent-ai/tap/omnigent\n"),
+        (["--check"], 1, "A new release is available: v0.1.0 → v0.2.0."),
+        (["--check", "--nightly"], 1, "Newest nightly: v0.2.0.dev20260804 (currently v0.1.0)."),
+    ],
+    ids=[
+        "nightly-defers-to-brew",
+        "dry-run-defers-to-brew",
+        "check-only-reports",
+        "nightly-check-only-reports",
+    ],
+)
+def test_cli_upgrade_never_runs_an_installer_in_a_homebrew_keg(
+    monkeypatch: pytest.MonkeyPatch, args: list[str], exit_code: int, expected_output: str
+) -> None:
+    """``--nightly`` defers to brew like a release upgrade, and ``--check`` only reports."""
+    monkeypatch.setattr(
+        "omnigent.update_check._read_installed_wheel_info",
+        lambda: _make_wheel_info(installer="brew", detected_installer="brew"),
+    )
+    monkeypatch.setattr("omnigent.update_check._find_repo_root", lambda: None)
+    monkeypatch.setattr(importlib.metadata, "version", lambda _name: "0.1.0")
+    monkeypatch.setattr("omnigent.update_check.fetch_latest_version", lambda **_: "0.2.0")
+    monkeypatch.setattr(
+        "omnigent.update_check._latest_nightly_version", lambda: "0.2.0.dev20260804"
+    )
+
+    def _unexpected_run(command: str, _console: object) -> int:
+        raise AssertionError(f"ran an installer inside a Homebrew keg: {command}")
+
+    monkeypatch.setattr("omnigent.update_check._run_upgrade_command", _unexpected_run)
+
+    result = CliRunner().invoke(cli, ["upgrade", *args])
+
+    assert result.exit_code == exit_code, result.output
+    assert expected_output in result.output
 
 
 def test_cli_upgrade_refuses_uv_pip_and_prints_manual_command(
@@ -2450,7 +2561,7 @@ def test_cli_upgrade_dry_run_uv_tool_with_extras(
     runner = CliRunner()
     result = runner.invoke(cli, ["upgrade", "--dry-run"])
     assert result.exit_code == 0
-    assert f"uv tool install --reinstall{_UV_PY} omnigent[all]" in result.output
+    assert f"uv tool install --reinstall --link-mode copy{_UV_PY} omnigent[all]" in result.output
     assert "Would run:" in result.output
 
 

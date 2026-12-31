@@ -40,6 +40,7 @@ import click
 
 from omnigent.cli_invocation import cli_invocation
 from omnigent.process_logging import (
+    HTTP_CLIENT_LOGGER_NAMES,
     RedactingLogFormatter,
     effective_log_level,
     env_truthy,
@@ -286,7 +287,7 @@ def setup_cli_logging(argv: list[str]) -> CliLogContext:
         logger.propagate = False
 
     # Suppress noisy third-party loggers that are commonly present.
-    for name in ("httpx", "httpcore", "asyncio", "urllib3"):
+    for name in (*HTTP_CLIENT_LOGGER_NAMES, "asyncio", "urllib3"):
         logging.getLogger(name).setLevel(logging.WARNING)
 
     # NOTE: stderr is NOT redirected here — that's scoped to the TUI
@@ -409,6 +410,11 @@ def print_stale_host_hint() -> None:
 #: ``True`` — keeps :mod:`cli_diagnostics` decoupled from the modules that
 #: raise those errors.
 SUPPRESS_RECOVERY_HINT_ATTR = "omnigent_suppress_recovery_hint"
+
+
+def printable(text: str) -> str:
+    """Escape control characters so untrusted text can't rewrite the terminal."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
 
 
 def suppresses_recovery_hint(exc: BaseException) -> bool:

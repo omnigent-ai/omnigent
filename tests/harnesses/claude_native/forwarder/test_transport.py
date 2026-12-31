@@ -17,7 +17,10 @@ from omnigent.harnesses.claude_native.bridge import (
     ClaudeTranscriptItem,
     record_hook_event,
 )
+from omnigent.runtime.tool_output import cap_tool_output
+from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from tests.harnesses.claude_native.forwarder._support import (
+    _ForwarderClock,
     _get_recorded_request,
     _start_recording_server,
 )
@@ -56,6 +59,101 @@ async def test_handback_provenance_is_transported_outside_message_content(candid
     assert "subagent_return_id" not in captured[0]["data"]["item_data"]
     assert "agent_message_candidate" not in captured[0]["data"]["item_data"]
     assert forwarder._external_conversation_item_event(item) == captured[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("character,encoded_bytes", [("x", 1), ("\x00", 6), ("€", 3)])
+async def test_forwarder_caps_tool_output_before_request_body_limit(
+    tmp_path: Path, character: str, encoded_bytes: int
+) -> None:
+    """Oversized tool results reach the server without blocking later transcript items."""
+    output = character * (MAX_SESSION_EVENT_REQUEST_BYTES // encoded_bytes + 1)
+    records = [
+        {
+            "type": "user",
+            "uuid": "tool-result",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "call-1", "content": output}],
+            },
+        },
+        {
+            "type": "assistant",
+            "uuid": "after-tool",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+        },
+    ]
+    transcript = "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records)
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(transcript, encoding="utf-8")
+    bridge_dir = tmp_path / "bridge"
+    delivered: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        # An early body rejection may close the upload before its HTTP error arrives.
+        if len(request.content) > MAX_SESSION_EVENT_REQUEST_BYTES:
+            raise httpx.ReadError("request body rejected", request=request)
+        delivered.append(json.loads(request.content))
+        return httpx.Response(202, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        state = await forwarder._forward_available_items(
+            client=client,
+            session_id="conv_abc",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            state=forwarder.TranscriptForwardState(
+                transcript_path=transcript_path, line_cursor=0, byte_offset=0
+            ),
+            retry_tracker=forwarder._PostRetryTracker(),
+            dedupe=forwarder._ForwardDedupeState(),
+        )
+
+    assert [event["data"]["source_id"] for event in delivered] == [
+        "tool-result:0:function_call_output",
+        "after-tool:0:message",
+    ]
+    assert delivered[0]["data"]["item_data"] == {
+        "call_id": "call-1",
+        "output": cap_tool_output(output),
+    }
+    assert "output truncated by omnigent" in delivered[0]["data"]["item_data"]["output"]
+    assert delivered[1]["data"]["item_data"]["content"] == [
+        {"type": "output_text", "text": "done"}
+    ]
+    assert state.byte_offset == len(transcript.encode("utf-8"))
+    assert forwarder._read_forward_state(bridge_dir) == state
+    assert not (bridge_dir / "dead_letter.jsonl").exists()
+    assert transcript_path.read_text(encoding="utf-8") == transcript
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output", ["small", None, {"content": "structured"}])
+async def test_tool_output_upload_preserves_uncapped_data(output: object) -> None:
+    """Small output and malformed non-string values retain their existing wire shape."""
+    data = {"call_id": "call-1", "output": output}
+    item = ClaudeTranscriptItem(
+        source_id="tool-result",
+        item_type="function_call_output",
+        data=data,
+        response_id="turn-1",
+        subagent_return_id="child-1",
+    )
+    captured: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(202)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
+    assert captured == [forwarder._external_conversation_item_event(item)]
+    assert item.data is data
+    assert item.data["output"] == output
 
 
 class _CountingAuth(httpx.Auth):
@@ -353,6 +451,79 @@ async def test_forwarder_drops_poison_item_after_bounded_permanent_retries(
     assert record["payload"]["item_type"] == "message"
 
 
+@pytest.mark.parametrize(
+    ("failure", "ambiguous"),
+    [("read_timeout", True), ("connect_error", False), ("http_500", False)],
+)
+async def test_a_transient_give_up_says_whether_the_server_may_have_the_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, ambiguous: bool
+) -> None:
+    """An item given up after its retry budget is dead-lettered as ambiguously delivered
+    when the request may have reached the server, as after a read timeout, but not after
+    an error status or a connection that never opened."""
+    clock = _ForwarderClock()
+    monkeypatch.setattr(forwarder, "time", clock)
+    forwarder._reset_forward_health()
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "uuid": "stuck-item",
+                "message": {"role": "assistant", "content": "stuck item"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    state = forwarder.TranscriptForwardState(
+        transcript_path=transcript_path,
+        line_cursor=0,
+        byte_offset=0,
+        cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(transcript_path, 0),
+    )
+    retry_tracker = forwarder._PostRetryTracker(
+        base_delay_s=0.0, max_delay_s=0.0, transient_budget_s=0.5
+    )
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        if payload["type"] != "external_conversation_item":
+            return httpx.Response(202, json={})
+        if failure == "read_timeout":
+            raise httpx.ReadTimeout("timed out", request=request)
+        if failure == "connect_error":
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(500, json={"detail": "Internal Server Error"})
+
+    transport = httpx.MockTransport(_handle_request)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        dedupe = forwarder._ForwardDedupeState()
+        for _ in range(2):
+            state = await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_abc",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=retry_tracker,
+                dedupe=dedupe,
+            )
+            # Other posts get through for the next second.
+            retry_tracker.clear("other")
+            clock.now += 1.0
+            retry_tracker.clear("other")
+            clock.now += 1.0
+    forwarder._reset_forward_health()
+
+    dead_letter = (bridge_dir / "dead_letter.jsonl").read_text("utf-8").splitlines()
+    assert len(dead_letter) == 1
+    record = json.loads(dead_letter[0])
+    assert record["reason"] == "transient HTTP failure after retries"
+    assert record["delivered_ambiguous"] is ambiguous
+
+
 def _session_not_bound_rows(caplog: pytest.LogCaptureFixture) -> list[dict[str, object]]:
     from omnigent.debug_logging import record_to_row
 
@@ -552,6 +723,181 @@ async def test_rejected_hook_status_keeps_delivery_failure_identity(tmp_path: Pa
     persisted = json.loads((bridge_dir / "hook_forwarder.json").read_text("utf-8"))
     assert persisted["event_cursor"] == 1
     assert persisted["byte_offset"] == state.byte_offset
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "turn-then-commands",
+        "turn-unmirrored",
+        "earlier-turn",
+        "later-turn",
+        "refused-twice",
+        "refusal-unanswered",
+    ],
+)
+async def test_item_dropped_after_a_turn_end_was_refused_reports_as_that_turn(
+    tmp_path: Path, case: str
+) -> None:
+    """An item dropped after its turn's Stop was refused for want of a dispatch fails under the
+    Stop's report id, so the parent takes that turn once, not again on a newer dispatch, though
+    none of its output was mirrored, a prompt and a ``!cmd`` were read after it, or the next
+    turn before a second refusal, or the refusal's answer was lost. The command's item, or an
+    earlier or later turn's, fails with no id."""
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+
+    def append(*entries: tuple[str, str]) -> None:
+        with transcript_path.open("a", encoding="utf-8") as transcript:
+            for role, uuid in entries:
+                entry: dict[str, Any] = {"type": role, "uuid": uuid}
+                if role == "system":
+                    entry.update(subtype="local_command", content="<bash-input>ls</bash-input>")
+                else:
+                    entry["message"] = {"role": role, "content": uuid}
+                transcript.write(json.dumps(entry) + "\n")
+
+    if case == "turn-then-commands":
+        append(("assistant", "reply"), ("assistant", "lost-turn"))
+        append(("user", "typed"), ("system", "lost-command"))
+    elif case == "earlier-turn":
+        # The earlier turn's item is still unmirrored when this turn's Stop is refused.
+        append(("assistant", "lost-earlier"), ("user", "typed"), ("assistant", "reply"))
+    else:
+        append(("assistant", "reply" if case == "later-turn" else "lost-turn"))
+    record_hook_event(bridge_dir, {"hook_event_name": "Stop", "session_id": "native-session"})
+    refusals = 2 if case == "refused-twice" else 1
+    reports: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if payload["type"] == "external_conversation_item":
+            lost = payload["data"]["source_id"].startswith("lost")
+            return httpx.Response(422 if lost else 202, json={"detail": "invalid_input"})
+        reports.append(payload["data"])
+        stops = [report for report in reports if report["status"] == "idle"]
+        if reports[-1]["status"] == "idle" and len(stops) <= refusals:
+            if case == "refusal-unanswered":
+                # The runner refused it, but its answer never reached the forwarder.
+                raise httpx.ReadTimeout("timed out", request=request)
+            return httpx.Response(503, json={"error": "subagent_delivery_not_confirmed"})
+        return httpx.Response(202)
+
+    state = forwarder.TranscriptForwardState(
+        transcript_path=transcript_path,
+        line_cursor=0,
+        byte_offset=0,
+        cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(transcript_path, 0),
+    )
+    hook_state = forwarder.HookForwardState(event_cursor=0, byte_offset=0)
+    item_retries = forwarder._PostRetryTracker(
+        max_permanent_attempts=refusals + 1, base_delay_s=0.0, max_delay_s=0.0
+    )
+    dedupe = forwarder._ForwardDedupeState()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+
+        async def poll() -> None:
+            # As the forwarder's loop: items, then hooks under the turn the items reached.
+            nonlocal state, hook_state
+            state = await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_abc",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=item_retries,
+                dedupe=dedupe,
+            )
+            hook_state = await forwarder._forward_available_status_events(
+                client=client,
+                session_id="conv_abc",
+                bridge_dir=bridge_dir,
+                state=hook_state,
+                retry_tracker=forwarder._PostRetryTracker(),
+                dedupe=dedupe,
+                task_subjects={},
+                task_statuses={},
+                task_order=[],
+                response_id=state.current_response_id,
+            )
+
+        await poll()
+        # The next turn starts; the lost items are dropped, the Stop retried until it lands.
+        next_reply = "lost-reply" if case == "later-turn" else "next-reply"
+        append(("user", "next-prompt"), ("assistant", next_reply))
+        for _ in range(2):
+            await poll()
+
+    stop_id = reports[0]["report_id"]
+    failed_ids = [report.get("report_id") for report in reports if report["status"] == "failed"]
+    assert (
+        failed_ids
+        == {
+            "turn-then-commands": [stop_id, None],
+            "turn-unmirrored": [stop_id],
+            "earlier-turn": [None],
+            "later-turn": [None],
+            "refused-twice": [stop_id],
+            "refusal-unanswered": [stop_id],
+        }[case]
+    )
+    idle_ids = [report["report_id"] for report in reports if report["status"] == "idle"]
+    assert idle_ids == [stop_id] * (refusals + 1)
+
+
+@pytest.mark.asyncio
+async def test_undeliverable_subagent_result_drops_hook_status_without_failing(
+    tmp_path: Path,
+) -> None:
+    bridge_dir = tmp_path / "bridge"
+    record_hook_event(bridge_dir, {"hook_event_name": "Stop", "session_id": "native-session"})
+    requests: list[dict[str, Any]] = []
+    relayed_message = (
+        "Runner rejected external_session_status 'idle' with status 503: "
+        '{"error":"subagent_delivery_not_confirmed","reason":"missing_parent_inbox"}'
+    )
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            503, json={"error": {"code": "runner_unavailable", "message": relayed_message}}
+        )
+
+    state = forwarder.HookForwardState(event_cursor=0, byte_offset=0)
+    retry_tracker = forwarder._PostRetryTracker(
+        max_not_confirmed_attempts=3, base_delay_s=0.0, max_delay_s=0.0
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        for attempt in range(5):
+            if attempt == 3:
+                # The next turn's Stop, once the first one's retries are spent.
+                record_hook_event(
+                    bridge_dir, {"hook_event_name": "Stop", "session_id": "native-session"}
+                )
+            state = await forwarder._forward_available_status_events(
+                client=client,
+                session_id="conv_synthetic",
+                bridge_dir=bridge_dir,
+                state=state,
+                retry_tracker=retry_tracker,
+                dedupe=forwarder._ForwardDedupeState(),
+                task_subjects={},
+                task_statuses={},
+                task_order=[],
+                response_id="resp_synthetic",
+            )
+
+    assert [request["data"]["status"] for request in requests] == ["idle"] * 5
+    assert state.event_cursor == 1
+    # Each retry names its report alike, though both turns share a response id.
+    report_ids = [request["data"]["report_id"] for request in requests]
+    assert report_ids == [report_ids[0]] * 3 + [report_ids[3]] * 2
+    assert report_ids[3] != report_ids[0]
 
 
 @pytest.mark.asyncio

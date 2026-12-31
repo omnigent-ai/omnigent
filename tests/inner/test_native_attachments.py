@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib
 import logging
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -13,18 +16,26 @@ import pytest
 
 from omnigent.inner.native_attachments import (
     ATTACHMENT_MARKER_STRIP_PATTERN,
+    CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
+    CAP_FILESYSTEM_ATTACHMENTS,
     UNRESOLVED_ATTACHMENT_MARKER_PATTERN,
     DataUri,
     attachment_cache_dir,
     attachment_reference_line,
     codex_resize_metadata_path,
+    decode_data_uri,
+    filesystem_attachment_capability,
     has_unresolved_file_id,
+    inline_filesystem_attachment_name,
     materialize_attachment,
+    materialize_workspace_attachment,
     parse_data_uri,
     requires_filesystem,
     resize_notice,
     resolve_file_id_block,
     unresolved_attachment_marker,
+    uses_filesystem_delivery,
+    workspace_attachment_reference_line,
 )
 
 # A 1x1 transparent PNG, base64-encoded — small but a real decodable image.
@@ -79,6 +90,24 @@ def test_parse_data_uri_without_comma_raises() -> None:
     """
     with pytest.raises(ValueError, match="no comma separator"):
         parse_data_uri("data:image/png;base64")
+
+
+@pytest.mark.parametrize(
+    ("uri", "expected"),
+    [
+        (_PNG_DATA_URI, (base64.b64decode(_PNG_B64), "image/png")),
+        # No payload after the comma.
+        ("data:image/png;base64,", None),
+        # Not valid base64.
+        ("data:image/png;base64,A", None),
+        ("data:image/png;base64", None),
+    ],
+)
+def test_decode_data_uri_returns_bytes_or_none(
+    uri: str, expected: tuple[bytes, str] | None
+) -> None:
+    """decode_data_uri decodes a usable payload and reports an unusable one as None."""
+    assert decode_data_uri(uri) == expected
 
 
 def test_materialize_attachment_writes_decoded_bytes(tmp_path: Path) -> None:
@@ -446,11 +475,170 @@ def test_attachment_cache_defaults_to_omnigent_folder(
     )
 
 
+def test_workspace_attachment_lands_in_uploads_folder_and_leaves_git_clean(tmp_path: Path) -> None:
+    """A workspace upload lands under the uploads folder, reused, and git-ignored."""
+    import subprocess
+
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+
+    path = materialize_workspace_attachment("../../export.csv", b"a,b\n1,2\n", tmp_path)
+
+    assert path is not None
+    assert path == tmp_path / ".omnigent" / "uploads" / "export.csv"
+    assert path.read_bytes() == b"a,b\n1,2\n"
+    assert path.stat().st_mode & 0o111 == 0
+    assert materialize_workspace_attachment("export.csv", b"a,b\n1,2\n", tmp_path) == path
+    status = subprocess.check_output(["git", "-C", str(tmp_path), "status", "--porcelain"])
+    assert status == b""
+
+
+@pytest.mark.parametrize(("filename", "stored"), [(".env.sample", "env.sample"), ("...", None)])
+def test_workspace_attachment_drops_leading_dots_so_sandboxes_show_it(
+    tmp_path: Path, filename: str, stored: str | None
+) -> None:
+    """A dot-named upload is stored visibly, never as a hidden file or ``.gitignore``."""
+    path = materialize_workspace_attachment(filename, b"KEY=value\n", tmp_path)
+
+    assert path is not None
+    assert not path.name.startswith(".")
+    if stored is not None:
+        assert path.name == stored
+    assert (path.parent / ".gitignore").read_bytes() == b"*\n"
+
+
+@pytest.mark.parametrize("occupant", ["other-rules", "symlink"])
+def test_workspace_attachment_is_refused_when_its_gitignore_cannot_be_placed(
+    tmp_path: Path, occupant: str
+) -> None:
+    """An uploads folder whose .gitignore isn't ours gets no upload, so git stays clean."""
+    uploads = tmp_path / ".omnigent" / "uploads"
+    uploads.mkdir(parents=True)
+    if occupant == "symlink":
+        (uploads / ".gitignore").symlink_to(tmp_path / "elsewhere")
+    else:
+        (uploads / ".gitignore").write_text("*.log\n")
+
+    assert materialize_workspace_attachment("export.csv", b"a,b\n1,2\n", tmp_path) is None
+    assert not (uploads / "export.csv").exists()
+    assert not (tmp_path / "elsewhere").exists()
+
+
 @pytest.mark.parametrize(
-    "filename", ["archive.zip", "report.docx", "sheet.xlsx", "deck.pptx", "app.sqlite3"]
+    ("filename", "expected"),
+    [("tab\there.zip", "tab_here.zip"), ("y" * 300 + ".zip", "y" * 196 + ".zip")],
+)
+def test_materialize_cache_names_drop_control_characters_and_stay_short(
+    tmp_path: Path, filename: str, expected: str
+) -> None:
+    """Names that would break a marker line or exceed the name limit are reduced."""
+    path = materialize_attachment(_zip_block(filename), tmp_path)
+
+    assert path == attachment_cache_dir(tmp_path) / expected
+
+
+def test_unnamed_workspace_attachment_keeps_one_name_per_content(tmp_path: Path) -> None:
+    """Replaying an unnamed upload reuses its file instead of writing a new one."""
+    first = materialize_workspace_attachment(None, b"same", tmp_path)
+
+    assert first is not None
+    assert materialize_workspace_attachment(None, b"same", tmp_path) == first
+    assert materialize_workspace_attachment(None, b"other", tmp_path) != first
+
+
+def test_workspace_attachment_refuses_symlinked_omnigent_dir(tmp_path: Path) -> None:
+    """A repository cannot redirect the upload through a planted symlink."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (workspace / ".omnigent").symlink_to(elsewhere, target_is_directory=True)
+
+    assert materialize_workspace_attachment("export.csv", b"data", workspace) is None
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_workspace_attachment_does_not_recreate_a_removed_workspace(tmp_path: Path) -> None:
+    """A session whose workspace was deleted keeps its upload inline."""
+    workspace = tmp_path / "removed-worktree"
+
+    assert materialize_workspace_attachment("export.csv", b"data", workspace) is None
+    assert not workspace.exists()
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "link"), reason="POSIX hardlinks")
+@pytest.mark.parametrize("mode", [0o755, 0o644])
+@pytest.mark.parametrize(
+    ("linked_name", "raw"), [("export.csv", b"a,b\n"), (".gitignore", b"*\n")]
+)
+def test_workspace_attachment_leaves_a_hardlinked_file_untouched(
+    tmp_path: Path, linked_name: str, raw: bytes, mode: int
+) -> None:
+    """A hardlinked name is reused only when that needs no permission change."""
+    tool = tmp_path / "tool"
+    tool.write_bytes(raw)
+    tool.chmod(mode)
+    uploads = tmp_path / "repo" / ".omnigent" / "uploads"
+    uploads.mkdir(parents=True)
+    os.link(tool, uploads / linked_name)
+
+    path = materialize_workspace_attachment("export.csv", raw, tmp_path / "repo")
+
+    assert tool.read_bytes() == raw
+    assert stat.S_IMODE(tool.stat().st_mode) == mode
+    if mode == 0o644:
+        assert path == uploads / "export.csv"
+    elif linked_name == ".gitignore":
+        assert path is None
+    else:
+        assert path is not None and path.name != linked_name
+        assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("missing", ["O_NOFOLLOW", "O_DIRECTORY", "dir_fd"])
+def test_attachments_are_not_written_without_no_follow_primitives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    """Where symlinks can't be refused safely, as on Windows, nothing is written."""
+    if missing == "dir_fd":
+        monkeypatch.setattr(os, "supports_dir_fd", set())
+    else:
+        monkeypatch.delattr(os, missing, raising=False)
+
+    assert materialize_attachment(_zip_block(), tmp_path / "bridge") is None
+    assert materialize_workspace_attachment("export.csv", b"a,b\n", tmp_path) is None
+    assert not (tmp_path / ".omnigent").exists()
+
+
+def test_workspace_attachment_reference_line_opens_with_the_attached_marker() -> None:
+    """The reference keeps the marker shape transcript consumers strip."""
+    line = workspace_attachment_reference_line(
+        Path("/repo/.omnigent/uploads/a.csv"),
+        filename="a[1].csv",
+        media_type="text/csv",
+        size_bytes=1_048_576,
+        line_count=20_000,
+    )
+
+    assert re.match(ATTACHMENT_MARKER_STRIP_PATTERN, line)
+    assert "a_1_.csv (text/csv, 1,048,576 bytes, 20,000 lines)" in line
+    assert "sys_os_read" in line
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "archive.zip",
+        "report.docx",
+        "sheet.xlsx",
+        "deck.pptx",
+        "app.sqlite3",
+        "clip.MP4",
+        "Screen Recording.mov",
+        "demo.WEBM",
+    ],
 )
 def test_requires_filesystem_allowed(filename: str) -> None:
-    """Archives, office documents, and databases are filesystem."""
+    """Default binary formats are delivered through filesystem tools."""
     assert requires_filesystem(filename)
 
 
@@ -489,18 +677,188 @@ async def test_re_resolution_takes_the_filename_from_stored_metadata() -> None:
     assert not requires_filesystem(str(resolved["filename"]))
 
 
+@pytest.mark.parametrize(
+    "key", ["pi", "cursor", "kiro", "goose", "antigravity", "qwen", "kimi", "hermes", "devin"]
+)
+async def test_native_file_delivery(key: str, tmp_path: Path) -> None:
+    """File-path adapters expose uploaded MP4 bytes through the existing renderer."""
+    from omnigent.inner.native_attachments import (
+        FILESYSTEM_ATTACHMENT_UPLOAD_HARNESSES,
+    )
+
+    assert f"{key}-native" in FILESYSTEM_ATTACHMENT_UPLOAD_HARNESSES
+    render = importlib.import_module(f"omnigent.inner.{key}_native_executor")._content_to_text
+    bridge = tmp_path / key
+    body = b"synthetic video bytes"
+    client = _FakeFileClient(
+        {
+            "name": "clip.mp4",
+            "content_type": "video/mp4",
+            "metadata": {"source_metadata": {"delivery": "filesystem"}},
+        },
+        body=body,
+    )
+    block = {"type": "input_file", "file_id": "video-file"}
+    resolved = await resolve_file_id_block(block, session_id="session-example", client=client)
+    assert resolved is not None
+    path = attachment_cache_dir(bridge) / "clip.mp4"
+    assert str(path) in render([resolved[0]], bridge)
+    assert path.read_bytes() == body
+    assert path.stat().st_mode & 0o111 == 0
+
+
+@pytest.mark.parametrize(
+    ("filename", "metadata", "expected"),
+    [
+        ("trace.gz", {"delivery": "filesystem"}, True),
+        ("bundle.zip", {"delivery": "inline"}, False),
+        # Records from before the decision was stored follow the default extensions.
+        ("bundle.zip", None, True),
+        ("bundle.zip", {"width": 3, "height": 2}, True),
+        ("trace.gz", None, False),
+        ("trace.gz", {"delivery": "elsewhere"}, False),
+    ],
+)
+def test_uses_filesystem_delivery(filename: str, metadata: object, expected: bool) -> None:
+    """A recorded decision wins; without one the default extensions decide."""
+    assert uses_filesystem_delivery(filename, metadata) is expected
+
+
+@pytest.mark.parametrize(
+    ("filenames", "capability"),
+    [
+        (["a.zip", "b.docx"], CAP_FILESYSTEM_ATTACHMENTS),
+        (["a.zip", "trace.gz"], CAP_FILESYSTEM_ATTACHMENT_DELIVERY),
+        (["clip.MP4"], CAP_FILESYSTEM_ATTACHMENT_DELIVERY),
+        (["a.zip", "Screen Recording.mov"], CAP_FILESYSTEM_ATTACHMENT_DELIVERY),
+        (["demo.webm"], CAP_FILESYSTEM_ATTACHMENT_DELIVERY),
+    ],
+)
+def test_filesystem_attachment_capability(filenames: list[str], capability: str) -> None:
+    """Formats beyond the original extensions need recorded-delivery support."""
+    assert filesystem_attachment_capability(filenames) == capability
+
+
+def test_inline_bytes_are_refused_for_deployment_file_types() -> None:
+    """A deployment check sees each inline block's name and data-URI MIME type."""
+    seen: list[tuple[str, str | None]] = []
+
+    def requires(name: str, mime: str | None) -> bool:
+        seen.append((name, mime))
+        return name.endswith(".gz")
+
+    content = [
+        {
+            "type": "input_file",
+            "filename": "notes.txt",
+            "file_data": "data:text/plain;base64,aGk=",
+        },
+        {
+            "type": "input_file",
+            "filename": "trace.gz",
+            "file_data": "data:application/gzip;base64,H4s=",
+        },
+    ]
+
+    assert inline_filesystem_attachment_name(content) is None
+    assert inline_filesystem_attachment_name(content, requires) == "trace.gz"
+    assert seen == [("notes.txt", "text/plain"), ("trace.gz", "application/gzip")]
+
+
+def test_unnamed_inline_bytes_are_classified_by_mime() -> None:
+    """A block without a filename is checked by its data-URI MIME type."""
+    seen: list[tuple[str, str | None]] = []
+
+    def requires(name: str, mime: str | None) -> bool:
+        seen.append((name, mime))
+        return mime == "application/gzip"
+
+    content = [
+        # A remote URL has no MIME to check.
+        {"type": "input_image", "image_url": "https://example.com/a.png"},
+        {"type": "input_file", "file_data": "data:application/gzip;base64,H4s="},
+    ]
+
+    assert inline_filesystem_attachment_name(content) is None
+    assert inline_filesystem_attachment_name(content, requires) == "application/gzip"
+    assert seen == [("attachment.gz", "application/gzip")]
+    # The default extensions apply to unnamed bytes too.
+    unnamed_zip = [{"type": "input_file", "file_data": "data:application/zip;base64,UEs="}]
+    assert inline_filesystem_attachment_name(unnamed_zip) == "application/zip"
+
+
+@pytest.mark.parametrize(
+    ("mime", "name"),
+    [
+        # Types mimetypes.guess_extension can't name.
+        ("application/x-bzip2", "attachment.bz2"),
+        ("application/x-gzip", "attachment.gz"),
+        ("application/x-compress", "attachment.Z"),
+        ("application/x-unknown-thing", "attachment"),
+    ],
+)
+def test_unnamed_inline_bytes_get_a_name_for_their_mime(mime: str, name: str) -> None:
+    """An unnamed block is checked under a name carrying its MIME type's extension."""
+    block = {"type": "input_file", "file_data": f"data:{mime};base64,QlpoOQ=="}
+
+    def requires(candidate: str, _mime: str | None) -> bool:
+        return candidate == name
+
+    assert inline_filesystem_attachment_name([block], requires) == mime
+
+
+@pytest.mark.parametrize("mime", ["application/vnd.sqlite3", "application/x-sqlite3"])
+def test_unnamed_sqlite_bytes_are_refused_by_default(mime: str) -> None:
+    """SQLite is a default filesystem type, though mimetypes has no extension for it."""
+    block = {"type": "input_file", "file_data": f"data:{mime};base64,U1FM"}
+    assert inline_filesystem_attachment_name([block]) == mime
+
+
+@pytest.mark.parametrize(
+    ("source_metadata", "client_delivery", "expected"),
+    [
+        ({"delivery": "filesystem"}, None, "filesystem"),
+        # The client's block cannot choose delivery for a stored file.
+        (None, "filesystem", None),
+    ],
+)
+async def test_re_resolution_carries_the_recorded_delivery(
+    source_metadata: dict[str, str] | None,
+    client_delivery: str | None,
+    expected: str | None,
+) -> None:
+    """The runner copies the stored delivery decision onto the rebuilt block."""
+    client = _FakeFileClient(
+        {
+            "name": "trace.gz",
+            "content_type": "application/gzip",
+            "metadata": {"source_metadata": source_metadata},
+        },
+        body=b"\x1f\x8b",
+    )
+    block: dict[str, Any] = {"type": "input_file", "file_id": "file_gz"}
+    if client_delivery is not None:
+        block["delivery"] = client_delivery
+
+    result = await resolve_file_id_block(block, session_id="conv_1", client=client)
+
+    assert result is not None
+    resolved, _notice = result
+    assert resolved.get("delivery") == expected
+
+
 def test_client_server_filesystem_extension_parity() -> None:
-    """Client and server accept the same filesystem attachment extensions."""
-    from omnigent.inner.native_attachments import _FILESYSTEM_ATTACHMENT_EXTENSIONS
+    """Client and server default to the same filesystem attachment extensions."""
+    from omnigent.inner.native_attachments import DEFAULT_FILESYSTEM_ATTACHMENT_EXTENSIONS
 
     ts_path = Path(__file__).resolve().parents[2] / "web" / "src" / "lib" / "attachments.ts"
     if not ts_path.exists():
         pytest.skip("web/src/lib/attachments.ts not present (server-only checkout)")
-    block = ts_path.read_text().split("FILESYSTEM_ATTACHMENT_EXTENSIONS = new Set([")[1]
+    block = ts_path.read_text().split("DEFAULT_FILESYSTEM_ATTACHMENT_EXTENSIONS = new Set([")[1]
     client_exts = set(re.findall(r'"(\.[a-z0-9]+)"', block.split("]")[0]))
 
-    assert client_exts, "could not parse client FILESYSTEM_ATTACHMENT_EXTENSIONS"
-    assert client_exts == set(_FILESYSTEM_ATTACHMENT_EXTENSIONS)
+    assert client_exts, "could not parse client DEFAULT_FILESYSTEM_ATTACHMENT_EXTENSIONS"
+    assert client_exts == set(DEFAULT_FILESYSTEM_ATTACHMENT_EXTENSIONS)
 
 
 # ── resize notice ────────────────────────────────────────────────────

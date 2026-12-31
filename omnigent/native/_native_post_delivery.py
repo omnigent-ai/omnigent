@@ -180,6 +180,7 @@ async def post_external_session_status(
     failure_detail: str | None = None,
     failure_context: object = None,
     turn_completed: bool | None = None,
+    report_id: str | None = None,
 ) -> None:
     """Post one ``external_session_status`` event to the Sessions API.
 
@@ -192,7 +193,8 @@ async def post_external_session_status(
     :param status: Session status value, e.g. ``"idle"`` or ``"failed"``.
     :param output: Optional text attached to ``data``. On a ``"failed"`` edge
         the server surfaces it as ``last_task_error`` so the UI shows a detail
-        instead of a bare "failed". Ignored when falsy.
+        instead of a bare "failed". ``None`` omits the field; an empty string
+        explicitly reports a turn without output.
     :param background_task_count: Background tasks (shells) still running at the
         edge, forwarded so the UI can show "N background tasks still running".
         ``None`` omits the field (server leaves its sticky tally untouched) — the
@@ -219,10 +221,13 @@ async def post_external_session_status(
         edge that cannot distinguish "finished" from "stopped early".
     :param failure_context: Optional bounded native error evidence, independent
         of display text. Older servers ignore this additive field.
+    :param report_id: Optional id of this turn-end report, the same on each of
+        its retries and new for the next one, so the runner tells a retried
+        report from a newer turn's. Older runners ignore it.
     :raises httpx.HTTPError: If the Omnigent request fails or is rejected.
     """
     data: dict[str, object] = {"status": status}
-    if output:
+    if output is not None:
         data["output"] = output
     if failure_detail:
         data["failure_detail"] = failure_detail
@@ -236,6 +241,8 @@ async def post_external_session_status(
         data["response_id"] = response_id
     if turn_completed is not None:
         data["turn_completed"] = turn_completed
+    if report_id is not None:
+        data["report_id"] = report_id
     resp = await client.post(
         f"/v1/sessions/{session_id}/events",
         json={"type": "external_session_status", "data": data},

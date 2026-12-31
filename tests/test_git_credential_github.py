@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import sys
+import threading
 from collections.abc import Callable
 
 import httpx
@@ -340,6 +341,69 @@ def test_configure_host_gh_noop_without_token(monkeypatch: pytest.MonkeyPatch, t
     assert not (tmp_path / "gh" / "hosts.yml").exists()
 
 
+def test_begin_host_github_setup_configures_git_and_gh_from_one_fetch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    # Host startup waits on the broker before it can dial, so git and gh share
+    # one request, and nothing is written until the caller finishes the setup.
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh"))
+    git_calls: list[list[str]] = []
+    apply_threads: set[threading.Thread] = set()
+
+    def record_git(args: list[str], **_kwargs: object) -> None:
+        git_calls.append(args)
+        apply_threads.add(threading.current_thread())
+
+    monkeypatch.setattr(h.subprocess, "run", record_git)
+    fetches: list[tuple[object, ...]] = []
+    released = threading.Event()
+    fetch_threads: list[threading.Thread] = []
+    fetching = threading.Event()
+
+    def fetch(*args: object) -> dict[str, object]:
+        fetches.append(args)
+        fetch_threads.append(threading.current_thread())
+        fetching.set()
+        assert released.wait(timeout=10)
+        return {"connected": True, "token": "gho_user", "login": "octo", "owner": "a@example.com"}
+
+    monkeypatch.setattr(h, "_fetch", fetch)
+
+    finish = h.begin_host_github_setup("http://srv", "host1")
+    # The caller gets control back while the broker has not answered yet.
+    assert git_calls == []
+    assert fetching.wait(timeout=10)
+    released.set()
+    fetch_threads[0].join(timeout=10)
+    # A finished fetch still writes nothing: only finish() applies it, on its caller's thread.
+    assert git_calls == []
+    assert not (tmp_path / "gh" / "hosts.yml").exists()
+    finish()
+
+    assert fetches == [("http://srv", "host1", "launch-tok")]
+    assert apply_threads == {threading.current_thread()}
+    assert any("user.name octo" in " ".join(call) for call in git_calls)
+    written = yaml.safe_load((tmp_path / "gh" / "hosts.yml").read_text())
+    assert written["github.com"]["oauth_token"] == "gho_user"
+
+
+def test_begin_host_github_setup_raises_a_fetch_crash_when_finished(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An unexpected failure on the fetch thread must still reach host startup's
+    # crash reporting rather than vanish with the thread.
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+
+    def fetch(*_args: object) -> dict[str, object]:
+        raise RuntimeError("fetch exploded")
+
+    monkeypatch.setattr(h, "_fetch", fetch)
+    finish = h.begin_host_github_setup("http://srv", "host1")
+    with pytest.raises(RuntimeError, match="fetch exploded"):
+        finish()
+
+
 def test_host_integrations_are_noops_outside_sandbox(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
@@ -356,6 +420,7 @@ def test_host_integrations_are_noops_outside_sandbox(
     )
     h.configure_host_git("http://srv", "host1")
     assert h.configure_host_gh("http://srv", "host1") is False
+    h.begin_host_github_setup("http://srv", "host1")()
     assert h.start_host_gh_refresh("http://srv", "host1") is None
     assert calls == []  # no git config writes
     assert not (tmp_path / "gh" / "hosts.yml").exists()  # no hosts.yml write

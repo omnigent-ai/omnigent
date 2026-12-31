@@ -14,13 +14,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
 import time
 import traceback
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Sequence
 from dataclasses import dataclass
 from types import ModuleType
@@ -29,9 +32,11 @@ from typing import Any, Literal, Protocol, TypeAlias, cast
 import httpx
 
 from omnigent._platform import IS_WINDOWS
+from omnigent.databricks_ai_gateway import gateway_request_tag_headers
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.llms.errors import is_context_length_exceeded as _is_context_length_exceeded
 from omnigent.models import model_catalog
+from omnigent.models.model_override import is_databricks_model_id
 from omnigent.process_logging import redact_log_text
 from omnigent.spec.types import RetryPolicy
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -53,6 +58,7 @@ from .executor import (
     classify_tool_result,
     describe_exception,
     split_transient_tail,
+    without_tool_history,
 )
 from .open_responses_sdk import (
     _OPENAI_KEY_PLACEHOLDER,
@@ -115,6 +121,22 @@ ToolResult: TypeAlias = Any  # type: ignore[explicit-any]
 # Parsed tool arguments / tool-call-output dict. JSON-shaped bag handed
 # to the Omnigent tool executor.
 ToolArgs: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
+
+
+def _tool_output_text(value: object) -> str:
+    """Render a tool result as the text the model reads in a function call output.
+
+    The Agents SDK passes a non-string return value through ``str()``, which gives a
+    Python repr (single quotes, ``True``, ``None``). Strings pass through; other values
+    are JSON. The SDK also keeps the callback's return value for result classification,
+    which parses this same JSON, so the text must not drop any classifying field.
+
+    :param value: Tool executor result, e.g. ``{"space": {...}}`` or ``{"error": "..."}``.
+    :returns: Text for the model.
+    """
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, default=str, ensure_ascii=False)
 
 
 def _normalize_responses_items_for_chat(
@@ -517,7 +539,8 @@ def _get_openai_async_client(
         else:
             gateway_auth = _ShellCommandBearerAuth(databricks_auth_command)
         return AsyncOpenAI(
-            base_url=base_url_override,
+            base_url=_gateway_base_url_for_model(base_url_override, model),
+            default_headers=gateway_request_tag_headers(base_url_override),
             api_key=_OPENAI_KEY_PLACEHOLDER,
             http_client=httpx.AsyncClient(auth=gateway_auth),
             **retry_kwargs,
@@ -540,9 +563,11 @@ def _get_openai_async_client(
     # every turn even when the override is lost. base_url=None still defaults
     # to api.openai.com for a genuine OpenAI key with no gateway configured.
     if api_key and api_key.strip():
+        base_url = base_url_override or os.environ.get("OPENAI_BASE_URL")
         return AsyncOpenAI(
             api_key=api_key,
-            base_url=base_url_override or os.environ.get("OPENAI_BASE_URL") or None,
+            base_url=_gateway_base_url_for_model(base_url, model) if base_url else None,
+            default_headers=gateway_request_tag_headers(base_url),
             **retry_kwargs,
         )
 
@@ -551,7 +576,7 @@ def _get_openai_async_client(
     # Treating it as Databricks-hosted sent credential-less OpenAI agents into
     # ambient Databricks auth, surfacing an "install databricks-sdk" error at
     # users who never configured Databricks.
-    allow_ambient_databricks = model is not None and model.startswith("databricks-")
+    allow_ambient_databricks = model is not None and is_databricks_model_id(model)
 
     # An explicit Databricks profile is authoritative; model-service names
     # are opaque Unity Catalog identifiers such as catalog.schema.service.
@@ -560,8 +585,10 @@ def _get_openai_async_client(
 
         try:
             auth, host = _resolve_databricks_auth(profile)
+            base_url = base_url_override or _databricks_openai_base_url(host)
             return AsyncOpenAI(
-                base_url=base_url_override or _databricks_openai_base_url(host),
+                base_url=_gateway_base_url_for_model(base_url, model),
+                default_headers=gateway_request_tag_headers(base_url),
                 api_key=_OPENAI_KEY_PLACEHOLDER,
                 http_client=httpx.AsyncClient(auth=auth),
                 **retry_kwargs,
@@ -591,7 +618,8 @@ def _get_openai_async_client(
 
     if os.environ.get("OPENAI_BASE_URL"):
         return AsyncOpenAI(
-            base_url=os.environ["OPENAI_BASE_URL"],
+            base_url=_gateway_base_url_for_model(os.environ["OPENAI_BASE_URL"], model),
+            default_headers=gateway_request_tag_headers(os.environ["OPENAI_BASE_URL"]),
             api_key=os.environ.get("OPENAI_API_KEY", _OPENAI_KEY_PLACEHOLDER),
             **retry_kwargs,
         )
@@ -600,15 +628,15 @@ def _get_openai_async_client(
     if api_key:
         return AsyncOpenAI(api_key=api_key, **retry_kwargs)
 
-    # Without an explicit profile, only legacy Databricks model names opt in
-    # to ambient Databricks credentials.
+    # Without an explicit profile, only Databricks model names opt in to
+    # ambient Databricks credentials.
     if not profile and not allow_ambient_databricks:
         target = f"for model {model!r}" if model is not None else "and no model is pinned"
         raise ValueError(
             f"No provider credentials were configured {target}. "
             "Set OPENAI_API_KEY (and optionally OPENAI_BASE_URL), configure a "
-            "Databricks profile, or use a 'databricks-' prefixed model name "
-            "for legacy automatic Databricks routing."
+            "Databricks profile, or use a Databricks model name (system.ai.* or "
+            "databricks-*) for automatic Databricks routing."
         )
 
     # No env client: use the explicit profile or legacy ambient Databricks auth.
@@ -624,12 +652,128 @@ def _get_openai_async_client(
             "the package (`pip install 'omnigent[databricks]'`) or set "
             "OPENAI_API_KEY/OPENAI_BASE_URL for non-Databricks OpenAI access."
         ) from exc
+    base_url = base_url_override or _databricks_openai_base_url(host)
     return AsyncOpenAI(
-        base_url=base_url_override or _databricks_openai_base_url(host),
+        base_url=_gateway_base_url_for_model(base_url, model),
+        default_headers=gateway_request_tag_headers(base_url),
         api_key=_OPENAI_KEY_PLACEHOLDER,
         http_client=httpx.AsyncClient(auth=auth),
         **retry_kwargs,
     )
+
+
+# The gateway's codex/openai surfaces only proxy GPT's Responses API; Gemini is
+# served over chat completions on the MLflow surface of the same gateway.
+_GPT_GATEWAY_SUFFIXES = ("/ai-gateway/codex/v1", "/ai-gateway/openai/v1")
+_MLFLOW_GATEWAY_SUFFIX = "/ai-gateway/mlflow/v1"
+
+
+def _is_gemini_model(model: str | None) -> bool:
+    """Return whether *model* names a Gemini model, e.g. ``"system.ai.gemini-3-8-flash"``.
+
+    :param model: Model id, or ``None`` when unpinned.
+    :returns: ``True`` for Gemini ids.
+    """
+    return model is not None and "gemini" in model.lower()
+
+
+def _gateway_base_url_for_model(base_url: str, model: str | None) -> str:
+    """Point a Gemini model at the gateway's MLflow surface.
+
+    :param base_url: Resolved gateway base URL, e.g.
+        ``"https://example.databricks.com/ai-gateway/codex/v1"``.
+    :param model: Model id the client will call.
+    :returns: The MLflow-surface URL for Gemini on a GPT surface, else *base_url*.
+    """
+    if not _is_gemini_model(model):
+        return base_url
+    trimmed = base_url.rstrip("/")
+    for suffix in _GPT_GATEWAY_SUFFIXES:
+        if trimmed.endswith(suffix):
+            return trimmed[: -len(suffix)] + _MLFLOW_GATEWAY_SUFFIX
+    return base_url
+
+
+def _gateway_thought_signature_messages(messages: object) -> object:
+    """Copy the SDK's Google signature field to the gateway's ``thoughtSignature``.
+
+    Gemini 3 rejects a follow-up tool turn unless each function call carries the
+    signature it was issued with. The Agents SDK round-trips it as
+    ``tool_calls[].extra_content.google.thought_signature``; the Databricks
+    gateway only reads ``tool_calls[].thoughtSignature``.
+
+    :param messages: The ``messages`` argument for ``chat.completions.create``.
+    :returns: *messages*, with signed tool calls copied and rewritten.
+    """
+    if not isinstance(messages, list):
+        return messages
+    rewritten: list[object] = []
+    for message in messages:
+        tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
+        if not isinstance(message, dict) or not isinstance(tool_calls, list):
+            rewritten.append(message)
+            continue
+        new_calls: list[object] = []
+        for tool_call in tool_calls:
+            extra = tool_call.get("extra_content") if isinstance(tool_call, dict) else None
+            google = extra.get("google") if isinstance(extra, dict) else None
+            signature = google.get("thought_signature") if isinstance(google, dict) else None
+            if signature and isinstance(tool_call, dict):
+                tool_call = {k: v for k, v in tool_call.items() if k != "extra_content"}
+                tool_call["thoughtSignature"] = signature
+            new_calls.append(tool_call)
+        rewritten.append({**message, "tool_calls": new_calls})
+    return rewritten
+
+
+def _expose_google_thought_signatures(
+    message: object,
+    call_ids: dict[int, str] | None = None,
+    unnamed_ids: dict[int, str] | None = None,
+) -> None:
+    """Adapt gateway Gemini tool calls for the Agents SDK, in place.
+
+    Mirrors the gateway's ``thoughtSignature`` into the SDK's Google field, and
+    replaces a tool-call id that merely repeats the function name: the gateway
+    returns Gemini calls with ``id == name``, and the SDK collapses calls that
+    share an id, so every repeat of a tool would overwrite the previous one.
+
+    :param message: A chunk ``delta`` or completion ``message`` whose
+        ``tool_calls`` may carry the gateway's signature as an extra field.
+    :param call_ids: Replacement ids by tool index for one streamed choice.
+    :param unnamed_ids: Gateway ids by tool index for one streamed choice whose
+        function name has not arrived yet.
+    """
+    for tool_call in getattr(message, "tool_calls", None) or []:
+        function = getattr(tool_call, "function", None)
+        name = getattr(function, "name", None)
+        call_id = getattr(tool_call, "id", None)
+        index = getattr(tool_call, "index", None)
+        if call_ids is not None and index in call_ids:
+            if call_id:
+                object.__setattr__(tool_call, "id", call_ids[index])
+        elif (call_id and call_id == name) or (
+            # A streamed id may precede its name; the SDK adopts the id carried
+            # by the name's delta before it announces the call.
+            not call_id
+            and name
+            and index is not None
+            and unnamed_ids is not None
+            and unnamed_ids.get(index) == name
+        ):
+            replacement = f"call_{uuid.uuid4().hex[:24]}"
+            object.__setattr__(tool_call, "id", replacement)
+            if call_ids is not None and index is not None:
+                call_ids[index] = replacement
+        elif call_id and not name and unnamed_ids is not None and index is not None:
+            unnamed_ids[index] = call_id
+        extras = getattr(tool_call, "model_extra", None) or {}
+        signature = extras.get("thoughtSignature")
+        if signature and not getattr(tool_call, "extra_content", None):
+            # Pydantic's __setattr__ rejects undeclared fields on these models.
+            object.__setattr__(
+                tool_call, "extra_content", {"google": {"thought_signature": signature}}
+            )
 
 
 class _ShellCommandBearerAuth(httpx.Auth):
@@ -908,11 +1052,17 @@ class _ReasoningBlockFilterStream:
         from ``AsyncOpenAI.chat.completions.create(stream=True)``.
     """
 
-    def __init__(self, stream: Any) -> None:  # type: ignore[explicit-any]
+    def __init__(  # type: ignore[explicit-any]
+        self, stream: Any, *, databricks_gateway: bool = False
+    ) -> None:
         """
         :param stream: Underlying async stream of chat completion chunks.
+        :param databricks_gateway: Adapt gateway tool signatures and ids.
         """
         self._stream = stream
+        self._databricks_gateway = databricks_gateway
+        self._tool_call_ids: dict[int, dict[int, str]] = {}
+        self._unnamed_tool_call_ids: dict[int, dict[int, str]] = {}
 
     def __aiter__(self) -> _ReasoningBlockFilterStream:
         return self
@@ -925,6 +1075,12 @@ class _ReasoningBlockFilterStream:
         """
         chunk = await self._stream.__anext__()
         for choice in chunk.choices:
+            if self._databricks_gateway:
+                _expose_google_thought_signatures(
+                    choice.delta,
+                    self._tool_call_ids.setdefault(choice.index, {}),
+                    self._unnamed_tool_call_ids.setdefault(choice.index, {}),
+                )
             if isinstance(getattr(choice.delta, "content", None), list):
                 # Bypass Pydantic's __setattr__ validation — the field type
                 # in ChoiceDelta is ``str | None`` and the list value from
@@ -953,10 +1109,14 @@ class _ReasoningBlockFilterCompletions:
     reaches ``ChatCmplStreamHandler``.
 
     :param completions: The real ``AsyncCompletions`` object.
+    :param databricks_gateway: Adapt gateway tool signatures and ids.
     """
 
-    def __init__(self, completions: Any) -> None:  # type: ignore[explicit-any]
+    def __init__(  # type: ignore[explicit-any]
+        self, completions: Any, *, databricks_gateway: bool = False
+    ) -> None:
         self._completions = completions
+        self._databricks_gateway = databricks_gateway
 
     async def create(self, **kwargs: Any) -> Any:  # type: ignore[explicit-any]
         """
@@ -967,9 +1127,14 @@ class _ReasoningBlockFilterCompletions:
         :returns: A :class:`_ReasoningBlockFilterStream` when ``stream=True``,
             otherwise the raw ``ChatCompletion`` response.
         """
+        if self._databricks_gateway and "messages" in kwargs:
+            kwargs["messages"] = _gateway_thought_signature_messages(kwargs["messages"])
         result = await self._completions.create(**kwargs)
         if kwargs.get("stream") and hasattr(result, "__anext__"):
-            return _ReasoningBlockFilterStream(result)
+            return _ReasoningBlockFilterStream(result, databricks_gateway=self._databricks_gateway)
+        if self._databricks_gateway:
+            for choice in getattr(result, "choices", None) or []:
+                _expose_google_thought_signatures(getattr(choice, "message", None))
         return result
 
     def __getattr__(self, name: str) -> Any:  # type: ignore[explicit-any]
@@ -980,12 +1145,15 @@ class _ReasoningBlockFilterChat:
     """Wraps ``AsyncChat`` to expose a :class:`_ReasoningBlockFilterCompletions`.
 
     :param chat: The real ``AsyncOpenAI.chat`` object.
+    :param databricks_gateway: Adapt gateway tool signatures and ids.
     """
 
-    def __init__(self, chat: Any) -> None:  # type: ignore[explicit-any]
+    def __init__(  # type: ignore[explicit-any]
+        self, chat: Any, *, databricks_gateway: bool = False
+    ) -> None:
         self._chat = chat
         self.completions: _ReasoningBlockFilterCompletions = _ReasoningBlockFilterCompletions(
-            chat.completions
+            chat.completions, databricks_gateway=databricks_gateway
         )
 
     def __getattr__(self, name: str) -> Any:  # type: ignore[explicit-any]
@@ -1008,7 +1176,13 @@ def _wrap_client_for_reasoning_models(client: AsyncOpenAIClient) -> AsyncOpenAIC
     # every ``client.chat.completions.create()`` call the SDK makes.
     # ``object.__setattr__`` bypasses both the OpenAI SDK's own ``__setattr__``
     # and any Pydantic frozen-instance guard on the client class.
-    object.__setattr__(client, "chat", _ReasoningBlockFilterChat(client.chat))
+    object.__setattr__(
+        client,
+        "chat",
+        _ReasoningBlockFilterChat(
+            client.chat, databricks_gateway=_is_databricks_openai_client(client)
+        ),
+    )
     return client
 
 
@@ -1085,6 +1259,148 @@ def _skip_history_transform(resource: object, field: str) -> None:
 
     _create._skips_history_transform = True  # type: ignore[attr-defined]
     object.__setattr__(resource, "create", _create)
+
+
+# Per-request USD cost a LiteLLM-style gateway reports on an HTTP response. On a
+# streamed reply this is at best a pre-stream estimate; the exact amount is the
+# ``usage.cost`` a gateway can annotate on the final response event instead.
+_GATEWAY_COST_HEADER = "x-litellm-response-cost"
+
+# Request paths of model calls, which end in one of the terminal response events.
+_MODEL_CALL_PATHS = ("/responses", "/chat/completions")
+_TERMINAL_RESPONSE_EVENTS = ("response.completed", "response.incomplete", "response.failed")
+
+
+@dataclass
+class _GatewayCharge:
+    """Cost a gateway reported for one HTTP response the turn made.
+
+    :param header_cost: Parsed cost header, or ``None`` when absent or unusable.
+    :param usage_cost: ``usage.cost`` annotated on the response this call streamed,
+        or ``None`` when absent or unusable.
+    :param streams_response: Whether this is a model call, which ends in a
+        terminal response event carrying the usage annotation.
+    :param settled: Whether a terminal response event has been attributed to
+        this call.
+    """
+
+    header_cost: float | None = None
+    usage_cost: float | None = None
+    streams_response: bool = True
+    settled: bool = False
+
+    @property
+    def billed(self) -> float | None:
+        """The call's cost: the annotation (computed after the stream) over the header."""
+        return self.usage_cost if self.usage_cost is not None else self.header_cost
+
+
+# Charges of the HTTP responses in flight. ``run_turn`` sets it only in the
+# context the SDK's run task is created from, so it never outlives the turn.
+_turn_gateway_charges: contextvars.ContextVar[list[_GatewayCharge] | None] = (
+    contextvars.ContextVar("openai_agents_turn_gateway_charges", default=None)
+)
+
+
+def _parse_gateway_cost(value: object) -> float | None:
+    """Coerce a gateway-reported cost to a non-negative finite USD amount.
+
+    :param value: A header string such as ``"0.0123"``, a numeric usage field
+        such as ``0.0123``, or ``None`` when absent.
+    :returns: The cost, or ``None`` when the value is missing or unusable.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            cost = float(value)
+        except ValueError:
+            return None
+    elif isinstance(value, (int, float)):
+        cost = float(value)
+    else:
+        return None
+    if not math.isfinite(cost) or cost < 0:
+        return None
+    return cost
+
+
+def _gateway_usage_cost(response: object) -> float | None:
+    """Read the cost a gateway annotated on a completed response's ``usage``.
+
+    LiteLLM adds ``usage.cost`` when ``include_cost_in_streaming_usage`` is
+    enabled; it is computed after the stream ends, so it is exact.
+
+    :param response: The ``response`` carried by a ``response.completed`` or
+        ``response.incomplete`` event, or ``None`` when the event has none.
+    :returns: The annotated ``usage.cost``, or ``None`` when absent or unusable.
+    """
+    usage = (
+        response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
+    )
+    if usage is None:
+        return None
+    cost = usage.get("cost") if isinstance(usage, dict) else getattr(usage, "cost", None)
+    return _parse_gateway_cost(cost)
+
+
+async def _record_gateway_cost(response: httpx.Response) -> None:
+    """httpx response hook: record each successful response's cost header for the turn."""
+    charges = _turn_gateway_charges.get()
+    if charges is None or not response.is_success:
+        return
+    try:
+        path = response.request.url.path
+    except RuntimeError:  # a response built without a request: bill its header alone
+        path = ""
+    charges.append(
+        _GatewayCharge(
+            header_cost=_parse_gateway_cost(response.headers.get(_GATEWAY_COST_HEADER)),
+            streams_response=bool(path) and path.endswith(_MODEL_CALL_PATHS),
+        )
+    )
+
+
+def _settle_gateway_charge(charges: list[_GatewayCharge], usage_cost: float | None) -> None:
+    """Attribute a terminal response event's usage annotation to the model call it ends.
+
+    Model calls run one at a time, so the event ends the oldest model call still
+    awaiting one. Without the response hook (a client with no httpx client) no
+    charge was recorded, so the annotation is kept on its own.
+    """
+    for charge in charges:
+        if charge.streams_response and not charge.settled:
+            charge.usage_cost = usage_cost
+            charge.settled = True
+            return
+    charges.append(_GatewayCharge(usage_cost=usage_cost, settled=True))
+
+
+def _install_gateway_cost_hook(client: AsyncOpenAIClient) -> None:
+    """Observe the gateway cost header on every HTTP response *client* receives.
+
+    The Agents SDK exposes no response headers, so the hook sits on the
+    ``AsyncOpenAI`` client's underlying httpx client. A client without one
+    (a unit-test stand-in) is left untouched.
+
+    :param client: The ``AsyncOpenAI`` (or compatible) client the SDK will use.
+    """
+    http_client = getattr(client, "_client", None)
+    if not isinstance(http_client, httpx.AsyncClient):
+        # A real openai client without one means the SDK moved the attribute.
+        level = logging.WARNING if type(client).__module__.startswith("openai") else logging.DEBUG
+        logger.log(
+            level,
+            "Gateway cost header hook not installed: %s has no httpx.AsyncClient",
+            type(client).__name__,
+        )
+        return
+    hooks = http_client.event_hooks
+    if _record_gateway_cost not in hooks["response"]:
+        http_client.event_hooks = {
+            **hooks,
+            "response": [*hooks["response"], _record_gateway_cost],
+        }
 
 
 def _count_output_items(new_items: Sequence[object]) -> int:
@@ -1234,6 +1550,7 @@ class OpenAIAgentsSDKExecutor(Executor):
             _skip_history_transform(getattr(raw_client, "responses", None), "input")
             _chat = getattr(raw_client, "chat", None)
             _skip_history_transform(getattr(_chat, "completions", None), "messages")
+        _install_gateway_cost_hook(raw_client)
         # Wrap the chat.completions path to strip list-type delta.content
         # (reasoning blocks emitted by models like Kimi K2).  The SDK's
         # ChatCmplStreamHandler validates delta as str; list input raises
@@ -1260,6 +1577,9 @@ class OpenAIAgentsSDKExecutor(Executor):
         return True
 
     def handles_tools_internally(self) -> bool:
+        return True
+
+    def replays_tool_history(self) -> bool:
         return True
 
     def supports_stepwise_internal_turns(self) -> bool:
@@ -1312,7 +1632,7 @@ class OpenAIAgentsSDKExecutor(Executor):
                     ) -> None:
                         try:
                             await super().run_compaction(args)
-                        except Exception:  # noqa: BLE001
+                        except Exception:
                             logger.debug(
                                 "Compaction call failed (endpoint may not support "
                                 "responses.compact), continuing without compaction",
@@ -1412,7 +1732,11 @@ class OpenAIAgentsSDKExecutor(Executor):
             await self._rewind_sdk_session(state, state.rollback_to_item_count)
             state.rollback_to_item_count = None
 
-        if state.started and len(split_transient_tail(messages).persisted) < state.history_cursor:
+        cursor_view = without_tool_history(messages)
+        if (
+            state.started
+            and len(split_transient_tail(cursor_view).persisted) < state.history_cursor
+        ):
             await self._rewind_sdk_session(state, 0)
             state.started = False
             state.resume_state = None
@@ -1437,9 +1761,10 @@ class OpenAIAgentsSDKExecutor(Executor):
             state.resume_state = None
 
         if not state.started:
+            # A fresh SDK session (fork, restart) has no tool state, so replay the tool history.
             return _normalize_responses_items_for_chat(_convert_messages_to_responses(messages))
 
-        split = split_transient_tail(messages)
+        split = split_transient_tail(without_tool_history(messages))
         delta_persisted = split.persisted[state.history_cursor :]
         delta_messages = list(delta_persisted) + list(split.transient)
         if not delta_messages:
@@ -1490,7 +1815,7 @@ class OpenAIAgentsSDKExecutor(Executor):
                 _tool_name: str = tool_name,
             ) -> ToolResult:
                 if self._tool_executor is None:
-                    return {"error": f"No tool executor for '{_tool_name}'"}
+                    return _tool_output_text({"error": f"No tool executor for '{_tool_name}'"})
 
                 try:
                     args = json.loads(input_json) if input_json else {}
@@ -1500,7 +1825,7 @@ class OpenAIAgentsSDKExecutor(Executor):
                 result = self._tool_executor(_tool_name, args)
                 if hasattr(result, "__await__"):
                     result = await result  # type: ignore[assignment]
-                return result
+                return _tool_output_text(result)
 
             sdk_tools.append(
                 agents_sdk.FunctionTool(
@@ -1624,6 +1949,12 @@ class OpenAIAgentsSDKExecutor(Executor):
         config: ExecutorConfig | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
         cfg = config or ExecutorConfig()
+        # Gateway-reported charges for this turn, including a retried empty attempt
+        # the gateway still billed. The list lives only in ``run_context``, which the
+        # SDK's run task copies, so the response hook sees it and the caller never does.
+        gateway_charges: list[_GatewayCharge] = []
+        run_context = contextvars.copy_context()
+        run_context.run(_turn_gateway_charges.set, gateway_charges)
         # cfg.model (per-request /model override; agent name no longer
         # leaks here) wins over the spec default
         # (HARNESS_OPENAI_AGENTS_MODEL → self._model_override).
@@ -1743,13 +2074,18 @@ class OpenAIAgentsSDKExecutor(Executor):
             # is what makes :meth:`interrupt_session`'s ``task.cancel()``
             # land at the SDK boundary instead of in our queue plumbing.
             event_queue: asyncio.Queue[object] = asyncio.Queue()
+            # A new attempt's terminal events must not settle an earlier attempt's
+            # charges; those keep whatever header cost they carried.
+            for charge in gateway_charges:
+                charge.settled = True
             try:
                 # Reuse the count already fetched above; avoids a second
                 # ``get_items()`` round-trip.
                 state.run_item_count_before = current_item_count
                 result = cast(
                     _RunResult,
-                    agents_sdk.Runner.run_streamed(
+                    run_context.run(
+                        agents_sdk.Runner.run_streamed,
                         agent,
                         input=input_value,
                         session=state.sdk_session,
@@ -1790,6 +2126,11 @@ class OpenAIAgentsSDKExecutor(Executor):
                                 yield ReasoningChunk(
                                     delta=reasoning_delta, event_type="reasoning_text"
                                 )
+                        elif data.type in _TERMINAL_RESPONSE_EVENTS:
+                            _settle_gateway_charge(
+                                gateway_charges,
+                                _gateway_usage_cost(getattr(data, "response", None)),
+                            )
 
                     elif event.type == "run_item_stream_event":
                         item_event = cast(_RunItemEvent, event)
@@ -1860,7 +2201,9 @@ class OpenAIAgentsSDKExecutor(Executor):
                 if stepwise_internal_turns and saw_tool_activity and result is not None:
                     state.started = True
                     state.resume_state = result.to_state()
-                    state.history_cursor = len(split_transient_tail(messages).persisted)
+                    state.history_cursor = len(
+                        split_transient_tail(without_tool_history(messages)).persisted
+                    )
                     yield TurnComplete(continue_turn=True)
                     return
                 logger.error("OpenAIAgentsSDKExecutor: max turns exceeded")
@@ -1979,7 +2322,9 @@ class OpenAIAgentsSDKExecutor(Executor):
 
         if not response_text and final_text:
             yield TextChunk(text=final_text)
-        state.history_cursor = len(split_transient_tail(messages).persisted) + 1
+        state.history_cursor = (
+            len(split_transient_tail(without_tool_history(messages)).persisted) + 1
+        )
         # Aggregate usage across all raw responses for this turn. The SDK
         # accumulates per-request usage on RunResult.raw_responses.
         #
@@ -2030,6 +2375,13 @@ class OpenAIAgentsSDKExecutor(Executor):
                 }
                 if cached_tok:
                     turn_usage["cache_read_input_tokens"] = cached_tok
+                # What the gateway billed; the server prefers it over a catalog estimate,
+                # so a turn with an unpriced model call stays catalog-priced as a whole.
+                model_calls = [charge for charge in gateway_charges if charge.streams_response]
+                if model_calls and all(charge.billed is not None for charge in model_calls):
+                    turn_usage["cost_usd"] = sum(
+                        charge.billed for charge in gateway_charges if charge.billed is not None
+                    )
         _notify_usage_from_dict(model=model, usage=turn_usage)
 
         # Emit CompactionComplete if the SDK compacted this turn.
@@ -2046,7 +2398,7 @@ class OpenAIAgentsSDKExecutor(Executor):
                     _compacted: list[ReplayItem] | None = None
                     try:
                         _compacted = await state.sdk_session.get_items()
-                    except Exception:  # noqa: BLE001
+                    except Exception:
                         logger.warning(
                             "Failed to read compacted session items",
                             exc_info=True,

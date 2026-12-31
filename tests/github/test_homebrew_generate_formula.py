@@ -16,13 +16,16 @@ They fail while the bug is live and pass once the generator stops emitting
 pillow's sdist.
 
 The rendered install method must also retain opt-in mirror setup so release
-regeneration cannot revert source-build fixes.
+regeneration cannot revert source-build fixes, and keep the `head` spec that
+`brew install --HEAD` builds from.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
+import tomllib
 from pathlib import Path
 from textwrap import dedent
 
@@ -231,3 +234,84 @@ def test_build_host_mirror_urls_are_not_baked_into_generated_formula(monkeypatch
     monkeypatch.setenv("HOMEBREW_CARGO_INDEX_URL", "https://cargo.example.com/index/")
 
     assert _generate_formula_with_pillow(monkeypatch) == original
+
+
+def test_generated_formula_declares_head_for_development_builds(monkeypatch) -> None:
+    """`brew install --HEAD` needs a head spec in the published formula."""
+    formula = _generate_formula_with_pillow(monkeypatch)
+
+    head_spec = re.compile(r'^\s*head\s+"https://github\.com/omnigent-ai/omnigent(\.git)?"', re.M)
+
+    assert head_spec.search(formula), "rendered formula declares no head spec"
+
+
+def test_head_build_installs_lockstep_sdks_from_its_checkout(monkeypatch) -> None:
+    """A HEAD build must not pair main's omnigent with the release's pinned SDKs."""
+    formula = _generate_formula_with_pillow(monkeypatch)
+    install = _install_stanza(formula)
+    sdk_paths = dict(re.findall(r'"(omnigent-[\w-]+)" => "(sdks/[\w/-]+)"', install))
+
+    assert set(sdk_paths) == set(gf.LOCKSTEP_PACKAGES) - gf.SELF_EXCLUSIONS
+    repo_root = _SCRIPT_DIR.parents[2]
+    for name, path in sdk_paths.items():
+        project = tomllib.loads((repo_root / path / "pyproject.toml").read_text())["project"]
+        assert project["name"] == name
+    assert (
+        "formula_resources = build.head? ? "
+        "resources.reject { |r| lockstep_sdks.key?(r.name) } : resources"
+    ) in install
+    assert "formula_resources.partition" in install
+    head_sdk_install = (
+        "venv.pip_install lockstep_sdks.values.map { |path| buildpath/path } if build.head?"
+    )
+    assert install.index(head_sdk_install) < install.index("venv.pip_install_and_link buildpath")
+    # setup.py builds the web UI from a checkout that has no prebuilt bundle.
+    assert 'depends_on "node" => :build' in formula
+    assert 'depends_on "pnpm" => :build' in formula
+
+
+def test_cooldown_exemptions_reads_dated_packages_from_uv_toml(tmp_path) -> None:
+    (tmp_path / "uv.toml").write_text(
+        'exclude-newer = "P7D"\n'
+        "exclude-newer-package = "
+        '{ certifi = "2026-10-21T00:00:00Z", Mlflow_Skinny = "2026-09-05T00:00:00Z" }\n'
+    )
+
+    assert gf.cooldown_exemptions(tmp_path) == {
+        "certifi": "2026-10-21T00:00:00Z",
+        "mlflow-skinny": "2026-09-05T00:00:00Z",
+    }
+    assert gf.cooldown_exemptions(tmp_path / "missing") == {}
+
+
+def test_resolve_closure_passes_uv_toml_exemptions_to_uv(monkeypatch) -> None:
+    """A dependency the lockfile exempts (e.g. a fresh security fix) must resolve too."""
+    commands: list[list[str]] = []
+
+    def fake_run(cmd, capture_output, text):
+        commands.append(cmd)
+        Path(cmd[cmd.index("-o") + 1]).write_text("certifi==2026.10.19\n")
+        return gf.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(gf.subprocess, "run", fake_run)
+
+    closure = gf.resolve_closure(
+        "0.19.1",
+        ["aarch64-apple-darwin"],
+        [],
+        gf.DEFAULT_PYTHON_VERSION,
+        gf.DEFAULT_INDEX_URL,
+        "uv",
+        7,
+        exemptions={"certifi": "2026-10-21T00:00:00Z", "omnigent": "2000-01-01T00:00:00Z"},
+    )
+
+    assert closure == {"certifi": "2026.10.19"}
+    (cmd,) = commands
+    cutoffs = dict(
+        cmd[i + 1].split("=", 1) for i, arg in enumerate(cmd) if arg == "--exclude-newer-package"
+    )
+    assert cutoffs["certifi"] == "2026-10-21T00:00:00Z"
+    # The packages being released are always exempt up to now, even if uv.toml dates them earlier.
+    assert set(gf.LOCKSTEP_PACKAGES) <= cutoffs.keys()
+    assert cutoffs["omnigent"] > "2026-01-01"

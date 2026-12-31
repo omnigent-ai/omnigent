@@ -163,25 +163,68 @@ _REDACT_KEY_SUBSTRINGS = (
 
 def _redact_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     """
-    Copy a message payload, redacting secret-looking values.
+    Preview a message payload, redacting secret-looking values.
 
     Drops the W3C propagation keys (they ride in the envelope, not the
     message) and replaces any value whose key looks like a credential
-    with ``"[redacted]"``. Non-secret values pass through unchanged.
+    with ``"[redacted]"``. Non-secret values are bounded before serialization.
 
     :param payload: The decoded frame / message dict.
-    :returns: A shallow copy safe to serialize onto a span.
+    :returns: A bounded copy safe to serialize onto a span.
     """
     redacted: dict[str, Any] = {}
+    budget = [_CONTENT_MAX_LEN]
     for key, value in payload.items():
+        if budget[0] <= 0:
+            redacted["…[truncated]"] = True
+            break
+        key = _payload_preview(key, budget)
         lowered = key.lower()
         if lowered in ("traceparent", "tracestate"):
             continue
         if any(token in lowered for token in _REDACT_KEY_SUBSTRINGS):
             redacted[key] = "[redacted]"
         else:
-            redacted[key] = value
+            redacted[key] = _payload_preview(value, budget, 1)
     return redacted
+
+
+def _payload_preview(value: Any, budget: list[int], depth: int = 0) -> Any:
+    """Bound strings, container traversal and nesting before telemetry serialization."""
+    if budget[0] <= 0:
+        return "…[truncated]"
+    budget[0] -= 1
+    if depth >= 16:
+        return "…[truncated]"
+    if isinstance(value, str):
+        kept = value[: budget[0]]
+        budget[0] -= len(kept)
+        return kept + "…[truncated]" if len(kept) < len(value) else kept
+    if isinstance(value, Mapping):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if budget[0] <= 0:
+                result["…[truncated]"] = True
+                break
+            # Never stringify arbitrary objects just to build a trace preview.
+            if not isinstance(key, str):
+                key = f"<{type(key).__name__}>"
+            kept_key = _payload_preview(key, budget, depth + 1)
+            result[kept_key] = _payload_preview(item, budget, depth + 1)
+        return result
+    if isinstance(value, (list, tuple)):
+        items = []
+        for item in value:
+            if budget[0] <= 0:
+                items.append("…[truncated]")
+                break
+            items.append(_payload_preview(item, budget, depth + 1))
+        return items
+    if value is None or isinstance(value, (bool, float)):
+        return value
+    if isinstance(value, int) and value.bit_length() <= 64:
+        return value
+    return f"<{type(value).__name__}>"
 
 
 def _payload_to_attribute(payload: Mapping[str, Any]) -> str:
@@ -193,9 +236,10 @@ def _payload_to_attribute(payload: Mapping[str, Any]) -> str:
     """
     import json
 
+    # Bound the input first: encoding a large scalar holds the GIL even in a worker.
     redacted = _redact_payload(payload)
     try:
-        text = json.dumps(redacted, default=str)
+        text = json.dumps(redacted)
     except (TypeError, ValueError):
         text = str(redacted)
     if len(text) > _CONTENT_MAX_LEN:
@@ -1114,6 +1158,7 @@ def _init_otel_metrics() -> None:
         from opentelemetry import metrics as otel_metrics
         from opentelemetry.sdk.metrics import MeterProvider
         from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+        from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View
         from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 
         exporter = _create_otlp_metric_exporter()
@@ -1122,6 +1167,33 @@ def _init_otel_metrics() -> None:
         provider = MeterProvider(
             metric_readers=[reader],
             resource=Resource.create({SERVICE_NAME: service_name}),
+            views=[
+                View(
+                    instrument_name="omnigent.server.http.request.duration",
+                    # SDK defaults are millisecond-shaped; this instrument records seconds.
+                    aggregation=ExplicitBucketHistogramAggregation(
+                        boundaries=(
+                            0.005,
+                            0.01,
+                            0.025,
+                            0.05,
+                            0.075,
+                            0.1,
+                            0.2,
+                            0.25,
+                            0.5,
+                            0.75,
+                            1.0,
+                            2.5,
+                            5.0,
+                            7.5,
+                            10.0,
+                            30.0,
+                            60.0,
+                        ),
+                    ),
+                ),
+            ],
         )
         otel_metrics.set_meter_provider(provider)
         _metrics_initialized = True
@@ -1205,7 +1277,8 @@ def _init_otel_logs() -> None:
 
     try:
         from opentelemetry._logs import set_logger_provider
-        from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+        from opentelemetry.instrumentation.logging.handler import LoggingHandler
+        from opentelemetry.sdk._logs import LoggerProvider
         from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
         from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 

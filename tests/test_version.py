@@ -2,17 +2,10 @@
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 
-import tomllib
-
 from omnigent.version import VERSION
-
-
-def test_version_is_a_nonempty_string() -> None:
-    """``VERSION`` is the exported source-of-truth constant."""
-    assert isinstance(VERSION, str)
-    assert VERSION
 
 
 def test_version_is_pep440() -> None:

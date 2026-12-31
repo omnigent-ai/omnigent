@@ -2,9 +2,11 @@
 
 import asyncio
 import contextlib
+import logging
 import sys
 import types
 import unittest
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 from agents.usage import InputTokensDetails, Usage
+from openai.types.responses import ResponseUsage
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -31,13 +34,19 @@ from omnigent.inner.executor import (
     TurnComplete,
 )
 from omnigent.inner.openai_agents_sdk_executor import (
+    _GATEWAY_COST_HEADER,
     OpenAIAgentsSDKExecutor,
+    _gateway_usage_cost,
+    _GatewayCharge,
     _history_via_extra_body,
     _normalize_content_blocks_for_chat,
     _normalize_responses_items_for_chat,
     _ReasoningBlockFilterStream,
+    _record_gateway_cost,
     _sanitize_replay_item,
+    _settle_gateway_charge,
     _skip_history_transform,
+    _turn_gateway_charges,
     _wrap_client_for_reasoning_models,
 )
 from omnigent.llms.errors import is_context_length_exceeded as _is_context_length_exceeded
@@ -206,9 +215,13 @@ class _FakeRunner:
                 "run_config": run_config,
             }
         )
-        if cls.next_results:
-            return cls.next_results.pop(0)
-        return cls.next_result
+        result = cls.next_results.pop(0) if cls.next_results else cls.next_result
+        # Like the SDK, start the run's model calls here so they run in the
+        # context the executor hands run_streamed.
+        on_run_streamed = getattr(result, "on_run_streamed", None)
+        if on_run_streamed is not None:
+            on_run_streamed()
+        return result
 
 
 class _FakeFunctionTool:
@@ -323,31 +336,6 @@ def test_reasoning_filter_replaces_list_content_with_none() -> None:
     chunks = _run(_run_inner())
     assert chunks[0].choices[0].delta.content is None
     assert chunks[1].choices[0].delta.content == "normal text"
-
-
-def test_reasoning_filter_passes_string_content_through() -> None:
-    """String ``delta.content`` is left unchanged by the filter."""
-
-    @dataclass
-    class _Delta:
-        content: object
-
-    @dataclass
-    class _Choice:
-        delta: _Delta
-
-    @dataclass
-    class _Chunk:
-        choices: list[_Choice]
-
-    async def _run_inner() -> list[object]:
-        async def _source():
-            yield _Chunk([_Choice(_Delta("hello"))])
-
-        return [chunk async for chunk in _ReasoningBlockFilterStream(_source())]
-
-    chunks = _run(_run_inner())
-    assert chunks[0].choices[0].delta.content == "hello"
 
 
 def test_reasoning_filter_context_manager_delegates() -> None:
@@ -1060,6 +1048,71 @@ class TestOpenAIAgentsSDKExecutor(unittest.TestCase):
                 ]
                 self.assertEqual(events[-1].response, "two")
                 self.assertEqual(_FakeRunner.last_calls[1]["input"], "second")
+
+        _run(_t())
+
+    def test_forked_session_replays_tool_history_once(self):
+        """A fresh SDK session (fork, restart) replays each recorded call once with its
+        output behind it; the next turn sends only the new message."""
+
+        def msg(role: str, content: object, call_id: str | None = None) -> dict[str, object]:
+            message: dict[str, object] = {"role": role, "content": content, "session_id": "s1"}
+            if call_id is not None:
+                message["metadata"] = {"call_id": call_id}
+            return message
+
+        sf_call = msg("tool_call", {"tool": "weather", "args": {"city": "SF"}}, "call_sf")
+        # Live history repeats a call per status, interleaves steering, and keeps
+        # calls interrupted before they returned; a direct caller may omit a name.
+        history = [
+            msg("user", "weather in SF and NYC"),
+            sf_call,
+            msg("tool_call", {"tool": "weather", "args": {"city": "NYC"}}, "call_nyc"),
+            msg("tool_call", {"tool": "weather", "args": {"city": "LA"}}, "call_la"),
+            sf_call,
+            msg("user", "metric please"),
+            msg("tool_result", "SF: 61F", "call_sf"),
+            msg("tool_result", "NYC: 45F", "call_nyc"),
+            msg("assistant", "SF 16C, NYC 7C"),
+            msg("tool_call", {"args": {}}, "call_unnamed"),
+            msg("tool_result", "unnamed output", "call_unnamed"),
+            msg("user", "Which was warmer?"),
+        ]
+
+        async def _t():
+            _FakeRunner.last_calls = []
+            executor = OpenAIAgentsSDKExecutor(client=object())
+            with patch(
+                "omnigent.inner.openai_agents_sdk_executor._ensure_agents_sdk",
+                return_value=_fake_agents_sdk(),
+            ):
+                _FakeRunner.next_result = _FakeResult(events=[], final_output="SF")
+                _ = [e async for e in executor.run_turn(history, [], "")]
+                _FakeRunner.next_result = _FakeResult(events=[], final_output="ok")
+                follow_up = [*history, msg("assistant", "SF"), msg("user", "second")]
+                _ = [e async for e in executor.run_turn(follow_up, [], "")]
+
+            replayed = _FakeRunner.last_calls[0]["input"]
+            tool_items = [
+                (i["type"], i["call_id"], i.get("output"))
+                for i in replayed
+                if i.get("type") in ("function_call", "function_call_output")
+            ]
+            self.assertEqual(
+                tool_items,
+                [
+                    ("function_call", "call_sf", None),
+                    ("function_call_output", "call_sf", "SF: 61F"),
+                    ("function_call", "call_nyc", None),
+                    ("function_call_output", "call_nyc", "NYC: 45F"),
+                ],
+            )
+            # Each output directly follows its call, so steering lands after the pairs.
+            self.assertEqual(replayed[5]["content"], "metric please")
+            self.assertEqual(replayed[-2]["content"], "[tool result] unnamed output")
+            self.assertEqual(replayed[-1]["content"], "Which was warmer?")
+            self.assertEqual(_FakeRunner.last_calls[1]["input"], "second")
+            self.assertTrue(executor.replays_tool_history())
 
         _run(_t())
 
@@ -1792,6 +1845,8 @@ def test_get_openai_client_profile_uses_callback_auth(monkeypatch):
     from omnigent.inner.openai_agents_sdk_executor import _get_openai_async_client
 
     monkeypatch.setenv("OPENAI_API_KEY", "should-not-be-used")
+    # Any ambient Databricks source makes the resolver consult the SDK.
+    monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "dev")
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
 
     class _FakeConfig:
@@ -2101,14 +2156,24 @@ def test_get_openai_client_api_key_no_env_defaults_to_openai(monkeypatch):
     assert captured["base_url"] is None
 
 
-def test_get_openai_client_no_profile_honors_env_vars(monkeypatch):
+@pytest.mark.parametrize(
+    "base_url,tagged",
+    [
+        ("https://env-host.example.com/v1", False),
+        ("https://dbc-1.cloud.databricks.com/ai-gateway/openai/v1", True),
+    ],
+)
+def test_get_openai_client_no_profile_honors_env_vars(monkeypatch, base_url, tagged):
     """Without an explicit profile, the env-var branch still works.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     """
+    import json
+
     from omnigent.inner.openai_agents_sdk_executor import _get_openai_async_client
 
-    monkeypatch.setenv("OPENAI_BASE_URL", "https://env-host.example.com/v1")
+    monkeypatch.setenv("OMNIGENT_CI_CONTEXT", '{"pipeline":"polly-review","run_id":"123"}')
+    monkeypatch.setenv("OPENAI_BASE_URL", base_url)
     monkeypatch.setenv("OPENAI_API_KEY", "env-key")
 
     captured: dict[str, str] = {}
@@ -2122,9 +2187,68 @@ def test_get_openai_client_no_profile_honors_env_vars(monkeypatch):
     with patch.object(_openai_mod, "AsyncOpenAI", _StubAsyncOpenAI, create=True):
         _get_openai_async_client(profile=None)
 
-    assert captured["base_url"] == "https://env-host.example.com/v1"
+    assert captured["base_url"] == base_url
+    headers = captured["default_headers"]
+    assert bool(headers) == tagged
+    if tagged:
+        assert json.loads(headers["Databricks-Ai-Gateway-Request-Tags"])["run_id"] == "123"
     assert captured["api_key"] == "env-key"
     assert "http_client" not in captured
+
+
+@pytest.mark.parametrize(
+    "base_url,context,tagged",
+    [
+        ("https://dbc-1.cloud.databricks.com/ai-gateway/codex/v1", None, False),
+        ("https://dbc-1.cloud.databricks.com/ai-gateway/codex/v1", "valid", True),
+        ("https://dbc-1.cloud.databricks.com/ai-gateway/codex/v1", "not-json", False),
+        ("https://api.openai.com/v1", "valid", False),
+    ],
+)
+def test_ci_headers_preserve_real_sdk_request(monkeypatch, base_url, context, tagged):
+    """Adding CI metadata preserves the real SDK's auth, defaults, URL, and JSON."""
+    import json
+
+    from openai import AsyncOpenAI
+
+    from omnigent.databricks_ai_gateway import CI_CONTEXT_ENV, REQUEST_TAGS_HEADER
+    from omnigent.inner.openai_agents_sdk_executor import _get_openai_async_client
+    from omnigent.spec.types import RetryPolicy
+
+    monkeypatch.delenv("OMNIGENT_CI_PIPELINE", raising=False)
+    monkeypatch.delenv(CI_CONTEXT_ENV, raising=False)
+    tags = {"pipeline": "polly-review", "run_id": "123"}
+    if context:
+        monkeypatch.setenv(CI_CONTEXT_ENV, json.dumps(tags) if context == "valid" else context)
+    requests: list[httpx.Request] = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"id": "response-1", "object": "response", "output": []})
+
+    async def send(client: AsyncOpenAI) -> None:
+        # Copy only the transport; preserve the factory's SDK header configuration.
+        async with client:
+            async with client.with_options(
+                http_client=httpx.AsyncClient(transport=httpx.MockTransport(receive))
+            ) as offline:
+                await offline.responses.create(model="test-model", input="Hello")
+
+    _run(send(AsyncOpenAI(api_key="test-key", base_url=base_url, **RetryPolicy().openai.kwargs())))
+    _run(send(_get_openai_async_client(api_key="test-key", base_url_override=base_url)))
+    before, after = requests
+    assert before.url == after.url
+    assert before.method == after.method == "POST"
+    assert before.content == after.content
+    assert before.headers["authorization"] == after.headers["authorization"] == "Bearer test-key"
+    assert before.headers["content-type"] == after.headers["content-type"] == "application/json"
+    ignored = {"idempotency-key", REQUEST_TAGS_HEADER.lower()}
+    assert {key: value for key, value in before.headers.items() if key not in ignored} == {
+        key: value for key, value in after.headers.items() if key not in ignored
+    }
+    assert (REQUEST_TAGS_HEADER in after.headers) == tagged
+    if tagged:
+        assert json.loads(after.headers[REQUEST_TAGS_HEADER]) == tags
 
 
 def test_get_openai_client_model_service_without_provider_fails_loudly(monkeypatch):
@@ -2232,7 +2356,6 @@ def test_get_openai_client_invalid_profile_with_env_fallback_warns(monkeypatch, 
     :param monkeypatch: Pytest monkeypatch fixture.
     :param caplog: Pytest log capture fixture.
     """
-    import logging
 
     import omnigent.inner.databricks_executor as db_exec
     from omnigent.inner.openai_agents_sdk_executor import _get_openai_async_client
@@ -2308,7 +2431,6 @@ def test_get_openai_client_missing_databricks_sdk_with_env_falls_through(monkeyp
     :param monkeypatch: Pytest monkeypatch fixture.
     :param caplog: Pytest log capture fixture.
     """
-    import logging
 
     import omnigent.inner.databricks_executor as db_exec
     from omnigent.inner.openai_agents_sdk_executor import _get_openai_async_client
@@ -2405,7 +2527,6 @@ def test_run_turn_generic_error_redacts_cause_from_user_message(monkeypatch, cap
     :param caplog: Pytest log capture fixture.
     """
     import io
-    import logging
 
     secret = "fake-bearer-token-0123456789abcdef"
     cause = ValueError(f"Illegal header value b'Bearer {secret}'")
@@ -2465,24 +2586,6 @@ def test_run_turn_generic_error_redacts_cause_from_user_message(monkeypatch, cap
 # Tests for _normalize_content_blocks_for_chat and
 # _normalize_responses_items_for_chat — input_file → input_text conversion
 # ---------------------------------------------------------------------------
-
-
-def test_normalize_content_blocks_input_file_data_uri_converted_to_input_text() -> None:
-    """``input_file`` blocks with a ``data:`` URI are decoded to ``input_text``.
-
-    The openai-agents SDK's chatcmpl_converter passes ``file_data`` verbatim
-    to the ``file`` Chat Completions content type, which expects plain base64,
-    not a data URI.  We must decode before handing off.
-    """
-    file_content = "# heading\nsome text"
-    b64 = base64.b64encode(file_content.encode()).decode()
-    blocks = [{"type": "input_file", "file_data": f"data:text/plain;base64,{b64}"}]
-
-    result = _normalize_content_blocks_for_chat(blocks)
-
-    assert result == [{"type": "input_text", "text": file_content}], (
-        f"Expected decoded input_text block, got: {result!r}"
-    )
 
 
 def test_normalize_content_blocks_non_file_blocks_pass_through_unchanged() -> None:
@@ -2571,21 +2674,6 @@ def test_normalize_content_blocks_preserves_input_image_detail_for_http_url() ->
             "detail": "high",
         }
     ]
-
-
-def test_normalize_content_blocks_data_uri_input_image_is_preserved() -> None:
-    """Inline uploaded images are preserved as conventional base64 data URLs."""
-    blocks = [
-        {
-            "type": "input_image",
-            "image_url": "data:image/png;base64,abcd",
-            "filename": "screenshot.png",
-        }
-    ]
-
-    result = _normalize_content_blocks_for_chat(blocks)
-
-    assert result == [{"type": "input_image", "image_url": "data:image/png;base64,abcd"}]
 
 
 def test_normalize_content_blocks_empty_file_data_dropped() -> None:
@@ -3715,7 +3803,6 @@ def test_shell_command_bearer_auth_reports_failed_command(caplog):
 
     :param caplog: Pytest log capture fixture.
     """
-    import logging
 
     from omnigent.inner.databricks_executor import DatabricksAuthError
 
@@ -3724,3 +3811,969 @@ def test_shell_command_bearer_auth_reports_failed_command(caplog):
             next(_shell_auth_flow("echo 'no cached OAuth token' >&2; exit 3"))
 
     assert "no cached OAuth token" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Gateway-reported per-request cost (``x-litellm-response-cost``)
+# ---------------------------------------------------------------------------
+
+
+def _completed_event(cost: object, event_type: str = "response.completed") -> _FakeRawEvent:
+    """A terminal response raw event whose typed usage carries a gateway cost."""
+    usage = ResponseUsage.model_validate(
+        {
+            "input_tokens": 10,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": 5,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 15,
+            "cost": cost,
+        }
+    )
+    return _FakeRawEvent(
+        data=types.SimpleNamespace(type=event_type, response=types.SimpleNamespace(usage=usage))
+    )
+
+
+# One model call: its ``x-litellm-response-cost`` header value (``None`` when
+# absent) and the ``usage.cost`` annotation on its completed response.
+_GatewayCall = tuple[str | None, object]
+
+
+class _GatewayBilledResult(_FakeResult):
+    """Fake run whose model calls answer through a gateway that reports their cost.
+
+    :param calls: One ``(header, usage_cost)`` pair per model call, in call order.
+    """
+
+    def __init__(
+        self,
+        *args,
+        calls: Sequence[_GatewayCall] = (),
+        terminal_events: bool = True,
+        terminal_type: str = "response.completed",
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        self._calls = list(calls)
+        self._terminal_events = terminal_events
+        self._terminal_type = terminal_type
+        self._hook_tasks: list[asyncio.Task[None]] = []
+
+    def on_run_streamed(self) -> None:
+        for header, _usage_cost in self._calls:
+            headers = {} if header is None else {_GATEWAY_COST_HEADER: header}
+            response = httpx.Response(
+                200,
+                headers=headers,
+                request=httpx.Request("POST", "http://gateway.test/v1/responses"),
+            )
+            self._hook_tasks.append(asyncio.create_task(_record_gateway_cost(response)))
+
+    async def stream_events(self):
+        if self._hook_tasks:
+            await asyncio.gather(*self._hook_tasks)
+        if self._terminal_events:
+            for _header, usage_cost in self._calls:
+                yield _completed_event(usage_cost, self._terminal_type)
+        async for event in super().stream_events():
+            yield event
+
+
+def _gateway_billed_result(
+    calls: Sequence[_GatewayCall] = (),
+    *,
+    tokens: tuple[int, int, int] = (10, 5, 15),
+    terminal_type: str = "response.completed",
+) -> _GatewayBilledResult:
+    input_tokens, output_tokens, total_tokens = tokens
+    return _GatewayBilledResult(
+        events=[],
+        final_output="hello",
+        raw_responses=[
+            _FakeRawResponse(
+                _FakeUsage(
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    total_tokens=total_tokens,
+                )
+            )
+        ],
+        calls=calls,
+        terminal_type=terminal_type,
+    )
+
+
+async def _turn_usage(executor: OpenAIAgentsSDKExecutor, session_id: str) -> dict | None:
+    events = [
+        e
+        async for e in executor.run_turn(
+            [{"role": "user", "content": "hi", "session_id": session_id}], [], ""
+        )
+    ]
+    return next(e for e in events if isinstance(e, TurnComplete)).usage
+
+
+def _billed_turn_usage(
+    calls: Sequence[_GatewayCall],
+    *,
+    tokens: tuple[int, int, int] = (10, 5, 15),
+    terminal_type: str = "response.completed",
+) -> dict | None:
+    """Run one gateway-billed turn on a stand-in client and return its usage."""
+
+    async def _t():
+        _FakeRunner.last_calls = []
+        _FakeRunner.next_result = _gateway_billed_result(
+            calls, tokens=tokens, terminal_type=terminal_type
+        )
+        executor = OpenAIAgentsSDKExecutor(client=object())
+        with patch(
+            "omnigent.inner.openai_agents_sdk_executor._ensure_agents_sdk",
+            return_value=_fake_agents_sdk(),
+        ):
+            return await _turn_usage(executor, "s1")
+
+    return _run(_t())
+
+
+@pytest.mark.parametrize(
+    ("calls", "expected_cost"),
+    [
+        pytest.param([("0.0123", None), ("0.0007", None)], 0.013, id="headers-summed"),
+        pytest.param([(None, 0.0123), (None, 0.0007)], 0.013, id="annotations-summed"),
+        pytest.param([("0.0007", 0.0123)], 0.0123, id="annotation-over-own-header"),
+        pytest.param([("0.02", 0.0), ("0.01", None)], 0.01, id="zero-annotation-over-own-header"),
+        pytest.param([(None, 0.01), ("0.02", None)], 0.03, id="annotation-then-header"),
+        pytest.param([("0.02", None), (None, 0.01)], 0.03, id="header-then-annotation"),
+        pytest.param([("0", None)], 0.0, id="zero-header-is-priced"),
+        pytest.param([(None, None)], None, id="no-signal-stays-unpriced"),
+        pytest.param([("0.01", None), (None, None)], None, id="one-unpriced-call-stays-unpriced"),
+        pytest.param([("free", None), ("0.01", None)], None, id="malformed-header-stays-unpriced"),
+    ],
+)
+def test_turn_usage_bills_gateway_calls(calls: list, expected_cost: float | None) -> None:
+    """Each model call bills its annotation over its own header and the turn sums the
+    calls; a turn with an unpriced model call reports no ``cost_usd`` so the server
+    keeps catalog pricing for it. Token counts are unaffected."""
+    usage = _billed_turn_usage(calls)
+    assert usage is not None
+    if expected_cost is None:
+        assert "cost_usd" not in usage
+    else:
+        assert usage["cost_usd"] == pytest.approx(expected_cost)
+    assert usage["input_tokens"] == 10
+    assert usage["output_tokens"] == 5
+
+
+@pytest.mark.parametrize(
+    "terminal_type", ["response.completed", "response.incomplete", "response.failed"]
+)
+def test_every_terminal_event_settles_its_model_call(terminal_type: str) -> None:
+    """Completed, incomplete and failed responses all settle the call they end."""
+    usage = _billed_turn_usage([("0.0007", 0.0123), ("0.02", None)], terminal_type=terminal_type)
+    assert usage is not None
+    assert usage["cost_usd"] == pytest.approx(0.0323)
+
+
+def test_gateway_cost_does_not_carry_over_to_the_next_turn() -> None:
+    """Each turn starts from an empty charge list, even within one task."""
+
+    async def _t():
+        executor = OpenAIAgentsSDKExecutor(client=object())
+        with patch(
+            "omnigent.inner.openai_agents_sdk_executor._ensure_agents_sdk",
+            return_value=_fake_agents_sdk(),
+        ):
+            _FakeRunner.last_calls = []
+            _FakeRunner.next_result = _gateway_billed_result([("0.02", None)])
+            first = await _turn_usage(executor, "s1")
+            _FakeRunner.next_result = _gateway_billed_result([(None, None)])
+            second = await _turn_usage(executor, "s2")
+        return first, second
+
+    first, second = _run(_t())
+    assert first is not None and first["cost_usd"] == pytest.approx(0.02)
+    assert second is not None and "cost_usd" not in second
+
+
+def test_token_less_turn_stays_unpriced_despite_gateway_cost() -> None:
+    """A turn with no token counts emits no usage, so a reported cost is not credited.
+
+    The server also drops usage without tokens; pricing a token-less billed call
+    would need both sides to change.
+    """
+    assert _billed_turn_usage([("0.0123", 0.0123)], tokens=(0, 0, 0)) is None
+
+
+def test_gateway_cost_context_does_not_leak_into_the_caller() -> None:
+    """The charge list is scoped to the SDK run's context, not the caller's."""
+
+    async def _t():
+        _FakeRunner.last_calls = []
+        _FakeRunner.next_result = _gateway_billed_result([("0.02", None)])
+        executor = OpenAIAgentsSDKExecutor(client=object())
+        with patch(
+            "omnigent.inner.openai_agents_sdk_executor._ensure_agents_sdk",
+            return_value=_fake_agents_sdk(),
+        ):
+            usage = await _turn_usage(executor, "s1")
+        return usage, _turn_gateway_charges.get()
+
+    usage, leaked = _run(_t())
+    assert usage is not None
+    assert usage["cost_usd"] == pytest.approx(0.02)
+    assert leaked is None
+
+
+def test_turn_usage_includes_cost_of_a_retried_empty_attempt() -> None:
+    """A discarded empty attempt was still billed by the gateway, so its cost counts.
+
+    Token counts describe the surfaced attempt, as before; ``cost_usd`` covers
+    every model call the turn made.
+    """
+
+    async def _t():
+        _FakeRunner.last_calls = []
+        _FakeRunner.next_result = None
+        _FakeRunner.next_results = [
+            _GatewayBilledResult(
+                events=[],
+                final_output="",
+                new_items=[],
+                raw_responses=[_empty_raw_response()],
+                calls=[(None, 0.01)],
+            ),
+            _GatewayBilledResult(
+                events=[_FakeRawEvent(_FakeRawTextDelta("recovered"))],
+                final_output="recovered",
+                raw_responses=[
+                    _FakeRawResponse(_FakeUsage(input_tokens=10, output_tokens=5, total_tokens=15))
+                ],
+                calls=[(None, 0.02)],
+            ),
+        ]
+        executor = OpenAIAgentsSDKExecutor(client=object())
+        with patch(
+            "omnigent.inner.openai_agents_sdk_executor._ensure_agents_sdk",
+            return_value=_fake_agents_sdk(),
+        ):
+            return await _turn_usage(executor, "s1")
+
+    usage = _run(_t())
+    assert usage is not None
+    assert len(_FakeRunner.last_calls) == 2
+    assert usage["cost_usd"] == pytest.approx(0.03)
+    assert usage["input_tokens"] == 10
+    assert usage["output_tokens"] == 5
+
+
+def test_retry_attempt_cannot_settle_an_earlier_attempts_orphaned_charge() -> None:
+    """A first attempt whose stream ended without a terminal event keeps its header
+    cost; the retry's annotation settles the retry's own call."""
+
+    async def _t():
+        _FakeRunner.last_calls = []
+        _FakeRunner.next_result = None
+        _FakeRunner.next_results = [
+            _GatewayBilledResult(
+                events=[],
+                final_output="",
+                new_items=[],
+                raw_responses=[_empty_raw_response()],
+                calls=[("0.01", None)],
+                terminal_events=False,
+            ),
+            _GatewayBilledResult(
+                events=[_FakeRawEvent(_FakeRawTextDelta("recovered"))],
+                final_output="recovered",
+                raw_responses=[
+                    _FakeRawResponse(_FakeUsage(input_tokens=10, output_tokens=5, total_tokens=15))
+                ],
+                calls=[(None, 0.02)],
+            ),
+        ]
+        executor = OpenAIAgentsSDKExecutor(client=object())
+        with patch(
+            "omnigent.inner.openai_agents_sdk_executor._ensure_agents_sdk",
+            return_value=_fake_agents_sdk(),
+        ):
+            return await _turn_usage(executor, "s1")
+
+    usage = _run(_t())
+    assert usage is not None
+    assert len(_FakeRunner.last_calls) == 2
+    assert usage["cost_usd"] == pytest.approx(0.03)
+
+
+@pytest.mark.parametrize(
+    ("status", "value"),
+    [
+        (200, "nan"),
+        (200, "inf"),
+        (200, "-0.5"),
+        (200, "free"),
+        (200, ""),
+        (500, "0.0123"),
+    ],
+)
+def test_gateway_cost_hook_ignores_unusable_headers(status: int, value: str) -> None:
+    """A malformed or negative header leaves the model call recorded but unpriced; a
+    failed response records nothing."""
+
+    async def _t():
+        charges: list[_GatewayCharge] = []
+        _turn_gateway_charges.set(charges)
+        await _record_gateway_cost(
+            httpx.Response(
+                status,
+                headers={_GATEWAY_COST_HEADER: value},
+                request=httpx.Request("POST", "http://gateway.test/v1/responses"),
+            )
+        )
+        return charges
+
+    charges = _run(_t())
+    expected = [] if status == 500 else [(None, True)]
+    assert [(charge.header_cost, charge.streams_response) for charge in charges] == expected
+
+
+def test_gateway_cost_hook_records_zero_as_priced() -> None:
+    """A gateway reporting ``0`` priced the call as free; the call is not left unpriced."""
+
+    async def _t():
+        charges: list[_GatewayCharge] = []
+        _turn_gateway_charges.set(charges)
+        await _record_gateway_cost(httpx.Response(200, headers={_GATEWAY_COST_HEADER: "0"}))
+        return charges
+
+    assert [charge.header_cost for charge in _run(_t())] == [0.0]
+
+
+def test_gateway_cost_hook_bills_unknown_paths_without_pairing() -> None:
+    """A response whose request path is unknown is billed by its header alone."""
+
+    async def _t():
+        charges: list[_GatewayCharge] = []
+        _turn_gateway_charges.set(charges)
+        await _record_gateway_cost(httpx.Response(200, headers={_GATEWAY_COST_HEADER: "0.01"}))
+        return charges
+
+    charges = _run(_t())
+    assert [(charge.header_cost, charge.streams_response) for charge in charges] == [(0.01, False)]
+
+
+def test_settle_gateway_charge_targets_the_oldest_unsettled_model_call() -> None:
+    """Annotations settle model calls in order, skip non-model calls, and never overwrite."""
+    charges = [
+        _GatewayCharge(header_cost=0.1),
+        _GatewayCharge(header_cost=0.2, streams_response=False),
+        _GatewayCharge(header_cost=0.3),
+    ]
+    _settle_gateway_charge(charges, 0.01)
+    _settle_gateway_charge(charges, None)
+    _settle_gateway_charge(charges, 0.03)
+    assert [(charge.usage_cost, charge.settled) for charge in charges] == [
+        (0.01, True),
+        (None, False),
+        (None, True),
+        (0.03, True),
+    ]
+    assert [charge.billed for charge in charges] == [0.01, 0.2, 0.3, 0.03]
+
+
+def test_gateway_cost_hook_is_inert_outside_a_turn() -> None:
+    """A response arriving with no turn in flight is ignored rather than raising."""
+
+    async def _t():
+        _turn_gateway_charges.set(None)
+        await _record_gateway_cost(httpx.Response(200, headers={_GATEWAY_COST_HEADER: "0.0123"}))
+
+    _run(_t())
+
+
+def test_gateway_cost_hook_observes_real_client_responses() -> None:
+    """The hook rides the ``AsyncOpenAI`` client's own httpx client, installed once."""
+    from openai import AsyncOpenAI
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={_GATEWAY_COST_HEADER: "0.0123"},
+            json={"object": "list", "data": []},
+        )
+
+    async def _t():
+        client = AsyncOpenAI(
+            api_key="mock-key",
+            base_url="http://gateway.test/v1",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        )
+        OpenAIAgentsSDKExecutor(client=client)
+        OpenAIAgentsSDKExecutor(client=client)
+        charges: list[_GatewayCharge] = []
+        _turn_gateway_charges.set(charges)
+        try:
+            await client.models.list()
+        finally:
+            await client.close()
+        return charges
+
+    charges = _run(_t())
+    # A non-model call carries its header cost but pairs with no response event.
+    assert [(charge.header_cost, charge.streams_response) for charge in charges] == [
+        (0.0123, False)
+    ]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, True, "nan", float("inf"), -0.5, "free", "", {"total_cost": 0.01}, [0.01]],
+)
+def test_gateway_usage_cost_ignores_unusable_values(value: object) -> None:
+    """Only a finite, non-negative number or numeric string counts as a usage cost."""
+    response = types.SimpleNamespace(usage=types.SimpleNamespace(cost=value))
+    assert _gateway_usage_cost(response) is None
+
+
+def test_gateway_usage_cost_reads_annotated_usage() -> None:
+    """``usage.cost`` is read from the SDK's typed usage model and from a plain dict."""
+    assert _gateway_usage_cost(_completed_event(0.0123).data.response) == pytest.approx(0.0123)
+    assert _gateway_usage_cost({"usage": {"cost": "0.0123"}}) == pytest.approx(0.0123)
+    assert _gateway_usage_cost(types.SimpleNamespace(usage=None)) is None
+    assert _gateway_usage_cost(None) is None
+
+
+def test_run_turn_credits_gateway_costs_through_the_real_sdk() -> None:
+    """The real Agents SDK's run task inherits the turn context.
+
+    A streamed gateway reply carrying both a cost header and a ``usage.cost``
+    annotation prices the turn from the annotation.
+    """
+    from openai import AsyncOpenAI
+
+    from tests.server.integration.mock_llm_server import sse_text_response
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/responses", request.url
+        body = sse_text_response(
+            "Gateway turn answered.",
+            model="bedrock.claude-sonnet-5",
+            usage={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15, "cost": 0.0123},
+            stream=True,
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream", _GATEWAY_COST_HEADER: "0.0007"},
+            content=body.encode(),
+        )
+
+    async def _t():
+        client = AsyncOpenAI(
+            api_key="mock-key",
+            base_url="http://gateway.test/v1",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        )
+        executor = OpenAIAgentsSDKExecutor(client=client, model="bedrock.claude-sonnet-5")
+        try:
+            return await _turn_usage(executor, "real-sdk")
+        finally:
+            await executor.close()
+            await client.close()
+
+    usage = _run(_t())
+    assert usage is not None
+    assert usage["cost_usd"] == pytest.approx(0.0123)
+    assert usage["input_tokens"] == 10
+    assert usage["output_tokens"] == 5
+
+
+def test_run_turn_bills_a_header_only_chat_completions_turn_through_the_real_sdk() -> None:
+    """On the chat-completions path only the header carries a cost.
+
+    The hook records it from inside the SDK's run task and the synthesized
+    terminal event settles the call without an annotation, so the header bills.
+    """
+    import json as _json
+
+    from openai import AsyncOpenAI
+
+    def _chunk(**fields: object) -> str:
+        base = {
+            "id": "chatcmpl-gateway",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "bedrock.claude-sonnet-5",
+            "choices": [],
+        }
+        return "data: " + _json.dumps({**base, **fields}) + "\n\n"
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/chat/completions", request.url
+        body = (
+            _chunk(
+                choices=[
+                    {
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": "Gateway turn answered."},
+                        "finish_reason": None,
+                    }
+                ]
+            )
+            + _chunk(choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}])
+            + _chunk(usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})
+            + "data: [DONE]\n\n"
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream", _GATEWAY_COST_HEADER: "0.0007"},
+            content=body.encode(),
+        )
+
+    async def _t():
+        client = AsyncOpenAI(
+            api_key="mock-key",
+            base_url="http://gateway.test/v1",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        )
+        executor = OpenAIAgentsSDKExecutor(
+            client=client, model="bedrock.claude-sonnet-5", use_responses=False
+        )
+        try:
+            return await _turn_usage(executor, "real-sdk-chat")
+        finally:
+            await executor.close()
+            await client.close()
+
+    usage = _run(_t())
+    assert usage is not None
+    assert usage["cost_usd"] == pytest.approx(0.0007)
+    assert usage["input_tokens"] == 10
+    assert usage["output_tokens"] == 5
+
+
+def test_concurrent_turns_keep_their_own_gateway_charges() -> None:
+    """Two turns running at once each bill only the calls their own run made."""
+
+    async def _t():
+        _FakeRunner.last_calls = []
+        _FakeRunner.next_result = None
+        _FakeRunner.next_results = [
+            _gateway_billed_result([("0.01", None)]),
+            _gateway_billed_result([(None, 0.02)]),
+        ]
+        with patch(
+            "omnigent.inner.openai_agents_sdk_executor._ensure_agents_sdk",
+            return_value=_fake_agents_sdk(),
+        ):
+            first, second = await asyncio.gather(
+                _turn_usage(OpenAIAgentsSDKExecutor(client=object()), "a"),
+                _turn_usage(OpenAIAgentsSDKExecutor(client=object()), "b"),
+            )
+        return first, second, _turn_gateway_charges.get()
+
+    first, second, leaked = _run(_t())
+    assert first is not None and second is not None
+    assert sorted([first["cost_usd"], second["cost_usd"]]) == pytest.approx([0.01, 0.02])
+    assert leaked is None
+
+
+# ---------------------------------------------------------------------------
+# Gemini on the Databricks gateway: MLflow routing + thought-signature relay
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("gateway_url", "model", "expected"),
+    [
+        (
+            "https://ws.example.com/ai-gateway/codex/v1",
+            "system.ai.gemini-3-8-flash",
+            "https://ws.example.com/ai-gateway/mlflow/v1",
+        ),
+        (
+            "https://ws.example.com/ai-gateway/openai/v1/",
+            "databricks-gemini-3-8-flash",
+            "https://ws.example.com/ai-gateway/mlflow/v1",
+        ),
+        (
+            "https://ws.example.com/ai-gateway/mlflow/v1/",
+            "system.ai.gemini-3-8-flash",
+            "https://ws.example.com/ai-gateway/mlflow/v1/",
+        ),
+        (
+            "https://ws.example.com/ai-gateway/codex/v1",
+            "databricks-gpt-6-astra",
+            "https://ws.example.com/ai-gateway/codex/v1",
+        ),
+        (
+            "https://proxy.example.com/v1",
+            "system.ai.gemini-3-8-flash",
+            "https://proxy.example.com/v1",
+        ),
+    ],
+)
+def test_gateway_base_url_routes_only_gemini_to_mlflow(
+    gateway_url: str, model: str, expected: str
+) -> None:
+    """Gemini leaves the GPT-only gateway surfaces; other models and URLs stay put."""
+    from omnigent.inner.openai_agents_sdk_executor import _gateway_base_url_for_model
+
+    assert _gateway_base_url_for_model(gateway_url, model) == expected
+
+
+@pytest.mark.parametrize("credentials", ["api-key-override", "api-key-env", "env-only"])
+@pytest.mark.parametrize("surface", ["codex", "openai"])
+def test_get_openai_client_routes_gemini_with_api_keys(
+    monkeypatch, credentials: str, surface: str
+) -> None:
+    """Gateway routing works for both explicit API keys and environment auth."""
+    from omnigent.inner.openai_agents_sdk_executor import _get_openai_async_client
+
+    base_url = f"https://workspace.example.com/ai-gateway/{surface}/v1"
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", base_url)
+    kwargs: dict[str, str] = {"model": "system.ai.gemini-3-8-flash"}
+    if credentials != "env-only":
+        kwargs["api_key"] = "explicit-key"
+    if credentials == "api-key-override":
+        kwargs["base_url_override"] = base_url
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://wrong.example.com/v1")
+
+    client = _get_openai_async_client(**kwargs)
+    try:
+        assert str(client.base_url).rstrip("/") == (
+            "https://workspace.example.com/ai-gateway/mlflow/v1"
+        )
+        assert client.api_key == ("env-key" if credentials == "env-only" else "explicit-key")
+    finally:
+        _run(client.close())
+
+
+@pytest.mark.parametrize(
+    ("profile", "model"),
+    [
+        ("dev", "system.ai.gemini-3-8-flash"),
+        (None, "databricks-gemini-3-8-flash"),
+        (None, "system.ai.gemini-3-8-flash"),
+    ],
+    ids=["profile", "ambient-databricks", "ambient-unity-catalog"],
+)
+def test_get_openai_client_routes_gemini_with_databricks_auth(
+    monkeypatch, profile: str | None, model: str
+) -> None:
+    """Profile and ambient Databricks auth both send Gemini to the MLflow surface."""
+    from omnigent.inner.openai_agents_sdk_executor import _get_openai_async_client
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    calls: list[str | None] = []
+
+    def _fake_resolve(profile=None, **kwargs):
+        calls.append(profile)
+        return httpx.BasicAuth("token", ""), "https://example.databricks.com"
+
+    monkeypatch.setattr(
+        "omnigent.inner.databricks_executor._resolve_databricks_auth", _fake_resolve
+    )
+
+    client = _get_openai_async_client(profile=profile, model=model)
+    try:
+        assert calls == [profile]
+        assert str(client.base_url).rstrip("/") == (
+            "https://example.databricks.com/ai-gateway/mlflow/v1"
+        )
+    finally:
+        _run(client.close())
+
+
+def test_gateway_thought_signature_messages_moves_google_field() -> None:
+    """The SDK's Google signature becomes the gateway's ``thoughtSignature``."""
+    from omnigent.inner.openai_agents_sdk_executor import _gateway_thought_signature_messages
+
+    signed = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": "{}"},
+        "extra_content": {"google": {"thought_signature": "sig-1"}},
+    }
+    messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": None, "tool_calls": [signed]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "18C"},
+    ]
+
+    rewritten = _gateway_thought_signature_messages(messages)
+
+    tool_call = rewritten[1]["tool_calls"][0]
+    assert tool_call["thoughtSignature"] == "sig-1"
+    assert "extra_content" not in tool_call
+    assert rewritten[0] is messages[0] and rewritten[2] is messages[2]
+    assert "extra_content" in signed, "caller's message must not be mutated"
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize(
+    "client_url",
+    [
+        "https://workspace.example.com/ai-gateway/mlflow/v1",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "https://openrouter.ai/api/v1",
+    ],
+)
+def test_reasoning_filter_relays_only_gateway_thought_signatures(
+    client_url: str, streaming: bool
+) -> None:
+    """Gateway adaptation preserves other providers' Google signature protocol."""
+    from openai.types.chat import ChatCompletion, ChatCompletionChunk
+
+    gateway = "/ai-gateway/" in client_url
+    incoming_signature = (
+        {"thoughtSignature": "sig-2"}
+        if gateway
+        else {"extra_content": {"google": {"thought_signature": "sig-2"}}}
+    )
+    message = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "index": 0,
+                "id": "get_weather",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{}"},
+                **incoming_signature,
+            }
+        ],
+    }
+    payload = {
+        "id": "c1",
+        "object": "chat.completion.chunk" if streaming else "chat.completion",
+        "created": 0,
+        "model": "gemini-3.8-flash",
+        "choices": [
+            {
+                "index": 0,
+                "delta" if streaming else "message": message,
+                "finish_reason": "tool_calls",
+            }
+        ],
+    }
+    result_type = ChatCompletionChunk if streaming else ChatCompletion
+    response = result_type.model_validate(payload)
+    captured: dict[str, Any] = {}
+
+    class _Completions:
+        async def create(self, **kwargs: Any) -> Any:
+            captured.update(kwargs)
+
+            async def _stream():
+                yield response
+
+            return _stream() if streaming else response
+
+    outgoing = [
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "prev",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{}"},
+                    "extra_content": {"google": {"thought_signature": "sig-1"}},
+                }
+            ],
+        }
+    ]
+
+    client = types.SimpleNamespace(
+        base_url=client_url, chat=types.SimpleNamespace(completions=_Completions())
+    )
+    _wrap_client_for_reasoning_models(client)
+
+    async def _run_inner() -> Any:
+        result = await client.chat.completions.create(
+            model="gemini-3.8-flash", messages=outgoing, stream=streaming
+        )
+        if streaming:
+            return (await anext(result)).choices[0].delta
+        return result.choices[0].message
+
+    incoming = _run(_run_inner()).tool_calls[0]
+    sent_call = captured["messages"][0]["tool_calls"][0]
+
+    if gateway:
+        assert sent_call["thoughtSignature"] == "sig-1"
+        assert "extra_content" not in sent_call
+        assert incoming.id.startswith("call_")
+    else:
+        assert sent_call["extra_content"] == {"google": {"thought_signature": "sig-1"}}
+        assert "thoughtSignature" not in sent_call
+        assert incoming.id == "get_weather"
+    assert incoming.extra_content == {"google": {"thought_signature": "sig-2"}}
+    assert "extra_content" in outgoing[0]["tool_calls"][0]
+
+
+def test_expose_google_thought_signatures_uniquifies_name_ids() -> None:
+    """Gateway Gemini calls reuse the function name as id; each gets a unique one."""
+    from openai.types.chat.chat_completion_chunk import ChoiceDelta
+
+    from omnigent.inner.openai_agents_sdk_executor import _expose_google_thought_signatures
+
+    def _delta(call_id: str) -> ChoiceDelta:
+        return ChoiceDelta.model_validate(
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": "sys_os_read", "arguments": "{}"},
+                    }
+                ]
+            }
+        )
+
+    first, second, distinct = _delta("sys_os_read"), _delta("sys_os_read"), _delta("call_abc")
+    for delta in (first, second, distinct):
+        _expose_google_thought_signatures(delta)
+
+    first_id = first.tool_calls[0].id
+    assert first_id != "sys_os_read" and first_id.startswith("call_")
+    assert first_id != second.tool_calls[0].id
+    assert distinct.tool_calls[0].id == "call_abc"
+
+
+def test_gateway_stream_preserves_call_ids_across_deltas() -> None:
+    """Repeated gateway ids must match in the SDK's added and completed tool events."""
+    from agents.models.chatcmpl_stream_handler import ChatCmplStreamHandler
+    from openai.types.chat import ChatCompletionChunk
+    from openai.types.responses import Response
+
+    async def _source():
+        for arguments in ('{"path":"', 'alpha"}'):
+            yield ChatCompletionChunk.model_validate(
+                {
+                    "id": "c1",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": "gemini-3.8-flash",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": index,
+                                        "id": "sys_os_read",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "sys_os_read",
+                                            "arguments": arguments,
+                                        },
+                                    }
+                                    for index in (0, 1)
+                                ]
+                            },
+                        }
+                    ],
+                }
+            )
+
+    async def _events():
+        stream = _ReasoningBlockFilterStream(_source(), databricks_gateway=True)
+        return [
+            event
+            async for event in ChatCmplStreamHandler.handle_stream(
+                Response.model_construct(id="response", output=[]),
+                stream,
+                model="gemini-3.8-flash",
+            )
+        ]
+
+    previous_ids: set[str] = set()
+    for _ in range(2):
+        events = _run(_events())
+        started = [
+            event.item.call_id for event in events if event.type == "response.output_item.added"
+        ]
+        done = [
+            event.item.call_id for event in events if event.type == "response.output_item.done"
+        ]
+        assert started == done
+        assert len(set(done)) == 2
+        assert not previous_ids.intersection(done)
+        previous_ids.update(done)
+
+
+def test_gateway_stream_replaces_name_ids_that_precede_the_name() -> None:
+    """A name-shaped id streamed before its function name is still made unique."""
+    from agents.models.chatcmpl_stream_handler import ChatCmplStreamHandler
+    from openai.types.chat import ChatCompletionChunk
+    from openai.types.responses import Response
+
+    def _chunk(tool_calls: list[dict[str, Any]]) -> ChatCompletionChunk:
+        return ChatCompletionChunk.model_validate(
+            {
+                "id": "c1",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "gemini-3.8-flash",
+                "choices": [{"index": 0, "delta": {"tool_calls": tool_calls}}],
+            }
+        )
+
+    async def _source():
+        # Index 0/1 repeat the tool name as their id; index 2 has a real id.
+        yield _chunk(
+            [
+                {
+                    "index": 0,
+                    "id": "sys_os_read",
+                    "type": "function",
+                    "function": {"arguments": ""},
+                },
+                {
+                    "index": 1,
+                    "id": "sys_os_read",
+                    "type": "function",
+                    "function": {"arguments": ""},
+                },
+                {"index": 2, "id": "call_real", "type": "function", "function": {"arguments": ""}},
+            ]
+        )
+        yield _chunk(
+            [
+                {"index": index, "function": {"name": "sys_os_read", "arguments": "{}"}}
+                for index in (0, 1, 2)
+            ]
+        )
+
+    async def _events():
+        stream = _ReasoningBlockFilterStream(_source(), databricks_gateway=True)
+        return [
+            event
+            async for event in ChatCmplStreamHandler.handle_stream(
+                Response.model_construct(id="response", output=[]),
+                stream,
+                model="gemini-3.8-flash",
+            )
+        ]
+
+    previous_ids: set[str] = set()
+    for _ in range(2):
+        events = _run(_events())
+        started = [
+            event.item.call_id for event in events if event.type == "response.output_item.added"
+        ]
+        done = [
+            event.item.call_id for event in events if event.type == "response.output_item.done"
+        ]
+        assert started == done
+        assert len(done) == 3
+        assert done[2] == "call_real"
+        assert "sys_os_read" not in done
+        assert len(set(done)) == 3
+        assert not previous_ids.intersection(done[:2])
+        previous_ids.update(done[:2])

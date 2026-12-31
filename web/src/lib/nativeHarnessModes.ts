@@ -2,11 +2,13 @@
 // new-session dialog and the fork dialog so the option lists, CLI-flag
 // mappings, and default values can't drift between the two surfaces.
 //
-// Each entry's `args` are the `terminal_launch_args` the runner passes to the
-// native CLI; a mode whose `args` are empty sends no flags (the CLI keeps its
-// own configured default). Keep in sync with each CLI's `--help`.
+// Native CLI entries map to `terminal_launch_args`; empty args keep the CLI default.
+// Genie uses typed session-create and automation fields instead.
 
-import { CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE } from "@/lib/claudePermissionMode";
+import {
+  CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE,
+  CLAUDE_NATIVE_PERMISSION_MODES,
+} from "@/lib/claudePermissionMode";
 
 /** One selectable mode: value + label + blurb + the CLI flags it maps to. */
 export interface NativeHarnessMode {
@@ -29,7 +31,9 @@ const PERMISSION_MODE_CONCEPTS: Record<string, Record<string, PermissionModeConc
     bypassPermissions: "full-access",
   },
   "codex-native": {
-    default: "automatic",
+    default: "manual",
+    "ask-for-approval": "manual",
+    "approve-for-me": "automatic",
     "full-access": "full-access",
     "read-only": "read-only",
     bypass: "full-access",
@@ -45,16 +49,34 @@ const PERMISSION_MODE_CONCEPTS: Record<string, Record<string, PermissionModeConc
     default: "manual",
     skip: "full-access",
   },
+  genie: {
+    "ask-for-approval": "manual",
+    "approve-for-me": "automatic",
+    "full-access": "full-access",
+  },
 };
 
-const PERMISSION_HARNESS_ALIASES: Record<string, string> = {
+const NATIVE_HARNESS_ALIASES: Record<string, string> = {
   "native-claude": "claude-native",
   "native-codex": "codex-native",
+  "native-pi": "pi-native",
   "native-cursor": "cursor-native",
   "native-antigravity": "antigravity-native",
   "agy-native": "antigravity-native",
   "native-agy": "antigravity-native",
 };
+
+export function canonicalNativeHarness(harness: string): string {
+  return Object.hasOwn(NATIVE_HARNESS_ALIASES, harness) ? NATIVE_HARNESS_ALIASES[harness] : harness;
+}
+
+/** Canonical key used by host account metadata and login/logout routes. */
+export function harnessAccountKey(harness: string): string {
+  const canonical = canonicalNativeHarness(harness);
+  if (canonical.endsWith("-native")) return canonical.slice(0, -"-native".length);
+  if (canonical.startsWith("native-")) return canonical.slice("native-".length);
+  return canonical;
+}
 
 /** Shared permission concept for presentation across native harness vocabularies. */
 export function permissionModeConcept(
@@ -62,7 +84,7 @@ export function permissionModeConcept(
   value: string | null | undefined,
 ): PermissionModeConcept {
   if (!harness || !value) return "default";
-  const canonicalHarness = PERMISSION_HARNESS_ALIASES[harness] ?? harness;
+  const canonicalHarness = canonicalNativeHarness(harness);
   return PERMISSION_MODE_CONCEPTS[canonicalHarness]?.[value] ?? "default";
 }
 
@@ -75,13 +97,13 @@ export const AGY_NATIVE_DEFAULT_SKIP_MODE = "default";
 export const AGY_NATIVE_SKIP_VALUE = "skip";
 export const AGY_NATIVE_SKIP_MODES: NativeHarnessMode[] = [
   {
-    value: AGY_NATIVE_DEFAULT_SKIP_MODE,
+    value: "default",
     label: "Ask every time",
     description: "Prompts before each tool runs",
     args: [],
   },
   {
-    value: AGY_NATIVE_SKIP_VALUE,
+    value: "skip",
     label: "Skip permissions",
     description: "Runs everything; no prompts or safety checks",
     args: ["--dangerously-skip-permissions"],
@@ -97,6 +119,20 @@ export const AUTO_PERMISSION_MODE = {
   description: "The picked harness keeps its own configured permissions",
 } as const;
 export const AUTO_PERMISSION_MODE_OPTIONS = [AUTO_PERMISSION_MODE] as const;
+
+// Smart Routing's approval choice on servers that start it in the routed
+// harness's automatic-review mode. Manual opts the create out, and the server
+// starts the routed CLI in its explicit manual mode instead of the CLI's default.
+export const SMART_ROUTING_AUTO_REVIEW = "auto-review";
+export const SMART_ROUTING_MANUAL = "manual";
+export type SmartRoutingApproval = typeof SMART_ROUTING_AUTO_REVIEW | typeof SMART_ROUTING_MANUAL;
+export const SMART_ROUTING_APPROVAL_OPTIONS: readonly {
+  value: SmartRoutingApproval;
+  label: string;
+}[] = [
+  { value: SMART_ROUTING_AUTO_REVIEW, label: "Auto review" },
+  { value: SMART_ROUTING_MANUAL, label: "Manual" },
+];
 
 // Cursor execution modes. "default" sends no flags; other values map to CLI
 // args passed via terminal_launch_args. Keep in sync with `cursor-agent --help`.
@@ -168,34 +204,105 @@ export const DEVIN_NATIVE_PERMISSION_MODES: NativeHarnessMode[] = [
   },
 ];
 
-// Codex approval presets matching the `/permissions` TUI popup.
-// Each preset bundles a sandbox profile + approval policy, mirroring
-// codex-rs/utils/approval-presets/src/lib.rs. "default" is the auto
-// preset (workspace-write + on-request) and sends no flags so the
-// runner uses Codex's built-in default.
-// Keep in sync with `codex --help` and
-// https://developers.openai.com/codex/agent-approvals-security
+// Pi has no approval of its own; Omnigent's ask mode (Factory roles only) adds it.
+// Keep aligned with PERMISSION_LAUNCH_ARGS in omnigent/native/permission_modes.py.
+export const PI_NATIVE_PERMISSION_MODES: NativeHarnessMode[] = [
+  {
+    value: "ask",
+    label: "Ask before Pi’s changes",
+    description:
+      "Asks before Pi’s tools that change things, every shell command, new sessions and filing on another board; other tools follow Omnigent policy",
+    args: ["--omnigent-approval=ask"],
+  },
+];
+
+// Create-time Codex approval presets. "default" sends no flags, so Codex uses
+// its built-in default or the user's Codex config. The others use the labels of
+// Codex's `/permissions` popup (omnigent/codex_approval_modes.py), so the
+// running-session picker shows the same name the session was created with.
+// Keep in sync with https://developers.openai.com/codex/agent-approvals-security
 export const CODEX_NATIVE_DEFAULT_APPROVAL_MODE = "default";
 export const CODEX_NATIVE_APPROVAL_MODES: NativeHarnessMode[] = [
   {
     value: "default",
     label: "Default",
-    description: "Read/edit/run in workspace; approval for external edits or network",
+    description: "Codex's default permissions, or your Codex config",
     args: [],
   },
   {
+    value: "ask-for-approval",
+    label: "Ask for approval",
+    description: "Read/edit/run in the workspace; approval for the internet or external edits",
+    args: [
+      "--sandbox",
+      "workspace-write",
+      "--ask-for-approval",
+      "on-request",
+      "-c",
+      'approvals_reviewer="user"',
+    ],
+  },
+  {
+    value: "approve-for-me",
+    label: "Approve for me",
+    description: "Only asks for actions detected as potentially unsafe",
+    args: [
+      "--sandbox",
+      "workspace-write",
+      "--ask-for-approval",
+      "on-request",
+      "-c",
+      'approvals_reviewer="auto_review"',
+    ],
+  },
+  {
     value: "full-access",
-    label: "Full access",
+    label: "Full Access",
     description: "Edit any file and access the internet without approval",
     args: ["--sandbox", "danger-full-access", "--ask-for-approval", "never"],
   },
   {
     value: "read-only",
-    label: "Read only",
-    description: "Read files only; approval required for edits, commands, or network",
+    label: "Read Only",
+    description: "Read files only; approval required to edit files or access the internet",
     args: ["--sandbox", "read-only", "--ask-for-approval", "on-request"],
   },
 ];
+
+// Genie's own `/permissions` rows. A session with no mode runs in Full Access.
+// The server maps a typed create mode to launch args in permission_modes.py.
+export const GENIE_DEFAULT_PERMISSION_MODE = "full-access";
+export const GENIE_PERMISSION_MODES: NativeHarnessMode[] = [
+  {
+    value: "ask-for-approval",
+    label: "Ask for approval",
+    description: "Edit and run in the workspace; asks before internet access or edits elsewhere",
+    args: ["--genie-permission-mode", "ask-for-approval"],
+  },
+  {
+    value: "approve-for-me",
+    label: "Approve for me",
+    description: "Genie's reviewer approves low-risk actions outside the workspace for you",
+    args: ["--genie-permission-mode", "approve-for-me"],
+  },
+  {
+    value: "full-access",
+    label: "Full Access",
+    description: "Edit any file and access the internet without approval",
+    args: ["--genie-permission-mode", "full-access"],
+  },
+];
+
+/**
+ * The `permission_mode` a session create sends for a Genie pick, or undefined for Full Access.
+ * Codex shares the picker state, so a value that isn't a Genie row asks rather than widening.
+ */
+export function genieCreatePermissionMode(mode: string): string | undefined {
+  const picked = GENIE_PERMISSION_MODES.some((option) => option.value === mode)
+    ? mode
+    : "ask-for-approval";
+  return picked === GENIE_DEFAULT_PERMISSION_MODE ? undefined : picked;
+}
 
 // Conversation-label key for the DANGEROUS codex full-bypass opt-in. When
 // set to "1" the runner launches Codex with
@@ -212,8 +319,73 @@ export const CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY = "omnigent.codex_native.bypa
 // terminal_launch_args, so its `args` are empty and it's handled specially.
 export const CODEX_NATIVE_BYPASS_APPROVAL_VALUE = "bypass";
 export const CODEX_NATIVE_BYPASS_APPROVAL_OPTION: NativeHarnessMode = {
-  value: CODEX_NATIVE_BYPASS_APPROVAL_VALUE,
+  value: "bypass",
   label: "Bypass approvals & sandbox",
   description: "Runs Codex with no approval prompts and no command sandbox",
   args: [],
 };
+
+/**
+ * Modes that skip the approval prompt. Automations offer them only on servers that
+ * advertise scheduled_task_approval_skipping_modes. Mirrors omnigent/native/permission_modes.py.
+ */
+export const APPROVAL_SKIPPING_PERMISSION_MODES: ReadonlySet<string> = new Set([
+  "bypassPermissions",
+  "dontAsk",
+  "full-access",
+  "bypass",
+  "yolo",
+  "skip",
+  "dangerous",
+]);
+
+/**
+ * Mode a new automation starts with. Nobody watches an automation's turns, so a
+ * mode that asks would stall them; the user can still pick another one.
+ */
+export const NEW_AUTOMATION_PERMISSION_MODES: Readonly<Record<string, string>> = {
+  "claude-native": "auto",
+  "codex-native": "approve-for-me",
+  // Genie's reviewer needs Genie 0.6.0 or later; an older Genie asks instead.
+  genie: "approve-for-me",
+};
+
+/** Create-time permission choices shared by New Chat and automations. */
+export function nativePermissionOptions(harness: string | null | undefined) {
+  switch (harness) {
+    case "claude-native":
+      return CLAUDE_NATIVE_PERMISSION_MODES;
+    case "codex-native":
+      return [...CODEX_NATIVE_APPROVAL_MODES, CODEX_NATIVE_BYPASS_APPROVAL_OPTION];
+    case "cursor-native":
+      return CURSOR_NATIVE_EXEC_MODES;
+    case "antigravity-native":
+      return AGY_NATIVE_SKIP_MODES;
+    case "devin-native":
+      return DEVIN_NATIVE_PERMISSION_MODES;
+    case "genie":
+      return GENIE_PERMISSION_MODES;
+    default:
+      return [];
+  }
+}
+
+/** The named mode each harness starts in by default, e.g. Codex's "default". */
+export function nativeDefaultPermissionMode(harness: string | null | undefined): string | null {
+  switch (harness) {
+    case "claude-native":
+      return CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE;
+    case "codex-native":
+      return CODEX_NATIVE_DEFAULT_APPROVAL_MODE;
+    case "cursor-native":
+      return CURSOR_NATIVE_DEFAULT_EXEC_MODE;
+    case "antigravity-native":
+      return AGY_NATIVE_DEFAULT_SKIP_MODE;
+    case "devin-native":
+      return DEVIN_NATIVE_DEFAULT_PERMISSION_MODE;
+    case "genie":
+      return GENIE_DEFAULT_PERMISSION_MODE;
+    default:
+      return null;
+  }
+}

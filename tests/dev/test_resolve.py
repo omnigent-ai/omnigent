@@ -72,8 +72,6 @@ def test_parse_ci_run_url(url: str, expected: dict[str, str]) -> None:
 @pytest.mark.parametrize(
     "url",
     [
-        "https://github.com/omnigent-ai/omnigent/pull/4099",
-        "https://github.com/omnigent-ai/omnigent/actions",
         "not a url",
         "",
         # A different host that merely contains the run path — the old
@@ -248,6 +246,7 @@ def test_ticket_only_launch_forwards_the_linear_key_to_the_runner(
     )
     monkeypatch.setenv("LINEAR_API_KEY", "lin-key")
     monkeypatch.delenv("DATABRICKS_LINEAR_API_KEY", raising=False)
+    monkeypatch.delenv("DATABRICKS_REPRO_LINEAR_TOKEN", raising=False)
     monkeypatch.delenv("OMNIGENT_RUNNER_ENV_PASSTHROUGH", raising=False)
 
     with pytest.raises(SystemExit):

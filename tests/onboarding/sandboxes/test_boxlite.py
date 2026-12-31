@@ -390,6 +390,28 @@ def test_provision_disk_size_gb_reaches_box_options(
     assert create.options.disk_size_gb == 100
 
 
+def test_provision_cpus_and_memory_reach_box_options(
+    fake_boxlite: _FakeBoxliteState,
+) -> None:
+    """``cpus`` / ``memory_mib`` passed to the launcher reach ``BoxOptions`` verbatim."""
+    BoxliteSandboxLauncher(cpus=4, memory_mib=8192).provision("managed-abc")
+
+    [create] = fake_boxlite.create_calls
+    assert create.options.cpus == 4
+    assert create.options.memory_mib == 8192
+
+
+def test_provision_cpus_and_memory_default_when_unset(
+    fake_boxlite: _FakeBoxliteState,
+) -> None:
+    """Unset ``cpus`` / ``memory_mib`` keep the built-in 2 vCPU / 4096 MiB box."""
+    BoxliteSandboxLauncher().provision("managed-abc")
+
+    [create] = fake_boxlite.create_calls
+    assert create.options.cpus == 2
+    assert create.options.memory_mib == 4096
+
+
 def test_provision_image_resolution_order(
     fake_boxlite: _FakeBoxliteState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -636,7 +658,7 @@ def test_terminate_wraps_unexpected_errors(fake_boxlite: _FakeBoxliteState) -> N
 
 def test_managed_only_capability_surface(fake_boxlite: _FakeBoxliteState) -> None:
     """
-    Managed-only: no CLI bootstrap, no port-forward, and the CLI-bootstrap
+    Managed-only: no CLI bootstrap, no port-forward, no park, and those
     primitives keep the base class's raising defaults.
     """
     launcher = BoxliteSandboxLauncher()
@@ -648,6 +670,8 @@ def test_managed_only_capability_surface(fake_boxlite: _FakeBoxliteState) -> Non
         launcher.stream_exec("bl-1", "echo hi")
     with pytest.raises(SandboxCapabilityError):
         launcher.forward_local_port("bl-1", 8022)
+    with pytest.raises(SandboxCapabilityError, match="stop a sandbox without deleting it"):
+        launcher.stop("bl-1")
 
 
 # ── timeout / cancellation ──────────────────────────────────

@@ -10,16 +10,18 @@ Run: uv run --no-sync pytest tests/e2e/test_parent_stop_subagents_e2e.py -v -s
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 import httpx
@@ -27,16 +29,24 @@ import pytest
 import yaml
 
 from dev.repro_env.runtime import write_model_config
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.onboarding.ambient import CLAUDE_CODE_MANAGED_SETTINGS_PATHS
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
-from omnigent.server.routes.sessions import RUNNER_DISCONNECT_GRACE_S
 from tests._helpers.server_runner import server_runner
 from tests._helpers.session import bundle_files, post_session_bundle
 from tests.e2e.conftest import get_mock_requests, set_fallback_mock_llm
 
 _REPO = Path(__file__).resolve().parents[2]
 _MODELS = {"claude": "claude-sonnet-4-20250514", "codex": "gpt-4o"}
-pytestmark = pytest.mark.timeout(360)
+# Short enough that the post-disconnect observation window is seconds, long enough
+# for the relay to retry and then decide. Production keeps the 90 s liveness lease.
+_DISCONNECT_GRACE_S = 8.0
+_DISCONNECT_GRACE_ENV = "OMNIGENT_TEST_RUNNER_DISCONNECT_GRACE_S"
+pytestmark = [
+    pytest.mark.timeout(360),
+    # Older servers ignore the test-only grace override and keep the 90 s lease.
+    pytest.mark.min_server_version("0.28.0"),
+]
 
 
 def _wait(check, description: str, timeout: float = 90):
@@ -98,14 +108,20 @@ class _Stream:
         self.done = threading.Event()
         self.error: Exception | None = None
         self.url = f"{base_url}/v1/sessions/{session_id}/stream"
-        self.thread = threading.Thread(target=self._read, daemon=True)
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.task: asyncio.Task | None = None
+        self.thread = threading.Thread(target=lambda: asyncio.run(self._read()), daemon=True)
 
-    def _read(self) -> None:
+    async def _read(self) -> None:
+        self.loop = asyncio.get_running_loop()
+        self.task = asyncio.current_task()
         try:
-            with httpx.Client(trust_env=False, timeout=httpx.Timeout(30, read=30)) as client:
-                with client.stream("GET", self.url) as response:
+            async with httpx.AsyncClient(
+                trust_env=False, timeout=httpx.Timeout(30, read=30)
+            ) as client:
+                async with client.stream("GET", self.url) as response:
                     response.raise_for_status()
-                    for line in response.iter_lines():
+                    async for line in response.aiter_lines():
                         if self.done.is_set():
                             return
                         if line.startswith("data:"):
@@ -115,6 +131,9 @@ class _Stream:
                             event = json.loads(payload)
                             self.events.append(event)
                             self.ready.set()
+        except asyncio.CancelledError:
+            if not self.done.is_set():
+                self.error = RuntimeError("Session SSE reader was cancelled unexpectedly")
         except httpx.ReadTimeout as exc:
             if not self.done.is_set():
                 self.error = exc
@@ -134,9 +153,13 @@ class _Stream:
 
     def __exit__(self, exc_type, *_args):
         self.done.set()
-        self.thread.join(timeout=35)
+        if self.loop is not None and self.task is not None:
+            # Wake an idle read after the observation window, without another heartbeat.
+            with suppress(RuntimeError):  # The stream may already have closed its loop.
+                self.loop.call_soon_threadsafe(self.task.cancel)
+        self.thread.join(timeout=5)
         if exc_type is None:
-            assert not self.thread.is_alive(), "SSE reader did not exit within its read timeout"
+            assert not self.thread.is_alive(), "SSE reader did not exit after cancellation"
             self.check_error()
 
 
@@ -162,6 +185,20 @@ def test_native_parent_teardown_preserves_child_outcome(
         for key, value in os.environ.items()
         if key in {"PATH", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR"}
     }
+    if harness == "codex":
+        # Set the app-server's MCP budget; --remote TUI overrides cannot change it.
+        codex = shutil.which("codex")
+        assert codex is not None
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        launcher = bin_dir / "codex"
+        # Before "$@": Codex ignores top-level -c once the subcommand has its own.
+        launcher.write_text(
+            f"#!/bin/sh\nexec {shlex.quote(codex)} "
+            '-c mcp_servers.omnigent.startup_timeout_sec=60 "$@"\n'
+        )
+        launcher.chmod(0o755)
+        base_env["PATH"] = f"{bin_dir}{os.pathsep}{base_env['PATH']}"
     env = {
         "OMNIGENT_CONFIG_HOME": str(config),
         "CLAUDE_CONFIG_DIR": str(tmp_path / "claude-config"),
@@ -217,7 +254,11 @@ def test_native_parent_teardown_preserves_child_outcome(
                 tmp_path,
                 server_cwd=_REPO,
                 base_env=base_env,
-                server_env={**env, "OMNIGENT_RUNNER_TUNNEL_TOKEN": None},
+                server_env={
+                    **env,
+                    "OMNIGENT_RUNNER_TUNNEL_TOKEN": None,
+                    _DISCONNECT_GRACE_ENV: str(_DISCONNECT_GRACE_S),
+                },
                 workspace=workspace,
                 poll_interval=0.2,
             )
@@ -267,7 +308,21 @@ def test_native_parent_teardown_preserves_child_outcome(
             client.post,
             "/v1/sessions",
             bundle_files({"parent.yaml": yaml.safe_dump(spec).encode()}),
-            metadata={"host_id": host["host_id"], "workspace": str(workspace)},
+            metadata={
+                "host_id": host["host_id"],
+                "workspace": str(workspace),
+                # Codex's own default asks before each Omnigent tool call; the
+                # mocked automatic reviewer approves the dispatch instead.
+                **(
+                    {
+                        "terminal_launch_args": PERMISSION_LAUNCH_ARGS["codex-native"][
+                            "approve-for-me"
+                        ]
+                    }
+                    if harness == "codex"
+                    else {}
+                ),
+            },
         )
         response.raise_for_status()
         parent_id = response.json()["session_id"]
@@ -365,13 +420,11 @@ def test_native_parent_teardown_preserves_child_outcome(
 
             _wait(
                 disconnect_decided,
-                "child's disconnect decision after the production reconnect grace",
-                timeout=RUNNER_DISCONNECT_GRACE_S + 20,
+                "child's disconnect decision after the reconnect grace",
+                timeout=_DISCONNECT_GRACE_S + 20,
             )
             # Keep collecting through the full offline grace, including late failures.
-            time.sleep(
-                max(0, RUNNER_DISCONNECT_GRACE_S + 5 - (time.monotonic() - disconnected_at))
-            )
+            time.sleep(max(0, _DISCONNECT_GRACE_S + 5 - (time.monotonic() - disconnected_at)))
         events = list(stream.events)
         evidence = {
             "commit": subprocess.check_output(

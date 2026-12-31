@@ -24,6 +24,9 @@ Env vars read at startup:
   API at ``/ai-gateway/codex/v1``) is one producer of this
   transport; generic ``key`` / ``gateway`` providers are another.
   Otherwise the executor uses Codex's built-in API path.
+- ``HARNESS_CODEX_DIRECT_GATEWAY_AUTH``: internal marker allowing the direct
+  Databricks route to use ``HARNESS_CODEX_GATEWAY_AUTH_CONFIG`` and its selected
+  profile-file locator. Brokered and signer-backed routes do not use them.
 - ``HARNESS_CODEX_DATABRICKS_PROFILE``: Databricks-specific
   ``~/.databrickscfg`` profile name, used by the executor for
   Databricks credential resolution / token refresh when the
@@ -89,17 +92,21 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import FastAPI
 
 from omnigent.harness_startup_config import resolve_harness_path
 from omnigent.inner.codex_executor import CodexExecutor
-from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+from omnigent.inner.codex_worker import BROKERED_CODEX_AUTH_COMMAND
+from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.model_egress import UCODE_SIGNER_BINDING_ID, registered_model_provider_binding
 from omnigent.inner.model_signer import SignerLaunchConfig
-from omnigent.inner.os_env_serialization import decode_sandbox_spec
+from omnigent.inner.os_env_serialization import resolve_harness_os_env
+from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.spec.types import RetryPolicy
 
@@ -110,6 +117,7 @@ _logger = logging.getLogger(__name__)
 # so misconfigurations surface as a single grep target.
 _ENV_MODEL = "HARNESS_CODEX_MODEL"
 _ENV_GATEWAY = "HARNESS_CODEX_GATEWAY"
+_ENV_BROKERED_GATEWAY = "HARNESS_CODEX_BROKERED_GATEWAY"
 _ENV_DATABRICKS_PROFILE = "HARNESS_CODEX_DATABRICKS_PROFILE"
 _ENV_MODEL_PROVIDER = "HARNESS_CODEX_MODEL_PROVIDER"
 _ENV_GATEWAY_HOST = "HARNESS_CODEX_GATEWAY_HOST"
@@ -129,6 +137,9 @@ _ENV_AGENT_NAME = "HARNESS_CODEX_AGENT_NAME"
 _ENV_GATEWAY_BASE_URL = "HARNESS_CODEX_GATEWAY_BASE_URL"
 _ENV_GATEWAY_AUTH_COMMAND = "HARNESS_CODEX_GATEWAY_AUTH_COMMAND"
 _ENV_GATEWAY_AUTH_REFRESH_INTERVAL_MS = "HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS"
+_ENV_GATEWAY_AUTH_CONFIG = "HARNESS_CODEX_GATEWAY_AUTH_CONFIG"
+_ENV_GATEWAY_PROFILE_CONFIG_FILE = "HARNESS_CODEX_GATEWAY_PROFILE_CONFIG_FILE"
+_ENV_DIRECT_GATEWAY_AUTH = "HARNESS_CODEX_DIRECT_GATEWAY_AUTH"
 _ENV_SIGNER_PROVIDER = "HARNESS_CODEX_SIGNER_PROVIDER"
 _ENV_SIGNER_ENDPOINT = "HARNESS_CODEX_SIGNER_ENDPOINT"
 _ENV_MODEL_EGRESS = "HARNESS_CODEX_MODEL_EGRESS"
@@ -139,7 +150,7 @@ _ENV_MODEL_EGRESS = "HARNESS_CODEX_MODEL_EGRESS"
 _TRUTHY_STRINGS = ("1", "true", "yes")
 
 
-def _parse_truthy(env_var: str, default: bool) -> bool:
+def _parse_truthy(env_var: str, default: bool, env: Mapping[str, str] | None = None) -> bool:
     """
     Parse a boolean-style env var the same way the claude-sdk
     wrap does.
@@ -149,61 +160,60 @@ def _parse_truthy(env_var: str, default: bool) -> bool:
         empty. Used so each caller can express "unset means
         True" or "unset means False" without duplicating
         empty-string handling.
+    :param env: The environment to read, or ``None`` for this process's.
     :returns: ``True`` if the value is in :data:`_TRUTHY_STRINGS`
         (case-insensitive); ``False`` for any other non-empty
         value; *default* when unset or empty.
     """
-    raw = os.environ.get(env_var, "").strip().lower()
+    raw = (os.environ if env is None else env).get(env_var, "").strip().lower()
     if not raw:
         return default
     return raw in _TRUTHY_STRINGS
 
 
-def _resolve_os_env() -> OSEnvSpec:
-    """
-    Resolve the inner-executor :class:`OSEnvSpec` from env config.
+@dataclass(frozen=True)
+class _CodexRoute:
+    """How a Codex child launched with some environment reaches its model.
 
-    Reads :data:`_ENV_OS_ENV` and decodes the JSON-encoded dict
-    Omnigent serialized via :func:`dataclasses.asdict` on its
-    :class:`OSEnvSpec`. When the env var is missing or
-    malformed, falls back to ``caller_process + sandbox=none``
-    so Codex's natives stay enabled — matches the legacy
-    non-AP path's default.
-
-    :returns: An :class:`OSEnvSpec` to hand to
-        :class:`CodexExecutor`.
+    :param signer: Whether a model signer carries the launch.
+    :param gateway: Whether the gateway transport carries it. Only then do the
+        gateway host, base URL, auth command and Databricks profile apply.
+    :param model_provider: The ``model_provider`` pinned otherwise, e.g. ``"openai"``.
     """
-    raw = os.environ.get(_ENV_OS_ENV, "").strip()
-    if raw:
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            _logger.warning(
-                "%s is not valid JSON (%s); falling back to default os_env",
-                _ENV_OS_ENV,
-                exc,
-            )
-            payload = None
-        if isinstance(payload, dict):
-            sandbox_payload = payload.get("sandbox")
-            sandbox = (
-                decode_sandbox_spec(sandbox_payload) if isinstance(sandbox_payload, dict) else None
-            )
-            return OSEnvSpec(
-                type=str(payload.get("type", "caller_process")),
-                cwd=payload.get("cwd"),
-                sandbox=sandbox,
-                fork=bool(payload.get("fork", False)),
-            )
-    # Default: enable natives, no sandbox. Matches the simplest
-    # working config; operators who want real sandbox enforcement
-    # configure ``os_env.sandbox`` explicitly in the spec.
-    return OSEnvSpec(
-        type="caller_process",
-        cwd=None,
-        sandbox=OSEnvSandboxSpec(type="none"),
-        fork=False,
+
+    signer: bool
+    gateway: bool
+    model_provider: str | None
+
+
+def _codex_route(env: Mapping[str, str]) -> _CodexRoute:
+    """Read the route :func:`_build_codex_executor` launches with from *env*.
+
+    :param env: The wrap's environment.
+    :returns: The launch's route.
+    """
+    signer = bool(env.get(_ENV_SIGNER_PROVIDER, "").strip())
+    return _CodexRoute(
+        signer=signer,
+        gateway=not signer and _parse_truthy(_ENV_GATEWAY, default=False, env=env),
+        model_provider=None if signer else env.get(_ENV_MODEL_PROVIDER) or None,
     )
+
+
+def codex_child_model_provider(env: Mapping[str, str]) -> str | None:
+    """Return the ``model_provider`` a Codex child launched with *env* pins.
+
+    :param env: The child's environment, e.g. the runner env plus its spawn env.
+    :returns: The pinned provider id, e.g. ``"openai"``; ``""`` when a gateway or
+        model signer carries the launch; ``None`` when ``config.toml`` decides.
+    """
+    route = _codex_route(env)
+    return "" if route.signer or route.gateway else route.model_provider
+
+
+def _resolve_os_env() -> OSEnvSpec:
+    """Decode the supplied policy without downgrading malformed configuration."""
+    return resolve_harness_os_env(_ENV_OS_ENV)
 
 
 def _resolve_retry_policy() -> RetryPolicy:
@@ -349,20 +359,31 @@ def _build_codex_executor() -> Executor:
     agent_name_raw = os.environ.get(_ENV_AGENT_NAME, "").strip()
     agent_name = agent_name_raw or None
     signer_launch_config = _resolve_signer_launch_config()
+    route = _codex_route(os.environ)
+    brokered_gateway = _parse_truthy(_ENV_BROKERED_GATEWAY, default=False)
+    direct_gateway = (
+        route.gateway
+        and not brokered_gateway
+        and os.environ.get(_ENV_GATEWAY_AUTH_COMMAND) != BROKERED_CODEX_AUTH_COMMAND
+        and _parse_truthy(_ENV_DIRECT_GATEWAY_AUTH, default=False)
+    )
+    auth_config = None
+    if direct_gateway and (raw_auth_config := os.environ.get(_ENV_GATEWAY_AUTH_CONFIG)):
+        auth_config = json.loads(raw_auth_config)
+        if not isinstance(auth_config, dict):
+            raise ValueError("Codex gateway auth config must be a JSON object")
     return CodexExecutor(
+        active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
         cwd=os.environ.get(_ENV_CWD) or os.environ.get("OMNIGENT_RUNNER_WORKSPACE") or None,
         os_env=_resolve_os_env(),
         model=os.environ.get(_ENV_MODEL),
         codex_path=resolve_harness_path("codex"),
-        gateway=False
-        if signer_launch_config is not None
-        else _parse_truthy(_ENV_GATEWAY, default=False),
+        gateway=route.gateway,
+        brokered_gateway=brokered_gateway,
         databricks_profile=None
         if signer_launch_config is not None
         else os.environ.get(_ENV_DATABRICKS_PROFILE),
-        model_provider_override=None
-        if signer_launch_config is not None
-        else os.environ.get(_ENV_MODEL_PROVIDER) or None,
+        model_provider_override=route.model_provider,
         gateway_host=None
         if signer_launch_config is not None
         else os.environ.get(_ENV_GATEWAY_HOST) or None,
@@ -383,6 +404,10 @@ def _build_codex_executor() -> Executor:
         gateway_auth_refresh_interval_ms=None
         if signer_launch_config is not None
         else os.environ.get(_ENV_GATEWAY_AUTH_REFRESH_INTERVAL_MS) or None,
+        gateway_auth_config=auth_config,
+        gateway_profile_config_file=(
+            (os.environ.get(_ENV_GATEWAY_PROFILE_CONFIG_FILE) or None) if direct_gateway else None
+        ),
         retry_policy=_resolve_retry_policy(),
         bundle_dir=bundle_dir,
         agent_name=agent_name,

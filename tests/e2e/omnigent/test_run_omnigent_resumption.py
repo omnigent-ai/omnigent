@@ -44,8 +44,14 @@ from __future__ import annotations
 import re
 import subprocess
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 
+import pytest
+
+from omnigent.cli import _resolve_auto_open_conversation_setting
+from omnigent.config import load_global_config
+from omnigent.testing.process_reaper import reap_leaked_omnigent_processes
 from tests.e2e.omnigent.conftest import configure_mock_llm
 
 # ``openai-agents`` is picked because it honors
@@ -59,6 +65,18 @@ _HARNESS = "openai-agents"
 # 180s matches the existing run_omnigent tests' headroom for DBOS
 # sqlite migrations + cold imports + one openai-agents turn.
 _RUN_TIMEOUT_SEC = 180
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_runtime(tmp_path: Path) -> Iterator[None]:
+    """Keep persistent daemons within the resumption test that owns their state."""
+    try:
+        yield
+    finally:
+        # A leaked host can reconnect when another test reuses its server's port
+        # and replace that test's host registration under the shared hostname.
+        _, survivors = reap_leaked_omnigent_processes(tmp_path / "home" / ".omnigent")
+        assert not survivors, f"Test runtime processes survived cleanup: {survivors}"
 
 
 def _make_nonce() -> str:
@@ -220,7 +238,23 @@ def _isolated_env(
     env["HOME"] = str(home)
     env["OMNIGENT_CONFIG_HOME"] = str(home / ".omnigent")
     env["OMNIGENT_DATA_DIR"] = str(home / ".omnigent")
+    # Without this, interactive runs in the fresh home would open browser tabs.
+    (home / ".omnigent").mkdir(parents=True, exist_ok=True)
+    (home / ".omnigent" / "config.yaml").write_text(
+        "auto_open_conversation: false\n", encoding="utf-8"
+    )
     return env
+
+
+def test_isolated_env_opts_out_of_conversation_auto_open(tmp_path: Path) -> None:
+    """Interactive resumption runs in a fresh config home never open conversation tabs.
+
+    :param tmp_path: Per-test directory holding the fake ``$HOME``.
+    """
+    env = _isolated_env({}, tmp_path / "home")
+    config_path = Path(env["OMNIGENT_CONFIG_HOME"]) / "config.yaml"
+
+    assert _resolve_auto_open_conversation_setting(load_global_config(config_path)) is False
 
 
 def test_run_omnigent_continue_carries_history_across_invocations(

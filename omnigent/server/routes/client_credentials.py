@@ -177,6 +177,11 @@ def _token_ttl_from_env() -> int:
     return token_ttl
 
 
+def configured_machine_sub() -> str:
+    """The principal ``OMNIGENT_MACHINE_SUB`` names, trimmed, or ``""`` when unset."""
+    return os.environ.get(_SUB_ENV, "").strip()
+
+
 @dataclass(frozen=True)
 class MachineClientConfig:
     """The single confidential machine client, read from the environment.
@@ -209,7 +214,7 @@ class MachineClientConfig:
         """
         client_id = os.environ.get(_CLIENT_ID_ENV, "").strip()
         secret_hash = os.environ.get(_CLIENT_SECRET_HASH_ENV, "").strip()
-        sub = os.environ.get(_SUB_ENV, "").strip()
+        sub = configured_machine_sub()
         if not (client_id or secret_hash or sub):
             return None
         if not (client_id and secret_hash and sub):
@@ -369,7 +374,7 @@ def _warn_if_sub_is_a_real_account(permission_store: PermissionStore | None, sub
         return
     try:
         accounts = permission_store.list_users(limit=_ACCOUNT_SCAN_LIMIT)
-    except Exception:  # noqa: BLE001 (advisory scan, must never gate the mount)
+    except Exception:
         _logger.debug(
             "client-credentials: could not scan the roster to check whether %s=%r is a "
             "real account",

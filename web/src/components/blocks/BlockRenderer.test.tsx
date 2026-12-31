@@ -7,22 +7,21 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { RenderItem } from "@/lib/renderItems";
-import { ConversationScrollLockContext } from "@/components/ai-elements/conversation";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type { RenderItem, ToolState } from "@/lib/renderItems";
+import * as toolValue from "@/lib/toolValue";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { TraceExpansionContext } from "@/components/ai-elements/TraceDisclosureTrigger";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
-import { BlockRenderer } from "./BlockRenderer";
+import { BlockRenderer, mayDefineReferenceLink, rendersOnlyWorkedFold } from "./BlockRenderer";
+import { FilePathAwareMessageResponse, linkDestinationParser } from "./ChatMarkdown";
 
 afterEach(cleanup);
-
-// Stick-to-bottom lock fixture for the fold's expand snap. Module scope so
-// the provider value is a constant (jsx-no-constructed-context-values);
-// reset inside the test that uses it.
-const lockState = { isAtBottom: true, escapedFromLock: false };
-const lockStopScroll = vi.fn();
-const lockValue = { stopScroll: lockStopScroll, state: lockState };
 
 const FILE_VIEWER_NOOP = {
   openFile: () => {},
@@ -44,6 +43,27 @@ const renderMarkdownText = (text: string) =>
   );
 
 describe("BlockRenderer dispatch", () => {
+  it("draws an assistant text's vega-lite fence as a chart when charts are on", async () => {
+    const spec =
+      '{"data":{"values":[{"a":1}]},"mark":"point","encoding":{"x":{"field":"a","type":"quantitative"}}}';
+    render(
+      <CapabilitiesProvider
+        info={{ ...SERVER_INFO_OFFLINE_FALLBACK, features: { vega_lite_charts: true } }}
+      >
+        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+          <BlockRenderer
+            items={[
+              { kind: "text", itemId: "t1", text: `\`\`\`vega-lite\n${spec}\n\`\`\``, final: true },
+            ]}
+            sessionStatus="idle"
+          />
+        </FileViewerContext.Provider>
+      </CapabilitiesProvider>,
+    );
+
+    expect(await screen.findByTestId("vega-lite-chart")).toBeInTheDocument();
+  });
+
   it("renders a slash_command RenderItem via SlashCommandCard", () => {
     const items: RenderItem[] = [
       {
@@ -345,24 +365,47 @@ describe("BlockRenderer dispatch", () => {
     expect(screen.queryByText("Thinking...")).toBeNull();
   });
 
-  it("does NOT treat reasoning as streaming once a text item follows it", () => {
-    const items: RenderItem[] = [
-      { kind: "reasoning", itemId: null, text: "thinking", duration: undefined },
-      { kind: "text", itemId: "t1", text: "hello", final: false },
-    ];
-    render(<BlockRenderer items={items} sessionStatus="running" />);
+  it("settles reasoning once and reuses its preview while the answer streams", () => {
+    const firstLine = vi.spyOn(toolValue, "firstLine");
+    onTestFinished(() => firstLine.mockRestore());
+    const reply = (thought: string, answer?: string) => {
+      const items: RenderItem[] = [
+        { kind: "reasoning", itemId: null, text: thought, duration: undefined },
+      ];
+      if (answer) items.push({ kind: "text", itemId: "t1", text: answer, final: false });
+      return <BlockRenderer items={items} sessionStatus="running" />;
+    };
+    const { rerender } = render(reply("Checking inputs"));
+    expect(screen.getByText("Thinking...")).toBeInTheDocument();
+    rerender(reply("Checking inputs", "Hello"));
     expect(screen.queryByText("Thinking...")).toBeNull();
+    expect(firstLine).toHaveBeenCalledWith("Checking inputs");
+    const trigger = screen.getByRole("button", { name: "Thinking: Checking inputs" });
+    fireEvent.click(trigger);
+
+    firstLine.mockClear();
+    rerender(reply("Checking inputs", "Hello world"));
+    expect(screen.getByText("Hello world")).toBeInTheDocument();
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(firstLine).not.toHaveBeenCalledWith("Checking inputs");
+
+    rerender(reply("Checking outputs", "Hello world"));
+    expect(trigger).toHaveTextContent("Thinking: Checking outputs");
   });
 
   it("hides a live turn's reasoning duration after assistant text arrives", () => {
     const items: RenderItem[] = [
-      { kind: "reasoning", itemId: "live-reasoning", text: "still working", duration: 5 },
+      { kind: "reasoning", itemId: "live-reasoning", text: "", duration: 5 },
       { kind: "text", itemId: "live-text", text: "Partial answer", final: false },
     ];
 
-    render(<BlockRenderer items={items} sessionStatus="running" isLastAssistant showsWorking />);
+    const { rerender } = render(
+      <BlockRenderer items={items} sessionStatus="running" isLastAssistant showsWorking />,
+    );
 
     expect(screen.queryByText(/Thought for \d/)).toBeNull();
+    rerender(<BlockRenderer items={items} sessionStatus="idle" isLastAssistant />);
+    expect(screen.getByText("Thought for 5.0 seconds")).toBeInTheDocument();
   });
 
   it("keeps an earlier turn settled while the next turn reasons", () => {
@@ -381,7 +424,7 @@ describe("BlockRenderer dispatch", () => {
       </>,
     );
 
-    expect(screen.getByText("Thought for a few seconds")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Thinking: finished" })).toBeInTheDocument();
     expect(screen.getAllByText("Thinking...")).toHaveLength(1);
   });
 
@@ -390,6 +433,142 @@ describe("BlockRenderer dispatch", () => {
 
     expect(screen.getByText("*settled")).toBeInTheDocument();
     expect(container.querySelector("em")).toBeNull();
+  });
+
+  it("keeps terminal-style • bullet lines on separate lines (remark-breaks)", () => {
+    // Harnesses like Claude Code emit bullets as • characters single-newline
+    // separated, which aren't markdown list markers. Without `breaks`,
+    // CommonMark merges the lines into one paragraph; the terminal view shows
+    // them line-separated, so the chat view must too.
+    const { container } = renderMarkdownText("• first\n• second");
+
+    expect(container.querySelectorAll("br").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/• first/)).toBeDefined();
+    expect(screen.getByText(/• second/)).toBeDefined();
+  });
+
+  it("renders a streamed reply's markdown as written once it settles", () => {
+    // Unclosed syntax is closed only while text streams, so a settled reply matches its reload.
+    const view = (item: RenderItem, sessionStatus: "running" | "idle") => (
+      <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+        <BlockRenderer items={[item]} sessionStatus={sessionStatus} />
+      </FileViewerContext.Provider>
+    );
+    const { container, rerender } = render(
+      view(
+        { kind: "text", itemId: "live:t1", text: "*settled", final: false, streamKey: "text#0" },
+        "running",
+      ),
+    );
+    expect(container.querySelector("em")).toHaveTextContent("settled");
+
+    // The turn ends after its last delta already showed, so the text is unchanged.
+    rerender(
+      view(
+        { kind: "text", itemId: "t1", text: "*settled", final: true, streamKey: "text#0" },
+        "idle",
+      ),
+    );
+    expect(container.querySelector("em")).toBeNull();
+    expect(container).toHaveTextContent("*settled");
+  });
+
+  it.each([
+    ["at the top level", "See [the docs][docs].\n\n[docs]: https://example.com/docs"],
+    ["in a blockquote", "See [the docs][docs].\n\n> [docs]: https://example.com/docs"],
+    [
+      "in a blockquote inside a list item",
+      "See [the docs][docs].\n\n10. q\n\n    > [docs]: https://example.com/docs",
+    ],
+    [
+      "after CR line endings",
+      "See [the docs][docs].\n\nNotes.\r\r[docs]: https://example.com/docs",
+    ],
+    ["with a caret-only label", "See [the docs][^].\n\n[^]: https://example.com/docs"],
+  ])("resolves a settled streamed reply's reference link defined %s", (_where, text) => {
+    // Streamed text stays in streaming mode, which renders each block alone, so a
+    // reply with a link definition in another block settles into static mode.
+    render(
+      <TestProviders queryClient={new QueryClient()} fileViewerContext={FILE_VIEWER_NOOP}>
+        <BlockRenderer
+          items={[
+            {
+              kind: "text",
+              itemId: "t1",
+              text,
+              final: true,
+              streamKey: "text#0",
+            },
+          ]}
+          sessionStatus="idle"
+        />
+      </TestProviders>,
+    );
+
+    expect(screen.getByRole("link", { name: "the docs" })).toHaveAttribute(
+      "href",
+      "https://example.com/docs",
+    );
+  });
+
+  it("keeps a streamed reply's footnotes mounted as it settles", () => {
+    // Streamdown keeps a message with footnotes in one block, so they need no static switch.
+    const queryClient = new QueryClient();
+    const view = (sessionStatus: "running" | "idle") => (
+      <TestProviders queryClient={queryClient} fileViewerContext={FILE_VIEWER_NOOP}>
+        <BlockRenderer
+          items={[
+            {
+              kind: "text",
+              itemId: "t1",
+              text: "Claim.[^1]\n\n[^1]: A note.",
+              final: sessionStatus === "idle",
+              streamKey: "text#0",
+            },
+          ]}
+          sessionStatus={sessionStatus}
+        />
+      </TestProviders>
+    );
+    const { container, rerender } = render(view("running"));
+    const footnotes = container.querySelector("[data-footnotes]");
+    expect(footnotes).toHaveTextContent("A note.");
+
+    rerender(view("idle"));
+    expect(container.querySelector("[data-footnotes]")).toBe(footnotes);
+    expect(container.querySelector("[data-footnote-ref]")).toHaveTextContent("1");
+  });
+
+  it.each([
+    ["a definition", "See [a][docs].\n\n[docs]: https://example.com", true],
+    ["no space after the colon", "[docs]:/docs", true],
+    ["an escaped bracket in the label", String.raw`[foo\]]: /url`, true],
+    ["a definition in a list item", "- [docs]: https://example.com", true],
+    ["a definition on a list item's continuation", "10. See [docs][].\n\n    [docs]: /url", true],
+    ["a blockquote in a list item's continuation", "See [x][a].\n\n10. q\n\n    > [a]: /url", true],
+    ["a label split across lines", "See [foo bar][].\n\n[foo\nbar]: /url", true],
+    ["a label split across blockquote lines", "> [foo\n> bar]: /url", true],
+    ["a split label whose first line ends in a backslash", "[foo\\\nbar]: /url", true],
+    ["CR line endings", "See [docs][].\r\r[docs]: /docs", true],
+    // Code isn't parsed: matching there only keeps the static rendering.
+    ["a definition-like line in code", "```ini\n[docs]: x\n```", true],
+    ["an unescaped bracket in the label", "[foo[bar]: text", false],
+    ["a split label broken by a blank line", "[foo\n\nbar]: /url", false],
+    ["a footnote definition", "[^1]: A note.", false],
+    ["a caret-only label", "See [docs][^].\n\n[^]: https://example.com/docs", true],
+    ["plain prose", "Done. There are two names in the file.", false],
+  ])("mayDefineReferenceLink: %s", (_case, text, expected) => {
+    expect(mayDefineReferenceLink(text)).toBe(expected);
+  });
+
+  it("scans long pathological text in linear time", () => {
+    const started = performance.now();
+    expect(mayDefineReferenceLink("`".repeat(64_000))).toBe(false);
+    expect(mayDefineReferenceLink("[" + "a".repeat(64_000))).toBe(false);
+    expect(mayDefineReferenceLink("[a\n".repeat(20_000))).toBe(false);
+    expect(mayDefineReferenceLink(" ".repeat(64_000) + "x")).toBe(false);
+    expect(mayDefineReferenceLink("[" + "\\".repeat(64_000) + "]")).toBe(false);
+    expect(performance.now() - started).toBeLessThan(250);
   });
 
   it("uses streaming markdown mode only for the live trailing text item", () => {
@@ -502,45 +681,121 @@ describe("BlockRenderer dispatch", () => {
     expect(sections[1]!).not.toHaveClass("mt-2");
   });
 
-  it("labels the fold with only the hidden count while the tail streams", () => {
-    // The most-recent tools render as a visible tail OUTSIDE the fold, so
-    // the fold line describes only what's hidden ("Called 2 tools") — a
-    // whole-run count would double-count the tool cards visible below.
-    const tool = (n: number): RenderItem => ({
-      kind: "tool",
-      itemId: `fc_${n}`,
-      execution: {
-        name: `tool_${n}`,
-        arguments: {},
-        argsSummary: "",
-        callId: `c_${n}`,
-        agentName: "nessie",
-        executedBy: "server",
-        output: "ok",
-      },
-      output: "ok",
-      state: "output-available",
-      startedAt: null,
-      duration: undefined,
-    });
-    const items: RenderItem[] = [
-      { kind: "text", itemId: "m0", text: "Dispatching.", final: true },
-      tool(1),
-      tool(2),
-      tool(3),
-      tool(4),
-      tool(5),
-    ];
-    render(<BlockRenderer items={items} sessionStatus="running" />);
-    expect(screen.getByText("Called 2 tools")).toBeDefined();
-    expect(screen.queryByText("Called 5 tools")).toBeNull();
-    // The recent tools must be visible as a tail OUTSIDE the collapsed
-    // group — the most-recent tool renders (the collapsed group's content
-    // is unmounted), while an older one stays folded. Guards against a
-    // regression that folds everything.
-    expect(screen.getByText(/tool_5/)).toBeDefined();
-    expect(screen.queryByText(/tool_1/)).toBeNull();
-  });
+  it.each([false, true])(
+    "shows only the live tool heading until opened, including for burst arrivals (notice after = %s)",
+    (noticeAfter) => {
+      const tool = (n: number, name = "Bash"): Extract<RenderItem, { kind: "tool" }> => ({
+        kind: "tool",
+        itemId: `fc_${n}`,
+        execution: {
+          name,
+          arguments: { command: `echo ${n}` },
+          argsSummary: "",
+          callId: `c_${n}`,
+          agentName: "nessie",
+          executedBy: "server",
+          output: String(n),
+        },
+        output: String(n),
+        state: "output-available",
+        startedAt: null,
+        duration: 0.017,
+      });
+      const view = (calls: RenderItem[]) => (
+        <MemoryRouter>
+          <BlockRenderer
+            items={[
+              { kind: "text", itemId: "m0", text: "Dispatching.", final: true },
+              ...calls,
+              ...(noticeAfter
+                ? [{ kind: "subagent_activity", itemId: "n1", data: {} } satisfies RenderItem]
+                : []),
+            ]}
+            sessionStatus="running"
+          />
+        </MemoryRouter>
+      );
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const calls = Array.from({ length: 6 }, (_, i) => tool(i + 1));
+      const first = { ...calls[0]!, startedAt: performance.now() / 1000 };
+      const { container, rerender } = render(
+        view([{ ...first, state: "input-available", output: null, duration: undefined }]),
+        { wrapper: TooltipProvider },
+      );
+      const heading = screen.getByRole("button");
+      expect(heading).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByTitle("echo 1")).toBeNull();
+      expect(screen.queryByTestId("running-dot")).toBeNull();
+      fireEvent.click(heading);
+      const firstRow = screen.getByTitle("echo 1");
+      expect(within(firstRow).getByTestId("running-dot")).toBeVisible();
+      rerender(view([first]));
+      expect(screen.getByRole("button", { name: "Ran 1 shell command" })).toBe(heading);
+      expect(within(firstRow).queryByTestId("running-dot")).toBeNull();
+      act(() => vi.advanceTimersByTime(5_000));
+      expect(firstRow).toHaveTextContent("17ms");
+      fireEvent.click(heading);
+
+      rerender(view(calls));
+      expect(screen.getByRole("button", { name: "Ran 6 shell commands" })).toBe(heading);
+      expect(screen.getByText("Ran 6 shell commands")).toHaveClass("motion-safe:shimmer");
+      expect(screen.getAllByRole("button")).toEqual([heading]);
+
+      fireEvent.click(heading);
+      const rows = calls.map((_, i) => screen.getByTitle(`echo ${i + 1}`));
+      expect(screen.getAllByRole("button")).toEqual([heading, ...rows]);
+      expect(container.querySelector(".animate-spin")).toBeNull();
+      fireEvent.click(rows[2]!);
+
+      const nativeSearch: RenderItem = {
+        kind: "native_tool",
+        itemId: "native_search",
+        toolType: "web_search",
+        label: "Web search",
+        data: {},
+      };
+      rerender(view([...calls, nativeSearch]));
+      const mixedHeading = screen.getByRole("button", {
+        name: "Ran 6 shell commands, ran 1 search",
+      });
+      expect(mixedHeading).toBe(heading);
+      expect(mixedHeading).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByTitle("echo 3")).toBe(rows[2]);
+      expect(rows[2]).toHaveAttribute("aria-expanded", "true");
+      expect(rows[2]).toHaveTextContent("17ms");
+      expect(screen.getByText("Web search")).toBeVisible();
+
+      const fileRead: RenderItem = {
+        ...tool(7),
+        execution: { ...tool(7).execution, name: "Read", arguments: { file_path: "notes.md" } },
+        output: null,
+        state: "input-available",
+        duration: undefined,
+      };
+      const laterRun = [tool(9, "sys_session_send"), fileRead];
+      const parallelCall = tool(8);
+      const pending = { ...parallelCall, state: "input-available", output: null } as const;
+      rerender(view([...calls, nativeSearch, pending, ...laterRun]));
+      expect(within(heading).getByText(/shell commands/)).toHaveClass("motion-safe:shimmer");
+      expect(screen.getByTitle("echo 3")).toBe(rows[2]);
+      expect(rows[2]).toHaveAttribute("aria-expanded", "true");
+
+      rerender(view([...calls, nativeSearch, parallelCall, ...laterRun]));
+      expect(within(heading).getByText(/shell commands/)).not.toHaveClass("motion-safe:shimmer");
+      expect(screen.getByTitle("echo 3")).toBe(rows[2]);
+      expect(rows[2]).toHaveAttribute("aria-expanded", "true");
+      expect(heading).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByRole("button", { name: "Reading 1 file" })).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+      expect(screen.getByText("Reading 1 file")).toHaveClass("motion-safe:shimmer");
+      expect(screen.queryByText("notes.md")).toBeNull();
+    },
+  );
 
   describe("settled-turn process fold (Worked row)", () => {
     const tool = (n: number, name = `tool_${n}`): RenderItem => ({
@@ -588,19 +843,23 @@ describe("BlockRenderer dispatch", () => {
       const runTrigger = runLabel.closest("button");
       expect(runTrigger?.firstElementChild).toBe(runLabel);
       expect(runTrigger?.lastElementChild?.tagName.toLowerCase()).toBe("svg");
-      expect(runTrigger).toHaveClass("text-chat");
+      expect(runTrigger).toHaveClass("text-ui");
       expect(runTrigger).not.toHaveClass("text-sm");
       fireEvent.click(runTrigger!);
-      const individualToolTrigger = screen.getByText(/tool_3/).closest("button");
-      expect(individualToolTrigger).toHaveClass("text-chat");
-      expect(individualToolTrigger).not.toHaveClass("text-sm");
+      const individualToolTrigger = screen.getByText("Tool 3").closest("button");
+      expect(individualToolTrigger).toHaveClass("text-sm");
       // The answer remains visible after expansion too.
       expect(screen.getByText("All done here.")).toBeDefined();
     });
 
     it("keeps the answer and follow-up in order around separate work runs", () => {
       const items: RenderItem[] = [
-        { kind: "reasoning", itemId: "r0", text: "Considering the request.", duration: 4 },
+        {
+          kind: "reasoning",
+          itemId: "r0",
+          text: "Considering the request.\n\nChecking the inputs.",
+          duration: 4,
+        },
         tool(1, "Bash"),
         { kind: "text", itemId: "m0", text: "Here is the substantive answer.", final: true },
         tool(2, "Agent"),
@@ -623,13 +882,13 @@ describe("BlockRenderer dispatch", () => {
       expect(
         folds[1]!.compareDocumentPosition(followUp) & Node.DOCUMENT_POSITION_FOLLOWING,
       ).toBeTruthy();
-      expect(screen.queryByText("Considering the request.")).toBeNull();
+      expect(screen.queryByText("Checking the inputs.")).toBeNull();
       fireEvent.click(folds[0]!);
       expect(folds[0]).toHaveAttribute("aria-expanded", "true");
       expect(folds[1]).toHaveAttribute("aria-expanded", "false");
       expect(screen.getByText("Ran 1 shell command")).toBeDefined();
-      fireEvent.click(screen.getByText(/Thought for/));
-      expect(screen.getByText("Considering the request.")).toBeDefined();
+      fireEvent.click(screen.getByRole("button", { name: "Thinking: Considering the request." }));
+      expect(screen.getByText("Checking the inputs.")).toBeDefined();
       fireEvent.click(folds[1]!);
       expect(folds[0]).toHaveAttribute("aria-expanded", "true");
       expect(folds[1]).toHaveAttribute("aria-expanded", "true");
@@ -707,8 +966,8 @@ describe("BlockRenderer dispatch", () => {
       const trigger = screen.getByRole("button", { name: "Worked" });
       expect(trigger).toHaveAttribute("type", "button");
       expect(trigger).toHaveAttribute("aria-expanded", "false");
-      expect(trigger).toHaveClass("gap-2", "py-1");
-      expect(trigger).toHaveClass("text-chat");
+      expect(trigger).toHaveClass("gap-1", "py-1");
+      expect(trigger).toHaveClass("text-ui");
       expect(trigger).not.toHaveClass("text-sm");
       expect(trigger).not.toHaveClass("w-full");
       expect(trigger.querySelector(".border-t")).toBeNull();
@@ -754,67 +1013,510 @@ describe("BlockRenderer dispatch", () => {
       expect(screen.getByText("Called 1 tool")).toBeDefined();
     });
 
-    describe("expand scroll-into-view", () => {
-      // jsdom has no scrollIntoView — install a spy so the scroll path is
-      // observable (and its absence provable).
-      const scrollSpy = vi.fn();
-      beforeEach(() => {
-        (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView = scrollSpy;
+    function recordAnswerFades() {
+      const previousAnimate = Object.getOwnPropertyDescriptor(Element.prototype, "animate");
+      const fades: { node: Element; delay: number }[] = [];
+      Object.defineProperty(Element.prototype, "animate", {
+        configurable: true,
+        value(this: Element, _frames: unknown, options: KeyframeAnimationOptions) {
+          fades.push({ node: this, delay: options.delay ?? 0 });
+          return { cancel: () => {} };
+        },
       });
-      afterEach(() => {
-        scrollSpy.mockReset();
-        delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+      onTestFinished(() => {
+        if (previousAnimate) Object.defineProperty(Element.prototype, "animate", previousAnimate);
+        else Reflect.deleteProperty(Element.prototype, "animate");
+      });
+      return fades;
+    }
+
+    it("reveals a new final answer below Worked, then its actions, without replaying it", () => {
+      const fades = recordAnswerFades();
+      const commentary: RenderItem = {
+        kind: "text",
+        itemId: "intro",
+        final: true,
+        phase: "commentary",
+        text: "I'll check.",
+      };
+      const trace = [commentary, tool(1, "Bash")];
+      const answer: RenderItem = {
+        kind: "text",
+        itemId: "answer",
+        final: true,
+        phase: "final_answer",
+        text: "Summary with **emphasis**.\n\n- First\n- Second\n- Third",
+      };
+      const view = (items: RenderItem[], status: "running" | "idle") => (
+        <div data-role="assistant">
+          <div>
+            <BlockRenderer items={items} sessionStatus={status} workedForS={9} />
+          </div>
+          <div data-assistant-actions="">
+            <button type="button">Copy</button>
+          </div>
+        </div>
+      );
+      const { rerender, unmount } = render(view(trace, "running"));
+      expect(screen.getByText("I'll check.")).toBeVisible();
+      expect(fades).toHaveLength(0);
+      rerender(view([...trace, answer], "running"));
+      const heading = screen.getByRole("button", { name: "Worked for 9s" });
+      expect(fades.map(({ node }) => node.tagName)).toEqual([
+        "BUTTON",
+        "P",
+        "LI",
+        "LI",
+        "LI",
+        "BUTTON",
+      ]);
+      expect(fades[0]!.node).toBe(heading);
+      expect(fades[0]!.delay).toBe(0);
+      expect(fades[1]!.delay).toBeGreaterThan(0);
+      expect(fades[4]!.delay - fades[1]!.delay).toBeCloseTo(240);
+      expect(fades[5]!.node).toBe(screen.getByRole("button", { name: "Copy" }));
+      expect(fades[5]!.delay - fades[4]!.delay).toBeCloseTo(140);
+      const paragraph = screen.getByText("emphasis").closest("p");
+      rerender(view([...trace, answer], "idle"));
+      expect(screen.getByText("emphasis").closest("p")).toBe(paragraph);
+      expect(fades).toHaveLength(6);
+      unmount();
+      render(view([...trace, answer], "idle"));
+      expect(fades).toHaveLength(6);
+    });
+
+    it("fades only new paragraphs when the final label arrives mid-stream", async () => {
+      const fades = recordAnswerFades();
+      const answer: Extract<RenderItem, { kind: "text" }> = {
+        kind: "text",
+        itemId: "answer",
+        streamKey: "text#1",
+        final: false,
+        text: "First.",
+      };
+      const view = (text: typeof answer) => (
+        <div data-role="assistant">
+          <div>
+            <BlockRenderer items={[tool(1), text]} sessionStatus="running" />
+          </div>
+          <div data-assistant-actions="">
+            <button type="button">Copy</button>
+          </div>
+        </div>
+      );
+      const { rerender } = render(view(answer));
+      const first = screen.getByText("First.");
+      const marked = { ...answer, phase: "final_answer" } as const;
+      rerender(view(marked));
+      expect(screen.getByRole("button", { name: "Worked" })).toBeVisible();
+      expect(fades.map(({ node }) => node.tagName)).toEqual(["BUTTON"]);
+      rerender(view({ ...marked, text: "First.\n\nSecond." }));
+      const second = await screen.findByText("Second.");
+      await waitFor(() => expect(fades.map(({ node }) => node)).toContain(second));
+      expect(fades.find(({ node }) => node === second)?.delay).toBe(0);
+      expect(fades.some(({ node }) => node === first)).toBe(false);
+      const actions = screen.getByText("Copy");
+      expect(fades.some(({ node }) => node === actions)).toBe(false);
+      rerender(view({ ...marked, text: "First.\n\nSecond.", final: true }));
+      await waitFor(() => expect(fades.at(-1)?.node).toBe(actions));
+    });
+
+    it("shows the final answer immediately with reduced motion", () => {
+      const fades = recordAnswerFades();
+      const original = window.matchMedia.bind(window);
+      const preference = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+        ...original(query),
+        matches: query === "(prefers-reduced-motion: reduce)",
+      }));
+      onTestFinished(() => preference.mockRestore());
+      const trace = [tool(1)];
+      const { rerender } = render(<BlockRenderer items={trace} sessionStatus="running" />);
+      rerender(
+        <BlockRenderer
+          items={[
+            ...trace,
+            {
+              kind: "text",
+              itemId: "answer",
+              final: true,
+              phase: "final_answer",
+              text: "Found it.",
+            },
+          ]}
+          sessionStatus="idle"
+        />,
+      );
+      expect(screen.getByRole("button", { name: "Worked" })).toBeVisible();
+      expect(screen.getByText("Found it.")).toBeVisible();
+      expect(fades).toHaveLength(0);
+    });
+
+    it("stages a newly completed unlabelled answer but keeps already streamed text visible", async () => {
+      const calls = [tool(1, "Bash")];
+      const answer: RenderItem = {
+        kind: "text",
+        itemId: "answer",
+        final: true,
+        text: "Found it.",
+        streamKey: "text#1",
+      };
+      const view = (items: RenderItem[], status: "running" | "idle") => (
+        <BlockRenderer items={items} sessionStatus={status} />
+      );
+      const { rerender, unmount } = render(view(calls, "running"));
+      rerender(view([...calls, answer], "idle"));
+      const section = screen.getByTestId("assistant-text-section");
+      expect(section).toHaveAttribute("data-answer-waiting");
+      await screen.findByRole("button", { name: "Worked" });
+      expect(section).not.toHaveAttribute("data-answer-waiting");
+      unmount();
+
+      const streamed = render(view([...calls, { ...answer, final: false }], "running"));
+      const paragraph = screen.getByText("Found it.");
+      streamed.rerender(view([...calls, answer], "idle"));
+      expect(screen.getByText("Found it.")).toBe(paragraph);
+      expect(screen.getByTestId("assistant-text-section")).not.toHaveAttribute(
+        "data-answer-waiting",
+      );
+    });
+
+    it("folds Codex commentary into one row without the opt-in", () => {
+      const items: RenderItem[] = [
+        {
+          kind: "text",
+          itemId: "m0",
+          text: "Reading the tests.",
+          final: true,
+          phase: "commentary",
+        },
+        tool(1, "Bash"),
+        { kind: "text", itemId: "m1", text: "Adding the case.", final: true, phase: "commentary" },
+        tool(2, "Bash"),
+        { kind: "text", itemId: "m2", text: "Added the test.", final: true, phase: "final_answer" },
+      ];
+      const view = render(<BlockRenderer items={items} sessionStatus="idle" workedForS={9} />);
+      expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(1);
+      expect(screen.getByRole("button", { name: "Worked for 9s" })).toBeDefined();
+      expect(screen.queryByText("Reading the tests.")).toBeNull();
+      expect(screen.getByText("Added the test.")).toBeDefined();
+
+      // A Codex bubble that ends without a marked answer keeps its last message.
+      view.rerender(<BlockRenderer items={items.slice(0, 4)} sessionStatus="idle" />);
+      expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(2);
+      expect(screen.getByText("Adding the case.")).toBeDefined();
+      expect(screen.queryByText("Reading the tests.")).toBeNull();
+    });
+
+    describe("with foldNarration", () => {
+      it("folds narration and work behind one row, leaving the last message", () => {
+        const items: RenderItem[] = [
+          { kind: "text", itemId: "m0", text: "I'll write the placeholder first.", final: true },
+          tool(1, "Bash"),
+          { kind: "text", itemId: "m1", text: "Encrypting it now.", final: true },
+          tool(2, "Bash"),
+          { kind: "reasoning", itemId: "r0", text: "Checking the output.", duration: 2 },
+          { kind: "text", itemId: "m2", text: "Lorem ipsum dolor sit amet.", final: true },
+          { kind: "reasoning", itemId: "r1", text: "Wrapping up.", duration: 1 },
+        ];
+        render(<BlockRenderer items={items} sessionStatus="idle" workedForS={24} foldNarration />);
+
+        const fold = screen.getByRole("button", { name: "Worked for 24s" });
+        expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(1);
+        const answer = screen.getByText("Lorem ipsum dolor sit amet.");
+        expect(
+          fold.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+        expect(screen.queryByText("I'll write the placeholder first.")).toBeNull();
+        expect(screen.queryByText("Encrypting it now.")).toBeNull();
+
+        fireEvent.click(fold);
+        const first = screen.getByText("I'll write the placeholder first.");
+        const second = screen.getByText("Encrypting it now.");
+        expect(
+          first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+        expect(
+          second.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
       });
 
+      it("folds progress messages in a turn without tool calls", () => {
+        const items: RenderItem[] = [
+          { kind: "text", itemId: "m0", text: "I'll show a few progress updates.", final: true },
+          { kind: "text", itemId: "m1", text: "Read the message.", final: true },
+          { kind: "text", itemId: "m2", text: "Final placeholder answer.", final: true },
+        ];
+        const view = render(<BlockRenderer items={items} sessionStatus="idle" />);
+        expect(screen.queryByTestId("turn-worked-fold")).toBeNull();
+        expect(screen.getByText("Read the message.")).toBeDefined();
+
+        view.rerender(<BlockRenderer items={items} sessionStatus="idle" foldNarration />);
+        return waitFor(() => {
+          expect(screen.getByRole("button", { name: "Worked" })).toBeDefined();
+          expect(screen.queryByText("Read the message.")).toBeNull();
+          expect(screen.getByText("Final placeholder answer.")).toBeDefined();
+        });
+      });
+
+      it("merges trailing reasoning into the same fold in a turn without tool calls", () => {
+        const items: RenderItem[] = [
+          { kind: "text", itemId: "m0", text: "Gathering context.", final: true },
+          { kind: "text", itemId: "m1", text: "Final placeholder answer.", final: true },
+          { kind: "reasoning", itemId: "r0", text: "Wrapping up.", duration: 1 },
+        ];
+        render(<BlockRenderer items={items} sessionStatus="idle" foldNarration />);
+        expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(1);
+        const fold = screen.getByRole("button", { name: "Worked" });
+        const answer = screen.getByText("Final placeholder answer.");
+        expect(
+          fold.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+        expect(screen.queryByText("Gathering context.")).toBeNull();
+      });
+
+      it("folds only Codex commentary when the turn reports answer phases", () => {
+        const items: RenderItem[] = [
+          { kind: "text", itemId: "m0", text: "Plan: multiply, then save.", final: true },
+          {
+            kind: "text",
+            itemId: "m1",
+            text: "Multiplying first.",
+            final: true,
+            phase: "commentary",
+          },
+          tool(1, "Bash"),
+          {
+            kind: "text",
+            itemId: "m2",
+            text: "17 × 23 = 391.",
+            final: true,
+            phase: "partial_answer",
+          },
+          tool(2, "Bash"),
+          { kind: "text", itemId: "m3", text: "Done.", final: true, phase: "final_answer" },
+        ];
+        render(<BlockRenderer items={items} sessionStatus="idle" foldNarration />);
+        expect(screen.queryByText("Multiplying first.")).toBeNull();
+        // Answer text and an unlabelled message stay visible beside the folds.
+        expect(screen.getByText("17 × 23 = 391.")).toBeDefined();
+        expect(screen.getByText("Done.")).toBeDefined();
+        expect(screen.getByText("Plan: multiply, then save.")).toBeDefined();
+        expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(2);
+      });
+
+      it("folds commentary that follows the final answer", () => {
+        const items: RenderItem[] = [
+          { kind: "text", itemId: "m0", text: "It is 391.", final: true, phase: "final_answer" },
+          tool(1, "Bash"),
+          { kind: "text", itemId: "m1", text: "Saved it.", final: true, phase: "commentary" },
+        ];
+        render(<BlockRenderer items={items} sessionStatus="idle" foldNarration />);
+        expect(screen.getByText("It is 391.")).toBeDefined();
+        expect(screen.queryByText("Saved it.")).toBeNull();
+      });
+
+      it("falls back to the last message when no answer phase is reported", () => {
+        const items: RenderItem[] = [
+          { kind: "text", itemId: "m0", text: "Checking.", final: true, phase: "commentary" },
+          tool(1, "Bash"),
+          { kind: "text", itemId: "m1", text: "Still checking.", final: true, phase: "commentary" },
+        ];
+        render(<BlockRenderer items={items} sessionStatus="idle" foldNarration />);
+        expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(1);
+        expect(screen.queryByText("Checking.")).toBeNull();
+        expect(screen.getByText("Still checking.")).toBeDefined();
+      });
+
+      it("leaves a single-message turn and a live turn unfolded until it settles", () => {
+        const answerOnly: RenderItem[] = [
+          { kind: "text", itemId: "m0", text: "Just the answer.", final: true },
+        ];
+        const view = render(
+          <BlockRenderer items={answerOnly} sessionStatus="idle" foldNarration />,
+        );
+        expect(screen.queryByTestId("turn-worked-fold")).toBeNull();
+
+        const live: RenderItem[] = [
+          { kind: "text", itemId: "m0", text: "Starting.", final: true },
+          tool(1, "Bash"),
+          { kind: "text", itemId: "m1", text: "Still going.", final: true },
+        ];
+        view.rerender(
+          <BlockRenderer
+            items={live}
+            sessionStatus="running"
+            turnLifecycle="streaming"
+            foldNarration
+          />,
+        );
+        expect(screen.queryByTestId("turn-worked-fold")).toBeNull();
+        expect(screen.getByText("Starting.")).toBeDefined();
+
+        view.rerender(
+          <BlockRenderer
+            items={live}
+            sessionStatus="idle"
+            turnLifecycle="completed"
+            foldNarration
+          />,
+        );
+        return waitFor(() => {
+          expect(screen.getByRole("button", { name: "Worked" })).toBeDefined();
+          expect(screen.queryByText("Starting.")).toBeNull();
+          expect(screen.getByText("Still going.")).toBeDefined();
+        });
+      });
+
+      it("keeps a terminal error turn and pending approvals visible", () => {
+        const failed: RenderItem[] = [
+          { kind: "text", itemId: "m0", text: "Trying the build.", final: true },
+          tool(1, "Bash"),
+          { kind: "text", itemId: "m1", text: "Build output looked odd.", final: true },
+          { kind: "error", itemId: null, source: "", code: "server_error", message: "Failed." },
+        ];
+        const view = render(<BlockRenderer items={failed} sessionStatus="idle" foldNarration />);
+        expect(screen.queryByTestId("turn-worked-fold")).toBeNull();
+        expect(screen.getByText("Trying the build.")).toBeDefined();
+        view.unmount();
+
+        const parked: RenderItem[] = [
+          { kind: "text", itemId: "m0", text: "Need approval.", final: true },
+          tool(1, "Bash"),
+          elicitation("pending", null),
+          { kind: "text", itemId: "m1", text: "Waiting on you.", final: true },
+        ];
+        const parkedView = render(
+          <BlockRenderer items={parked} sessionStatus="idle" foldNarration />,
+        );
+        expect(screen.getByRole("button", { name: "Worked" })).toBeDefined();
+        expect(screen.queryByText("Need approval.")).toBeNull();
+        expect(screen.getByText("Waiting on you.")).toBeDefined();
+        expect(screen.getByText("Claude wants to call Bash", { exact: false })).toBeDefined();
+
+        // A fold that has shown stays latched, so mount the parked turn fresh.
+        parkedView.unmount();
+        render(
+          <BlockRenderer
+            items={parked}
+            sessionStatus="idle"
+            isLastAssistant
+            hasPendingElicitation
+            foldNarration
+          />,
+        );
+        expect(screen.queryByTestId("turn-worked-fold")).toBeNull();
+        expect(screen.getByText("Need approval.")).toBeDefined();
+      });
+
+      it("keeps narration visible in a turn that failed or hit a denial", () => {
+        const denied: RenderItem[] = [
+          { kind: "text", itemId: "m0", text: "Trying the deploy.", final: true },
+          tool(1, "Bash"),
+          { kind: "policy_denied", itemId: null, reason: "Blocked.", phase: "request" },
+          { kind: "text", itemId: "m1", text: "Deploy was blocked.", final: true },
+        ];
+        const view = render(<BlockRenderer items={denied} sessionStatus="idle" foldNarration />);
+        expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(1);
+        expect(screen.getByText("Trying the deploy.")).toBeDefined();
+        expect(screen.getByText("Deploy was blocked.")).toBeDefined();
+
+        const items: RenderItem[] = [
+          { kind: "text", itemId: "m0", text: "Starting the build.", final: true },
+          tool(1, "Bash"),
+          { kind: "text", itemId: "m1", text: "Partial output.", final: true },
+        ];
+        for (const turnLifecycle of ["failed", "cancelled", "incomplete"] as const) {
+          view.rerender(
+            <BlockRenderer
+              items={items}
+              sessionStatus="idle"
+              turnLifecycle={turnLifecycle}
+              foldNarration
+            />,
+          );
+          expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(1);
+          expect(screen.getByText("Starting the build.")).toBeDefined();
+        }
+      });
+
+      it("still folds narration after a retry that succeeded", () => {
+        const items: RenderItem[] = [
+          { kind: "text", itemId: "m0", text: "Calling the model.", final: true },
+          { kind: "retry", itemId: null, source: "", attempt: 1, maxAttempts: 3, delaySeconds: 1 },
+          tool(1, "Bash"),
+          { kind: "text", itemId: "m1", text: "All done.", final: true },
+        ];
+        render(<BlockRenderer items={items} sessionStatus="idle" foldNarration />);
+        expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(1);
+        expect(screen.queryByText("Calling the model.")).toBeNull();
+        expect(screen.getByText("All done.")).toBeDefined();
+      });
+
+      // The rule is decided per bubble, so a commentary-only bubble falls back too.
+      it.each([undefined, "commentary" as const])(
+        "keeps a continued bubble's last message visible (phase: %s)",
+        (phase) => {
+          // A later bubble may answer a wake or a question card, not this turn.
+          const items: RenderItem[] = [
+            { kind: "text", itemId: "m0", text: "Dispatching sub-agents.", final: true, phase },
+            tool(1, "Agent"),
+            { kind: "text", itemId: "m1", text: "Here is the answer.", final: true, phase },
+          ];
+          const inputs = { items, sessionStatus: "idle" as const, continued: true };
+          expect(rendersOnlyWorkedFold({ ...inputs, foldNarration: true })).toBe(false);
+          render(<BlockRenderer {...inputs} foldNarration />);
+          expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(1);
+          expect(screen.getByText("Here is the answer.")).toBeDefined();
+          expect(screen.queryByText("Dispatching sub-agents.")).toBeNull();
+
+          const textOnly = { ...inputs, items: [items[0]!, items[2]!] };
+          expect(rendersOnlyWorkedFold({ ...textOnly, foldNarration: true })).toBe(false);
+        },
+      );
+
+      it("keeps the last non-blank message as the answer", () => {
+        const items: RenderItem[] = [
+          { kind: "text", itemId: "m0", text: "Looking into it.", final: true },
+          tool(1, "Bash"),
+          { kind: "text", itemId: "m1", text: "The real answer.", final: true },
+          { kind: "text", itemId: "m2", text: "  \n", final: true },
+        ];
+        render(<BlockRenderer items={items} sessionStatus="idle" foldNarration />);
+        expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(1);
+        expect(screen.getByText("The real answer.")).toBeDefined();
+        expect(screen.queryByText("Looking into it.")).toBeNull();
+      });
+    });
+
+    describe("expanding traces in place", () => {
       const settledItems = (): RenderItem[] => [
         tool(1),
         { kind: "text", itemId: "m1", text: "Done.", final: true },
       ];
 
-      it("snaps the row into view on a user expand", () => {
-        // Growing the trace never keeps the row put on its own: the
-        // stick-to-bottom scroller re-pins the bottom on the last turn,
-        // and native scroll anchoring pins the answer elsewhere. Every
-        // user expand snaps the row to the top so the trace reads from
-        // its beginning.
+      it("pauses follow on manual expansion at every level and keeps the clicked heading in place", () => {
+        const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+        onTestFinished(() => scroll.mockRestore());
+        const pauseFollow = vi.fn();
         render(
-          <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-            <BlockRenderer items={settledItems()} sessionStatus="idle" />
-          </FileViewerContext.Provider>,
-        );
-        fireEvent.click(screen.getByText("Worked"));
-        expect(screen.getByText("Called 1 tool")).toBeDefined();
-        expect(scrollSpy).toHaveBeenCalledTimes(1);
-        expect(scrollSpy).toHaveBeenCalledWith({ block: "start" });
-      });
-
-      it("releases the stick-to-bottom lock before snapping", () => {
-        // Viewing the last turn the view is pinned; without the release
-        // the library's resize-driven scrollToBottom overrides the snap
-        // (isAtBottom is still true from the pre-click view) and the
-        // click appears to do nothing.
-        lockState.isAtBottom = true;
-        lockState.escapedFromLock = false;
-        lockStopScroll.mockReset();
-        render(
-          <ConversationScrollLockContext.Provider value={lockValue}>
+          <TraceExpansionContext.Provider value={pauseFollow}>
             <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
               <BlockRenderer items={settledItems()} sessionStatus="idle" />
             </FileViewerContext.Provider>
-          </ConversationScrollLockContext.Provider>,
+          </TraceExpansionContext.Provider>,
         );
-        fireEvent.click(screen.getByText("Worked"));
-        expect(lockStopScroll).toHaveBeenCalledTimes(1);
-        expect(lockState.isAtBottom).toBe(false);
-        expect(lockState.escapedFromLock).toBe(true);
-        expect(scrollSpy).toHaveBeenCalledWith({ block: "start" });
+        for (const [i, name] of ["Worked", "Called 1 tool", "Tool 1"].entries()) {
+          const trigger = screen.getByRole("button", { name, expanded: false });
+          fireEvent.click(trigger);
+          expect(trigger).toHaveAttribute("aria-expanded", "true");
+          expect(pauseFollow).toHaveBeenCalledTimes(i + 1);
+        }
+        fireEvent.click(screen.getByRole("button", { name: "Tool 1", expanded: true }));
+        expect(pauseFollow).toHaveBeenCalledTimes(3);
+        expect(scroll).not.toHaveBeenCalled();
       });
 
-      it("parks the scroller's scroll anchoring for the expand animation", () => {
-        // Even a fits-on-screen expand grows the trace over the 200ms
-        // height animation; with anchoring live, the browser pins the
-        // answer below and glides the row off the top. The scroller
-        // must run with overflow-anchor: none for the hold window.
+      it("holds native scroll anchoring through overlapping expansions", () => {
         vi.useFakeTimers();
         try {
           render(
@@ -826,20 +1528,21 @@ describe("BlockRenderer dispatch", () => {
           );
           const scroller = screen.getByTestId("scroller");
           fireEvent.click(screen.getByText("Worked"));
-          expect(scroller.style.overflowAnchor).toBe("none");
-          act(() => {
-            vi.advanceTimersByTime(400);
-          });
-          expect(scroller.style.overflowAnchor).toBe("");
+          expect(scroller).toHaveAttribute("data-expanding-trace");
+          act(() => vi.advanceTimersByTime(250));
+          fireEvent.click(screen.getByRole("button", { name: "Called 1 tool" }));
+          act(() => vi.advanceTimersByTime(200));
+          expect(scroller).toHaveAttribute("data-expanding-trace");
+          act(() => vi.advanceTimersByTime(200));
+          expect(scroller).not.toHaveAttribute("data-expanding-trace");
         } finally {
           vi.useRealTimers();
         }
       });
 
       it("never scrolls on the animateCollapse mount-close cycle", async () => {
-        // The fold appearing over a watched settle mounts OPEN and closes
-        // a frame later — programmatic, not a user expand; scrolling
-        // there would yank the reader away from the answer.
+        const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+        onTestFinished(() => scroll.mockRestore());
         const { rerender } = render(
           <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
             <BlockRenderer items={settledItems()} sessionStatus="idle" turnLifecycle="streaming" />
@@ -852,7 +1555,7 @@ describe("BlockRenderer dispatch", () => {
         );
         await waitFor(() => expect(screen.getByTestId("turn-worked-fold")).toBeDefined());
         await waitFor(() => expect(screen.queryByText("Called 1 tool")).toBeNull());
-        expect(scrollSpy).not.toHaveBeenCalled();
+        expect(scroll).not.toHaveBeenCalled();
       });
     });
 
@@ -922,10 +1625,165 @@ describe("BlockRenderer dispatch", () => {
         </FileViewerContext.Provider>,
       );
       // The dispatch card and both assistant messages stay visible.
-      expect(screen.getByText(/sys_session_send/)).toBeDefined();
+      expect(screen.getByText("Start child session:")).toBeDefined();
       expect(screen.getByText("Dispatching.")).toBeDefined();
-      expect(screen.queryByText(/tool_1/)).toBeNull();
+      expect(screen.queryByText("Tool 1")).toBeNull();
       expect(screen.getByText("Relayed.")).toBeDefined();
+    });
+
+    const messageToWorker = (output: string | null, state: ToolState): RenderItem => ({
+      kind: "tool",
+      itemId: "fc_message",
+      execution: {
+        name: "mcp__omnigent__sys_session_message",
+        arguments: { session_id: "s_worker", message: "Reproduce the bug.\n\nList the carts." },
+        argsSummary: "",
+        callId: "c_message",
+        agentName: "nessie",
+        executedBy: "server",
+        output,
+      },
+      output,
+      state,
+      startedAt: null,
+      duration: undefined,
+    });
+
+    function renderWithWorker(items: RenderItem[], sessionStatus: "idle" | "running" = "idle") {
+      const client = new QueryClient();
+      client.setQueryData(["session", "s_worker"], {
+        title: "Repro worker",
+        parentSessionId: null,
+      });
+      render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter>
+            <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+              <BlockRenderer items={items} sessionStatus={sessionStatus} />
+            </FileViewerContext.Provider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    }
+
+    it("shows an accepted message to another session once, as a To… row outside the fold", () => {
+      renderWithWorker([
+        { kind: "text", itemId: "m0", text: "Briefing the worker.", final: true },
+        messageToWorker('{"queued": true, "item_id": "i_1"}', "output-available"),
+        tool(1),
+        { kind: "text", itemId: "m1", text: "Briefed.", final: true },
+      ]);
+      expect(screen.getByTestId("outbound-session-message")).toHaveAttribute("data-status", "sent");
+      expect(screen.getByTestId("message-destination").textContent).toBe("To@Repro worker");
+      expect(screen.getByRole("link", { name: "@Repro worker" })).toHaveAttribute(
+        "href",
+        "/c/s_worker",
+      );
+      expect(screen.getByTestId("expand-sent-message").textContent).toBe("Reproduce the bug.");
+      expect(screen.queryByText("List the carts.")).toBeNull();
+
+      // The fold holds only the other tool: the message is not also a tool row in there.
+      fireEvent.click(screen.getByRole("button", { name: "Worked" }));
+      expect(screen.getByText("Called 1 tool")).toBeDefined();
+      expect(screen.queryByText(/Session message/)).toBeNull();
+      expect(screen.getAllByTestId("outbound-session-message")).toHaveLength(1);
+
+      fireEvent.click(screen.getByTestId("expand-sent-message"));
+      expect(screen.getByText("List the carts.")).toBeDefined();
+      fireEvent.click(screen.getByTestId("collapse-sent-message"));
+      expect(screen.queryByText("List the carts.")).toBeNull();
+    });
+
+    it.each([
+      {
+        status: "sending",
+        output: null,
+        state: "input-available",
+        label: "Sending to@Repro worker",
+        note: "",
+        detail: null,
+      },
+      {
+        status: "not_sent",
+        output: '{"error": "Session message refused", "delivery": "refused"}',
+        state: "output-available",
+        label: "Not sent to@Repro worker",
+        note: "· Session message refused",
+        detail: "Session message refused",
+      },
+      {
+        status: "unconfirmed",
+        output: '{"error": "Delivery could not be confirmed", "delivery": "unconfirmed"}',
+        state: "output-available",
+        label: "Could not confirm send to@Repro worker",
+        note: "· don't resend automatically",
+        detail: "Delivery could not be confirmed",
+      },
+    ] as const)(
+      "labels a $status send without a message surface, expandable to its text",
+      ({ status, output, state, label, note, detail }) => {
+        renderWithWorker([messageToWorker(output, state)], "running");
+        const row = screen.getByTestId("outbound-session-message");
+        expect(row).toHaveAttribute("data-status", status);
+        expect(row).not.toHaveClass("ring-1");
+        expect(screen.getByTestId("message-destination").textContent).toBe(label);
+        const toggle = screen.getByTestId("toggle-unsent-message");
+        expect(toggle.textContent).toBe(note);
+        expect(screen.queryByText("List the carts.")).toBeNull();
+
+        fireEvent.click(toggle);
+        expect(toggle).toHaveAttribute("aria-expanded", "true");
+        expect(screen.getByText("List the carts.")).toBeDefined();
+        if (detail !== null) expect(screen.getByText(detail, { selector: "p" })).toBeDefined();
+      },
+    );
+
+    const slashReceipt = (name = "dev-productivity:simplify"): RenderItem => ({
+      kind: "slash_command",
+      itemId: "sc_turn",
+      slashKind: "skill",
+      name,
+      arguments: "",
+      output: null,
+    });
+
+    it("keeps a slash-command receipt visible after the turn settles", () => {
+      // A skill invocation's receipt is a durable record of what the
+      // user ran. When the agent's reply lands in the same bubble it
+      // must stay visible, not fold behind the Worked row with it.
+      const items: RenderItem[] = [
+        slashReceipt(),
+        { kind: "text", itemId: "m1", text: "Acknowledged.", final: true },
+      ];
+      render(
+        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+          <BlockRenderer items={items} sessionStatus="idle" />
+        </FileViewerContext.Provider>,
+      );
+      expect(screen.queryByTestId("turn-worked-fold")).toBeNull();
+      expect(screen.getByText("Skill")).toBeDefined();
+      expect(screen.getByText("dev-productivity:simplify")).toBeDefined();
+      expect(screen.getByText("Acknowledged.")).toBeDefined();
+    });
+
+    it("keeps a slash-command receipt visible outside a folded work run", () => {
+      const items: RenderItem[] = [
+        slashReceipt(),
+        tool(1),
+        tool(2),
+        { kind: "text", itemId: "m1", text: "Acknowledged.", final: true },
+      ];
+      render(
+        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+          <BlockRenderer items={items} sessionStatus="idle" />
+        </FileViewerContext.Provider>,
+      );
+      // The tool run folds, but the receipt and the answer stay visible.
+      expect(screen.getByTestId("turn-worked-fold")).toBeDefined();
+      expect(screen.getByText("Skill")).toBeDefined();
+      expect(screen.getByText("dev-productivity:simplify")).toBeDefined();
+      expect(screen.queryByText("Tool 1")).toBeNull();
+      expect(screen.getByText("Acknowledged.")).toBeDefined();
     });
 
     const elicitation = (
@@ -1040,7 +1898,7 @@ describe("BlockRenderer dispatch", () => {
       expect(screen.getByTestId("turn-worked-fold")).toBeDefined();
       expect(screen.getByText("Edit landed.")).toBeDefined();
       expect(screen.getByText("Editing the file.")).toBeDefined();
-      expect(screen.queryByText(/turn_diff/)).toBeNull();
+      expect(screen.queryByText("Turn diff")).toBeNull();
 
       // Expanding the Worked row reveals the trace; the diff sits in
       // the (still-collapsed) tool-run group alongside the shell call.
@@ -1048,7 +1906,7 @@ describe("BlockRenderer dispatch", () => {
       expect(screen.getByText("Editing the file.")).toBeDefined();
       const runLabel = screen.getByText("Ran 1 shell command, called 1 other tool");
       fireEvent.click(runLabel);
-      expect(screen.getByText(/turn_diff/)).toBeDefined();
+      expect(screen.getByText("Turn diff")).toBeDefined();
     });
 
     it("keeps narration visible when a continued turn yields to sub-agents", () => {
@@ -1069,6 +1927,484 @@ describe("BlockRenderer dispatch", () => {
       fireEvent.click(screen.getByText("Worked for 42s"));
       expect(screen.getByText("Dispatching two sub-agents.")).toBeDefined();
       expect(screen.getByText("Called 2 tools")).toBeDefined();
+    });
+
+    describe("task markers", () => {
+      const marker = (
+        entryId: string,
+        status: string,
+        name: string,
+        turnElapsedS?: number,
+        native = false,
+      ): RenderItem => ({
+        kind: "subagent_activity",
+        itemId: `item_${entryId}`,
+        data: {
+          type: "resource_event",
+          event_type: "session.journal.task",
+          resource_type: "journal",
+          resource_id: "hello",
+          resource: { name, status, text: null, entry_id: native ? null : entryId, native },
+        },
+        ...(turnElapsedS !== undefined ? { turnElapsedS } : {}),
+      });
+      const planLine = (entryId: string, added: string, turnElapsedS: number): RenderItem => ({
+        kind: "subagent_activity",
+        itemId: `item_${entryId}`,
+        data: {
+          type: "resource_event",
+          event_type: "session.journal.plan",
+          resource_type: "journal",
+          resource_id: entryId,
+          resource: {
+            change: "updated",
+            name: "Stage checks",
+            tasks: 32,
+            added: [added],
+            removed: [],
+            entry_id: entryId,
+          },
+        },
+        turnElapsedS,
+      });
+      const text = (itemId: string, value: string, phase?: "commentary" | "final_answer") =>
+        ({
+          kind: "text",
+          itemId,
+          text: value,
+          final: true,
+          ...(phase ? { phase } : {}),
+        }) satisfies RenderItem;
+      const turn = (
+        items: RenderItem[],
+        props: Partial<Parameters<typeof BlockRenderer>[0]> = {},
+        workflows = true,
+      ) => (
+        <MemoryRouter>
+          <CapabilitiesProvider info={{ ...SERVER_INFO_OFFLINE_FALLBACK, features: { workflows } }}>
+            <BlockRenderer items={items} sessionStatus="idle" {...props} />
+          </CapabilitiesProvider>
+        </MemoryRouter>
+      );
+      // What a settled turn shows before anything is expanded, in order.
+      const outline = () =>
+        Array.from(
+          document.querySelectorAll(
+            '.turn-fold-row button, [data-testid="task-activity"], [data-testid="assistant-text-section"]',
+          ),
+          (node) => node.textContent?.trim(),
+        );
+
+      it("folds the work between a Codex turn's task markers, timing each fold by its markers", () => {
+        render(
+          turn(
+            [
+              text("m0", "I'll check what the coordinator reviews.", "commentary"),
+              tool(1, "Bash"),
+              tool(2, "Bash"),
+              text("m1", "I'm tracking this follow-up in the journal.", "commentary"),
+              planLine("p1", "Explain the stage", 36),
+              marker("e1", "started", "Explain the stage", 37),
+              tool(3, "Bash"),
+              tool(4, "Bash"),
+              text("m2", "The coordinator checked the ticket 29 times.", "commentary"),
+              tool(5, "Bash"),
+              marker("e2", "done", "Explain the stage", 142),
+              text("m3", "Because it checked progress, not the stage.", "final_answer"),
+            ],
+            { workedForS: 150 },
+          ),
+        );
+        expect(outline()).toEqual([
+          "Worked for 36s",
+          "Updated the plan: added Explain the stage",
+          "Started Explain the stage",
+          "Worked for 1m 45s",
+          "Completed Explain the stage",
+          "Because it checked progress, not the stage.",
+        ]);
+
+        fireEvent.click(screen.getByRole("button", { name: "Worked for 1m 45s" }));
+        expect(screen.getByText("The coordinator checked the ticket 29 times.")).toBeDefined();
+        expect(screen.getByText("Ran 2 shell commands")).toBeDefined();
+        expect(screen.getByText("Ran 1 shell command")).toBeDefined();
+        expect(screen.queryByText("I'll check what the coordinator reviews.")).toBeNull();
+      });
+
+      it("keeps Claude Code's narration between the folds a task's markers bound", () => {
+        render(
+          turn(
+            [
+              text("m0", "I'll check what the coordinator reviews."),
+              tool(1, "Bash"),
+              text("m1", "I'm tracking this follow-up in the journal."),
+              marker("e1", "started", "Explain the stage", 20),
+              tool(2, "Bash"),
+              text("m2", "The coordinator checked the ticket 29 times."),
+              tool(3, "Bash"),
+              marker("e2", "done", "Explain the stage", 90),
+              text("m3", "Because it checked progress, not the stage."),
+            ],
+            { workedForS: 100 },
+          ),
+        );
+        // A stretch with more than one work run can't time each run, like a turn without markers.
+        expect(outline()).toEqual([
+          "I'll check what the coordinator reviews.",
+          "Worked for 20s",
+          "I'm tracking this follow-up in the journal.",
+          "Started Explain the stage",
+          "Worked",
+          "The coordinator checked the ticket 29 times.",
+          "Worked",
+          "Completed Explain the stage",
+          "Because it checked progress, not the stage.",
+        ]);
+      });
+
+      it("folds the tool calls on either side of a marker separately", () => {
+        render(
+          turn(
+            [
+              tool(1, "Agent"),
+              marker("e1", "started", "Say hello", 4),
+              tool(2, "Agent"),
+              marker("e2", "done", "Say hello", 7),
+              text("m1", "Said hello."),
+            ],
+            { workedForS: 9 },
+          ),
+        );
+        expect(outline()).toEqual([
+          "Worked for 4s",
+          "Started Say hello",
+          "Worked for 3s",
+          "Completed Say hello",
+          "Said hello.",
+        ]);
+        fireEvent.click(screen.getByRole("button", { name: "Worked for 4s" }));
+        fireEvent.click(screen.getByRole("button", { name: "Worked for 3s" }));
+        expect(screen.getAllByText("Called 1 tool")).toHaveLength(2);
+      });
+
+      it("reads Worked on both sides of a marker whose place in the turn is unknown", () => {
+        render(
+          turn(
+            [tool(1), marker("e1", "started", "Say hello"), tool(2), text("m1", "Said hello.")],
+            {
+              workedForS: 9,
+            },
+          ),
+        );
+        expect(outline()).toEqual(["Worked", "Started Say hello", "Worked", "Said hello."]);
+      });
+
+      it("leaves a turn with markers but no message unfolded unless it continues", () => {
+        const items = [tool(1), marker("e1", "started", "Say hello", 4), tool(2)];
+        const view = render(turn(items, { workedForS: 10 }));
+        expect(screen.queryByTestId("turn-worked-fold")).toBeNull();
+        expect(screen.getAllByText("Called 1 tool")).toHaveLength(2);
+        view.unmount();
+
+        render(turn(items, { workedForS: 10, continued: true }));
+        expect(outline()).toEqual(["Worked for 4s", "Started Say hello", "Worked for 6s"]);
+      });
+
+      it("keeps a failure and a pending approval in view around markers", () => {
+        const failed: RenderItem[] = [
+          tool(1, "Bash"),
+          marker("e1", "started", "Say hello", 4),
+          tool(2, "Bash"),
+          { kind: "error", itemId: null, source: "", code: "server_error", message: "Failed." },
+        ];
+        const view = render(turn(failed, { workedForS: 9 }));
+        expect(screen.queryByTestId("turn-worked-fold")).toBeNull();
+        expect(screen.getAllByText("Ran 1 shell command")).toHaveLength(2);
+        view.unmount();
+
+        render(
+          turn([
+            tool(1, "Bash"),
+            marker("e1", "started", "Say hello", 4),
+            elicitation("pending", null),
+            tool(2, "Bash"),
+            text("m1", "Waiting on you."),
+          ]),
+        );
+        expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(2);
+        expect(screen.getByTestId("approval-card").getAttribute("data-state")).toBe("pending");
+        expect(screen.getByTestId("task-activity").textContent).toBe("Started Say hello");
+      });
+
+      it("doesn't split a fold at a marker the chat hides", () => {
+        const items = (native: boolean) => [
+          tool(1),
+          marker("e1", "started", "Say hello", 4, native),
+          tool(2),
+          text("m1", "Said hello."),
+        ];
+        // Without workflows, a plan task's marker renders nothing, so its work folds as one.
+        const view = render(turn(items(false), { workedForS: 9 }, false));
+        expect(outline()).toEqual(["Worked for 9s", "Said hello."]);
+        view.unmount();
+
+        // The agent's own tasks show either way.
+        render(turn(items(true), { workedForS: 9 }, false));
+        expect(outline()).toEqual([
+          "Worked for 4s",
+          "Started Say hello",
+          "Worked for 5s",
+          "Said hello.",
+        ]);
+      });
+
+      it("folds a marker turn once it settles, keeping its markers mounted", async () => {
+        const items: RenderItem[] = [
+          tool(1, "Bash"),
+          marker("e1", "started", "Say hello", 4),
+          tool(2, "Bash"),
+          marker("e2", "done", "Say hello", 7),
+          text("m1", "Said hello."),
+        ];
+        const view = render(
+          turn(items, { sessionStatus: "running", turnLifecycle: "streaming", workedForS: 9 }),
+        );
+        expect(screen.queryByTestId("turn-worked-fold")).toBeNull();
+        const [started, done] = screen.getAllByTestId("task-activity");
+
+        view.rerender(
+          turn(items, { sessionStatus: "running", turnLifecycle: "completed", workedForS: 9 }),
+        );
+        // The fold waits out the settle debounce, then folds both runs.
+        expect(screen.queryByTestId("turn-worked-fold")).toBeNull();
+        await waitFor(() => expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(2));
+        await waitFor(() =>
+          expect(screen.getByRole("button", { name: "Worked for 3s" })).toHaveAttribute(
+            "aria-expanded",
+            "false",
+          ),
+        );
+        const [startedAfter, doneAfter] = screen.getAllByTestId("task-activity");
+        expect(startedAfter).toBe(started);
+        expect(doneAfter).toBe(done);
+      });
+
+      it("keeps a sub-agent's notice between the markers it landed between", () => {
+        const returned: RenderItem = {
+          kind: "subagent_activity",
+          itemId: "notice_returned",
+          data: {
+            type: "resource_event",
+            event_type: "session.subagent.returned",
+            resource_type: "session",
+            resource_id: "conv_child",
+            resource: { title: "Peirce" },
+          },
+        };
+        const follows = (earlier: Node, later: Node) =>
+          (earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+        // No work between the markers: the notice stays in view instead of joining
+        // the fold before "Started".
+        const view = render(
+          turn(
+            [
+              tool(1, "Agent"),
+              marker("e1", "started", "Say hello", 4),
+              returned,
+              marker("e2", "done", "Say hello", 7),
+              text("m1", "Said hello."),
+            ],
+            { workedForS: 9 },
+          ),
+        );
+        const [started, done] = screen.getAllByTestId("task-activity");
+        const notice = screen.getByTestId("subagent-activity");
+        expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(1);
+        expect(follows(started!, notice) && follows(notice, done!)).toBe(true);
+        view.unmount();
+
+        // Nor does it join the work after a marker when none came before it.
+        render(
+          turn(
+            [
+              text("m0", "Checking in with Peirce."),
+              returned,
+              marker("e1", "started", "Say hello", 4),
+              tool(1, "Agent"),
+              text("m1", "Said hello."),
+            ],
+            { workedForS: 9 },
+          ),
+        );
+        expect(
+          follows(screen.getByTestId("subagent-activity"), screen.getByTestId("task-activity")),
+        ).toBe(true);
+        expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(1);
+      });
+    });
+
+    describe("sub-agent notices", () => {
+      const notice = (itemId: string, phase: "delegated" | "returned"): RenderItem => ({
+        kind: "subagent_activity",
+        itemId,
+        data: {
+          type: "resource_event",
+          event_type: `session.subagent.${phase}`,
+          resource_type: "session",
+          resource_id: "conv_child",
+          resource: { title: "Peirce" },
+        },
+      });
+      const text = (itemId: string, value: string): RenderItem => ({
+        kind: "text",
+        itemId,
+        text: value,
+        final: true,
+      });
+      const renderTurn = (items: RenderItem[], continued = false) =>
+        render(
+          <MemoryRouter>
+            <BlockRenderer items={items} sessionStatus="idle" continued={continued} />
+          </MemoryRouter>,
+        );
+      const noticeLabels = () =>
+        screen.queryAllByTestId("subagent-activity").map((node) => node.textContent);
+
+      it("folds mid-turn notices into the work around them", () => {
+        renderTurn([
+          tool(1, "spawn_agent"),
+          notice("n1", "delegated"),
+          tool(2, "wait"),
+          notice("n2", "returned"),
+          text("m1", "Peirce finished the recording."),
+        ]);
+        expect(screen.getByText("Peirce finished the recording.")).toBeDefined();
+        expect(noticeLabels()).toEqual([]);
+
+        fireEvent.click(screen.getByRole("button", { name: "Worked" }));
+        expect(noticeLabels()).toEqual(["Started Peirce", "Completed Peirce"]);
+      });
+
+      it.each([false, true])(
+        "shows trailing notices only until the turn continues (continued = %s)",
+        (continued) => {
+          renderTurn(
+            [text("m1", "Starting Peirce."), tool(1, "spawn_agent"), notice("n1", "delegated")],
+            continued,
+          );
+          expect(screen.getAllByRole("button", { name: "Worked" })).toHaveLength(1);
+          expect(noticeLabels()).toEqual(continued ? [] : ["Started Peirce"]);
+        },
+      );
+
+      it.each([
+        {
+          shape: "between two messages",
+          continued: false,
+          items: [
+            tool(1, "spawn_agent"),
+            text("m1", "Peirce is recording."),
+            notice("n1", "returned"),
+            text("m2", "Peirce finished."),
+          ],
+          labels: ["Completed Peirce"],
+        },
+        {
+          shape: "before a wake marker",
+          continued: true,
+          items: [
+            tool(1, "spawn_agent"),
+            notice("n1", "delegated"),
+            text("m1", "Waiting on Peirce."),
+            notice("n2", "returned"),
+            {
+              kind: "reasoning",
+              itemId: null,
+              text: "Reading the result.",
+              duration: 2,
+            } satisfies RenderItem,
+          ],
+          labels: ["Started Peirce", "Completed Peirce"],
+        },
+        {
+          shape: "opening a woken response",
+          continued: false,
+          items: [
+            notice("n1", "returned"),
+            text("m1", "Peirce reported back."),
+            tool(1, "Bash"),
+            text("m2", "The clip checks out."),
+          ],
+          labels: ["Completed Peirce"],
+        },
+      ])("folds a notice run into the nearest work, $shape", ({ continued, items, labels }) => {
+        render(
+          <MemoryRouter>
+            <BlockRenderer
+              items={items}
+              sessionStatus="idle"
+              continued={continued}
+              workedForS={42}
+            />
+          </MemoryRouter>,
+        );
+        expect(noticeLabels()).toEqual([]);
+        // One timed row: the notices add no row of their own.
+        fireEvent.click(screen.getByRole("button", { name: "Worked for 42s" }));
+        expect(noticeLabels()).toEqual(labels);
+      });
+
+      it("keeps notices visible in a turn with no work to fold them into", () => {
+        renderTurn([
+          text("m1", "Peirce is recording."),
+          notice("n1", "returned"),
+          text("m2", "Peirce finished."),
+        ]);
+        expect(screen.queryByTestId("turn-worked-fold")).toBeNull();
+        expect(noticeLabels()).toEqual(["Completed Peirce"]);
+      });
+
+      it("keeps a terminal error unfolded when a notice lands after it", () => {
+        renderTurn([
+          text("m0", "Trying the build."),
+          tool(1, "Bash"),
+          { kind: "error", itemId: "err_1", source: "", code: "server_error", message: "Failed." },
+          notice("n1", "returned"),
+        ]);
+        expect(screen.queryByTestId("turn-worked-fold")).toBeNull();
+        expect(noticeLabels()).toEqual(["Completed Peirce"]);
+      });
+
+      it("streams a woken lead's unnamed output after its settled fold", () => {
+        const settled = [tool(1, "spawn_agent"), text("m1", "Waiting on Peirce.")];
+        // A native bubble's lifecycle always reads completed; only the session status moves.
+        const view = (items: RenderItem[], sessionStatus: "idle" | "running") => (
+          <MemoryRouter>
+            <BlockRenderer
+              items={items}
+              sessionStatus={sessionStatus}
+              turnLifecycle="completed"
+              isLastAssistant
+            />
+          </MemoryRouter>
+        );
+        const { rerender } = render(view(settled, "idle"));
+        expect(screen.getByRole("button", { name: "Worked" })).toBeDefined();
+        // The result wakes the lead, whose first reasoning has no committed item yet.
+        const reasoning: RenderItem = {
+          kind: "reasoning",
+          itemId: null,
+          text: "Reading Peirce's result.",
+          duration: undefined,
+        };
+        rerender(view([...settled, notice("n1", "returned"), reasoning], "running"));
+        expect(screen.getByRole("button", { name: "Worked" })).toHaveAttribute(
+          "aria-expanded",
+          "false",
+        );
+        expect(noticeLabels()).toEqual(["Completed Peirce"]);
+        expect(screen.getByText("Reading Peirce's result.")).toBeDefined();
+      });
     });
 
     it("never folds the last assistant bubble while the session is running", async () => {
@@ -1342,7 +2678,12 @@ describe("BlockRenderer dispatch", () => {
         { kind: "text", itemId: "m0", text: "Checking the CLI.", final: true },
         tool(1, "Bash"),
         { kind: "text", itemId: "m1", text: "Server started on 8838.", final: true },
-        { kind: "reasoning", itemId: null, text: "Finishing checks.", duration: undefined },
+        {
+          kind: "reasoning",
+          itemId: null,
+          text: "Finishing checks.\n\nAll green.",
+          duration: undefined,
+        },
       ];
       render(
         <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
@@ -1353,10 +2694,10 @@ describe("BlockRenderer dispatch", () => {
       // Both messages stay visible while the tool and trailing reasoning fold.
       expect(screen.getByText("Server started on 8838.")).toBeDefined();
       expect(screen.getByText("Checking the CLI.")).toBeDefined();
-      expect(screen.queryByText("Finishing checks.")).toBeNull();
+      expect(screen.queryByText("All green.")).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "Worked" }));
-      fireEvent.click(screen.getByText(/Thought/));
-      expect(screen.getByText("Finishing checks.")).toBeDefined();
+      fireEvent.click(screen.getByRole("button", { name: "Thinking: Finishing checks." }));
+      expect(screen.getByText("All green.")).toBeDefined();
     });
 
     it("never folds a bubble made only of streaming artifacts", () => {
@@ -1438,6 +2779,84 @@ describe("BlockRenderer dispatch", () => {
       );
       expect(screen.getByText("Looking around.")).toBeDefined();
       expect(screen.getByText("All done.")).toBeDefined();
+    });
+
+    it.each([true, false])(
+      "settles a compact row in place and animates a taller trace (compact: %s)",
+      async (compact) => {
+        // Hold the mount-open frame: the fold closes in the next animation frame.
+        const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 0);
+        const measure = vi
+          .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+          .mockImplementation(function (this: HTMLElement) {
+            return new DOMRect(
+              0,
+              0,
+              200,
+              this.parentElement?.classList.contains("turn-fold-content") && !compact ? 96 : 28,
+            );
+          });
+        try {
+          const items: RenderItem[] = [
+            tool(1),
+            { kind: "text", itemId: "m1", text: "Done.", final: true },
+          ];
+          const view = (lifecycle: "streaming" | "completed") => (
+            <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+              <BlockRenderer items={items} sessionStatus="running" turnLifecycle={lifecycle} />
+            </FileViewerContext.Provider>
+          );
+          const { rerender } = render(view("streaming"));
+          rerender(view("completed"));
+          const trigger = await screen.findByRole("button", { name: "Worked" });
+          expect(trigger).toHaveAttribute("aria-expanded", String(!compact));
+          expect(screen.queryByTestId("turn-worked-fold-pin-line")).toBeNull();
+          expect(trigger.closest(".turn-fold-row")?.classList.contains("turn-fold-row-enter")).toBe(
+            !compact,
+          );
+
+          if (!compact) fireEvent.click(trigger);
+          fireEvent.click(trigger);
+          expect(trigger).toHaveAttribute("aria-expanded", "true");
+          expect(screen.getByTestId("turn-worked-fold-pin-line")).toBeDefined();
+          expect(trigger.closest(".turn-fold-row")).not.toHaveClass("turn-fold-row-enter");
+        } finally {
+          raf.mockRestore();
+          measure.mockRestore();
+        }
+      },
+    );
+
+    it("still closes a fold that re-renders before its closing frame", async () => {
+      const frames: (FrameRequestCallback | null)[] = [];
+      const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+        frames.push(callback);
+        return frames.length;
+      });
+      const caf = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+        frames[id - 1] = null;
+      });
+      try {
+        const items: RenderItem[] = [
+          tool(1),
+          { kind: "text", itemId: "m1", text: "Done.", final: true },
+        ];
+        const view = (lifecycle: "streaming" | "completed") => (
+          <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+            <BlockRenderer items={[...items]} sessionStatus="running" turnLifecycle={lifecycle} />
+          </FileViewerContext.Provider>
+        );
+        const { rerender } = render(view("streaming"));
+        rerender(view("completed"));
+        const trigger = await screen.findByRole("button", { name: "Worked" });
+        rerender(view("completed"));
+        act(() => frames.splice(0).forEach((callback) => callback?.(0)));
+        expect(trigger).toHaveAttribute("aria-expanded", "false");
+        expect(trigger).toBeVisible();
+      } finally {
+        raf.mockRestore();
+        caf.mockRestore();
+      }
     });
 
     it("mounts settled history already collapsed (nothing to animate)", () => {
@@ -1688,6 +3107,30 @@ describe("BlockRenderer dispatch", () => {
       });
       expect(container.textContent).toContain("CHARLIE");
     });
+
+    it("keeps a Mermaid fence's source while the shown text trails the turn's end", () => {
+      const open = "Flow:\n\n```mermaid\nflowchart LR\n  Alpha --> Beta\n";
+      const view = (text: string, sessionStatus: "running" | "idle") => (
+        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+          <BlockRenderer
+            items={[{ kind: "text", itemId: null, text, final: false, streamKey: "text#0" }]}
+            sessionStatus={sessionStatus}
+          />
+        </FileViewerContext.Provider>
+      );
+      const { rerender, container } = render(view("Flow:", "running"));
+      act(() => rerender(view(open, "running")));
+      // The turn ends within the throttle window, before the fence's close is shown.
+      act(() => rerender(view(`${open}\`\`\`\n\nDone.`, "idle")));
+      expect(container.querySelector('[data-streamdown="code-block"]')).toHaveTextContent(
+        "Alpha --> Beta",
+      );
+      expect(container.querySelector(".chat-mermaid")).toBeNull();
+
+      act(() => vi.advanceTimersByTime(100));
+      expect(container).toHaveTextContent("Done.");
+      expect(container.querySelector(".chat-mermaid")).not.toBeNull();
+    });
   });
 
   // A text block carrying a ~50KB unbroken base64 data URL (an
@@ -1705,6 +3148,36 @@ describe("BlockRenderer dispatch", () => {
           />
         </FileViewerContext.Provider>,
       );
+
+    it("keeps message typography for assistant prose over 50K characters", () => {
+      const text = "Long assistant prose. ".repeat(2_500);
+      const { container } = renderText(text);
+
+      const fallback = container.querySelector(".break-all");
+      expect(fallback).toHaveClass(
+        "chat-markdown",
+        "text-message",
+        "font-mono",
+        "whitespace-pre-wrap",
+      );
+      expect(fallback).not.toHaveClass("text-sm");
+      expect(fallback!.textContent).toBe(text);
+    });
+
+    it("keeps the small-text default for non-message callers", () => {
+      const { container } = render(
+        <FilePathAwareMessageResponse className="text-muted-foreground">
+          {"Long non-message prose. ".repeat(2_500)}
+        </FilePathAwareMessageResponse>,
+      );
+
+      expect(container.querySelector(".break-all")).toHaveClass(
+        "text-sm",
+        "font-mono",
+        "whitespace-pre-wrap",
+        "text-muted-foreground",
+      );
+    });
 
     it("renders a giant unbroken token via the break-anywhere fallback", () => {
       // A long base64-ish token with no whitespace — exactly the freezing
@@ -1733,6 +3206,84 @@ describe("BlockRenderer dispatch", () => {
       // Painted text is 200K shown + a short marker — strictly less than the
       // full 250K input. A regression that dropped the cap would render all 250K.
       expect(el!.textContent!.length).toBeLessThan(250_000);
+    });
+
+    // ~9K chars, percent-encoded, so the URL alone is one unbroken run past the limit.
+    // `rawQueryUrl` is the same shape with the query's brackets and parens left unencoded.
+    const longAlertUrl = `https://tool.example.com/alerts/backtest?alert_name=SomeAlert&expr=${"sum%28rate%28x%5B5m%5D%29%29%20%3E%200%20".repeat(220)}&for=2m&run=true`;
+    const rawQueryUrl = `https://tool.example.com/graph?g0.expr=${"sum(rate(x[5m]))%20%3E%200%20or%20".repeat(260)}&g0.tab=0`;
+
+    it.each([
+      ["in a list item", longAlertUrl, `Alerts:\n\n1. [SomeAlert (for 2m)](${longAlertUrl})\n`],
+      [
+        "in a table cell",
+        longAlertUrl,
+        `| Alert | State |\n| --- | --- |\n| [SomeAlert (for 2m)](${longAlertUrl}) | firing |`,
+      ],
+      [
+        "with unencoded brackets in the URL",
+        // Markdown percent-encodes `[` and `]` in hrefs; the parens stay as written.
+        rawQueryUrl.replaceAll("[", "%5B").replaceAll("]", "%5D"),
+        `1. [SomeAlert (for 2m)](${rawQueryUrl})`,
+      ],
+    ])("renders a link whose long URL only fills the href, %s", async (_label, url, text) => {
+      const { container } = render(
+        <TestProviders queryClient={new QueryClient()} fileViewerContext={FILE_VIEWER_NOOP}>
+          <BlockRenderer
+            items={[{ kind: "text", itemId: "t1", text, final: true }]}
+            sessionStatus="idle"
+          />
+        </TestProviders>,
+      );
+
+      expect(container.querySelector(".break-all")).toBeNull();
+      const link = await screen.findByRole("link", { name: "SomeAlert (for 2m)" });
+      expect(link).toHaveAttribute("href", url);
+    });
+
+    it("parses a streaming message's unfinished long link at most once per throttle window", async () => {
+      vi.useFakeTimers();
+      const parse = vi.spyOn(linkDestinationParser, "parse");
+      try {
+        const queryClient = new QueryClient();
+        const finished = `Alerts:\n\n1. [SomeAlert (for 2m)](${longAlertUrl})`;
+        const view = (text: string, final: boolean) => (
+          <TestProviders queryClient={queryClient} fileViewerContext={FILE_VIEWER_NOOP}>
+            <BlockRenderer
+              items={[{ kind: "text", itemId: "t1", text, final }]}
+              sessionStatus={final ? "idle" : "running"}
+            />
+          </TestProviders>
+        );
+        // Each commit adds ~100 chars of a URL that is already past the run limit.
+        const { rerender, container } = render(view(finished.slice(0, 7_000), false));
+        for (let end = 7_100; end < 9_000; end += 100) {
+          rerender(view(finished.slice(0, end), false));
+        }
+        expect(parse).toHaveBeenCalled();
+        expect(parse.mock.calls.length).toBeLessThanOrEqual(2);
+
+        rerender(view(finished, true));
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(200);
+        });
+        vi.useRealTimers();
+        const link = await screen.findByRole("link", { name: "SomeAlert (for 2m)" });
+        expect(link).toHaveAttribute("href", longAlertUrl);
+        expect(container.querySelector(".break-all")).toBeNull();
+      } finally {
+        parse.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([
+      ["a link inside link text", `[[a](https://example.com)](${longAlertUrl})`],
+      ["a link inside $$ math", `$$[a](${longAlertUrl})$$`],
+    ])("still falls back for %s", (_label, text) => {
+      const { container } = renderText(text);
+
+      expect(container.querySelector(".break-all")).not.toBeNull();
     });
 
     it("leaves normal prose on the markdown path (no fallback)", async () => {
@@ -2047,5 +3598,76 @@ describe("BlockRenderer inline file-path linkification", () => {
     const url = fetchMock.mock.calls[0][0] as string;
     expect(url).toContain("/filesystem/etc?");
     expect(url).toContain("base=host");
+  });
+});
+
+describe("BlockRenderer pull request references", () => {
+  beforeEach(() => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("links references in assistant text but not in tool output", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["github-info", "conv_1"], {
+      object: "session.github.info",
+      available: true,
+      repo: { name_with_owner: "acme/app", host: "github.com" },
+      workspace_repo: { name_with_owner: "acme/app", host: "github.com" },
+      // The session links both numbers, so only the surface decides whether one links.
+      prs: [
+        { url: "https://github.com/acme/app/pull/4242", host: "github.com", number: 4242 },
+        { url: "https://github.com/acme/app/pull/5551234", host: "github.com", number: 5551234 },
+      ],
+    });
+    // A description field renders as Markdown prose, the same renderer as assistant text.
+    const output = JSON.stringify({
+      description: "Merged in #5551234 after **review**.\n\nThen deployed.",
+    });
+    const items: RenderItem[] = [
+      { kind: "text", itemId: "t1", text: "Landed in #4242.", final: true },
+      {
+        kind: "tool",
+        itemId: "fc_1",
+        execution: {
+          name: "read_file",
+          arguments: {},
+          argsSummary: "",
+          callId: "call_1",
+          agentName: "test",
+          executedBy: "server",
+          output,
+        },
+        output,
+        state: "output-available",
+        startedAt: null,
+        duration: undefined,
+      },
+    ];
+    render(
+      <TestProviders
+        queryClient={qc}
+        fileViewerContext={{ ...FILE_VIEWER_NOOP, conversationId: "conv_1" }}
+      >
+        <BlockRenderer items={items} sessionStatus="running" />
+      </TestProviders>,
+    );
+
+    expect(await screen.findByRole("link", { name: /#4242/ })).toHaveAttribute(
+      "href",
+      "https://github.com/acme/app/pull/4242",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Read 1 file" }));
+    fireEvent.click(screen.getByText("Read file"));
+    const prose = await screen.findByTestId("tool-prose-value");
+    expect(await within(prose).findByText("review")).toBeVisible();
+    expect(prose).toHaveTextContent("Merged in #5551234");
+    expect(within(prose).queryByRole("link")).not.toBeInTheDocument();
   });
 });

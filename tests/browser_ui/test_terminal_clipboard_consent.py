@@ -126,7 +126,7 @@ class _ClipboardBrowser:
         self.reveal()
 
     def reveal(self) -> None:
-        if self.page.viewport_size and self.page.viewport_size["width"] < 768:
+        if self.page.viewport_size and self.page.viewport_size["width"] < 1181:
             self.page.get_by_role("button", name="Conversation actions").click()
             self.page.get_by_role("menuitem", name=re.compile(r"^Shells\b")).click()
             drawer = self.page.get_by_test_id("shells-panel-drawer")
@@ -261,6 +261,11 @@ def clipboard_browser(
     browser_contract.json(
         "/v1/projects/order", {"ordered_project_ids": None, "sort_mode": "alphabetical"}
     )
+    browser_contract.json(
+        "/v1/scheduled-tasks/default-timezone",
+        lambda request: request.post_data_json,
+        method="PUT",
+    )
     browser_contract.json("/v1/extensions", empty_list)
     browser_contract.json("/v1/harnesses", {"data": [], "setup_steps": {}})
     browser_contract.json("/v1/sessions/projects", [])
@@ -294,7 +299,8 @@ def clipboard_browser(
     )
     browser_contract.json(
         re.compile(
-            rf"/v1/sessions/({'|'.join(map(re.escape, session_ids))})/child_sessions(?:\?.*)?$"
+            rf"/v1/sessions/({'|'.join(map(re.escape, session_ids))})"
+            rf"/(child_sessions|side_chats)(?:\?.*)?$"
         ),
         empty_list,
     )
@@ -448,7 +454,7 @@ def test_terminal_clipboard_popup_floats_top_center_without_resizing_or_stealing
     # Pinned top-center: floats near the top edge (horizontal stays within the
     # viewport, asserted above).
     assert 0 <= bounds["y"] <= 48
-    if width >= 768:
+    if width >= 1181:
         assert 440 <= bounds["width"] <= 520
     else:
         assert width - 40 <= bounds["width"] <= width
@@ -726,10 +732,9 @@ def test_terminal_clipboard_pending_selection_survives_a_cross_tab_grant(
     try:
         settings.goto(f"{ui.base_url}/settings/general")
         preference = settings.get_by_test_id("terminal-clipboard-preference-select")
-        expect(preference).to_contain_text("Ask before copying")
-        preference.click()
-        settings.get_by_role("option", name="Allow copying", exact=True).click()
-        expect(preference).to_contain_text("Allow copying")
+        expect(preference.locator("option:checked")).to_have_text("Ask before copying")
+        preference.select_option(label="Allow copying")
+        expect(preference.locator("option:checked")).to_have_text("Allow copying")
 
         ui.page.bring_to_front()
         expect(ui.consent).to_contain_text("Finish copying terminal text")
@@ -768,13 +773,12 @@ def test_terminal_clipboard_settings_revokes_a_mounted_terminals_permission(
     try:
         settings.goto(f"{ui.base_url}/settings/general")
         preference = settings.get_by_test_id("terminal-clipboard-preference-select")
-        expect(preference).to_contain_text("Allow copying")
+        expect(preference.locator("option:checked")).to_have_text("Allow copying")
 
         for option in ("Ask before copying", "Block copying", "Allow copying"):
             settings.bring_to_front()
-            preference.click()
-            settings.get_by_role("option", name=option, exact=True).click()
-            expect(preference).to_contain_text(option)
+            preference.select_option(label=option)
+            expect(preference.locator("option:checked")).to_have_text(option)
 
             if option == "Ask before copying" and (
                 screenshot_dir := os.environ.get("E2E_SCREENSHOT_DIR")
@@ -851,12 +855,13 @@ def test_terminal_clipboard_settings_blocks_selection_copying_after_returning_to
     assert ui.copy_selection("allowed browser selection") == "allowed browser selection"
     _expect_clipboard(ui.page, "allowed browser selection")
 
-    ui.page.get_by_test_id("settings-button").click()
+    ui.page.get_by_test_id("sidebar-profile-settings").click()
     preference = ui.page.get_by_test_id("terminal-clipboard-preference-select")
-    expect(preference).to_contain_text("Allow copying" if remember else "Ask before copying")
-    preference.click()
-    ui.page.get_by_role("option", name="Block copying", exact=True).click()
-    expect(preference).to_contain_text("Block copying")
+    expect(preference.locator("option:checked")).to_have_text(
+        "Allow copying" if remember else "Ask before copying"
+    )
+    preference.select_option(label="Block copying")
+    expect(preference.locator("option:checked")).to_have_text("Block copying")
     ui.page.get_by_role("link", name="Back", exact=True).click()
     expect(ui.terminal).to_have_attribute("data-state", "connected", timeout=20_000)
 

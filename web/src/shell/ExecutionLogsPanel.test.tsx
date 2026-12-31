@@ -25,6 +25,7 @@ const h = vi.hoisted(() => ({
     fetchNextPage: () => {},
   },
   sessionStatus: "idle" as string,
+  itemsPollMs: [] as (number | null | undefined)[],
 }));
 
 vi.mock("@/hooks/useChildSessions", async (importOriginal) => {
@@ -35,7 +36,10 @@ vi.mock("@/hooks/useChildSessions", async (importOriginal) => {
 });
 
 vi.mock("@/hooks/useSessionItems", () => ({
-  useSessionItems: () => h.itemsResult,
+  useSessionItems: (_sessionId: string, pollMs?: number | null) => {
+    h.itemsPollMs.push(pollMs);
+    return h.itemsResult;
+  },
 }));
 
 vi.mock("@/hooks/useResizablePanel", () => ({
@@ -47,7 +51,9 @@ vi.mock("@/store/chatStore", () => ({
     selector({ sessionStatus: h.sessionStatus }),
 }));
 
+import { AskUserQuestionForm } from "@/components/blocks/AskUserQuestionForm";
 import { executionLogTabKey } from "@/hooks/useChildSessions";
+import { setOmnigentHostConfig } from "@/lib/host";
 import { ExecutionLogsPanel } from "./ExecutionLogsPanel";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -93,10 +99,12 @@ beforeEach(() => {
     fetchNextPage: () => {},
   };
   h.sessionStatus = "idle";
+  h.itemsPollMs = [];
 });
 
 afterEach(() => {
   cleanup();
+  setOmnigentHostConfig({});
 });
 
 describe("ExecutionLogsPanel open/close gating", () => {
@@ -130,6 +138,45 @@ describe("ExecutionLogsPanel open/close gating", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("closes on Escape from the page without declining a pending question", () => {
+    const onReject = vi.fn();
+    render(
+      <AskUserQuestionForm
+        elicitationId="elic_logs"
+        questions={[
+          { id: "pick", question: "Pick one", multiSelect: false, options: [{ label: "A" }] },
+        ]}
+        onSubmit={vi.fn()}
+        onReject={onReject}
+      />,
+    );
+    const { onClose } = renderPanel({ open: true });
+    fireEvent.click(screen.getByText("No items"));
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    // Also with focus in the question's own text field.
+    const custom = screen.getByTestId("ask-user-question-custom-input");
+    custom.focus();
+    fireEvent.keyDown(custom, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(2);
+    expect(onReject).not.toHaveBeenCalled();
+  });
+
+  it("marks itself as closing on Escape only while open", () => {
+    // Page-wide Escape shortcuts (declining an approval) leave keys inside it alone.
+    const { rerender } = renderPanel({ open: true });
+    expect(screen.getByTestId("execution-logs-panel")).toHaveAttribute("data-escape-owner");
+    rerender(
+      <ExecutionLogsPanel
+        open={false}
+        conversationId="conv_main"
+        initialKey={executionLogTabKey("main")}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("execution-logs-panel")).not.toHaveAttribute("data-escape-owner");
+  });
+
   it("fires onClose when the header close button is clicked", () => {
     // WHY: the X button is the primary dismiss affordance.
     const { onClose } = renderPanel({ open: true });
@@ -158,6 +205,20 @@ describe("ExecutionLogsPanel entries", () => {
     // The child's label is the active trigger value.
     expect(screen.getByText("researcher:auth")).toBeInTheDocument();
     expect(screen.getByTestId("execution-log-entry")).toBeInTheDocument();
+  });
+});
+
+describe("ExecutionLogsPanel items poll", () => {
+  it.each([
+    { source: "no host value", pollIntervals: undefined, expected: 3_000 },
+    { source: "a positive host value", pollIntervals: { items: 15 }, expected: 15_000 },
+    { source: "a zero host value", pollIntervals: { items: 0 }, expected: 3_000 },
+  ])("polls an active session's items every $expected ms with $source", (testCase) => {
+    // WHY: a positive host value replaces the 3 s default; anything else keeps it.
+    setOmnigentHostConfig({ pollIntervals: testCase.pollIntervals });
+    h.sessionStatus = "running";
+    renderPanel({ open: true });
+    expect(h.itemsPollMs.at(-1)).toBe(testCase.expected);
   });
 });
 

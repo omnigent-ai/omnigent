@@ -242,13 +242,13 @@ button emits `onInterim` for partial frames and the existing
 `onTranscript` for finals. The composers (`ChatPage`, `NewChatDialog`,
 `SideChatPane`) share a small hook, `useDictationInsert`, that appends
 finals and maintains a replaceable interim region in the textarea value, so
-text forms live while speaking. `readDraft()` returns that text in the same
-turn, before React re-renders, so a send can include the tail.
+text forms live while speaking. The mic requests submission after React
+renders the final transcript so validation and sending see the same draft.
 
 While a take is live, clicking the mic or pressing Enter (including
 Cmd/Ctrl+Enter) flushes the tail once, calls optional `onVoiceSend`, and
 turns the mic off. The parent sends that draft once and does not use the
-agent Interrupt control. A recognizer sentence that arrives after the send
+agent Interrupt control. A busy side chat keeps the draft for later. A recognizer sentence that arrives after the send
 is dropped. Escape still discards back to the pre-take snapshot and does
 not send or interrupt a running turn. Shift+Enter and Alt+Enter stay
 newlines. The ⌘⌥V hotkey still only toggles the take: stopping with the

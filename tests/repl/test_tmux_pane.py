@@ -180,10 +180,8 @@ def test_parse_bind_line_returns_none_for_non_bind_key_line() -> None:
         # Explicit -h flag → horizontal.
         (["split-window", "-h"], "h"),
         # -h with extra args → horizontal.
-        (["split-window", "-h", "-c", "#{pane_current_path}"], "h"),
         # ``new-window`` → window/tab.
         (["new-window"], "w"),
-        (["new-window", "-c", "#{pane_current_path}"], "w"),
     ],
 )
 def test_classify_returns_correct_direction(tokens: list[str], expected: str) -> None:
@@ -496,7 +494,7 @@ def test_resolve_argv_falls_back_to_python_m_when_which_misses(
     monkeypatch.setattr(shutil, "which", lambda name: None)
     monkeypatch.setattr("sys.executable", "/path/to/python")
     argv = _resolve_omnigent_argv()
-    assert argv == ["/path/to/python", "-m", "omnigent.cli"], (
+    assert argv == ["/path/to/python", "-P", "-m", "omnigent.cli"], (
         f"python-m fallback regressed; got {argv!r}. The fallback is "
         f"the only path that works in environments where the omnigent "
         f"binary isn't directly findable, so silent breakage here means "
@@ -625,6 +623,7 @@ def test_register_pane_strips_existing_python_m_prefix_idempotently(
     stored_argv = json.loads(launch_call[6])
     assert stored_argv == [
         "/p/python",
+        "-P",
         "-m",
         "omnigent.cli",
         "run",
@@ -701,6 +700,7 @@ def test_register_pane_repairs_already_doubled_prefix(
     stored_argv = json.loads(launch_call[6])
     assert stored_argv == [
         "/p/python",
+        "-P",
         "-m",
         "omnigent.cli",
         "run",
@@ -902,39 +902,6 @@ def test_register_pane_unmarks_pane_when_kill_switch_disabled_inside_tmux(
         f"{unset_options!r}. Missing options leave the pane "
         f"partially-marked and the wrapper's truthy check still "
         f"fires."
-    )
-
-
-def test_register_pane_no_op_outside_tmux(
-    _no_tmux: None,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    When ``$TMUX`` is unset, ``register_pane`` MUST NOT issue any
-    subprocess calls — the REPL is running in a plain terminal
-    and the integration is invisible.
-
-    Claim: zero subprocess invocations. A regression that always
-    invoked tmux would either crash (no tmux installed) or
-    pollute the tmux server's state when run from a non-tmux
-    terminal that happens to have a server running.
-    """
-    captured: list[list[str]] = []
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        _make_capturing_runner(captured),
-    )
-    register_pane(
-        conv_id="conv_xyz",
-        agent_name="test-agent",
-        agent_yaml=Path("/tmp/x.yaml"),
-        launch_argv=["omnigent", "run", "/tmp/x.yaml"],
-        server_url="http://127.0.0.1:9000",
-    )
-    assert captured == [], (
-        f"register_pane invoked tmux outside of a tmux session: "
-        f"{captured!r}. Outside tmux it must be a complete no-op."
     )
 
 

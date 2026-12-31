@@ -14,6 +14,7 @@ from omnigent.runner.background_titles.service import (
     BackgroundTitleContext,
     build_background_title_instructions,
 )
+from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR
 
 _logger = logging.getLogger("omnigent.runner.background_titles.codex_native")
 
@@ -22,13 +23,13 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
     """Generate a title with an isolated native Codex exec process."""
     from omnigent.harnesses.codex_native.app_server import (
         build_codex_native_server,
+        prepare_codex_provider_config,
         resolve_native_codex_launch,
     )
     from omnigent.inner import _proc
     from omnigent.inner.codex_executor import (
         _codex_home_config_source_from_env,
         _populate_codex_home_config,
-        materialize_codex_provider_config,
     )
     from omnigent.runner.native.orchestration import _codex_native_model_from_spec
     from omnigent.util.reasoning_effort import CODEX_NATIVE_EFFORTS
@@ -38,8 +39,9 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
         or context.model_override
         or _codex_native_model_from_spec(context.session_spec)
     )
-    # Thread the spec so a title exec honors spec-level auth too (#2744).
-    launch = resolve_native_codex_launch(model=model, spec=context.session_spec)
+    launch = await asyncio.to_thread(
+        resolve_native_codex_launch, model=model, spec=context.session_spec
+    )
     with tempfile.TemporaryDirectory(prefix="omnigent-codex-title-") as temp_dir:
         temp_root = Path(temp_dir)
         codex_home = temp_root / "codex-home"
@@ -63,23 +65,19 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
             bridge_dir=temp_root / "bridge",
             extra_config_overrides=launch.config_overrides,
         )
-        native_server.config_overrides = materialize_codex_provider_config(
+        native_server.config_overrides = await prepare_codex_provider_config(
             codex_home,
             native_server.config_overrides,
+            codex_path=native_server.codex_path,
+            cwd=title_workdir,
+            env=native_server.env,
+            client_surface=context.spawn_env.get(CLIENT_SURFACE_ENV_VAR),
         )
         output_path = temp_root / "title.txt"
-        args = [
-            "exec",
-            "--ephemeral",
-            "--ignore-rules",
-            "--skip-git-repo-check",
-            "--sandbox",
-            "read-only",
-            "--output-last-message",
-            str(output_path),
-            "--color",
-            "never",
-        ]
+        # The ``--config`` pairs go before ``exec``: with ``-c`` on both sides of a
+        # subcommand, Codex keeps only the later pairs, which would drop the
+        # wrapper's own.
+        args: list[str] = []
         for override in native_server.config_overrides:
             args.extend(("--config", override))
         for override in (
@@ -96,6 +94,20 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
             "features.tool_search=false",
         ):
             args.extend(("--config", override))
+        args.extend(
+            (
+                "exec",
+                "--ephemeral",
+                "--ignore-rules",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "read-only",
+                "--output-last-message",
+                str(output_path),
+                "--color",
+                "never",
+            )
+        )
         if launch.model:
             args.extend(("--model", launch.model))
         instructions = build_background_title_instructions(context.additional_instructions)
@@ -103,8 +115,11 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
             f"{instructions} Do not use tools.\n<user_message>\n{context.prompt}\n</user_message>"
         )
         env = {**native_server.env, "CODEX_HOME": str(codex_home)}
+        # The title's Codex calls the provider too, so it starts the way sessions do.
+        executable, *wrapper_args = native_server.app_server_command or (native_server.codex_path,)
         process = await asyncio.create_subprocess_exec(
-            native_server.codex_path,
+            executable,
+            *wrapper_args,
             *args,
             cwd=str(title_workdir),
             env=env,

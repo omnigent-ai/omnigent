@@ -1,3 +1,5 @@
+import { isAdminViewEnabled } from "@/lib/adminView";
+import { modelOptionSchema } from "./modelCatalogCache";
 import { z } from "zod";
 import { readRecentWorkspaces } from "@/hooks/useRecentWorkspaces";
 import { readLastAgentId } from "./agentPreferences";
@@ -15,6 +17,8 @@ const agentSchema = z.object({ name: z.string(), harness: z.string().nullable() 
 const previewSchema = z.object({
   agent: agentSchema,
   label: z.string(),
+  /** Agent named before the model; absent for a bare harness pick. */
+  agentName: z.string().optional(),
   model: z.string(),
   effort: z.string(),
   smartRouting: z.boolean(),
@@ -39,24 +43,6 @@ const pickerAgentSchema = agentSchema.extend({
   acpHarness: z.boolean().optional(),
   mine: z.literal(true).optional(),
 });
-const modelOptionSchema = z.object({
-  id: z.string(),
-  model: z.string().optional(),
-  displayName: z.string().optional(),
-  isDefault: z.boolean().optional(),
-  defaultReasoningEffort: z.string().optional(),
-  supportedReasoningEfforts: z
-    .array(z.object({ reasoningEffort: z.string(), description: z.string().optional() }))
-    .optional(),
-  source: z
-    .object({
-      kind: z.string(),
-      label: z.string(),
-      name: z.string().optional(),
-      host: z.string().optional(),
-    })
-    .optional(),
-});
 const pickerOptionsSchema = z.object({
   agent: pickerAgentSchema,
   agents: z.array(pickerAgentSchema),
@@ -67,6 +53,7 @@ const pickerOptionsSchema = z.object({
     claude: z.array(modelOptionSchema).optional(),
     codex: z.array(modelOptionSchema).optional(),
     pi: z.array(modelOptionSchema).optional(),
+    cursor: z.array(modelOptionSchema).optional(),
   }),
 });
 const storedPickerOptionsSchema = pickerOptionsSchema.extend({
@@ -84,7 +71,7 @@ export function getNewChatPickerCacheKey(project?: string, userId?: string | nul
   const server = getOmnigentServerIdentity();
   const user = userId === undefined ? getCurrentUserId() : userId;
   if (server === null || user === null) return null;
-  return `omnigent:new-chat-picker:v2:${JSON.stringify([server, user, project])}`;
+  return `omnigent:new-chat-picker:v2:${JSON.stringify([server, user, project, isAdminViewEnabled()])}`;
 }
 
 function preferenceSignature(preview: { agent: NewChatPickerPreview["agent"] }): string {
@@ -169,7 +156,7 @@ export function readNewChatPickerOptionsCache(key: string | null): NewChatPicker
   const { catalogVersion, ...options } = cached;
   if (catalogVersion === undefined) {
     // Older caches stored missing catalogs as empty arrays; only populated lists are known.
-    for (const harness of ["claude", "codex", "pi"] as const) {
+    for (const harness of ["claude", "codex", "pi", "cursor"] as const) {
       if (options.models[harness]?.length === 0) options.models[harness] = undefined;
     }
   }

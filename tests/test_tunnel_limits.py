@@ -19,13 +19,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 import uvicorn
 import uvicorn.server
+from uvicorn.importer import import_from_string
+from uvicorn.protocols.websockets.websockets_impl import WebSocketProtocol
 
 from omnigent.server.graceful_shutdown import SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S
 from omnigent.util.tunnel_limits import (
     RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
+    RUNNER_TUNNEL_SILENCE_TIMEOUT_S,
+    SERVER_WS_PROTOCOL,
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
     uvicorn_tunnel_kwargs,
@@ -75,6 +80,24 @@ def test_keepalive_not_stricter_than_app_level_budget() -> None:
         )
 
 
+def test_runner_server_silence_allows_pings_and_reconnect_within_grace() -> None:
+    from omnigent.runner.transports.ws_tunnel import serve
+    from omnigent.server.routes import runner_tunnel, sessions
+
+    assert RUNNER_TUNNEL_SILENCE_TIMEOUT_S == 2 * runner_tunnel.PING_INTERVAL_S
+    assert RUNNER_TUNNEL_SILENCE_TIMEOUT_S >= serve._STABLE_CONNECTION_DURATION_S
+    assert serve._RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S == (
+        TUNNEL_KEEPALIVE_PING_INTERVAL_S + TUNNEL_KEEPALIVE_PING_TIMEOUT_S
+    )
+    assert (
+        RUNNER_TUNNEL_SILENCE_TIMEOUT_S
+        + serve._GRACEFUL_SHUTDOWN_CLOSE_TIMEOUT_S
+        + serve._INITIAL_RECONNECT_DELAY_S * (1 + serve._RECONNECT_JITTER_FRACTION)
+        + serve._RUNNER_TUNNEL_OPEN_TIMEOUT_S
+        < sessions.RUNNER_DISCONNECT_GRACE_S
+    )
+
+
 def test_uvicorn_tunnel_kwargs_name_real_uvicorn_options() -> None:
     """Every key is an option uvicorn accepts, carrying the budget's value.
 
@@ -83,14 +106,19 @@ def test_uvicorn_tunnel_kwargs_name_real_uvicorn_options() -> None:
     """
     kwargs = uvicorn_tunnel_kwargs()
     assert kwargs == {
+        "ws": SERVER_WS_PROTOCOL,
         "ws_max_size": RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
         "ws_ping_interval": TUNNEL_KEEPALIVE_PING_INTERVAL_S,
         "ws_ping_timeout": TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+        "timeout_keep_alive": 75,
     }
     config = uvicorn.Config("omnigent.server.app:create_app", factory=True, **kwargs)
+    assert issubclass(import_from_string(config.ws), WebSocketProtocol)
     assert config.ws_max_size == RUNNER_TUNNEL_MAX_MESSAGE_BYTES
     assert config.ws_ping_interval == TUNNEL_KEEPALIVE_PING_INTERVAL_S
     assert config.ws_ping_timeout == TUNNEL_KEEPALIVE_PING_TIMEOUT_S
+    # Equal idle deadlines can close a pooled connection while its next request starts.
+    assert config.timeout_keep_alive > httpx.Limits().keepalive_expiry
 
 
 def test_deprecated_runner_path_reexports_the_same_objects() -> None:
@@ -184,3 +212,95 @@ def test_every_deploy_entrypoint_serves_through_the_shared_graceful_launcher() -
             f"{relative} still calls bare uvicorn.run(), which cannot install the "
             "graceful-shutdown Server subclass"
         )
+
+
+class _NoJitter:
+    """Stand-in for the ``random`` module that always picks the lowest jitter."""
+
+    @staticmethod
+    def uniform(low: float, high: float) -> float:
+        return low
+
+
+class _MaxJitter:
+    """Stand-in for the ``random`` module that always picks the highest jitter."""
+
+    @staticmethod
+    def uniform(low: float, high: float) -> float:
+        return high
+
+
+def test_tunnel_auth_retry_schedule_doubles_to_its_cap_and_stays_there(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After the prompt refreshed retry, refused upgrades wait 5 s doubling to 5 min, forever.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: None.
+    """
+    from omnigent.util import tunnel_limits
+    from omnigent.util.tunnel_limits import (
+        TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
+        tunnel_auth_retry_delay_s,
+    )
+
+    monkeypatch.delenv(TUNNEL_AUTH_RETRY_BASE_ENV_VAR, raising=False)
+    monkeypatch.setattr(tunnel_limits, "random", _NoJitter)
+
+    waits = [tunnel_auth_retry_delay_s(refusals) for refusals in range(1, 12)]
+
+    assert waits == [None, 5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0, 300.0, 300.0, 300.0]
+    # A days-long outage keeps the cap instead of overflowing.
+    assert tunnel_auth_retry_delay_s(100_000) == 300.0
+
+
+def test_tunnel_auth_retry_jitter_stretches_every_wait_including_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At most jitter, every wait, the cap's included, is a quarter longer.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: None.
+    """
+    from omnigent.util import tunnel_limits
+    from omnigent.util.tunnel_limits import (
+        TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
+        tunnel_auth_retry_delay_s,
+    )
+
+    monkeypatch.delenv(TUNNEL_AUTH_RETRY_BASE_ENV_VAR, raising=False)
+    monkeypatch.setattr(tunnel_limits, "random", _MaxJitter)
+
+    waits = [tunnel_auth_retry_delay_s(refusals) for refusals in range(2, 11)]
+
+    # Waits at the cap still vary, so clients that reach it don't redial together.
+    assert waits == [6.25, 12.5, 25.0, 50.0, 100.0, 200.0, 375.0, 375.0, 375.0]
+
+
+@pytest.mark.parametrize(
+    ("raw", "second_wait"),
+    [("0.3", 0.3), ("abc", 5.0), ("0", 5.0), ("-1", 5.0), ("inf", 5.0)],
+    ids=["override", "not-a-number", "zero", "negative", "infinite"],
+)
+def test_tunnel_auth_retry_base_override(
+    monkeypatch: pytest.MonkeyPatch, raw: str, second_wait: float
+) -> None:
+    """The env override scales the whole schedule; an unusable value keeps the default.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param raw: The override's value.
+    :param second_wait: The expected wait after the second refusal, without jitter.
+    :returns: None.
+    """
+    from omnigent.util import tunnel_limits
+    from omnigent.util.tunnel_limits import (
+        TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
+        tunnel_auth_retry_delay_s,
+    )
+
+    monkeypatch.setenv(TUNNEL_AUTH_RETRY_BASE_ENV_VAR, raw)
+    monkeypatch.setattr(tunnel_limits, "random", _NoJitter)
+
+    assert tunnel_auth_retry_delay_s(2) == second_wait
+    # The cap is 60 times the base: 5 min for the default 5 s.
+    assert tunnel_auth_retry_delay_s(20) == pytest.approx(60 * second_wait)

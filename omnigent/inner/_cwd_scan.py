@@ -80,7 +80,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -137,6 +137,11 @@ class MaskedEntry:
 
     path: Path
     kind: MaskKind
+
+
+def is_hidden_entry(name: str, allow_hidden: Collection[str]) -> bool:
+    """Whether a basename is hidden by the sandbox's effective dotpath allowlist."""
+    return name.startswith(".") and "*" not in allow_hidden and name not in allow_hidden
 
 
 def scan_cwd_mask_entries(
@@ -249,7 +254,6 @@ def scan_cwd_mask_entries(
         return entries
 
     allow = set(allow_hidden)
-    allow_all_hidden = "*" in allow
     safe_root_list = list(safe_roots)
     cap_enabled = overflow != "unlimited"
     logger = logging.getLogger(logger_name) if logger_name else _LOGGER
@@ -293,7 +297,7 @@ def scan_cwd_mask_entries(
 
             child_path = Path(child.path)
             should_mask = False
-            if child.name.startswith(".") and not allow_all_hidden and child.name not in allow:
+            if is_hidden_entry(child.name, allow):
                 should_mask = True
             elif child.is_symlink():
                 resolved_target = child_path.resolve(strict=False)
@@ -364,9 +368,8 @@ def _handle_scan_overflow(
     React to the entry cap being hit: raise (``"error"``) or log a
     ``CRITICAL`` warning (``"warn"`` / ``"unlimited"``).
 
-    Builds the shared overflow message — which names the unfinished
-    directories via :func:`_summarize_unfinished_dirs` — and then either
-    fails loud or fails soft depending on *overflow*.
+    Error mode names unfinished directories. Warning mode logs counts without
+    exposing paths from the scanned tree.
 
     :param scope_label: Human label for the scan scope, e.g. ``"cwd"``
         or ``"read_paths root /work"``; prefixes the message.
@@ -390,19 +393,19 @@ def _handle_scan_overflow(
         logger), e.g. ``logging.getLogger("omnigent.inner._cwd_scan")``.
     :raises OSError: When *overflow* is ``"error"``.
     """
-    unfinished = _summarize_unfinished_dirs(
-        partial_dir=partial_dir,
-        not_scanned=not_scanned,
-        deprioritize_names=deprioritize_names,
-    )
-    message = (
-        f"{scope_label} dotfile scan visited more than {max_entries} entries under "
-        f"{cwd}. Unfinished directories (dotfiles inside these are NOT masked): "
-        f"{unfinished}. Raise os_env.sandbox.cwd_hidden_scan_max_entries, or set "
-        "os_env.sandbox.cwd_hidden_scan_overflow ('warn' = partial mask [default], "
-        "'error' = fail loud, 'unlimited' = no cap)."
-    )
     if overflow == "error":
+        unfinished = _summarize_unfinished_dirs(
+            partial_dir=partial_dir,
+            not_scanned=not_scanned,
+            deprioritize_names=deprioritize_names,
+        )
+        message = (
+            f"{scope_label} dotfile scan visited more than {max_entries} entries under "
+            f"{cwd}. Unfinished directories (dotfiles inside these are NOT masked): "
+            f"{unfinished}. Raise os_env.sandbox.cwd_hidden_scan_max_entries, or set "
+            "os_env.sandbox.cwd_hidden_scan_overflow ('warn' = partial mask [default], "
+            "'error' = fail loud, 'unlimited' = no cap)."
+        )
         raise OSError(message)
     # ``"warn"`` and ``"unlimited"`` — fail-soft with an obvious log
     # line. We deliberately do NOT swallow the truncation silently;
@@ -415,18 +418,17 @@ def _handle_scan_overflow(
     # readable by the sandboxed agent. ``"warn"`` is an availability /
     # security trade-off; deprioritizing ``node_modules`` keeps the
     # most-likely-unmasked remainder low-sensitivity, and the warning
-    # escalates to ``CRITICAL`` (naming the unfinished dirs) so it
+    # escalates to ``CRITICAL`` so it
     # can't be lost in INFO-noise logs. Untrusted trees should switch
     # to ``"error"``.
     logger.critical(
-        "%s Mask is incomplete (overflow=%r): %d entries "
+        "Dotfile scan Mask is incomplete (overflow=%r): %d entries "
         "visited so far, %d masks emitted. Dotfiles past the "
         "cap are READABLE by the sandboxed helper — including "
         "any credentials checked in or planted under cwd. "
         "Switch overflow to 'error' to fail loud instead, or "
         "raise cwd_hidden_scan_max_entries to scan the full "
         "tree.",
-        message,
         overflow,
         entries_visited,
         masks_emitted,

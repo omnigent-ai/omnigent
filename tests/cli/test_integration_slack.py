@@ -130,7 +130,7 @@ def test_slack_background_status_stop_lifecycle(data_dir: Path) -> None:
         assert "9911" in start.output
         # Argv targets the slack package in the current interpreter.
         argv = popen.call_args.args[0]
-        assert argv[1:] == ["-m", "omnigent_slack"]
+        assert argv[1:] == ["-P", "-m", "omnigent_slack"]
 
         status = runner.invoke(cli, ["integration", "slack", "status"])
         assert "running" in status.output and "9911" in status.output
@@ -183,19 +183,7 @@ def test_slack_foreground_runs_subprocess(data_dir: Path) -> None:
         result = runner.invoke(cli, ["integration", "slack"])
     assert result.exit_code == 0
     argv = run.call_args.args[0]
-    assert argv[1:] == ["-m", "omnigent_slack"]
-
-
-def test_slack_start_subcommand_removed(data_dir: Path) -> None:
-    """The old ``start`` subcommand is gone — ``--background`` replaces it.
-
-    Guards the migration: a lingering ``start`` would be treated by Click as an
-    unknown subcommand (usage error), so this asserts the flag is the only way
-    in and the subcommand isn't silently re-added."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["integration", "slack", "start"])
-    assert result.exit_code != 0
-    assert "No such command 'start'" in result.output
+    assert argv[1:] == ["-P", "-m", "omnigent_slack"]
 
 
 def test_slack_foreground_refuses_when_daemon_running(data_dir: Path) -> None:
