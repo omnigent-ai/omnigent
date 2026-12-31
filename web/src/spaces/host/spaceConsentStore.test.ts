@@ -17,6 +17,7 @@ const SCOPE: SpaceConsentScope = {
   spaceId: "space-1",
   revisionId: "revision-1",
   ownsSpace: false,
+  capabilities: ["data.read", "sessions.read"],
 };
 
 function scope(overrides: Partial<SpaceConsentScope> = {}): SpaceConsentScope {
@@ -39,11 +40,35 @@ describe("space consent store", () => {
     expect(isSpaceConsentRemembered(SCOPE)).toBe(true);
   });
 
-  it("asks again for another revision unless the viewer owns the space", () => {
-    rememberSpaceConsent(SCOPE);
-    expect(isSpaceConsentRemembered(scope({ revisionId: "revision-2" }))).toBe(false);
-    expect(isSpaceConsentRemembered(scope({ revisionId: "revision-2", ownsSpace: true }))).toBe(
+  it("asks again for another revision unless the owner's Allow covers what it asks for", () => {
+    rememberSpaceConsent(scope({ ownsSpace: true }));
+    const next = { revisionId: "revision-2", ownsSpace: true };
+    expect(isSpaceConsentRemembered(scope({ ...next, ownsSpace: false }))).toBe(false);
+    // The owner's Allow covers the same or fewer capabilities, not one more.
+    expect(isSpaceConsentRemembered(scope(next))).toBe(true);
+    expect(isSpaceConsentRemembered(scope({ ...next, capabilities: ["sessions.read"] }))).toBe(
       true,
+    );
+    expect(
+      isSpaceConsentRemembered(
+        scope({ ...next, capabilities: ["data.read", "data.write", "sessions.read"] }),
+      ),
+    ).toBe(false);
+  });
+
+  it("asks once more for an owner's Allow stored before capabilities were recorded", () => {
+    window.localStorage.setItem(
+      "omnigent.spaces.consent.v1",
+      JSON.stringify({
+        [JSON.stringify(["sessions", "viewer@example.com", "space-1", null])]: {
+          revisionId: "revision-1",
+          at: 1,
+        },
+      }),
+    );
+    expect(isSpaceConsentRemembered(scope())).toBe(true);
+    expect(isSpaceConsentRemembered(scope({ revisionId: "revision-2", ownsSpace: true }))).toBe(
+      false,
     );
   });
 

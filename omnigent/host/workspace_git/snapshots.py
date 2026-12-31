@@ -1,6 +1,7 @@
 """This host process's working-copy snapshots, when the ``working_copy_snapshot`` flag is on.
 
-The flag is read from the host's own ``OMNIGENT_FEATURES``, once per process. The store
+The host's own ``OMNIGENT_FEATURES`` turns the flag on for every call, read once per process;
+a server's stamp on a tunnel call turns it on for that call (see :func:`server_scope`). The store
 instance is made on first use, and instances left by hosts that died are then swept in a
 worker thread. It's removed when the host shuts down.
 """
@@ -9,8 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import functools
 import logging
+from collections.abc import Iterator
 
 from omnigent.host.workspace_git import snapshot_store
 from omnigent.host.workspace_git.snapshot_capture import WorkingCopySnapshots
@@ -50,10 +53,31 @@ class _Host:
 
 _host = _Host()
 
+# The server's working_copy_snapshot stamp for the call being served, if it sent one.
+_server_stamp: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
+    "working_copy_snapshot_stamp", default=None
+)
+
+
+@contextlib.contextmanager
+def server_scope(stamp: bool | None) -> Iterator[None]:
+    """Serve the block's call as the server's ``working_copy_snapshot`` stamp says.
+
+    ``True`` turns snapshots on for the call even where the host's own flag is off; ``False``
+    or ``None`` (an older server, or a call that reads no snapshots) leaves the host's flag,
+    so a host whose owner turned the feature on keeps it.
+    """
+    token = _server_stamp.set(stamp)
+    try:
+        yield
+    finally:
+        _server_stamp.reset(token)
+
 
 def available() -> bool:
     """Whether this host may serve snapshots, without making its stores to find out."""
-    return enabled() and not _host.unavailable
+    on = enabled() or (_server_stamp.get() is True and snapshot_store.supported())
+    return on and not _host.unavailable
 
 
 def working_copy_snapshots() -> WorkingCopySnapshots | None:

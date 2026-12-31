@@ -4,6 +4,9 @@ Omnigent extensions are operator-installed Python distributions that contribute
 validated application metadata. V1 supports namespaced browser pages and links
 in the primary sidebar.
 
+Components built into the web app itself use a separate interface. See
+[UI slots](ui_slots.md).
+
 ## Trust model
 
 Installing a Python distribution is a full-code-trust operation: Python entry
@@ -71,3 +74,6 @@ folder into the agent's skills folder.
 See [Extension manifest](extension_manifest.md),
 [Browser extensions](browser_extensions.md), and the
 [Hello Page example](../../examples/extensions/hello-page/README.md).
+
+Host-local background services use a separate interface. See
+[Host process extensions](host_extensions.md).
