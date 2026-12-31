@@ -393,7 +393,7 @@ def test_restart_and_concurrent_submission_claims(db_uri, monkeypatch, factory_s
         if statement.startswith("UPDATE CONVERSATIONS"):
             lock_updates.append(statement)
         if not release.is_set() and (
-            statement.startswith("BEGIN IMMEDIATE")
+            statement.startswith(("BEGIN IMMEDIATE", "UPDATE CONVERSATIONS"))
             or ("FOR UPDATE" in statement and "CONVERSATIONS" in statement)
         ):
             competing.wait(timeout=5)

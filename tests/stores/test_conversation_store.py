@@ -2957,6 +2957,11 @@ def test_append_retry_reuses_prepared_id_and_encoded_payload(
     assert retrying_maker.attempts == 2
     if store._conv_engine.dialect.name == "sqlite":
         assert statements.count("BEGIN IMMEDIATE") == 2
+    elif store._conv_engine.dialect.name == "cockroachdb":
+        # Rows locked by SELECT … FOR UPDATE make concurrent appends abort here.
+        no_op_update = "UPDATE CONVERSATIONS SET UPDATED_AT = UPDATED_AT"
+        assert sum(statement.startswith(no_op_update) for statement in statements) == 2
+        assert not any(statement.endswith("FOR UPDATE") for statement in statements)
     else:
         assert sum(statement.endswith("FOR UPDATE") for statement in statements) == 2
     assert id_calls == 1
