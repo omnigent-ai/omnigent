@@ -255,18 +255,17 @@ _TRACE = """() => {
 }"""
 
 
-@pytest.mark.parametrize("rate", [1, 2])
+@pytest.mark.parametrize("settle", [False, True])
 @pytest.mark.parametrize("fresh", [True])
 def test_diagnose_end_after_click(
     request: pytest.FixtureRequest,
     seeded_link_file_session: tuple[str, str],
-    rate: int,
+    settle: bool,
     fresh: bool,
 ) -> None:
     """Presses End right after a click, and traces the caret where it didn't stay at the end."""
     base_url, session_id = seeded_link_file_session
     page = _open_editor(request, base_url, session_id)
-    page.context.new_cdp_session(page).send("Emulation.setCPUThrottlingRate", {"rate": rate})
     page.evaluate(_TRACE)
     lost = []
     tries = 50 if fresh else 80
@@ -277,6 +276,8 @@ def test_diagnose_end_after_click(
             page.evaluate(_TRACE)
         page.evaluate("window.__trace.length = 0")
         _editor(page).get_by_text("Read the rollout guide").click()
+        if settle:
+            page.evaluate("() => new Promise((done) => setTimeout(done, 20))")
         page.keyboard.press("End")
         page.wait_for_timeout(250)
         offset = page.evaluate("window.getSelection().focusOffset")
