@@ -35,7 +35,8 @@ one page.
 
 `web/src/projectHome/FactorySmokeJourneys.test.tsx` ("sorts activity newest first, loads
 earlier history below it and remembers the order") covers the order, loader placement,
-unread boundary and persistence; the next test there covers the legacy server.
+unread boundary and persistence; "loads older entries on a forward-only server without
+reverse paging" covers the legacy server.
 
 ## Gotchas
 
