@@ -27,21 +27,55 @@ def project_fence_options(
 
 
 def runner_binding_project(
-    factory: FactoryRuntime | None, member: Conversation, *, refuse_missing: bool = False
+    factory: FactoryRuntime | None,
+    member: Conversation,
+    *,
+    refuse_missing: bool = False,
+    read_project: Callable[[str], Project | None] | None = None,
 ) -> str | None:
-    """Read only an opted-in launch's project, retaining its placement through admission."""
+    """Read only an opted-in launch's project, retaining its placement through admission.
+
+    :param read_project: Reads the project row on the caller's session; ``None`` uses
+        the Factory runtime's own read.
+    """
     if member.project_id is None or factory is None or not factory.may_be_enabled():
         return None
-    project = factory.project(member.project_id, refresh_gate=False)
+    project = (
+        read_project(member.project_id)
+        if read_project is not None
+        else factory.project(member.project_id, refresh_gate=False)
+    )
     if project is None:
         return member.project_id if refuse_missing else None
     return member.project_id if project_requires_session_cleanup(project, factory) else None
 
 
+def guarded_launch_read(
+    factory: FactoryRuntime | None, read: Conversation | None
+) -> Conversation | None:
+    """*read* when cleanup's guard may decide a later bind from it; reads nothing."""
+    if factory is None or not factory.may_be_enabled() or read is None or read.project_id is None:
+        return None
+    return read
+
+
 async def runner_binding_options(
-    factory: FactoryRuntime | None, member: Conversation
+    factory: FactoryRuntime | None, member: Conversation, *, project: Project | None = None
 ) -> RunnerBindingOptions:
+    """Options for *member*'s bind; the bind reads the project row and decides from it.
+
+    :param project: The project this request already read. Its owner's flag, checked
+        without I/O, may skip the guard; its settings never decide one.
+    """
     if factory is None or member.project_id is None:
+        return {}
+    # With the deployment gate off, no owner flag is read.
+    if (
+        project is not None
+        and project.id == member.project_id
+        and factory.may_be_enabled()
+        and not factory.enabled_for(project.user_id)
+    ):
         return {}
     return {"launch_binding": member}
 

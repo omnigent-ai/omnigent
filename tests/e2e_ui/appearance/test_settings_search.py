@@ -90,9 +90,10 @@ def test_settings_search_lists_its_best_matches_without_scrolling(
     field = settings_search_field(page)
     expect(field).to_be_visible(timeout=30_000)
     field.fill("theme")
-    options = page.get_by_role("option")
-    expect(options).to_have_count(10)
+    # Only the results: the page's native selects hold options of their own.
     listbox = page.get_by_role("listbox")
+    options = listbox.get_by_role("option")
+    expect(options).to_have_count(10)
     assert not listbox.evaluate(_SCROLLS), "a full-height window shouldn't scroll the results"
     expect(options.last).to_be_in_viewport()
 

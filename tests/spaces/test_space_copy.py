@@ -25,6 +25,16 @@ def _records(service, app: dict) -> list[tuple[str, dict]]:
     return [(item["id"], item["value"]) for item in page["items"]]
 
 
+def _agent_records(service, app: dict) -> list[dict]:
+    return service.rpc(
+        app["id"],
+        app["published_revision"],
+        "data.v1.list",
+        {"collection": "cards", "limit": 100},
+        for_agent=True,
+    )["items"]
+
+
 def _republished(owner, capabilities: list[str]) -> dict:
     """A space with one card, published with *capabilities*: the card is written while the
     space approves data.write, then the space is published again with *capabilities*."""
@@ -151,6 +161,14 @@ def test_a_copy_with_data_keeps_the_records_and_then_goes_its_own_way(spaces: Fi
 
     assert copied["name"] == "My board"
     assert _records(reader, copied) == [(f"t{n}", {"title": f"Task {n}"}) for n in range(3)]
+    # The owner wrote them; the reader's copy only brought them over, which an agent and
+    # space code are both told.
+    copied_label = {"you": False, "name": None, "copied": True}
+    assert [item["authors"] for item in _agent_records(reader, copied)] == [
+        {"created_by": copied_label, "updated_by": copied_label}
+    ] * 3
+    me = reader.content(copied["id"])["viewer"]["id"]
+    assert all(rpc(reader, copied, "get", id=f"t{n}")["created_by"] != me for n in range(3))
     # Later writes on either side stay on that side.
     first = rpc(reader, copied, "get", id="t0")
     rpc(
@@ -165,6 +183,12 @@ def test_a_copy_with_data_keeps_the_records_and_then_goes_its_own_way(spaces: Fi
     rpc(owner, source, "create", id="t9", value={"title": "Added later"}, operation_id="o9")
     assert dict(_records(owner, source))["t0"] == {"title": "Task 0"}
     assert "t9" not in dict(_records(reader, copied))
+    # Only the reader's edit is theirs.
+    assert _agent_records(reader, copied)[0]["authors"] == {
+        "created_by": copied_label,
+        "updated_by": {"you": True},
+    }
+    assert rpc(reader, copied, "get", id="t0")["updated_by"] == me
 
 
 def test_copied_records_count_under_the_copys_rules(spaces: Fixture) -> None:

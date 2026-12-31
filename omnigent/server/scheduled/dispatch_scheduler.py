@@ -17,6 +17,7 @@ from cachetools import LRUCache
 from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import current_session_id_scope, debug_event, log_attributes_scope
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
+from omnigent.server.proactive_agent import is_proactive_task
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.config import DEFAULT_SCHEDULER_CONFIG, ScheduledTaskSchedulerConfig
 from omnigent.server.scheduled.rrule import RRuleSearchError, RRuleValidationError, validate_rrule
@@ -174,10 +175,13 @@ class StartupLease:
         target: str | None = None,
         followers: Sequence[ScheduledTaskRun] = (),
         on_delivered: Callable[[float], None] | None = None,
+        failure_backoff: Callable[[], bool] | None = None,
     ) -> None:
         self.run = run
         # Told when the executor reports the prompt delivered, before that is recorded.
         self._on_delivered = on_delivered
+        # Whether a task that keeps failing to start is slowed or paused, asked at each outcome.
+        self._failure_backoff = failure_backoff
         # Event runs claimed with *run*: they share its lease and get its outcome.
         self.followers = list(followers)
         self._store = store
@@ -193,6 +197,16 @@ class StartupLease:
         Only an event group passes it, so a store written before it serves other runs.
         """
         return {"followers": [run.id for run in self.followers]} if self.followers else {}
+
+    def _failure_backoff_argument(self, status: str) -> dict[str, Any]:
+        """The ``failure_backoff`` argument for a store write, left out while it is off.
+
+        Called in the write's thread, since a deployment's flag may be remote. A store
+        written before it never gets it while it is off.
+        """
+        if status == "starting" or self._failure_backoff is None or not self._failure_backoff():
+            return {}
+        return {"failure_backoff": True}
 
     async def check(self) -> None:
         """Confirm and renew the lease before advancing startup; raise if it was lost."""
@@ -299,9 +313,10 @@ class StartupLease:
         """Record prompt delivery or a known startup failure, with a live lease.
 
         ``succeeded`` is for a prompt delivered into a continued session, whose
-        run does not wait for the turn it joins. A ``failed`` startup is
-        *retryable* only when its prompt never reached the agent; the task's
-        retry settings then decide whether it runs again.
+        run does not wait for the turn it joins. A ``failed`` startup, or one
+        ``skipped`` because its host is offline, is *retryable* only when its
+        prompt never reached the agent; the task's retry settings then decide
+        whether it runs again.
         """
         if status not in {"running", "succeeded", "failed", "skipped"}:
             raise ValueError(
@@ -418,6 +433,7 @@ class StartupLease:
                 prompt_delay_seconds=_seconds(finished_at - self.run.scheduled_at)
                 if status in ("running", "succeeded")
                 else None,
+                task_paused=True if self.run.paused_task else None,
             ),
         )
 
@@ -450,6 +466,7 @@ class StartupLease:
                 error_code=error_code,
                 retryable=retryable,
                 **self._followers(),
+                **self._failure_backoff_argument(status),
             ),
             committed=committed,
         )
@@ -675,6 +692,7 @@ class PersistentTaskScheduler:
         batch_size: int = DEFAULT_SCHEDULER_CONFIG.batch_size,
         max_startups: int = DEFAULT_SCHEDULER_CONFIG.max_startups,
         recovery_seconds: float = DEFAULT_SCHEDULER_CONFIG.recovery_seconds,
+        failure_backoff: Callable[[], bool] | None = None,
     ) -> None:
         config = ScheduledTaskSchedulerConfig(
             poll_seconds=poll_seconds,
@@ -702,6 +720,7 @@ class PersistentTaskScheduler:
         self._busy_until = busy_until
         self._session_busy = session_busy
         self._session_awaits_answer = session_awaits_answer
+        self._failure_backoff = failure_backoff
         # Whether *on_fire* delivers the events claimed with a run (its lease's followers);
         # otherwise each event run is claimed alone.
         self._groups_events = groups_events
@@ -841,6 +860,22 @@ class PersistentTaskScheduler:
             )
             return self._poll_seconds
         return delay
+
+    def _failure_backoff_enabled(self) -> bool:
+        """Whether a task that keeps failing to start is slowed; a failing check says no."""
+        if self._failure_backoff is None:
+            return False
+        try:
+            return bool(self._failure_backoff())
+        except Exception:
+            _logger.warning(
+                "Could not check whether failing automations are slowed; leaving this one as is",
+                exc_info=True,
+                extra=debug_event(
+                    "scheduled_task_operation_failed", operation="failure_backoff_check"
+                ),
+            )
+            return False
 
     def _dispatching(self) -> bool:
         """Whether polls may read and start work; a failing check turns dispatch off."""
@@ -1599,6 +1634,24 @@ class PersistentTaskScheduler:
                 if self._stopped:
                     return
                 assert task.next_run_at is not None
+                if self._deferred_by_stagger(task, now=cutoff, stagger_seconds=stagger_seconds):
+                    continue
+                try:
+                    if await self._validate_schedule(task):
+                        host_id = occurrence_host_id(task, scheduled_trigger_key(task.next_run_at))
+                        candidates.append((task, host_id))
+                except Exception:
+                    _logger.exception(
+                        _CLAIM_FAILURE_MESSAGE, task.id, extra=_claim_failure_event(task)
+                    )
+            owned = await self._owned_host_keys(
+                [host_ownership_key(task.workspace_id, host_id) for task, host_id in candidates],
+                operation="claim",
+            )
+            for task, host_id in candidates:
+                if host_ownership_key(task.workspace_id, host_id) not in owned:
+                    continue
+                assert task.next_run_at is not None
                 observation_key = (task.workspace_id, task.id)
                 if self._last_observed_due.get(observation_key) != task.next_run_at:
                     self._last_observed_due[observation_key] = task.next_run_at
@@ -1620,20 +1673,6 @@ class PersistentTaskScheduler:
                             schedule_anchor=task.created_at,
                         ),
                     )
-                if self._deferred_by_stagger(task, now=cutoff, stagger_seconds=stagger_seconds):
-                    continue
-                try:
-                    if await self._validate_schedule(task):
-                        host_id = occurrence_host_id(task, scheduled_trigger_key(task.next_run_at))
-                        candidates.append((task, host_id))
-                except Exception:
-                    _logger.exception(
-                        _CLAIM_FAILURE_MESSAGE, task.id, extra=_claim_failure_event(task)
-                    )
-            owned = await self._owned_host_keys(
-                [host_ownership_key(task.workspace_id, host_id) for task, host_id in candidates],
-                operation="claim",
-            )
             for task, host_id in candidates:
                 if self._stopped or len(self._startups) >= self._max_startups:
                     return
@@ -1817,6 +1856,8 @@ class PersistentTaskScheduler:
             target=task.execution_target,
             followers=followers,
             on_delivered=on_delivered if reservation is not None else None,
+            # A proactive task is hidden from its owner, who could not resume it.
+            failure_backoff=None if is_proactive_task(task) else self._failure_backoff_enabled,
         )
         # Logged only if startup ends without a final status from the executor.
         outcome = "unfinished"

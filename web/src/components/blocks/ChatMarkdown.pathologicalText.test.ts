@@ -1,3 +1,4 @@
+// Guards parser safety bounds and long-link exemptions, including project long-token opt-in.
 import { describe, expect, it } from "vitest";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
 import { isPathologicalText } from "./ChatMarkdown";
@@ -49,5 +50,27 @@ describe("isPathologicalText", () => {
     ["a long link beside 200 tiny ones (201 link tails)", `[x](${longUrl}) ${tinyLinks(200)}`],
   ])("falls back for %s", (_label, text) => {
     expect(isPathological(text)).toBe(true);
+  });
+
+  it.each([
+    ["math beside a long token", "$$x$$"],
+    ["delimiter flood beside a long token", "*x ".repeat(2001)],
+    ["201 link tails beside a long token", "[x](https://example.com) ".repeat(201)],
+    ["over 50K with a long token", "word ".repeat(10001)],
+  ])("keeps project fallback for %s", (_label, tail) => {
+    const longToken = "a".repeat(6000);
+    // Project viewers supply their own size bound; long tokens still need the 50K parser cap.
+    const options = { allowLongTokens: true, maxLength: Number.POSITIVE_INFINITY };
+    expect(isPathologicalText(longToken, options)).toBe(false);
+    expect(isPathologicalText(`${longToken}\n\n${tail}`, options)).toBe(true);
+  });
+
+  it("applies a caller's total-length bound in place of the default", () => {
+    const prose = "Confirm each item before claiming readiness. ".repeat(1_200);
+
+    expect(isPathologicalText(prose)).toBe(true);
+    expect(isPathologicalText(prose, { maxLength: 1_000_000 })).toBe(false);
+    expect(isPathologicalText(prose, { maxLength: prose.length - 1 })).toBe(true);
+    expect(isPathologicalText(`${prose}\n\n${longUrl}`, { maxLength: 1_000_000 })).toBe(true);
   });
 });
