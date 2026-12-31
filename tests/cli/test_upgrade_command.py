@@ -24,6 +24,7 @@ from omnigent.cli import (
     cli,
 )
 from omnigent.cli_invocation import cli_invocation
+from omnigent.host.daemon_lifecycle import HostDaemonRecord
 from omnigent.host.local_server import LocalServerInfo
 from omnigent.update_check import (
     _build_nightly_upgrade_suggestion,
@@ -504,10 +505,13 @@ def _no_health_probe() -> str | None:
 def _stop_path(monkeypatch: pytest.MonkeyPatch, *, outcome: object) -> None:
     """Drive the real stop: a server it terminates, a daemon whose termination yields *outcome*."""
     monkeypatch.setattr("omnigent.cli.local_server_url_if_healthy", _no_health_probe)
-    monkeypatch.setattr(
-        "omnigent.cli._find_daemon_record",
-        lambda _target: SimpleNamespace(pid=4242, target="local"),
+    # A complete record whose start predates every live process: if pid 4242
+    # exists on this machine, the real stop-request logging still sees a
+    # recycled pid instead of reading attributes a partial stand-in lacks.
+    record = HostDaemonRecord(
+        pid=4242, target="local", mode="local", server_url=None, log_path=None, started_at=1
     )
+    monkeypatch.setattr("omnigent.cli._find_daemon_record", lambda _target: record)
 
     def _terminate(_record: object, *, force: bool) -> str:
         if isinstance(outcome, Exception):
