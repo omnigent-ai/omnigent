@@ -367,19 +367,27 @@ def test_builder_relay_carries_the_agent_filter(
     assert seen == [("/allowed/layer", "Bearer example-secret")] * 2
 
 
-def test_relay_ends_both_directions_when_upstream_resets(tmp_path: Path) -> None:
-    """An upstream that resets mid-request must not leave the build client waiting."""
+@pytest.mark.parametrize("case", ["upstream-resets", "upstream-finishes"])
+def test_relay_ends_both_directions_when_upstream_ends(case: str, tmp_path: Path) -> None:
+    """Once the upstream is done, the relay must not keep waiting on an open build client."""
     endpoint = tmp_path / "endpoint.sock"
     upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     upstream.bind(str(endpoint))
     upstream.listen(1)
+    reply = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
 
-    def reset_with_unread_body() -> None:
+    def end_upstream() -> None:
         connection, _ = upstream.accept()
-        connection.recv(1)
-        connection.close()  # Closing with unread bytes resets the relay's side.
+        with connection:
+            if case == "upstream-resets":
+                connection.recv(1)  # Closing with unread bytes resets the relay's side.
+                return
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += connection.recv(4096)
+            connection.sendall(reply)
 
-    threading.Thread(target=reset_with_unread_body, daemon=True).start()
+    threading.Thread(target=end_upstream, daemon=True).start()
     client, relay_side = socket.socketpair()
     relay = threading.Thread(
         target=build_bootstrap._relay_connection,
@@ -388,17 +396,59 @@ def test_relay_ends_both_directions_when_upstream_resets(tmp_path: Path) -> None
     )
     try:
         relay.start()
-        # The client stays mid-body, so only the reset can end the relay's client pump.
-        client.sendall(
-            b"POST http://registry.example.com/blobs HTTP/1.1\r\nContent-Length: 1000000\r\n\r\n"
-            + b"x" * 100
-        )
+        # The client keeps its write side open, so only the upstream's end can finish the relay.
+        request = b"POST http://registry.example.com/blobs HTTP/1.1\r\n"
+        if case == "upstream-resets":
+            request += b"Content-Length: 1000000\r\n\r\n" + b"x" * 100
+        else:
+            request += b"Content-Length: 0\r\n\r\n"
+        client.sendall(request)
         client.settimeout(10)
-        assert client.recv(1) == b""
+        received = b""
+        while chunk := client.recv(4096):
+            received += chunk
+        assert received == (reply if case == "upstream-finishes" else b"")
         relay.join(10)
         assert not relay.is_alive()
     finally:
         client.close()
+        upstream.close()
+
+
+def test_relay_bounds_active_connections(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A full relay waits for a free slot before it serves another build connection."""
+    monkeypatch.setattr(build_bootstrap, "_RELAY_CONNECTION_LIMIT", 1)
+    endpoint = tmp_path / "endpoint.sock"
+    upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    upstream.bind(str(endpoint))
+    upstream.listen(1)
+    served = threading.Event()
+
+    def answer() -> None:
+        connection, _ = upstream.accept()
+        with connection:
+            served.set()
+            connection.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+
+    threading.Thread(target=answer, daemon=True).start()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    listener = start_egress_relay(port, str(endpoint), "example-token")
+    first = socket.create_connection(("127.0.0.1", port), timeout=10)
+    second = socket.create_connection(("127.0.0.1", port), timeout=10)
+    try:
+        # The first connection holds the only slot while its request head is incomplete.
+        first.sendall(b"GET http://registry.example.com/ HTTP/1.1\r\n")
+        second.sendall(b"GET http://registry.example.com/ HTTP/1.1\r\n\r\n")
+        assert not served.wait(0.5)
+        first.close()
+        assert served.wait(10)
+        assert second.recv(64).startswith(b"HTTP/1.1 403")
+    finally:
+        first.close()
+        second.close()
+        listener.close()
         upstream.close()
 
 

@@ -19,6 +19,7 @@ from contextlib import suppress
 from pathlib import Path
 
 _RELAY_HEAD_LIMIT = 65536
+_RELAY_CONNECTION_LIMIT = 64
 
 
 def _call(name: str, *arguments: object) -> None:
@@ -75,16 +76,21 @@ def require_loopback_only(devices: str) -> None:
         raise ValueError("Builder network has an interface besides loopback")
 
 
-def _forward(source: socket.socket, target: socket.socket) -> None:
+def _forward(
+    source: socket.socket, target: socket.socket, *, ends_connection: bool = False
+) -> None:
     try:
         while data := source.recv(65536):
             target.sendall(data)
         target.shutdown(socket.SHUT_WR)
+        if not ends_connection:
+            return
     except OSError:
-        # A failed pump ends both directions so the opposite pump wakes instead of waiting.
-        for side in (source, target):
-            with suppress(OSError):
-                side.shutdown(socket.SHUT_RDWR)
+        pass
+    # A failure, or the upstream finishing, ends both directions so the opposite pump wakes.
+    for side in (source, target):
+        with suppress(OSError):
+            side.shutdown(socket.SHUT_RDWR)
 
 
 def _relay_connection(client: socket.socket, endpoint: str, authorization: bytes) -> None:
@@ -108,7 +114,9 @@ def _relay_connection(client: socket.socket, endpoint: str, authorization: bytes
             + b"\r\n\r\n"
             + rest
         )
-        reply = threading.Thread(target=_forward, args=(upstream, client), daemon=True)
+        reply = threading.Thread(
+            target=_forward, args=(upstream, client), kwargs={"ends_connection": True}, daemon=True
+        )
         reply.start()
         _forward(client, upstream)
         reply.join()
@@ -124,21 +132,30 @@ def start_egress_relay(port: int, endpoint: str, token: str) -> socket.socket:
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         listener.bind(("127.0.0.1", port))
-        listener.listen(64)
+        listener.listen(_RELAY_CONNECTION_LIMIT)
     except BaseException:
         listener.close()
         raise
     authorization = b"Basic " + base64.b64encode(f"omnigent:{token}".encode())
 
+    # Each connection holds a thread and two sockets, so wait for a free slot before accepting.
+    slots = threading.BoundedSemaphore(_RELAY_CONNECTION_LIMIT)
+
+    def serve(client: socket.socket) -> None:
+        try:
+            _relay_connection(client, endpoint, authorization)
+        finally:
+            slots.release()
+
     def accept() -> None:
         while True:
+            slots.acquire()
             try:
                 client, _ = listener.accept()
             except OSError:
+                slots.release()
                 return
-            threading.Thread(
-                target=_relay_connection, args=(client, endpoint, authorization), daemon=True
-            ).start()
+            threading.Thread(target=serve, args=(client,), daemon=True).start()
 
     threading.Thread(target=accept, daemon=True).start()
     return listener
