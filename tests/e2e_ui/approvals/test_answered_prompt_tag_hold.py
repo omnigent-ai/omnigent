@@ -199,3 +199,35 @@ def test_unsent_answer_brings_the_tag_back_at_once(
     page.get_by_role("button", name="Retry").click()
     expect(tag).to_have_count(0)
     _assert_parked_prompt_finished(answered, outcome)
+
+
+@pytest.mark.parametrize("round_number", range(6))
+@pytest.mark.timeout(120)
+def test_zz_prompt_raised_while_opening(
+    page: Page, seeded_session: tuple[str, str], round_number: int
+) -> None:
+    """Probe: the live stream opens only after the prompt is raised."""
+    base_url, session_id = seeded_session
+    held: list[Route] = []
+    released = []
+
+    def hold(route: Route) -> None:
+        if released:
+            route.continue_()
+        else:
+            held.append(route)
+
+    page.route(re.compile(r"/v1/sessions/[^/]+/stream"), hold)
+    _open_session(page, base_url, session_id)
+    expect(page.get_by_text("What should we work on?")).to_be_visible(timeout=15_000)
+    answered, outcome = _park_prompt(base_url, session_id)
+    expect(_awaiting_tag(page, session_id)).to_be_visible(timeout=_PROMPT_TIMEOUT_MS)
+    assert held, "no stream open was held"
+    released.append(True)
+    for route in held:
+        route.continue_()
+    opened = time.monotonic()
+    expect(_pending_card(page)).to_be_visible(timeout=_PROMPT_TIMEOUT_MS)
+    print(f"CARD AFTER {time.monotonic() - opened:.1f} s")
+    _pending_card(page).get_by_role("button", name="Approve", exact=True).click()
+    _assert_parked_prompt_finished(answered, outcome)
