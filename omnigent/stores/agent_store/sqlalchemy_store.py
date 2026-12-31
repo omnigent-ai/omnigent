@@ -37,6 +37,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Agent, PagedList
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
+from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
 from omnigent.stores.agent_store import _UNSET, AgentStore, is_original_agent
 
 # ponytail: fixed read cap per "my agents" call. A user with more fork/switch
@@ -391,28 +392,76 @@ class SqlAlchemyAgentStore(AgentStore):
             # Seeking on the whole (created_at, id) key keeps a page's scan at
             # O(limit) even when many rows share the cursor's created_at.
             sort_key = (SqlAgent.created_at, SqlAgent.id)
-            for cursor_id, newer in ((after, not is_desc), (before, is_desc)):
-                if not cursor_id:
-                    continue
-                cursor_at = session.execute(
-                    select(SqlAgent.created_at)
+            if bounded_store_reads_p1_enabled() and after and before:
+                # Apply only ``after`` in SQL so the keyset range has a single bound
+                # along ``ix_agents_kind_owner_created``, then apply ``before`` as a
+                # stopping boundary on the ordered page in Python.
+                after_row = session.execute(
+                    select(SqlAgent.created_at, SqlAgent.id)
                     .with_hint(SqlAgent, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
-                    .where(in_workspace, SqlAgent.id == cursor_id, is_template)
-                ).scalar_one_or_none()
-                if cursor_at is None:
+                    .where(in_workspace, SqlAgent.id == after, is_template)
+                ).one_or_none()
+                if after_row is None:
                     return PagedList(data=[], first_id=None, last_id=None, has_more=False)
-                stmt = stmt.where(
-                    keyset_after(
-                        self._engine.dialect.name,
-                        sort_key,
-                        (cursor_at, cursor_id),
-                        descending=not newer,
-                    )
+                before_row = session.execute(
+                    select(SqlAgent.created_at, SqlAgent.id)
+                    .with_hint(SqlAgent, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    .where(in_workspace, SqlAgent.id == before, is_template)
+                ).one_or_none()
+                if before_row is None:
+                    return PagedList(data=[], first_id=None, last_id=None, has_more=False)
+                # Keep the single ``after`` cursor in SQL and let the DB evaluate the
+                # ``before`` boundary in the SELECT list so tie ordering matches the
+                # database's exact column encoding on every dialect (including D1).
+                after_pred = keyset_after(
+                    self._engine.dialect.name,
+                    sort_key,
+                    (after_row.created_at, after_row.id),
+                    descending=is_desc,
                 )
-            stmt = stmt.order_by(sort_fn(SqlAgent.created_at), sort_fn(SqlAgent.id)).limit(
-                limit + 1
-            )
-            rows = list(session.execute(stmt).scalars().all())
+                before_pred = keyset_after(
+                    self._engine.dialect.name,
+                    sort_key,
+                    (before_row.created_at, before_row.id),
+                    descending=not is_desc,
+                )
+                page_stmt = (
+                    select(SqlAgent, before_pred.label("within_before"))
+                    .with_hint(
+                        SqlAgent,
+                        "FORCE INDEX (ix_agents_kind_owner_created)",
+                        dialect_name="mysql",
+                    )
+                    .where(in_workspace, is_template, after_pred)
+                    .order_by(sort_fn(SqlAgent.created_at), sort_fn(SqlAgent.id))
+                    .limit(limit + 1)
+                )
+                rows = [
+                    row for row, within_before in session.execute(page_stmt).all() if within_before
+                ]
+            else:
+                for cursor_id, newer in ((after, not is_desc), (before, is_desc)):
+                    if not cursor_id:
+                        continue
+                    cursor_at = session.execute(
+                        select(SqlAgent.created_at)
+                        .with_hint(SqlAgent, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(in_workspace, SqlAgent.id == cursor_id, is_template)
+                    ).scalar_one_or_none()
+                    if cursor_at is None:
+                        return PagedList(data=[], first_id=None, last_id=None, has_more=False)
+                    stmt = stmt.where(
+                        keyset_after(
+                            self._engine.dialect.name,
+                            sort_key,
+                            (cursor_at, cursor_id),
+                            descending=not newer,
+                        )
+                    )
+                stmt = stmt.order_by(sort_fn(SqlAgent.created_at), sort_fn(SqlAgent.id)).limit(
+                    limit + 1
+                )
+                rows = list(session.execute(stmt).scalars().all())
             has_more = len(rows) > limit
             if has_more:
                 rows = rows[:limit]

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import threading
 import uuid
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
@@ -12,6 +14,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.dialects import mysql
 from sqlalchemy.exc import IntegrityError
 
 from omnigent.db.db_models import SqlAgent, current_workspace_id, workspace_scope
@@ -19,6 +22,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Agent, PagedList
 from omnigent.errors import OmnigentError, StaleCursorError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import Feature
 from omnigent.stores.agent_store import AgentStore
 from omnigent.stores.agent_store.sqlalchemy_store import (
     _RECOVERY_CURSORS,
@@ -29,7 +33,9 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.import_host_harness import serving_features
 from tests._helpers.statements import recorded_statements
+from tests.db.test_d1_fts_dialect import d1_engine as d1_engine
 
 
 def test_create_and_get(agent_store: SqlAlchemyAgentStore) -> None:
@@ -253,6 +259,231 @@ def test_list_asc_with_after_cursor(agent_store: SqlAlchemyAgentStore) -> None:
     all_ids = [a.id for a in page1.data + page2.data + page3.data]
     full_asc = agent_store.list(limit=100, order="asc")
     assert all_ids == [a.id for a in full_asc.data]
+
+
+@pytest.fixture()
+def template_agents(
+    agent_store: SqlAlchemyAgentStore, monkeypatch: pytest.MonkeyPatch
+) -> list[Agent]:
+    # The older group has larger IDs. Both boundaries split a tie, and an
+    # ID-only comparison across the two seconds would reverse their order.
+    ticks = iter([1000] * 4 + [1002] * 4)
+    monkeypatch.setattr(
+        "omnigent.stores.agent_store.sqlalchemy_store.now_epoch", lambda: next(ticks, 1001)
+    )
+    return [
+        agent_store.create(f"{i:02x}" + "a" * 30, f"agent-{i}", f"loc-{i}/hash")
+        for i in (8, 9, 10, 11, 1, 2, 3, 4)
+    ]
+
+
+def _assert_list_parity(
+    store: SqlAlchemyAgentStore,
+    order: str,
+    window: list[Agent],
+    *,
+    after: str | None,
+    before: str | None,
+    limit: int,
+    legacy_reads: int = 3,
+) -> None:
+    with serving_features(set()) as active:
+        with recorded_statements(engines=[store._engine]) as statements:
+            legacy = store.list(order=order, after=after, before=before, limit=limit)
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        bounded = store.list(order=order, after=after, before=before, limit=limit)
+
+    queries = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
+    assert len(queries) == legacy_reads, queries
+    if legacy_reads == 3:
+        where = queries[-1].split("WHERE")[1].split("ORDER BY")[0]
+        assert where.count("agents.id") == 2, where
+    assert bounded == legacy
+    expected = window[:limit]
+    assert legacy == PagedList(
+        data=expected,
+        first_id=expected[0].id if expected else None,
+        last_id=expected[-1].id if expected else None,
+        has_more=len(window) > limit,
+    )
+
+
+@pytest.mark.parametrize("order", ["asc", "desc"])
+@pytest.mark.parametrize(
+    ("after", "before", "limit"),
+    [
+        pytest.param(1, 6, 5, id="short"),
+        pytest.param(1, 6, 4, id="exact"),
+        pytest.param(1, 6, 3, id="more"),
+        pytest.param(0, 3, 2, id="same-second"),
+        pytest.param(1, 2, 2, id="adjacent"),
+        pytest.param(2, 2, 2, id="identical"),
+        pytest.param(6, 1, 2, id="inverted"),
+        pytest.param(1, None, 2, id="after-only"),
+        pytest.param(None, 6, 2, id="before-only"),
+        pytest.param(None, None, 2, id="no-cursors"),
+    ],
+)
+def test_list_bounded_cursor_windows(
+    agent_store: SqlAlchemyAgentStore,
+    template_agents: list[Agent],
+    order: str,
+    after: int | None,
+    before: int | None,
+    limit: int,
+) -> None:
+    agents = template_agents if order == "asc" else template_agents[::-1]
+    start = after + 1 if after is not None else 0
+    _assert_list_parity(
+        agent_store,
+        order,
+        agents[start:before],
+        after=agents[after].id if after is not None else None,
+        before=agents[before].id if before is not None else None,
+        limit=limit,
+        legacy_reads=1 + (after is not None) + (before is not None),
+    )
+
+
+@pytest.mark.parametrize("order", ["asc", "desc"])
+def test_list_bounded_cursor_spellings(
+    agent_store: SqlAlchemyAgentStore, template_agents: list[Agent], order: str
+) -> None:
+    agents = template_agents if order == "asc" else template_agents[::-1]
+    after, before = agents[0].id, agents[3].id
+    for left, right in (
+        (f"ag_{after}", f"ag_{before}"),
+        (after.upper(), before.upper()),
+        (str(uuid.UUID(after)), str(uuid.UUID(before))),
+    ):
+        _assert_list_parity(agent_store, order, agents[1:3], after=left, before=right, limit=3)
+
+
+@pytest.mark.parametrize("order", ["asc", "desc"])
+def test_list_bounded_rejects_invisible_cursors(
+    agent_store: SqlAlchemyAgentStore, template_agents: list[Agent], order: str
+) -> None:
+    agents = template_agents if order == "asc" else template_agents[::-1]
+    owned = _user_agent(agent_store, "owned")
+    unowned = _user_agent(agent_store, "unowned", owner=None)
+    # Isolate the owner predicate from the kind predicate.
+    owned_server = agent_store.create(uuid.uuid4().hex, "owned-server", "owned-server/hash")
+    with agent_store._engine.begin() as conn:
+        conn.execute(
+            sa.update(SqlAgent)
+            .where(SqlAgent.workspace_id == current_workspace_id(), SqlAgent.id == owned_server.id)
+            .values(created_by=_OWNER)
+        )
+    with workspace_scope(42):
+        foreign = agent_store.create(uuid.uuid4().hex, "foreign", "foreign/hash")
+
+    # Each invisible row falls inside this window, so an unscoped lookup
+    # at either end would return a nonempty page.
+    _assert_list_parity(
+        agent_store, order, agents[1:-1], after=agents[0].id, before=agents[-1].id, limit=6
+    )
+    for cursor in (uuid.uuid4().hex, owned.id, unowned.id, owned_server.id, foreign.id):
+        _assert_list_parity(
+            agent_store, order, [], after=cursor, before=agents[-1].id, limit=2, legacy_reads=1
+        )
+        _assert_list_parity(
+            agent_store, order, [], after=agents[0].id, before=cursor, limit=2, legacy_reads=2
+        )
+
+
+@contextmanager
+def _record_sql_with_binds(engine: sa.Engine) -> Iterator[list[tuple[str, Any]]]:
+    statements: list[tuple[str, Any]] = []
+
+    def capture(_conn: object, _cursor: object, sql: str, params: Any, *_: object) -> None:
+        statements.append((sql, params))
+
+    sa.event.listen(engine, "before_cursor_execute", capture)
+    try:
+        yield statements
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", capture)
+
+
+@pytest.mark.parametrize("order", ["asc", "desc"])
+def test_list_bounded_dual_cursor_seeks_only_after(
+    agent_store: SqlAlchemyAgentStore, template_agents: list[Agent], order: str
+) -> None:
+    engine = agent_store._engine
+    agents = template_agents if order == "asc" else template_agents[::-1]
+    after, before = agents[1], agents[6]
+    limit = 3
+    selects: list[sa.Select[Any]] = []
+
+    # A cached compiled statement can carry the first execution's cursor values.
+    def capture_select(_conn: object, statement: object, *_: object) -> None:
+        if isinstance(statement, sa.Select):
+            selects.append(statement)
+
+    sa.event.listen(engine, "before_execute", capture_select)
+    try:
+        with (
+            serving_features({Feature.BOUNDED_STORE_READS_P1}),
+            _record_sql_with_binds(engine) as statements,
+        ):
+            page = agent_store.list(order=order, after=after.id, before=before.id, limit=limit)
+    finally:
+        sa.event.remove(engine, "before_execute", capture_select)
+
+    assert page.data == agents[2:5] and page.has_more
+    [(sql, params)] = [(sql, params) for sql, params in statements if "LIMIT" in sql]
+    where = sql.split("WHERE")[1].split("ORDER BY")[0]
+    assert where.count("agents.id") == 1, where
+    assert where.count("agents.created_at") == (2 if engine.dialect.name == "mysql" else 1)
+    statement = selects[-1]
+    assert statement.whereclause is not None
+    bounds = statement.whereclause.compile().params.values()
+    assert after.id in bounds and after.created_at in bounds
+    assert before.id not in bounds and before.created_at not in bounds
+
+    # Compile the executed select for MySQL even in the default SQLite lane.
+    compiled = statement.compile(dialect=mysql.dialect())
+    assert "FORCE INDEX (ix_agents_kind_owner_created)" in str(compiled)
+    assert str(compiled).rstrip().endswith("LIMIT %s")
+    assert compiled.positiontup
+    assert compiled.params[compiled.positiontup[-1]] == limit + 1
+    if engine.dialect.name == "sqlite":
+        with engine.connect() as conn:
+            plan = str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all())
+        assert "SEARCH agents USING INDEX ix_agents_kind_owner_created" in plan, plan
+        assert "(created_at,id)" in plan, plan
+        assert "TEMP B-TREE" not in plan, plan
+
+
+@pytest.mark.parametrize("order", ["asc", "desc"])
+def test_list_bounded_dual_cursor_d1(
+    d1_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.stores.agent_store import sqlalchemy_store
+
+    # The shared fixture serves the real dialect's /raw requests via respx and sqlite3.
+    assert isinstance(d1_engine.dialect, CloudflareD1Dialect)
+    SqlAgent.metadata.tables["agents"].create(d1_engine)
+    monkeypatch.setattr(sqlalchemy_store, "get_or_create_engine", lambda _: d1_engine)
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: 1000)
+    store = SqlAlchemyAgentStore(str(d1_engine.url))
+    # Base64 sorts these prefixes as 0, 1, 2, A, B, C, D. Comparing decoded
+    # hex IDs in Python would drop a row inside either direction's window.
+    agents = [
+        store.create(f"{prefix:02x}" + "0" * 30, f"agent-{prefix}", f"loc-{prefix}/hash")
+        for prefix in (0xD0, 0xD4, 0xD8, 0x00, 0x04, 0x08, 0x0C)
+    ]
+    if order == "desc":
+        agents.reverse()
+
+    with _record_sql_with_binds(d1_engine) as statements:
+        for limit in (2, 3, 4):
+            _assert_list_parity(
+                store, order, agents[2:5], after=agents[1].id, before=agents[5].id, limit=limit
+            )
+    assert max(len(params) for _, params in statements) <= 100
 
 
 @pytest.mark.parametrize("listing", ["asc", "desc", "project"])
