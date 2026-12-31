@@ -106,6 +106,27 @@ async def test_gateway_discovery_and_request_result_transforms(
     assert seen[1].request_data["arguments"] == {"ticket_id": "approved"}
 
 
+@pytest.mark.parametrize("backend", ["default"], indirect=True)
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ([], '{"tickets": [{"id": 7}]}'),
+        ([TextContent(type="text", text="one ticket")], "one ticket"),
+    ],
+)
+async def test_gateway_returns_structured_content_when_there_is_no_text(
+    client, backend, content, expected
+):
+    backend.call_tool.return_value = CallToolResult(
+        content=content, structuredContent={"tickets": [{"id": 7}]}
+    )
+    called = await rpc(client, await selected_session(client))
+    assert called.json()["result"] == {
+        "content": [{"type": "text", "text": expected}],
+        "isError": False,
+    }
+
+
 @pytest.mark.parametrize("backend", ["default", "custom"], indirect=True)
 async def test_gateway_denied_request_never_executes(client, backend, monkeypatch):
     session_id = await selected_session(client)

@@ -787,9 +787,7 @@ def test_format_call_result_empty_content() -> None:
     An empty content list returns ``"(empty response)"``
     instead of a blank string.
     """
-    result = MagicMock()
-    result.content = []
-    result.isError = False
+    result = CallToolResult(content=[], isError=False)
 
     assert _format_call_result(result) == "(empty response)"
 
@@ -799,11 +797,29 @@ def test_format_call_result_empty_content_with_error() -> None:
     An empty content list with ``isError=True`` returns
     ``"Error: (empty response)"``.
     """
-    result = MagicMock()
-    result.content = []
-    result.isError = True
+    result = CallToolResult(content=[], isError=True)
 
     assert _format_call_result(result) == "Error: (empty response)"
+
+
+@pytest.mark.parametrize("is_error", [False, True])
+def test_format_call_result_structured_only(is_error: bool) -> None:
+    """Data sent only as ``structuredContent`` reaches the agent as JSON."""
+    result = CallToolResult(
+        content=[], structuredContent={"bases": [{"name": "Café"}]}, isError=is_error
+    )
+
+    prefix = "Error: " if is_error else ""
+    assert _format_call_result(result) == prefix + '{"bases": [{"name": "Café"}]}'
+
+
+def test_format_call_result_prefers_content_over_structured() -> None:
+    """A server that sends both forms, as the MCP spec advises, isn't repeated."""
+    result = CallToolResult(
+        content=[TextContent(type="text", text="one base")], structuredContent={"bases": [1]}
+    )
+
+    assert _format_call_result(result) == "one base"
 
 
 # ── clear_discovery_cache ────────────────────────────────
