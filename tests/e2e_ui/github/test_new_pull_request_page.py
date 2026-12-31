@@ -1214,6 +1214,8 @@ def test_a_chat_pull_request_link_opens_its_menu(
     link.focus()
     page.keyboard.press("Shift+F10")
     expect(menu).to_be_visible(timeout=10_000)
+    # The link's hover card can open just as the menu does; until it's gone, it takes Escape.
+    expect(page.get_by_test_id("pull-request-reference-card")).to_have_count(0)
     page.keyboard.press("Escape")
     expect(menu).to_have_count(0)
     expect(link).to_be_focused()

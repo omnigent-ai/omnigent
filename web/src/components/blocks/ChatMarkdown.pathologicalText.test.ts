@@ -50,4 +50,13 @@ describe("isPathologicalText", () => {
   ])("falls back for %s", (_label, text) => {
     expect(isPathological(text)).toBe(true);
   });
+
+  it("applies a caller's total-length bound in place of the default", () => {
+    const prose = "Confirm each item before claiming readiness. ".repeat(1_200);
+
+    expect(isPathologicalText(prose)).toBe(true);
+    expect(isPathologicalText(prose, { maxLength: 1_000_000 })).toBe(false);
+    expect(isPathologicalText(prose, { maxLength: prose.length - 1 })).toBe(true);
+    expect(isPathologicalText(`${prose}\n\n${longUrl}`, { maxLength: 1_000_000 })).toBe(true);
+  });
 });

@@ -249,7 +249,9 @@ export type SharedWorkflow = Pick<SavedWorkflow, "id" | "name">;
 
 /** The space fields its share dialog shows; with its owner and viewer, it lists the owner. */
 export type SharedSpace = Pick<Space, "id" | "name"> &
-  Partial<Pick<Space, "owner_id" | "viewer_id" | "share_mode" | "template_id">>;
+  Partial<
+    Pick<Space, "owner_id" | "viewer_id" | "share_mode" | "template_id" | "published_revision">
+  >;
 
 /**
  * The levels a space can be shared at, as its share dialog names them. "Can use as template"
@@ -675,7 +677,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
     description = `${SHARING_OFF_REASON} The people below keep their access until you remove it.`;
   } else if (space && templateMode) {
     description =
-      "Can use as template lets people make a space of their own from its page and defaults. They never see this space, its data or its drafts.";
+      "Can use as template lets people make a space of their own from its published page, guide and sample data. They never see this space itself, its live records or its drafts.";
   } else if (space) {
     description = sharingReadOnly
       ? "This server allows read-only sharing — invite others to view this space."
@@ -770,6 +772,19 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
             />{" "}
             and whenever its sharing changes. General access isn&apos;t affected.
           </AutomationCallout>
+        )}
+        {space && !revokeOnly && space.published_revision && (
+          <Alert role="note" className="bg-muted/50">
+            <InfoIcon />
+            <AlertTitle>
+              {templateMode ? "Its code and guide are copied" : "They will see its records"}
+            </AlertTitle>
+            <AlertDescription>
+              {templateMode
+                ? "Anyone who uses this template gets a copy of its code and guide, and can read both. Its live records aren't copied."
+                : "Anyone you share this space with can see its records and comments."}
+            </AlertDescription>
+          </Alert>
         )}
         {filePath && (
           <Alert role="note" className="bg-muted/50">
