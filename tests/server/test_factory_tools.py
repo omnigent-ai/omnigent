@@ -27,7 +27,14 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.role_agents import native_copy_id
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.factory.tools import TOOLS, FactoryTools, _Call, _set_stages, parse_tool_arguments
+from omnigent.factory.tools import (
+    TOOLS,
+    FactoryTools,
+    _Call,
+    _project,
+    _set_stages,
+    parse_tool_arguments,
+)
 from omnigent.harnesses.claude_native.bridge import (
     _TOOL_RELAY_FILE,
     _read_json_file,
@@ -373,6 +380,114 @@ async def test_a_gateway_mounted_with_factory_off_still_refuses_every_call(
     assert listed.status_code == 403, listed.text
     assert called.status_code == 403, called.text
     assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
+
+
+@pytest.mark.parametrize(
+    "availability", ["beta-not-ready", "read-error", "gate-refresh-error", "overflow"]
+)
+async def test_project_get_preserves_mandate_when_proposals_are_unavailable(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    availability: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proposal reads preserve the mandate and add no queries while beta storage is closed."""
+    import sqlalchemy as sa
+
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    headers = _agent_in(db_uri, project_id)
+    app = client._transport.app
+    app.state.factory.settings.update(
+        project_id, actor_user_id=ALICE, changes={"mandate": "Ship the release."}
+    )
+    if availability == "overflow":
+        from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+        from omnigent.db.utils import get_or_create_engine
+        from omnigent.factory.beta.kinds import DOC_KINDS
+
+        spec = DOC_KINDS["mandate_proposal"]
+        # Direct rows model storage that no longer satisfies the write cap.
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.insert(SqlBetaFactoryDoc),
+                [
+                    {
+                        "project_id": project_id,
+                        "kind": spec.code,
+                        "doc_key": uuid.uuid4().hex.encode(),
+                        "payload": {"v": 1, "text": "Ship weekly."},
+                        "updated_at": int(time.time()),
+                    }
+                    for _ in range(spec.cap + 1)
+                ],
+            )
+        failed, result = await _call(client, headers, "project_get")
+        assert not failed, result
+        assert result["mandate"] == "Ship the release."
+        assert result["open_mandate_proposals"] is None
+        return
+    if availability == "gate-refresh-error":
+        from omnigent.db.utils import get_or_create_engine
+        from omnigent.factory.runtime import BETA_GATE_TTL_SECONDS
+
+        factory = app.state.factory
+        session_id, _ = _session_of(headers)
+        conversation = factory.conversation_store.get_conversation(session_id)
+        assert conversation is not None
+        caller = FactoryTools(factory)._caller(conversation, {"run_as": ALICE})
+        arguments = parse_tool_arguments("project_get", {})
+        assert arguments is not None
+        assert factory.beta_open(project_id)
+        expired = factory._monotonic() + BETA_GATE_TTL_SECONDS
+        monkeypatch.setattr(factory, "_monotonic", lambda: expired)
+
+        def gate_unavailable(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            if re.search(r"\bprojects\b", statement):
+                raise sa.exc.OperationalError(statement, None, RuntimeError("Storage unavailable"))
+
+        engine = get_or_create_engine(db_uri)
+        sa.event.listen(engine, "before_cursor_execute", gate_unavailable)
+        try:
+            result = await _project(_Call(factory, caller, conversation, None), arguments)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", gate_unavailable)
+        assert result["mandate"] == "Ship the release."
+        assert result["open_mandate_proposals"] is None
+        return
+    if availability == "read-error":
+
+        def unavailable(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            if "beta_factory_docs" in statement:
+                raise sa.exc.OperationalError(statement, None, RuntimeError("Storage unavailable"))
+
+        engine = app.state.factory.beta._engine
+        sa.event.listen(engine, "before_cursor_execute", unavailable)
+        try:
+            failed, result = await _call(client, headers, "project_get")
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", unavailable)
+        assert not failed, result
+        assert result["mandate"] == "Ship the release."
+        assert result["open_mandate_proposals"] is None
+        return
+    app.state.factory_beta_ready = lambda: False
+    failed, result = await _call(client, headers, "project_get")
+    assert not failed, result
+    assert result["mandate"] == "Ship the release."
+    assert result["open_mandate_proposals"] == []
+
+    factory = app.state.factory
+    session_id, _ = _session_of(headers)
+    conversation = factory.conversation_store.get_conversation(session_id)
+    assert conversation is not None
+    caller = FactoryTools(factory)._caller(conversation, {"run_as": ALICE})
+    arguments = parse_tool_arguments("project_get", {})
+    assert arguments is not None
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        await _project(_Call(factory, caller, conversation, None), arguments)
+    assert statements == []
 
 
 async def test_tools_call_the_board_in_process_as_the_session(

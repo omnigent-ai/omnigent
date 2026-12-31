@@ -9,10 +9,17 @@ import {
   type RefObject,
 } from "react";
 import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
-import { BotIcon } from "lucide-react";
+import { ArrowUpDownIcon, BotIcon } from "lucide-react";
 import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/InfiniteScrollSentinel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Spinner } from "@/components/ui/spinner";
 import { useNow } from "@/hooks/useNow";
 import {
@@ -52,6 +59,11 @@ import { useFactoryTicketActivity } from "./useFactoryTicketActivity";
 import { FactoryTicketOutputLink } from "./FactoryTicketOutputLink";
 import { useKeepPlaceWhenEarlierLoads } from "./useKeepPlaceWhenEarlierLoads";
 import { FactoryTicketUnreadDivider } from "./FactoryTicketUnreadDivider";
+import {
+  TICKET_ACTIVITY_ORDERS,
+  ticketActivityOrderPreference,
+  type TicketActivityOrder,
+} from "./ticketActivityOrder";
 import type { RoleMentionForm } from "@/lib/mentionPills";
 import { identityRoleMentions, payloadPersonMentions } from "./factoryPersonMentions";
 
@@ -149,6 +161,9 @@ export function FactoryTicketActivity({
   const [search] = useSearchParams();
   const target = parseEventPosition(search.get("event"));
   const query = useFactoryTicketActivity(projectId, ticketId, target, lastPosition, openedAt);
+  const order = ticketActivityOrderPreference.use();
+  // A server that pages only from the oldest end can't fill a newest-first timeline from the top.
+  const newestFirst = order === "newest" && query.loadsOlder;
   const linkedPullRequests = useLoadedTicketPullRequests(projectId, ticketId);
   const identities = useFactoryIdentities(projectId);
   const roles = useMemo(() => rolesBySession(identities.data), [identities.data]);
@@ -274,10 +289,12 @@ export function FactoryTicketActivity({
   );
   const keepPlace = useKeepPlaceWhenEarlierLoads(
     listRef,
-    entries[0]?.position,
+    newestFirst ? entries.at(-1)?.position : entries[0]?.position,
     regionRef,
     recordAdjustment,
     query.isFetching,
+    newestFirst,
+    "[data-ticket-event-position]",
   );
   const { fetchNextPage } = query;
   const loadEarlier = useCallback(() => {
@@ -341,9 +358,53 @@ export function FactoryTicketActivity({
       programmaticScroll.current = { scroller, top: scrollTop(scroller) };
     }
   }, [shownTarget, target, targetPlacement, entries, scrollRequest]);
+  // The main query pages away from the newest end when the server pages newest first; the
+  // window's opposite edge pages the other way. The loader above the list keeps the reader's place.
+  const mainLoader = (top: boolean) => (
+    <ActivityPageLoader
+      key="main"
+      query={query}
+      loadMore={top ? loadEarlier : query.fetchNextPage}
+      programmaticScroll={programmaticScroll}
+      automatic={!query.windowActive && !seekLimitReached}
+    />
+  );
+  const oppositeLoader = (top: boolean) =>
+    query.oppositePage && (
+      <ActivityPageLoader
+        key="opposite"
+        query={query.oppositePage}
+        loadMore={() => {
+          if (top) keepPlace();
+          return query.oppositePage!.fetchNextPage();
+        }}
+        programmaticScroll={programmaticScroll}
+        automatic={false}
+      />
+    );
+  // Newest first, earlier history and its loader sit below the list, so this notice does too.
+  const missingTarget = target !== null &&
+    !seeking &&
+    !query.isPending &&
+    !query.isError &&
+    !entries.some((entry) => entry.position === target) && (
+      <p role="status" className="text-sm text-muted-foreground">
+        {seekLimitReached && query.hasNextPage
+          ? `This activity item hasn’t loaded yet. Use Load ${query.loadsOlder ? "earlier" : "more"} activity to continue.`
+          : "This activity item is unavailable."}
+      </p>
+    );
+  const olderOnTop = !newestFirst;
+  const topLoader = query.loadsOlder === olderOnTop ? mainLoader(true) : oppositeLoader(true);
+  const bottomLoader = query.loadsOlder === olderOnTop ? oppositeLoader(false) : mainLoader(false);
   return (
     <section ref={regionRef} aria-label="Ticket activity" className="flex flex-col gap-3">
-      <h3 className="text-sm font-medium text-muted-foreground">Activity</h3>
+      <div className="flex min-h-7 items-center justify-between gap-2">
+        <h3 className="text-sm font-medium text-muted-foreground">Activity</h3>
+        {query.loadsOlder && (
+          <ActivityOrderMenu order={order} onOrder={ticketActivityOrderPreference.write} />
+        )}
+      </div>
       {query.isPending && <Spinner aria-label="Loading activity" />}
       {query.isLoadError && (
         <p role="alert" className="text-sm text-muted-foreground">
@@ -353,41 +414,13 @@ export function FactoryTicketActivity({
           </Button>
         </p>
       )}
-      {query.loadsOlder && (
-        <ActivityPageLoader
-          query={query}
-          loadMore={loadEarlier}
-          programmaticScroll={programmaticScroll}
-          automatic={!query.windowActive && !seekLimitReached}
-        />
-      )}
-      {!query.loadsOlder && query.oppositePage && (
-        <ActivityPageLoader
-          query={query.oppositePage}
-          loadMore={() => {
-            keepPlace();
-            return query.oppositePage!.fetchNextPage();
-          }}
-          programmaticScroll={programmaticScroll}
-          automatic={false}
-        />
-      )}
-      {target !== null &&
-        !seeking &&
-        !query.isPending &&
-        !query.isError &&
-        !entries.some((entry) => entry.position === target) && (
-          <p role="status" className="text-sm text-muted-foreground">
-            {seekLimitReached && query.hasNextPage
-              ? `This activity item hasn’t loaded yet. Use Load ${query.loadsOlder ? "earlier" : "more"} activity to continue.`
-              : "This activity item is unavailable."}
-          </p>
-        )}
+      {topLoader}
+      {!newestFirst && missingTarget}
       <ol
         ref={listRef}
         className="relative flex flex-col gap-3 text-sm before:absolute before:inset-y-3 before:left-3 before:border-l before:border-border"
       >
-        {grouped.flatMap((group) => {
+        {(newestFirst ? [...grouped].reverse() : grouped).flatMap((group) => {
           const renderEntry = (
             entry: TicketEvent,
             overrides?: { summary: string; updatedAt: number; since: number; children: ReactNode },
@@ -413,13 +446,18 @@ export function FactoryTicketActivity({
           const groupKey = nextFoldKeys.get(firstEvent.id) ?? firstEvent.id;
           const open =
             Array.isArray(group) && (nextOpenFolds.get(firstEvent.id) ?? isAgentNote(firstEvent));
-          const rows: ReactNode[] = [
+          const divider = (
             <FactoryTicketUnreadDivider
               key={`divider:${groupKey}`}
               firstUnreadPosition={timelineUnread}
               eventPosition={timelineEvent.position}
-            />,
-          ];
+              unreadAbove={newestFirst}
+            />
+          );
+          // Newest first, the boundary sits below the oldest unread group, after its rows.
+          const rows: ReactNode[] = newestFirst ? [] : [divider];
+          const inOrder = <Item,>(items: readonly Item[]) =>
+            newestFirst ? [...items].reverse() : items;
           if (Array.isArray(group)) {
             if (isAgentNote(firstEvent)) {
               rows.push(
@@ -431,7 +469,9 @@ export function FactoryTicketActivity({
                 />,
               );
               if (open) {
-                rows.push(...group.map((note) => renderEntry(note, undefined, `note:${note.id}`)));
+                rows.push(
+                  ...inOrder(group).map((note) => renderEntry(note, undefined, `note:${note.id}`)),
+                );
               }
             } else {
               rows.push(
@@ -455,7 +495,7 @@ export function FactoryTicketActivity({
                         </Button>
                         {open && (
                           <ol className="flex flex-col gap-3">
-                            {group.slice(0, -1).map((entry) => renderEntry(entry))}
+                            {inOrder(group.slice(0, -1)).map((entry) => renderEntry(entry))}
                           </ol>
                         )}
                       </>
@@ -468,26 +508,51 @@ export function FactoryTicketActivity({
           } else {
             rows.push(renderEntry(group, undefined, `group:${groupKey}`));
           }
+          if (newestFirst) rows.push(divider);
           return rows;
         })}
       </ol>
-      {!query.loadsOlder && (
-        <ActivityPageLoader
-          query={query}
-          loadMore={query.fetchNextPage}
-          programmaticScroll={programmaticScroll}
-          automatic={!query.windowActive && !seekLimitReached}
-        />
-      )}
-      {query.loadsOlder && query.oppositePage && (
-        <ActivityPageLoader
-          query={query.oppositePage}
-          loadMore={query.oppositePage.fetchNextPage}
-          programmaticScroll={programmaticScroll}
-          automatic={false}
-        />
-      )}
+      {newestFirst && missingTarget}
+      {bottomLoader}
     </section>
+  );
+}
+
+function ActivityOrderMenu({
+  order,
+  onOrder,
+}: {
+  order: TicketActivityOrder;
+  onOrder: (order: TicketActivityOrder) => void;
+}) {
+  const title = TICKET_ACTIVITY_ORDERS.find((option) => option.id === order)?.title;
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-7 gap-1.5 px-2 text-xs text-muted-foreground"
+          aria-label={`Sort activity: ${title}`}
+        >
+          <ArrowUpDownIcon aria-hidden className="size-3.5" />
+          {title}
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="min-w-40">
+        <DropdownMenuRadioGroup
+          value={order}
+          onValueChange={(value) => onOrder(value as TicketActivityOrder)}
+        >
+          {TICKET_ACTIVITY_ORDERS.map((option) => (
+            <DropdownMenuRadioItem key={option.id} value={option.id}>
+              {option.title}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
