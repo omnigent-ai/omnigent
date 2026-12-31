@@ -167,10 +167,10 @@ export function FactoryProjectToolsRail({
     search.get(PROJECT_ID_PARAM) ??
     projects.data?.find((project) => project.name === projectName)?.id ??
     resolvedSharedProjectId(shared);
-  // Wider screens open the Lead from here, so the board view reads the roster; phones use
-  // the header's button instead.
+  // Wider screens open the Lead from here, so every view reads the roster; phones use the
+  // header's button instead.
   const leadToggle = useProjectLeadToggle(projectId ?? "", {
-    enabled: Boolean(projectId) && !phone && !search.has("tab"),
+    enabled: Boolean(projectId) && !phone,
     onOpen: onLeadOpen,
   });
   const { lead } = leadToggle;

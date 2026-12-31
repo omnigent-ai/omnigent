@@ -452,7 +452,8 @@ it.each([
         expect(
           screen.queryByRole("combobox", { name: "Loading projects…" }),
         ).not.toBeInTheDocument();
-        expect(retry).toHaveAttribute("aria-disabled", "false");
+        // The error renders before Retry's own state clears.
+        await waitFor(() => expect(retry).toHaveAttribute("aria-disabled", "false"));
         expect(retry).toBeEnabled();
         expect(retry).toHaveFocus();
         const picker = screen.getByRole("combobox", { name: "Add a project" });

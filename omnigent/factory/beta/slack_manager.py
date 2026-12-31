@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id, workspace_scope
 from omnigent.entities import MessageData
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.factory.beta.connection_rules import RULE_CAP, source_scope_key
+from omnigent.factory.beta.connection_rules import RULE_CAP, connection_owner, source_scope_key
 from omnigent.factory.beta.slack_link import (
     BINDING_KIND,
     manager_operation,
@@ -965,7 +965,7 @@ def ensure_manager(
         if placement.guard is not None:
             placement.guard(previous)
         if previous is not None:
-            _require_owner(previous, project.user_id, provider)
+            _require_owner(previous, connection_owner(project), provider)
         if "desired_state" not in payload:
             desired = "paused" if previous is not None and previous.state == "paused" else "active"
             if factory.beta.cleanup_claim_metadata(
@@ -1003,7 +1003,8 @@ def ensure_manager(
             previous_id
             if reserved
             else tasks.allocate_scheduled_task_id(
-                user_id=scheduled_task_owner_id(project.user_id), name=f"{provider.name} watcher"
+                user_id=scheduled_task_owner_id(connection_owner(project)),
+                name=f"{provider.name} watcher",
             )
         )
         # Only a watcher the connection created is retired; any other reference is replaced.
@@ -1069,7 +1070,7 @@ def ensure_manager(
                 name,
                 configuration["prompt"],
                 configuration["rrule"],
-                scheduled_task_owner_id(project.user_id),
+                scheduled_task_owner_id(connection_owner(project)),
                 agent_id,
                 "UTC",
                 session_mode="continue",
@@ -1080,6 +1081,7 @@ def ensure_manager(
                 state="active" if marked else "paused",
                 host_id=placement.host_id,
                 execution_target=placement.execution_target,
+                owner_team=placement.owner_team,
             )
             if previous is not None and generated:
                 _pause_repair_snapshot(tasks, previous, target)
@@ -1103,7 +1105,9 @@ def ensure_manager(
             if pending is not None:
                 cleanup_pending_manager(factory, target, active_payload, actor=project.user_id)
             _require_repair_operation(factory, target, payload["manager_operation"])
-            synchronize_manager_state(factory, target, owner=project.user_id, prepared=True)
+            synchronize_manager_state(
+                factory, target, owner=connection_owner(project), prepared=True
+            )
             _require_repair_operation(factory, target, payload["manager_operation"])
             _audit(
                 factory,
@@ -1127,7 +1131,7 @@ def ensure_manager(
                 prepared_session.discard()
     # Resume may accept a new desired state after preparation's last snapshot.
     # Once the marker is released, either this handoff or Resume applies it.
-    current = synchronize_manager_state(factory, target, owner=project.user_id)
+    current = synchronize_manager_state(factory, target, owner=connection_owner(project))
     if checkpoint is not None:
         current = {**current, "manager_residual": CHECKPOINT_RESIDUAL}
     return current
@@ -1216,7 +1220,7 @@ def repair_sandbox_manager(
             if placement.guard is not None:
                 placement.guard(task)
             if task is not None:
-                _require_owner(task, project.user_id, provider)
+                _require_owner(task, connection_owner(project), provider)
             live = (
                 task is not None
                 and task.state != "deleted"
@@ -1263,7 +1267,7 @@ def repair_sandbox_manager(
                     tasks,
                     target,
                     payload,
-                    owner=project.user_id,
+                    owner=connection_owner(project),
                     actor=project.user_id,
                     snapshot=tasks.get(task_id),
                     # The row checked above, so its sandbox stops even if the row is purged.
@@ -1298,7 +1302,7 @@ def repair_sandbox_manager(
     finally:
         # A Pause or Resume written while the operation was held is applied once it is released.
         try:
-            synchronize_manager_state(factory, target, owner=project.user_id)
+            synchronize_manager_state(factory, target, owner=connection_owner(project))
         except Exception:  # the Repair's own result or error stands
             _logger.warning(
                 "Could not apply %s %s's state", provider.name, target.connection_id, exc_info=True

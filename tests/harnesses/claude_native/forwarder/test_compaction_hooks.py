@@ -315,6 +315,7 @@ async def test_forwarder_does_not_post_compaction_on_non_compact_session_start(
     assert request["path"] == "/v1/sessions/conv_abc/events"
     context = request["body"]["data"].pop("failure_context")
     assert context["native_hook_event"] == "StopFailure"
+    assert request["body"]["data"].pop("report_id").startswith("hook:2:")
     assert request["body"] == {
         "type": "external_session_status",
         "data": {"status": "failed"},
