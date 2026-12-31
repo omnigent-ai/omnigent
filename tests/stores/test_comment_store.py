@@ -950,3 +950,195 @@ def test_delete_conversation_batch_bounds_each_transaction(
     assert store.list_for_conversation(other) == [kept]
     with pytest.raises(ValueError):
         store.delete_conversation_batch(conversation, limit=0)
+
+
+@pytest.mark.parametrize(
+    ("count", "batch_sizes"),
+    [(0, []), (1, [1]), (99, [99]), (100, [100]), (101, [100, 1]), (250, [100, 100, 50])],
+)
+def test_remove_conversation_bounded_parity(
+    store: SqlAlchemyCommentStore, count: int, batch_sizes: list[int]
+) -> None:
+    """A comment ID can recur in a sibling conversation or another workspace."""
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.comment_store.sqlalchemy_store import add_comment_in_session
+    from tests._helpers.import_host_harness import serving_features
+    from tests._helpers.statements import recorded_statements
+
+    ws = 41
+    target, sibling = "a" * 32, "b" * 32
+    ids = [f"{index:032x}" for index in range(1, count + 1)]
+
+    def seed(conversation_id: str, comment_ids: list[str]) -> None:
+        with store._session("seed_comments") as session:
+            for comment_id in comment_ids:
+                add_comment_in_session(
+                    session,
+                    comment_id=comment_id,
+                    conversation_id=conversation_id,
+                    created_us=1_000_000,
+                    path="a.py",
+                    body=comment_id,
+                    start_index=0,
+                    end_index=1,
+                    anchor_content=None,
+                    created_by=None,
+                    serialized_anchor=None,
+                )
+
+    batches = []
+
+    def capture(_conn, _cursor, statement, parameters, context, many):
+        if statement.lstrip().upper().startswith("DELETE"):
+            assert not many
+            assert "comments.id IN (" in statement
+            assert 0 < len(parameters) - 2 <= 100
+            binds = list(context.compiled_parameters[0].values())
+            assert binds[:2] == [ws, target]
+            batches.append(binds[2:])
+
+    # Include a key ahead of the first target and collisions in every populated batch.
+    protected = ["0" * 32, *ids[::100]]
+    with workspace_scope(ws), serving_features(set()) as active:
+        seed(sibling, protected)
+        kept_sibling = store.list_for_conversation(sibling)
+        with workspace_scope(ws + 1):
+            seed(target, protected)
+            kept_workspace = store.list_for_conversation(target)
+
+        def remaining():
+            with workspace_scope(ws + 1):
+                other_workspace = store.list_for_conversation(target)
+            return (
+                store.list_for_conversation(target),
+                store.list_for_conversation(sibling),
+                other_workspace,
+            )
+
+        seed(target, ids)
+        with recorded_statements(engines=[store.transaction_engine]) as statements:
+            assert store.remove_conversation(target) is None
+        queries = [
+            sql.strip()
+            for sql in statements
+            if not sql.lstrip().upper().startswith(("PRAGMA ", "BEGIN IMMEDIATE"))
+        ]
+        assert len(queries) == 1
+        assert queries[0].startswith("DELETE FROM comments WHERE ")
+        assert "/*+ INDEX(comments PRIMARY) */" not in queries[0]
+        assert "FORCE INDEX" not in queries[0]
+        legacy = remaining()
+        assert legacy == ([], kept_sibling, kept_workspace)
+
+        seed(target, ids)
+        active.add(Feature.BOUNDED_STORE_READS_P2)
+        event.listen(store.transaction_engine, "before_cursor_execute", capture)
+        try:
+            assert store.remove_conversation(target) is None
+        finally:
+            event.remove(store.transaction_engine, "before_cursor_execute", capture)
+        assert remaining() == legacy
+        assert [len(batch) for batch in batches] == batch_sizes
+        assert [comment_id for batch in batches for comment_id in batch] == ids
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_remove_conversation_mysql_index_hints(
+    store: SqlAlchemyCommentStore, bounded: bool
+) -> None:
+    """Compile actual statements because SQLite omits both MySQL-only hints."""
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    target = "c" * 32
+    statements = []
+
+    def compile_mysql(_conn, _cursor, _sql, _params, context, _many):
+        if context.compiled is None:
+            return
+        statement = context.compiled.statement
+        if statement.is_select or statement.is_delete:
+            statements.append(" ".join(str(statement.compile(dialect=mysql.dialect())).split()))
+
+    store.add(target, "a.py", "remove", 0, 1)
+    with serving_features({Feature.BOUNDED_STORE_READS_P2} if bounded else set()):
+        event.listen(store.transaction_engine, "before_cursor_execute", compile_mysql)
+        try:
+            store.remove_conversation(target)
+        finally:
+            event.remove(store.transaction_engine, "before_cursor_execute", compile_mysql)
+    if not bounded:
+        (delete,) = statements
+        assert delete.startswith("DELETE FROM comments WHERE ")
+        assert "INDEX" not in delete
+        return
+    read, delete = statements
+    assert read.startswith("SELECT comments.id FROM comments FORCE INDEX (PRIMARY) ")
+    assert "ORDER BY comments.id ASC LIMIT" in read
+    assert delete.startswith("DELETE /*+ INDEX(comments PRIMARY) */ FROM comments WHERE ")
+    assert "FORCE INDEX" not in delete
+    assert "comments.id IN (" in delete
+
+
+def test_remove_conversation_d1_bind_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the real D1 parameter encoding and enforce the limit on every HTTP call."""
+    import base64
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlComment
+    from omnigent.db.utils import _engine_cache
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    target = "d" * 32
+    deletes = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        sql = payload["sql"]
+        params = payload.get("params", [])
+        assert len(params) <= 100, sql
+        operation = sql.split()[0].upper()
+        if operation in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        if operation == "DELETE":
+            assert "comments.id IN (" in sql
+            assert base64.b64decode(params[1]).hex() == target
+            assert cursor.rowcount == len(params[2:])
+            deletes.append(params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            SqlComment.__table__.create(engine)
+            monkeypatch.setitem(_engine_cache, uri, engine)
+            store = SqlAlchemyCommentStore(uri)
+            ids = {store.add(target, "a.py", str(index), 0, 1).id for index in range(105)}
+            with serving_features({Feature.BOUNDED_STORE_READS_P2}):
+                store.remove_conversation(target)
+            assert [len(params) for params in deletes] == [100, 9]
+            assert [len(params[2:]) for params in deletes] == [98, 7]
+            assert {base64.b64decode(key).hex() for params in deletes for key in params[2:]} == ids
+            assert store.list_for_conversation(target) == []
+        finally:
+            engine.dispose()

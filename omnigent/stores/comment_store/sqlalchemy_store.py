@@ -20,6 +20,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Comment, CommentsFingerprint
 from omnigent.entities.comment import PullRequestCommentAnchor
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.stores.comment_store import (
     MAX_COMMENT_PAGE_SIZE,
     CommentStore,
@@ -322,6 +323,49 @@ class SqlAlchemyCommentStore(CommentStore):
 
     def remove_conversation(self, conversation_id: str) -> None:
         """Delete all comments for a conversation. See base class for contract."""
+        if bounded_store_reads_p2_enabled():
+            workspace_id = current_workspace_id()
+            # D1 caps binds at 100 (workspace_id + conversation_id + <=98 IDs).
+            batch_limit = 98 if self._engine.dialect.name == "cloudflare_d1" else 100
+
+            def write_batch(session: Session) -> int:
+                ids = list(
+                    session.execute(
+                        select(SqlComment.id)
+                        .with_hint(
+                            SqlComment,
+                            "FORCE INDEX (PRIMARY)",
+                            dialect_name="mysql",
+                        )
+                        .where(
+                            SqlComment.workspace_id == workspace_id,
+                            SqlComment.conversation_id == conversation_id,
+                        )
+                        .order_by(SqlComment.id.asc())
+                        .limit(batch_limit)
+                    ).scalars()
+                )
+                if ids:
+                    session.execute(
+                        delete(SqlComment)
+                        .prefix_with("/*+ INDEX(comments PRIMARY) */", dialect="mysql")
+                        .where(
+                            SqlComment.workspace_id == workspace_id,
+                            SqlComment.conversation_id == conversation_id,
+                            SqlComment.id.in_(ids),
+                        )
+                    )
+                return len(ids)
+
+            while (
+                run_write_transaction(
+                    self._session_immediate, "delete_conversation_comments", write_batch
+                )
+                == batch_limit
+            ):
+                pass
+            return
+
         stmt = delete(SqlComment).where(
             SqlComment.workspace_id == current_workspace_id(),
             SqlComment.conversation_id == conversation_id,
