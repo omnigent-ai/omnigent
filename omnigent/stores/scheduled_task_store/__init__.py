@@ -237,6 +237,7 @@ class ScheduledTaskStore(ABC):
         first_run_at: int | None = None,
         kind: str = "automation",
         schedule_anchor: int | None = None,
+        owner_team: str | None = None,
     ) -> ScheduledTask:
         """
         Insert a new scheduled task.
@@ -298,6 +299,8 @@ class ScheduledTaskStore(ABC):
             timestamp, which anchors its interval phase and ``COUNT``; ``None`` uses
             now. A copy passes its original's so it runs on the same occurrences.
             The first run is still the next occurrence after now.
+        :param owner_team: The team that owns the task, or ``None`` for a personal task.
+            ``user_id`` stays its creator. It is written only here; no update changes it.
         :returns: The newly created :class:`ScheduledTask`.
         :raises ScheduledTaskFirstRunMismatchError: If ``first_run_at`` is set and
             the first run differs; nothing is saved.

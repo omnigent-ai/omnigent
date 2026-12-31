@@ -96,6 +96,7 @@ async def manager_fire_preflight(
         return None, None
     if manager_poll_held(app_state, task):
         return None, ("Factory is disabled; this run was skipped.", "factory_disabled")
+    from omnigent.factory.beta.connection_rules import connection_owner
     from omnigent.factory.beta.watcher_ownership import watcher_owned
 
     factory, provider = app_state.factory, target_provider(target)
@@ -111,7 +112,7 @@ async def manager_fire_preflight(
         or not factory.enabled_for(project.user_id)
     ):
         return None, refusal
-    project_owned = owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
+    project_owned = owns_scheduled_task(task, scheduled_task_owner_id(connection_owner(project)))
     preflight = factory.slack_manager_preflight
     if preflight is None:
         return None, (
