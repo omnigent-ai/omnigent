@@ -2367,6 +2367,38 @@ async def test_tui_answer_in_a_left_root_withdraws_its_parked_card(resolution: s
     assert opencode.form_replies == opencode.form_cancels == []
 
 
+@pytest.mark.parametrize("delivery", ["live", "replayed"])
+@pytest.mark.parametrize("request_kind", ["permission", "form"])
+async def test_new_request_in_a_left_root_is_still_answered(
+    request_kind: str, delivery: str
+) -> None:
+    """A root the TUI left can keep running, so a request it raises later is still answered."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    opencode.sessions["ses_2"] = OpenCodeSession(id="ses_2")
+    server.hook_response = {"action": "accept", "content": {"q0": "Tabs"}}
+
+    async def allow(_normalized: Any) -> dict[str, Any]:
+        return {"decision": "allow"}
+
+    fwd = _forwarder(server, opencode, policy_evaluator=allow)
+    await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2")
+    request = _asked("per_a") if request_kind == "permission" else _form_event("frm_a", _SINGLE)
+    if delivery == "live":
+        await fwd.handle_event(request)
+    elif request_kind == "permission":
+        opencode.pending_permissions[_SESSION] = [request.data]
+        await fwd.replay_pending_requests()
+    else:
+        opencode.pending_forms[_SESSION] = [request.data["form"]]
+        await fwd.replay_pending_requests()
+    await _drain(fwd)
+
+    if request_kind == "permission":
+        assert opencode.permission_replies == [(_SESSION, "per_a", "once")]
+    else:
+        assert opencode.form_replies == [(_SESSION, "frm_a", {"q0": "Tabs"})]
+
+
 async def test_form_replied_echo_of_our_own_reply_is_ignored() -> None:
     """Our own reply's echo must not cancel the parked task or post twice."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()

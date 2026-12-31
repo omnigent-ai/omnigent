@@ -872,11 +872,14 @@ class OpenCodeNativeForwarder:
         ``form``). The root session and known subagent children pass; a
         ``session.created`` whose ``parentID`` is mirrored passes so the child
         can be registered. Events without a session id pass through, as do
-        answers to requests still parked from a root the TUI left.
+        requests from a root the TUI left, which can still be running, and
+        answers to requests still parked from it.
         """
         session_id = _event_session_id(event)
         if session_id is None or session_id in self._turns:
             return True
+        if event.type in ("permission.asked", "form.created"):
+            return session_id in self._usage_by_root
         if event.type == "permission.replied":
             return _str_field(event.data, "requestID") in self._permission_tasks
         if event.type in ("form.replied", "form.cancelled"):
@@ -2366,12 +2369,16 @@ class OpenCodeNativeForwarder:
         Answer permission requests and forms raised while the stream was down.
 
         Neither event is persisted in message history, and OpenCode blocks on
-        each until it is answered. Dedupe keys make a request already handled
-        live a no-op. Best effort per session.
+        each until it is answered, including in roots the TUI left. Dedupe keys
+        make a request already handled live a no-op. Best effort per session.
         """
-        for session_id, turn in list(self._turns.items()):
-            if turn.conversation_id is None:
-                continue
+        mirrored = [
+            session_id
+            for session_id, turn in self._turns.items()
+            if turn.conversation_id is not None
+        ]
+        left_roots = [root_id for root_id in self._usage_by_root if root_id not in self._turns]
+        for session_id in [*mirrored, *left_roots]:
             try:
                 permissions = await self._opencode.list_pending_permissions(session_id)
                 forms = await self._opencode.list_pending_forms(session_id)
