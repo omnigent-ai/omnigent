@@ -15,20 +15,55 @@ from typing import Any
 # Kept literal because the copied guard imports only the standard library.
 _RUNC_SIZE = 14207336
 _RUNC_SHA256 = "bffb2e04341a44eb99167b764881007ff0dd7eb976c502feeaa2b98f56fe21b0"
+# Under the container's /dev tmpfs, so the mount point never lands in a layer.
+_CA_TARGET = "/dev/omnigent-build-ca.pem"
+_PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+_CA_NAMES = (
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "PIP_CERT",
+    "GIT_SSL_CAINFO",
+)
+_BYPASS_NAMES = ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy")
 
 
-def harden_process(process: dict[str, Any], limits: list[dict[str, Any]]) -> dict[str, Any]:
+def _egress_environment(environment: object, proxy: str) -> list[str]:
+    """Point every build process at the tokenless relay and the read-only CA."""
+    if not isinstance(environment, list) or any(
+        not isinstance(entry, str) for entry in environment
+    ):
+        raise ValueError("Build payload environment must be a list of strings")
+    replaced = {*_PROXY_NAMES, *_CA_NAMES, *_BYPASS_NAMES}
+    return [
+        *(entry for entry in environment if entry.partition("=")[0] not in replaced),
+        *(f"{name}={proxy}" for name in _PROXY_NAMES),
+        *(f"{name}={_CA_TARGET}" for name in _CA_NAMES),
+    ]
+
+
+def harden_process(
+    process: dict[str, Any],
+    limits: list[dict[str, Any]],
+    egress: dict[str, str] | None = None,
+) -> dict[str, Any]:
     result = copy.deepcopy(process)
     result["noNewPrivileges"] = True
     result["capabilities"] = {
         name: [] for name in ("bounding", "effective", "inheritable", "permitted", "ambient")
     }
     result["rlimits"] = copy.deepcopy(limits)
+    if egress is not None:
+        result["env"] = _egress_environment(result.get("env", []), egress["proxy"])
     return result
 
 
 def harden_spec(
-    spec: dict[str, Any], limits: list[dict[str, Any]], seccomp: dict[str, Any]
+    spec: dict[str, Any],
+    limits: list[dict[str, Any]],
+    seccomp: dict[str, Any],
+    egress: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     result = copy.deepcopy(spec)
     if result.get("hooks"):
@@ -43,8 +78,20 @@ def harden_spec(
         raise ValueError("Build payload cannot join an arbitrary namespace")
     if not {"pid", "mount"} <= {ns.get("type") for ns in namespaces}:
         raise ValueError("Build payload requires private process and mount namespaces")
-    result["process"] = harden_process(process, limits)
+    result["process"] = harden_process(process, limits, egress)
     linux["seccomp"] = copy.deepcopy(seccomp)
+    if egress is not None:
+        mounts = result.setdefault("mounts", [])
+        if not isinstance(mounts, list):
+            raise ValueError("Build payload mounts must be a list")
+        mounts.append(
+            {
+                "destination": _CA_TARGET,
+                "type": "bind",
+                "source": egress["ca"],
+                "options": ["rbind", "ro", "nosuid", "nodev", "noexec"],
+            }
+        )
     return result
 
 
@@ -126,9 +173,9 @@ def guard_arguments(arguments: list[str], policy: dict[str, Any]) -> None:
         raise ValueError("OCI input is outside private builder state")
     original = _read_owned(target)
     updated = (
-        harden_spec(original, policy["limits"], policy["seccomp"])
+        harden_spec(original, policy["limits"], policy["seccomp"], policy["egress"])
         if command == "run"
-        else harden_process(original, policy["limits"])
+        else harden_process(original, policy["limits"], policy["egress"])
     )
     descriptor, temporary = tempfile.mkstemp(dir=target.parent, prefix=".guard-")
     try:

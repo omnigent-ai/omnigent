@@ -15,8 +15,7 @@ Routes, under ``/v1``, each scoped to the caller:
 Another user's workflow answers 404, unless it is shared with the caller: then
 they can read it and its runs in sessions they can read, and run it. Every
 change stays with its owner. A write from an agent tool whose session is shared
-with edit access is refused, as project writes are, and so is one whose session is
-shared with comment access.
+with edit or comment access is refused, as for memory.
 """
 
 from __future__ import annotations
