@@ -57,6 +57,10 @@ class SpacePermissions:
     :param use_template: Create a space of one's own from its published code (and its
         starter data), without opening it. Everyone who can read it can, and so can a
         "Can use as template" grantee, who can do nothing else with it.
+    :param withheld: Set only with everything else false: the deployment's policy keeps the
+        space from the viewer for now, or couldn't be read, though it may still be shared with
+        them. They are refused like anyone without access, but their pin and "Shared with
+        you" entry are kept, hidden, for when the policy allows it again.
     """
 
     read: bool = False
@@ -64,8 +68,10 @@ class SpacePermissions:
     publish: bool = False
     manage: bool = False
     use_template: bool = False
+    withheld: bool = False
 
     def to_dict(self) -> dict[str, bool]:
+        """What the viewer may do, for clients; not that a space is withheld."""
         return {
             "read": self.read,
             "write_data": self.write_data,
@@ -76,6 +82,7 @@ class SpacePermissions:
 
 
 NO_ACCESS = SpacePermissions()
+WITHHELD = SpacePermissions(withheld=True)
 FULL_ACCESS = SpacePermissions(
     read=True, write_data=True, publish=True, manage=True, use_template=True
 )
@@ -256,9 +263,19 @@ class SpaceAccess(ABC):
 
         The service lets the owner through before asking, so the default, for a deployment
         that doesn't share spaces, refuses everyone else.
+
+        :raises AccessWithheld: When a policy refuses it only for now, or couldn't be read: the
+            viewer gets the same answer as for ``False``, but keeps the link they opened.
         """
         del viewer_id, template_id, owner_id, owner_registration
         return False
+
+    def same_user(self, left: str, right: str) -> bool:
+        """Whether usernames *left* and *right* name one user, for the service's checks of
+        whether the viewer is the owner a space's settings name (a template's owner, and the
+        repair of settings that name someone else). The default compares them exactly; a
+        deployment whose usernames ignore case says so here."""
+        return left == right
 
     @property
     def lists_shared(self) -> bool:

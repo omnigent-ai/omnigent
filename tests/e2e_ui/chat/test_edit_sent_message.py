@@ -1,6 +1,6 @@
-"""UI journeys: Edit on a sent message copies it into the composer.
+"""UI journeys: Copy to composer on a sent message copies it into the composer.
 
-The bubble's Edit button copies its text (not its attachments) into the
+The bubble's Copy to composer button copies its text (not its attachments) into the
 composer of the same pane; the original bubble and history stay. Sending is
 an ordinary new message, sent mid-turn like any other while the agent works.
 Component tests cover the input matrix (draft confirmation, pending, other
@@ -33,9 +33,9 @@ def _user_bubble(page: Page | Locator, text: str) -> Locator:
 
 
 def _click_edit(bubble: Locator) -> None:
-    """Hover the bubble so its action row shows, then click its Edit button."""
+    """Hover the bubble so its action row shows, then click its Copy to composer button."""
     bubble.hover()
-    edit = bubble.get_by_role("button", name="Edit and resend", exact=True)
+    edit = bubble.get_by_role("button", name="Copy to composer", exact=True)
     expect(edit).to_be_visible()
     edit.click()
 
