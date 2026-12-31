@@ -150,7 +150,9 @@ SHARE_MODES = ("space", "template")
 # Spaces one listing reads at once: enough to flatten a page, few enough for a store's limits.
 _LIST_CONCURRENCY = 8
 MAX_PINNED_SPACES = 50
-# Pins kept in all, with those withheld from the viewer for now, which don't count above.
+# Pins kept in all, with those withheld from the viewer for now, which don't count above. A
+# storage bound, not a limit a request meets: past it the oldest withheld pins make room, and no
+# pin is refused because of it.
 MAX_STORED_PINS = 2 * MAX_PINNED_SPACES
 # Other people's spaces the viewer opened, newest first: "Shared with you" where the store
 # can't list shares. Reopening one within the interval doesn't rewrite the list.
@@ -2372,8 +2374,9 @@ class SpaceService:
         """One page of the viewer's pinned spaces, and whether they own any, for the sidebar.
 
         :returns: ``{"pinned", "has_owned", "next_cursor"}``. Pins the viewer can't read now
-            are left out, and the page reads on past them, a page's worth of spaces at a time,
-            until it is full or the pins run out; only the spaces it reads are looked up.
+            are left out, and the page reads on past them, up to ``MAX_PINNED_SPACES`` pins at a
+            time whatever its size, until it is full or the pins run out; only the spaces it reads
+            are looked up.
         """
         _, pins = self._pins()
         size = _page_limit(limit, MAX_PINNED_SPACES)
@@ -2381,7 +2384,7 @@ class SpaceService:
         pinned: list[dict] = []
         # Withheld pins are kept but not shown, so they don't take up the page.
         while len(pinned) < size and following < len(pins):
-            chunk = pins[following : following + size]
+            chunk = pins[following : following + MAX_PINNED_SPACES]
             readable = self._readable_pins(chunk)
             for pin in chunk:
                 following += 1
