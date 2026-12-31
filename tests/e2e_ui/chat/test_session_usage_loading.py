@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Callable
+from itertools import takewhile
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -96,9 +98,21 @@ def test_session_opens_before_subtree_usage(
         timeout=10,
     )
     child.raise_for_status()
-    _publish_usage(base_url, child.json()["child_session_id"], 2.5, "child-model")
-    seed_committed_turn(session_id, prompt="Previous question", reply="History loads before usage")
     session_url = f"{base_url}/v1/sessions/{session_id}"
+    # The new total reaches live viewers later, up to 30 s on a slow server, and a page
+    # already open would show it.
+    deadline = time.monotonic() + 45
+    with httpx.stream("GET", f"{session_url}/stream", timeout=30) as live:
+        events = (
+            json.loads(line.removeprefix("data: "))
+            for line in live.iter_lines()
+            if line.startswith("data: {")
+        )
+        next(events)
+        _publish_usage(base_url, child.json()["child_session_id"], 2.5, "child-model")
+        waited = takewhile(lambda _: time.monotonic() < deadline, events)
+        assert any(event.get("total_cost_usd") == 3.5 for event in waited)
+    seed_committed_turn(session_id, prompt="Previous question", reply="History loads before usage")
     usage_read = _session_read_matcher(session_url, include_usage=True)
     metadata_read = _session_read_matcher(session_url, include_usage=False)
     pending_routes: list[Route] = []

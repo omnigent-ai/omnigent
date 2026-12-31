@@ -110,7 +110,7 @@ dependencies = [
     # baseline install — every CUJ command in the README depends on at
     # least one of them, so making them optional just forces every user
     # to remember `--extra all`. Issue #406.
-    "claude-agent-sdk>=0.1.62",
+    "claude-agent-sdk>=0.1.64",
     "openai-agents>=0.0.17",
     "PyJWT[crypto]>=2.8,<3",
     "argon2-cffi>=23.1,<26",
@@ -196,9 +196,9 @@ darwin-seatbelt = ["h2>=4.0,<5"]
 modal = ["modal>=1.0,<2"]
 # Daytona sandbox launcher (`omnigent sandbox --provider daytona` and
 # server-managed `sandbox.provider: daytona`).
-# Same lazy-import posture as the modal extra. The launcher uses SDK 2.x's
-# v0 namespace, which needs the v0-sdk extra.
-daytona = ["daytona[v0-sdk]>=2,<3"]
+# Same lazy-import posture as the modal extra. The launcher uses the SDK's
+# Daytona v2 client; 2.8 is the first release with every v2 call it makes.
+daytona = ["daytona>=2.8,<3"]
 # Blaxel sandbox launcher (`omnigent sandbox --provider blaxel` and
 # server-managed `sandbox.provider: blaxel`).
 blaxel = ["blaxel>=0.4.1,<0.5"]
@@ -265,14 +265,10 @@ agents-sdk = [
     "openai-agents>=0.1,<1",
     "opentelemetry-instrumentation-openai-agents-v2>=0.1",
 ]
-# Google Antigravity SDK harness (`harness: antigravity`). Optional: the
-# harness module imports the SDK lazily on first turn, so only users of the
-# harness need this extra. Early SDK (v0.1.x) — pin minor.
-# google-antigravity ships proto gencode compiled against protobuf 7.x, so
-# the runtime must satisfy >=7 when this extra is installed; the core allows
-# >=6,<8, so this constraint selects the 7.x slot and prevents the
-# "gencode/runtime version mismatch" error at import time.
-antigravity = ["google-antigravity>=0.1,<1", "protobuf>=7,<8"]
+# Google Antigravity SDK harness (`harness: antigravity`). Floor 0.1.20: the first
+# release routing `run_command` through the pre-tool approval hook; later 0.x is
+# allowed. protobuf>=7: the SDK's gencode is compiled against 7.x (core: >=6,<8).
+antigravity = ["google-antigravity>=0.1.20,<1", "protobuf>=7,<8"]
 # GitHub Copilot SDK harness (`harness: copilot`). Optional: the harness module
 # imports the SDK lazily on first turn, so only users of the harness need this
 # extra. The wheel bundles the Copilot CLI binary it drives (~90MB), which is

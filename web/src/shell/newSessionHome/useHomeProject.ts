@@ -96,6 +96,8 @@ export function useHomeProject({
   onCreated: (project: Project) => void;
 }) {
   const [draft, setDraft] = useState<HomeProjectDraft | null>(null);
+  // Custom's default name until the person renames the project or creates it.
+  const [defaultName, setDefaultName] = useState<string | null>(null);
   const [phase, setPhase] = useState<HomeProjectPhase | null>(null);
   const [error, setError] = useState<HomeProjectError | null>(null);
   // The label of the approval-skipping mode the project replaced with the harness default.
@@ -129,22 +131,34 @@ export function useHomeProject({
     const keptModeReset = draft !== null ? modeReset : null;
     reset();
     setModeReset(keptModeReset);
-    const { defaultName } = idea;
-    // A default name skips one a saved project has, so Send doesn't open on the taken-name error.
-    const name = defaultName === undefined ? idea.title : untakenName(defaultName, projects);
-    setDraft({ ideaTitle: idea.title, custom: defaultName !== undefined, name, folder: "new" });
+    setDefaultName(idea.defaultName ?? null);
+    setDraft({
+      ideaTitle: idea.title,
+      custom: idea.defaultName !== undefined,
+      name: idea.defaultName ?? idea.title,
+      folder: "new",
+    });
   };
 
   const leave = () => {
     reset();
     setDraft(null);
+    setDefaultName(null);
   };
 
   const update = (changes: Partial<Pick<HomeProjectDraft, "name" | "folder">>) => {
     if (phase !== null || savedProject !== null) return;
     setError(null);
+    if (changes.name !== undefined) setDefaultName(null);
     setDraft((current) => (current ? { ...current, ...changes } : current));
   };
+
+  // A default name skips one a saved project has, even one listed after Custom was chosen,
+  // so Send doesn't open on the taken-name error.
+  const shownDraft =
+    draft !== null && defaultName !== null
+      ? { ...draft, name: untakenName(defaultName, projects) }
+      : draft;
 
   const fail = (failure: unknown) => {
     setPhase(null);
@@ -184,7 +198,13 @@ export function useHomeProject({
   const setupWaits = savedProject !== null && !factoryOn;
 
   const submit = async (request: HomeProjectRequest) => {
-    if (draft === null || phase !== null || setupWaits || factoryProject.factoryInFlight()) return;
+    if (shownDraft === null || phase !== null || setupWaits || factoryProject.factoryInFlight())
+      return;
+    // The project keeps the name it's created with, whatever the list shows later.
+    if (defaultName !== null) {
+      setDefaultName(null);
+      setDraft(shownDraft);
+    }
     const run = ++generation.current;
     const isCurrent = () => run === generation.current;
     const onProgress = (step: "creating-project" | "starting-lead") =>
@@ -198,7 +218,7 @@ export function useHomeProject({
         if (created === null) return setPhase(null);
         return handOff(created, request.brief);
       }
-      const name = draft.name.trim();
+      const name = shownDraft.name.trim();
       if (projects.some((project) => project.id !== null && project.name === name)) {
         setPhase(null);
         return setError({ message: duplicateProjectMessage(), retryable: false });
@@ -268,7 +288,7 @@ export function useHomeProject({
   };
 
   return {
-    draft,
+    draft: shownDraft,
     phase,
     busy: phase !== null,
     error: setupWaits ? { message: FACTORY_OFF_MESSAGE, retryable: false } : error,

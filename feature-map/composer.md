@@ -61,12 +61,20 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   copy replaces the whole parked draft, even with no text or no attachments; the
   token leaves the URL and is released once the composer takes it. An agent
   suggestion's action button in the Inbox uses the same handoff with the action's
-  prompt, so the viewer edits and sends it.
+  prompt, so the viewer edits and sends it. An action with `target: "source_session"`
+  does not open the composer: it sends its prompt as the viewer's message to the
+  posting session, in place (see `automation-failures.md`). Omni Advisor
+  items never carry that target (the server refuses it) and keep the composer handoff.
 - `offline-hosts`: the new-session host picker keeps other offline hosts collapsed,
   revealing five at a time in server recency order in a scrollable list. The selected
   offline host and desktop reconnect action stay visible. Closing the menu resets it.
 - `pill-tooltip`: hovering the pill shows one tooltip with Harness, Model, and
   Connection rows (plus effort when the harness has it).
+- `agent-name-pill`: when New Chat's pick is a named agent rather than a
+  harness's stock wrapper (a custom agent on Codex, say, whether it sits under
+  Agents or Harnesses), the pill names the agent before its model and effort,
+  and its tooltip shows Agent and Harness rows. Bare harness picks keep the
+  glyph, model and effort only.
 - `pill-tooltip-suppressed`: the tooltip stays hidden while the model picker is
   open and does not reappear when the picker closes.
 - `pill-opens-config`: clicking anywhere on the highlighted pill label opens the
@@ -131,12 +139,16 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (`restrict_to_agent_names`, see `native-harnesses.md`) does not offer, which
   New Chat reports as unavailable until the user picks an offered agent while
   project settings keeps storing it.
-- `project-factory-slack-links`: Connections → **Manage channel links** shows
-  **Slack channels** only to the project owner when Factory and beta storage
-  are available. The owner can page through linked channels and link or unlink
-  one immediately. Conflicts and other failures retain the
-  current list and form draft; unavailable or older servers make no Slack-link
-  request.
+- `project-system-prompt`: Project settings' **System prompt** (up to 8,000
+  characters) is added to the instructions of every session filed in that
+  project, for its owner only, behind `default_system_prompt`. Agents can't set it.
+- `project-factory-slack-links`: **Connections → Slack → Open** shows linked
+  channels to project readers when Factory and beta storage are available.
+  **Connection details** starts collapsed. Only the owner gets **Link channel**,
+  **Pause**/**Resume**, **Repair** and immediate **Disconnect**. **Show more**
+  pages through links; failures show **Retry** and retain existing rows and the
+  form draft. A direct connection link selects its row without granting access.
+  Unavailable settings make no Slack-links request.
 - `config-cycle-hotkeys`: Ctrl+Alt+M cycles models and Ctrl+Alt+E cycles effort
   in both composers (Ctrl on every platform). The relevant menu briefly opens
   with the selected choice highlighted, preserving draft and input focus. In an
@@ -640,7 +652,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   reply quotes or other message context. A tall draft's quotes and
   attachments scroll within the room the popover has, so Send stays in view.
   Escape, a click elsewhere or going back into the space closes it, a `Draft ·
-  N quotes` badge on the Open session button (in the space's header on a
+N quotes` badge on the Open session button (in the space's header on a
   phone) reopens it, its exit button leaves full screen with the same draft,
   and sending closes it. A parked attachment failure shows "Couldn't send a
   message · Leave full screen to retry" in it, and a "Couldn't send" badge while
@@ -790,7 +802,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   time-of-day greeting. With Factory on for you and `factory_home_ideas` on
   (off by default), choose an idea card under **Build your Agent Factory**: it
   replaces the draft and focuses the composer without sending
-  (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`). The composer is then in
+  (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`). **Custom**, above the
+  cards, enters the same mode with an empty prompt asking what the factory
+  should do; it clears a card's untouched prompt but keeps typed text and tags.
+  Its name, **My project**, skips one a saved project has (**My project 2**, …),
+  even once the list loads late, until renamed or created. The composer is then in
   project mode: Send reads **Create project**, and a bar above the prompt names
   the project and its folder. Click the name to rename it (Enter keeps, Escape
   discards), or open the folder to choose a new folder, the current one, or
@@ -881,7 +897,8 @@ and opens the composer with its prompt`).
   Claude Code, Codex, or Pi as the agent, then set **Model** and **Effort**.
   Click **New session in project** and check the pill shows both.
 - As the project owner with Factory and beta storage enabled, open **Connections
-  → Manage channel links** to page through, link and unlink Slack channels. Confirm
+  → Slack → Open** to page through links with **Show more**, **Link channel** or
+  **Disconnect**. Confirm
   changes save immediately and a channel-claim conflict preserves every field.
 - Attach files or type `/` before the first send.
 - For a managed sandbox, submit a prompt and close the browser once the session
@@ -993,6 +1010,7 @@ inert while the session is unreachable or structurally read-only, such as a Clau
 Code sub-agent. A cell whose managed sandbox is still launching lists no models until
 its host is bound, unlike the full-screen composer, which previews the sandbox's
 catalog.
+
 - In a space filling the screen beside a session, select text and choose
   **Reply**: the session's composer opens next to the selection. On a phone it is
   a sheet along the bottom.
@@ -1167,7 +1185,7 @@ composer with its prompt`).
   ladder and precedence cases in `web/src/shell/ProjectSettingsDialog.test.tsx`
   and `web/src/shell/NewChatDialog.projectPrefill.test.tsx`.
 - **`project-factory-slack-links`:**
-  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers the main link/unlink
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers the main **Link channel**/**Disconnect**
   flow and the project Factory opt-in boundary. The server authorization and
   uniqueness contract is covered by `tests/server/test_factory_beta_slack_link.py`.
 - **`effort-picker`, SDK in-session composer:**

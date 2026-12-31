@@ -236,3 +236,55 @@ def test_is_workspace_hosted_url(url: str, expected: bool) -> None:
     non-Databricks targets keep showing their version.
     """
     assert is_workspace_hosted_url(url) is expected
+
+
+@pytest.mark.parametrize(
+    "hostname,expected",
+    [
+        ("workspace.aws.example.test", True),
+        ("workspace.gcp.example.test", True),
+        ("adb-123.4.azure.example.test", True),
+        ("workspace.staging.aws.example.test", False),
+        ("workspace.aws.example.test.evil.test", False),
+    ],
+)
+def test_public_workspace_host_families(hostname: str, expected: bool) -> None:
+    """Cloud label rules and suffix anchoring hold across reserved test namespaces."""
+    from omnigent.util.server_url import _is_public_workspace_host
+
+    assert (
+        _is_public_workspace_host(
+            hostname, suffixes=(".aws.example.test", ".gcp.example.test", ".azure.example.test")
+        )
+        is expected
+    )
+
+
+def test_ticket_browser_base_public_mount() -> None:
+    """The public API mount becomes a browser mount without losing its workspace selector."""
+    from omnigent.util.server_url import workspace_browser_base
+
+    base = "https://accounts.cloud.databricks.com/api/2.0/omnigent"
+    expected = "https://accounts.cloud.databricks.com/omnigent?o=123"
+    assert workspace_browser_base(base, 123) == expected
+    assert workspace_browser_base(base + "/?o=123", 123) == expected
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "https://service.internal/api/2.0/omnigent",
+        "https://accounts.cloud.databricks.com.evil.test/api/2.0/omnigent",
+        "https://user:password@accounts.cloud.databricks.com/api/2.0/omnigent",
+        "https://accounts.cloud.databricks.com/api/2.0/omnigent?o=456",
+        "https://accounts.cloud.databricks.com/api/2.0/omnigent?o=123&o=123",
+        "https://accounts.cloud.databricks.com/api/2.0/omnigent\n",
+        "https://[invalid/api/2.0/omnigent",
+    ],
+)
+def test_ticket_browser_base_rejects_untrusted_connection(base: str, monkeypatch) -> None:
+    """Connection parsing cannot leak credentials or change the authenticated workspace."""
+    from omnigent.util.server_url import workspace_browser_base
+
+    monkeypatch.setenv("OMNIGENT_DATABRICKS_ALLOWED_HOST_SUFFIXES", ".internal")
+    assert workspace_browser_base(base, 123) is None
