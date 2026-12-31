@@ -1563,9 +1563,10 @@ Cross-harness journeys:
   message during a busy TUI turn keeps the session running, a dying
   `opencode serve` fails the turn with an error the web shows, and after `/new`
   the web and a relaunched TUI follow the new OpenCode session. The web follows
-  `/new` or a picked session at the TUI's first prompt there, so a web message
-  sent before it, or a switch while the event stream is down, stays on the
-  previous session. For `cleanup`,
+  `/new` or a picked session at the TUI's first prompt there. A web message sent
+  before that goes to the previous session, and if it is still queued or
+  running at the switch, its reply is not mirrored. A switch while the event
+  stream is down is not followed. For `cleanup`,
   `tests/e2e/test_opencode_native_startup_cancel_leak_e2e.py::test_opencode_native_startup_cancel_reaps_serve`
   (Linux only) cancels a session during startup and checks its `opencode serve`
   is reaped. CI runs these, the wire-contract test and the OpenCode import e2e in
