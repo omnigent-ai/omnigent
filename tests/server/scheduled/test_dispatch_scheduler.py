@@ -21,6 +21,7 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     StartupLeaseLost,
 )
 from omnigent.server.scheduled.schedule import (
+    fire_offset_seconds,
     next_scheduled_time,
     occurrence_host_id,
     sandbox_host_id,
@@ -310,7 +311,7 @@ async def test_scan_pages_past_unowned_tasks_and_ownership_errors(
     assert store.list_runs(own.id)[0][0].status == "running"
     assert store.list_runs(ordered[0].id)[0] == []
     observed = _events(caplog, "scheduled_run_occurrence_observed")
-    assert {event["task_id"] for event in observed} == {task.id for task in tasks}
+    assert [event["task_id"] for event in observed] == [own.id]
     assert all(event["observed_at"] == int(clock.now()) for event in observed)
     assert all(event["rrule"] == tasks[0].rrule for event in observed)
     created_at_by_task_id = {task.id: task.created_at for task in tasks}
@@ -332,7 +333,49 @@ async def test_scan_pages_past_unowned_tasks_and_ownership_errors(
     )
 
 
-async def test_startup_limit_leaves_unclaimed_work_for_next_poll(store) -> None:
+async def test_replicas_observe_only_owned_staggered_occurrences(store, caplog, monkeypatch):
+    _create_tasks_half_past_the_hour(monkeypatch)
+    tasks = [_task(store, str(i), host_id=uuid.uuid4().hex) for i in range(2)]
+    due = tasks[0].next_run_at
+    assert {task.next_run_at for task in tasks} == {due}
+    assert all(fire_offset_seconds(task.id, 120) > 0 for task in tasks)
+    clock = FakeClock(due)
+    caplog.set_level(logging.INFO)
+
+    async def fire(task, lease):
+        await lease.finish("running")
+
+    schedulers = [
+        PersistentTaskScheduler(
+            store,
+            fire,
+            AsyncMock(),
+            owned_hosts=AsyncMock(side_effect=lambda keys, host=task.host_id: [host]),
+            fire_stagger=lambda: 120,
+            now=clock.now,
+        )
+        for task in tasks
+    ]
+    for index, scheduler in enumerate(schedulers):
+        await scheduler.poll_once()
+        observed = _events(caplog, "scheduled_run_occurrence_observed")
+        assert [event["task_id"] for event in observed] == [task.id for task in tasks[: index + 1]]
+        assert all(event["observed_at"] == due for event in observed)
+    assert all(store.list_runs(task.id)[0] == [] for task in tasks)
+
+    for scheduler in schedulers:
+        await scheduler.poll_once()
+    assert len(_events(caplog, "scheduled_run_occurrence_observed")) == 2
+    clock.advance(120)
+    for scheduler in schedulers:
+        await scheduler.poll_once()
+        await _drain(scheduler)
+    assert len(_events(caplog, "scheduled_run_occurrence_observed")) == 2
+    assert all(len(store.list_runs(task.id)[0]) == 1 for task in tasks)
+
+
+async def test_startup_limit_leaves_unclaimed_work_for_next_poll(store, caplog) -> None:
+    caplog.set_level(logging.INFO)
     tasks = [_task(store, str(i)) for i in range(2)]
     clock = FakeClock(max(task.next_run_at for task in tasks))
     started = asyncio.Event()
@@ -346,12 +389,22 @@ async def test_startup_limit_leaves_unclaimed_work_for_next_poll(store) -> None:
     scheduler = PersistentTaskScheduler(store, fire, AsyncMock(), now=clock.now, max_startups=1)
     await scheduler.poll_once()
     await asyncio.wait_for(started.wait(), 10)
-    assert len(store.list_due_tasks(int(clock.now()))) == 1
+    [waiting] = store.list_due_tasks(int(clock.now()))
+    observed = _events(caplog, "scheduled_run_occurrence_observed")
+    assert {event["task_id"] for event in observed} == {task.id for task in tasks}
+    assert any(
+        event["task_id"] == waiting.id and event["observed_at"] == int(clock.now())
+        for event in observed
+    )
+    clock.advance(15)
+    await scheduler.poll_once()
+    assert _events(caplog, "scheduled_run_occurrence_observed") == observed
     release.set()
     await _drain(scheduler)
     await scheduler.poll_once()
     await _drain(scheduler)
     assert store.list_due_tasks(int(clock.now())) == []
+    assert _events(caplog, "scheduled_run_occurrence_observed") == observed
 
 
 @pytest.mark.parametrize("transient_failure", [False, True])

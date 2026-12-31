@@ -1092,6 +1092,86 @@ describe("Factory files", () => {
   });
 
   const savedFileUrl = `${window.location.origin}/v1/projects/project/files/other/content`;
+  describe.each(["row", "details"] as const)("saved link %s anchor", (surface) => {
+    async function savedLink(destination: string) {
+      const state = await serve();
+      Object.assign(state.file, {
+        type: "link",
+        link_url: destination,
+        content_type: "application/x.omnigent-link",
+      });
+      mount(
+        <RoutingProvider value={basenamedRouting("/workspace/omnigent")}>
+          <ProjectFilesView projectId="project" projectName="Example" level={1} canEdit={false} />
+        </RoutingProvider>,
+      );
+      if (surface === "details") {
+        fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+        return screen.findByRole("link", { name: /^Open link:/ });
+      }
+      return screen.findByRole("link", { name: "Open link: Design notes" });
+    }
+
+    it("opens content in a new viewer tab under the host mount on a plain click", async () => {
+      const opened: unknown[][] = [];
+      vi.spyOn(window, "open").mockImplementation((...args) => {
+        opened.push(args);
+        return null;
+      });
+      const link = await savedLink(savedFileUrl);
+      expect(link).toHaveAttribute("href", savedFileUrl);
+      expect(fireEvent.click(link, { button: 0 })).toBe(false);
+      expect(opened).toEqual([
+        [
+          `${window.location.origin}/workspace/omnigent/projects/project?projectId=project&artifact=other`,
+          "_blank",
+          "noopener,noreferrer",
+        ],
+      ]);
+    });
+
+    it("leaves modified, non-primary and already handled content clicks alone", async () => {
+      const opened: unknown[][] = [];
+      vi.spyOn(window, "open").mockImplementation((...args) => {
+        opened.push(args);
+        return null;
+      });
+      const link = await savedLink(savedFileUrl);
+      for (const options of [
+        { ctrlKey: true },
+        { metaKey: true },
+        { shiftKey: true },
+        { altKey: true },
+        { button: 1 },
+      ]) {
+        expect(fireEvent.click(link, options)).toBe(true);
+      }
+      const handled = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+      handled.preventDefault();
+      fireEvent(link, handled);
+      expect(opened).toEqual([]);
+      expect(link).toHaveAttribute("href", savedFileUrl);
+    });
+
+    it.each([
+      "https://example.com/document",
+      `${savedFileUrl}?download=1`,
+      `${window.location.origin}/projects/project?projectId=project&artifact=other`,
+    ])("keeps native navigation for %s", async (destination) => {
+      const opened: unknown[][] = [];
+      vi.spyOn(window, "open").mockImplementation((...args) => {
+        opened.push(args);
+        return null;
+      });
+      const link = await savedLink(destination);
+      expect(fireEvent.click(link, { button: 0 })).toBe(true);
+      expect(opened).toEqual([]);
+      expect(link).toHaveAttribute("href", destination);
+      expect(link).toHaveAttribute("target", "_blank");
+      expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    });
+  });
+
   it.each([
     ["https://example.com/doc", 1],
     [savedFileUrl, 1],
@@ -1383,6 +1463,35 @@ describe("Factory files", () => {
       expect(screen.getByText("2 / 2")).toBeVisible();
       fireEvent.keyDown(search, { key: "Escape" });
       await waitFor(() => expect(screen.queryByPlaceholderText("Find…")).toBeNull());
+    },
+  );
+
+  it("renders a project Markdown file over 50,000 characters in Preview", async () => {
+    const state = await serve();
+    state.content =
+      "# Execution design\n\n| Prerequisite | Current evidence |\n|---|---|\n" +
+      `| Pipeline access | Read-only |\n\n${"Confirm each item before claiming readiness. ".repeat(1200)}`;
+    mount();
+    await mode("Preview");
+    const preview = within(await screen.findByRole("region", { name: "File preview" }));
+    expect(await preview.findByRole("heading", { name: "Execution design" })).toBeVisible();
+    expect(preview.getByRole("table")).toBeVisible();
+  });
+
+  // The multibyte file is under 256 Ki characters but over 256 KiB of UTF-8.
+  it.each([
+    ["ASCII", "Confirm each item before claiming readiness. ".repeat(6000)],
+    ["multibyte", "确认每一项后再声明就绪。\n".repeat(8000)],
+  ])(
+    "keeps a project Markdown file over the large-preview size as plain text (%s)",
+    async (_, body) => {
+      const state = await serve();
+      state.content = `# Execution design\n\n${body}`;
+      mount();
+      await mode("Preview");
+      const preview = within(await screen.findByRole("region", { name: "File preview" }));
+      expect(await preview.findByText(/^# Execution design/)).toBeVisible();
+      expect(preview.queryByRole("heading", { name: "Execution design" })).toBeNull();
     },
   );
 
