@@ -1517,6 +1517,7 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
           projectId={projectId}
           projectName={projectName}
           access={teamAccess(owner, level)}
+          creatorControls={creatorControls}
           initialSelection={teamDialogMember}
           onClose={() => setTeamDialogMember(null)}
         />

@@ -125,11 +125,13 @@ function serve({
   projectConfig = {},
   betaAvailable = false,
   leadSessionControls = true,
+  creatorControls,
 }: {
   owned: boolean;
   projectConfig?: Record<string, unknown>;
   betaAvailable?: boolean;
   leadSessionControls?: boolean;
+  creatorControls?: boolean;
   optedIn?: boolean;
   mandate?: string;
   level?: number;
@@ -165,6 +167,7 @@ function serve({
     ...(workRules !== undefined && { work_rules: workRules }),
     permission_level: owned ? MANAGER : level,
     beta_available: betaAvailable,
+    ...(creatorControls !== undefined && { creator_controls: creatorControls }),
   };
   const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
   async function answer(
@@ -2363,6 +2366,69 @@ describe("the Factory Team", () => {
     expect(within(dialog).getByRole("textbox", { name: "Charter" })).toHaveValue("Keep this draft");
   });
 
+  it.each([
+    { owned: false, level: MANAGER, creatorControls: true, allowed: true },
+    { owned: false, level: MANAGER, creatorControls: false, allowed: false },
+    { owned: false, level: EDITOR, creatorControls: false, allowed: false },
+    { owned: true, level: MANAGER, creatorControls: false, allowed: true },
+    { owned: true, level: MANAGER, creatorControls: undefined, allowed: true },
+    { owned: false, level: MANAGER, creatorControls: undefined, allowed: false },
+  ])("uses creator controls for non-Lead Start: %j", async ({ allowed, ...permissions }) => {
+    const recorded = serve({ ...permissions, identities: [LEAD, DESIGNER] });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    expect(within(dialog).queryByRole("button", { name: "Start session" }) !== null).toBe(allowed);
+    expect(within(dialog).queryByRole("button", { name: "Stop session" })).toBeNull();
+    if (allowed) {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(`/c/${NEW_SESSION}`),
+      );
+      expect(writes(recorded)).toContainEqual({
+        method: "POST",
+        path: `${PROJECT}/identities/${DESIGNER_ID}/session`,
+        body: undefined,
+      });
+    }
+  });
+
+  it.each([true, false])(
+    "uses creator controls in retired-role guidance (%s)",
+    async (creatorControls) => {
+      serve({
+        owned: false,
+        level: MANAGER,
+        creatorControls,
+        identities: [LEAD, { ...DESIGNER, retired: { retired_at: 1, reason: "Paused" } }],
+      });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, "Designer(retired)");
+      expect(
+        within(dialog).getByText(
+          creatorControls
+            ? "Restore this role to start its sessions."
+            : "A retired role starts no sessions.",
+        ),
+      ).toBeVisible();
+    },
+  );
+
+  it("keeps Stop hidden for a Manager's live non-Lead role", async () => {
+    serve({
+      owned: false,
+      level: MANAGER,
+      creatorControls: true,
+      identities: [LEAD, { ...DESIGNER, active_session_id: LIVE_SESSION }],
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    expect(within(dialog).getByRole("button", { name: "Open session" })).toBeVisible();
+    expect(within(dialog).queryByRole("button", { name: "Stop session" })).toBeNull();
+  });
+
   it("starts a role's session through its start route, with no body, and opens it", async () => {
     let waiting = true;
     vi.stubGlobal("omnigentDesktop", {
@@ -2481,7 +2547,9 @@ describe("the Factory Team", () => {
     } else {
       expect(within(dialog).queryByRole("button", { name: "Start session" })).toBeNull();
       expect(
-        within(dialog).getByText("Only the project owner starts Lead’s sessions."),
+        within(dialog).getByText(
+          "Only the project owner or a team project Manager starts Lead’s sessions.",
+        ),
       ).toBeVisible();
     }
     expect(writes(recorded)).toEqual([]);
