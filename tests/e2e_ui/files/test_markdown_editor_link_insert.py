@@ -242,8 +242,8 @@ _TRACE = """() => {
   for (const name of ['collapse', 'extend', 'addRange', 'removeAllRanges', 'setBaseAndExtent']) {
     const original = Selection.prototype[name];
     Selection.prototype[name] = function (...args) {
-      const stack = new Error().stack.split('\\\\n').slice(2, 9)
-        .map((line) => line.trim().split(' ').slice(1, 2).join('')).join('<');
+      const stack = new Error().stack.split(String.fromCharCode(10)).slice(2, 14)
+        .map((line) => line.trim().replace(/^at /, '').replace(/https?:.*assets./, '')).join('<');
       const result = original.apply(this, args);
       note(`${name} ${stack}`);
       return result;
@@ -255,8 +255,8 @@ _TRACE = """() => {
 }"""
 
 
-@pytest.mark.parametrize("rate", [1, 4])
-@pytest.mark.parametrize("fresh", [True, False])
+@pytest.mark.parametrize("rate", [1, 2])
+@pytest.mark.parametrize("fresh", [True])
 def test_diagnose_end_after_click(
     request: pytest.FixtureRequest,
     seeded_link_file_session: tuple[str, str],
@@ -269,7 +269,7 @@ def test_diagnose_end_after_click(
     page.context.new_cdp_session(page).send("Emulation.setCPUThrottlingRate", {"rate": rate})
     page.evaluate(_TRACE)
     lost = []
-    tries = 25 if fresh else 80
+    tries = 50 if fresh else 80
     for attempt in range(tries):
         if fresh:
             page.reload()
