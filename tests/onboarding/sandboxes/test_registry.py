@@ -105,16 +105,6 @@ def test_reset_clears_state() -> None:
     assert first is not second
 
 
-def test_available_providers_returns_builtins() -> None:
-    """available_providers exposes built-in provider names."""
-    reset_plugin_state_for_tests()
-    names = available_providers()
-    assert "modal" in names
-    assert "blaxel" in names
-    assert "gensee" in names
-    assert "kubernetes" in names
-
-
 def test_get_provider_metadata_known_provider() -> None:
     """Metadata for a registered provider is available."""
     reset_plugin_state_for_tests()

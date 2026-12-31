@@ -62,10 +62,13 @@ def refresh_only(app: ASGIApp) -> ASGIApp:
         except ValueError:
             body = None
         text = body.get("session_instructions") if isinstance(body, dict) else None
-        if not isinstance(text, str):
+        if not isinstance(body, dict) or not isinstance(text, str):
             await _respond(send, 400, {"error": "invalid_request"})
             return
-        remember_session_instructions(session_id, text)
+        update_text = body.get("session_update_instructions")
+        remember_session_instructions(
+            session_id, text, update_text if isinstance(update_text, str) else None
+        )
         await _respond(send, 200, {"session_id": session_id, "saved": True})
 
     return asgi

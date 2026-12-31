@@ -112,7 +112,7 @@ import posixpath
 import re
 import threading
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Final
 
@@ -346,6 +346,8 @@ class DeleteResult:
 class DocumentPage:
     items: tuple[Document, ...]
     next_cursor: str | None
+    # The cursor that continues after the first *n* items, for a caller that returns fewer.
+    cursor_after: Callable[[int], str] = field(repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {"items": [item.to_dict() for item in self.items], "next_cursor": self.next_cursor}
@@ -647,6 +649,7 @@ class ImmutableDocumentStore:
             else _SingleListReader(self)
         )
         items: list[Document] = []
+        positions: list[int] = []
         page_bytes = _PAGE_OVERHEAD_BYTES
         more = True
         scanned = 0
@@ -681,10 +684,12 @@ class ImmutableDocumentStore:
                     break  # Leave it for the next page; the cursor stops before it.
                 page_bytes += item_bytes
                 items.append(document)
+                positions.append(last + 1)
             last += 1
         return DocumentPage(
             items=tuple(items),
             next_cursor=self._encode_cursor(collection, last) if more else None,
+            cursor_after=lambda count: self._encode_cursor(collection, positions[count - 1]),
         )
 
     # -- the collection's order ------------------------------------------------
