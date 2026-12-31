@@ -41,7 +41,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, cast
 
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY, MAX_PENDING_INPUTS
 from omnigent.util.http_retry import jittered_retry_delay, wait_out_rate_limits
@@ -6849,7 +6849,7 @@ def _inbox_question(args: _JsonObject, conversation_id: str) -> _JsonObject:
 
 async def _read_inbox_items(
     server_client: httpx.AsyncClient, filters: Mapping[str, str | int | list[str]]
-) -> tuple[list[_JsonObject], bool]:
+) -> tuple[list[dict[str, Any]], bool]:
     """
     Read the user's newest Inbox items, up to :data:`_USER_INBOX_LIST_MAX_PAGES` pages.
 
@@ -6858,7 +6858,7 @@ async def _read_inbox_items(
     :returns: The items, newest first, and whether older ones were left out.
     :raises httpx.HTTPStatusError: If the server refuses the read.
     """
-    items: list[_JsonObject] = []
+    items: list[dict[str, Any]] = []
     params: dict[str, str | int | list[str]] = {**filters, "limit": _USER_INBOX_LIST_PAGE}
     for _ in range(_USER_INBOX_LIST_MAX_PAGES):
         resp = await wait_out_rate_limits(
@@ -8829,10 +8829,8 @@ async def _fill_waiting_for(
     await asyncio.gather(*(_fill(row) for row in waiting[:_NEEDS_USER_PROMPT_READS]))
     for row in rows:
         if questions := asked.get(str(row["session_id"])):
-            row["waiting_for"] = [
-                *row.get("waiting_for", []),
-                *questions[:_NEEDS_USER_PROMPTS_PER_SESSION],
-            ]
+            prompts = cast(list[_JsonObject], row.get("waiting_for", []))
+            row["waiting_for"] = prompts + questions[:_NEEDS_USER_PROMPTS_PER_SESSION]
 
 
 async def _collect_filtered_sessions(
