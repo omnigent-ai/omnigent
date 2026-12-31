@@ -78,6 +78,7 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
@@ -85,6 +86,7 @@ from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import AGENT_REPORTED_ERROR_CODES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.server.scheduled.rrule import RRuleSearchError
 from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_ERROR_CODE,
@@ -1421,6 +1423,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             self._engine,
             query_name_prefix="omnigent.scheduled_task_store",
         )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.scheduled_task_store",
+            reuse_shared_reads=False,
+        )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.scheduled_task_store",
@@ -2617,6 +2624,80 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             encode_scheduled_task_run_status("starting"),
             encode_scheduled_task_run_status("running"),
         ]
+        if bounded_store_reads_p2_enabled():
+            workspace_id = current_workspace_id()
+            page_size = 500
+            release_shared_read_session(self._engine)
+            for status_code in active_codes:
+                for null_kind in (True, False):
+                    cursor_null: tuple[int, str] | None = None
+                    cursor_non_null: tuple[int, int, str] | None = None
+                    while True:
+                        stmt = _seek_task_status(
+                            select(
+                                (SqlScheduledTaskRun.conversation_id == conversation_id).label(
+                                    "conv_matches"
+                                ),
+                                SqlScheduledTaskRun.trigger_kind,
+                                SqlScheduledTaskRun.scheduled_at,
+                                SqlScheduledTaskRun.id,
+                            ).where(
+                                SqlScheduledTaskRun.workspace_id == workspace_id,
+                                SqlScheduledTaskRun.scheduled_task_id == scheduled_task_id,
+                                SqlScheduledTaskRun.status == status_code,
+                                SqlScheduledTaskRun.trigger_kind.is_(None)
+                                if null_kind
+                                else SqlScheduledTaskRun.trigger_kind.is_not(None),
+                            )
+                        )
+                        if null_kind:
+                            if cursor_null is not None:
+                                stmt = stmt.where(
+                                    self._cursor_after(
+                                        (
+                                            SqlScheduledTaskRun.scheduled_at,
+                                            SqlScheduledTaskRun.id,
+                                        ),
+                                        cursor_null,
+                                    )
+                                )
+                            stmt = stmt.order_by(
+                                asc(SqlScheduledTaskRun.scheduled_at),
+                                asc(SqlScheduledTaskRun.id),
+                            ).limit(page_size)
+                        else:
+                            if cursor_non_null is not None:
+                                stmt = stmt.where(
+                                    self._cursor_after(
+                                        (
+                                            SqlScheduledTaskRun.trigger_kind,
+                                            SqlScheduledTaskRun.scheduled_at,
+                                            SqlScheduledTaskRun.id,
+                                        ),
+                                        cursor_non_null,
+                                    )
+                                )
+                            stmt = stmt.order_by(
+                                asc(SqlScheduledTaskRun.trigger_kind),
+                                asc(SqlScheduledTaskRun.scheduled_at),
+                                asc(SqlScheduledTaskRun.id),
+                            ).limit(page_size)
+                        with self._unshared_session(
+                            "select_active_run_by_conversation"
+                        ) as session:
+                            page = list(session.execute(stmt).all())
+                        if any(row.conv_matches for row in page):
+                            return True
+                        if len(page) < page_size:
+                            break
+                        last = page[-1]
+                        if null_kind:
+                            cursor_null = (last.scheduled_at, last.id)
+                        else:
+                            assert last.trigger_kind is not None
+                            cursor_non_null = (last.trigger_kind, last.scheduled_at, last.id)
+            return False
+
         with self._session("select_active_run_by_conversation") as session:
             stmt = (
                 select(SqlScheduledTaskRun.id)
