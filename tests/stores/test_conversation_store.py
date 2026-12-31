@@ -15597,3 +15597,301 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+def test_find_conversation_by_external_session_id_split_workspace_parity(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+
+    store = split_db_conversation_store
+    workspace = current_workspace_id()
+    engines = [store._engine, store._conv_engine]
+    with serving_features(set()) as active:
+        local = store.create_conversation(title="local", labels={"origin": "local"})
+        store.set_external_session_id(local.id, "shared")
+        store.create_conversation(title="no external id")
+        expected = store.get_conversation(local.id)
+        with workspace_scope(workspace + 1):
+            other = store.create_conversation(
+                conversation_id=local.id, title="other", labels={"origin": "other"}
+            )
+            store.set_external_session_id(other.id, "foreign")
+            foreign = store.get_conversation(other.id)
+        assert expected is not None and foreign is not None and expected != foreign
+
+        for tenant, probe, result in (
+            (workspace, "", None),
+            (workspace, "missing", None),
+            (workspace, "foreign", None),
+            (workspace, "shared", expected),
+            (workspace + 1, "shared", None),
+            (workspace + 1, "foreign", foreign),
+        ):
+            with workspace_scope(tenant):
+                active.clear()
+                with recorded_statements(engines=engines) as statements:
+                    off = store.find_conversation_by_external_session_id(probe)
+                queries = [
+                    sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")
+                ]
+                assert len(queries) == (1 if result is None else 4), queries
+                assert all("FORCE INDEX" not in sql.upper() for sql in statements)
+                active.add(Feature.BOUNDED_STORE_READS)
+                assert store.find_conversation_by_external_session_id(probe) == off == result
+
+
+def test_find_conversation_by_external_session_id_boundary_parity_in_warm_pool(
+    tmp_path: Path,
+) -> None:
+    from sqlalchemy import insert
+    from sqlalchemy.pool import QueuePool
+
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        current_workspace_id,
+        workspace_scope,
+    )
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    uri = f"sqlite:///{tmp_path / 'external-session.db'}"
+    engine = create_small_pool_engine(uri, pool_size=1, pool_timeout=1)
+    try:
+        with patch.object(store_mod, "get_or_create_engine", return_value=engine):
+            store = SqlAlchemyConversationStore(uri, schema_policy="none")
+        find = store.find_conversation_by_external_session_id
+
+        def legacy_lookup(budget: int) -> Conversation | None:
+            with recorded_statements(engines=[engine]) as statements:
+                result = find("across-hosts")
+            assert all("FORCE INDEX" not in sql.upper() for sql in statements)
+            queries = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
+            assert len(queries) == budget, queries
+            return result
+
+        pool = engine.pool
+        assert isinstance(pool, QueuePool)
+        workspace = current_workspace_id()
+        ids = [f"{index:032x}" for index in range(504)]
+        hosts = ("ab" * 16, "cd" * 16)
+        with engine.begin() as conn:
+            conn.execute(
+                insert(SqlConversationMetadata),
+                [
+                    {
+                        "workspace_id": workspace,
+                        "id": cid,
+                        "external_session_id": "across-hosts",
+                        "host_id": hosts[index % 2],
+                        "workspace": "/project",
+                    }
+                    for index, cid in enumerate(ids)
+                ],
+            )
+        with workspace_scope(workspace + 1):
+            store.create_conversation(conversation_id=ids[498], title="foreign")
+            store.set_external_session_id(ids[498], "across-hosts")
+            foreign = store.get_conversation(ids[498])
+            assert foreign is not None
+
+        with serving_features(set()) as active:
+            off = legacy_lookup(budget=2)
+            active.add(Feature.BOUNDED_STORE_READS)
+            assert find("across-hosts") == off is None
+
+            for live, winner in ((ids[500:], 500), ([*ids[:498], ids[499]], 499)):
+                with engine.begin() as conn:
+                    conn.execute(
+                        insert(SqlConversation),
+                        [
+                            {
+                                "workspace_id": workspace,
+                                "id": cid,
+                                "root_conversation_id": cid,
+                                "created_at": 10 if cid in (ids[499], ids[500]) else 20,
+                                "updated_at": 30,
+                            }
+                            for cid in live
+                        ],
+                    )
+                    conn.execute(
+                        insert(SqlConversationLabel).values(
+                            workspace_id=workspace,
+                            conversation_id=ids[winner],
+                            key="winner",
+                            value=str(winner),
+                            updated_at=30,
+                        )
+                    )
+                active.clear()
+                with shared_read_scope():
+                    assert store.get_conversation(ids[-1]) is not None
+                    assert pool.checkedout() == 1
+                    off = legacy_lookup(budget=4)
+                    assert off is not None and off.id == ids[winner]
+                    assert off.host_id == hosts[winner % 2]
+                    assert off.labels == {"winner": str(winner)}
+                    assert pool.checkedout() == 1
+                    active.add(Feature.BOUNDED_STORE_READS)
+                    assert find("across-hosts") == off
+                    assert store.get_conversation(ids[winner]) == off
+                assert pool.checkedout() == 0
+                with workspace_scope(workspace + 1):
+                    for enabled in (set(), {Feature.BOUNDED_STORE_READS}):
+                        with serving_features(enabled):
+                            assert find("across-hosts") == foreign
+    finally:
+        engine.dispose()
+
+
+def test_find_conversation_by_external_session_id_mysql_hints_and_sqlite_plans(
+    tmp_path: Path,
+) -> None:
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlConversationMetadata
+
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'plans.db'}")
+    engine = store._engine
+    winner = store.create_conversation(conversation_id="ff" * 16, labels={"key": "value"})
+    store.set_external_session_id(winner.id, "indexed")
+    with engine.begin() as conn:
+        conn.execute(
+            insert(SqlConversationMetadata),
+            [{"id": f"{index:032x}", "external_session_id": "indexed"} for index in range(500)],
+        )
+    compiled: list[str] = []
+
+    def compile_mysql(_conn, statement, _multiparams, _params, _options):
+        sql = str(statement.compile(dialect=mysql.dialect()))
+        if not sql.startswith("PRAGMA"):
+            compiled.append(sql)
+
+    event.listen(engine, "before_execute", compile_mysql)
+    try:
+        with serving_features(set()) as active:
+            off = store.find_conversation_by_external_session_id("indexed")
+            assert off is not None and off.id == winner.id
+            assert len(compiled) == 4 and all("FORCE INDEX" not in sql for sql in compiled)
+            compiled.clear()
+            active.add(Feature.BOUNDED_STORE_READS)
+            with _capture_sql_with_params(engine) as queries:
+                assert store.find_conversation_by_external_session_id("indexed") == off
+    finally:
+        event.remove(engine, "before_execute", compile_mysql)
+
+    index = "ix_conversation_metadata_external_session_id"
+    queries = [(sql, params) for sql, params in queries if not sql.startswith("PRAGMA")]
+    assert len(compiled) == len(queries)
+    assert sum("external_session_id =" in sql for sql in compiled) == 2
+    with engine.connect() as conn:
+        for mysql_sql, (sql, params) in zip(compiled, queries, strict=True):
+            plan = " ".join(
+                row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)
+            )
+            assert "SEARCH " in plan and "SCAN " not in plan and "TEMP B-TREE" not in plan, plan
+            if "external_session_id =" in sql:
+                assert f"FORCE INDEX ({index})" in mysql_sql
+                assert index in plan and "external_session_id=?" in plan
+                if ">" in sql:
+                    assert "id>?" in plan
+            else:
+                assert "FORCE INDEX (PRIMARY)" in mysql_sql
+                assert "workspace_id=? AND " in plan and "id=?" in plan
+
+
+def test_find_conversation_by_external_session_id_d1_raw_bind_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The legacy label UNION fits 48 live matches; use SQLite OFF above that limit."""
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine, insert
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+    )
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    reference = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'reference.db'}")
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+
+        def raw(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            sql, params = body["sql"], body.get("params") or []
+            assert len(params) <= 100, (len(params), sql)
+            if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+                return httpx.Response(200, json=_d1_response([], []))
+            cursor = backing.execute(sql, params)
+            columns = [column[0] for column in cursor.description or ()]
+            return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+        route = router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            with patch.object(store_mod, "get_or_create_engine", return_value=engine):
+                store = SqlAlchemyConversationStore(uri, schema_policy="none")
+            for model in (SqlConversation, SqlConversationMetadata, SqlConversationLabel):
+                model.__table__.create(engine)
+            ids = [f"{index:032x}" for index in range(502)] + ["cf" * 16]
+            for start, stop in ((0, 48), (48, len(ids))):
+                winner = ids[stop - 1]
+                for target in (engine, reference._engine):
+                    with target.begin() as conn:
+                        for offset in range(start, stop, 10):
+                            chunk = ids[offset : min(offset + 10, stop)]
+                            conn.execute(
+                                insert(SqlConversation).values(
+                                    [
+                                        {
+                                            "id": cid,
+                                            "root_conversation_id": cid,
+                                            "created_at": 1000 - stop if cid == winner else 1000,
+                                            "updated_at": 1000,
+                                        }
+                                        for cid in chunk
+                                    ]
+                                )
+                            )
+                            conn.execute(
+                                insert(SqlConversationMetadata).values(
+                                    [{"id": cid, "external_session_id": "d1"} for cid in chunk]
+                                )
+                            )
+                        conn.execute(
+                            insert(SqlConversationLabel).values(
+                                conversation_id=winner, key="tag", value=str(stop), updated_at=1000
+                            )
+                        )
+                with serving_features(set()) as active:
+                    off = reference.find_conversation_by_external_session_id("d1")
+                    assert off is not None and off.id == winner
+                    assert off.labels == {"tag": str(stop)}
+                    if stop == 48:
+                        assert store.find_conversation_by_external_session_id("d1") == off
+                    active.add(Feature.BOUNDED_STORE_READS)
+                    route.calls.clear()
+                    assert store.find_conversation_by_external_session_id("d1") == off
+                    requests = [json.loads(call.request.content) for call in route.calls]
+                    assert sum("external_session_id =" in req["sql"] for req in requests) == (
+                        1 if stop == 48 else 2
+                    )
+                    if stop > 500:
+                        assert max(len(req.get("params", [])) for req in requests) == 100
+        finally:
+            engine.dispose()
