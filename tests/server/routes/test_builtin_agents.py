@@ -121,3 +121,16 @@ async def test_suppressed_agents_are_hidden_and_named(
     assert body["suppressed_agent_names"] == ["debby", "polly"]
     # Hidden, not deleted: sessions bound to the row can still resolve it.
     assert agent_store.get_by_name("polly") is not None
+
+
+async def test_hidden_sdk_agents_take_no_slot_in_a_page(
+    client: httpx.AsyncClient, _seeded_agent: str, db_uri: str
+) -> None:
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    for name in ("claude-code-sdk", "codex-sdk"):
+        agent_store.create(builtin_agent_id(name), name=name, bundle_location="test:///bundle")
+
+    body = (await client.get("/v1/agents?limit=1")).json()
+
+    assert [agent["id"] for agent in body["data"]] == [_seeded_agent]
+    assert body["has_more"] is False

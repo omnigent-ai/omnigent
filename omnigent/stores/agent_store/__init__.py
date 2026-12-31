@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import builtins
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 from omnigent.entities import Agent, PagedList
@@ -114,6 +114,7 @@ class AgentStore(ABC):
         after: str | None = None,
         before: str | None = None,
         order: str = "desc",
+        exclude_ids: Collection[str] = (),
     ) -> PagedList[Agent]:
         """
         List registered template agents with cursor-based pagination.
@@ -128,6 +129,7 @@ class AgentStore(ABC):
         :param before: Cursor agent ID; only return agents appearing
             *before* this agent in the sort order.
         :param order: Sort direction, ``"desc"`` or ``"asc"``.
+        :param exclude_ids: Agent IDs to leave out; they take no slot in the page.
         :returns: A :class:`PagedList` of :class:`Agent` objects.
         """
         ...

@@ -165,7 +165,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   marked and the choice persists. For Codex, New Chat offers Default (Codex's own
   default or the user's Codex config), Ask for approval, Approve for me, Full
   Access, Read Only, and Bypass approvals & sandbox; a running session offers
-  Ask for approval, Approve for me, and Full Access.
+  Ask for approval, Approve for me, and Full Access. When the user's Settings run
+  Codex through its SDK, the New Chat pick applies at start; switching it in a
+  running session and Plan mode are unavailable.
   With Smart Routing as the harness, New Chat offers Auto review (the default:
   the routed CLI starts in its automatic-review mode) and Manual, which sends
   `automatic_approval: false` so the server starts the routed CLI in its explicit

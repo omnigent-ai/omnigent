@@ -7,7 +7,7 @@ import logging
 import threading
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import cast
 
 import sqlalchemy as sa
@@ -356,6 +356,7 @@ class SqlAlchemyAgentStore(AgentStore):
         after: str | None = None,
         before: str | None = None,
         order: str = "desc",
+        exclude_ids: Collection[str] = (),
     ) -> PagedList[Agent]:
         """
         List server agents with cursor-based pagination.
@@ -370,6 +371,7 @@ class SqlAlchemyAgentStore(AgentStore):
         :param before: Cursor agent ID; return agents appearing
             before this agent in sort order.
         :param order: Sort direction, ``"desc"`` or ``"asc"``.
+        :param exclude_ids: Agent IDs to leave out; they take no slot in the page.
         :returns: A :class:`PagedList` of :class:`Agent` objects.
         """
         with self._session("list_agents") as session:
@@ -388,6 +390,8 @@ class SqlAlchemyAgentStore(AgentStore):
                 )
                 .where(in_workspace, is_template)
             )
+            if exclude_ids:
+                stmt = stmt.where(SqlAgent.id.not_in(exclude_ids))
             # Seeking on the whole (created_at, id) key keeps a page's scan at
             # O(limit) even when many rows share the cursor's created_at.
             sort_key = (SqlAgent.created_at, SqlAgent.id)

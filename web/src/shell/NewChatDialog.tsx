@@ -351,7 +351,9 @@ import {
   nativeCodingAgentForAvailableAgent,
   nativeCodingAgentForHarness,
   nativeWrapperLabelsForAgent,
+  sdkCodingAgentIdFor,
 } from "@/lib/nativeCodingAgents";
+import { useCodingAgentMode, useSdkCodingAgentId } from "@/lib/codingAgentModeApi";
 import {
   workspaceTrustDisclosureCopy,
   workspaceTrustFolderKey,
@@ -2871,6 +2873,9 @@ function NewChatLandingContent({
     () => partitionPickerEntries(agentList),
     [agentList],
   );
+  const resolveSdkCodingAgentId = useSdkCodingAgentId();
+  const codingAgentsUseSdk =
+    useCodingAgentMode(info !== "loading" && info.coding_agent_mode === true).data === "sdk";
 
   // "Create custom agent" dialog state and pending bundle. When the user
   // creates a custom agent via the dialog, the bundle input is stored
@@ -5275,10 +5280,13 @@ function NewChatLandingContent({
   // Unsaved custom agents launch through the host runners route, which cannot
   // refuse a host too old to start Codex in Plan mode.
   const codexPlanLaunchEnabled = isFeatureEnabled(info, "codex_plan_at_launch");
+  const codexUsesSdk =
+    codingAgentsUseSdk && !siblingSource && sdkCodingAgentIdFor(selectedAgent) !== undefined;
   const codexPlanModeSelectable =
     codexPlanLaunchEnabled &&
     !smartRoutingHarnessSelected &&
     selectedNativeHarness === "codex-native" &&
+    !codexUsesSdk &&
     effectiveAgentId !== PENDING_AGENT_ID;
   const toggleCodexPlanMode = codexPlanModeSelectable
     ? () => setCodexPlanMode((armed) => !armed)
@@ -7310,7 +7318,12 @@ function NewChatLandingContent({
       // exists" guard.
       const agent = agentList.find((a) => a.id === effectiveAgentId);
       const nativeAgent = nativeCodingAgentForAvailableAgent(agent);
-      const nativeLabels = nativeWrapperLabelsForAgent(agent);
+      const sdkCodingAgent =
+        smartRoutingHarnessSelected || siblingSource
+          ? undefined
+          : await resolveSdkCodingAgentId(agent);
+      const createAgentId = sdkCodingAgent ?? effectiveAgentId;
+      const nativeLabels = sdkCodingAgent ? null : nativeWrapperLabelsForAgent(agent);
       const agentSupportsPermissionMode = nativeAgentHasCapability(agent, "permissionMode");
       const agentSupportsApprovalMode =
         nativeAgentHasCapability(agent, "approvalMode") || isGenieAgent;
@@ -7333,6 +7346,7 @@ function NewChatLandingContent({
       const pinnedNativeRoutes =
         routingOwnsModel &&
         !smartRoutingHarnessSelected &&
+        !sdkCodingAgent &&
         SMART_ROUTING_ARMS.some((harness) => harness === nativeAgent?.harness);
 
       // Resolved default (shown when nothing is pinned): the catalog's default
@@ -7360,7 +7374,7 @@ function NewChatLandingContent({
         ...(agentSupportsApprovalMode && !isGenieAgent && bypassSandbox
           ? { [CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY]: "1" }
           : {}),
-        ...(codexPlanModeSelectable && codexPlanMode
+        ...(codexPlanModeSelectable && codexPlanMode && !sdkCodingAgent
           ? { [CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY]: "plan" }
           : {}),
       };
@@ -7387,6 +7401,7 @@ function NewChatLandingContent({
       // (the server treats it as authoritative and only warns on mismatch).
       // The value-equality guard checks the server's config, so it also sends last-start seeds.
       const agentFromProjectConfig =
+        !sdkCodingAgent &&
         createProjectId !== null &&
         agentFromConfigRef.current &&
         storedProjectConfig?.agent_id != null &&
@@ -7399,9 +7414,10 @@ function NewChatLandingContent({
       const createLabels: Record<string, string> = { ...baseLabels, ...composerContextLabels };
 
       if (siblingSource) createLabels[CLIENT_CREATE_TOKEN_LABEL] = nestedProvisional.token;
-      const skill = isNativeTerminalAgent
-        ? null
-        : matchSkillInvocation(initialPrompt, availableSkills);
+      const skill =
+        isNativeTerminalAgent && !sdkCodingAgent
+          ? null
+          : matchSkillInvocation(initialPrompt, availableSkills);
       const serverOwnsInitialInput =
         sandboxSelected && info !== "loading" && info.durable_initial_input === true;
       if (!serverOwnsInitialInput) {
@@ -7522,11 +7538,12 @@ function NewChatLandingContent({
                 // The RESOLVED native wrapper harness (e.g. "codex-native"), not the
                 // usually-null pickedHarness for a native agent — so the temp page
                 // adapter can re-derive the native model/effort/permission identity.
-                harness: smartRoutingHarnessSelected
-                  ? null
-                  : (selectedNativeHarness ?? pickedHarness ?? null),
+                harness:
+                  smartRoutingHarnessSelected || sdkCodingAgent
+                    ? null
+                    : (selectedNativeHarness ?? pickedHarness ?? null),
                 costControlModeOverride: costControlOverride ?? null,
-                boundAgentId: effectiveAgentId,
+                boundAgentId: createAgentId,
                 // Name (not just id) so the in-session temp composer can evaluate
                 // routing eligibility (isCostRoutingSession needs a bound agent).
                 boundAgentName: agent?.display_name ?? agent?.name ?? null,
@@ -7550,7 +7567,7 @@ function NewChatLandingContent({
           ...(serverOwnsInitialInput ? { initial_input: initialInput } : {}),
           // Config-seeded agent on a `project_id` create: omitted so the
           // server default-fills it from the project config.
-          ...(agentFromProjectConfig ? {} : { agent_id: effectiveAgentId }),
+          ...(agentFromProjectConfig ? {} : { agent_id: createAgentId }),
           ...(mcpServicesForLaunch.length ? { mcp_registry_services: mcpServicesForLaunch } : {}),
           ...(createProjectId !== null ? { project_id: createProjectId } : {}),
           ...(sandboxSelected
@@ -7845,14 +7862,14 @@ function NewChatLandingContent({
 
       if (siblingSource) updateNestedSessionDraft(queryClient, nestedProvisional.id, data.id);
       // `localConv` is set only when a real agent id was resolved up front.
-      if (localConv !== null && effectiveAgentId !== null) {
+      if (localConv !== null && createAgentId !== null) {
         const tempConvId = localConv.tempConvId;
         promoteSessionDraft(localConv.tempConvId, data.id);
         // Hydrate the temp id, binding server-owned input or sending on older servers.
         hydrateLocalConversation(
           localConv.tempConvId,
           data.id,
-          effectiveAgentId,
+          createAgentId,
           initialPrompt,
           files,
           localConv.pendingMsgTempId,
@@ -8869,7 +8886,9 @@ function NewChatLandingContent({
                                 ? "This server does not support starting Codex in Plan mode"
                                 : effectiveAgentId === PENDING_AGENT_ID
                                   ? "Turn Plan mode on after this custom agent's session starts"
-                                  : undefined
+                                  : codexUsesSdk
+                                    ? "Codex can't start in Plan mode through the SDK yet"
+                                    : undefined
                               : undefined
                           }
                           projects={projectList ?? []}

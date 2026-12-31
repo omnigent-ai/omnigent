@@ -3,7 +3,9 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { useServerInfo } from "./CapabilitiesContext";
 import { authenticatedFetch } from "./identity";
+import { sdkCodingAgentIdFor } from "./nativeCodingAgents";
 import { apiErrorFromResponse } from "./sessionsApi";
 
 const CODING_AGENT_MODE_PATH = "/v1/settings/coding-agent-mode";
@@ -31,12 +33,33 @@ export async function saveCodingAgentMode(mode: CodingAgentMode): Promise<Coding
   return ((await res.json()) as { mode: CodingAgentMode }).mode;
 }
 
-export function useCodingAgentMode() {
+export function useCodingAgentMode(enabled = true) {
   return useQuery({
     queryKey: CODING_AGENT_MODE_QUERY_KEY,
     queryFn: getCodingAgentMode,
     staleTime: 30_000,
+    enabled,
   });
+}
+
+/** Resolves the SDK agent that replaces a built-in row at launch, once the caller's mode is known. */
+export function useSdkCodingAgentId(): (
+  agent: Parameters<typeof sdkCodingAgentIdFor>[0],
+) => Promise<string | undefined> {
+  const client = useQueryClient();
+  const info = useServerInfo();
+  const unsupported = info !== "loading" && info.coding_agent_mode !== true;
+  useCodingAgentMode(info !== "loading" && !unsupported);
+  return async (agent) => {
+    const sdkAgentId = sdkCodingAgentIdFor(agent);
+    if (unsupported || sdkAgentId === undefined) return undefined;
+    const mode = await client
+      .ensureQueryData({ queryKey: CODING_AGENT_MODE_QUERY_KEY, queryFn: getCodingAgentMode })
+      .catch(() => {
+        throw new Error("Couldn't load your coding agent setting. Try again.");
+      });
+    return mode === "sdk" ? sdkAgentId : undefined;
+  };
 }
 
 export function useSaveCodingAgentMode() {

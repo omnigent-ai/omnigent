@@ -11,6 +11,7 @@ import { useSandboxModelOptions } from "@/hooks/useSandboxModelOptions";
 import type * as SandboxModelOptionsModule from "@/hooks/useSandboxModelOptions";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import { sdkCodingAgentIdFor } from "@/lib/nativeCodingAgents";
 import { createSession } from "@/lib/sessionsApi";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import { consumePendingInitialPrompt } from "@/store/chatStore";
@@ -187,6 +188,38 @@ describe("the session-start controls", () => {
     fireEvent.click(startButton());
     await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(created()[2]).toMatchObject({ hostId: "host_2", workspace: "/srv/site" });
+  });
+
+  it("starts the SDK agent, without terminal labels, in SDK mode, even before the mode has loaded", async () => {
+    setHosts([{ host_id: "host_1", name: "desk" }]);
+    localStorage.setItem(
+      "omnigent:recent-workspaces",
+      JSON.stringify({ host_1: ["/home/you/app"] }),
+    );
+    const agent = { ...CLAUDE_CODE, builtin: true };
+    vi.mocked(useAvailableAgents).mockReturnValue({
+      data: [agent],
+    } as unknown as ReturnType<typeof useAvailableAgents>);
+    let respond!: (response: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            respond = resolve;
+          }),
+      ),
+    );
+    renderForm({ coding_agent_mode: true });
+    fireEvent.click(startButton());
+    await Promise.resolve();
+    expect(createSession).not.toHaveBeenCalled();
+
+    respond(Response.json({ mode: "sdk" }));
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(created()[0]).toBe(sdkCodingAgentIdFor(agent));
+    expect(created()[2]?.labels).toEqual({});
+    vi.unstubAllGlobals();
   });
 
   /** Opens the agent menu's settings page for `agentId`, through its Edit control. */

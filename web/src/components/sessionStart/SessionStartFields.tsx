@@ -28,6 +28,7 @@ import { readLastAgentId } from "@/lib/agentPreferences";
 import { pickerCuration, sandboxOptionLabel, sandboxProviderOptions } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { nativeModelLabel } from "@/lib/composerModelLabel";
+import { useSdkCodingAgentId } from "@/lib/codingAgentModeApi";
 import { getCliServerUrl } from "@/lib/host";
 import {
   SANDBOX_HOST_CHOICE,
@@ -198,6 +199,7 @@ export interface SessionStartRequest {
 export function useSessionStart(scope: string) {
   const queryClient = useQueryClient();
   const info = useServerInfo();
+  const resolveSdkCodingAgentId = useSdkCodingAgentId();
 
   const { data: hosts } = useHosts();
   const onlineHosts = useMemo(() => (hosts ?? []).filter((h) => h.status === "online"), [hosts]);
@@ -400,7 +402,8 @@ export function useSessionStart(scope: string) {
     const modelOverride = pinnedValue(runConfig.modelOverride);
     const reasoningEffort = pinnedValue(runConfig.reasoningEffort);
     try {
-      const session = await createSession(agent.id, [], {
+      const sdkAgentId = await resolveSdkCodingAgentId(agent);
+      const session = await createSession(sdkAgentId ?? agent.id, [], {
         projectId: request.projectId,
         workflowId: request.workflowId,
         title: request.title,
@@ -426,7 +429,7 @@ export function useSessionStart(scope: string) {
             }
           : { hostId: hostId ?? undefined, workspace: workspacePath ?? undefined }),
         labels: {
-          ...nativeWrapperLabelsForAgent(agent),
+          ...(sdkAgentId ? {} : nativeWrapperLabelsForAgent(agent)),
           ...(runConfig.codexBypassSandbox ? { [CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY]: "1" } : {}),
         },
         terminalLaunchArgs: runConfig.terminalLaunchArgs?.length

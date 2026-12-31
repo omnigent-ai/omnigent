@@ -36,6 +36,7 @@ from omnigent.db.utils import builtin_agent_id, installed_agent_id
 from omnigent.entities import Agent
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.native.native_coding_agents import SDK_CODING_AGENT_NAMES
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_config import agent_config_object, edit_agent_bundle
 from omnigent.server.auth import AuthProvider
@@ -555,7 +556,12 @@ def create_builtin_agents_router(
         user_id = _require_user(request, auth_provider)
         if scope != "user":
             page = await asyncio.to_thread(
-                agent_store.list, limit=limit, after=after, before=before, order=order
+                agent_store.list,
+                limit=limit,
+                after=after,
+                before=before,
+                order=order,
+                exclude_ids=[builtin_agent_id(name) for name in SDK_CODING_AGENT_NAMES],
             )
             # Written at lifespan startup; absent when the app never seeded.
             suppressed: frozenset[str] = getattr(
