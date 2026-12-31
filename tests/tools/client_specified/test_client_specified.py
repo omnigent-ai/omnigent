@@ -99,19 +99,6 @@ def test_parse_minimal_tool(minimal_raw_tool: dict[str, Any]) -> None:
     assert spec.schema == minimal_raw_tool
 
 
-def test_parse_schema_stored_verbatim(minimal_raw_tool: dict[str, Any]) -> None:
-    """
-    parse_client_side_tool_spec stores the schema dict verbatim.
-
-    There is no ``omnigent`` extension key to strip — the raw dict
-    IS the schema that gets stored and later returned to the LLM.
-    """
-    spec = parse_client_side_tool_spec(minimal_raw_tool)
-
-    assert spec.schema["type"] == "function"
-    assert spec.schema["function"]["name"] == "get_weather"
-
-
 @pytest.mark.parametrize(
     "bad_tool,expected_fragment",
     [
