@@ -2202,6 +2202,8 @@ class OpenCodeNativeForwarder:
             if not isinstance(message, Mapping):
                 continue
             self._mark_history_message(message)
+            if message.get("type") == "assistant":
+                self._last_model = _model_ref(message.get("model")) or self._last_model
             message_id = _str_field(message, "id")
             if settled_prefix and message_id is not None and _history_message_settled(message):
                 self._last_seen_message_id = message_id
@@ -2265,9 +2267,6 @@ class OpenCodeNativeForwarder:
         self._record_history_usage(self._opencode_session_id, message)
         if kind != "assistant":
             return
-        model = _model_ref(message.get("model"))
-        if model is not None:
-            self._last_model = model
         content = message.get("content")
         text_ordinal = 0
         for item in content if isinstance(content, list) else []:

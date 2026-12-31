@@ -1444,10 +1444,14 @@ async def test_tui_prompt_into_another_root_mirrors_that_session(tmp_path: Path)
     _bridge_on(tmp_path, _SESSION)
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     opencode.sessions["ses_2"] = OpenCodeSession(id="ses_2")
-    opencode.messages = [{"id": "msg_earlier", "type": "user"}, {"id": "msg_u2", "type": "user"}]
+    opencode.messages = [
+        {"id": "msg_earlier", "type": "user"},
+        _assistant_message("msg_earlier_reply"),
+        {"id": "msg_u2", "type": "user"},
+    ]
     fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
     await fwd.handle_event(_event("session.execution.started"))
-    await fwd.handle_event(_step_started("msg_a1"))
+    await fwd.handle_event(_step_started("msg_a1", model={"id": "model-a", "providerID": "acme"}))
 
     await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2")
     await fwd.handle_event(_event("session.execution.started"))
@@ -1466,9 +1470,13 @@ async def test_tui_prompt_into_another_root_mirrors_that_session(tmp_path: Path)
         [{"type": "input_text", "text": "prompt msg_u2"}],
         [{"type": "output_text", "text": "reply msg_a2"}],
     ]
+    # The web still shows the left root's model, so the joined root's model is reported.
+    assert _datas(server.posts, "external_model_change") == [
+        {"model": "anthropic/claude-sonnet-4-5"}
+    ]
     # A reconnect replays the new root from its last message before the prompt.
     assert opencode.after_ids == [None]
-    assert fwd._last_seen_message_id == "msg_earlier"
+    assert fwd._last_seen_message_id == "msg_earlier_reply"
 
 
 async def test_prompt_into_a_child_session_keeps_the_root(tmp_path: Path) -> None:
