@@ -10,6 +10,7 @@ offers a session (``session_skills``) are kept the same way.
 Processes without a launch record after a runner restart wait until their next launch.
 Unknown removals are not announced, avoiding removal notices for non-Factory sessions.
 Terminal-only users receive edits on the next routed message or relaunch.
+Only the saved working-state checkpoint is launch-only; the shared memory index can update.
 An update read by a prompt that a policy or routing hook then blocks arrives with the
 next change, or at the session's next launch.
 """
@@ -22,28 +23,52 @@ from pathlib import Path
 
 import cachetools
 
+from omnigent.harness_aliases import canonicalize_harness
 from omnigent.runtime.project_instructions_notice import (
     compose_project_instructions_update,
     deliver_claude_instructions_update,
 )
 
 _latest: dict[str, str] = {}
+_latest_update: dict[str, str] = {}
+_latest_sdk: dict[str, str] = {}
 _latest_skills: dict[str, frozenset[str]] = {}
 _given: dict[str, str | None] = {}
 # Marks a session whose last delivery attempt failed, so the next turn always retries.
 _UNRESOLVED = object()
 _pending: dict[str, object] = {}
+_retired: set[str] = set()
 
 
-def remember_session_instructions(session_id: str, text: str | None) -> None:
+def remember_session_instructions(
+    session_id: str, text: str | None, update_text: str | None = None
+) -> None:
     """Save *text* from the session's latest init envelope.
 
     ``""`` clears the saved text. ``None`` means the envelope had no such field,
-    and leaves the saved text as it is.
+    and leaves the saved text as it is. Missing update text uses the full text for
+    compatibility with older servers.
     """
     if text is None:
         return
     _latest[session_id] = text
+    _latest_update[session_id] = text if update_text is None else update_text
+
+
+def remember_sdk_session_instructions(
+    session_id: str, text: str | None, *, session_instructions: str | None
+) -> None:
+    """Save the part of the init's *session_instructions* that claude-sdk adds.
+
+    It changes only with the whole text: an envelope without *session_instructions*
+    keeps it, and one with them but without *text*, as from an older server, clears it.
+    """
+    if session_instructions is None:
+        return
+    if text:
+        _latest_sdk[session_id] = text
+    else:
+        _latest_sdk.pop(session_id, None)
 
 
 def remember_session_skills(session_id: str, names: list[str] | None) -> None:
@@ -63,9 +88,12 @@ def remember_session_skills(session_id: str, names: list[str] | None) -> None:
 def forget_session_instructions(session_id: str) -> None:
     """Remove the saved text and skills of a deleted session."""
     _latest.pop(session_id, None)
+    _latest_update.pop(session_id, None)
+    _latest_sdk.pop(session_id, None)
     _latest_skills.pop(session_id, None)
     _given.pop(session_id, None)
     _pending.pop(session_id, None)
+    _retired.discard(session_id)
 
 
 def latest_session_instructions(session_id: str) -> str | None:
@@ -73,21 +101,45 @@ def latest_session_instructions(session_id: str) -> str | None:
     return _latest.get(session_id) or None
 
 
+def latest_session_update_instructions(session_id: str) -> str | None:
+    """Return the saved text used for mid-session comparison and delivery."""
+    return _latest_update.get(session_id) or None
+
+
+def claude_sdk_session_instructions(harness: str | None, session_id: str) -> tuple[str, ...]:
+    """The saved text a claude-sdk session adds to its instructions, read as its client starts.
+
+    Other harnesses get none here; native launches add the whole saved text themselves.
+    """
+    if canonicalize_harness(harness) != "claude-sdk":
+        return ()
+    text = _latest_sdk.get(session_id)
+    return (text,) if text else ()
+
+
 def latest_session_skills(session_id: str) -> frozenset[str]:
     """Return the framework skills the server last offered *session_id*, or none."""
     return _latest_skills.get(session_id, frozenset())
 
 
+def restore_publication_authority(session_id: str) -> None:
+    """Allow instruction updates after a session's Claude terminal launches successfully."""
+    _retired.discard(session_id)
+
+
 def remember_given_instructions(session_id: str, text: str | None) -> None:
     """Record launch or completed delivery text, kept until the session is deleted."""
-    _given[session_id] = text
+    _given[session_id] = text or None
     _pending.pop(session_id, None)
 
 
 def transfer_session_instructions(source_session_id: str, target_session_id: str) -> None:
     """Carry the launch record when the same Claude process changes sessions."""
+    _retired.add(source_session_id)
+    _retired.discard(target_session_id)
     if target_session_id not in _latest and source_session_id in _latest:
         _latest[target_session_id] = _latest[source_session_id]
+        _latest_update[target_session_id] = _latest_update[source_session_id]
     if source_session_id in _given:
         pending_known = source_session_id in _pending
         pending = _pending.get(source_session_id)
@@ -103,9 +155,11 @@ def session_instructions_update(session_id: str) -> str | None:
     """Return changed text only for a process this runner knows has the hidden hook."""
     if session_id not in _given:
         return None
-    current = latest_session_instructions(session_id)
+    current = latest_session_update_instructions(session_id)
+    given = _given[session_id]
+    pending = _pending.get(session_id, current)
     # A cancelled turn may have consumed an edit that has since been reverted.
-    if current == _given[session_id] and current == _pending.get(session_id, current):
+    if current == given and current == pending:
         return None
     return compose_project_instructions_update(current)
 
@@ -116,7 +170,7 @@ def remember_pending_instructions(session_id: str, text: str | None) -> None:
     Does nothing once a relaunch or another attempt has replaced the unresolved mark.
     """
     if _pending.get(session_id) is _UNRESOLVED:
-        _pending[session_id] = text
+        _pending[session_id] = text or None
 
 
 def mark_delivery_unresolved(session_id: str) -> None:
@@ -133,8 +187,10 @@ _written: cachetools.LRUCache[Path, int] = cachetools.LRUCache(maxsize=4096)
 _write_lock = threading.Lock()
 
 
-def claim_instructions_publication() -> int:
-    """Order a publication on the event loop, before its write leaves for a thread."""
+def claim_instructions_publication(session_id: str | None = None) -> int:
+    """Order a publication before its write leaves for a thread; retired sessions get zero."""
+    if session_id in _retired:
+        return 0
     return next(_publications)
 
 

@@ -548,7 +548,7 @@ def write_codex_rollout_ending_at_the_cap(home: Path, session_id: str, *, cap: i
 
 
 class LoaderShapeTest(LoaderTrimTestCase):
-    """Loader outputs for tool-only sessions and Codex native titles."""
+    """Loader outputs for tool-only sessions and native session metadata."""
 
     def assert_importable(self, session: Any) -> None:
         """What the CLI and the host would send passes the server's own validation."""
@@ -578,6 +578,23 @@ class LoaderShapeTest(LoaderTrimTestCase):
         )
         assert session.title is None
         self.assert_importable(session)
+
+    def test_claude_workspace_follows_the_last_usable_cwd_after_a_move(self) -> None:
+        moved = self.home / "other-machine" / "project"
+        records: list[dict[str, Any] | str] = [
+            *_claude_turn(0),
+            {**_claude_turn(1)[0], "cwd": f" {moved} "},
+            '{"cwd": "/incomplete"',
+            '[{"cwd": "/array"}]',
+            '{"data": {"cwd": "/nested"}}',
+            '{"cwd": 42}',
+            '{"cwd": "   "}',
+        ]
+        path = _write_claude(self.home, _CLAUDE_ID, records)
+        with path.open("ab") as handle:
+            handle.write(b'{"cwd": "/broken\xff"}\n')
+        session = load_local_session("claude", _CLAUDE_ID)
+        assert session.workspace == str(moved)
 
     def test_codex_tool_items_only(self) -> None:
         steps = [
@@ -752,6 +769,7 @@ class ClaudeBudgetTest(BudgetTestCase):
         not_summary = {
             "type": "user",
             "isCompactSummary": False,
+            "cwd": None,  # Keep the workspace lookup from reading this record.
             "message": {"role": "user", "content": "C" * 3_000},
         }
         records = [r for n in range(10) for r in _claude_turn(n)]
@@ -941,19 +959,32 @@ class ClaudeBudgetTest(BudgetTestCase):
         assert session.native_title is None
         assert max(reads) <= 4096 + 1
 
-    def test_the_workspace_skips_a_record_larger_than_the_budget(self) -> None:
-        # The first record naming a cwd is too large to read under the budget, so the
-        # workspace comes from the next one.
+    def test_workspace_follows_a_move_beyond_the_read_budget(self) -> None:
+        # The old cwd records alone fill the budget before the session moves.
         records: list[dict[str, Any] | str] = [
-            json.dumps({"type": "system", "subtype": "info", "content": "no cwd here"}),
+            *(r for n in range(10) for r in _claude_turn(n)),
+            {**_claude_turn(10)[0], "cwd": "/intermediate"},
+            r'{"c\u0077d" : "/moved"}',
+            '{"cwd": "   "}',
+        ]
+        path = _write_claude(self.home, _CLAUDE_ID, records)
+        reads = self.reads(path)
+        session = load_local_session("claude", _CLAUDE_ID)
+        assert session.later_history_omitted is True
+        assert max(reads) <= 4096 + 1
+        assert session.workspace == "/moved"
+
+    def test_the_workspace_skips_a_record_larger_than_the_budget(self) -> None:
+        # The newest cwd is on a line too large to read under the budget.
+        records: list[dict[str, Any] | str] = [
+            *(r for n in range(10) for r in _claude_turn(n)),
+            _summary("summary"),
+            *(r for n in range(10, 12) for r in _claude_turn(n)),
             {
                 "type": "user",
                 "cwd": "/giant",
                 "message": {"role": "user", "content": "G" * 20_000},
             },
-            *(r for n in range(10) for r in _claude_turn(n)),
-            _summary("summary"),
-            *(r for n in range(10, 12) for r in _claude_turn(n)),
         ]
         path = _write_claude(self.home, _CLAUDE_ID, records)
         reads = self.reads(path)

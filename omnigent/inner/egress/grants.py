@@ -7,12 +7,13 @@ import math
 import time
 from collections.abc import Callable, Collection
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Lock
 
 from .rules import is_dns_safe_host
 
 _MAX_DESTINATIONS = 256
+_MAX_APPROVALS_PER_DESTINATION = 32
 
 
 def _destination(host: str, port: int) -> tuple[str, int]:
@@ -50,12 +51,17 @@ def _seconds(value: float, label: str) -> float:
 
 @dataclass(frozen=True)
 class GrantSnapshot:
-    """Immutable observation; use the bound ``allows`` method for live decisions."""
+    """Immutable observation; use ``allows`` for live decisions.
+
+    expires_at is the last active approval's deadline. access_epoch changes when
+    uninterrupted access ends, so renewing or overlapping approvals preserve it.
+    """
 
     generation: object
     version: int
     expires_at: float | None
     closed: bool
+    access_epoch: int = 0
 
     @property
     def allowed_at_inspection(self) -> bool:
@@ -63,10 +69,42 @@ class GrantSnapshot:
         return not self.closed and self.expires_at is not None
 
 
+@dataclass(frozen=True)
+class GrantEnforcementStatus:
+    """Local enforcement evidence; admission removal alone is not traffic closure."""
+
+    enforcing: bool
+    optional: bool
+    baseline: bool
+    traffic_stopped: bool
+
+
+@dataclass(frozen=True)
+class _GrantMutation:
+    destination: tuple[str, int]
+    generation: object
+    expected_version: int
+    expires_at: float | None
+    approval_id: str
+
+
+class _GrantNotificationError(RuntimeError):
+    """An exact mutation applied, but its enforcement notification raised."""
+
+    def __init__(self, mutation: _GrantMutation) -> None:
+        super().__init__("grant applied but enforcement notification failed")
+        self.mutation = mutation
+
+
 @dataclass
 class _GrantState:
     version: int = 0
-    expires_at: float | None = None
+    approvals: dict[str, float] = field(default_factory=dict)
+    access_epoch: int = 0
+
+    @property
+    def expires_at(self) -> float | None:
+        return max(self.approvals.values(), default=None)
 
 
 class SandboxNetworkGrants:
@@ -89,6 +127,12 @@ class SandboxNetworkGrants:
     re-enter this instance: it is called while the lock is held. Clock failure or
     regression permanently closes the instance. No state is shared, persisted,
     activated or recovered across sandbox lifetimes.
+
+    Independent approval IDs share the destination's version. Revoking one ID
+    leaves other approvals intact. There are at most 32 approvals per destination;
+    IDs are bounded ASCII strings. The default ID preserves single-lease callers.
+    A proxy may claim this state once and receive update notifications. Reads,
+    including ``allows``, remain bounded, in memory, and free of callbacks or I/O.
     """
 
     def __init__(
@@ -118,6 +162,9 @@ class SandboxNetworkGrants:
         self._last_now: float | None = None
         self._closed = False
         self._lock = Lock()
+        self._claimed = False
+        self._control_claimed = False
+        self._on_change: Callable[[], None] | None = None
 
     def allows(self, host: str, port: int) -> bool:
         """Check one exact destination, denying malformed or untrusted inputs."""
@@ -126,11 +173,31 @@ class SandboxNetworkGrants:
         except ValueError:
             return False
         with self._lock:
-            if destination not in self._states:
-                return False
-            now = self._now()
-            state = self._expire(destination, now)
-            return now is not None and state.expires_at is not None
+            return self._allows_locked(destination)
+
+    def allows_without_waiting(self, host: str, port: int) -> bool:
+        """Fail closed on contention for callbacks holding an enforcement lock.
+
+        One destination has at most 32 approvals. The trusted clock must remain
+        nonblocking and must not acquire any enforcement lock.
+        """
+        try:
+            destination = _destination(host, port)
+        except ValueError:
+            return False
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            return self._allows_locked(destination)
+        finally:
+            self._lock.release()
+
+    def _allows_locked(self, destination: tuple[str, int]) -> bool:
+        if destination not in self._states:
+            return False
+        now = self._now()
+        state = self._expire(destination, now)
+        return now is not None and state.expires_at is not None
 
     def inspect(self, host: str, port: int) -> GrantSnapshot:
         """Observe a trusted destination, including its token for the next update."""
@@ -138,12 +205,7 @@ class SandboxNetworkGrants:
         with self._lock:
             self._require_trusted(destination)
             state = self._expire(destination, self._now())
-            return GrantSnapshot(
-                self._generation,
-                state.version,
-                None if self._closed else state.expires_at,
-                self._closed,
-            )
+            return self._snapshot(state)
 
     def grant(
         self,
@@ -153,6 +215,7 @@ class SandboxNetworkGrants:
         generation: object,
         expected_version: int,
         expires_at: float,
+        approval_id: str = "default",
     ) -> bool:
         """Grant until an absolute deadline on the injected monotonic clock.
 
@@ -168,6 +231,7 @@ class SandboxNetworkGrants:
             generation=generation,
             expected_version=expected_version,
             expires_at=_seconds(expires_at, "expires_at"),
+            approval_id=approval_id,
         )
 
     def revoke(
@@ -177,20 +241,71 @@ class SandboxNetworkGrants:
         *,
         generation: object,
         expected_version: int,
+        approval_id: str = "default",
     ) -> bool:
-        """Revoke at the observed version, invalidating pending older commands.
+        """Revoke one approval at the observed version, invalidating older commands.
 
         False means the command was not applied. If a concurrent update won,
         inspect its version and make a fresh revocation decision before retrying.
         """
         return self._update(
-            host, port, generation=generation, expected_version=expected_version, expires_at=None
+            host,
+            port,
+            generation=generation,
+            expected_version=expected_version,
+            expires_at=None,
+            approval_id=approval_id,
         )
 
     def close(self) -> None:
         """Permanently deny every destination; repeated closes are harmless."""
         with self._lock:
             self._closed = True
+            notify, self._on_change = self._on_change, None
+        if notify is not None:
+            notify()
+
+    def _claim(self, on_change: Callable[[], None]) -> None:
+        """Bind trusted lifecycle notifications to exactly one proxy lifetime."""
+        with self._lock:
+            if self._claimed or self._closed:
+                raise ValueError("grant state is already bound or closed")
+            self._claimed = True
+            self._on_change = on_change
+
+    def _claim_control(self) -> None:
+        """Bind the generation to one trusted launch controller, without transfer."""
+        with self._lock:
+            if self._control_claimed or self._closed:
+                raise ValueError("grant generation is already controlled or closed")
+            self._control_claimed = True
+
+    def _observe(self) -> tuple[float | None, dict[tuple[str, int], GrantSnapshot]]:
+        """Take one bounded, consistent observation for the owning proxy timer."""
+        with self._lock:
+            now = self._now()
+            return now, {
+                destination: self._snapshot(self._expire(destination, now))
+                for destination in self._states
+            }
+
+    def _notify_change(self) -> bool:
+        """Resend current-state notification without mutating or asserting closure."""
+        with self._lock:
+            notify = self._on_change
+        if notify is None:
+            return False
+        notify()
+        return True
+
+    def _snapshot(self, state: _GrantState) -> GrantSnapshot:
+        return GrantSnapshot(
+            self._generation,
+            state.version,
+            None if self._closed else state.expires_at,
+            self._closed,
+            state.access_epoch,
+        )
 
     def _update(
         self,
@@ -200,28 +315,59 @@ class SandboxNetworkGrants:
         generation: object,
         expected_version: int,
         expires_at: float | None,
+        approval_id: str,
     ) -> bool:
         destination = _destination(host, port)
         if type(expected_version) is not int or expected_version < 0:
             raise ValueError("expected_version must be a nonnegative integer")
-        with self._lock:
-            self._require_trusted(destination)
-            now = self._now()
-            state = self._expire(destination, now)
-            if (
-                now is None
-                or generation is not self._generation
-                or expected_version != state.version
-            ):
-                return False
-            if expires_at is not None:
-                if expires_at <= now:
+        if (
+            not isinstance(approval_id, str)
+            or not 1 <= len(approval_id) <= 64
+            or not approval_id.isascii()
+            or any(not (char.isalnum() or char in "_.-") for char in approval_id)
+        ):
+            raise ValueError("approval_id must contain 1 to 64 ASCII letters, digits, _, . or -")
+        mutation = None
+        try:
+            with self._lock:
+                self._require_trusted(destination)
+                now = self._now()
+                state = self._expire(destination, now)
+                if (
+                    now is None
+                    or generation is not self._generation
+                    or expected_version != state.version
+                ):
                     return False
-                if expires_at - now > self._max_duration:
-                    raise ValueError("expires_at exceeds max_duration")
-            state.version += 1
-            state.expires_at = expires_at
-            return True
+                if expires_at is not None:
+                    if expires_at <= now:
+                        return False
+                    if expires_at - now > self._max_duration:
+                        raise ValueError("expires_at exceeds max_duration")
+                    if (
+                        approval_id not in state.approvals
+                        and len(state.approvals) >= _MAX_APPROVALS_PER_DESTINATION
+                    ):
+                        raise ValueError("at most 32 approvals per destination")
+                    state.approvals[approval_id] = expires_at
+                else:
+                    was_allowed = bool(state.approvals)
+                    state.approvals.pop(approval_id, None)
+                    if was_allowed and not state.approvals:
+                        state.access_epoch += 1
+                state.version += 1
+                mutation = _GrantMutation(
+                    destination, generation, expected_version, expires_at, approval_id
+                )
+                return True
+        finally:
+            # Trusted updates wake the bound loop only after releasing the state lock.
+            try:
+                self._notify_change()
+            except Exception as error:
+                if mutation is not None:
+                    raise _GrantNotificationError(mutation) from error
+                raise
 
     def _require_trusted(self, destination: tuple[str, int]) -> None:
         if destination not in self._states:
@@ -241,7 +387,12 @@ class SandboxNetworkGrants:
 
     def _expire(self, destination: tuple[str, int], now: float | None) -> _GrantState:
         state = self._states[destination]
-        if now is not None and state.expires_at is not None and now >= state.expires_at:
-            state.version += 1
-            state.expires_at = None
+        if now is not None:
+            expired = [key for key, deadline in state.approvals.items() if now >= deadline]
+            if expired:
+                for key in expired:
+                    del state.approvals[key]
+                state.version += 1
+                if not state.approvals:
+                    state.access_epoch += 1
         return state

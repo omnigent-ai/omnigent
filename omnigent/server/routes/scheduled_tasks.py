@@ -45,22 +45,31 @@ from omnigent.automation_permissions import (
 from omnigent.db.account_authority import account_generation, current_account_user
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import (
+    AGENT_REPORTED_REASON_MAX_CHARS,
     DEFAULT_SCHEDULED_TASK_RETRIES,
     MAX_SCHEDULED_TASK_POLICIES,
     MAX_SCHEDULED_TASK_RETRIES,
     SCHEDULED_TASK_POLICY_NAME_MAX_CHARS,
     ScheduledTaskOverlapMode,
     ScheduledTaskPolicy,
+    encode_agent_reported_outcome,
 )
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.managed_tasks import manager_ownership_policy, request_managed_tasks
-from omnigent.factory.slack_manager_edits import manager_mutation_guard
+from omnigent.factory.managed_tasks import (
+    manager_mutation_guard,
+    manager_ownership_policy,
+    request_managed_tasks,
+)
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime import pending_elicitations
+from omnigent.runtime.telemetry import telemetry_guarded
 from omnigent.server.agent_session_scope import (
     AUTOMATION_SOURCE_LABEL_KEYS,
+    SESSION_SCOPE_LABEL_KEYS,
+    AgentSource,
     agent_scope_enabled,
     require_automation_scope,
     require_session_scope,
@@ -74,7 +83,10 @@ from omnigent.server.proactive_agent import (
     is_proactive_task,
     reject_proactive_agent_id,
 )
-from omnigent.server.routes._agent_origin import require_agent_origin
+from omnigent.server.project_session_cleanup import (
+    project_fence_options,
+)
+from omnigent.server.routes._agent_origin import require_agent_origin, resolve_agent_origin
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
 from omnigent.server.routes._host_launch import resolve_host_owner
 from omnigent.server.routes._session_create_validation import (
@@ -185,16 +197,19 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    SCHEDULED_TASK_OUTCOME_LABEL_KEY,
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     LoopSessionSupersededError,
 )
 from omnigent.stores.permission_store import MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE
 from omnigent.stores.policy_store import PolicyStore
-from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store import ProjectStore, factory_config_enabled
 from omnigent.stores.scheduled_task_store import (
     MAX_TRIGGER_CONFIG_CHARS,
     AutomationFailure,
+    LatestRunSummary,
     ScheduledTaskFirstRunMismatchError,
     ScheduledTaskStore,
     encode_mcp_services,
@@ -204,11 +219,28 @@ from omnigent.tools.browser_agent_tools import (
     BROWSER_AGENT_TOOLS_CREATION_LABEL_KEYS,
     browser_agent_tools_creation_labels,
 )
-from omnigent.tools.builtins.timer import DURABLE_TIMER_MIN_SECONDS, validate_timer_set_args
+from omnigent.tools.builtins.timer import (
+    resolve_durable_timer_min_seconds,
+    validate_timer_set_args,
+)
 from omnigent.util.session_lifecycle import is_session_closed
 from omnigent.util.uuid import normalize_uuid
 
 _logger = logging.getLogger(__name__)
+
+_AGENT_READ_PROJECT_LIMIT = 100
+_AGENT_READ_LOOKUP_TIMEOUT_SECONDS = 2.0
+
+
+@telemetry_guarded
+def _count_agent_read_fallback(outcome: str) -> None:
+    from opentelemetry import metrics
+
+    metrics.get_meter("omnigent.server").create_counter(
+        "omnigent.scheduled_tasks.agent_read_fallbacks",
+        description="Scheduled task reads without a verified source, by scope outcome.",
+    ).add(1, {"outcome": outcome})
+
 
 # Execution targets a task may run on. ``connected_host`` pins/resolves the
 # owner's own machine; ``managed_sandbox`` provisions a FRESH server-managed
@@ -259,6 +291,22 @@ _SESSION_SANDBOX_REMINDER_MSG = (
     "for that session: an automation can't continue a session in a sandbox it didn't "
     "start. Create an automation instead."
 )
+
+
+class ScheduledRunOutcomeRequest(BaseModel):
+    """A scheduled run's agent reporting the run as blocked or failed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: Literal["blocked", "failed"]
+    reason: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=AGENT_REPORTED_REASON_MAX_CHARS,
+            pattern=r"^[^\r\n]*\S[^\r\n]*$",
+        ),
+    ]
 
 
 class AutomationFailurePage(BaseModel):
@@ -666,7 +714,7 @@ def _to_response(
     *,
     shareable: bool,
     hide_trigger_rrule: bool,
-    last_run_status: str | None = None,
+    last_run: LatestRunSummary | None = None,
     next_run_at: str | None = None,
     viewer_role: ScheduledTaskViewerRole = "owner",
     owner_display_name: str | None = None,
@@ -678,10 +726,10 @@ def _to_response(
         :func:`scheduled_task_shareable`.
     :param hide_trigger_rrule: Send a trigger automation's ``rrule`` as ``None``, from
         :func:`_hides_trigger_rrule`.
-    :param last_run_status: The status of the task's most recent run
-        (``succeeded`` / ``failed`` / ``skipped`` / ``running`` / ``scheduled``),
-        or ``None`` when the task has never run. Surfaced so the Tasks list can
-        render a completion badge without an extra per-row ``/runs`` fetch.
+    :param last_run: The task's most recent run, or ``None`` when it has never run. Its
+        status (``succeeded`` / ``failed`` / ``skipped`` / ``running`` / ``scheduled``)
+        and error code are surfaced so the Tasks list can render a completion badge
+        without an extra per-row ``/runs`` fetch.
     :param next_run_at: ISO-8601 timestamp of the task's next scheduled fire as
         computed by the live scheduler (the server's authoritative anchor), or
         ``None`` when the task is paused / not armed. Deliberately server-sourced
@@ -735,7 +783,8 @@ def _to_response(
         "project_id": task.project_id,
         "state": task.state,
         "last_run_at": task.last_run_at,
-        "last_run_status": last_run_status,
+        "last_run_status": last_run.status if last_run is not None else None,
+        "last_run_error_code": last_run.error_code if last_run is not None else None,
         "last_run_conversation_id": task.last_run_conversation_id,
         "next_run_at": next_run_at,
         "updated_at": task.updated_at,
@@ -1141,6 +1190,108 @@ def create_scheduled_tasks_router(
         ``RESERVED_USER_LOCAL`` so single-user rows are always owned."""
         user_id = require_user(request, auth_provider)
         return user_id if user_id is not None else RESERVED_USER_LOCAL
+
+    def _agent_read_source(request: Request, owner: str) -> AgentSource:
+        """Resolve only verified named origins and retain their resolved ancestry."""
+        cache: dict[str, Conversation | None] = {}
+        request.state.agent_task_read_cache = cache
+        request.state.agent_task_read_sessions = frozenset()
+        request.state.agent_task_read_verified = False
+        if ORCHESTRATION_SOURCE_HEADER not in request.headers:
+            return AgentSource((), unresolved=True)
+        origin = resolve_agent_origin(
+            request,
+            owner=owner,
+            auth_provider=auth_provider,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            extra_label_keys=SESSION_SCOPE_LABEL_KEYS,
+            conversation_cache=cache,
+        )
+        if origin.source is None:
+            return AgentSource((), unresolved=True)
+        request.state.agent_task_read_verified = True
+        cache[origin.source.id] = origin.source
+        resolved, project_id = request.app.state.agent_session_scope.filed_project(
+            origin.source.id, loaded=origin.source, cache=cache
+        )
+        if not resolved:
+            return AgentSource((), unresolved=True)
+        request.state.agent_task_read_sessions = frozenset({origin.source.id, *cache})
+        return AgentSource(((origin.source.id, project_id),))
+
+    async def _agent_read_scope(request: Request, owner: str) -> AgentSource | None:
+        if hasattr(request.state, "agent_task_read_scope"):
+            return request.state.agent_task_read_scope
+        source = await asyncio.to_thread(_agent_read_source, request, owner)
+        if not request.state.agent_task_read_verified:
+            # Temporary compatibility fallback until runner tokens carry a signed agent mark.
+            outcome = "unknown"
+            try:
+                factory = getattr(request.app.state, "factory", None)
+                if getattr(factory, "factory_team", None) is not None:
+                    # A project-to-team hook cannot rule out a shared caller by owner ID.
+                    outcome = "team_scope_unknown"
+                elif project_store is not None:
+                    projects, has_more = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            project_store.list_page,
+                            user_id=_project_owner(owner),
+                            limit=_AGENT_READ_PROJECT_LIMIT,
+                        ),
+                        timeout=_AGENT_READ_LOOKUP_TIMEOUT_SECONDS,
+                    )
+                    if has_more is False and not any(
+                        factory_config_enabled(p.config) for p in projects
+                    ):
+                        source = None
+                        outcome = "owner_view"
+                    else:
+                        outcome = "factory_or_incomplete"
+            except Exception as exc:  # noqa: BLE001 -- Fail closed without logging database parameters.
+                outcome = "lookup_error"
+                _logger.info(
+                    "Scheduled task source fallback: %s (%s)", outcome, type(exc).__name__
+                )
+            else:
+                _logger.info("Scheduled task source fallback: %s", outcome)
+            _count_agent_read_fallback(outcome)
+        request.state.agent_task_read_scope = source
+        return source
+
+    def _agent_visible_tasks(
+        request: Request, source: AgentSource, tasks: list[ScheduledTask]
+    ) -> list[ScheduledTask]:
+        if source.unresolved or not source.sessions:
+            return []
+        projects = {project for _, project in source.sessions if project is not None}
+        if not projects:
+            return tasks
+        own_sessions = request.state.agent_task_read_sessions
+        visible = {
+            task.id
+            for task in tasks
+            if task.project_id in projects or task.session_id in own_sessions
+        }
+        scope = request.app.state.agent_session_scope
+        candidates = [task for task in tasks if task.id not in visible]
+        if candidates and scope.ordinary_scope(request, source):
+            filings = scope.filed_projects(
+                {task.session_id for task in candidates if task.session_id is not None},
+                cache=request.state.agent_task_read_cache,
+            )
+            destinations = {task.project_id for task in candidates if task.project_id is not None}
+            destinations.update(
+                project for resolved, project in filings.values() if resolved and project
+            )
+            scope._ordinary_projects(request, destinations)
+            visible.update(
+                task.id
+                for task in candidates
+                if (filing := filings.get(task.session_id, (task.session_id is None, None)))[0]
+                and scope.ordinary_scope(request, source, task.project_id, filing[1])
+            )
+        return [task for task in tasks if task.id in visible]
 
     def _scheduler(request: Request) -> Any | None:
         """The live scheduler off app state, or ``None`` if not running."""
@@ -1828,6 +1979,7 @@ def create_scheduled_tasks_router(
         owner: str,
         project_id: str | None,
         browser_labels: dict[str, str],
+        request: Request | None = None,
     ) -> Conversation:
         """Copy *source*, through its last finished reply, for the task's runs to start from."""
         # Its threads can commit after the request is cancelled; the copy is deleted once they do.
@@ -1840,6 +1992,7 @@ def create_scheduled_tasks_router(
                 owner=owner,
                 project_id=project_id,
                 browser_labels=browser_labels,
+                request=request,
             )
         )
         try:
@@ -1866,6 +2019,7 @@ def create_scheduled_tasks_router(
         owner: str,
         project_id: str | None,
         browser_labels: dict[str, str],
+        request: Request | None = None,
     ) -> Conversation:
         """Copy *source* and grant its owner the copy, deleting the copy if either fails."""
         from omnigent.server.scheduled.source_session import (
@@ -1905,6 +2059,10 @@ def create_scheduled_tasks_router(
                 agent_id=source.agent_id,
                 created_by=owner,
                 project_id=project_id,
+                **project_fence_options(
+                    getattr(request.app.state, "factory", None) if request is not None else None,
+                    owner,
+                ),
                 carry_history_into_native=carry,
                 # The copy, and so every run copied from it, takes its browser
                 # tools from the creating request, not from the source.
@@ -2480,6 +2638,7 @@ def create_scheduled_tasks_router(
                                     else {}
                                 ),
                             },
+                            request=request,
                         )
                     task, cancellation = await _save_allocated_task(
                         scheduled_task_id=task_id,
@@ -2631,8 +2790,15 @@ def create_scheduled_tasks_router(
         reminders-only view; a selective view needs an indexed, paginated query first.
 
         With *limit* or *after*, returns one page (default 50) and its ``next_cursor``;
-        a page can be short, or empty while ``next_cursor`` is set. Without either it
-        returns every task, read in bounded batches, and ``next_cursor`` is ``null``.
+        a page can be short, or empty while ``next_cursor`` is set. Without either,
+        a scoped agent request reads at most 500 raw tasks and may return a partial
+        list when ``next_cursor`` is set; pass it as *after* to continue. Other
+        callers receive every task, read in bounded batches, with ``next_cursor`` null.
+        Under agent scope, filed callers see matching projects, their verified
+        session chain, and ordinary-project targets allowed by session scope.
+        Unfiled callers retain the owner's view. Unverified callers retain it only
+        when a bounded lookup rules out Factory and shared team callers. The raw-page
+        cursor also advances past tasks hidden by project scope.
 
         Lazy-on-read stale backstop: before returning, force-fail any of this
         owner's runs still ``running`` past the 6h max age (``incomplete``), so
@@ -2646,6 +2812,11 @@ def create_scheduled_tasks_router(
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         cursor = _timestamp_cursor(after, "Invalid scheduled tasks cursor")
+        source = None
+        if agent_scope_enabled(request):
+            source = await _agent_read_scope(request, owner)
+            if source is not None and source.unresolved:
+                return JSONResponse({"scheduled_tasks": [], "next_cursor": None})
         paged = limit is not None or after is not None
         page_size = (
             (limit or _TASK_LIST_DEFAULT_PAGE_SIZE) if paged else _TASK_LIST_READ_BATCH_SIZE
@@ -2659,19 +2830,21 @@ def create_scheduled_tasks_router(
                 limit=page_size,
                 kinds=None if kind == "all" else ("automation",),
             )
+            if source is not None:
+                page = await asyncio.to_thread(_agent_visible_tasks, request, source, page)
             tasks.extend(
                 t
                 for t in page
                 if t.agent_id not in PROACTIVE_AGENT_IDS and owns_scheduled_task(t, owner_id)
             )
-            if paged or cursor is None:
+            if paged or source is not None or cursor is None:
                 break
         task_ids = [t.id for t in tasks]
-        running = await asyncio.to_thread(store.list_running_runs_for_tasks, task_ids)
+        stale = await asyncio.to_thread(store.list_stale_running_runs_for_tasks, task_ids)
         # Force-fail stale orphans FIRST so the completion badge below reports a
         # dead run as ``failed`` rather than a stuck ``running``.
-        await asyncio.to_thread(force_fail_stale_runs, store, running)
-        latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, task_ids)
+        await asyncio.to_thread(force_fail_stale_runs, store, stale)
+        latest_runs = await asyncio.to_thread(store.list_latest_runs_for_tasks, task_ids)
         hide_trigger_rrule = _hides_trigger_rrule(request)
         ownership = await asyncio.to_thread(request_managed_tasks, request, tasks)
         return await _encoded_task_list(
@@ -2682,7 +2855,7 @@ def create_scheduled_tasks_router(
                         managed_by=ownership.get(t.id),
                         shareable=scheduled_task_shareable(permission_store, t.id),
                         hide_trigger_rrule=hide_trigger_rrule,
-                        last_run_status=latest_status.get(t.id),
+                        last_run=latest_runs.get(t.id),
                         next_run_at=_next_run_at(t, request),
                     )
                     for t in tasks
@@ -2698,8 +2871,17 @@ def create_scheduled_tasks_router(
         # Room for a timestamp and a task ID in any form the store allocates.
         after: str | None = Query(default=None, max_length=256),
     ) -> AutomationFailurePage:
-        """Latest sessionless failures; a session-linked failure shows on its session instead."""
+        """Latest sessionless failures for callers without a project restriction."""
         owner = _owner(request)
+        if agent_scope_enabled(request):
+            source = await _agent_read_scope(request, owner)
+            if source is not None and (
+                source.unresolved or any(project is not None for _, project in source.sessions)
+            ):
+                raise OmnigentError(
+                    "Automation Inbox requires a verified unfiled source session",
+                    code=ErrorCode.FORBIDDEN,
+                )
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         cursor = _timestamp_cursor(after, "Invalid automation Inbox cursor")
         # One query per listed automation: keep it off the event loop.
@@ -2818,7 +3000,7 @@ def create_scheduled_tasks_router(
         ]
         ids = [task.id for task in tasks]
         # Reads one run per automation; a stale running run fails when its history is read.
-        latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, ids)
+        latest_runs = await asyncio.to_thread(store.list_latest_runs_for_tasks, ids)
         names = await _owner_display_names(tasks)
         hide_trigger_rrule = _hides_trigger_rrule(request)
         ownership = await asyncio.to_thread(request_managed_tasks, request, tasks)
@@ -2830,7 +3012,7 @@ def create_scheduled_tasks_router(
                         managed_by=ownership.get(task.id),
                         shareable=scheduled_task_shareable(permission_store, task.id),
                         hide_trigger_rrule=hide_trigger_rrule,
-                        last_run_status=latest_status.get(task.id),
+                        last_run=latest_runs.get(task.id),
                         next_run_at=_next_run_at(task, request),
                         viewer_role="viewer",
                         owner_display_name=names.get(task.user_id or "", task.user_id),
@@ -2849,12 +3031,20 @@ def create_scheduled_tasks_router(
         """Fetch a scheduled task the caller owns or that is shared with them.
 
         Anyone else gets 404. ``viewer_role`` says which, and a recipient also gets the
-        owner's ``owner_display_name``.
+        owner's ``owner_display_name``. Agent scope permits matching projects,
+        verified own-session targets and ordinary-project scope. Unfiled callers
+        retain the owner's view; unverified callers require a bounded Factory check.
         """
         task, role = await _require_readable(request, scheduled_task_id)
-        running = await asyncio.to_thread(store.list_running_runs_for_tasks, [task.id])
-        await asyncio.to_thread(force_fail_stale_runs, store, running)
-        latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, [task.id])
+        if agent_scope_enabled(request):
+            source = await _agent_read_scope(request, _owner(request))
+            if source is not None and not await asyncio.to_thread(
+                _agent_visible_tasks, request, source, [task]
+            ):
+                raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
+        stale = await asyncio.to_thread(store.list_stale_running_runs_for_tasks, [task.id])
+        await asyncio.to_thread(force_fail_stale_runs, store, stale)
+        latest_runs = await asyncio.to_thread(store.list_latest_runs_for_tasks, [task.id])
         owner_name = None
         if role == "viewer":
             owner_name = (await _owner_display_names([task])).get(task.user_id or "", task.user_id)
@@ -2862,7 +3052,7 @@ def create_scheduled_tasks_router(
             task,
             shareable=scheduled_task_shareable(permission_store, task.id),
             hide_trigger_rrule=_hides_trigger_rrule(request),
-            last_run_status=latest_status.get(task.id),
+            last_run=latest_runs.get(task.id),
             next_run_at=_next_run_at(task, request),
             viewer_role=role,
             owner_display_name=owner_name,
@@ -3842,14 +4032,12 @@ def create_scheduled_tasks_router(
                 )
             if cancellation is not None:
                 raise cancellation
-            latest_status = await asyncio.to_thread(
-                store.list_latest_run_status_for_tasks, [updated.id]
-            )
+            latest_runs = await asyncio.to_thread(store.list_latest_runs_for_tasks, [updated.id])
             return _to_response(
                 updated,
                 shareable=scheduled_task_shareable(permission_store, updated.id),
                 hide_trigger_rrule=_hides_trigger_rrule(request),
-                last_run_status=latest_status.get(updated.id),
+                last_run=latest_runs.get(updated.id),
                 next_run_at=_next_run_at(updated, request),
             )
         finally:
@@ -4221,9 +4409,10 @@ def create_scheduled_tasks_router(
                 f"a loop repeats at most every {LOOP_MAX_INTERVAL_SECONDS} seconds (7 days)",
                 code=ErrorCode.INVALID_INPUT,
             )
-        if seconds < DURABLE_TIMER_MIN_SECONDS:
+        durable_min_seconds = resolve_durable_timer_min_seconds()
+        if seconds < durable_min_seconds:
             raise OmnigentError(
-                f"The server saves timers of at least {DURABLE_TIMER_MIN_SECONDS} seconds; "
+                f"The server saves timers of at least {durable_min_seconds:g} seconds; "
                 "the runner keeps shorter ones",
                 code=ErrorCode.INVALID_INPUT,
             )
@@ -4482,6 +4671,49 @@ def create_scheduled_tasks_router(
                     exc_info=True,
                 )
         return {"timer_id": task.id, "status": "cancelled"}
+
+    def _continues_session(run: ScheduledTaskRun, conv: Conversation) -> bool:
+        """Whether *run* sent its prompt into a session an earlier run created."""
+        if conv.labels.get(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY) == run.id:
+            return False
+        task = store.get(run.scheduled_task_id)
+        return task is not None and task.continues_session
+
+    # Called by the runner's sys_scheduled_run_report tool.
+    @timers.post("/sessions/{session_id}/scheduled-run-outcome", include_in_schema=False)
+    async def report_scheduled_run_outcome(
+        request: Request, session_id: str, body: ScheduledRunOutcomeRequest
+    ) -> dict[str, Any]:
+        """Record the outcome the session's running scheduled run reports.
+
+        The run's end then saves it as failed with this reason, so it shows in the Inbox.
+        Reports aren't supported for a run that continues a session: that run ends
+        when its prompt is delivered, before its agent can report.
+
+        :returns: ``{"recorded": true, "run_id": ...}``, or ``{"recorded": false,
+            "reason": ...}`` with ``"continued_session_not_supported"`` for such a
+            run, else ``"no_running_run"`` outside a scheduled run.
+        """
+        label_keys = (SCHEDULED_TASK_RUN_LABEL_KEY, SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY)
+        _, conv = await _timer_session(request, session_id, label_keys=label_keys)
+        unsupported = {"recorded": False, "reason": "continued_session_not_supported"}
+        run = await asyncio.to_thread(store.get_running_run_by_conversation, conv.id)
+        if run is None:
+            # The run the session last served may have ended at its prompt's delivery.
+            last_run_id = conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
+            last_run = await asyncio.to_thread(store.get_run, last_run_id) if last_run_id else None
+            if last_run is not None and await asyncio.to_thread(
+                _continues_session, last_run, conv
+            ):
+                return unsupported
+            return {"recorded": False, "reason": "no_running_run"}
+        if await asyncio.to_thread(_continues_session, run, conv):
+            return unsupported
+        value = encode_agent_reported_outcome(run.id, body.outcome, body.reason.strip())
+        await asyncio.to_thread(
+            conversation_store.set_labels, conv.id, {SCHEDULED_TASK_OUTCOME_LABEL_KEY: value}
+        )
+        return {"recorded": True, "run_id": run.id}
 
     combined = APIRouter()
     combined.include_router(router)
