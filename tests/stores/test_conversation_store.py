@@ -15597,3 +15597,316 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+def test_clear_runner_liveness_d1_guarded_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Count binds on the wire, including the assignment and the cutoff."""
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine, select
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlConversationMetadata as Metadata
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.stores.conversation_store import sqlalchemy_store
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+        contextlib.ExitStack() as cleanup,
+    ):
+
+        def raw(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            sql = body["sql"]
+            if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+                return httpx.Response(200, json=_d1_response([], []))
+            cursor = backing.execute(sql, body.get("params") or [])
+            columns = [col[0] for col in cursor.description or ()]
+            return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+        endpoint = router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        uri = "cloudflare_d1://acct:token@db"
+        engine = create_engine(uri)
+        cleanup.callback(engine.dispose)
+        assert isinstance(engine.dialect, CloudflareD1Dialect)
+        monkeypatch.setattr(sqlalchemy_store, "get_or_create_engine", lambda *_a, **_kw: engine)
+        store = SqlAlchemyConversationStore(uri)
+        Metadata.__table__.create(engine)
+        cutoff = 1_000_000
+        stamps = {f"{index:032x}": cutoff + index % 2 for index in range(105)}
+
+        def run(ws: int, features: set[Feature]) -> dict[str, int | None]:
+            with workspace_scope(ws), engine.begin() as conn:
+                conn.execute(
+                    Metadata.__table__.insert(),
+                    [
+                        {"id": key, "runner_id": "runner", "runner_last_seen": stamp}
+                        for key, stamp in stamps.items()
+                    ],
+                )
+            with workspace_scope(ws), serving_features(features):
+                store.clear_runner_liveness("runner", not_after=cutoff)
+            with engine.connect() as conn:
+                query = select(Metadata.id, Metadata.runner_last_seen).where(
+                    Metadata.workspace_id == ws
+                )
+                return dict(conn.execute(query).all())
+
+        off = run(17, set())
+        start = len(endpoint.calls)
+        on = run(18, {Feature.BOUNDED_STORE_READS_P1})
+        assert off == {key: None if stamp == cutoff else stamp for key, stamp in stamps.items()}
+        assert on == off
+        requests = [json.loads(call.request.content) for call in endpoint.calls]
+        chunks = []
+        for body in requests[start:]:
+            if not body["sql"].lstrip().startswith("UPDATE"):
+                continue
+            match = re.search(r"\.id IN \(([^)]+)\)", body["sql"])
+            assert match, body["sql"]
+            chunks.append(match[1].count("?"))
+        assert chunks == [97, 8]
+        assert max(len(body.get("params") or []) for body in requests) <= 100
+
+
+@pytest.mark.parametrize("count", [0, 1, 199, 200, 201, 450])
+@pytest.mark.parametrize("not_after", [None, 1_000_000])
+def test_clear_runner_liveness_bounded_parity(
+    conversation_store: SqlAlchemyConversationStore, count: int, not_after: int | None
+) -> None:
+    """A disconnect is scoped by both workspace and runner, even across page boundaries."""
+    from sqlalchemy import Engine
+
+    from omnigent.db.db_models import SqlConversationMetadata, workspace_scope
+
+    store = conversation_store
+    cutoff = 1_000_000
+    stamps = (cutoff, cutoff - 1, None, cutoff + 1)
+    targets = {f"{index:032x}": stamps[index % len(stamps)] for index in range(count)}
+    other_id = "f" * 32
+    # Use the same primary-key suffix in both workspaces to expose an unscoped UPDATE.
+    neighbor_id = f"{0:032x}"
+
+    def run(ws: int, bounded: bool) -> dict[str, tuple[str | None, int | None]]:
+        rows = [
+            {"id": session_id, "runner_id": "runner", "runner_last_seen": stamp}
+            for session_id, stamp in reversed(targets.items())
+        ]
+        rows.append({"id": other_id, "runner_id": "other", "runner_last_seen": cutoff})
+        with store._engine.begin() as conn:
+            with workspace_scope(ws):
+                conn.execute(SqlConversationMetadata.__table__.insert(), rows)
+            with workspace_scope(ws + 1):
+                conn.execute(
+                    SqlConversationMetadata.__table__.insert(),
+                    {"id": neighbor_id, "runner_id": "runner", "runner_last_seen": cutoff - 1},
+                )
+
+        features = {Feature.BOUNDED_STORE_READS_P1} if bounded else set()
+        with (
+            workspace_scope(ws),
+            serving_features(features),
+            recorded_statements(engines=[Engine], own_work_only=True) as statements,
+            _capture_sql_with_params(store._engine) as captured,
+        ):
+            store.clear_runner_liveness("runner", not_after=not_after)
+
+        if not bounded:
+            # Exclude only session setup, so even an unrelated extra read fails the budget.
+            work = [
+                sql
+                for sql in statements
+                if not sql.startswith(
+                    ("PRAGMA foreign_keys", "PRAGMA busy_timeout", "BEGIN IMMEDIATE")
+                )
+            ]
+            assert len(work) == 1, work
+            assert work[0].startswith("UPDATE omnigent_conversation_metadata SET")
+            assert "FORCE INDEX" not in work[0]
+        else:
+            reads = [
+                (sql, params)
+                for sql, params in captured
+                if "FROM omnigent_conversation_metadata" in sql
+            ]
+            assert len(reads) == count // 200 + 1
+            for sql, params in reads:
+                assert _extract_sql_limits(sql, params) == [200]
+                assert "ORDER BY omnigent_conversation_metadata.id" in sql
+            chunks = []
+            for sql in statements:
+                if is_write_statement(sql):
+                    assert sql.startswith("UPDATE omnigent_conversation_metadata")
+                    match = re.search(r"\.id IN \((.*?)\)(?!s)", sql)
+                    assert match, sql
+                    chunks.append(match[1].count(",") + 1)
+            assert chunks == [min(200, count - start) for start in range(0, count, 200)]
+
+        with workspace_scope(ws + 1):
+            neighbor = store.get_session_connectivity([neighbor_id])[neighbor_id]
+            assert (neighbor.runner_id, neighbor.runner_last_seen) == ("runner", cutoff - 1)
+        with workspace_scope(ws):
+            state = store.get_session_connectivity([*targets, other_id])
+            return {key: (row.runner_id, row.runner_last_seen) for key, row in state.items()}
+
+    expected = {
+        key: ("runner", stamp if not_after is not None and stamp == cutoff + 1 else None)
+        for key, stamp in targets.items()
+    }
+    expected[other_id] = ("other", cutoff)
+    off = run(17, False)
+    on = run(19, True)
+    assert off == expected
+    assert on == off
+
+
+@pytest.mark.parametrize("not_after", [None, 1_000_000])
+def test_clear_runner_liveness_rechecks_binding_and_stamp_after_read(
+    conversation_store: SqlAlchemyConversationStore, not_after: int | None
+) -> None:
+    """A competing commit after page selection must win exactly as before a single UPDATE."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversationMetadata as Metadata
+    from omnigent.db.db_models import workspace_scope
+
+    store = conversation_store
+    cutoff = 1_000_000
+    restamped, rebound, unchanged = ids = [f"{index:032x}" for index in range(3)]
+
+    def run(ws: int, bounded: bool) -> dict[str, tuple[str | None, int | None]]:
+        with store._engine.begin() as conn:
+            conn.execute(
+                Metadata.__table__.insert(),
+                [
+                    {
+                        "workspace_id": ws,
+                        "id": key,
+                        "runner_id": "runner",
+                        "runner_last_seen": cutoff - 1,
+                    }
+                    for key in ids
+                ],
+            )
+
+        def reconnect() -> None:
+            with store._engine.begin() as writer:
+                scoped = update(Metadata).where(Metadata.workspace_id == ws)
+                writer.execute(
+                    scoped.where(Metadata.id == restamped).values(runner_last_seen=cutoff + 1)
+                )
+                # An equal stamp makes the runner predicate the only protection here.
+                writer.execute(
+                    scoped.where(Metadata.id == rebound).values(
+                        runner_id="other", runner_last_seen=cutoff
+                    )
+                )
+
+        def after_read(_conn: Any) -> None:
+            assert any("FROM omnigent_conversation_metadata" in sql for sql in statements)
+            assert not any(is_write_statement(sql) for sql in statements)
+            reconnect()
+
+        features = {Feature.BOUNDED_STORE_READS_P1} if bounded else set()
+        with workspace_scope(ws), serving_features(features), contextlib.ExitStack() as cleanup:
+            if bounded:
+                event.listen(store._engine, "rollback", after_read, once=True)
+                cleanup.callback(event.remove, store._engine, "rollback", after_read)
+            else:
+                reconnect()
+            with recorded_statements(engines=[store._engine]) as statements:
+                store.clear_runner_liveness("runner", not_after=not_after)
+        with workspace_scope(ws):
+            state = store.get_session_connectivity(ids)
+            return {key: (row.runner_id, row.runner_last_seen) for key, row in state.items()}
+
+    off = run(17, False)
+    on = run(18, True)
+    assert off == {
+        restamped: ("runner", cutoff + 1 if not_after is not None else None),
+        rebound: ("other", cutoff),
+        unchanged: ("runner", None),
+    }
+    assert on == off
+
+
+def test_clear_runner_liveness_releases_warmed_shared_read(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each page and write must finish before the sole connection can be used again."""
+    from sqlalchemy.pool import QueuePool
+
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        pool = engine.pool
+        assert isinstance(pool, QueuePool)
+        monkeypatch.setattr(sqlalchemy_store, "get_or_create_engine", lambda *_a, **_kw: engine)
+        store = SqlAlchemyConversationStore(db_uri)
+        ids = [f"{index:032x}" for index in range(201)]
+        with engine.begin() as conn:
+            conn.execute(
+                SqlConversationMetadata.__table__.insert(),
+                [{"id": key, "runner_id": "runner", "runner_last_seen": 123} for key in ids],
+            )
+        with serving_features({Feature.BOUNDED_STORE_READS_P1}), shared_read_scope():
+            before = store.get_session_connectivity(ids)
+            assert [before[key].runner_last_seen for key in ids] == [123] * len(ids)
+            assert pool.checkedout() == 1
+            store.clear_runner_liveness("runner", not_after=123)
+            assert pool.checkedout() == 0
+            after = store.get_session_connectivity(ids)
+            assert all(after[key].runner_last_seen is None for key in ids)
+            assert pool.checkedout() == 1
+        assert pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+def test_clear_runner_liveness_mysql_index_hints(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Compile the executed clauses for MySQL so SQLite runs also exercise both hints."""
+    from omnigent.db.db_models import SqlConversationMetadata
+
+    store = conversation_store
+    with store._engine.begin() as conn:
+        conn.execute(
+            SqlConversationMetadata.__table__.insert(),
+            [{"id": f"{index:032x}", "runner_id": "runner"} for index in range(201)],
+        )
+
+    def mysql_statements(features: set[Feature]) -> list[str]:
+        compiled: list[str] = []
+
+        def capture(_conn, clause, *_args):
+            if clause.is_select or clause.is_update:
+                compiled.append(str(clause.compile(dialect=mysql.dialect())))
+
+        event.listen(store._engine, "before_execute", capture)
+        try:
+            with serving_features(features):
+                store.clear_runner_liveness("runner", not_after=123)
+        finally:
+            event.remove(store._engine, "before_execute", capture)
+        return compiled
+
+    off = mysql_statements(set())
+    assert len(off) == 1 and off[0].startswith("UPDATE")
+    assert "FORCE INDEX" not in off[0]
+    on = mysql_statements({Feature.BOUNDED_STORE_READS_P1})
+    assert [sql.split()[0] for sql in on] == ["SELECT", "UPDATE", "SELECT", "UPDATE"]
+    for read, write in zip(on[::2], on[1::2], strict=True):
+        assert (
+            "FROM omnigent_conversation_metadata FORCE INDEX (ix_conversation_metadata_runner_id)"
+            in read
+        )
+        assert "UPDATE omnigent_conversation_metadata FORCE INDEX (PRIMARY)" in write
