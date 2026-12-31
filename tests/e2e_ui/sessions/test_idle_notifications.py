@@ -107,7 +107,17 @@ function __recordStreamStatuses(response, sessionId) {
   drain();
 }
 window.fetch = async function(input, init) {
+  const __sent = Date.now();
   const response = await __origFetch(input, init);
+  const __raw = typeof input === "string" ? input : input && input.url ? input.url : "";
+  const __path = new URL(__raw, window.location.href);
+  if (__path.pathname.startsWith("/v1/sess")) {
+    (window.__log = window.__log || []).push(
+      `${__sent}-${Date.now()} ${init?.method} ${__path.pathname}${__path.search}`,
+    );
+  }
+  if (__path.pathname === "/v1/sessions" && !(init && init.method === "POST"))
+    await new Promise((done) => setTimeout(done, __DELAY__));
   try {
     const rawUrl =
       typeof input === "string" ? input : input && input.url ? input.url : "";
@@ -254,7 +264,11 @@ def _turn_held_running(page: Page, session_id: str, mock_url: str) -> Iterator[N
         httpx.post(f"{mock_url}/gate/release", timeout=5.0)
 
 
+@pytest.mark.parametrize("repeat", range(2))
+@pytest.mark.parametrize("delay_ms", [0, 250, 500, 1000, 1500, 2000, 3000])
 def test_idle_notification_fires_when_backgrounded(
+    delay_ms: int,
+    repeat: int,
     page: Page,
     seeded_session: tuple[str, str],
     mock_llm_server_url: str,
@@ -278,7 +292,7 @@ def test_idle_notification_fires_when_backgrounded(
         bound to the spawned runner.
     """
     base_url, session_id = seeded_session
-    page.add_init_script(_HARNESS_INIT_SCRIPT)
+    page.add_init_script(_HARNESS_INIT_SCRIPT.replace("__DELAY__", str(delay_ms)))
     page.goto(f"{base_url}/c/{session_id}")
 
     # A user gesture mirrors the real lazy-permission flow; harmless here
@@ -296,7 +310,14 @@ def test_idle_notification_fires_when_backgrounded(
     # Wait for the real turn to finish and the backgrounded transition to
     # fire the notification. 90s budget covers cold-start LLM latency under
     # Databricks routing without masking a true hang.
-    page.wait_for_function("window.__notifs.length > 0", timeout=90_000)
+    try:
+        page.wait_for_function("window.__notifs.length > 0", timeout=20_000)
+    except Exception:
+        print("DIAG", session_id)
+        for name in ("__sessionStatuses", "__streamStatuses", "__log"):
+            for row in page.evaluate(f"window.{name} || []"):
+                print("DIAG", name, str(row)[:400])
+        raise
     _wait_for_observed_session_status(page, session_id, "idle", timeout=90_000)
     # One more observation window catches duplicate-notification
     # regressions: the single running -> idle transition should produce
