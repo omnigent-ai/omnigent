@@ -6,6 +6,7 @@ import { replaceEqualDeep, useQueryClient } from "@tanstack/react-query";
 import { ChevronDownIcon } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import {
   Dialog,
   DialogContent,
@@ -77,6 +78,11 @@ function trimOrUndef(value: string): string | undefined {
   return trimmed === "" ? undefined : trimmed;
 }
 
+/** The draft text for a stored prompt; config is untyped, so a malformed value reads as none. */
+function storedSystemPrompt(config: ProjectConfig): string {
+  return typeof config.system_prompt === "string" ? config.system_prompt : "";
+}
+
 function projectHostChoice(config: ProjectConfig): string {
   return config.host_type === "managed" || config.host_id === SANDBOX_HOST_CHOICE
     ? sandboxHostChoice(config.sandbox_provider ?? null)
@@ -138,6 +144,7 @@ export function ProjectSettingsDialog({
   const managedSandboxesEnabled = info !== "loading" && info.managed_sandboxes_enabled;
   const sandboxProvider = info !== "loading" ? info.sandbox_provider : null;
   const sandboxProviders = managedSandboxesEnabled ? sandboxProviderOptions(info) : [];
+  const systemPromptOffered = isFeatureEnabled(info, "default_system_prompt");
 
   // Draft fields. Seeded from the stored config each time the dialog opens (or
   // the fetched config arrives); local until saved.
@@ -163,6 +170,9 @@ export function ProjectSettingsDialog({
   // Default reasoning effort, offered alongside the model for harnesses with an
   // effort ladder; NONE stores no default (unset key).
   const [effort, setEffort] = useState<string>(NONE);
+  // Seeded even while the field is hidden, so saving with the feature off keeps
+  // the stored prompt.
+  const [systemPrompt, setSystemPrompt] = useState("");
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
   const [factoryStatus, setFactoryStatus] = useState<{
@@ -262,6 +272,7 @@ export function ProjectSettingsDialog({
     setModel(c.model ?? NONE);
     // The server stores config untyped, so ignore a malformed effort.
     setEffort(typeof c.effort === "string" && c.effort ? c.effort : NONE);
+    setSystemPrompt(storedSystemPrompt(c));
     // Likewise ignore a malformed repository.
     const repository = repositorySelection(c.repository);
     setRepositories(repository ? [repository] : []);
@@ -290,7 +301,8 @@ export function ProjectSettingsDialog({
       baseBranch !== (seeded.base_branch ?? "") ||
       agentId !== (seeded.agent_id ?? null) ||
       model !== (seeded.model ?? NONE) ||
-      effort !== (seeded.effort || NONE)
+      effort !== (seeded.effort || NONE) ||
+      systemPrompt !== storedSystemPrompt(seeded)
     )
       return false;
     onOpenChange(false);
@@ -362,6 +374,9 @@ export function ProjectSettingsDialog({
     else if (!agentUnresolved) delete config.model;
     if (supportsEffortDefault && effortValue !== NONE) config.effort = effortValue;
     else if (!agentUnresolved) delete config.effort;
+    const prompt = trimOrUndef(systemPrompt);
+    if (prompt) config.system_prompt = prompt;
+    else delete config.system_prompt;
     if (repositoryVisible && repositoryEdited) {
       if (freeFormRepositoryVisible && repositories.length > 0 && pendingRepoUrl.trim() !== "") {
         setRepositoryProblem(
@@ -873,6 +888,25 @@ export function ProjectSettingsDialog({
             disabled={inputsDisabled}
             onDropdownOpenChange={onDropdownOpenChange}
           />
+
+          {systemPromptOffered && (
+            <Field
+              label="System prompt"
+              hint="Added to every session in this project, after your default system prompt"
+              htmlFor="project-settings-system-prompt"
+              stacked
+            >
+              <Textarea
+                id="project-settings-system-prompt"
+                data-testid="project-settings-system-prompt"
+                rows={4}
+                className="min-h-24 max-h-64"
+                value={systemPrompt}
+                onChange={(event) => setSystemPrompt(event.target.value)}
+                disabled={inputsDisabled}
+              />
+            </Field>
+          )}
 
           {projectId !== null && (
             <FactoryOptInField

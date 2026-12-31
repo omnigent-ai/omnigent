@@ -846,8 +846,10 @@ async def test_watch_ttl_interrupts_blocked_subprocess_and_stops_silently(
     )
     assert res_timeout.error is not None and "timed out" in res_timeout.error
     if blocked_pid_file.exists() and os.name == "posix":
-        blocked_pid = int(blocked_pid_file.read_text(encoding="utf-8").strip())
-        await poll_until_async(lambda: not process_alive(blocked_pid), timeout_s=3.0)
+        blocked_pid_text = blocked_pid_file.read_text(encoding="utf-8").strip()
+        if blocked_pid_text:
+            blocked_pid = int(blocked_pid_text)
+            await poll_until_async(lambda: not process_alive(blocked_pid), timeout_s=3.0)
 
     # 2. In-flight check crossing TTL expires and never triggers; silent TTL unregisters.
     clock = _FastClock(monkeypatch, real_sleep_s=0.02)
