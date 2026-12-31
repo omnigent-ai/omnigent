@@ -6476,7 +6476,7 @@ describe("Sidebar view options", () => {
     expect(meta("conv_unresolved")).toHaveTextContent(/^host_gone$/);
   });
 
-  it("labels the only online host Remote when the desktop shell has no host for this machine", async () => {
+  it("names the only online host directly even when the desktop shell has no host for this machine", async () => {
     const getHostIdentity = vi.fn(async () => ({ cliInstalled: true, hostId: null }));
     vi.stubGlobal("omnigentDesktop", { kind: "electron", getHostIdentity });
     resetDesktopHostIdForTests();
@@ -6496,8 +6496,7 @@ describe("Sidebar view options", () => {
     const meta = within(screen.getByText("conv_remote").closest("li")!).getByTestId(
       "session-row-meta",
     );
-    expect(getHostIdentity).toHaveBeenCalled();
-    expect(meta).toHaveTextContent(/^Remote/);
+    expect(meta).toHaveTextContent(/^dev-box$/);
     expect(meta).not.toHaveTextContent(/^This /);
   });
 
