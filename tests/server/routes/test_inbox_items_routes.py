@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import logging
 import threading
 import uuid
@@ -27,6 +28,7 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
+from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
@@ -1521,3 +1523,28 @@ async def test_dismissing_everything_keeps_questions_open(
     params = [("status", "unread"), ("status", "read")]
     [left] = (await asking.get("/v1/inbox/items", params=params)).json()["data"]
     assert left["kind"] == "decision"
+
+
+async def test_a_session_needs_the_user_until_its_question_is_closed(
+    asking: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    source, url = await _posted(asking, stores, _decision())
+    await _posted(asking, stores, _body())
+
+    async def needing() -> dict[str, Any]:
+        listed = await execute_tool(
+            tool_name="sys_session_list",
+            arguments='{"needs_user": true}',
+            server_client=asking,
+            conversation_id=source,
+        )
+        return {row["session_id"]: row["waiting_for"] for row in json.loads(listed)["sessions"]}
+
+    waiting = await needing()
+    assert list(waiting) == [source]
+    [asked] = waiting[source]
+    assert (asked["prompt"], len(asked["questions"])) == ("Cart storage", 2)
+    assert asked["questions"][0] == {"question": _DATABASE, "options": ["Postgres", "Redis"]}
+
+    assert (await asking.post(url, json={"dismissed": True})).status_code == 200
+    assert await needing() == {}

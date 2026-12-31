@@ -41,7 +41,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, cast
 
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY, MAX_PENDING_INPUTS
 from omnigent.util.http_retry import jittered_retry_delay, wait_out_rate_limits
@@ -875,6 +875,10 @@ _NEEDS_USER_PROMPT_READS = 25
 _NEEDS_USER_PROMPTS_PER_SESSION = 3
 _NEEDS_USER_PROMPT_KEYS = ("elicitation_id", "prompt", "questions", "preview")
 _NEEDS_USER_PROMPT_MAX_CHARS = 500
+_NEEDS_USER_INBOX_NOTE = (
+    "The user's Inbox couldn't be read in full, so a session with an open question there may "
+    "be missing."
+)
 _SESSION_LIST_VISIBILITIES = ("mine", "shared", "all")
 
 _DISCOVERY_LIST_MAX_LIMIT = 100
@@ -6843,6 +6847,31 @@ def _inbox_question(args: _JsonObject, conversation_id: str) -> _JsonObject:
     }
 
 
+async def _read_inbox_items(
+    server_client: httpx.AsyncClient, filters: Mapping[str, str | int | list[str]]
+) -> tuple[list[dict[str, Any]], bool]:
+    """
+    Read the user's newest Inbox items, up to :data:`_USER_INBOX_LIST_MAX_PAGES` pages.
+
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :param filters: Query parameters that choose the items, e.g. ``{"created_after": 0}``.
+    :returns: The items, newest first, and whether older ones were left out.
+    :raises httpx.HTTPStatusError: If the server refuses the read.
+    """
+    items: list[dict[str, Any]] = []
+    params: dict[str, str | int | list[str]] = {**filters, "limit": _USER_INBOX_LIST_PAGE}
+    for _ in range(_USER_INBOX_LIST_MAX_PAGES):
+        resp = await wait_out_rate_limits(
+            functools.partial(server_client.get, "/v1/inbox/items", params=params, timeout=30.0)
+        )
+        page = resp.raise_for_status().json()
+        items += page.get("data", [])
+        if not page.get("next_cursor"):
+            return items, False
+        params["after"] = page["next_cursor"]
+    return items, True
+
+
 async def _execute_user_inbox_tool(
     tool_name: str,
     arguments: str,
@@ -6950,41 +6979,28 @@ async def _execute_user_inbox_tool(
                 reply = {**reply, "note": note}
             return json.dumps(reply)
         created_after = int(time.time()) - USER_INBOX_LIST_WINDOW_DAYS * 86_400
-        items: list[_JsonObject] = []
-        cursor: str | None = None
-        for _ in range(_USER_INBOX_LIST_MAX_PAGES):
-            params: dict[str, str | int] = {
-                "created_after": created_after,
-                "limit": _USER_INBOX_LIST_PAGE,
-            }
-            if cursor is not None:
-                params["after"] = cursor
-            resp = await wait_out_rate_limits(
-                functools.partial(
-                    server_client.get, "/v1/inbox/items", params=params, timeout=30.0
-                )
+        try:
+            items, truncated = await _read_inbox_items(
+                server_client, {"created_after": created_after}
             )
-            if resp.status_code >= 400:
-                return _server_error(resp)
-            page = resp.json()
-            for item in page.get("data", []):
-                summary = {field: item.get(field) for field in _USER_INBOX_LIST_FIELDS}
-                summary["body_preview"] = str(item.get("body_md") or "")[
-                    :_USER_INBOX_BODY_PREVIEW_CHARS
-                ]
-                summary["action_labels"] = [
-                    action.get("label") for action in item.get("actions") or []
-                ]
-                items.append(summary)
-            cursor = page.get("next_cursor")
-            if not cursor:
-                break
+        except httpx.HTTPStatusError as exc:
+            return _server_error(exc.response)
+        summaries: list[_JsonObject] = []
+        for item in items:
+            summary = {field: item.get(field) for field in _USER_INBOX_LIST_FIELDS}
+            summary["body_preview"] = str(item.get("body_md") or "")[
+                :_USER_INBOX_BODY_PREVIEW_CHARS
+            ]
+            summary["action_labels"] = [
+                action.get("label") for action in item.get("actions") or []
+            ]
+            summaries.append(summary)
         return json.dumps(
             {
-                "items": items,
+                "items": summaries,
                 "window_days": USER_INBOX_LIST_WINDOW_DAYS,
                 # More items exist than were read; the oldest are not listed.
-                "truncated": bool(cursor),
+                "truncated": truncated,
             }
         )
     except Exception as exc:  # noqa: BLE001
@@ -8674,11 +8690,12 @@ async def _session_list_via_rest(
     filtered = created_by_this_session or needs_user
     sub_agents = [] if filtered else await _collect_sub_agents(conversation_id, server_client)
     failed_since = time.time() - _NEEDS_USER_FAILURE_MAX_AGE_S
+    asked, inbox_read = await _inbox_questions(server_client) if needs_user else ({}, True)
 
     def _keep(row: _JsonObject) -> bool:
         if created_by_this_session and row.get("created_by_session_id") != conversation_id:
             return False
-        return not needs_user or _row_needs_user(row, failed_since)
+        return not needs_user or row["session_id"] in asked or _row_needs_user(row, failed_since)
 
     async def _fetch(
         source_limit: int | None,
@@ -8699,7 +8716,7 @@ async def _session_list_via_rest(
                 limit=page_limit,
             )
             if needs_user:
-                await _fill_waiting_for(sessions_page.rows[:page_limit], server_client)
+                await _fill_waiting_for(sessions_page.rows[:page_limit], asked, server_client)
         else:
             sessions_page = await _collect_global_sessions(
                 server_client,
@@ -8734,10 +8751,52 @@ async def _session_list_via_rest(
         page_sections=("sessions",),
         default_limit=_SESSION_LIST_DEFAULT_LIMIT,
     )
-    return await _fill_returned_runner_online(result, server_client)
+    result = await _fill_returned_runner_online(result, server_client)
+    if inbox_read:
+        return result
+    return json.dumps({**json.loads(result), "note": _NEEDS_USER_INBOX_NOTE})
 
 
-async def _fill_waiting_for(rows: list[_JsonObject], server_client: httpx.AsyncClient) -> None:
+async def _inbox_questions(
+    server_client: httpx.AsyncClient,
+) -> tuple[dict[str, list[_JsonObject]], bool]:
+    """
+    Read the questions open in the user's Inbox.
+
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :returns: ``waiting_for`` entries by the session that asked, and whether every open
+        item was read. A server without an Inbox has none to read.
+    """
+    from omnigent.runtime import pending_elicitations
+
+    try:
+        items, truncated = await _read_inbox_items(server_client, {"status": ["unread", "read"]})
+    except httpx.HTTPStatusError as exc:
+        return {}, exc.response.status_code == 404
+    except (httpx.HTTPError, ValueError):
+        return {}, False
+    asked: dict[str, list[_JsonObject]] = {}
+    for item in items:
+        for block in item.get("media") or []:
+            if block["type"] == "questions":
+                prompt = pending_elicitations.project_for_peek(
+                    {"params": {"message": item["title"], "ask_user_question": block}}
+                )
+                asked.setdefault(str(item["source_session_id"]), []).append(
+                    {
+                        "inbox_item_id": item["id"],
+                        "prompt": prompt["prompt"],
+                        "questions": prompt["questions"],
+                    }
+                )
+    return asked, not truncated
+
+
+async def _fill_waiting_for(
+    rows: list[_JsonObject],
+    asked: Mapping[str, list[_JsonObject]],
+    server_client: httpx.AsyncClient,
+) -> None:
     """
     Add ``waiting_for``, what the session asks, to the first waiting rows.
 
@@ -8745,6 +8804,7 @@ async def _fill_waiting_for(rows: list[_JsonObject], server_client: httpx.AsyncC
     one unreadable session never hides the others.
 
     :param rows: Listed sessions, changed in place.
+    :param asked: Questions open in the Inbox, by session (:func:`_inbox_questions`).
     :param server_client: HTTP client pointed at the Omnigent server.
     """
     from omnigent.runtime import pending_elicitations
@@ -8767,6 +8827,10 @@ async def _fill_waiting_for(rows: list[_JsonObject], server_client: httpx.AsyncC
         row for row in rows if row["turn_state"] == "waiting_on_input" and "blocked_on" not in row
     ]
     await asyncio.gather(*(_fill(row) for row in waiting[:_NEEDS_USER_PROMPT_READS]))
+    for row in rows:
+        if questions := asked.get(str(row["session_id"])):
+            prompts = cast(list[_JsonObject], row.get("waiting_for", []))
+            row["waiting_for"] = prompts + questions[:_NEEDS_USER_PROMPTS_PER_SESSION]
 
 
 async def _collect_filtered_sessions(
