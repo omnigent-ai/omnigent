@@ -89,6 +89,7 @@ from omnigent.server.project_session_cleanup import (
 from omnigent.server.routes._agent_origin import require_agent_origin, resolve_agent_origin
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
 from omnigent.server.routes._host_launch import resolve_host_owner
+from omnigent.server.routes._request_host_check import check_request_host
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_agent,
@@ -2398,6 +2399,8 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause."""
         owner = _owner(request)
+        if body.host_id is not None:
+            await check_request_host(request, body.host_id)
         agent_source_id = await asyncio.to_thread(
             require_agent_origin,
             request,
@@ -3462,6 +3465,8 @@ def create_scheduled_tasks_router(
         guarded: bool,
     ) -> dict[str, Any]:
         owner = _owner(request)
+        if body.host_id is not None:
+            await check_request_host(request, body.host_id)
         agent_source_id = await asyncio.to_thread(
             require_agent_origin,
             request,

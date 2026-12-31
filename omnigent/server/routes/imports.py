@@ -53,6 +53,7 @@ from omnigent.server.routes._host_launch import (
     host_liveness_ttl_s,
     resolve_host_owner,
 )
+from omnigent.server.routes._request_host_check import check_request_host
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
 from omnigent.server.routes.host_tunnel import LazyImportSessionPayload, host_ping_interval_s
 from omnigent.server.schemas import SessionCreateRequest
@@ -1372,6 +1373,8 @@ def create_imports_router(
         response: Response,
     ) -> ImportSessionResponse:
         """Import one normalized transcript, optionally replacing its prior import."""
+        if body.host_id is not None:
+            await check_request_host(request, body.host_id)
         # The dedupe lookup and owner check read storage before the save does.
         with _store_failures_classified(conversation_store, request.url.path):
             return await _import_session(body, request, response)
@@ -1974,6 +1977,7 @@ def create_imports_router(
         mid-stream this raises after the sessions read so far are already
         committed; a retry is idempotent (they come back as already-imported).
         """
+        await check_request_host(request, body.host_id)
         # The project and host-owner reads come before the import's own boundary.
         with _store_failures_classified(conversation_store, request.url.path):
             project_id = None
@@ -2081,6 +2085,7 @@ def create_imports_router(
         Request validation still fails ahead of the stream with the usual HTTP
         error.
         """
+        await check_request_host(request, body.host_id)
         # The project and host-owner reads come before the import's own boundary.
         with _store_failures_classified(conversation_store, request.url.path):
             project_id = None

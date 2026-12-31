@@ -208,6 +208,7 @@ from omnigent.server.routes._mac_chrome_input import (
     tree_tracked,
 )
 from omnigent.server.routes._origin import require_trusted_origin
+from omnigent.server.routes._request_host_check import check_request_host
 from omnigent.server.routes._session_create_validation import IdentitySessionTaken
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
@@ -2660,6 +2661,10 @@ def register_core_routes(
             # message survives in each entry's `msg`.
             raise HTTPException(status_code=422, detail=exc.errors(include_context=False)) from exc
 
+        host_id = body.host_id or body.requested_host_id
+        if host_id is not None:
+            await check_request_host(request, host_id)
+
         from omnigent.server.routes._session_create_validation import authorize_role_continuation
 
         continuation = await authorize_role_continuation(
@@ -3405,6 +3410,9 @@ def register_core_routes(
         if not isinstance(bundle, StarletteUploadFile):
             raise HTTPException(status_code=422, detail=[_multipart_missing_detail("bundle")])
         parsed_metadata = _parse_session_create_metadata(metadata)
+        host_id = parsed_metadata.host_id or parsed_metadata.requested_host_id
+        if host_id is not None:
+            await check_request_host(request, host_id)
         await scope_session_create(request, parsed_metadata)
         if parsed_metadata.sibling_source_id is not None:
             from omnigent.server.session_families import authorize_sibling_source
@@ -7491,6 +7499,8 @@ def register_core_routes(
                     f"Session not found: {source_id!r}",
                     code=ErrorCode.NOT_FOUND,
                 )
+        if body.host_id is not None:
+            await check_request_host(request, body.host_id)
         if body.side_chat and not await asyncio.to_thread(
             _is_session_owner,
             user_id,
@@ -8467,6 +8477,8 @@ def register_core_routes(
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        if body.host_id is not None:
+            await check_request_host(request, body.host_id)
         if conv.kind == "sub_agent" or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1":
             raise OmnigentError(
                 "Sub-agents and side chats run on their parent's runner; "

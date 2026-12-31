@@ -28,7 +28,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller, creator_controls, project_access
 from omnigent.factory.agent_rules import PROJECT_OR_SERVER_AGENT, find_agent, usable_by_identities
 from omnigent.factory.project_settings import factory_enabled, flags_only_view, project_config_view
-from omnigent.factory.session_overlay import auto_compact_window_value
+from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE, auto_compact_window_value
 from omnigent.runner.identity import PROJECT_MOVE_TARGET_HEADER
 from omnigent.server.agent_session_scope import agent_scope_enabled
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, AuthProvider
@@ -37,6 +37,7 @@ from omnigent.server.owner_system_prompt import (
     PROJECT_SYSTEM_PROMPT_KEY,
 )
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._request_host_check import check_request_host
 from omnigent.server.routes._session_create_validation import (
     factory_project_runtime_target,
     validate_factory_project_runtime_config,
@@ -284,6 +285,9 @@ def create_projects_router(
                 move_session_id,
                 {"project_id": ""},
             )
+        host_id = (body.config or {}).get("host_id")
+        if isinstance(host_id, str) and host_id.strip() and host_id != SANDBOX_HOST_CHOICE:
+            await check_request_host(request, host_id)
         _check_auto_compact_window(body.config)
         _check_system_prompt(body.config)
         if request_from_agent(request) and body.config.get(PROJECT_SYSTEM_PROMPT_KEY) is not None:
@@ -436,6 +440,9 @@ def create_projects_router(
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
         expected_runtime_config: dict[str, Any] | None = None
+        host_id = (body.config or {}).get("host_id")
+        if isinstance(host_id, str) and host_id.strip() and host_id != SANDBOX_HOST_CHOICE:
+            await check_request_host(request, host_id)
         _check_auto_compact_window(body.config)
         _check_system_prompt(body.config)
         factory_on = _opens_settings(request, user_id)

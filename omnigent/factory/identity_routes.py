@@ -32,10 +32,12 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.module import gate
 from omnigent.factory.runtime import LIVE_IDENTITY_LABEL_KEYS, _live_for
+from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE
 from omnigent.factory.ticket_card_status import _agent_state, _readable
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
+from omnigent.server.routes._request_host_check import check_request_host
 from omnigent.server.routes._session_create_validation import server_sandbox_providers
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
@@ -371,6 +373,9 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         request: Request, body: IdentityCreate, caller: manager
     ) -> dict[str, Any]:
         """Add an identity with its project-specific instructions (Manager or more)."""
+        host_id = (body.session_overrides or {}).get("host_id")
+        if isinstance(host_id, str) and host_id.strip() and host_id != SANDBOX_HOST_CHOICE:
+            await check_request_host(request, host_id)
         created = await run(
             request,
             caller,
@@ -417,6 +422,9 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         roles' names and instructions; other edits to the Lead, router and Reviewer need
         a Manager in person.
         """
+        host_id = (body.session_overrides or {}).get("host_id")
+        if isinstance(host_id, str) and host_id.strip() and host_id != SANDBOX_HOST_CHOICE:
+            await check_request_host(request, host_id)
         changes = {
             key: value
             for key, value in body.model_dump(exclude_unset=True).items()

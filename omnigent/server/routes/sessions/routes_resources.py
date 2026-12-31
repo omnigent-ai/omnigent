@@ -125,6 +125,7 @@ from omnigent.server.routes._errors import session_not_found as _session_not_fou
 from omnigent.server.routes._gzip_route import GZipFileContentRoute, skip_gzip
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.server.routes._origin import require_trusted_origin
+from omnigent.server.routes._request_host_check import check_request_host
 from omnigent.server.routes._sessions.common import (
     _logger,
     get_server_runner_router,
@@ -2755,6 +2756,8 @@ def register_resources_routes(
         user_id = _get_user_id(request, auth_provider)
         # Sub-agents inherit their parent's host; check the host the terminal runs on.
         source_host_id = await asyncio.to_thread(routing_host_id, conv, conversation_store)
+        if source_host_id is not None:
+            await check_request_host(request, source_host_id)
         if source_host_id is not None and user_id is not None:
             host_store = getattr(request.app.state, "host_store", None)
             if host_store is None:
