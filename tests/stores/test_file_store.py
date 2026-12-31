@@ -599,3 +599,212 @@ def test_merge_file_metadata_changes_one_nested_dict_of_a_session_file(
     with pytest.raises(ValueError, match="too large"):
         _merge(file_store, saved.id, session_id, "factory", {"folder": "x" * 100}, max_bytes=50)
     assert file_store.get(saved.id) == top
+
+
+@pytest.mark.parametrize("include_unscoped", [False, True])
+@pytest.mark.parametrize("order", ["asc", "desc"])
+def test_list_bounded_cursor_and_workspace_parity(
+    file_store: SqlAlchemyFileStore,
+    monkeypatch: pytest.MonkeyPatch,
+    order: str,
+    include_unscoped: bool,
+) -> None:
+    from functools import partial
+
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.entities import PagedList
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    workspace = current_workspace_id()
+    timestamps = iter([999, 1000, 1000, 1000, 1000, 1000, 1000, 1001])
+    monkeypatch.setattr(
+        "omnigent.stores.file_store.sqlalchemy_store.now_epoch", lambda: next(timestamps, 1000)
+    )
+    owners = [
+        (252, _SID),
+        (0, None),
+        (32, _SID),
+        (48, uuid.uuid4().hex),
+        (64, None),
+        (96, _SID),
+        (128, None),
+        (16, _SID),
+    ]
+    files = [
+        file_store.create(f"{prefix}.txt", prefix, session_id=owner, file_id=f"{prefix:02x}" * 16)
+        for prefix, owner in owners
+    ]
+    visible = sorted(
+        [
+            item
+            for item in files
+            if item.session_id == _SID or (include_unscoped and item.session_id is None)
+        ],
+        key=lambda item: (item.created_at, item.id),
+        reverse=order == "desc",
+    )
+    with workspace_scope(workspace + 1):
+        foreign = file_store.create("foreign.txt", 1, session_id=_SID, file_id="50" * 16)
+        file_store.create("global.txt", 1, file_id="51" * 16)
+        file_store.create("collision.txt", 1, session_id=_SID, file_id=visible[1].id)
+
+    read = partial(file_store.list, _SID, limit=2, order=order, include_unscoped=include_unscoped)
+
+    def check(
+        window: list[StoredFile], *, after: str | None = None, before: str | None = None
+    ) -> None:
+        with serving_features(set()) as active:
+            legacy = read(after=after, before=before)
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            bounded = read(after=after, before=before)
+        assert bounded == legacy
+        data = window[:2]
+        assert bounded == PagedList(
+            data=data,
+            first_id=data[0].id if data else None,
+            last_id=data[-1].id if data else None,
+            has_more=len(window) > 2,
+        )
+
+    check(visible)
+    for position, cursor in enumerate(visible):
+        check(visible[position + 1 :], after=cursor.id)
+        check(visible[:position], before=cursor.id)
+    check(visible[1:-1], after=visible[0].id, before=visible[-1].id)
+    check([], after=visible[1].id, before=visible[1].id)
+    for missing in ("52" * 16, foreign.id):
+        check([], after=missing)
+        check([], before=missing)
+
+
+@pytest.mark.parametrize("order", ["asc", "desc"])
+def test_list_bounded_d1_pages_follow_sql_base64_order(
+    monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    import base64
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlFile
+    from omnigent.db.utils import _engine_cache
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    monkeypatch.setattr("omnigent.stores.file_store.sqlalchemy_store.now_epoch", lambda: 1000)
+    uri = "cloudflare_d1://acct:token@db"
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100, sql
+        if sql.split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            monkeypatch.setitem(_engine_cache, uri, engine)
+            SqlFile.__table__.create(engine)
+            store = SqlAlchemyFileStore(uri)
+            for index in range(108):
+                prefix = (0xFC, 0x00, 0xD0, 0x04)[index % 4]
+                store.create(
+                    f"{index}.txt",
+                    index,
+                    session_id=_SID if index % 3 else None,
+                    file_id=f"{prefix:02x}{index:030x}",
+                )
+            expected = [
+                base64.b64decode(encoded).hex()
+                for (encoded,) in backing.execute("SELECT id FROM files ORDER BY created_at, id")
+            ]
+            assert len(expected) == 108 and expected != sorted(expected)
+            if order == "desc":
+                expected.reverse()
+
+            with serving_features({Feature.BOUNDED_STORE_READS_P2}):
+                limit = 17
+                walked: list[str] = []
+                after: str | None = None
+                for start in range(0, len(expected), limit):
+                    page = store.list(
+                        _SID, limit=limit, after=after, order=order, include_unscoped=True
+                    )
+                    assert [item.id for item in page.data] == expected[start : start + limit]
+                    assert page.first_id == page.data[0].id
+                    assert page.last_id == page.data[-1].id
+                    previous = store.list(
+                        _SID,
+                        limit=len(expected),
+                        before=page.first_id,
+                        order=order,
+                        include_unscoped=True,
+                    )
+                    assert [item.id for item in previous.data] == walked
+                    assert not previous.has_more
+                    assert previous.last_id == after
+                    assert previous.first_id == (walked[0] if walked else None)
+                    walked.extend(item.id for item in page.data)
+                    assert page.has_more is (len(walked) < len(expected))
+                    after = page.last_id
+                assert walked == expected
+        finally:
+            engine.dispose()
+
+
+@pytest.mark.parametrize("order", ["asc", "desc"])
+def test_list_bounded_mysql_hint_and_sqlite_index_order(
+    file_store: SqlAlchemyFileStore, order: str
+) -> None:
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests._helpers.statements import recorded_statements
+    from tests.stores.test_mysql_index_hints import _mysql_reads
+
+    engine = file_store._engine
+    cursor = file_store.create("cursor.txt", 1, session_id=_SID)
+    with serving_features(set()) as active:
+        with recorded_statements(engines=[engine]) as off, _mysql_reads(engine) as off_mysql:
+            file_store.list(_SID, after=cursor.id, order=order, include_unscoped=True)
+        assert len([sql for sql in off if "ORDER BY" in sql]) == 2
+        assert len([sql for sql in off_mysql if "ORDER BY" in sql]) == 2
+        assert all("FORCE INDEX" not in sql for sql in off + off_mysql)
+
+        active.add(Feature.BOUNDED_STORE_READS_P2)
+        selects, capture = _capture_selects(file_store)
+        try:
+            with _mysql_reads(engine) as on_mysql:
+                for boundary in ({}, {"after": cursor.id}, {"before": cursor.id}):
+                    file_store.list(_SID, limit=2, order=order, include_unscoped=True, **boundary)
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+
+    listings = [sql for sql in on_mysql if "ORDER BY" in sql]
+    assert len(listings) == 6
+    for sql in listings:
+        assert "FROM files FORCE INDEX (ix_files_session_id_created_at)" in sql
+        assert "LIMIT" in sql
+    if engine.dialect.name == "sqlite":
+        assert len(selects) == 8
+        for statement, params in selects:
+            plan = _sqlite_plan(file_store, statement, params)
+            assert "TEMP B-TREE" not in plan, plan
+            if "ORDER BY" in statement:
+                assert "ix_files_session_id_created_at" in plan, plan
