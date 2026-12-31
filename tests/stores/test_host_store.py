@@ -3835,3 +3835,209 @@ async def test_deleted_automation_session_retains_reusable_sandbox(
     tasks.delete(task.id)
     retained_host = host_store.get_host(host_id, include_deleted=True)
     assert retained_host is not None and retained_host.deleted_at is not None
+
+
+@pytest.mark.parametrize("count", [0, 1, 199, 200, 201, 499, 500, 501, 1_050])
+def test_list_hosts_live_boundaries_and_index_plans(host_store: HostStore, count: int) -> None:
+    from tests._helpers.statements import recorded_statements
+    from tests.stores.test_mysql_index_hints import _mysql_reads
+
+    engine = host_store._engine
+    owner = "boundary@example.test"
+    # Distinct timestamps scramble both the name scan and primary-key hydration order.
+    rows = [
+        {
+            "workspace_id": current_workspace_id(),
+            "host_id": f"{count - idx:032x}",
+            "user_id": owner,
+            "name": f"host-{idx:04d}",
+            "status": encode_host_status("online" if idx % 2 else "offline"),
+            "created_at": 1_000,
+            "updated_at": 2_000 + (idx * 37 % 1_051),
+        }
+        for idx in range(count)
+    ]
+    if rows:
+        with engine.begin() as conn:
+            conn.execute(insert(SqlHost), rows)
+
+    with serving_features(set()), recorded_statements(engines=[engine]) as sql:
+        with _mysql_reads(engine) as legacy:
+            off = host_store.list_hosts(owner)
+    queries = [stmt for stmt in sql if not stmt.lstrip().upper().startswith("PRAGMA")]
+    assert len(queries) == len(legacy) == 1
+    assert "FORCE INDEX" not in legacy[0] and "FORCE INDEX" not in queries[0]
+    assert "ORDER BY hosts.updated_at DESC" in legacy[0] and "LIMIT" not in legacy[0]
+
+    statements = []
+
+    def capture(_conn, _cursor, statement, params, *_):
+        if "FROM hosts" in statement:
+            statements.append((statement, params))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with serving_features({Feature.BOUNDED_STORE_READS}), _mysql_reads(engine) as bounded:
+            on = host_store.list_hosts(owner)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert on == off
+    expected = sorted(rows, key=lambda row: row["updated_at"], reverse=True)
+    assert [host.host_id for host in on] == [row["host_id"] for row in expected]
+    pages = count // 500 + 1
+    chunks = [min(200, count - start) for start in range(0, count, 200)]
+    assert len(statements) == len(bounded) == pages + len(chunks)
+    for stmt in bounded[:pages]:
+        assert "FROM hosts FORCE INDEX (uq_hosts_workspace_user_id_name)" in stmt
+        assert "ORDER BY hosts.name ASC" in stmt
+    for stmt in bounded[pages:]:
+        assert "FROM hosts FORCE INDEX (PRIMARY)" in stmt and "hosts.host_id IN (" in stmt
+    assert [len(params) - 2 for _, params in statements[pages:]] == chunks
+
+    if engine.dialect.name == "sqlite":
+        with engine.connect() as conn:
+            for stmt, params in statements:
+                plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + stmt, params).all()
+                assert plan and all("TEMP B-TREE" not in row[-1].upper() for row in plan), plan
+
+
+def test_list_hosts_warmed_single_connection_owner_and_workspace_parity(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import ExitStack
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+
+    ws = current_workspace_id()
+    owner = "owner@example.test"
+    other = "other@example.test"
+    first, second, third = (f"{idx:032x}" for idx in (1, 2, 3))
+    # The same host id is live in one workspace and tombstoned in the other.
+    rows = [
+        {
+            "workspace_id": workspace,
+            "host_id": host_id,
+            "user_id": user,
+            "name": name,
+            "status": encode_host_status("online"),
+            "created_at": 1_000,
+            "updated_at": updated,
+            "deleted_at": deleted,
+        }
+        for workspace, host_id, user, name, updated, deleted in [
+            (ws, first, owner, "shared", 2_000, None),
+            (ws, second, owner, "retired", 3_000, 3_100),
+            (ws, third, other, "shared", 4_000, None),
+            (ws + 1, first, owner, "shared", 5_000, None),
+            (ws + 1, second, owner, "retired", 6_000, None),
+        ]
+    ]
+    with ExitStack() as stack:
+        engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+        stack.callback(engine.dispose)
+        patch = stack.enter_context(monkeypatch.context())
+        patch.setitem(db_utils._engine_cache, db_utils.normalize_database_url(db_uri), engine)
+        store = HostStore(db_uri)
+        with engine.begin() as conn:
+            conn.execute(insert(SqlHost), rows)
+
+        def compare(user_id: Any, expected: list[tuple[str, int]]) -> None:
+            with serving_features(set()) as flags, shared_read_scope():
+                warm = store.get_host(first)
+                assert warm is not None and engine.pool.checkedout() == 1
+                off = store.list_hosts(user_id)
+                flags.add(Feature.BOUNDED_STORE_READS)
+                on = store.list_hosts(user_id)
+                assert engine.pool.checkedout() == 0
+                assert store.get_host(first) == warm
+            assert engine.pool.checkedout() == 0
+            assert on == off
+            assert [(host.host_id, host.updated_at) for host in on] == expected
+
+        compare(owner, [(first, 2_000)])
+        compare(other, [(third, 4_000)])
+        # The column is non-nullable. A missing owner must never widen the lookup.
+        compare(None, [])
+        with workspace_scope(ws + 1):
+            compare(owner, [(second, 6_000), (first, 5_000)])
+            compare(other, [])
+            compare(None, [])
+
+
+def test_list_hosts_d1_parity_across_deleted_page_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("sqlalchemy_cloudflare_d1")
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+
+    from omnigent.db import utils as db_utils
+    from tests.db.test_d1_fts_dialect import _d1_response
+
+    base = "http://d1.test/host-pages"
+    uri = "cloudflare_d1://acct:token@host_pages"
+    monkeypatch.setenv("CF_D1_BASE_URL", base)
+    owner = "pages@example.test"
+    calls = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100, sql
+        calls.append((sql, len(params)))
+        head = sql.lstrip().split()[0].upper()
+        if head in {"BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"}:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{base}/raw").mock(side_effect=raw)
+        engine = create_engine(uri)
+        try:
+            SqlHost.__table__.create(engine)
+            with monkeypatch.context() as patch:
+                patch.setitem(db_utils._engine_cache, db_utils.normalize_database_url(uri), engine)
+                store = HostStore(uri)
+            with engine.begin() as conn:
+                conn.execute(
+                    insert(SqlHost),
+                    [
+                        {
+                            "workspace_id": current_workspace_id(),
+                            "host_id": f"{idx + 1:032x}",
+                            "user_id": owner,
+                            "name": f"d1-{idx:04d}",
+                            "status": encode_host_status("online"),
+                            "created_at": 1_000,
+                            "updated_at": 2_000 + idx,
+                            "deleted_at": 3_000 if idx == 499 else None,
+                        }
+                        for idx in range(501)
+                    ],
+                )
+            with serving_features(set()) as flags:
+                calls.clear()
+                off = store.list_hosts(owner)
+                assert sum("FROM hosts" in sql for sql, _ in calls) == 1
+                flags.add(Feature.BOUNDED_STORE_READS)
+                calls.clear()
+                on = store.list_hosts(owner)
+        finally:
+            engine.dispose()
+
+    assert on == off
+    assert [host.name for host in on] == [
+        f"d1-{idx:04d}" for idx in reversed(range(501)) if idx != 499
+    ]
+    assert sum("ORDER BY hosts.name ASC" in sql for sql, _ in calls) == 2
+    assert [size for sql, size in calls if "hosts.host_id IN (" in sql] == [100] * 5 + [12]
