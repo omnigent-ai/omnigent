@@ -1673,10 +1673,8 @@ def insert_fts_bulk(
         return
     if not (session.bind and _supports_fts5(session.bind.dialect.name)):
         return
-    # 3 params per row; keep total < 999 (SQLite's safe SQLITE_MAX_VARIABLE_NUMBER
-    # on pre-3.32 builds). Newer SQLite raised the limit to 32766, but chunking at
-    # 300 is safe on all versions.
-    _CHUNK_SIZE = 300
+    # 3 params per row; keep total <= 100 on Cloudflare D1 and < 999 on SQLite.
+    _CHUNK_SIZE = 33 if session.bind.dialect.name == "cloudflare_d1" else 300
     for chunk_start in range(0, len(rows), _CHUNK_SIZE):
         chunk = rows[chunk_start : chunk_start + _CHUNK_SIZE]
         placeholders = ", ".join(f"(:item_id_{i}, :cid_{i}, :st_{i})" for i in range(len(chunk)))

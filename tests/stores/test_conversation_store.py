@@ -15597,3 +15597,346 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize("count", [0, 1, 199, 200, 201, 450])
+def test_append_items_boundary_retry_parity(
+    conversation_store: SqlAlchemyConversationStore, count: int
+) -> None:
+    """Probe order must not reorder results or let conflicting retries consume positions."""
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    store = conversation_store
+    items = [
+        _user_message(f"original {index}").model_copy(
+            update={"stable_id": f"{index:032x}", "created_by": "owner@example.test"}
+        )
+        for index in reversed(range(count))
+    ]
+    retries = [
+        _user_message("conflicting payload", "retry").model_copy(
+            update={"stable_id": item.stable_id}
+        )
+        for item in items
+    ]
+    fresh = _user_message("fresh").model_copy(update={"stable_id": "f" * 32})
+    duplicate = _user_message("must not win").model_copy(update={"stable_id": fresh.stable_id})
+    mixed = [fresh, *retries, duplicate, *retries[:1]]
+
+    def exercise(enabled: bool):
+        cid = store.create_conversation().id
+        with serving_features({Feature.BOUNDED_STORE_READS} if enabled else set()):
+            with patch.object(store_mod, "now_epoch", return_value=1_700_000_000):
+                with _capture_sql_with_params(store._conv_engine) as statements:
+                    saved = store.append(cid, items)
+            assert [row.id for row in saved] == [item.stable_id for item in items]
+            assert not any(row.deduplicated for row in saved)
+            if store._conv_engine.dialect.name == "sqlite":
+                probes = [
+                    (sql, args) for sql, args in statements if "FROM conversation_items" in sql
+                ]
+                size = 199 if enabled else 200
+                chunks = [min(size, count - start) for start in range(0, count, size)]
+                if enabled:
+                    assert [_extract_sql_limits(*probe) for probe in probes] == [
+                        [1] * chunk for chunk in chunks
+                    ]
+                    assert all(len(args) <= 999 for _, args in probes)
+                else:
+                    assert [len(args) - 2 for _, args in probes] == chunks
+            with patch.object(store_mod, "now_epoch", return_value=1_700_000_001):
+                result = store.append(cid, mixed)
+            assert result[0].data == fresh.data and not result[0].deduplicated
+            expected = [*saved, result[0], *saved[:1]]
+            assert result[1:] == [
+                row.model_copy(update={"deduplicated": True}) for row in expected
+            ]
+            with patch.object(store_mod, "now_epoch", return_value=1_700_000_002):
+                assert store.append(cid, []) == []
+                replay = store.append(cid, mixed)
+            assert replay == [row.model_copy(update={"deduplicated": True}) for row in result]
+        assert _stored_positions(store, cid) == list(range(count + 1))
+        assert _stored_next_position(store, cid) == count + 1
+        assert store.get_conversation(cid).updated_at == 1_700_000_001
+        assert store.list_items(cid, limit=count + 2).data == [*saved, result[0]]
+        return saved, result, replay
+
+    assert exercise(False) == exercise(True)
+
+
+def test_append_items_interleaved_pending_workspace_parity(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Replace in reverse order with a null counter and newer foreign rows under the same keys."""
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlConversation, current_workspace_id, workspace_scope
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    store = conversation_store
+    ws = current_workspace_id()
+
+    def message(index: int, response: str) -> NewConversationItem:
+        return _user_message(f"{response} {index}", response).model_copy(
+            update={"stable_id": f"{index:032x}"}
+        )
+
+    def replace(index: int) -> NewConversationItem:
+        item = message(index, "delivered")
+        return item.model_copy(update={"replaces_pending_id": item.stable_id})
+
+    def exercise(enabled: bool):
+        cid = store.create_conversation().id
+        with patch.object(store_mod, "now_epoch", return_value=1_700_000_000):
+            original = store.append(
+                cid,
+                [
+                    message(index, PENDING_INPUT_RESPONSE_ID if index % 2 else "saved")
+                    for index in range(5)
+                ],
+            )
+        with (
+            workspace_scope(ws + 1),
+            patch.object(store_mod, "now_epoch", return_value=1_700_000_100),
+        ):
+            store.create_conversation(conversation_id=cid)
+            foreign = store.append(cid, [message(index, "foreign") for index in range(10)])
+        with store._conv_session("test_setup") as session:
+            session.get(SqlConversation, (ws, cid)).next_position = None
+
+        batch = [message(5, "new"), replace(3), message(2, "retry"), replace(1), message(6, "new")]
+        with (
+            serving_features({Feature.BOUNDED_STORE_READS} if enabled else set()),
+            patch.object(store_mod, "now_epoch", return_value=1_700_000_010),
+        ):
+            result = store.append(cid, batch)
+            replay = store.append(cid, batch)
+        assert [row.deduplicated for row in result] == [False, False, True, False, False]
+        assert result[2] == original[2].model_copy(update={"deduplicated": True})
+        saved_at, delivered_at = 1_700_000_000, 1_700_000_010
+        assert [row.created_at for row in result] == [
+            delivered_at,
+            *([saved_at] * 3),
+            delivered_at,
+        ]
+        assert replay == [row.model_copy(update={"deduplicated": True}) for row in result]
+        assert store.list_pending_inputs_page(cid)[0] == []
+        assert store.list_items(cid).data == [
+            original[0],
+            result[3],
+            original[2],
+            result[1],
+            original[4],
+            result[0],
+            result[4],
+        ]
+        with store._conv_session("test_setup") as session:
+            for workspace, count in [(ws, 7), (ws + 1, 10)]:
+                rows = session.execute(
+                    select(SqlConversationItem.id, SqlConversationItem.position)
+                    .where(
+                        SqlConversationItem.workspace_id == workspace,
+                        SqlConversationItem.conversation_id == cid,
+                    )
+                    .order_by(SqlConversationItem.position)
+                ).all()
+                assert rows == [(f"{index:032x}", index) for index in range(count)]
+                assert session.get(SqlConversation, (workspace, cid)).next_position == count
+        with workspace_scope(ws + 1):
+            assert store.list_items(cid).data == foreign
+        return result, replay
+
+    assert exercise(False) == exercise(True)
+
+
+def test_append_bounded_off_whole_operation_sql_budget(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Count both pools, including transaction setup, lock, flush, and the FTS mirror."""
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    store = split_db_conversation_store
+    cid = store.create_conversation().id
+    with store._conv_session("test_setup") as session:
+        session.get(SqlConversation, (0, cid)).next_position = None
+    items = [
+        _user_message(str(index)).model_copy(update={"stable_id": f"{index:032x}"})
+        for index in range(201)
+    ]
+    engines = [store._engine, store._conv_engine]
+    with serving_features(set()), patch.object(store_mod, "now_epoch", return_value=1_700_000_000):
+        with recorded_statements(engines=engines) as fresh:
+            saved = store.append(cid, items)
+        with recorded_statements(engines=engines) as replay:
+            retried = store.append(cid, items)
+        with recorded_statements(engines=engines) as empty:
+            assert store.append(cid, []) == []
+    assert len(saved) == len(retried) == 201 and all(row.deduplicated for row in retried)
+    for statements, budget, probes in [(fresh, 13, 2), (replay, 7, 2), (empty, 5, 0)]:
+        assert len(statements) <= budget, statements
+        assert sum("conversation_items.id IN (" in sql for sql in statements) == probes
+        assert not any(
+            "FORCE INDEX" in sql.upper() or "UNION ALL" in sql.upper() for sql in statements
+        )
+    assert sum("max(conversation_items.position)" in sql.lower() for sql in fresh) == 1
+    assert not any("INSERT" in sql.upper() or "max(" in sql.lower() for sql in replay + empty)
+
+
+def test_append_bounded_mysql_hints_and_sqlite_plans(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Inspect the actual UNION branches, pending continuation, and fallback position seek."""
+    from omnigent.db.db_models import SqlConversation
+
+    store = split_db_conversation_store
+    engine = store._conv_engine
+    pending = _user_message("queued", PENDING_INPUT_RESPONSE_ID).model_copy(
+        update={"stable_id": "a" * 32}
+    )
+    delivered = pending.model_copy(
+        update={"response_id": "sent", "replaces_pending_id": pending.stable_id}
+    )
+    fresh = _user_message("fresh").model_copy(update={"stable_id": "b" * 32})
+
+    compiled: list[str] = []
+
+    def compile_mysql(_conn, clause, *_args):
+        compiled.append(str(clause.compile(dialect=mysql.dialect())))
+
+    for enabled in (False, True):
+        cid = store.create_conversation().id
+        store.append(cid, [pending, _user_message("existing")])
+        with store._conv_session("test_setup") as session:
+            session.get(SqlConversation, (0, cid)).next_position = None
+        compiled.clear()
+        event.listen(engine, "before_execute", compile_mysql)
+        try:
+            with (
+                serving_features({Feature.BOUNDED_STORE_READS} if enabled else set()),
+                _capture_sql_with_params(engine) as statements,
+            ):
+                store.append(cid, [delivered, fresh])
+        finally:
+            event.remove(engine, "before_execute", compile_mysql)
+        if not enabled:
+            assert any("conversation_items.id IN (" in sql for sql in compiled)
+            assert any("max(conversation_items.position)" in sql for sql in compiled)
+            assert not any("FORCE INDEX" in sql for sql in compiled)
+            continue
+
+        probe, tail = [
+            sql for sql in compiled if "ORDER BY conversation_items.created_at DESC" in sql
+        ]
+        assert "UNION ALL" in probe and probe.count("FORCE INDEX (PRIMARY)") == 2
+        assert "FORCE INDEX (PRIMARY)" in tail
+        [position] = [
+            sql for sql in compiled if "ORDER BY conversation_items.position DESC" in sql
+        ]
+        assert "FORCE INDEX (ix_conversation_items_conversation_id_position)" in position
+        plans = [
+            _explain_driver(store, sql, args)
+            for sql, args in statements
+            if "ORDER BY conversation_items." in sql
+        ]
+        probe_plan, tail_plan, position_plan = plans
+        for plan in plans:
+            assert "SCAN conversation_items" not in plan and "TEMP B-TREE" not in plan, plan
+        primary = "SEARCH conversation_items USING INDEX sqlite_autoindex_conversation_items_"
+        assert probe_plan.count(primary) == 2, probe_plan
+        assert primary in tail_plan and "created_at<?" in tail_plan, tail_plan
+        index = "ix_conversation_items_conversation_id_position"
+        assert f"USING COVERING INDEX {index}" in position_plan, position_plan
+
+
+@pytest.mark.parametrize("seeded", [False, True], ids=["fresh", "mixed"])
+def test_append_bounded_d1_raw_request_bind_limit(
+    monkeypatch: pytest.MonkeyPatch, seeded: bool
+) -> None:
+    """Compare a single bounded append to legacy batches reserving two binds for tenant keys."""
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlConversation, SqlConversationLabel
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    probes: list[str] = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100, (sql[:80], len(params))
+        if "FROM conversation_items" in sql and "created_at" in sql:
+            probes.append(sql)
+        if sql.split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        response = _d1_response(columns, cursor.fetchall())
+        response["result"][0]["meta"]["changes"] = max(cursor.rowcount, 0)
+        return httpx.Response(200, json=response)
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+        contextlib.ExitStack() as cleanup,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        uri = "cloudflare_d1://acct:token@db"
+        engine = create_engine(uri)
+        cleanup.callback(engine.dispose)
+        assert isinstance(engine.dialect, CloudflareD1Dialect)
+        for model in (SqlConversation, SqlConversationItem, SqlConversationLabel):
+            model.__table__.create(engine)
+        with patch.object(store_mod, "get_or_create_engine", return_value=engine):
+            store = SqlAlchemyConversationStore(uri)
+        items = [
+            _user_message(f"searchable {index}").model_copy(update={"stable_id": f"{index:032x}"})
+            for index in range(105)
+        ]
+        existing = items[::13] if seeded else []
+
+        def exercise(bounded: bool):
+            cid = ("b" if bounded else "a") * 32
+            with store._conv_session("test_setup") as session:
+                session.add(
+                    SqlConversation(id=cid, root_conversation_id=cid, created_at=1, updated_at=1)
+                )
+            if existing:
+                with serving_features(set()), patch.object(store_mod, "now_epoch", return_value=2):
+                    store.append(cid, existing)
+
+            def append_all():
+                if bounded:
+                    return store.append(cid, items)
+                return store.append(cid, items[:98]) + store.append(cid, items[98:])
+
+            probes.clear()
+            with serving_features({Feature.BOUNDED_STORE_READS} if bounded else set()):
+                with patch.object(store_mod, "now_epoch", return_value=3):
+                    saved = append_all()
+                with patch.object(store_mod, "now_epoch", return_value=4):
+                    replay = append_all()
+            assert probes and all(("UNION ALL" in sql) == bounded for sql in probes)
+            assert [row.id for row in saved] == [item.stable_id for item in items]
+            assert [row.deduplicated for row in saved] == [item in existing for item in items]
+            assert replay == [row.model_copy(update={"deduplicated": True}) for row in saved]
+            assert _stored_positions(store, cid) == list(range(105))
+            assert _stored_next_position(store, cid) == 105
+            indexed = backing.execute(
+                "SELECT item_id, search_text FROM conversation_items_fts "
+                "WHERE conversation_id = ? ORDER BY item_id",
+                (cid,),
+            ).fetchall()
+            assert indexed == [
+                (item.stable_id, f"searchable {index}") for index, item in enumerate(items)
+            ]
+            return saved, replay
+
+        assert exercise(False) == exercise(True)
