@@ -885,9 +885,10 @@ def harness_cli_unusable_reason(harness: str) -> str | None:
     key = _all_harness_name_to_key().get(harness)
     if spec is None or key is None:
         return None
-    binary = harness_cli_binary(key)
+    resolution_errors: list[str] = []
+    binary = _resolve_harness_cli_binary(key, spec, resolution_errors=resolution_errors)
     if binary is None:
-        return f"{spec.binary} was not found"
+        return resolution_errors[0] if resolution_errors else f"{spec.binary} was not found"
     if spec.min_version is None and spec.max_version_exclusive is None:
         return None
     sig = _binary_signature(binary)
