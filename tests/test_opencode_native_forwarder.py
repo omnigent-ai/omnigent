@@ -1558,7 +1558,10 @@ async def test_usage_accumulates_across_tui_session_switches() -> None:
     assert usage["cumulative_output_tokens"] == 3
 
 
-@pytest.mark.parametrize("left_root_history", ["read", "reconnect", "late_usage", "deleted"])
+@pytest.mark.parametrize(
+    "left_root_history",
+    ["read", "reconnect", "late_usage", "deleted", "unreadable_then_reconnect"],
+)
 async def test_relaunch_after_a_tui_switch_keeps_the_usage_of_the_root_it_left(
     tmp_path: Path, left_root_history: str
 ) -> None:
@@ -1584,6 +1587,7 @@ async def test_relaunch_after_a_tui_switch_keeps_the_usage_of_the_root_it_left(
         "reconnect": [unavailable],
         "late_usage": [unavailable] * 9,
         "deleted": [OpenCodeClientError("not found", status_code=404)],
+        "unreadable_then_reconnect": [unavailable] * 9,
     }[left_root_history]
 
     relaunched_server = _RecordingServerClient()
@@ -1594,10 +1598,17 @@ async def test_relaunch_after_a_tui_switch_keeps_the_usage_of_the_root_it_left(
     if left_root_history == "reconnect":
         await relaunched.catch_up_from_history()
     await _tui_turn(relaunched, "ses_2", "msg_u3", "msg_a3", cost=0.04, tokens=_tokens(3))
+    if left_root_history in ("late_usage", "unreadable_then_reconnect"):
+        # Posts resume without the root after a few failed reads per connection.
+        repeated_edge = _step_ended("msg_a3", sessionID="ses_2", cost=0.04, tokens=_tokens(3))
+        await relaunched.handle_event(repeated_edge)
+        failed_reads = 9 - len(opencode.history_errors[_FIX_SESSION])
+        assert failed_reads == fwd_mod._LEFT_ROOT_RESTORE_ATTEMPTS
     if left_root_history == "late_usage":
-        # Still unreadable, so nothing posted until the left root's own totals arrive.
-        assert _datas(relaunched_server.posts, "external_session_usage") == []
         await relaunched.handle_event(final_usage)
+    elif left_root_history == "unreadable_then_reconnect":
+        opencode.history_errors[_FIX_SESSION].clear()
+        await relaunched.catch_up_from_history()
 
     def cumulative(post: dict[str, Any]) -> tuple[float, int, int, int]:
         return (
@@ -1624,8 +1635,9 @@ async def test_relaunch_after_a_tui_switch_keeps_the_usage_of_the_root_it_left(
     expected = {
         "read": [before_relaunch, after_relaunch],
         "reconnect": [before_relaunch, after_relaunch],
-        "late_usage": [after_relaunch],
+        "late_usage": [(0.06, 23, 2, 0), after_relaunch],
         "deleted": [(0.02, 20, 1, 0), (0.06, 23, 2, 0)],
+        "unreadable_then_reconnect": [(0.06, 23, 2, 0), after_relaunch],
     }[left_root_history]
     assert cumulative(_datas(server.posts, "external_session_usage")[-1]) == before_relaunch
     relaunched_posts = _datas(relaunched_server.posts, "external_session_usage")

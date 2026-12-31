@@ -89,6 +89,8 @@ _MAX_DEDUPE_KEYS = 8192
 _MAX_BLOCKED_ON_CHARS = 200
 # Usage callbacks must not park the event consumer behind an unlimited read timeout.
 _USAGE_POST_TIMEOUT_SECONDS = 30.0
+# Failed passes over left roots' history, per connection, before usage posts without them.
+_LEFT_ROOT_RESTORE_ATTEMPTS = 3
 
 _JsonMapping: TypeAlias = Mapping[str, object]
 
@@ -660,8 +662,9 @@ class OpenCodeNativeForwarder:
         self._blocked_replies: dict[str, tuple[str, int]] = {}
         # Root session id -> its usage, including roots the TUI switched away from.
         self._usage_by_root: dict[str, _RootUsage] = {}
-        # Left roots whose history read failed; usage posts wait until they are restored.
+        # Left roots whose history read failed; usage posts wait while attempts remain.
         self._unrestored_roots: set[str] = set()
+        self._restore_attempts_left = _LEFT_ROOT_RESTORE_ATTEMPTS
         self._last_usage_signature: tuple[tuple[str, object], ...] | None = None
         # Last model mirrored to Omnigent (``provider/id``), to dedupe switches.
         self._last_model: str | None = None
@@ -1448,11 +1451,11 @@ class OpenCodeNativeForwarder:
         Cumulative fields come from ``session.usage.updated`` when seen, else
         the sum of per-step usage; the latest step's input + cache tokens drive
         the context ring. Deduped so repeated edges don't spam identical posts.
-        Withheld while a left root's usage is unknown, so a partial sum never posts.
+        Withheld while a left root's usage is unknown and restore attempts remain.
         """
-        if self._unrestored_roots:
+        if self._unrestored_roots and self._restore_attempts_left > 0:
             await self._restore_left_root_usage()
-            if self._unrestored_roots:
+            if self._unrestored_roots and self._restore_attempts_left > 0:
                 return
         if not any(
             usage.steps or usage.compactions or usage.totals is not None
@@ -2218,7 +2221,7 @@ class OpenCodeNativeForwarder:
                 self._unrestored_roots.add(root_id)
 
     async def _restore_left_root_usage(self) -> None:
-        """Merge left roots' history usage; a failed read is retried by the next usage post."""
+        """Merge left roots' history usage; a failed pass uses up one restore attempt."""
         for root_id in list(self._unrestored_roots):
             try:
                 messages = await self._opencode.list_messages(root_id)
@@ -2236,6 +2239,13 @@ class OpenCodeNativeForwarder:
             for message in messages:
                 if isinstance(message, Mapping):
                     self._record_history_usage(root_id, message)
+        if self._unrestored_roots:
+            self._restore_attempts_left -= 1
+            if self._restore_attempts_left == 0:
+                _logger.warning(
+                    "OpenCode forwarder is reporting usage without unreadable sessions=%s",
+                    sorted(self._unrestored_roots),
+                )
 
     def _mark_history_message(self, message: Mapping[str, Any]) -> None:
         """Pre-mark one history message's dedupe keys and record its usage."""
@@ -2277,8 +2287,9 @@ class OpenCodeNativeForwarder:
         The live stream never replays missed events, so after a reconnect the
         forwarder re-reads ``GET /api/session/{id}/message`` past the cursor
         and feeds unseen content through the normal post paths; dedupe keys
-        suppress anything already posted.
+        suppress anything already posted. Each connection retries left roots' usage.
         """
+        self._restore_attempts_left = _LEFT_ROOT_RESTORE_ATTEMPTS
         if not await self._resolve_join_cursor():
             return
         try:
