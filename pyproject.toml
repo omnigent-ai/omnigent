@@ -110,7 +110,7 @@ dependencies = [
     # baseline install — every CUJ command in the README depends on at
     # least one of them, so making them optional just forces every user
     # to remember `--extra all`. Issue #406.
-    "claude-agent-sdk>=0.1.62",
+    "claude-agent-sdk>=0.1.64",
     "openai-agents>=0.0.17",
     "PyJWT[crypto]>=2.8,<3",
     "argon2-cffi>=23.1,<26",

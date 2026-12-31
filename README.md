@@ -118,6 +118,15 @@ Or with [Homebrew](https://github.com/omnigent-ai/homebrew-tap):
 brew install omnigent-ai/tap/omnigent
 ```
 
+Upgrade a Homebrew install with `brew upgrade omnigent-ai/tap/omnigent`;
+`omni upgrade` prints that command instead of changing Homebrew's files. To
+build the latest `main` instead of a release, run
+`brew install --HEAD omnigent-ai/tap/omnigent`, and update it later with
+`brew upgrade --fetch-HEAD omnigent-ai/tap/omnigent`. A HEAD build downloads
+the web UI's npm packages while it builds. It also reuses the latest release's
+dependency pins, so a dependency added on `main` since that release is missing
+until the next one.
+
 For source builds on networks that require package mirrors, replace these example
 URLs with your mirrors:
 
@@ -214,14 +223,16 @@ release) pointing here. To update:
 
 ```bash
 omni upgrade            # detects how you installed, drains & stops the local
-                        # server, then runs the matching upgrade command
+                        # server, runs the matching upgrade command, then
+                        # restarts the server + host on the new version
 omni upgrade --check    # just report whether a newer release is available
 ```
 
 `omni upgrade` waits for in-flight agent sessions to finish before stopping the
-local server (pass `--force` to stop them immediately); the next `omni` command
-brings the server back up on the new version. Source checkouts update with
-`git pull` instead. Silence the notice with `OMNIGENT_NO_UPDATE_CHECK=1`.
+local server (pass `--force` to stop them immediately), then brings the server
+and host daemon it stopped back up on the new version (pass `--no-restart` to
+leave them down). Source checkouts update with `git pull` instead. Silence the
+notice with `OMNIGENT_NO_UPDATE_CHECK=1`.
 
 If a `uv tool` install fails to start a sandbox with a `mutable hard-link alias`
 error, reinstall its dependencies as copies. The check depends on the installed

@@ -319,24 +319,34 @@ def test_usage_accumulation_and_finalize() -> None:
     assert _finalize_usage({}) is None
 
 
-def test_usage_accumulates_copilot_aic_cost() -> None:
+@pytest.mark.parametrize(
+    ("first_nano_aiu", "second_nano_aiu", "expected_cost"),
+    [
+        (1_832_000_000, 68_000_000, 0.019),
+        (0, 0, 0.0),
+        (0, 68_000_000, 0.00068),
+        (1_832_000_000, 0, 0.01832),
+    ],
+)
+def test_usage_accumulates_copilot_aic_cost(
+    first_nano_aiu: int, second_nano_aiu: int, expected_cost: float
+) -> None:
     # ``copilotUsage.totalNanoAiu`` (the authoritative AI-credit cost) is summed
     # across the turn's usage events and converted to ``cost_usd`` in finalize:
     # 1 AIC = 1e9 nano-AIU = $0.01, so nano-AIU / 1e11 = USD.
     acc: dict[str, int] = {}
     _accumulate_usage(
         acc,
-        {"inputTokens": 10, "outputTokens": 2, "copilotUsage": {"totalNanoAiu": 1_832_000_000}},
+        {"inputTokens": 10, "outputTokens": 2, "copilotUsage": {"totalNanoAiu": first_nano_aiu}},
     )
     _accumulate_usage(
         acc,
-        {"inputTokens": 3, "outputTokens": 1, "copilotUsage": {"totalNanoAiu": 68_000_000}},
+        {"inputTokens": 3, "outputTokens": 1, "copilotUsage": {"totalNanoAiu": second_nano_aiu}},
     )
     usage = _finalize_usage(acc)
     assert usage is not None
     assert usage["input_tokens"] == 13
-    # (1_832_000_000 + 68_000_000) / 1e11 = 0.019 USD (1.9 AIC).
-    assert usage["cost_usd"] == pytest.approx(0.019)
+    assert usage["cost_usd"] == pytest.approx(expected_cost)
     # The private accumulator key must not leak into the usage dict.
     assert "_cost_nano_aiu" not in usage
 

@@ -377,8 +377,12 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
     assert found.endswith(f"{mandate}\n\n{router}\n\n{_guided(routed)}")
     assert _parts(found) == ["routing", "ticket work"]
     assert PROMPT_ANSWER_POLICY in found
-    assert "owner's own OK for that exact action and that one prompt" in _flat(found)
-    assert "Blanket permission, agent comments and role messages never count" in _flat(found)
+    assert "Decline or cancel a prompt, or answer a plain question" in _flat(found)
+    assert "The server refuses any other accept" in _flat(found)
+    assert (
+        "some prompts can't be answered by the router at all; a person must answer those"
+        in _flat(found)
+    )
     assert (
         "If the tool refuses a prompt as over budget, ask the owner to answer it in person."
         in _flat(found)

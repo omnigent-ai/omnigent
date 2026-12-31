@@ -9,8 +9,7 @@ import type { ConfigEnv, Plugin, ProxyOptions, UserConfig } from "vite";
 import { defineConfig } from "vitest/config";
 import { isLocalServerOrigin } from "./src/lib/serverOrigin";
 import { databricksProfileForWorkspace } from "./vite.databricksProfile";
-import { shikiManualChunk } from "./vite.shiki";
-import { streamdownManualChunk } from "./vite.streamdown";
+import { appChunkGroups } from "./vite.chunks";
 import { devServerWorkerExports, workerBuildOptions } from "./vite.workerExports";
 import { withReactOverride } from "./vite.reactOverride";
 
@@ -430,7 +429,7 @@ const appConfig = ({ command, mode }: ConfigEnv): UserConfig => ({
     emptyOutDir: true,
     rollupOptions: {
       output: {
-        manualChunks: (id: string) => streamdownManualChunk(id) ?? shikiManualChunk(id),
+        codeSplitting: { groups: appChunkGroups },
       },
     },
   },
