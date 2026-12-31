@@ -38,7 +38,10 @@ from omnigent.server._elicitation_registry import (
 from omnigent.server.feature_flags import child_questions_to_parent_stamp
 from omnigent.server.schemas import ChildQuestionWake, ElicitationResult
 from omnigent.stores import AgentStore, ConversationStore
-from omnigent.tools._elicitation_schema import validate_content_against_schema
+from omnigent.tools._elicitation_schema import (
+    has_codex_approval_metadata,
+    validate_content_against_schema,
+)
 
 PARENT_QUESTION_WINDOW_S = 60.0
 QUESTION_PAYLOAD_MAX_BYTES = 16000
@@ -155,8 +158,7 @@ def _question_schema(params: dict[str, Any], source: str | None) -> dict[str, An
         return None
     if params.get("is_blocking") is False:
         return None
-    meta = params.get("_meta")
-    if isinstance(meta, dict) and meta.get("codex_approval_kind") is not None:
+    if has_codex_approval_metadata(params):
         return None
     if source == "codex-native":
         if (

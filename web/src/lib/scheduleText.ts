@@ -309,6 +309,8 @@ const RUN_FAILURES: Readonly<Record<string, RunFailure>> = {
     stage: "Schedule",
     reason: "The session was waiting for an approval or an answer, so this run was skipped.",
   },
+  agent_reported_blocked: { stage: "Blocked", reason: "The agent reported the run as blocked." },
+  agent_reported_failed: { stage: "Agent", reason: "The agent reported the run as failed." },
 };
 
 /**

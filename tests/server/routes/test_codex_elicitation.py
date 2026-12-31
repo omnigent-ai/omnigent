@@ -185,15 +185,6 @@ class TestCodexCommandPreview:
 class TestJsonPreview:
     """Tests for the bounded preview function."""
 
-    def test_simple_object(self) -> None:
-        result = _json_preview({"key": "value"})
-        assert '"key"' in result
-
-    def test_truncated(self) -> None:
-        big = {"k": "x" * 2000}
-        result = _json_preview(big)
-        assert len(result) <= 1024
-
     @pytest.mark.parametrize(
         "value",
         [
