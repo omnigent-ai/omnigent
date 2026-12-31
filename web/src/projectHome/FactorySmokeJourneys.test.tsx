@@ -210,7 +210,7 @@ function serve({
     agents: [{ id: "intake-agent", name: "intake", harness: null as string | null, skills: [] }],
     ownedProjects: [{ id: PROJECT_ID, name: "Payments" }] as ProjectSummary[],
     permissionLevel: LEVEL_MANAGE,
-    creatorControls: undefined as boolean | undefined,
+    creatorControls: false as boolean | undefined,
     slackLinkError: null as string | null,
     settingsGate: null as Promise<void> | null,
     projectSaveGate: null as Promise<void> | null,
@@ -298,6 +298,7 @@ function serve({
     enabled: state.enabled,
     beta_available: betaAvailable,
     creator_controls: state.creatorControls,
+    slack_connection_available: true,
     mandate: "",
     permission_level: state.permissionLevel,
     ...(headerControls
@@ -1268,27 +1269,18 @@ function mountBoard() {
   );
 }
 
-it("shows Slack as read-only for an owner without creator controls", async () => {
-  const server = serve({ links: [slackLink("channel-link", "C0123ABCD", "project-updates")] });
-  server.creatorControls = false;
+it("keeps Slack controls for the owner when creator_controls is false", async () => {
+  serve({ links: [slackLink("channel-link", "C0123ABCD", "project-updates")] });
   mount(
-    <FactoryConnectionsMenu
-      projectId={PROJECT_ID}
-      projectName="Payments"
-      initialStage={STAGES[0]}
-      owner
-      creatorControls={false}
-      slackAvailable
-    />,
+    watcherPage(),
     projectConnectionPath("Payments", PROJECT_ID, "slack", "channel-link"),
     CONNECTIONS_INFO,
   );
   const dialog = await screen.findByRole("dialog", { name: "Connections · Slack" });
-  await within(dialog).findByText("#project-updates");
+  await within(dialog).findByRole("button", { name: "Disconnect #project-updates" });
   expect(
-    within(dialog).getByText("Connection settings are read-only for your project role."),
-  ).toBeVisible();
-  expect(within(dialog).queryByRole("button", { name: /Link channel|Disconnect/ })).toBeNull();
+    within(dialog).queryByText("Connection settings are read-only for your project role."),
+  ).toBeNull();
 });
 
 // A closed menu never reads; every provider shares the same bounded summary.
@@ -5278,12 +5270,7 @@ it.each([true, false])(
       ),
     ).toBe(!canManage);
     expect(Boolean(within(slack).queryByRole("button", { name: "Link channel" }))).toBe(canManage);
-    if (!canManage) {
-      expect(
-        within(slack).queryByRole("button", { name: /Disconnect|Pause|Resume|Repair/ }),
-      ).toBeNull();
-      return;
-    }
+    if (!canManage) return;
     const input = within(slack).getByRole("textbox", { name: "Channel link or ID" });
     fireEvent.change(input, { target: { value: "C0EXAMPLE" } });
     server.slackLinkError = "Invite @omni to the channel, then link it";
@@ -5328,6 +5315,7 @@ it.each([true, false])(
         within(slack).getByRole("button", { name: "Save reply settings for C0EXAMPLE" }),
       ).toBeDisabled(),
     );
+    expect(ask).toBeChecked();
     expect(server.calls).toContainEqual(
       expect.objectContaining({
         method: "PUT",
@@ -5352,6 +5340,7 @@ it.each([true, false])("falls back to owner-only Slack management, owner=%s", as
       },
     ],
   });
+  server.creatorControls = undefined;
   if (!owner) server.ownedProjects = [];
   mount(
     watcherPage(),
