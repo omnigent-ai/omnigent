@@ -3280,7 +3280,7 @@ describe("Factory ticket board levels", () => {
         content_type: contentType,
       };
       const preview = `![${filename}](${filePath}/content)`;
-      const markdownFileLink = `[${filename}](${filePath}/content)`;
+      const markdownFileLink = `[${filename}](${filePath}/content "Project file")`;
       const textBySource: Record<string, string> = {
         image: `${preview} [![linked](${filePath}/content)](https://example.test/report) [**![file link](${filePath}/content)**](${filePath}/content)`,
         attachment: ticketMediaMarkdown(filename, `${filePath}/content`, true),
@@ -3350,7 +3350,10 @@ describe("Factory ticket board levels", () => {
           contentType === "video/mp4"
             ? await activity.findByLabelText("file link")
             : await activity.findByRole("img", { name: "file link" });
-        expect(fileLink.closest("a")).toHaveAttribute("href", `${filePath}/content`);
+        expect(fileLink.closest("a")).toHaveAttribute(
+          "href",
+          `${window.location.origin}/projects/${PROJECT_ID}?projectId=${PROJECT_ID}&artifact=${fileId}`,
+        );
         expect(fileLink.closest("button")).toBeNull();
         if (contentType === "video/mp4")
           expect(await activity.findByLabelText(filename, { selector: "video" })).toHaveAttribute(
@@ -3359,15 +3362,23 @@ describe("Factory ticket board levels", () => {
       }
       if (isLink || source === "attachment")
         expect(recorded.filter(({ path }) => path.startsWith(filePath))).toHaveLength(0);
-      const opener = await activity.findByRole(isLink ? "link" : "button", {
-        name:
-          source === "image" || (source === "output" && contentType === "image/png")
-            ? `Open ${filename}`
-            : filename,
-      });
+      const opener = await activity.findByRole(
+        isLink || source === "attachment" ? "link" : "button",
+        {
+          name:
+            source === "image" || (source === "output" && contentType === "image/png")
+              ? `Open ${filename}`
+              : filename,
+        },
+      );
+      if (source === "attachment") expect(opener).not.toHaveAttribute("title");
+      if (source === "link") expect(opener).toHaveAttribute("title", "Project file");
       if (isLink) {
         expect(opener.tagName).toBe("A");
-        expect(opener).toHaveAttribute("href", `${basePath}${filePath}/content`);
+        expect(opener).toHaveAttribute(
+          "href",
+          `${window.location.origin}${basePath}/projects/${PROJECT_ID}?projectId=${PROJECT_ID}&artifact=${fileId}`,
+        );
         expect(opener).toHaveTextContent(filename);
         expect(opener.querySelector("svg")).toBeNull();
         expect(opener.querySelector(".break-all")).toBeNull();
@@ -4601,11 +4612,11 @@ describe("Factory board cursor and draft handling", () => {
   });
 
   it.each([
-    ["an attached text file", (url: string) => ticketMediaMarkdown("notes.md", url, true), true],
-    ["a typed project-file link", (url: string) => `[notes.md](${url})`, false],
+    ["an attached text file", (url: string) => ticketMediaMarkdown("notes.md", url, true)],
+    ["a typed project-file link", (url: string) => `[notes.md](${url})`],
   ])(
-    "posted description with %s: only the attachment opens the file viewer",
-    async (_kind, link, opens) => {
+    "opens the project file viewer on a plain primary click in a posted description with %s",
+    async (_kind, link) => {
       const notesId = "f".repeat(32);
       const filesPath = `/v1/projects/${PROJECT_ID}/files`;
       const notes = {
@@ -4643,13 +4654,7 @@ describe("Factory board cursor and draft handling", () => {
       });
       renderHome(true);
       const panel = await openTicketCard();
-      if (!opens) {
-        await within(panel).findByText("Read the notes.");
-        expect(within(panel).queryByRole("button", { name: "notes.md" })).toBeNull();
-        expect(screen.queryByRole("dialog")).toBeNull();
-        return;
-      }
-      fireEvent.click(await within(panel).findByRole("button", { name: "notes.md" }));
+      fireEvent.click(await within(panel).findByRole("link", { name: "notes.md" }));
       const viewer = await screen.findByRole("dialog");
       expect(await within(viewer).findByRole("heading", { name: "Notes" })).toBeInTheDocument();
     },

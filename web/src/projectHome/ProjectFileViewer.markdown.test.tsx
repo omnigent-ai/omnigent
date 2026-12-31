@@ -1,8 +1,20 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { expect, it } from "vitest";
+// Guards authenticated Markdown file navigation, native downloads, comment targets, and preview formats.
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, it } from "vitest";
+import { useMutation } from "@tanstack/react-query";
+import { RoutingProvider, basenamedRouting } from "@/lib/routing";
+import { isDatabricksWorkspace, setOmnigentHostConfig } from "@/lib/host";
+import { DisplayedTranscriptContext } from "@/components/chat/displayedTranscript";
+import { ComposerSessionLinksMenu } from "@/components/composer/ComposerSessionLinks";
+import { pinSessionLink, resetPinnedSessionLinksForTests } from "@/lib/pinnedSessionLinks";
 import { isProjectTextFile } from "@/lib/attachments";
+import { WorkspaceFileLink } from "@/components/blocks/ChatMarkdown";
+import { projectLinkHref } from "@/lib/projectLinkUrl";
+import { FactoryTicketDescription } from "./FactoryTicketInlineEditor";
+import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
+import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
-import { TicketMarkdown } from "./FactoryTicketMarkdown";
+import { FoldedTicketMarkdown, TicketMarkdown } from "./FactoryTicketMarkdown";
 import { FactoryTicketOutputLink } from "./FactoryTicketOutputLink";
 import { ProjectFilesView } from "./ProjectFilesView";
 import { ProjectFileViewerHost } from "./ProjectFileViewer";
@@ -27,6 +39,213 @@ const names = ["notes.md", "notes.MD", "notes.markdown", "ticket-2-example-desig
 const cases = entries.flatMap((entry) =>
   markdownTypes.flatMap((mime) => names.map((name) => ({ entry, mime, name }))),
 );
+
+const linkedProjectId = "b".repeat(32);
+const fileId = "a".repeat(32);
+const reportLink = `[report](/v1/projects/${linkedProjectId}/files/${fileId}/content)`;
+const noAction = () => {};
+afterEach(resetPinnedSessionLinksForTests);
+
+function AskCard() {
+  const answer = useMutation({ mutationFn: async (_text: string) => {} });
+  return (
+    <FactoryTicketDecision
+      projectId={linkedProjectId}
+      ask={{ reason: "question", question: reportLink, responders: ["reader@example.com"] }}
+      viewerId="reader@example.com"
+      identities={undefined}
+      canAnswer={false}
+      answer={answer}
+    />
+  );
+}
+
+it.each(["description", "ask card", "final result", "folded comment"])(
+  "opens a project file from the embedded ticket %s without a raw API anchor",
+  async (surface) => {
+    const state = await serve("reader@example.com");
+    expect(isDatabricksWorkspace()).toBe(true);
+    Object.assign(state.file, { id: fileId, user_id: "reader@example.com" });
+    state.onRequest = ({ url }) => {
+      if (url.pathname.endsWith(`/files/${fileId}`)) return json(state.file);
+      if (url.pathname.endsWith("/final-result"))
+        return json({
+          stage_id: "done",
+          last_position: 1,
+          stage_settings_fingerprint: "settings",
+          state: "present",
+          result: {
+            event_id: "result",
+            position: 1,
+            text: reportLink,
+            user_id: "reader@example.com",
+            session_id: null,
+            created_at: 0,
+          },
+        });
+      return undefined;
+    };
+    const ui =
+      surface === "description" ? (
+        <FactoryTicketDescription
+          projectId={linkedProjectId}
+          description={reportLink}
+          value={reportLink}
+          canEdit={false}
+          editing={false}
+          busy={false}
+          saving={false}
+          onChange={noAction}
+          onSave={noAction}
+          onStart={noAction}
+          onCancel={noAction}
+        />
+      ) : surface === "ask card" ? (
+        <AskCard />
+      ) : surface === "final result" ? (
+        <FactoryTicketFinalResult
+          projectId={linkedProjectId}
+          ticket={{ id: "ticket", stage_id: "done", last_position: 1 }}
+          fingerprint="settings"
+          active
+          updating={false}
+          fallbackSessionId={null}
+        />
+      ) : (
+        <FoldedTicketMarkdown projectId={linkedProjectId}>{reportLink}</FoldedTicketMarkdown>
+      );
+    mount(<RoutingProvider value={basenamedRouting("/workspace/omnigent")}>{ui}</RoutingProvider>);
+    const link = await screen.findByRole("link", { name: "report" });
+    const fileRequests = () =>
+      state.requests.filter(({ url }) => url.pathname.includes(`/files/${fileId}`));
+    expect(fileRequests()).toHaveLength(0);
+    fireEvent.click(link);
+    expect(await screen.findByRole("dialog")).toBeVisible();
+    // The first viewer also loads the editor bundle lazily.
+    expect(await screen.findByText(state.content as string, {}, { timeout: 5000 })).toBeVisible();
+    expect(fileRequests().length).toBeGreaterThan(0);
+    for (const anchor of window.document.querySelectorAll("a[href]"))
+      expect(new URL((anchor as HTMLAnchorElement).href).pathname).not.toMatch(/^\/v1\//);
+    expect(new URL((link as HTMLAnchorElement).href).pathname).toBe(
+      `/workspace/omnigent/projects/${linkedProjectId}`,
+    );
+    expect(new URL((link as HTMLAnchorElement).href).searchParams.get("artifact")).toBe(fileId);
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: /close/i }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    if (surface !== "description") return;
+    for (const options of [
+      { ctrlKey: true },
+      { metaKey: true },
+      { shiftKey: true },
+      { altKey: true },
+      { button: 1 },
+    ]) {
+      expect(fireEvent.click(link, options)).toBe(true);
+      expect(screen.queryByRole("dialog")).toBeNull();
+    }
+    link.setAttribute("download", "report.md");
+    expect(fireEvent.click(link)).toBe(true);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    link.removeAttribute("download");
+  },
+  10000,
+);
+
+it("gives chat file links a viewer route while preserving saved destinations and downloads", async () => {
+  await serve("reader@example.com");
+  const href = `/v1/projects/${linkedProjectId}/files/${fileId}/content`;
+  const routing = basenamedRouting("/workspace/omnigent");
+  mount(
+    <RoutingProvider value={routing}>
+      <WorkspaceFileLink href={href}>report</WorkspaceFileLink>
+      <WorkspaceFileLink href={`${href}?comment=target`}>review</WorkspaceFileLink>
+      <WorkspaceFileLink href={href} download="report.md">
+        download
+      </WorkspaceFileLink>
+      <WorkspaceFileLink href={`https://files.example.com${href}`}>external</WorkspaceFileLink>
+    </RoutingProvider>,
+  );
+  const viewer = new URL((screen.getByRole("link", { name: "report" }) as HTMLAnchorElement).href);
+  expect(viewer.pathname).toBe(`/workspace/omnigent/projects/${linkedProjectId}`);
+  expect(viewer.searchParams.get("artifact")).toBe(fileId);
+  expect(projectLinkHref(`${window.location.origin}${href}`)).toBe(
+    `${window.location.origin}${href}`,
+  );
+  expect(
+    new URL(
+      (screen.getByRole("link", { name: "review" }) as HTMLAnchorElement).href,
+    ).searchParams.get("comment"),
+  ).toBe("target");
+  expect(screen.getByRole("link", { name: "external" })).toHaveAttribute(
+    "href",
+    `https://files.example.com${href}`,
+  );
+  const download = screen.getByRole("link", { name: "download" });
+  expect(new URL((download as HTMLAnchorElement).href).pathname).toBe(href);
+  expect(fireEvent.click(download)).toBe(true);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("keeps query-based downloads raw in chat and Markdown Preview", async () => {
+  const state = await serve();
+  const href = "/v1/projects/project/files/other/content?download=1";
+  state.content = `[Preview download](${href})`;
+  const checkDownload = async (surface: "Chat" | "Preview") => {
+    mount(
+      surface === "Chat" ? (
+        <WorkspaceFileLink href={`${window.location.origin}${href}`}>
+          Chat download
+        </WorkspaceFileLink>
+      ) : (
+        <ProjectFileViewerHost projectId="project" level={1} />
+      ),
+      undefined,
+      ["/?artifact=file"],
+    );
+    const link = (await screen.findByRole("link", {
+      name: `${surface} download`,
+    })) as HTMLAnchorElement;
+    expect(link.href).toBe(`${window.location.origin}${href}`);
+    for (const options of [{}, { ctrlKey: true }, { metaKey: true }, { button: 1 }]) {
+      expect(fireEvent.click(link, options)).toBe(true);
+    }
+    if (surface === "Preview") expect(screen.getByRole("dialog")).toBeVisible();
+    cleanup();
+  };
+  await checkDownload("Chat");
+  await checkDownload("Preview");
+  expect(state.requests.some(({ url }) => url.pathname.endsWith("/files/other"))).toBe(false);
+});
+
+it("keeps a legacy file pin selected while its menu anchor opens the viewer page", async () => {
+  await serve("reader@example.com");
+  setOmnigentHostConfig({ fetcher: globalThis.fetch, serverIdentity: "https://app.example.com" });
+  const href = `/v1/projects/${linkedProjectId}/files/${fileId}/content`;
+  expect(
+    pinSessionLink("session", {
+      kind: "url",
+      target: `${window.location.origin}${href}`,
+      label: "report",
+    }),
+  ).toBe("pinned");
+  mount(
+    <RoutingProvider value={basenamedRouting("/workspace/omnigent")}>
+      <DisplayedTranscriptContext.Provider value="session">
+        <WorkspaceFileLink href={`${window.location.origin}${href}`}>report</WorkspaceFileLink>
+      </DisplayedTranscriptContext.Provider>
+      <ComposerSessionLinksMenu conversationId="session" />
+    </RoutingProvider>,
+  );
+  expect(screen.getByRole("button", { name: "Unpin report" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Session links" }));
+  const menu = await screen.findByRole("dialog", { name: "Session links" });
+  const link = within(menu).getByRole("link", { name: /report/ }) as HTMLAnchorElement;
+  expect(new URL(link.href).pathname).toBe(`/workspace/omnigent/projects/${linkedProjectId}`);
+  expect(new URL(link.href).searchParams.get("artifact")).toBe(fileId);
+});
 
 it.each(cases)("renders $entry: $mime, $name", async ({ entry, mime, name }) => {
   const state = await serve();
@@ -69,7 +288,7 @@ it.each(cases)("renders $entry: $mime, $name", async ({ entry, mime, name }) => 
         {`[Open design](/v1/projects/${projectId}/files/${id}/content "omnigent-ticket-text-attachment")`}
       </TicketMarkdown>,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Open design" }));
+    fireEvent.click(await screen.findByRole("link", { name: "Open design" }));
   }
   expect(await screen.findByRole("heading", { name: "Example design" })).toBeVisible();
   expect(screen.getByRole("table")).toBeVisible();
@@ -134,4 +353,22 @@ it("applies the text preview size gate to application/markdown", async () => {
     await screen.findByText("File is too large to preview. Download to open it."),
   ).toBeVisible();
   expect(state.requests.some(({ url }) => url.pathname.endsWith("/content"))).toBe(false);
+});
+
+it("keeps linked media previews as viewer-page anchors without a nested viewer trigger", async () => {
+  const state = await serve("reader@example.com");
+  Object.assign(state.file, { id: fileId, content_type: "video/mp4" });
+  state.onRequest = ({ url }) =>
+    url.pathname.endsWith(`/files/${fileId}`) ? json(state.file) : undefined;
+  const href = `/v1/projects/${linkedProjectId}/files/${fileId}/content`;
+  mount(
+    <TicketMarkdown projectId={linkedProjectId}>{`[![Preview](${href})](${href})`}</TicketMarkdown>,
+  );
+  const link = await screen.findByRole("link");
+  const destination = new URL((link as HTMLAnchorElement).href);
+  expect(destination.pathname).toBe(`/projects/${linkedProjectId}`);
+  expect(destination.searchParams.get("artifact")).toBe(fileId);
+  expect(link.querySelector("button")).toBeNull();
+  expect(fireEvent.click(link, { ctrlKey: true })).toBe(true);
+  expect(screen.queryByRole("dialog")).toBeNull();
 });

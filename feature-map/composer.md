@@ -452,6 +452,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   containing only links the user pinned. Pin or unpin an HTTP(S) link from its
   message control, or paste an address into the menu. Bare local or IP addresses
   use HTTP; credentials are rejected. Each row opens its link and can unpin it.
+  Project-file content pins open the in-app file viewer, including in embedded
+  deployments, and keep comment targets. Query-based downloads keep their content URL.
   Up to eight pins are kept per session in owner-scoped browser storage, for the
   200 most recently pinned sessions. Pins are not displayed as composer chips.
 - `review-context`: submitting an Agent comment in PR Changes attaches a chip
