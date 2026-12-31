@@ -3459,3 +3459,253 @@ async def test_deleted_automation_session_retains_reusable_sandbox(
     tasks.delete(task.id)
     retained_host = host_store.get_host(host_id, include_deleted=True)
     assert retained_host is not None and retained_host.deleted_at is not None
+
+
+def test_get_hosts_empty_skips_all_sql(host_store: HostStore) -> None:
+    from tests._helpers.statements import recorded_statements
+
+    for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+        with serving_features(features), recorded_statements(engines=[host_store._engine]) as sql:
+            assert host_store.get_hosts(set()) == {}
+        assert sql == []
+
+
+@pytest.mark.parametrize(
+    ("count", "aliases", "chunks"),
+    [
+        (1, False, [1]),
+        (199, False, [199]),
+        (200, False, [200]),
+        pytest.param(200, True, [200], id="200-with-duplicate-spellings"),
+        (201, False, [200, 1]),
+        (450, False, [200, 200, 50]),
+    ],
+)
+def test_get_hosts_chunk_boundaries_and_workspace_parity(
+    host_store: HostStore, count: int, aliases: bool, chunks: list[int]
+) -> None:
+    from tests._helpers.statements import recorded_statements
+
+    engine = host_store._engine
+    ids = [f"abcdef{index:026x}" for index in range(count)]
+    now = now_epoch()
+    rows = []
+    expected = {}
+    kinds = ("online", "offline", "deleted", "foreign", "unknown")
+    for index, host_id in enumerate(ids):
+        kind = kinds[index % len(kinds)]
+        row = {
+            "workspace_id": 73,
+            "host_id": host_id,
+            "user_id": "alice@example.com",
+            "name": f"host-{index}",
+            "status": encode_host_status("offline" if kind == "offline" else "online"),
+            "created_at": now - 10,
+            "updated_at": now,
+            "deleted_at": now if kind == "deleted" else None,
+        }
+        # Another workspace has live copies of both visible and tombstoned hosts.
+        if kind in ("online", "deleted", "foreign"):
+            rows.append({**row, "workspace_id": 74, "name": f"other-{index}", "deleted_at": None})
+        if kind not in ("foreign", "unknown"):
+            rows.append(row)
+        if kind in ("online", "offline"):
+            expected[host_id] = row["name"]
+    with engine.begin() as connection:
+        connection.execute(insert(SqlHost), rows)
+
+    requested = {ids[0].upper(), *(str(uuid.UUID(hid)) for hid in ids[1:])}
+    if aliases:
+        requested.update({ids[0], str(uuid.UUID(ids[0])), ids[1].upper()})
+    with workspace_scope(73), serving_features(set()) as active:
+        with recorded_statements(engines=[engine]) as statements:
+            legacy = host_store.get_hosts(requested)
+        queries = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
+        assert len(queries) == (len(requested) + 199) // 200
+        assert all(q.lstrip().upper().startswith("SELECT") for q in queries)
+        assert all("FORCE INDEX" not in q for q in queries)
+        assert {key: host.name for key, host in legacy.items()} == expected
+
+        sizes = []
+
+        def capture(_conn, _cursor, sql, params, _context, _many):
+            if "FROM hosts" in sql:
+                assert "hosts.host_id IN (" in sql
+                sizes.append(len(params) - 1)  # workspace_id is the only other bind.
+
+        active.add(Feature.BOUNDED_STORE_READS_P2)
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            assert host_store.get_hosts(requested) == legacy
+            assert sizes == chunks
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+
+
+@pytest.mark.parametrize("valid_count", [0, 200])
+def test_get_hosts_invalid_uuid_raises_like_legacy(
+    host_store: HostStore, valid_count: int
+) -> None:
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.util.uuid import InvalidUuidError
+
+    ids = {f"{index:032x}" for index in range(valid_count)}
+    if ids:
+        host_store.upsert_on_connect(min(ids), "first", "alice@example.com")
+    ids.add("not-a-uuid")
+    for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+        with serving_features(features), pytest.raises(StatementError) as error:
+            host_store.get_hosts(ids)
+        assert isinstance(error.value.orig, InvalidUuidError)
+        assert "not-a-uuid" in str(error.value.orig)
+
+
+def test_get_hosts_releases_warmed_single_connection_between_chunks(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db import utils as db_utils
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+
+    uri = f"sqlite:///{tmp_path / 'hosts.db'}"
+    engine = create_small_pool_engine(uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setitem(db_utils._engine_cache, uri, engine)
+            store = HostStore(uri)
+        ids = [f"{index:032x}" for index in range(450)]
+        for index in (0, 200, 449):
+            store.upsert_on_connect(ids[index], f"host-{index}", "alice@example.com")
+
+        events = []
+        event.listen(engine, "checkout", lambda *_: events.append("out"))
+        event.listen(engine, "checkin", lambda *_: events.append("in"))
+        with serving_features(set()) as active, shared_read_scope():
+            # Warm the ambient shared checkout first, then verify multi-chunk reads release it.
+            assert store.get_host(ids[0]) is not None
+            assert events == ["out"]
+            legacy = store.get_hosts(set(ids))
+            assert set(legacy) == {ids[0], ids[200], ids[449]}
+            assert events == ["out", "in"] * 4
+            assert store.get_host(ids[0]) == legacy[ids[0]]
+            assert events == ["out", "in"] * 4 + ["out"]
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            assert store.get_hosts(set(ids)) == legacy
+            assert events == ["out", "in"] * 8
+            assert store.get_host(ids[0]) == legacy[ids[0]]
+        assert events == ["out", "in"] * 9
+    finally:
+        engine.dispose()
+
+
+def test_get_hosts_d1_limits_every_raw_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+
+    uri = "cloudflare_d1://acct:token@db"
+    base_url = "http://d1.test/db"
+    monkeypatch.setenv("CF_D1_BASE_URL", base_url)
+    ids = [f"{index:032x}" for index in range(105)]
+    requests = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql = body["sql"]
+        params = body.get("params", [])
+        assert len(params) <= 100
+        requests.append((sql, params))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        results = {"columns": columns, "rows": cursor.fetchall()}
+        result = {"success": True, "results": results, "meta": {}}
+        return httpx.Response(200, json={"success": True, "result": [result]})
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock as router,
+    ):
+        router.post(f"{base_url}/raw").mock(side_effect=raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            SqlHost.__table__.create(engine)
+            with monkeypatch.context() as patch:
+                patch.setitem(db_utils._engine_cache, uri, engine)
+                store = HostStore(uri)
+            with engine.begin() as connection:
+                connection.execute(
+                    insert(SqlHost),
+                    [
+                        {
+                            "host_id": ids[index],
+                            "user_id": "alice@example.com",
+                            "name": f"host-{index}",
+                            "status": encode_host_status("online"),
+                            "created_at": 1,
+                            "updated_at": 1,
+                        }
+                        for index in (0, 98, 99, 104)
+                    ],
+                )
+            with serving_features(set()) as active:
+                # The legacy path needs two caller-side reads to stay within D1's bind limit.
+                legacy = store.get_hosts(set(ids[:99])) | store.get_hosts(set(ids[99:]))
+                assert set(legacy) == {ids[0], ids[98], ids[99], ids[104]}
+                requests.clear()
+                active.add(Feature.BOUNDED_STORE_READS_P2)
+                assert store.get_hosts(set(ids)) == legacy
+            assert [len(params) for _, params in requests] == [100, 7]
+            chunks = []
+            for sql, params in requests:
+                assert params[0] == current_workspace_id()
+                in_list = re.search(r"hosts\.host_id IN \(([^)]+)\)", sql)
+                assert in_list is not None
+                chunks.append(in_list[1].count("?"))
+            assert chunks == [99, 6]
+        finally:
+            engine.dispose()
+
+
+def test_get_hosts_mysql_hint_and_sqlite_primary_key_plan(tmp_path) -> None:
+    from sqlalchemy.dialects import mysql
+
+    store = HostStore(f"sqlite:///{tmp_path / 'host-plan.db'}")
+    engine = store._engine
+    ids = {f"{index:032x}" for index in range(201)}
+    queries = []
+
+    def capture(_conn, _cursor, sql, params, context, _many):
+        if "FROM hosts" in sql:
+            mysql_sql = str(context.compiled.statement.compile(dialect=mysql.dialect()))
+            queries.append((mysql_sql, sql, params))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with serving_features(set()) as active:
+            legacy = store.get_hosts(ids)
+            assert len(queries) == 2
+            assert all("FORCE INDEX" not in q[0] for q in queries)
+            queries.clear()
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            assert store.get_hosts(ids) == legacy
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert len(queries) == 2
+    with engine.connect() as connection:
+        for mysql_sql, sql, params in queries:
+            assert "FROM hosts FORCE INDEX (PRIMARY)" in mysql_sql
+            assert "FORCE INDEX" not in sql
+            plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()
+            assert any(
+                "SEARCH hosts USING INDEX" in detail and "workspace_id=? AND host_id=?" in detail
+                for *_, detail in plan
+            ), plan
