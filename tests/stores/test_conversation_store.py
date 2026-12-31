@@ -15597,3 +15597,242 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_sessions_with_pending_inputs_validates_before_sql(
+    conversation_store: SqlAlchemyConversationStore, enabled: bool
+) -> None:
+    from sqlalchemy import Engine
+
+    ids = [uuid.uuid4().hex for _ in range(201)]
+    with serving_features({Feature.BOUNDED_STORE_READS_P2} if enabled else set()):
+        with recorded_statements(engines=[Engine], own_work_only=True) as statements:
+            assert conversation_store.sessions_with_pending_inputs([]) == []
+            for oversized in (ids, [ids[0]] * 201):
+                with pytest.raises(ValueError, match="at most 200"):
+                    conversation_store.sessions_with_pending_inputs(oversized)
+        assert statements == []
+
+
+@pytest.mark.parametrize(
+    ("count", "branches"), [(1, [1]), (20, [20]), (25, [20, 5]), (200, [20] * 10)]
+)
+def test_sessions_with_pending_inputs_parity_and_statement_budget(
+    conversation_store: SqlAlchemyConversationStore, count: int, branches: list[int]
+) -> None:
+    from sqlalchemy import Engine
+
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+
+    store = conversation_store
+    ws = current_workspace_id()
+    ids = [f"a{index:031x}" for index in range(count)]
+    statuses = ("in_progress", "incomplete", "completed", "failed", "completed")
+    expected = {cid for index, cid in enumerate(ids) if index % 5 in (0, 1)}
+    with Session(store._conv_engine) as session, session.begin():
+        for index, cid in enumerate(ids):
+            items = [
+                (ws, PENDING_INPUT_RESPONSE_ID, statuses[index % 5]),
+                (ws, "resp_normal", "in_progress"),
+            ]
+            if index == 0:
+                items.append((ws, PENDING_INPUT_RESPONSE_ID, "incomplete"))
+            if index == count - 1:
+                items.append((ws + 1, PENDING_INPUT_RESPONSE_ID, "in_progress"))
+            for position, (workspace, response_id, status) in enumerate(items):
+                session.add(
+                    SqlConversationItem(
+                        workspace_id=workspace,
+                        conversation_id=cid,
+                        id=uuid.uuid4().hex,
+                        created_at=1_700_000_000 + position,
+                        response_id=response_id,
+                        status=encode_item_status(status),
+                        position=position,
+                        type=encode_item_type("message"),
+                        data="{}",
+                        search_text="",
+                    )
+                )
+
+    requested = [
+        cid.upper() if index % 2 == 0 else str(uuid.UUID(cid)) for index, cid in enumerate(ids)
+    ]
+    if count == 20:
+        requested.extend([ids[0], requested[0], str(uuid.UUID(ids[0])).upper(), ids[1]])
+    requested.reverse()
+    with serving_features(set()) as active:
+        with recorded_statements(engines=[Engine], own_work_only=True) as statements:
+            off = store.sessions_with_pending_inputs(requested)
+        reads = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
+        assert len(reads) == 1, statements
+        assert "SELECT DISTINCT" in reads[0].upper()
+        assert "FORCE INDEX" not in reads[0].upper()
+        with workspace_scope(ws + 1):
+            other_off = store.sessions_with_pending_inputs(requested)
+
+        active.add(Feature.BOUNDED_STORE_READS_P2)
+        with _capture_sql_with_params(store._conv_engine) as captured:
+            on = store.sessions_with_pending_inputs(requested)
+        with workspace_scope(ws + 1):
+            other_on = store.sessions_with_pending_inputs(requested)
+
+    assert set(off) == set(on) == expected
+    assert len(off) == len(on) == len(expected)
+    assert other_off == other_on == [ids[-1]]
+    batches = [(sql, params) for sql, params in captured if "FROM conversation_items" in sql]
+    assert [sql.count("UNION ALL") + 1 for sql, _ in batches] == branches
+    for (sql, params), size in zip(batches, branches, strict=True):
+        assert _extract_sql_limits(sql, params) == [500] * size
+        assert "DISTINCT" not in sql.upper()
+
+
+@pytest.mark.parametrize("include_missing", [False, True])
+def test_sessions_with_pending_inputs_keyset_overflow_and_mysql_index(
+    conversation_store: SqlAlchemyConversationStore, include_missing: bool
+) -> None:
+    store = conversation_store
+    cid = store.create_conversation().id
+    ids = [cid, uuid.uuid4().hex] if include_missing else [cid]
+    with Session(store._conv_engine) as session, session.begin():
+        session.add_all(
+            SqlConversationItem(
+                conversation_id=cid,
+                id=f"{position + 1:032x}",
+                created_at=1_700_000_000 + position,
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status=encode_item_status("completed" if position < 510 else "in_progress"),
+                position=position,
+                type=encode_item_type("message"),
+                data="{}",
+                search_text="",
+            )
+            for position in range(511)
+        )
+
+    mysql_reads: list[str] = []
+
+    def compile_mysql(execution) -> None:
+        if execution.is_select:
+            mysql_reads.append(str(execution.statement.compile(dialect=mysql.dialect())))
+
+    with serving_features(set()) as active:
+        off = store.sessions_with_pending_inputs(ids)
+        active.add(Feature.BOUNDED_STORE_READS_P2)
+        event.listen(Session, "do_orm_execute", compile_mysql)
+        try:
+            with _capture_sql_with_params(store._conv_engine) as captured:
+                on = store.sessions_with_pending_inputs(ids)
+        finally:
+            event.remove(Session, "do_orm_execute", compile_mysql)
+
+    assert off == on == [cid]
+    pages = [(sql, params) for sql, params in captured if "FROM conversation_items" in sql]
+    assert [_extract_sql_limits(sql, params) for sql, params in pages] == [[500] * len(ids), [500]]
+    assert re.search(r"conversation_items\.id\)?\s*>", pages[1][0])
+    assert len(mysql_reads) == 2
+    for sql, size in zip(mysql_reads, [len(ids), 1], strict=True):
+        assert sql.count("FORCE INDEX (ix_conversation_items_response_id)") == size
+        assert "ix_conversation_items_pending_status_position" not in sql
+        assert "DISTINCT" not in sql.upper()
+
+
+def test_sessions_with_pending_inputs_releases_warmed_single_connection(db_uri: str) -> None:
+    from sqlalchemy.pool import QueuePool
+
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        with patch.object(store_mod, "get_or_create_engine", return_value=engine):
+            store = SqlAlchemyConversationStore(db_uri)
+        pool = engine.pool
+        assert isinstance(pool, QueuePool)
+        cid = store.create_conversation().id
+        pending = _user_message("waiting", PENDING_INPUT_RESPONSE_ID)
+        store.append(cid, [pending.model_copy(update={"status": "in_progress"})])
+        ids = [cid, *(uuid.uuid4().hex for _ in range(24))]
+        with serving_features(set()) as active, shared_read_scope():
+            off = store.sessions_with_pending_inputs(ids)
+            assert pool.checkedout() == 1
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            on = store.sessions_with_pending_inputs(ids)
+            assert off == on == [cid]
+            assert pool.checkedout() == 0
+            assert store.sessions_with_pending_inputs([cid]) == [cid]
+            assert pool.checkedout() == 1
+        assert pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+def test_sessions_with_pending_inputs_d1_raw_bind_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    pytest.importorskip("sqlalchemy_cloudflare_d1")
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    reads: list[tuple[str, int]] = []
+
+    def handle_raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100, sql
+        if sql.lstrip().split(None, 1)[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        if "FROM conversation_items" in sql:
+            reads.append((sql, len(params)))
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle_raw)
+        uri = "cloudflare_d1://acct:token@db"
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            with patch.object(store_mod, "get_or_create_engine", return_value=engine):
+                store = SqlAlchemyConversationStore(uri)
+            SqlConversationItem.__table__.create(engine)
+            ids = [f"b{index:031x}" for index in range(25)]
+            with engine.begin() as connection:
+                for index, cid in enumerate(ids):
+                    connection.execute(
+                        SqlConversationItem.__table__.insert().values(
+                            conversation_id=cid,
+                            id=uuid.uuid4().hex,
+                            created_at=1_700_000_000,
+                            response_id=PENDING_INPUT_RESPONSE_ID,
+                            status=encode_item_status("completed" if index % 2 else "incomplete"),
+                            position=0,
+                            type=encode_item_type("message"),
+                            data="{}",
+                            search_text="",
+                        )
+                    )
+            with serving_features(set()) as active:
+                off = store.sessions_with_pending_inputs(ids)
+                reads.clear()
+                active.add(Feature.BOUNDED_STORE_READS_P2)
+                on = store.sessions_with_pending_inputs(ids)
+            assert set(off) == set(on) == set(ids[::2])
+            assert [binds for _, binds in reads] == [80, 20]
+            for (sql, _), size in zip(reads, [20, 5], strict=True):
+                assert sql.count("UNION ALL") == size - 1
+                assert sql.count("FROM (SELECT") == size
+        finally:
+            engine.dispose()
