@@ -10,7 +10,7 @@ import sqlalchemy as sa
 
 from tests.stores.test_activity_error import _error, _text, _user
 
-VARIANTS = ["base", "base", "updatelock"] * 24
+VARIANTS = ["old6", "fix6", "old1", "fix1"] * 20
 
 
 def test_probe(conversation_store, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -63,7 +63,8 @@ def test_probe(conversation_store, monkeypatch: pytest.MonkeyPatch) -> None:
                 admin(f"SET CLUSTER SETTING {key} = {str(value).lower()}")
             except Exception as exc:
                 print("SETTING FAILED", key, str(exc)[:200])
-        store._supports_for_update = variant != "updatelock"
+        store._locks_by_update = variant.startswith("fix")
+        writers = int(variant[-1])
         time.sleep(1)
         seen.clear()
         exhausted.clear()
@@ -75,8 +76,8 @@ def test_probe(conversation_store, monkeypatch: pytest.MonkeyPatch) -> None:
             conv = store.create_conversation()
             store.append(conv.id, [_user("hi")])
 
-            def worker(n: int, conv_id: str = conv.id, took: list[float] = took) -> None:
-                for i in range(10):
+            def worker(n: int, conv_id=conv.id, took=took, count=60 // writers) -> None:
+                for i in range(count):
                     item = _error(response_id=f"w{n}_{i}") if (n + i) % 2 else _text("ok")
                     begin = time.monotonic()
                     try:
@@ -85,7 +86,7 @@ def test_probe(conversation_store, monkeypatch: pytest.MonkeyPatch) -> None:
                         exhausted.append(str(exc)[:300])
                     took.append(time.monotonic() - begin)
 
-            threads = [threading.Thread(target=worker, args=(n,)) for n in range(6)]
+            threads = [threading.Thread(target=worker, args=(n,)) for n in range(writers)]
             [t.start() for t in threads]
             [t.join() for t in threads]
         after = deadlocks()

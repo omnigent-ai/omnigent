@@ -27,5 +27,5 @@ jobs:
         env:
           OMNIGENT_TEST_DB_URI: cockroachdb+psycopg://root@localhost:26325/defaultdb?sslmode=disable
         run: |
-          (while true; do uv run pytest tests/stores tests/db -m "not databricks and not crdb_schema_ddl" --ignore=tests/stores/test_zz_append_probe.py -n 3 --dist=loadfile --shard-id=0 --num-shards=2 -q > /dev/null 2>&1; done) &
+          if [ ${{ matrix.n }} -lt 6 ]; then (while true; do uv run pytest tests/stores tests/db -m "not databricks and not crdb_schema_ddl" --ignore=tests/stores/test_zz_append_probe.py -n 3 --dist=loadfile --shard-id=0 --num-shards=2 -q > /dev/null 2>&1; done) & fi
           timeout 1500 uv run pytest tests/stores/test_zz_append_probe.py -s -q --timeout=1600 -p no:randomly
