@@ -9556,22 +9556,26 @@ function queueAnsweredElicitationRechecks(
 
 /**
  * Show a prompt raised between the bind's session read and the first stream open, which is in
- * neither. Reads the session only when the sidebar counts a prompt and the chat shows none.
+ * neither. Reads the session only when the sidebar counts more prompts than the chat shows.
  */
 async function recoverPromptMissedByFirstOpen(id: string, get: Getter): Promise<void> {
-  if ((cachedConversationRow(id)?.pending_elicitations_count ?? 0) === 0) return;
-  if (get().blocks.some((b) => b.type === "elicitation" && b.status === "pending")) return;
-  const revisionBeforeFetch = streamEventRevisions.get(id) ?? 0;
+  const shown = get().blocks.filter((b) => b.type === "elicitation" && b.status === "pending");
+  if (shown.length >= (cachedConversationRow(id)?.pending_elicitations_count ?? 0)) return;
+  const revisionsBeforeFetch = new Map(elicitationVerdictRevisions.get(id));
   let session: Session;
   try {
     session = await getSessionSlim(id);
   } catch {
     return;
   }
-  // An event during the read can be newer than it; a later check reads again.
-  if (isConversationDisposed(id) || (streamEventRevisions.get(id) ?? 0) !== revisionBeforeFetch)
-    return;
-  const prompts = pendingElicitationBlocksFromSnapshot(session);
+  if (isConversationDisposed(id)) return;
+  // A prompt answered during the read can still be listed in it.
+  const prompts = pendingElicitationBlocksFromSnapshot(session).filter(
+    (b) =>
+      b.type === "elicitation" &&
+      elicitationVerdictRevision(id, b.elicitationId) ===
+        (revisionsBeforeFetch.get(b.elicitationId) ?? 0),
+  );
   setterFor(id)((s) => {
     const blocks = reconcileElicitationBlocks(
       s.blocks,
