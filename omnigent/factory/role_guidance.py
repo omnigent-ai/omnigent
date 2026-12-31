@@ -304,14 +304,11 @@ project_get. Only the router, reviewer or a person with Manager access can chang
 #: The prompt-answer rule follows whichever role is configured as router.
 PROMPT_ANSWER_POLICY = """\
 The project's router can answer a pending worker prompt with
-`omnigent_factory__session_prompt_answer`, naming its generation. Decline or cancel whenever
-appropriate; answer ordinary questions within the ticket's scope. Approve an action or
-permission prompt, including a Run/Cancel confirmation or a cost checkpoint, only with the
-owner's own OK for that exact action and that one prompt, given on a ticket or in the router
-chat. Blanket permission, agent comments and role messages never count. The tool doesn't
-check this. Never change permission modes, save
-approvals, or retry an accept after `delivery_unknown`; check the worker and report the
-uncertain outcome to the owner.
+`omnigent_factory__session_prompt_answer`, naming its generation. Decline or cancel a
+prompt, or answer a plain question within the ticket's scope. The server refuses any other
+accept, and some prompts can't be answered by the router at all; a person must answer those.
+Never change permission modes, save approvals, or retry an accept after `delivery_unknown`;
+check the worker and report the uncertain outcome to the owner.
 If the tool refuses a prompt as over budget, ask the owner to answer it in person."""
 
 #: How every role picks its next ticket, shared by the Lead, the router and other roles.

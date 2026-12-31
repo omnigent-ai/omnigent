@@ -19,8 +19,9 @@ the header menu), and each place is a separate entry point.
   “Another answer to this prompt is being delivered. Reload if it's still pending.”
   A losing UI submission cannot apply deferred policy writes. The winning
   verdict alone settles the prompt, including when Factory is off. The router's
-  `session_prompt_answer` tool does not check consent; projects state any
-  owner-approval rule in their router's instructions.
+  `session_prompt_answer` tool can decline or cancel prompts and answer plain
+  questions. The server refuses every other accept, and a person answers it;
+  Claude SDK prompts (permission and MCP prompts) refuse all router answers.
 
 - `siblings`: **Add nested agent** creates a private, fresh conversation in the
   same sidebar family. Its composer follows the server's Add Agent destination
