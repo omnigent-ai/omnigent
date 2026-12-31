@@ -1174,6 +1174,9 @@ _SELECT_CONVERSATION_ROWS = select(*_row_columns(SqlConversation)).where(
     _CONVERSATIONS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATIONS.c.id.in_(bindparam("conversation_ids", expanding=True)),
 )
+_SELECT_CONVERSATION_ROWS_BOUNDED = _SELECT_CONVERSATION_ROWS.with_hint(
+    _CONVERSATIONS, "FORCE INDEX (PRIMARY)", dialect_name="mysql"
+)
 _SELECT_METADATA_ROW = select(*_row_columns(SqlConversationMetadata)).where(
     _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_METADATA.c.id == bindparam("conversation_id"),
@@ -1181,6 +1184,9 @@ _SELECT_METADATA_ROW = select(*_row_columns(SqlConversationMetadata)).where(
 _SELECT_METADATA_ROWS = select(*_row_columns(SqlConversationMetadata)).where(
     _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_METADATA.c.id.in_(bindparam("conversation_ids", expanding=True)),
+)
+_SELECT_METADATA_ROWS_BOUNDED = _SELECT_METADATA_ROWS.with_hint(
+    _CONVERSATION_METADATA, "FORCE INDEX (PRIMARY)", dialect_name="mysql"
 )
 
 
@@ -1477,12 +1483,52 @@ def _fetch_labels_bulk(
     return {cast(str, id_bytes_to_hex(raw_id)): labels for raw_id, labels in by_raw_id.items()}
 
 
-# Row and chunk bounds for ``list_conversations_by_runner_id`` behind ``bounded_store_reads``.
-# Each UNION ALL label batch reads at most 10 * 2 * 500 = 10,000 rows (<= 10,001).
+# Row and chunk bounds for ``list_conversations_by_runner_id`` and ``get_conversations``
+# behind ``bounded_store_reads``.
+# Each UNION ALL label batch reads at most 10 * 2 * 500 = 10,000 rows (<= 10,001). It has
+# 82 unique parameters but compiles to exactly 100 positional binds on SQLite-family
+# dialects, which is at (not under) the D1 100-bind ceiling: do not grow it.
 _RUNNER_SESSIONS_PAGE_SIZE = 500
 _RUNNER_SESSIONS_ID_CHUNK_SIZE = 200
+_GET_CONVERSATIONS_CHUNK_SIZE = 200
+_GET_CONVERSATIONS_D1_CHUNK_SIZE = 99
 _RUNNER_SESSION_LABELS_PAGE_SIZE = 500
 _RUNNER_SESSION_LABELS_UNION_CONVS = 10
+
+
+def _build_bulk_label_union_stmt(
+    workspace_id: int,
+    batch_ids: list[str],
+    page_size: int,
+    *,
+    is_sqlite_family: bool,
+) -> Any:
+    """Build one bounded UNION ALL equality-seek statement across both non-receipt key ranges."""
+    label = SqlConversationLabel
+    key_ranges = (label.key < RECEIPT_LABEL_PREFIX, label.key >= RECEIPT_LABEL_PREFIX_END)
+    branches = [
+        select(
+            label.conversation_id,
+            label.key,
+            label.value,
+            literal_column(str(range_idx)).label("range_idx"),
+        )
+        .with_hint(label, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+        .where(
+            label.workspace_id == workspace_id,
+            label.conversation_id == conv_id,
+            key_range,
+        )
+        .order_by(label.key)
+        .limit(page_size)
+        for conv_id in batch_ids
+        for range_idx, key_range in enumerate(key_ranges)
+    ]
+    if is_sqlite_family:
+        # SQLite and Cloudflare D1 reject parenthesized per-branch ORDER BY/LIMIT inside
+        # UNION ALL; subquery wrapping keeps <= 20 branches within D1's 100-bind ceiling.
+        return union_all(*(select(branch.subquery()) for branch in branches))
+    return union_all(*branches)
 
 
 def _fetch_runner_session_labels(
@@ -1499,12 +1545,12 @@ def _fetch_runner_session_labels(
     holding one transaction open across an unbounded number of label pages).
 
     :param open_session: Factory yielding a managed conversation-database session.
-    :param conversation_ids: At most ``_RUNNER_SESSIONS_ID_CHUNK_SIZE`` distinct ids.
+    :param conversation_ids: Conversation IDs to hydrate.
     :param keys: Optional exact label keys to load; ``None`` loads all ordinary labels.
     :returns: Mapping ``{conversation_id: {key: value}}``; ids with no labels are absent.
     """
     out: dict[str, dict[str, str]] = {}
-    unique_ids = sorted(set(conversation_ids))
+    unique_ids = list(dict.fromkeys(conversation_ids))
     if not unique_ids or keys == ():
         return out
     label = SqlConversationLabel
@@ -1519,10 +1565,34 @@ def _fetch_runner_session_labels(
         exact_keys = list(dict.fromkeys(keys))
         exact_key_set = set(exact_keys)
         max_pairs = _RUNNER_SESSIONS_ID_CHUNK_SIZE
-        for key_start in range(0, len(exact_keys), max_pairs):
-            key_chunk = exact_keys[key_start : key_start + max_pairs]
-            ids_per_statement = max(1, max_pairs // len(key_chunk))
-            for id_start in range(0, len(unique_ids), ids_per_statement):
+        # Inspect dialect once on the first chunk to respect Cloudflare D1's 100-bind ceiling.
+        key_idx = 0
+        while key_idx < len(exact_keys):
+            with open_session() as probe_sess:
+                is_d1 = probe_sess.get_bind().dialect.name == "cloudflare_d1"
+                max_key_chunk = (
+                    min(max_pairs, _D1_MAX_BOUND_PARAMETERS - 2) if is_d1 else max_pairs
+                )
+                key_chunk = exact_keys[key_idx : key_idx + max_key_chunk]
+                ids_per_statement = max(1, max_pairs // len(key_chunk))
+                if is_d1:
+                    ids_per_statement = max(
+                        1, min(ids_per_statement, _D1_MAX_BOUND_PARAMETERS - 1 - len(key_chunk))
+                    )
+                first_rows = list(
+                    probe_sess.execute(
+                        base.where(
+                            label.conversation_id.in_(unique_ids[:ids_per_statement]),
+                            label.key.in_(key_chunk),
+                        )
+                    ).all()
+                )
+            for conv_id, key, value in first_rows:
+                if not key.startswith(RECOVERY_LABEL_PREFIX) or (
+                    key == EXPIRED_AUTOMATIC_LABEL and key in exact_key_set
+                ):
+                    out.setdefault(conv_id, {})[key] = value
+            for id_start in range(ids_per_statement, len(unique_ids), ids_per_statement):
                 with open_session() as session:
                     rows = list(
                         session.execute(
@@ -1539,6 +1609,7 @@ def _fetch_runner_session_labels(
                         key == EXPIRED_AUTOMATIC_LABEL and key in exact_key_set
                     ):
                         out.setdefault(conv_id, {})[key] = value
+            key_idx += len(key_chunk)
         return out
 
     page_size = _RUNNER_SESSION_LABELS_PAGE_SIZE
@@ -1549,64 +1620,57 @@ def _fetch_runner_session_labels(
     key_ranges = (label.key < RECEIPT_LABEL_PREFIX, label.key >= RECEIPT_LABEL_PREFIX_END)
     for batch_start in range(0, len(unique_ids), union_convs):
         batch_ids = unique_ids[batch_start : batch_start + union_convs]
-        branches = [
-            select(
-                label.conversation_id,
-                label.key,
-                label.value,
-                literal(range_idx).label("range_idx"),
-            )
-            .with_hint(label, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
-            .where(
-                label.workspace_id == workspace_id,
-                label.conversation_id == conv_id,
-                key_range,
-            )
-            .order_by(label.key)
-            .limit(page_size)
-            for conv_id in batch_ids
-            for range_idx, key_range in enumerate(key_ranges)
-        ]
         with open_session() as session:
-            if session.get_bind().dialect.name == "sqlite":
-                # SQLite rejects parenthesized per-branch ORDER BY/LIMIT inside UNION ALL.
-                batch_rows = [row for branch in branches for row in session.execute(branch).all()]
-            else:
-                batch_rows = list(session.execute(union_all(*branches)).all())
-        counts: dict[tuple[str, int], int] = {}
-        last_keys: dict[tuple[str, int], str] = {}
+            dialect = session.get_bind().dialect
+            is_sqlite_family = (
+                isinstance(dialect, SQLiteDialect) or dialect.name == "cloudflare_d1"
+            )
+            batch_stmt = _build_bulk_label_union_stmt(
+                workspace_id,
+                batch_ids,
+                page_size,
+                is_sqlite_family=is_sqlite_family,
+            )
+            batch_rows = list(session.execute(batch_stmt).all())
+        # Map returned DB-decoded conversation_ids back to their batch bind_id so short-decoded
+        # inputs never miss lookups or raise on re-bind, and group rows per (conv_id, range_idx).
+        by_branch: dict[tuple[str, int], list[tuple[str, str]]] = {}
+        bind_for_db_id: dict[str, str] = {}
+        for bind_id in batch_ids:
+            try:
+                bind_for_db_id[uuid_to_bytes(bind_id).hex()] = bind_id
+            except ValueError:
+                bind_for_db_id[bind_id] = bind_id
         for conv_id, key, value, range_idx in batch_rows:
-            branch_key = (conv_id, range_idx)
-            counts[branch_key] = counts.get(branch_key, 0) + 1
-            last_keys[branch_key] = key
-            if not key.startswith(RECOVERY_LABEL_PREFIX):
-                out.setdefault(conv_id, {})[key] = value
-        for conv_id in batch_ids:
-            for range_idx, key_range in enumerate(key_ranges):
-                branch_key = (conv_id, range_idx)
-                if counts.get(branch_key, 0) < page_size:
-                    continue
-                after_key = last_keys[branch_key]
-                while True:
-                    with open_session() as session:
-                        dialect_name = session.get_bind().dialect.name
-                        tail = list(
-                            session.execute(
-                                base.where(
-                                    label.conversation_id == conv_id,
-                                    key_range,
-                                    keyset_after(dialect_name, (label.key,), (after_key,)),
-                                )
-                                .order_by(label.key)
-                                .limit(page_size)
-                            ).all()
-                        )
-                    for row_conv_id, key, value in tail:
-                        if not key.startswith(RECOVERY_LABEL_PREFIX):
-                            out.setdefault(row_conv_id, {})[key] = value
-                    if len(tail) < page_size:
-                        break
-                    after_key = tail[-1][1]
+            by_branch.setdefault((conv_id, int(range_idx)), []).append((key, value))
+        # Short ranges (< page_size) are complete from the UNION ALL statement; full ranges
+        # page cleanly from the start in single-query DB collation order (never relying on
+        # compound UNION ALL arrival order or Python ASCII sorting against MySQL collations).
+        for (db_conv_id, range_idx), kvs in by_branch.items():
+            if len(kvs) < page_size:
+                for key, value in kvs:
+                    if not key.startswith(RECOVERY_LABEL_PREFIX):
+                        out.setdefault(db_conv_id, {})[key] = value
+                continue
+            conv_bind_id = bind_for_db_id.get(db_conv_id, db_conv_id)
+            key_range = key_ranges[range_idx]
+            after_key: str | None = None
+            while True:
+                with open_session() as session:
+                    dialect_name = session.get_bind().dialect.name
+                    stmt = base.where(
+                        label.conversation_id == conv_bind_id,
+                        key_range,
+                    )
+                    if after_key is not None:
+                        stmt = stmt.where(keyset_after(dialect_name, (label.key,), (after_key,)))
+                    page = list(session.execute(stmt.order_by(label.key).limit(page_size)).all())
+                for row_conv_id, key, value in page:
+                    if not key.startswith(RECOVERY_LABEL_PREFIX):
+                        out.setdefault(row_conv_id, {})[key] = value
+                if len(page) < page_size:
+                    break
+                after_key = page[-1][1]
     return out
 
 
@@ -3136,6 +3200,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         if not conversation_ids:
             return {}
         workspace_id = current_workspace_id()
+        if bounded_store_reads_enabled():
+            return self._get_conversations_bounded(
+                workspace_id, conversation_ids, label_keys=label_keys
+            )
         with self._conv_session("get_conversations") as session:
             rows = session.execute(
                 _SELECT_CONVERSATION_ROWS,
@@ -3154,6 +3222,95 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ).all()
         meta_by_id = {meta.id: meta for meta in meta_rows}
         # Core rows read by attribute like ORM rows, but have no deferred columns.
+        return {
+            row.id: _to_conversation(
+                cast(SqlConversation, row),
+                cast(SqlConversationMetadata | None, meta_by_id.get(row.id)),
+                labels_by_conv.get(row.id, {}),
+            )
+            for row in rows
+        }
+
+    def _get_conversations_bounded(
+        self,
+        workspace_id: int,
+        conversation_ids: list[str],
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> dict[str, Conversation]:
+        """Hydrate conversations in <=200-ID PK chunks and bounded label pages."""
+        # Deduplicate by Uuid16 bind bytes: canonicalize 16-byte UUIDs while preserving
+        # accepted short-decoded and invalid strings verbatim for legacy bind/result parity.
+        seen_bytes: set[bytes] = set()
+        canonical_ids: list[str] = []
+        passthrough_ids: list[str] = []
+        bind_for_db_id: dict[str, str] = {}
+        for cid in dict.fromkeys(conversation_ids):
+            try:
+                decoded = uuid_to_bytes(cid)
+            except ValueError:
+                passthrough_ids.append(cid)
+                continue
+            if decoded in seen_bytes:
+                continue
+            seen_bytes.add(decoded)
+            hex_id = decoded.hex()
+            if len(decoded) == 16:
+                canonical_ids.append(hex_id)
+                bind_for_db_id[hex_id] = hex_id
+            else:
+                passthrough_ids.append(cid)
+                bind_for_db_id[hex_id] = cid
+        query_ids = sorted(canonical_ids) + passthrough_ids
+
+        # Release any ambient shared_read_scope() checkouts before sequential unshared
+        # chunk/page transactions so pool_size=1, max_overflow=0 never deadlocks.
+        release_shared_read_session(self._conv_engine)
+        release_shared_read_session(self._engine)
+
+        conv_chunk_size = (
+            _GET_CONVERSATIONS_D1_CHUNK_SIZE
+            if self._conv_engine.dialect.name == "cloudflare_d1"
+            else _GET_CONVERSATIONS_CHUNK_SIZE
+        )
+        rows: list[Any] = []
+        for start in range(0, len(query_ids), conv_chunk_size):
+            chunk = query_ids[start : start + conv_chunk_size]
+            with self._conv_unshared_session("get_conversations") as session:
+                rows.extend(
+                    session.execute(
+                        _SELECT_CONVERSATION_ROWS_BOUNDED,
+                        {"workspace_id": workspace_id, "conversation_ids": chunk},
+                    ).all()
+                )
+        if not rows:
+            return {}
+
+        found_bind_ids = [
+            bind_for_db_id.get(row.id, row.id) for row in sorted(rows, key=lambda r: r.id)
+        ]
+        labels_by_conv = _fetch_runner_session_labels(
+            lambda: self._conv_unshared_session("get_conversations"),
+            found_bind_ids,
+            keys=label_keys,
+        )
+
+        meta_chunk_size = (
+            _GET_CONVERSATIONS_D1_CHUNK_SIZE
+            if self._engine.dialect.name == "cloudflare_d1"
+            else _GET_CONVERSATIONS_CHUNK_SIZE
+        )
+        meta_rows: list[Any] = []
+        for start in range(0, len(found_bind_ids), meta_chunk_size):
+            chunk = found_bind_ids[start : start + meta_chunk_size]
+            with self._unshared_session("get_conversations") as meta_sess:
+                meta_rows.extend(
+                    meta_sess.execute(
+                        _SELECT_METADATA_ROWS_BOUNDED,
+                        {"workspace_id": workspace_id, "conversation_ids": chunk},
+                    ).all()
+                )
+        meta_by_id = {meta.id: meta for meta in meta_rows}
         return {
             row.id: _to_conversation(
                 cast(SqlConversation, row),
