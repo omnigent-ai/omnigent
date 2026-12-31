@@ -3367,3 +3367,227 @@ async def test_deleted_automation_session_retains_reusable_sandbox(
     tasks.delete(task.id)
     retained_host = host_store.get_host(host_id, include_deleted=True)
     assert retained_host is not None and retained_host.deleted_at is not None
+
+
+@pytest.mark.parametrize(
+    ("pinned_count", "foreign_ids", "pin_limit", "moved_count"),
+    [
+        (0, (), None, 0),
+        (1, (), None, 1),
+        (1, (1,), None, 0),
+        (205, (2, 200), None, 203),
+        (550, (2, 200, 500, 502), None, 546),
+        (505, (), 505, 505),
+        (510, (), 505, 505),
+        (510, (2, 500), 505, 504),
+    ],
+)
+def test_repoint_rotated_scheduled_tasks_parity_and_sql_budget(
+    host_store: HostStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    pinned_count: int,
+    foreign_ids: tuple[int, ...],
+    pin_limit: int | None,
+    moved_count: int,
+) -> None:
+    from sqlalchemy import select
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.db.db_models import SqlScheduledTask
+    from omnigent.stores import host_store as host_store_module
+    from tests._helpers.statements import recorded_statements
+
+    if pin_limit is not None:
+        monkeypatch.setattr(host_store_module, "HOST_PINNED_TASK_LIMIT", pin_limit)
+    limit = host_store_module.HOST_PINNED_TASK_LIMIT
+    owner, foreign = "dana@example.com", "erin@example.com"
+    old_host, new_host, other_host = (uuid.uuid4().hex for _ in range(3))
+    workspace = current_workspace_id()
+    agent_id = uuid.uuid4().hex
+
+    def task(number: int, user_id: str | None, host_id: str) -> dict[str, Any]:
+        return {
+            "id": f"{number:032x}",
+            "user_id": user_id,
+            "host_id": host_id,
+            "agent_id": agent_id,
+            "name": "Daily triage",
+            "prompt": "Triage the inbox",
+            "rrule": "FREQ=DAILY",
+            "created_at": 1,
+        }
+
+    pins = [
+        task(number, foreign if number in foreign_ids else owner if number % 2 else None, old_host)
+        for number in range(1, pinned_count + 1)
+    ]
+    local = [*pins, task(1001, owner, other_host), task(1002, None, other_host)]
+    neighbors = [task(1, owner, old_host), task(2, None, old_host), task(1001, owner, old_host)]
+    with host_store._engine.begin() as connection:
+        connection.execute(insert(SqlScheduledTask), local)
+        with workspace_scope(workspace + 1):
+            connection.execute(insert(SqlScheduledTask), neighbors)
+
+    moved = [row["id"] for row in pins if row["user_id"] != foreign][:moved_count]
+    moved_ids = set(moved)
+    expected = {
+        (workspace, row["id"]): new_host if row["id"] in moved_ids else row["host_id"]
+        for row in local
+    }
+    expected.update({(workspace + 1, row["id"]): old_host for row in neighbors})
+    expected_warnings = []
+    if pinned_count > limit:
+        expected_warnings.append(
+            f"host {old_host} rotated to {new_host} with more than {limit} pinned scheduled "
+            "tasks; the rest stay on the old host id"
+        )
+
+    def rotate(enabled: bool) -> tuple[dict[tuple[int, str], str], list[str]]:
+        features = {Feature.ROTATION_MOVES_SCHEDULED_TASKS}
+        if enabled:
+            features.add(Feature.BOUNDED_STORE_READS_P2)
+        mysql_sql: list[Any] = []
+
+        def compile_mysql(execution: Any) -> None:
+            mysql_sql.append(
+                execution.statement.compile(
+                    dialect=mysql.dialect(), compile_kwargs={"render_postcompile": True}
+                )
+            )
+
+        caplog.clear()
+        with Session(host_store._engine) as session, serving_features(features):
+            event.listen(session, "do_orm_execute", compile_mysql)
+            with recorded_statements(engines=[host_store._engine]) as statements:
+                HostStore._repoint_rotated_scheduled_tasks(
+                    session, user_id=owner, old_host_id=old_host, new_host_id=new_host
+                )
+            event.remove(session, "do_orm_execute", compile_mysql)
+            rows = session.execute(
+                select(
+                    SqlScheduledTask.workspace_id, SqlScheduledTask.id, SqlScheduledTask.host_id
+                )
+            )
+            hosts = {(row.workspace_id, row.id): row.host_id for row in rows}
+
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == host_store_module.__name__ and record.levelname == "WARNING"
+        ]
+        page_limits = [500] if enabled else [limit + 1]
+        if enabled and pinned_count >= 500:
+            page_limits.append(min(500, limit + 1 - 500))
+        chunk_size = 200 if enabled else 500
+        chunks = [moved[start : start + chunk_size] for start in range(0, moved_count, chunk_size)]
+        assert len(statements) == len(mysql_sql) == len(page_limits) + len(chunks)
+        if not enabled:
+            assert statements[0].lstrip().startswith("SELECT")
+            assert all(sql.lstrip().startswith("UPDATE scheduled_tasks") for sql in statements[1:])
+            assert all("FORCE INDEX" not in sql for sql in statements)
+            assert all("FORCE INDEX" not in str(compiled) for compiled in mysql_sql)
+
+        for index, page_limit in enumerate(page_limits):
+            read = mysql_sql[index]
+            sql = str(read)
+            assert "FROM scheduled_tasks" in sql and "LIMIT %s" in sql
+            assert "scheduled_tasks.workspace_id = %s" in sql
+            assert "scheduled_tasks.host_id = %s" in sql
+            assert read.params[read.positiontup[-1]] == page_limit
+            if enabled:
+                assert "FROM scheduled_tasks FORCE INDEX (ix_scheduled_tasks_host_id)" in sql
+                assert "ORDER BY scheduled_tasks.id ASC" in sql
+                assert "OFFSET" not in sql
+                if index:
+                    assert "scheduled_tasks.id) >" in sql or "scheduled_tasks.id >" in sql
+                    assert pins[499]["id"] in read.params.values()
+            else:
+                assert "ORDER BY" not in sql
+
+        for write, chunk in zip(mysql_sql[len(page_limits) :], chunks, strict=True):
+            hint = " FORCE INDEX (PRIMARY)" if enabled else ""
+            assert str(write).startswith(f"UPDATE scheduled_tasks{hint} SET host_id=%s")
+            assert "scheduled_tasks.workspace_id = %s" in str(write)
+            assert "scheduled_tasks.id IN (" in str(write)
+            assert "scheduled_tasks.host_id = %s" in str(write)
+            assert [write.params[key] for key in write.positiontup] == [
+                new_host,
+                workspace,
+                *chunk,
+                old_host,
+            ]
+        return hosts, warnings
+
+    assert rotate(False) == rotate(True) == (expected, expected_warnings)
+
+
+def test_repoint_rotated_scheduled_tasks_d1_bind_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine, select
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlScheduledTask
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    owner = "dana@example.com"
+    old_host, new_host = uuid.uuid4().hex, uuid.uuid4().hex
+    tasks = [
+        {
+            "id": f"{number:032x}",
+            "user_id": owner if number % 2 else None,
+            "host_id": old_host,
+            "agent_id": uuid.uuid4().hex,
+            "name": "Daily triage",
+            "prompt": "Triage the inbox",
+            "rrule": "FREQ=DAILY",
+            "created_at": 1,
+        }
+        for number in range(1, 106)
+    ]
+    chunks = []
+    bind_counts = []
+
+    def handle_raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100, sql
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        if sql.startswith("UPDATE scheduled_tasks"):
+            match = re.search(r"scheduled_tasks\.id IN \(([^)]+)\)", sql)
+            assert match is not None
+            chunks.append(match[1].count("?"))
+            bind_counts.append(len(params))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle_raw)
+        engine = create_engine("cloudflare_d1://acct:token@db")
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            SqlScheduledTask.__table__.create(engine)
+            with engine.begin() as connection:
+                connection.execute(insert(SqlScheduledTask), tasks)
+            with Session(engine) as session, serving_features({Feature.BOUNDED_STORE_READS_P2}):
+                HostStore._repoint_rotated_scheduled_tasks(
+                    session, user_id=owner, old_host_id=old_host, new_host_id=new_host
+                )
+                session.commit()
+                assert session.scalars(select(SqlScheduledTask.host_id)).all() == [new_host] * 105
+        finally:
+            engine.dispose()
+
+    assert chunks == [97, 8]
+    assert bind_counts == [100, 11]
