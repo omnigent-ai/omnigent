@@ -773,7 +773,18 @@ async def test_sys_session_list_include_archived_lists_archived_rows_on_every_pa
             client, {"limit": 100, "include_archived": True, "cursor": cursor}
         )
         mismatched = await _call_session(client, {"limit": 100, "cursor": cursor})
+        scope_reads = sum(path in {"/v1/info", "/v1/me"} for path, _ in requests)
         default = await _call_session(client, {"limit": 100})
+        everything = await _call_session(client, {"visibility": "all", "include_archived": True})
+        exhausted_cursor = tool_dispatch._encode_discovery_cursor(
+            "sys_session_list",
+            tool_dispatch._session_list_filters(None, True),
+            {"sessions": ("end", None)},
+        )
+        exhausted = await _call_session(
+            client, {"include_archived": True, "cursor": exhausted_cursor}
+        )
+        assert sum(path in {"/v1/info", "/v1/me"} for path, _ in requests) == scope_reads
         shared = await _call_session(client, {"visibility": "shared", "include_archived": True})
 
     owned_ids = [row["id"] for row in rows if row["owner"] == _VIEWER]
@@ -798,6 +809,11 @@ async def test_sys_session_list_include_archived_lists_archived_rows_on_every_pa
     assert mismatched == {"error": "sys_session_list: cursor uses different filter arguments"}
     # Callers that don't ask keep the old row shape.
     assert "archived" not in default["sessions"][0]
+    assert [row["session_id"] for row in everything["sessions"]] == [
+        row["id"] for row in rows[: tool_dispatch._SESSION_LIST_DEFAULT_LIMIT]
+    ]
+    assert exhausted["sessions"] == []
+    assert exhausted["page"]["has_more"] == {"sessions": False}
     # Everything not owned is shared, including the ownerless session.
     assert [(row["session_id"], row["owner"]) for row in shared["sessions"]] == [
         (row["id"], row["owner"]) for row in rows if row["owner"] != _VIEWER
@@ -809,7 +825,13 @@ async def test_sys_session_list_include_archived_lists_archived_rows_on_every_pa
         (params.get("visibility"), params.get("include_archived"))
         for path, params in requests
         if path == "/v1/sessions"
-    ] == [(listing, "true"), (listing, "true"), ("mine", None), (shared_listing, "true")]
+    ] == [
+        (listing, "true"),
+        (listing, "true"),
+        ("mine", None),
+        ("all", "true"),
+        (shared_listing, "true"),
+    ]
     # Only an older server needs the caller's identity.
     assert ("/v1/me" in [path for path, _ in requests]) is not scoped_archives
 
@@ -824,7 +846,10 @@ def _worker_rows(total: int, worker_indexes: set[int]) -> list[dict[str, object]
 
 
 @pytest.mark.asyncio
-async def test_sys_session_list_created_by_this_session_finds_workers_in_one_call() -> None:
+@pytest.mark.parametrize("scoped_archives", [True, False], ids=["current-server", "older-server"])
+async def test_sys_session_list_created_by_this_session_finds_workers_in_one_call(
+    scoped_archives: bool,
+) -> None:
     """Workers scattered across many sessions come back from one call, archived included.
 
     The runner pages the server in large pages and keeps the caller's own rows, so
@@ -834,7 +859,7 @@ async def test_sys_session_list_created_by_this_session_finds_workers_in_one_cal
     workers = {3, 1_400, 2_999}
     rows = _worker_rows(3_000, workers)
     requests: list[tuple[str, dict[str, str]]] = []
-    handler = _archive_scope_server(rows, requests, scoped_archives=True)
+    handler = _archive_scope_server(rows, requests, scoped_archives=scoped_archives)
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://server"
@@ -856,6 +881,13 @@ async def test_sys_session_list_created_by_this_session_finds_workers_in_one_cal
         f"conv_{index:04d}" for index in sorted(workers)
     ]
     assert {row["archived"] for row in result["sessions"]} == {True, False}
+    assert {
+        path: filtered_paths.count(path) for path in ("/v1/info", "/v1/me", "/v1/sessions")
+    } == {
+        "/v1/info": 1,
+        "/v1/me": int(not scoped_archives),
+        "/v1/sessions": 3,
+    }
     listing_limits = [params["limit"] for path, params in requests if path == "/v1/sessions"]
     assert listing_limits[:3] == ["1000", "1000", "1000"]
     # A cursor minted without the filter can't continue a filtered listing.
@@ -863,18 +895,22 @@ async def test_sys_session_list_created_by_this_session_finds_workers_in_one_cal
 
 
 @pytest.mark.asyncio
-async def test_sys_session_list_created_by_this_session_stops_at_the_scan_limit() -> None:
+@pytest.mark.parametrize("scoped_archives", [True, False], ids=["current-server", "older-server"])
+async def test_sys_session_list_created_by_this_session_stops_at_the_scan_limit(
+    scoped_archives: bool,
+) -> None:
     """A huge account gets a cursor after the scan limit, and continuing finds the rest."""
     scan_limit = tool_dispatch._FILTERED_SESSIONS_SCAN_LIMIT
     rows = _worker_rows(scan_limit + 10, {scan_limit + 5})
     requests: list[tuple[str, dict[str, str]]] = []
-    handler = _archive_scope_server(rows, requests, scoped_archives=True)
+    handler = _archive_scope_server(rows, requests, scoped_archives=scoped_archives)
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://server"
     ) as client:
         arguments: dict[str, object] = {"include_archived": True, "created_by_this_session": True}
         first = await _call_session(client, arguments)
+        first_paths = [path for path, _ in requests]
         second = await _call_session(client, {**arguments, "cursor": first["page"]["next_cursor"]})
 
     assert first["sessions"] == []
@@ -883,6 +919,44 @@ async def test_sys_session_list_created_by_this_session_stops_at_the_scan_limit(
         scan_limit // tool_dispatch._AGENT_LIST_PAGE_LIMIT + 1
     )
     assert [row["session_id"] for row in second["sessions"]] == [f"conv_{scan_limit + 5:04d}"]
+    assert {path: first_paths.count(path) for path in ("/v1/info", "/v1/me")} == {
+        "/v1/info": 1,
+        "/v1/me": int(not scoped_archives),
+    }
+    assert sum(path == "/v1/info" for path, _ in requests) == 2
+    assert sum(path == "/v1/me" for path, _ in requests) == 2 * int(not scoped_archives)
+
+
+@pytest.mark.asyncio
+async def test_sys_session_list_reuses_archive_scope_when_fitting_output() -> None:
+    """Output trimming and continuation preserve every row with one scope read per call."""
+    rows = _worker_rows(12, set())
+    for row in rows:
+        row["title"] = "x" * 10_000
+    requests: list[tuple[str, dict[str, str]]] = []
+    handler = _archive_scope_server(rows, requests, scoped_archives=True)
+    arguments: dict[str, object] = {"include_archived": True, "limit": len(rows)}
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        first = await _call_session(client, arguments)
+        first_paths = [path for path, _ in requests]
+        second = await _call_session(client, {**arguments, "cursor": first["page"]["next_cursor"]})
+
+    assert 0 < len(first["sessions"]) < len(rows)
+    assert len(json.dumps(first)) <= tool_dispatch._DISCOVERY_LIST_OUTPUT_MAX_CHARS
+    assert [row["session_id"] for row in first["sessions"] + second["sessions"]] == [
+        row["id"] for row in rows
+    ]
+    assert second["page"]["has_more"] == {"sessions": False}
+    assert {path: first_paths.count(path) for path in ("/v1/info", "/v1/me", "/v1/sessions")} == {
+        "/v1/info": 1,
+        "/v1/me": 0,
+        "/v1/sessions": 2,
+    }
+    assert sum(path == "/v1/info" for path, _ in requests) == 2
+    assert all(path != "/v1/me" for path, _ in requests)
 
 
 @pytest.mark.asyncio
@@ -936,13 +1010,14 @@ async def test_sys_session_list_archive_fallback_continues_past_a_page_with_no_o
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("filtered", [False, True], ids=["unfiltered", "filtered"])
 @pytest.mark.parametrize(
     ("me_status", "me_body"),
     [(503, {"user_id": _VIEWER, "is_admin": True}), (200, {"is_admin": True})],
     ids=["identity-unavailable", "identity-missing"],
 )
 async def test_sys_session_list_archive_fallback_fails_closed_without_identity(
-    me_status: int, me_body: dict[str, object]
+    me_status: int, me_body: dict[str, object], filtered: bool
 ) -> None:
     """Without the caller's identity, the older-server fallback lists nothing, not everything.
 
@@ -955,22 +1030,28 @@ async def test_sys_session_list_archive_fallback_fails_closed_without_identity(
     requests: list[tuple[str, dict[str, str]]] = []
     me: dict[str, Any] = {"status": me_status, "body": me_body}
     handler = _archive_scope_server(rows, requests, scoped_archives=False, me=me)
+    arguments: dict[str, object] = {
+        "limit": 100,
+        "include_archived": True,
+        "created_by_this_session": filtered,
+    }
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://server"
     ) as client:
-        result = await _call_session(client, {"limit": 100, "include_archived": True})
+        result = await _call_session(client, arguments)
         failed_paths = [path for path, _ in requests]
         me.update(status=200, body={"user_id": _VIEWER, "is_admin": True})
         recovered = await _call_session(
             client,
-            {"limit": 100, "include_archived": True, "cursor": result["page"]["next_cursor"]},
+            {**arguments, "cursor": result["page"]["next_cursor"]},
         )
 
     assert result["sessions"] == []
     # A failed read keeps its position, so the continuation retries it.
     assert result["page"]["has_more"] == {"sessions": True}
     assert "/v1/sessions" not in failed_paths
+    assert failed_paths.count("/v1/info") == failed_paths.count("/v1/me") == 1
     owned_ids = [row["id"] for row in rows if row["owner"] == _VIEWER]
     assert [row["session_id"] for row in recovered["sessions"]] == owned_ids[:100]
 
