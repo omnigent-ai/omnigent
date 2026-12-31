@@ -1022,8 +1022,8 @@ whether new loops are enabled. Cancellation remains available when creation is o
   one-shot ends. An identity deferral between the two keeps the mark
   (`owner_identity_unavailable_after_move`). A wake routed by the sandbox's own ID moves its tunnel to the
   sandbox's route, so while the sandbox is live a firing runs on whichever of the two
-  routes holds its tunnel; once it is offline the firing wakes it from the workspace
-  route.
+  routes holds its tunnel; once it is offline the firing wakes it from the sandbox's
+  route, routed by its ID, so the tunnel comes up on the replica that fired it.
   When the session's host is connected to another replica on the firing's own route,
   the wake is refused before it starts, so a retry never restarts the host, and the
   firing is recorded `skipped` (`host_on_another_replica`). It comes due again after

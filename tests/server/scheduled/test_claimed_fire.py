@@ -4185,39 +4185,44 @@ async def test_a_reuse_wake_refused_before_its_prompt_is_handed_back_by_the_real
     assert saved.next_run_at == claimed.task.next_run_at + 1
 
 
-@pytest.mark.parametrize(
-    ("claimed_route", "sharded", "keyed"),
-    [(_SANDBOX_HOST_ID, True, True), (None, True, None), (_SANDBOX_HOST_ID, False, None)],
-    ids=["sandbox_route", "workspace_route", "unsharded"],
-)
-async def test_a_timer_firing_on_its_sandboxs_route_wakes_the_sandbox_keyed(
-    store, monkeypatch, claimed_route, sharded, keyed
+@pytest.mark.parametrize("sharded", [True, False], ids=["sharded", "unsharded"])
+async def test_a_dormant_sandboxs_timer_wakes_it_keyed_from_its_own_route(
+    store, db_uri, monkeypatch, sharded
 ) -> None:
-    """The real dispatch wakes the sandbox by its id only from the sandbox's own route."""
+    """On a sharded deployment the woken sandbox routes by its id, so its runner binds here."""
     import omnigent.server.routes._host_launch as host_launch
     import omnigent.server.routes.sessions as sessions_routes
+    from omnigent.onboarding.sandboxes.base import render_host_config_write_command
+    from tests.server.test_session_wake import wake_environment
 
     monkeypatch.setattr(host_launch, "_host_sharded", sharded)
     monkeypatch.setattr(sessions_routes, "_evaluate_input_policy", AsyncMock(return_value=None))
-    wake = AsyncMock(side_effect=lambda **kwargs: (object(), kwargs["conv"]))
-    monkeypatch.setattr(sessions_routes, "ensure_runner_connected", wake)
     send = AsyncMock()
     monkeypatch.setattr(fire_mod, "_send_prompt", send)
-    claimed = _claim_timer(store, repeat=False, host_id=claimed_route)
-    sessions = _ExistingConversationStore(_timer_session(host_id=_SANDBOX_HOST_ID, labels={}))
-    hosts = FakeHostStore(
-        {_SANDBOX_HOST_ID: _FakeHost(_SANDBOX_HOST_ID, "local", sandbox_provider="agent_sandbox")}
-    )
-    # The workspace route runs the firing only while it holds the sandbox's tunnel.
-    registry = FakeHostRegistry(sandbox_hosts=set() if claimed_route else {_SANDBOX_HOST_ID})
+    async with wake_environment(db_uri, conversation_id=_CONV_ID) as env:
+        env.stop_host()
+        commands_before = len(env.provider.commands)
+        claimed = _claim_timer(store, repeat=False, host_id=env.host_id)
+        deps = _timer_deps(
+            store,
+            conversation_store=env.store,
+            host_store=env.hosts,
+            host_registry=env.state.host_registry,
+            app_state=env.state,
+        )
+        deps = replace(deps, runner_router=env.router)
 
-    await ClaimedRunExecutor(
-        _timer_deps(store, conversation_store=sessions, host_store=hosts, host_registry=registry)
-    ).fire(claimed.task, claimed.lease)
+        await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
 
-    wake.assert_awaited_once()
-    assert wake.await_args.kwargs["keyed_wake"] is keyed
-    send.assert_awaited_once()
+        assert env.session().runner_id is not None
+        send.assert_awaited_once()
+        config_writes = [
+            command
+            for command in env.provider.commands[commands_before:]
+            if command.startswith("python3 -c")
+        ]
+        config = {"host": {"slice_key_enabled": True}} if sharded else {}
+        assert config_writes == [render_host_config_write_command(config)]
 
 
 @pytest.mark.parametrize("cancelled", ["before_the_hand_back", "after_it"])
