@@ -22,6 +22,7 @@ import type {
 import { listKeys } from "@/lib/listKeys";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { cn } from "@/lib/utils";
+import { ChecksHeading } from "./PullRequestCiBabysit";
 import {
   type CheckSummaryTone,
   completedChecksLabel,
@@ -268,6 +269,7 @@ export function PullRequestChecksSection({
   unavailableHint,
   providerLabel,
   pullRequestUrl,
+  ciBabysit,
   footer,
 }: {
   checks: PullRequestChecks;
@@ -276,6 +278,7 @@ export function PullRequestChecksSection({
   providerLabel: string;
   /** Where the checks this list leaves out can be seen. */
   pullRequestUrl: string;
+  ciBabysit?: ReactNode;
   /** A page's merge controls, along the card's bottom edge. */
   footer?: ReactNode;
 }) {
@@ -334,9 +337,7 @@ export function PullRequestChecksSection({
   );
   return (
     <section className="space-y-2" aria-labelledby="pull-request-checks-heading">
-      <h3 id="pull-request-checks-heading" className={titleClass}>
-        Checks
-      </h3>
+      <ChecksHeading id="pull-request-checks-heading" className={titleClass} action={ciBabysit} />
       {card ? (
         <div className="rounded-lg border border-border bg-card">
           <div className="space-y-2 p-4">{checksBody}</div>
