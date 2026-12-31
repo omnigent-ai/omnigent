@@ -9229,6 +9229,11 @@
             "title": "Agent Install",
             "type": "boolean"
           },
+          "antigravity_request_review_mode": {
+            "default": true,
+            "title": "Antigravity Request Review Mode",
+            "type": "boolean"
+          },
           "archive_worktree_cleanup": {
             "default": true,
             "title": "Archive Worktree Cleanup",
