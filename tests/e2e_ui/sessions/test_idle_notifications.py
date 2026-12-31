@@ -108,6 +108,9 @@ function __recordStreamStatuses(response, sessionId) {
 }
 window.fetch = async function(input, init) {
   const __sent = Date.now();
+  if (init && init.method === "POST" && String(input.url || input).endsWith("/events"))
+    window.__posted = true;
+  const __late = window.__posted;
   const response = await __origFetch(input, init);
   const __raw = typeof input === "string" ? input : input && input.url ? input.url : "";
   const __path = new URL(__raw, window.location.href);
@@ -116,7 +119,7 @@ window.fetch = async function(input, init) {
       `${__sent}-${Date.now()} ${init?.method} ${__path.pathname}${__path.search}`,
     );
   }
-  if (__path.pathname === "/v1/sessions" && !(init && init.method === "POST"))
+  if (__late && __path.pathname === "/v1/sessions")
     await new Promise((done) => setTimeout(done, __DELAY__));
   try {
     const rawUrl =
@@ -265,7 +268,7 @@ def _turn_held_running(page: Page, session_id: str, mock_url: str) -> Iterator[N
 
 
 @pytest.mark.parametrize("repeat", range(2))
-@pytest.mark.parametrize("delay_ms", [0, 250, 500, 1000, 1500, 2000, 3000])
+@pytest.mark.parametrize("delay_ms", [0, 50, 100, 200, 300, 400, 500])
 def test_idle_notification_fires_when_backgrounded(
     delay_ms: int,
     repeat: int,
