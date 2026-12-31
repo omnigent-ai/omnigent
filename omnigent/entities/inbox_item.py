@@ -21,8 +21,11 @@ class InboxItem:
     :param body_md: Markdown body.
     :param links: Evidence links, each ``{"type": "session" | "pr" | "url",
         "ref": ..., "label": ...}``; the first is the primary link.
-    :param actions: Agent-defined actions, each ``{"label": ..., "prompt": ...}``.
-        Choosing one opens a new session prefilled with its prompt.
+    :param actions: Agent-defined actions, each ``{"label": ..., "prompt": ...}``
+        plus an optional ``"target"`` (``"new_session"`` or ``"source_session"``).
+        Without a target, or with ``"new_session"``, choosing one opens a new
+        session prefilled with its prompt; ``"source_session"`` sends the prompt
+        to the posting session as the user's message.
     :param media: Typed rich-content blocks drawn on the card, such as
         ``{"type": "chart", "chart": {...}}``; see :mod:`omnigent.server.inbox_media`.
     :param primary_link: Canonical form of the first link, or ``None``.
@@ -31,14 +34,14 @@ class InboxItem:
     :param dedupe_key: Versioned duplicate-detection key; see
         :mod:`omnigent.server.inbox_dedupe`.
     :param status: ``"unread"``, ``"read"``, ``"done"``, or ``"dismissed"``.
-    :param resolution: How the owner closed the item: ``"none"`` while open;
+    :param resolution: How the item was closed: ``"none"`` while open;
         ``"action_taken"`` or ``"already_done"``, which make the status
         ``"done"``; or a Dismiss reason (``"useful"``, ``"not_relevant"``,
-        ``"incorrect"``, ``"not_now"``), which makes it ``"dismissed"``.
+        ``"incorrect"``, ``"not_now"``), which makes it ``"dismissed"``. ``"withdrawn"`` also
+        dismisses the item, but comes from its posting session, not the owner.
     :param feedback_text: The user's comment, or ``None``.
     :param created_at: Unix epoch seconds when the item was posted.
-    :param resolved_at: Unix epoch seconds when the owner last resolved it
-        (took an action or dismissed it), or ``None``.
+    :param resolved_at: When last resolved or withdrawn, in Unix epoch seconds, or ``None``.
     :param expires_at: Unix epoch seconds after which a new post with the
         same key creates a fresh item, or ``None`` for never.
     :param resolution_action: Index into ``actions`` of the action taken, or ``None``.

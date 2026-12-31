@@ -25,6 +25,8 @@ from omnigent.db.db_models import DEFAULT_WORKSPACE_ID
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.entities import Conversation
 from omnigent.factory.background import set_background_scope
+from omnigent.factory.beta.memory import memory_index
+from omnigent.factory.connection_deliveries import CONNECTION_DELIVERY_AUTHORITY
 from omnigent.factory.helper_limit import DEFAULT_MAX_CONCURRENT_HELPERS
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.instructions import (
@@ -208,6 +210,8 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
 
     monkeypatch.setattr("omnigent.runner.native.orchestration.memory_startup_guidance", no_memory)
     monkeypatch.setattr(runner_instructions, "_latest", {})
+    monkeypatch.setattr(runner_instructions, "_latest_update", {})
+    monkeypatch.setattr(runner_instructions, "_latest_sdk", {})
     owner_id = "pilot@example.com" if server == "allowlisted-owner" else None
     conversation = _reviewer_session(db_uri, owner_id=owner_id)
     ordinary = conversation
@@ -234,11 +238,14 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
             assert not app.state.factory_enabled_for(None)
     assert not session_instructions.has_session_instructions_providers()
     unregistered = await _init_body(conversation, monkeypatch)
+    enabled = server in {"factory", "allowlisted-owner", "factory-empty-lead"}
 
     async with app.router.lifespan_context(app):
         registered = list(session_instructions._providers)
         with recorded_statements(db_uri) as statements:
             body = await _init_body(conversation, monkeypatch)
+        # Role sessions also get the shared memory index, with no entries here.
+        index = memory_index([]) if enabled else ""
         if empty_lead:
             ordinary_body = await _init_body(ordinary, monkeypatch)
             ordinary_text = json.loads(ordinary_body)[SESSION_INIT_PAYLOAD_KEY][
@@ -248,6 +255,7 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
                 (
                     UNTRUSTED_INPUT_NOTICE,
                     identity_block("Reviewer", "Review every PR."),
+                    index,
                     TICKET_WORK_INSTRUCTIONS,
                     DEFAULT_HELPERS,
                 )
@@ -265,6 +273,8 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
         assert provider._runtime is app.state.factory
     envelope = json.loads(body)[SESSION_INIT_PAYLOAD_KEY]
     text = envelope.pop("session_instructions", None)
+    update_text = envelope.pop("session_update_instructions", None)
+    sdk_text = envelope.pop("sdk_session_instructions", None)
     # Only the Lead's session of an active project is offered its setup skill.
     assert envelope.pop("session_skills", None) == (["setup-project"] if empty_lead else [])
     unregistered_envelope = json.loads(unregistered)[SESSION_INIT_PAYLOAD_KEY]
@@ -281,17 +291,28 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
             UNTRUSTED_INPUT_NOTICE,
             mandate_block("Ship weekly."),
             identity_block("Reviewer", "Review every PR."),
+            index,
             TICKET_WORK_INSTRUCTIONS,
             DEFAULT_HELPERS,
         )
     )
     if empty_lead:
         expected = "\n\n".join(
-            (UNTRUSTED_INPUT_NOTICE, identity_block("Lead", ""), LEAD_SKILL, DEFAULT_HELPERS)
+            (
+                UNTRUSTED_INPUT_NOTICE,
+                identity_block("Lead", ""),
+                index,
+                LEAD_SKILL,
+                CONNECTION_DELIVERY_AUTHORITY,
+                DEFAULT_HELPERS,
+            )
         )
         assert dispatch in " ".join(text.split())
-    enabled = server in {"factory", "allowlisted-owner", "factory-empty-lead"}
     assert text == (expected if enabled else "")
+    # Without a checkpoint, both texts match, so no separate update field is needed.
+    assert update_text is None
+    # claude-sdk gets the same Factory text; with Factory off the init leaves the part out.
+    assert sdk_text == (expected if enabled else None)
     if server == "flag-off":
         # No Factory or project table is read, and no Factory store is even opened.
         tables = (*FACTORY_TABLES, "beta_factory", "projects")
@@ -303,10 +324,22 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
     runner_instructions.remember_session_instructions(conversation.id, "Earlier text.")
     parsed = parse_runner_session_init_envelope(json.loads(body))
     assert parsed is not None
-    runner_instructions.remember_session_instructions(conversation.id, parsed.session_instructions)
+    runner_instructions.remember_session_instructions(
+        conversation.id, parsed.session_instructions, parsed.session_update_instructions
+    )
     launch = await _launch_text(conversation.id)
     provider_less = await _launch_text("conv_never_initialized")
     assert launch == (f"{provider_less}\n\n{expected}" if enabled else provider_less)
+    runner_instructions.remember_sdk_session_instructions(
+        conversation.id, "Earlier text.", session_instructions="Earlier text."
+    )
+    runner_instructions.remember_sdk_session_instructions(
+        conversation.id,
+        parsed.sdk_session_instructions,
+        session_instructions=parsed.session_instructions,
+    )
+    sdk_launch = runner_instructions.claude_sdk_session_instructions("claude-sdk", conversation.id)
+    assert sdk_launch == ((expected,) if enabled else ())
 
 
 async def test_the_factory_provider_reads_the_spaces_gate_at_each_use(

@@ -2,8 +2,14 @@
 // rows, a revalidation's groups, and the stamp naming when and by which host they were read.
 
 import type { PullRequestMetadataClient } from "./client";
-import type { CatalogField, CatalogReader, GroupValidators, PullRequestMetadata } from "./types";
-import { validEntityTag, validField, validLogin, validTeam } from "./validate";
+import type {
+  CatalogField,
+  CatalogReader,
+  GroupValidators,
+  PullRequestMetadata,
+  ReviewDecisionRead,
+} from "./types";
+import { validEntityTag, validField, validLogin, validReviewDecision, validTeam } from "./validate";
 
 /** When and where an answer was read, from its `pull_request_metadata` stamp. */
 export interface AnswerStamp {
@@ -147,6 +153,16 @@ export function metadataFields(row: Json): {
   return { data, fields };
 }
 
+/**
+ * The review decision a cold fill's row read with its reviews, for the head the row names.
+ * An older host's row names none.
+ */
+export function rowReviewDecision(fields: Json): ReviewDecisionRead | undefined {
+  if (!Array.isArray(fields.reviews) || !("review_decision" in fields)) return undefined;
+  const read = { decision: fields.review_decision, headSha: fields.head_sha };
+  return validReviewDecision(read) ? read : undefined;
+}
+
 /** The reader a row was read as, or null where it names no login. */
 export function rowReader(
   row: Json,
@@ -190,7 +206,15 @@ export function recordColdFillRow(
   if (!fields) return "failed";
   // A cold fill's CI is GraphQL's rollup, as a revalidation's is.
   const { data, fields: covered } = metadataFields({ ...fields, ci_source: "graphql" });
-  client.recordRead(reader, url, { data, fields: covered, readAt, refresh, sentAt });
+  const reviewDecision = rowReviewDecision(fields);
+  client.recordRead(reader, url, {
+    data,
+    fields: covered,
+    readAt,
+    refresh,
+    sentAt,
+    ...(reviewDecision ? { reviewDecision } : {}),
+  });
   return "recorded";
 }
 

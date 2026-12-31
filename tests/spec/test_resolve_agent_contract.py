@@ -242,6 +242,40 @@ def test_output_outcomes_include_repro_audit_blockers() -> None:
     assert "choice in `remaining_work`" in outcomes
 
 
+def test_infrastructure_blockers_request_a_retry_instead_of_a_verdict() -> None:
+    """A broken runner must be flagged for retry, not delivered as `needs_more_info`."""
+    output = _resolve_procedures().split("## Output —", 1)[1]
+    handoff = json.loads(output.split("```json\n", 1)[1].split("```", 1)[0])
+    assert handoff["failure_class"] == ""
+
+    fields = " ".join(output.split("Field meanings:", 1)[1].split())
+    failure_class = fields.split("- `failure_class`", 1)[1].split("- `problem_summary`", 1)[0]
+    for requirement in (
+        '`"infrastructure"`',
+        "`os_env helper failed`",
+        "Keep `outcome` as `needs_more_info`",
+        "retry the attempt on a healthy runner",
+        "instead of posting a verdict",
+        "Never set it for missing report information",
+        "credential is missing, expired, or rejected (401/403) on access it normally has",
+        "`denied by policy` 403, needs human authorization",
+    ):
+        assert requirement in failure_class
+
+    instructions = _normalized_resolve_instructions()
+    completion = instructions.split("## Evidence and completion", 1)[1].split(
+        "## Writing and environment", 1
+    )[0]
+    assert '`failure_class: "infrastructure"`' in completion
+    preflight = instructions.split("## Preflight (first turn)", 1)[1].split(
+        "# Establish the cause and intended behavior", 1
+    )[0]
+    assert "the runner is broken, not the report" in preflight
+    assert '`failure_class: "infrastructure"`' in preflight
+    assert '`failure_class: "infrastructure"`' in _shared_impact_assessment()
+    assert '`failure_class: "infrastructure"`' in _shared_repro_audit()
+
+
 def test_repro_audit_preserves_non_repro_mode_contracts() -> None:
     instructions = _normalized_resolve_instructions()
     assert (
@@ -280,8 +314,52 @@ def test_written_evidence_is_limited_to_results_without_visible_interaction() ->
         "For internal/API-only results with no visible user interaction, "
         "written evidence is enough" in normalized
     )
+    assert "Judge visibility by what one user sees in one session after the fix" in normalized
+    assert (
+        "shows in the session's Terminal view and is filmable with a shortened "
+        "idle window" in normalized
+    )
+    assert (
+        "Footage of the ticket's surface in the recovered repro bundle proves the "
+        "surface is filmable" in normalized
+    )
+    assert (
+        "a lifecycle change visible in the Terminal view, or a surface the repro "
+        "bundle already filmed, is not internal" in normalized
+    )
+    assert "such a facet, or inherited footage of it, voids this reason" in normalized
     assert "just a static line, value, or the absence of an error" not in normalized
     assert "For purely textual evidence" not in normalized
+
+    # Each phase restates the carve-out in its own resource; pin each so the
+    # combined text cannot mask one of them losing the rule.
+    for skill, name, phrase in (
+        (
+            "resolve-author-fix",
+            "SKILL.md",
+            "Judge visibility by what one user sees in one session after the fix, not by "
+            "the host-level symptom the ticket reports",
+        ),
+        (
+            "resolve-handoff",
+            "SKILL.md",
+            "a lifecycle change visible in the Terminal view, or a surface the repro "
+            "bundle already filmed, is not internal",
+        ),
+        (
+            "resolve-publish",
+            "SKILL.md",
+            "(as Step 2B.5 judges it), put the written before/after evidence in **Demo**",
+        ),
+        (
+            "resolve-drive-pr",
+            "final-review.md",
+            "a lifecycle change the Terminal view shows, or a surface the repro bundle "
+            "already filmed, is neither",
+        ),
+    ):
+        resource = (_RESOLVE_AGENT / "skills" / skill / name).read_text(encoding="utf-8")
+        assert phrase in " ".join(resource.split()), f"{skill}/{name} lost the recording rule"
 
 
 def test_cli_recording_covers_message_only_changes() -> None:
