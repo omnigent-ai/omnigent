@@ -96,7 +96,9 @@ function workspaceFileUrl(
  * :param path: Workspace-relative or host-absolute file path.
  */
 export function workspaceFileMediaUrl(conversationId: string, path: string): string | null {
-  if (projectFileContentUrl(conversationId)) return null;
+  const projectUrl = projectFileContentUrl(conversationId);
+  // Project files route by project id, so the key comes from the URL rather than a session host.
+  if (projectUrl) return resolveMediaUrl(withProjectSliceKey(projectUrl));
   const query: Record<string, string> = { download: "true" };
   const hostId = getSessionHost(conversationId);
   if (isHostRoutingEnabled() && hostId === null) return null;
@@ -302,7 +304,9 @@ export async function fetchWorkspaceFileBytes(
  * :param path: Workspace-relative file path, e.g. ``"src/main.py"``.
  */
 export async function downloadWorkspaceFile(conversationId: string, path: string): Promise<void> {
-  const url = workspaceFileUrl(conversationId, path, { download: "true" });
+  const url =
+    projectFileContentUrl(conversationId) ??
+    workspaceFileUrl(conversationId, path, { download: "true" });
   await downloadApiFile(url, path.split("/").pop() ?? path);
 }
 
@@ -481,6 +485,16 @@ export async function projectFilePreview(
       ? 8 * 1024 * 1024
       : 10 * 1024 * 1024;
   if (file.bytes > limit) throw new Error("File is too large to preview. Download to open it.");
+  // VideoPlayer loads a video's bytes itself on Play, so the preview skips them.
+  if (mime.startsWith("video/") && savedText === undefined)
+    return {
+      object: "session.environment.filesystem.file_content",
+      path,
+      content_type: file.content_type,
+      encoding: "base64",
+      content: "",
+      bytes: file.bytes,
+    };
   const blob =
     savedText === undefined
       ? await readProjectFileContent(file.url, signal)

@@ -1,3 +1,4 @@
+import { TraceExpansionContext } from "@/components/ai-elements/TraceDisclosureTrigger";
 import { FactoryTicketLinksProvider } from "@/components/blocks/FactoryTicketLink";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/ChatPullRequestReferenceScope";
@@ -48,6 +49,7 @@ import {
 import {
   BubbleView,
   WorkingIndicatorRow,
+  replyHandoff,
   bubbleKey,
   computeIsWorking,
   computeIsTurnActive,
@@ -64,6 +66,7 @@ import {
   type ComposerKeyIntent,
 } from "@/components/composer/ChatComposer";
 import { ComposerAddMenu } from "@/components/composer/ComposerAddMenu";
+import { ComposerFileInput } from "@/components/composer/ComposerFileInput";
 import { ComposerContextRing, contextUsedPercent } from "@/components/composer/ComposerContextRing";
 import {
   COMPOSER_TAIL_INPUT_ID,
@@ -104,6 +107,7 @@ import { RunnerStartingIndicator, SandboxActionBanner } from "@/pages/ChatIndica
 import { QueuedMessagesStrip } from "@/pages/QueuedMessagesStrip";
 import { DesignOutboxStrip } from "@/components/BrowserPane/designTools/LazyDesignOutboxStrip";
 import { readAlwaysSteer } from "@/lib/alwaysSteerPreferences";
+import { readSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import { type ComposerSendOptions, isTurnBlockingSend, shouldQueueSend } from "@/lib/messageQueue";
 import { attachmentAccept, clipboardFiles, validateAttachments } from "@/lib/attachments";
 import { insertPastedText } from "@/lib/composerText";
@@ -652,6 +656,9 @@ export function SideChatPane({
   const listRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
+  const pauseFollowTail = useCallback(() => {
+    followTail.current = false;
+  }, []);
   useEffect(() => {
     if (followTail.current) bottomRef.current?.scrollIntoView({ block: "end" });
   }, [bubbles.length, activeResponse]);
@@ -827,27 +834,33 @@ export function SideChatPane({
               )}
             </div>
           ) : (
-            <div ref={listRef} className="flex flex-col gap-4">
+            <div ref={listRef} className="flex flex-col gap-6">
               <EditSentMessageContext.Provider
                 value={readOnly || starting ? null : editSentMessage}
               >
                 <FactoryTicketLinksProvider sessionId={childId}>
                   <FactoryCardPinsProvider pins={factoryPins}>
-                    {bubbles.map((bubble, index) => (
-                      <BubbleView
-                        key={bubbleKey(bubble)}
-                        bubble={bubble}
-                        isLastAssistant={index === lastAssistantIndex}
-                        showsWorking={showsWorking}
-                        recoveryDisabled={readOnly}
-                      />
-                    ))}
+                    <TraceExpansionContext.Provider value={pauseFollowTail}>
+                      {bubbles.map((bubble, index) => (
+                        <BubbleView
+                          key={bubbleKey(bubble)}
+                          bubble={bubble}
+                          isLastAssistant={index === lastAssistantIndex}
+                          showsWorking={showsWorking}
+                          recoveryDisabled={readOnly}
+                        />
+                      ))}
+                    </TraceExpansionContext.Provider>
                     {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
                     <PinnedFactoryCards pins={factoryPins} />
                   </FactoryCardPinsProvider>
                 </FactoryTicketLinksProvider>
               </EditSentMessageContext.Provider>
-              <WorkingIndicatorRow key={childId} show={showsWorkingRow} />
+              <WorkingIndicatorRow
+                key={childId}
+                show={showsWorkingRow}
+                handoff={replyHandoff(bubbles)}
+              />
               {!showsWorkingRow && launch !== null && (
                 <RunnerStartingIndicator variant="row" status={launch} />
               )}
@@ -1325,7 +1338,6 @@ function SideChatComposer({
     ...(quote === undefined ? [] : [{ id: "seed", before: "", text: quote }]),
     ...(composer?.quotes ?? []),
   ];
-  useAutoGrowTextarea(tailTextareaRef, text, quotes.length ? Infinity : 10);
   const autoSend = pending ? undefined : draft;
   useEffect(() => {
     setActiveTextId(null);
@@ -1430,6 +1442,8 @@ function SideChatComposer({
   // Slash suggestions mirror the main composer: the session's skills plus /help.
   // Other built-ins (/model, /compact, …) act on the main session and stay out.
   const isMobile = useIsMobileViewport();
+  // Read once per mount, like the main composer, so a pane keeps one send key while open.
+  const [submitWithModEnter] = useState(() => readSubmitWithModEnter());
   const [inputFocused, setInputFocused] = useState(false);
   const [commandNotice, setCommandNotice] = useState<string | null>(null);
   useDismissOnEscape(commandNotice !== null, () => setCommandNotice(null));
@@ -1546,6 +1560,8 @@ function SideChatComposer({
     onTabComplete: completeMenuSelection,
     clearText: () => setText(""),
   });
+  // Measure after slash completion restores the caret. React briefly puts it at the end.
+  useAutoGrowTextarea(tailTextareaRef, text, quotes.length ? Infinity : 10);
   const menuCommandNames = useMemo(() => Object.keys(menuCommands), [menuCommands]);
   // Codex forks from a `/side` message, so its pending text never reaches the shell; other
   // forks send it as the child's first message. Only the root's owner starts a side chat.
@@ -1781,21 +1797,6 @@ function SideChatComposer({
 
   return (
     <>
-      {!pending && !textOnly && (
-        <input
-          ref={fileInputRef}
-          type="file"
-          multiple
-          accept={attachmentAccept(attachmentPolicy)}
-          className="hidden"
-          onChange={(event) => {
-            if (event.target.files) {
-              addFiles(Array.from(event.target.files));
-              event.target.value = "";
-            }
-          }}
-        />
-      )}
       {commandNotice !== null && (
         <ComposerFeedbackRow data-testid="side-chat-command-notice" data-escape-owner="">
           {commandNotice}
@@ -1852,7 +1853,7 @@ function SideChatComposer({
         onActiveInputChange={rebindActiveInput}
         hasContent={!pending && files.length > 0}
         data-side-chat="true"
-        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        keyboard={{ submitWithModEnter, preventsKeyboardSubmit: false }}
         className={cn(
           highlight.cardClassName,
           openQuestion !== null && COMPOSER_ACCENT_RING_CLASS,
@@ -1925,7 +1926,7 @@ function SideChatComposer({
               <ReplyDraftBlocks
                 quotes={quotes}
                 activeTextId={activeTextId}
-                keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+                keyboard={{ submitWithModEnter, preventsKeyboardSubmit: false }}
                 disabled={!ready}
                 inputFor={(replyQuote) => ({
                   onChange: (event) => editText(replyQuote.id, event.currentTarget.value),
@@ -1962,14 +1963,27 @@ function SideChatComposer({
           leading: pending ? null : (
             <>
               {!textOnly && (
-                <ComposerAddMenu
-                  disabled={agentId === null}
-                  onAttach={() => fileInputRef.current?.click()}
-                  showGoal={false}
-                  showPlan={false}
-                  planActive={false}
-                  testIdPrefix="side-chat"
-                />
+                <div className="relative flex shrink-0 items-center">
+                  <ComposerAddMenu
+                    disabled={agentId === null}
+                    onAttach={() => fileInputRef.current?.click()}
+                    showGoal={false}
+                    showPlan={false}
+                    planActive={false}
+                    testIdPrefix="side-chat"
+                  />
+                  <ComposerFileInput
+                    ref={fileInputRef}
+                    multiple
+                    accept={attachmentAccept(attachmentPolicy)}
+                    onChange={(event) => {
+                      if (event.target.files) {
+                        addFiles(Array.from(event.target.files));
+                        event.target.value = "";
+                      }
+                    }}
+                  />
+                </div>
               )}
               {gridComposer?.leading}
             </>

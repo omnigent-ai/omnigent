@@ -110,6 +110,7 @@ async def codex_client(
     app.state.feature_flags = FeatureFlags(
         frozenset({Feature.SESSION_ORCHESTRATION, Feature.PEER_SESSION_MESSAGING})
     )
+    app.state.peer_session_messaging = lambda: True
     pending_inputs.reset_for_tests()
     try:
         async with httpx.AsyncClient(
