@@ -1008,6 +1008,8 @@ interface AutomationFailureWire {
   scheduled_at: number;
   finished_at: number | null;
   error_code: string | null;
+  /** The agent's one-line reason, for a failure it reported. Absent from older servers. */
+  reason?: string | null;
 }
 
 export interface AutomationFailure {
@@ -1017,6 +1019,8 @@ export interface AutomationFailure {
   scheduledAt: number;
   finishedAt: number | null;
   errorCode: string | null;
+  /** The agent's one-line reason, for a failure it reported. */
+  reason?: string | null;
 }
 
 export interface AutomationFailurePage {
@@ -1032,6 +1036,7 @@ function failureFromWire(wire: AutomationFailureWire): AutomationFailure {
     scheduledAt: wire.scheduled_at,
     finishedAt: wire.finished_at,
     errorCode: wire.error_code,
+    reason: wire.reason ?? null,
   };
 }
 

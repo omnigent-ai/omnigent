@@ -94,6 +94,36 @@ it.each([
   },
 );
 
+it.each([
+  [true, true],
+  [false, false],
+  [undefined, true],
+] as const)(
+  "with sharing_settings_editable %j, offers an admin a Sharing search: %j",
+  (editable, offered) => {
+    viewer.isAdmin = true;
+    const { targets } = searchTargets({
+      ...FALLBACK_SERVER_INFO,
+      login_url: "/login",
+      single_user: false,
+      sharing_settings_editable: editable,
+    });
+    const sections = new Set(targets.map(({ entry }) => entry.section));
+    expect(sections.has("sharing")).toBe(offered);
+    expect(sections.has("policies")).toBe(true);
+  },
+);
+
+it("offers an admin no Members or Sharing search until /v1/info answers", () => {
+  // Search follows the Settings nav, which waits for the server to say whether
+  // it has a user directory and a sharing setting an admin can change.
+  viewer.isAdmin = true;
+  const sections = new Set(searchTargets("loading").targets.map(({ entry }) => entry.section));
+  expect(sections.has("members")).toBe(false);
+  expect(sections.has("sharing")).toBe(false);
+  expect(sections.has("policies")).toBe(true);
+});
+
 describe("useSettingsSearchTargets and harness curation", () => {
   it("offers every harness's rows when the deployment curates none out", () => {
     expect([...offeredHarnesses()].sort()).toEqual([...HARNESSES].sort());
