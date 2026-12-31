@@ -500,14 +500,20 @@ def test_web_message_during_a_busy_tui_turn_keeps_the_session_running(
     session_id = opencode_host.create_session(opencode_host.workspace("tui-busy"))
     pane = _tui_pane(client, session_id)
     _tui_wait(pane, _MODEL)
-    tui_marker = _marker("TUI-SLEEP")
-    _script(mock_url, tui_marker, [_shell_call("sleep 8"), {"text": f"SLEPT-{tui_marker}"}])
+    tui_marker = _marker("TUI-HOLD")
+    _script(
+        mock_url,
+        tui_marker,
+        [_shell_call("true"), {"text": f"HELD-{tui_marker}", "block": True}],
+    )
     web_marker = _marker("WEB-BUSY")
     _script(mock_url, web_marker, [{"text": f"WEB-{web_marker}"}])
-    _tui_submit(pane, f"Run the short shell command. {tui_marker}")
+    _tui_submit(pane, f"Run a quick command, then take your time. {tui_marker}")
+    # The second model call is held, after the first step opened the turn.
     poll_until(
         lambda: (
-            oc.session(client, session_id).get("status") == "running"
+            _gate_pending(mock_url)
+            and oc.session(client, session_id).get("status") == "running"
             and "esc interrupt" in _tui_screen(pane)
         ),
         timeout_s=60.0,
@@ -515,23 +521,15 @@ def test_web_message_during_a_busy_tui_turn_keeps_the_session_running(
     )
 
     oc.send(client, session_id, f"Hello from the web. {web_marker}")
-    idle_while_busy: list[str] = []
-    deadline = time.monotonic() + 90.0
-    while time.monotonic() < deadline:
-        before = _tui_screen(pane)
-        status = oc.session(client, session_id).get("status")
-        after = _tui_screen(pane)
-        if "esc interrupt" not in after:
-            break
-        if status == "idle" and "esc interrupt" in before:
-            idle_while_busy.append(after)
+    statuses: list[object] = []
+    for _ in range(20):
+        statuses.append(oc.session(client, session_id).get("status"))
         time.sleep(0.25)
-    else:
-        raise AssertionError(f"the TUI turn never finished:\n{_tui_screen(pane)}")
-    assert not idle_while_busy, (
-        f"the web went idle {len(idle_while_busy)} times while the TUI was busy:\n"
-        f"{idle_while_busy[0]}"
-    )
+    # The held reply keeps the TUI busy for every sample.
+    assert _gate_pending(mock_url) and "esc interrupt" in _tui_screen(pane), _tui_screen(pane)
+    assert set(statuses) == {"running"}, statuses
+    release_mock_gate(mock_url)
+    _tui_wait(pane, f"HELD-{tui_marker}")
     poll_until(
         lambda: f"WEB-{web_marker}" in oc.assistant_texts(oc.session_items(client, session_id)),
         timeout_s=60.0,
