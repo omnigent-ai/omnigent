@@ -6,19 +6,25 @@ and ``delete`` methods against a real SQLite database.
 
 from __future__ import annotations
 
+import base64
 import threading
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy import event
 from sqlalchemy.dialects import mysql
 from sqlalchemy.exc import IntegrityError
 
-from omnigent.db.utils import get_or_create_engine
+from omnigent.db import utils as db_utils
+from omnigent.db.db_models import SqlPolicy, current_workspace_id, workspace_scope
+from omnigent.db.enum_codecs import encode_policy_scope, encode_policy_type
+from omnigent.db.utils import create_small_pool_engine, get_or_create_engine, shared_read_scope
+from omnigent.server.feature_flags import Feature
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -27,6 +33,9 @@ from omnigent.stores.policy_store import sqlalchemy_store as sqlalchemy_store_mo
 from omnigent.stores.policy_store.sqlalchemy_store import (
     SqlAlchemyPolicyStore,
 )
+from tests._helpers.import_host_harness import serving_features
+from tests._helpers.statements import recorded_statements
+from tests.db.test_d1_fts_dialect import d1_engine as d1_engine
 
 
 @pytest.fixture()
@@ -65,7 +74,7 @@ def other_session_id(db_uri: str) -> str:
 
 
 @contextmanager
-def _name_checks(db_uri: str) -> Iterator[list[sa.sql.compiler.SQLCompiler]]:
+def _name_checks(db_uri: str) -> Generator[list[sa.sql.compiler.SQLCompiler], None, None]:
     """Record each policy-id SELECT the store runs, compiled for MySQL."""
     engine = get_or_create_engine(db_uri)
     checks: list[sa.sql.compiler.SQLCompiler] = []
@@ -75,11 +84,11 @@ def _name_checks(db_uri: str) -> Iterator[list[sa.sql.compiler.SQLCompiler]]:
         if isinstance(query, sa.Select) and [c.name for c in query.selected_columns] == ["id"]:
             checks.append(query.compile(dialect=mysql.dialect()))
 
-    sa.event.listen(engine, "before_cursor_execute", record)
+    event.listen(engine, "before_cursor_execute", record)
     try:
         yield checks
     finally:
-        sa.event.remove(engine, "before_cursor_execute", record)
+        event.remove(engine, "before_cursor_execute", record)
 
 
 def test_name_checks_select_one_id_by_scope_past_same_named_copies(
@@ -115,6 +124,7 @@ def test_name_checks_select_one_id_by_scope_past_same_named_copies(
         assert compiled.string.startswith("SELECT policies.id \nFROM policies \nWHERE")
         assert "policies.scope = %s" in compiled.string
         assert compiled.string.endswith("LIMIT %s")
+        assert compiled.positiontup is not None
         assert compiled.params[compiled.positiontup[-1]] == 1
 
 
@@ -355,9 +365,9 @@ def test_update_replaces_factory_params_in_one_write(
     )
 
     assert updated is not None and updated.factory_params == {"max_cost_usd": 5.0}
-    assert store.get("5f2b8c1d9e0a4b7c8d6e5f4a3b2c1d0e", session_id).factory_params == {
-        "max_cost_usd": 5.0
-    }
+    persisted = store.get("5f2b8c1d9e0a4b7c8d6e5f4a3b2c1d0e", session_id)
+    assert persisted is not None
+    assert persisted.factory_params == {"max_cost_usd": 5.0}
 
 
 def test_update_duplicate_name_raises(
@@ -443,8 +453,6 @@ def test_session_name_checks_ignore_other_workspaces(
     session_id: str,
 ) -> None:
     """The same session id and name in another workspace blocks neither a create nor a rename."""
-    from omnigent.db.db_models import current_workspace_id, workspace_scope
-
     with workspace_scope(current_workspace_id() + 1):
         for policy_id, name in (
             ("9ef59eafe0a6b283a5b02b3c4d5e6f70", "guard"),
@@ -759,6 +767,199 @@ def test_list_defaults_excludes_session_policies(
 def test_list_defaults_empty(store: SqlAlchemyPolicyStore) -> None:
     """list_defaults returns empty list when no default policies exist."""
     assert store.list_defaults() == []
+
+
+def _default_rows(count: int) -> list[dict[str, Any]]:
+    # Reverse insertion order and interleave equal timestamps across page boundaries.
+    return [
+        {
+            "id": f"{index:032x}",
+            "name": f"default-{index}",
+            "session_id": None,
+            "scope": encode_policy_scope("default"),
+            "created_at": (index * 7) % 11,
+            "type": encode_policy_type("python"),
+            "handler": "mod.func",
+            "factory_params": '{"threshold": 3}' if index % 2 else None,
+            "enabled": bool(index % 3),
+        }
+        for index in reversed(range(count))
+    ]
+
+
+class _PolicyRead(NamedTuple):
+    sql: str
+    parameters: Any
+    mysql_sql: str
+    transaction: sa.engine.Transaction
+
+
+@contextmanager
+def _policy_reads(engine: sa.Engine) -> Generator[list[_PolicyRead], None, None]:
+    reads: list[_PolicyRead] = []
+
+    def capture(conn, _cursor, statement, parameters, context, _many) -> None:
+        if "FROM policies" in statement:
+            transaction = conn.get_transaction()
+            assert transaction is not None
+            mysql_sql = str(context.compiled.statement.compile(dialect=mysql.dialect()))
+            reads.append(_PolicyRead(statement, parameters, mysql_sql, transaction))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        yield reads
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+
+@pytest.mark.parametrize(
+    ("ordinary", "legacy"),
+    [(0, 0), (1, 0), (499, 0), (500, 0), (501, 0), (1050, 0), (500, 1), (0, 500), (501, 502)],
+)
+def test_list_defaults_page_boundaries(
+    store: SqlAlchemyPolicyStore, ordinary: int, legacy: int
+) -> None:
+    engine = store._engine
+    rows = _default_rows(ordinary + legacy)
+    # A full legacy page ends inside one session, followed by a smaller id in another.
+    for index, row in enumerate(rows[:legacy]):
+        row["session_id"] = ("22" if index == legacy - 1 else "11") * 16
+    if rows:
+        with engine.begin() as conn:
+            conn.execute(sa.insert(SqlPolicy), rows)
+        store.create("ee" * 16, "11" * 16, "session-only", "python", "mod.func")
+
+    with serving_features(set()) as active:
+        with (
+            recorded_statements(engines=[engine]) as statements,
+            _policy_reads(engine) as off_reads,
+        ):
+            off = store.list_defaults()
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        with _policy_reads(engine) as pages:
+            on = store.list_defaults()
+
+    expected = sorted(rows, key=lambda row: (row["created_at"], row["id"]))
+    assert [policy.id for policy in off] == [row["id"] for row in expected]
+    assert on == off
+    # Only SQLite's per-session PRAGMAs are outside the one-statement budget.
+    (query,) = [sql for sql in statements if not sql.startswith("PRAGMA ")]
+    assert (
+        query.startswith("SELECT ")
+        and "ORDER BY policies.created_at ASC, policies.id ASC" in query
+    )
+    assert "LIMIT" not in query and "FORCE INDEX" not in query
+    (off_read,) = off_reads
+    assert "FORCE INDEX" not in off_read.mysql_sql
+
+    # Each exact multiple needs an empty tail probe, including the empty slice.
+    assert sum("policies.session_id IS NULL" in page.sql for page in pages) == ordinary // 500 + 1
+    assert (
+        sum("policies.session_id IS NOT NULL" in page.sql for page in pages) == legacy // 500 + 1
+    )
+    assert len(pages) == ordinary // 500 + legacy // 500 + 2
+    hint = "FORCE INDEX (ix_policies_scope_session)"
+    for page in pages:
+        assert "LIMIT" in page.sql
+        assert hint in page.mysql_sql
+        if engine.dialect.name == "mysql":
+            assert hint in page.sql
+        else:
+            assert "FORCE INDEX" not in page.sql
+    if engine.dialect.name == "sqlite":
+        with engine.connect() as conn:
+            for page in pages:
+                assert page.parameters[-2:] == (500, 0)
+                plan = str(
+                    conn.exec_driver_sql("EXPLAIN QUERY PLAN " + page.sql, page.parameters).all()
+                )
+                assert "SEARCH policies USING INDEX ix_policies_scope_session" in plan
+                assert "TEMP B-TREE" not in plan
+
+
+def test_list_defaults_workspace_isolation(store: SqlAlchemyPolicyStore) -> None:
+    ws = current_workspace_id()
+    for workspace in (ws, ws + 1):
+        with workspace_scope(workspace), store._engine.begin() as conn:
+            # Overlap primary keys across tenants, including on the continuation page.
+            rows = _default_rows(502)
+            rows[0]["session_id"] = "11" * 16
+            conn.execute(sa.insert(SqlPolicy), rows)
+    for workspace in (ws, ws + 1):
+        with workspace_scope(workspace), serving_features(set()) as active:
+            off = store.list_defaults()
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            assert store.list_defaults() == off
+            assert len(off) == 502
+            assert {policy.workspace_id for policy in off} == {workspace}
+
+
+@contextmanager
+def _policy_store_on(engine: sa.Engine) -> Generator[SqlAlchemyPolicyStore, None, None]:
+    uri = engine.url.render_as_string(hide_password=False)
+    previous = db_utils._engine_cache.get(uri)
+    db_utils._engine_cache[uri] = engine
+    try:
+        store = SqlAlchemyPolicyStore(uri)
+        assert store._engine is engine
+        yield store
+    finally:
+        if previous is None:
+            db_utils._engine_cache.pop(uri)
+        else:
+            db_utils._engine_cache[uri] = previous
+
+
+def test_list_defaults_releases_shared_read_between_pages(db_uri: str) -> None:
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        with _policy_store_on(engine) as store, serving_features(set()) as active:
+            with engine.begin() as conn:
+                conn.execute(sa.insert(SqlPolicy), _default_rows(1050))
+            with shared_read_scope(), _policy_reads(engine) as reads:
+                off = store.list_defaults()
+                (warm,) = reads
+                assert warm.transaction.is_active
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+                assert store.list_defaults() == off
+                # Three data pages plus the empty non-NULL probe each release the only checkout.
+                assert len(reads) == 5
+                assert len({read.transaction for read in reads}) == 5
+                assert all(not read.transaction.is_active for read in reads)
+                assert store.get_default(off[0].id) == off[0]
+                assert reads[-1].transaction.is_active
+            assert not reads[-1].transaction.is_active
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["ordinary", "mixed"])
+def test_list_defaults_d1_ties(d1_engine: sa.Engine, legacy: bool) -> None:
+    # The D1 fixture serves the real dialect's /raw requests with respx and in-memory SQLite.
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    assert isinstance(d1_engine.dialect, CloudflareD1Dialect)
+    rows = _default_rows(501)
+    # '/' sorts before 'A' on the wire even though ff sorts after 00 in Python.
+    rows.append(
+        dict(rows[-1], id="ff" * 16, name="tied", session_id="ab" * 16 if legacy else None)
+    )
+    SqlPolicy.metadata.tables[SqlPolicy.__tablename__].create(d1_engine)
+    with d1_engine.begin() as conn:
+        conn.execute(sa.insert(SqlPolicy), rows)
+
+    with _policy_store_on(d1_engine) as store, serving_features(set()) as active:
+        with _policy_reads(d1_engine) as reads:
+            off = store.list_defaults()
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            on = store.list_defaults()
+    assert len(reads) == 4
+    assert all(len(read.parameters) <= 100 for read in reads)
+    expected = sorted(
+        rows, key=lambda row: (row["created_at"], base64.b64encode(bytes.fromhex(row["id"])))
+    )
+    assert [policy.id for policy in off] == [row["id"] for row in expected]
+    assert on == off
 
 
 def test_update_default_changes_name(store: SqlAlchemyPolicyStore) -> None:
