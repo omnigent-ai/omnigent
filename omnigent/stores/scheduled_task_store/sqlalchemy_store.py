@@ -85,6 +85,7 @@ from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import AGENT_REPORTED_ERROR_CODES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.server.scheduled.rrule import RRuleSearchError
 from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_ERROR_CODE,
@@ -3034,6 +3035,40 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
         def skip_pending(session: Session, *, cursor: TaskCursor | None) -> TaskCursor | None:
             columns = (SqlScheduledTaskRun.workspace_id, SqlScheduledTaskRun.id)
+            if bounded_store_reads_p2_enabled():
+                scheduled_code = encode_scheduled_task_run_status("scheduled")
+                stmt = (
+                    select(SqlScheduledTaskRun)
+                    .with_hint(
+                        SqlScheduledTaskRun,
+                        "FORCE INDEX (ix_scheduled_task_runs_expired_claims)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlScheduledTaskRun.status == scheduled_code,
+                        SqlScheduledTaskRun.lease_expires_at.is_(None),
+                    )
+                    .order_by(*columns)
+                    .limit(self._cleanup_batch_size)
+                    .with_for_update()
+                )
+                if cursor is not None:
+                    stmt = stmt.where(self._cursor_after(columns, cursor))
+                rows = list(session.scalars(stmt))
+                timestamp = now_epoch()
+                for row in rows:
+                    if row.trigger_key is None:
+                        continue
+                    row.status = encode_scheduled_task_run_status("skipped")
+                    row.finished_at = timestamp
+                    row.error = "The persistent scheduler was turned off before this run started."
+                    row.error_code = "dispatch_disabled"
+                return (
+                    (rows[-1].workspace_id, rows[-1].id)
+                    if len(rows) == self._cleanup_batch_size
+                    else None
+                )
+
             stmt = (
                 select(SqlScheduledTaskRun)
                 .where(*_PENDING_RUN_FILTER)
