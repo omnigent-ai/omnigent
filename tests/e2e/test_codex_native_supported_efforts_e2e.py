@@ -585,10 +585,9 @@ def _assert_turn(
             break
         time.sleep(0.2)
     else:
-        pytest.fail(
-            f"No completed Codex reply.\n{session.tmux('capture-pane', '-p')}\n"
-            f"{rig.stack.log_tail()}"
-        )
+        # An idle runner may have closed the terminal by now, so show the saved messages.
+        messages = [(item.get("role"), item.get("content")) for item in items if "role" in item]
+        pytest.fail(f"No completed Codex reply.\n{messages}\n{rig.stack.log_tail()}")
     requests = _json(rig.model.get("/mock/requests"))["requests"][before:]
     requests = [request for request in requests if marker in json.dumps(request.get("input"))]
     (rig.stack.root / f"{marker}-all-requests.json").write_text(json.dumps(requests, indent=2))

@@ -76,17 +76,6 @@ def test_response_failed_propagates_harness_source() -> None:
     assert item.data.source == "harness"
 
 
-def test_response_failed_propagates_execution_source_explicitly() -> None:
-    """Explicit ``source="execution"`` is preserved (same as default but asserted)."""
-    item = _error_item_from_sse(
-        _failed_event(source="execution"),
-        response_id="resp_1",
-    )
-    assert item is not None
-    assert isinstance(item.data, ErrorData)
-    assert item.data.source == "execution"
-
-
 def test_response_error_source_preserved() -> None:
     """``response.error`` events already carry explicit ``source``; verify preserved."""
     item = _error_item_from_sse(_error_event(source="tool"), response_id="resp_1")

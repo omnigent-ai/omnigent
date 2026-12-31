@@ -17,6 +17,7 @@ import android.webkit.WebView
 import android.widget.TextView
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.test.core.app.ApplicationProvider
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -506,7 +507,7 @@ class MainActivityTest {
         val webView = activity.webView()
 
         webView.webViewClient.onPageStarted(webView, "https://example.com/app", null)
-        activity.invoke("onServerPickerRequested")
+        activity.requestServerPicker(rendersReload = false)
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(7))
         assertEquals(View.GONE, activity.switchButton().visibility)
 
@@ -514,7 +515,7 @@ class MainActivityTest {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(7))
         assertEquals(View.VISIBLE, activity.switchButton().visibility)
 
-        activity.invoke("onServerPickerRequested")
+        activity.requestServerPicker()
 
         assertEquals(View.GONE, activity.switchButton().visibility)
         val script = shadowOf(webView).lastEvaluatedJavascript.orEmpty()
@@ -522,6 +523,99 @@ class MainActivityTest {
         assertTrue(script.contains("currentOrigin") && script.contains("example.com"))
         // Only a server whose sign-in the shell owns offers "Sign out of <server>".
         assertTrue(script.contains("\"canSignOut\":false"))
+        assertTrue(script.contains("\"offersReload\":true"))
+    }
+
+    @Test
+    fun `a shell-owned OIDC sign-in keeps the pill only where its native menu has faults`() {
+        val activity = launch()
+        val webView = activity.webView()
+        activity.connectOidc("https://example.com")
+        webView.webViewClient.onPageStarted(webView, "https://example.com/app", null)
+        val expected = if (OidcAuthDebugMenu.IS_AVAILABLE) View.VISIBLE else View.GONE
+
+        for (rendersReload in listOf(false, true)) {
+            activity.requestServerPicker(rendersReload)
+            assertEquals(expected, activity.switchButton().visibility)
+        }
+        val script = shadowOf(webView).lastEvaluatedJavascript.orEmpty()
+        assertTrue(script.contains("\"canSignOut\":true"))
+    }
+
+    @Test
+    fun `the pill hides for a workspace only when its picker renders Reload in a release build`() {
+        fun keeps(
+            workspace: Boolean,
+            oidc: Boolean,
+            reload: Boolean,
+            debug: Boolean,
+        ) = keepsServerPill(
+            workspace = workspace,
+            shellOwnsOidcSignIn = oidc,
+            pickerRendersReload = reload,
+            debugBuild = debug,
+        )
+        // Release builds: a workspace's picker with Reload replaces the pill.
+        assertTrue(keeps(workspace = true, oidc = false, reload = false, debug = false))
+        assertFalse(keeps(workspace = true, oidc = false, reload = true, debug = false))
+        // Debug builds keep it for the native menu's sign-in faults.
+        assertTrue(keeps(workspace = true, oidc = false, reload = true, debug = true))
+        // Without a workspace, nothing changes: only the OIDC debug faults keep it.
+        for (debug in listOf(false, true)) {
+            assertFalse(keeps(workspace = false, oidc = false, reload = false, debug = debug))
+            assertEquals(
+                OidcAuthDebugMenu.IS_AVAILABLE,
+                keeps(workspace = false, oidc = true, reload = true, debug = debug),
+            )
+        }
+    }
+
+    @Test
+    fun `a Databricks workspace session keeps the pill until its picker renders Reload`() {
+        val activity = launch()
+        val webView = activity.webView()
+        val origin = "https://databricks.com"
+        val page = URI("$origin/omnigent?o=42")
+        val configuration =
+            DatabricksOAuthConfiguration("client", URI("https://login.databricks.com/redirect"))
+        activity.setDeclared(
+            "workspaceSession",
+            DatabricksWebSession(page, emptyList(), setOf(origin), configuration, "42"),
+        )
+        activity.setDeclared("pinnedOrigin", origin)
+        ServerStore(ApplicationProvider.getApplicationContext()).connect(page.toString())
+
+        webView.webViewClient.onPageStarted(webView, page.toString(), null)
+        // An older page's picker has no Reload, so the pill keeps it reachable.
+        activity.requestServerPicker(rendersReload = false)
+        assertEquals(View.VISIBLE, activity.switchButton().visibility)
+
+        activity.requestServerPicker()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(7))
+
+        // Debug builds keep it for the native menu's sign-in faults.
+        assertEquals(
+            if (BuildConfig.DEBUG) View.VISIBLE else View.GONE,
+            activity.switchButton().visibility,
+        )
+        val script = shadowOf(webView).lastEvaluatedJavascript.orEmpty()
+
+        fun pickedServer() =
+            JSONObject(
+                shadowOf(webView)
+                    .lastEvaluatedJavascript
+                    .orEmpty()
+                    .substringAfter("EmitServerPicker(")
+                    .substringBeforeLast(");"),
+            ).getString("currentServer")
+        // The workspace selector tells this server apart from others on its host.
+        assertEquals(page.toString(), pickedServer())
+        assertTrue(script.contains("\"canSignOut\":true"))
+
+        // Sign-in that landed on another host still names the server the user picked.
+        activity.setDeclared("pinnedOrigin", "https://landing.example.test")
+        activity.requestServerPicker()
+        assertEquals(page.toString(), pickedServer())
     }
 
     @Test
@@ -883,12 +977,30 @@ class MainActivityTest {
             .set(this, value)
     }
 
+    /** Install a native OIDC connection, as a completed sign-in would. */
+    private fun MainActivity.connectOidc(serverUrl: String) {
+        val controller =
+            MainActivity::class
+                .java
+                .getDeclaredMethod("oidcController")
+                .apply { isAccessible = true }
+                .invoke(this)
+        OidcSessionController::class
+            .java
+            .getDeclaredField("connection")
+            .apply { isAccessible = true }
+            .set(controller, OidcConnection(serverUrl, "omnigent_session"))
+    }
+
     private fun MainActivity.switchButton(): View =
         MainActivity::class
             .java
             .getDeclaredField("switchButton")
             .apply { isAccessible = true }
             .get(this) as View
+
+    private fun MainActivity.requestServerPicker(rendersReload: Boolean = true) =
+        invoke("onServerPickerRequested", arrayOf(Boolean::class.java), rendersReload)
 
     private fun MainActivity.invoke(
         name: String,
