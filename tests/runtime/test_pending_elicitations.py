@@ -1,24 +1,4 @@
-"""
-Unit tests for :mod:`omnigent.runtime.pending_elicitations`.
-
-The pending-elicitations index is a per-conversation set of
-outstanding elicitation ids that powers the sidebar's "needs
-attention" badge. Tests here pin its core invariants directly:
-
-* :func:`record_publish` only acts on
-  ``response.elicitation_request`` events and silently ignores
-  every other type — it sits on the hot SSE publish path.
-* :func:`resolve` removes ids, is idempotent, and cleans up
-  empty conversation sets so :func:`count_for` returns ``0``
-  cleanly.
-* :func:`counts_for` is a one-pass batch lookup that includes
-  every requested id (0 for untracked).
-
-The wire-up between :func:`omnigent.runtime.session_stream.publish`
-and the index lives in
-:file:`tests/runtime/test_session_stream.py`; this file tests the
-module in isolation.
-"""
+"""Guard pending prompt indexing, bounded publication and opening identity."""
 
 from __future__ import annotations
 
@@ -26,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from omnigent.errors import OmnigentError
 from omnigent.runtime import pending_elicitations
 
 
@@ -559,6 +540,46 @@ def test_project_for_peek_omits_fields_when_no_properties(params: dict[str, Any]
     assert "fields" not in item
 
 
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        pytest.param(
+            {
+                "content_preview": "the raw tool input",
+                "ask_user_question": {
+                    "questions": [
+                        {"question": "q" * 600, "options": [{"label": "o" * 200}, {"label": 1}]},
+                        {"question": "No options?"},
+                        "malformed",
+                    ]
+                },
+            },
+            {
+                "questions": [
+                    {"question": "q" * 500, "options": ["o" * 120]},
+                    {"question": "No options?", "options": []},
+                ]
+            },
+            id="structured-question",
+        ),
+        pytest.param({"content_preview": "p" * 400}, {"preview": "p" * 300}, id="approval"),
+        pytest.param({"content_preview": ""}, {}, id="empty-preview"),
+    ],
+)
+def test_project_for_peek_says_what_is_asked(
+    params: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    """A question keeps its text and options, and an approval what it would allow, shortened."""
+    item = pending_elicitations.project_for_peek({"elicitation_id": "e1", "params": params})
+
+    assert item == {
+        "type": "pending_elicitation",
+        "elicitation_id": "e1",
+        "prompt": None,
+        **expected,
+    }
+
+
 def test_project_for_peek_tolerates_missing_params() -> None:
     """
     An event with no ``params`` block projects to ``prompt=None`` and
@@ -690,6 +711,45 @@ def test_lookup_returns_none_for_unknown_id() -> None:
     of the standalone approval page.
     """
     assert pending_elicitations.lookup("elicit_never") is None
+
+
+@pytest.mark.parametrize("limit", ["nodes", "depth", "text", "envelope"])
+def test_answer_lookup_refuses_before_copying_unbounded_events(limit: str) -> None:
+    """The pre-copy guard bounds nesting and width as well as text outside params."""
+    copied = []
+
+    class MarkedText(str):
+        def __deepcopy__(self, memo):
+            copied.append(self)
+            return self
+
+    event = _elicit_event("bounded-read")
+    params: Any = MarkedText("value")
+    if limit == "nodes":
+        params = [params] * 2049
+    elif limit == "depth":
+        for _ in range(17):
+            params = [params]
+    else:
+        params = MarkedText("x" * 65537)
+    event["extra" if limit == "envelope" else "params"] = params
+    # Index-only validation has no server-side pending-count persistence.
+    previous_sink = pending_elicitations._count_persist_hook
+    pending_elicitations.set_count_persist_hook(None)
+    try:
+        pending_elicitations.record_publish("conv_a", event)
+        with pytest.raises(
+            OmnigentError, match="exceeds the router validation budget; answer it in person"
+        ):
+            pending_elicitations.lookup(
+                "bounded-read",
+                conversation_id="conv_a",
+                condition=pending_elicitations.require_bounded_answer_event,
+            )
+    finally:
+        pending_elicitations.set_count_persist_hook(previous_sink)
+    assert copied == []
+    assert pending_elicitations.count_for("conv_a") == 1
 
 
 def test_lookup_returns_none_after_resolve() -> None:
@@ -900,3 +960,84 @@ def test_count_callback_revision_is_scoped_and_monotonic_across_sessions() -> No
         assert pending_elicitations.count_notification_revision() == 0
     finally:
         pending_elicitations.set_count_persist_hook(None)
+
+
+@pytest.mark.parametrize("size", [128, 20000], ids=["bounded-schema", "large-schema"])
+@pytest.mark.parametrize("tracked", [False, True], ids=["factory-off", "tracked"])
+def test_publication_compares_only_bounded_tracked_params(tracked, size, record_property) -> None:
+    """Measure payload equality work without replacing the real index or publication path."""
+    import time
+
+    from omnigent.runtime import session_stream
+
+    comparisons = []
+
+    class MeasuredText(str):
+        def __eq__(self, other):
+            comparisons.append(pending_elicitations._lock.locked())
+            return super().__eq__(other)
+
+        def __ne__(self, other):
+            comparisons.append(pending_elicitations._lock.locked())
+            return super().__ne__(other)
+
+    def request():
+        return {
+            "type": "response.elicitation_request",
+            "elicitation_id": "elicit_large",
+            "params": {
+                "mode": "form",
+                "requestedSchema": {"enum": [MeasuredText(str(i)) for i in range(size)]},
+            },
+        }
+
+    original = request()
+    start = time.perf_counter()
+    session_stream.publish("conv_large", original)
+    record_property("first_publication_seconds", time.perf_counter() - start)
+    assert not comparisons
+    if tracked:
+        generation = pending_elicitations.snapshot_for("conv_large", include_generation=True)[0][
+            "generation"
+        ]
+    comparisons.clear()
+    replay = request()
+    start = time.perf_counter()
+    session_stream.publish("conv_large", replay)
+    elapsed = time.perf_counter() - start
+    record_property("publication_seconds", elapsed)
+    record_property("scalar_comparisons", len(comparisons))
+    assert not any(comparisons), "payload comparisons must run outside the registry lock"
+    assert len(comparisons) <= (512 if tracked else 0)
+    assert pending_elicitations.count_for("conv_large") == 1
+    if tracked:
+        assert pending_elicitations.generation_is_current(
+            "conv_large", "elicit_large", generation
+        ) is (size == 128)
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["same-opening", "changed-opening"])
+def test_republication_preserves_only_the_same_bounded_opening(changed) -> None:
+    """Replayed small prompts retain retry fences; changed prompts require a fresh generation."""
+    original = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_replayed",
+        "params": {"mode": "form", "message": "first"},
+    }
+    pending_elicitations.record_publish("conv_replayed", original)
+    generation = pending_elicitations.snapshot_for("conv_replayed", include_generation=True)[0][
+        "generation"
+    ]
+    assert pending_elicitations.begin_answer_attempt(
+        "conv_replayed", "elicit_replayed", generation
+    )
+    pending_elicitations.record_publish(
+        "conv_replayed",
+        {**original, "params": {"mode": "form", "message": "second" if changed else "first"}},
+    )
+    current = pending_elicitations.snapshot_for("conv_replayed", include_generation=True)[0][
+        "generation"
+    ]
+    assert (current != generation) is changed
+    with pending_elicitations.claim_answer("conv_replayed", "elicit_replayed", current) as claimed:
+        assert claimed is changed

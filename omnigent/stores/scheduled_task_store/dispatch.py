@@ -99,7 +99,10 @@ class ScheduledTaskDispatchStore(Protocol):
 
         A timer runs one firing at a time: while its previous run is unfinished, this
         returns None and changes nothing. Otherwise it first deletes the timer's
-        finished runs, so a timer keeps only its newest one.
+        finished runs, so a timer keeps only its newest one. When that run was handed
+        back (``timer_host_moved``), or was an identity deferral of the firing after one
+        (``owner_identity_unavailable_after_move``), the claimed run has
+        ``follows_hand_back`` set.
         """
         ...
 
@@ -277,11 +280,13 @@ class ScheduledTaskDispatchStore(Protocol):
         error_code: str | None = None,
         retryable: bool = False,
         followers: Sequence[str] = (),
+        failure_backoff: bool = False,
     ) -> ScheduledTaskRun | None:
         """Finish startup conditionally on its lease still matching this snapshot.
 
-        A ``failed`` startup marked *retryable* never got its prompt to the agent. The
-        same write records the occurrence's next retry, a pending run the scheduler
+        A ``failed`` startup marked *retryable* never got its prompt to the agent; nor did
+        a ``skipped`` one, such as a run whose host was offline. The same write
+        records the occurrence's next retry, a pending run the scheduler
         starts on its next poll, dated after the run it retries. None is recorded if
         the task has no retry left or already has one waiting, or if its next
         occurrence is already due or a later one already has a run.
@@ -301,22 +306,37 @@ class ScheduledTaskDispatchStore(Protocol):
         as undelivered on any release. After a *retryable* failure, if a retry now waits,
         they are pending again instead, for that retry to deliver; without one they fail
         with it.
+
+        With *failure_backoff*, the same write puts off the next run of a task whose
+        scheduled runs keep failing to start, or pauses it when only a person can clear the
+        cause and sets ``paused_task`` on the result. A run that starts ends the wait. The
+        rules are in the scheduler's README. Passed only while the
+        ``automation_failure_backoff`` feature is on, which needs a store that accepts it.
         """
         ...
 
     def hand_back_timer_firing(
-        self, run: ScheduledTaskRun, *, now: Callable[[], float], host_id: str
+        self,
+        run: ScheduledTaskRun,
+        *,
+        now: Callable[[], float],
+        host_id: str | None,
+        due_at: int | None = None,
     ) -> ScheduledTaskRun | None:
         """Return a claimed timer firing unsent, for the replica that owns *host_id* to claim.
 
-        Under the task lock and the run's live startup lease, the timer takes *host_id* and
-        is due again a second later, so the next claim gets its own trigger key. A one-shot
-        that its claim completed is active again. The run records ``skipped``
-        (``timer_host_moved``), or ``timer_cancelled`` when the timer was deleted first.
+        Under the task lock and the run's live startup lease, the timer takes *host_id*
+        (``None`` for the workspace's default route) and is due at *due_at*, or a second
+        after the commit when that is earlier or not given, so the next claim gets its own
+        trigger key. A one-shot that its claim completed is active again. The run records
+        ``skipped`` (``timer_host_moved``), or ``timer_cancelled`` when the timer was deleted
+        first.
 
         :param run: The claimed firing, e.g. a ``StartupLease``'s run.
         :param now: The clock the commit reads, e.g. ``time.time``.
-        :param host_id: The host the timer's session moved to, e.g. ``"host_2"``.
+        :param host_id: The host the timer's session moved to, e.g. ``"host_2"``, or
+            ``None`` for the workspace's default route.
+        :param due_at: The earliest time the timer is due again, as a Unix time, or ``None``.
         :returns: The finished run, or ``None`` when the run's lease no longer matches.
         """
         ...

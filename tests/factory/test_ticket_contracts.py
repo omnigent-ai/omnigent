@@ -34,7 +34,6 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
-from tests.server.conftest import _sqlite_db_template as _sqlite_db_template
 from tests.server.conftest import mock_llm as mock_llm
 from tests.server.conftest import runtime_init as runtime_init
 from tests.server.routes.test_factory_routes import AS_ALICE
@@ -69,6 +68,42 @@ def service(store: Any, db_uri: str, project: str) -> Any:
         yield factory, FactoryCaller(ALICE, owner, LEVEL_MANAGE)
     finally:
         factory.close()
+
+
+def test_ticket_link_coordinates_are_authorized_and_workspace_bound(
+    service: Any, db_uri: str
+) -> None:
+    """Link coordinates require current project access and the request's workspace."""
+    factory, _ = service
+    with workspace_scope(123):
+        project_id = str(uuid.uuid4())
+        SqlAlchemyProjectStore(db_uri).create(project_id, "Links", ALICE)
+        project = factory.settings.update(
+            project_id, actor_user_id=ALICE, changes={"enabled": True}
+        )
+        caller = FactoryCaller(ALICE, project, LEVEL_MANAGE)
+        ticket = tickets.create_ticket(factory, caller, title="Link")
+        expected = {
+            "ticket_url": None,
+            "workspace_id": 123,
+            "project_id": project.id,
+            "number": ticket["number"],
+        }
+        assert tickets.get_ticket_url(factory, caller, ticket["id"]) == expected
+        assert "ticket_url" not in ticket
+        assert "ticket_url" not in tickets.get_ticket(factory, caller, ticket["id"])
+        with pytest.raises(OmnigentError):
+            tickets.get_ticket_url(factory, replace(caller, level=0), ticket["id"])
+        with pytest.raises(OmnigentError):
+            tickets.get_ticket_url(factory, caller, str(uuid.uuid4()))
+        other_id = str(uuid.uuid4())
+        SqlAlchemyProjectStore(db_uri).create(other_id, "Other board", ALICE)
+        other = factory.settings.update(other_id, actor_user_id=ALICE, changes={"enabled": True})
+        with pytest.raises(OmnigentError):
+            tickets.get_ticket_url(factory, replace(caller, project=other), ticket["id"])
+    with workspace_scope(124):
+        with pytest.raises(OmnigentError):
+            tickets.get_ticket_url(factory, caller, ticket["id"])
 
 
 @contextlib.contextmanager
@@ -179,7 +214,10 @@ def test_service_permissions(db_uri: str) -> None:
                 if user is not None and level >= required:
                     action(factory, reader, **args)
                     continue
-                with recorded_statements(engines=[factory.tickets._engine]) as statements:
+                # Usage from earlier calls is written on a background thread; count only this call.
+                with recorded_statements(
+                    engines=[factory.tickets._engine], own_work_only=True
+                ) as statements:
                     with pytest.raises(OmnigentError) as error:
                         action(factory, reader, **args)
                 assert error.value.code == ErrorCode.FORBIDDEN
@@ -1848,3 +1886,26 @@ def test_ask_options_are_accepted_and_advertised(service: Any) -> None:
         "Pass one-line choices without @ in ask_options; keep them readable in the question too."
         in tool["description"]
     )
+
+
+def test_priority_edit_records_only_changed_scalars(service: Any) -> None:
+    """Guard atomic before/after audit, no-op edits and unrelated writes preserving priority."""
+    factory, caller = service
+    created = tickets.create_ticket(factory, caller, title="Queue", priority=3)
+    ticket_id = created["id"]
+    unchanged = tickets.update_ticket(factory, caller, ticket_id, priority=3)
+    assert unchanged["last_position"] == created["last_position"]
+    changed = tickets.update_ticket(factory, caller, ticket_id, priority=1, title="Urgent work")
+    assert changed["priority"] == 1
+    kept = tickets.update_ticket(factory, caller, ticket_id, description="Details")
+    assert kept["priority"] == 1
+    cleared = tickets.update_ticket(factory, caller, ticket_id, priority=0)
+    assert cleared["priority"] == 0
+    events = factory.tickets.list_events(caller.project.id, ticket_id).items
+    assert events[0].payload["priority"] == 3
+    assert events[1].payload["changes"] == {
+        "title": "Urgent work",
+        "priority": {"before": 3, "after": 1},
+    }
+    assert events[2].payload["changes"] == {"description": "Details"}
+    assert events[3].payload["changes"] == {"priority": {"before": 1, "after": 0}}

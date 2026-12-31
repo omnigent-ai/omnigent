@@ -3,26 +3,35 @@
 from __future__ import annotations
 
 import json
+import time
 import uuid
+from contextlib import nullcontext
 from typing import Any
 
 import pytest
-from sqlalchemy.exc import StatementError
+from sqlalchemy import event
+from sqlalchemy.exc import OperationalError, StatementError
 
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
+from omnigent.db.utils import get_or_create_engine
+from omnigent.factory.beta.proposal_order import proposal_order
 from omnigent.factory.beta.store import (
     BetaCapError,
     BetaRateLimitError,
     SqlAlchemyBetaFactoryStore,
 )
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.tools import FactoryTools
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.factory._beta_helpers import FakeClock
+from tests.server.helpers import create_test_session
 from tests.server.test_factory_beta import ALICE, BOB
 from tests.server.test_factory_beta import make as beta_make
 from tests.server.test_factory_tools_and_hooks import TOKEN, _rpc
+from tests.server.test_stuck_tool_calls import _failed_receipt_write
 
 make = beta_make
 
@@ -50,6 +59,207 @@ async def _tool_propose(client: Any, session_id: str, text: str) -> str:
     result = response.json()["result"]
     assert not result.get("isError"), response.text
     return str(result["content"][0]["text"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "outcome", "wording"),
+    [
+        ("accept", "accepted", "was accepted. project_get shows the current mandate."),
+        (
+            "accept-edited",
+            "edited",
+            "was accepted with edits. project_get shows the current mandate.",
+        ),
+        ("dismiss", "dismissed", "was declined."),
+    ],
+)
+async def test_tool_proposer_receives_one_outcome_turn(
+    make: Any, db_uri: str, action: str, outcome: str, wording: str
+) -> None:
+    """A person's decision reaches the proposing session once through the durable input queue."""
+    app, client, project, session_id = await make("factory", opted_in=True)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.get_conversation(session_id)
+    assert conv is not None and conv.runner_id is not None
+    app.state.host_sharded = True
+    conversations.touch_runner_liveness([conv.runner_id], int(time.time()))
+    await _tool_propose(client, session_id, "Ship weekly.")
+    proposal = (await client.get(_path(project))).json()["items"][0]
+    assert app.state.factory.beta.update_doc(
+        project,
+        "mandate_proposal",
+        proposal["id"],
+        lambda payload: {**payload, "proposed_at": 1798154519},
+    )
+    url = f"{_path(project)}/{proposal['id']}/{action}"
+    body = {"json": {"text": "Ship daily."}} if action == "accept-edited" else {}
+    response = await client.post(url, **body)
+    assert response.status_code == 200, response.text
+    state = (await client.get(f"{_path(project)}/{proposal['id']}")).json()
+    assert state["state"] == outcome
+    (notice,) = conversations.list_pending_inputs(session_id)
+    assert notice.data.startup_options.automatic == "mandate_outcome"
+    assert notice.data.content == [
+        {
+            "type": "input_text",
+            "text": f"Your mandate proposal {proposal['id'][:8]}, "
+            f"proposed 2026-12-24 23:21Z, {wording}",
+        }
+    ]
+    assert (await client.post(url, **body)).status_code == 404
+    assert [item.id for item in conversations.list_pending_inputs(session_id)] == [notice.id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", ["marked", "unmarked", "read-failure"])
+async def test_dismissing_a_stored_replaced_proposal_sends_no_notice(
+    make: Any, db_uri: str, replacement: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Retained proposals must not report a decline while their replacement still waits."""
+    app, client, project, session_id = await make("factory", opted_in=True)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.get_conversation(session_id)
+    assert conv is not None and conv.runner_id is not None
+    app.state.host_sharded = True
+    conversations.touch_runner_liveness([conv.runner_id], int(time.time()))
+    path = _path(project)
+    beta = app.state.factory.beta
+    await _tool_propose(client, session_id, "Ship weekly.")
+    (old,) = beta.list_docs(project, "mandate_proposal").items
+    await _tool_propose(client, session_id, "Ship daily.")
+    (newest,) = (await client.get(path)).json()["items"]
+    # Retain the earlier row as after failed cleanup or an older server's replacement.
+    payload = dict(old.payload)
+    if replacement == "marked":
+        payload["replaced_by"] = newest["id"]
+    assert beta.put_doc(project, "mandate_proposal", old.key, payload)
+    assert conversations.list_pending_inputs(session_id) == []
+
+    engine = get_or_create_engine(db_uri)
+
+    def unavailable(conn, cursor, statement, parameters, context, executemany):
+        sql = " ".join(statement.lower().split())
+        if sql.startswith("select") and "from beta_factory_docs" in sql and "order by" in sql:
+            raise OperationalError(
+                statement, parameters, RuntimeError("proposal list unavailable")
+            )
+
+    if replacement == "read-failure":
+        event.listen(engine, "before_cursor_execute", unavailable)
+    try:
+        response = await client.post(f"{path}/{old.key}/dismiss")
+    finally:
+        if replacement == "read-failure":
+            event.remove(engine, "before_cursor_execute", unavailable)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"dismissed": True}
+    assert beta.get_doc(project, "mandate_proposal", old.key) is None
+    assert (await client.get(f"{path}/{old.key}")).json()["state"] == "dismissed"
+    assert conversations.list_pending_inputs(session_id) == []
+    if replacement == "read-failure":
+        assert "Could not check whether a mandate proposal was replaced" in caplog.text
+
+    assert (await client.get(f"{path}/{newest['id']}")).json()["state"] == "pending"
+    response = await client.post(f"{path}/{newest['id']}/dismiss")
+    assert response.status_code == 200, response.text
+    (notice,) = conversations.list_pending_inputs(session_id)
+    assert notice.data.startup_options.automatic == "mandate_outcome"
+    assert notice.data.content == [
+        {
+            "type": "input_text",
+            "text": f"Your mandate proposal {newest['id'][:8]}, "
+            f"proposed {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(newest['updated_at']))}, "
+            "was declined.",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["accept", "dismiss"])
+@pytest.mark.parametrize("destination", ["archived", "closed", "input-save-failure", "person"])
+async def test_outcome_survives_an_unavailable_notice(
+    make: Any, db_uri: str, action: str, destination: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Failed notices preserve decisions; person-authored proposals produce no notice."""
+    app, client, project, session_id = await make("factory", opted_in=True)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.get_conversation(session_id)
+    assert conv is not None and conv.runner_id is not None
+    app.state.host_sharded = True
+    conversations.touch_runner_liveness([conv.runner_id], int(time.time()))
+    path = _path(project)
+    if destination == "person":
+        proposal = (await client.post(path, json={"text": "Ship weekly."})).json()
+    else:
+        await _tool_propose(client, session_id, "Ship weekly.")
+        (proposal,) = (await client.get(path)).json()["items"]
+    if destination == "archived":
+        conversations.update_conversation(session_id, archived=True)
+    elif destination == "closed":
+        conversations.set_labels(session_id, {"omnigent.closed": "true"})
+    failure = (
+        _failed_receipt_write(db_uri, input_save=True)
+        if destination == "input-save-failure"
+        else nullcontext()
+    )
+    with failure:
+        response = await client.post(f"{path}/{proposal['id']}/{action}")
+    assert response.status_code == 200, response.text
+    state = (await client.get(f"{path}/{proposal['id']}")).json()["state"]
+    assert state == ("accepted" if action == "accept" else "dismissed")
+    assert conversations.list_pending_inputs(session_id) == []
+    if destination != "person":
+        assert "Could not deliver a mandate proposal's outcome" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_project_get_tracks_open_proposals_without_sharing_sessions(
+    make: Any, db_uri: str
+) -> None:
+    """Agents see open proposals without exposing sessions or reviving replaced rows."""
+    app, client, project, session_id = await make("factory", opted_in=True)
+    app.state.factory.register_tool_provider(FactoryTools(app.state.factory))
+    other_id = (await create_test_session(client, name="another-agent"))["id"]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_conversation_project(other_id, project)
+    proposer = conversations.get_conversation(session_id)
+    assert proposer is not None
+    conversations.set_runner_id(other_id, proposer.runner_id)
+
+    async def view(caller: str) -> list[dict[str, Any]]:
+        response = await _rpc(
+            client, caller, "tools/call", {"name": "project_get", "arguments": {}}
+        )
+        result = response.json()["result"]
+        assert not result.get("isError"), response.text
+        return json.loads(result["content"][0]["text"])["open_mandate_proposals"]
+
+    await _tool_propose(client, session_id, "Ship weekly.")
+    (old,) = app.state.factory.beta.list_docs(project, "mandate_proposal").items
+    initial = {"id": old.key, "proposed_at": old.payload["proposed_at"], "yours": True}
+    assert await view(session_id) == [initial]
+    assert await view(other_id) == [{**initial, "yours": False}]
+    person = (await client.post(_path(project), json={"text": "Keep changes small."})).json()
+    await _tool_propose(client, session_id, "Ship daily.")
+    pending = (await client.get(_path(project))).json()["items"]
+    newest = next(doc for doc in pending if doc["source_session_id"] == session_id)
+    # Older servers kept replaced proposals as marked rows.
+    assert app.state.factory.beta.put_doc(
+        project, "mandate_proposal", old.key, {**old.payload, "replaced_by": newest["id"]}
+    )
+    unreadable = uuid.uuid4().hex
+    assert app.state.factory.beta.put_doc(project, "mandate_proposal", unreadable, {"v": 2})
+    expected = [
+        {"id": newest["id"], "proposed_at": newest["updated_at"], "yours": True},
+        {"id": person["id"], "proposed_at": person["updated_at"], "yours": False},
+    ]
+    assert await view(session_id) == expected
+    assert await view(other_id) == [{**doc, "yours": False} for doc in expected]
+    for doc in expected:
+        response = await client.post(f"{_path(project)}/{doc['id']}/accept")
+        assert response.status_code == 200, response.text
+    assert await view(session_id) == []
 
 
 @pytest.mark.asyncio
@@ -700,7 +910,7 @@ async def test_two_proposals_made_at_once_leave_exactly_one_current(
         monkeypatch.setattr(mandates.time, "time_ns", lambda: 1_800_000_000_000_000_000)
     first = mandates.propose(runtime, project, "Ship weekly.", session_id=session_id)
     second = mandates.propose(runtime, project, "Ship daily.", session_id=session_id)
-    later, earlier = sorted((first, second), key=mandates._order, reverse=True)
+    later, earlier = sorted((first, second), key=proposal_order, reverse=True)
     both = real_readable(runtime, project)
     monkeypatch.setattr(mandates, "_readable_proposals", lambda _runtime, _project_id: both)
     recorded: list[str] = []

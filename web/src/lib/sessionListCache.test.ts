@@ -1,6 +1,7 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
 import type { Conversation, ConversationsPage } from "@/hooks/useConversations";
+import { setOmnigentHostConfig } from "@/lib/host";
 import type { Session } from "@/lib/types";
 import {
   type ConversationsInfiniteData,
@@ -12,6 +13,8 @@ import {
   insertCreatedRowIntoCaches,
   parseProjectSessionsQueryKey,
   insertNewRowsIntoPages,
+  isMarkedNew,
+  markRecentlyCreated,
   mergeItemsIntoPages,
   nullsToUndefined,
   overlayArchivedIntoCaches,
@@ -20,6 +23,7 @@ import {
   recentlyCreatedSessions,
   removeIdsFromPages,
   settleOpenSessionRow,
+  unmarkRecentlyCreated,
 } from "./sessionListCache";
 
 function conv(id: string, overrides: Partial<Conversation> = {}): Conversation {
@@ -771,6 +775,45 @@ describe("insertNewRowsIntoPages", () => {
     );
     expect(mine.inserted).toHaveLength(0);
   });
+
+  it.each([
+    [
+      "between the rows of the first page",
+      35,
+      2,
+      [
+        ["p40", "new", "p30"],
+        ["p20", "p10"],
+      ],
+    ],
+    [
+      "nowhere when it sorts onto a later page",
+      15,
+      2,
+      [
+        ["p40", "p30"],
+        ["p20", "p10"],
+      ],
+    ],
+    ["last on the only page when nothing follows", 5, 1, [["p40", "p30", "new"]]],
+  ])("with a sort order, places a row %s", (_case, updatedAt, pageCount, expected) => {
+    const pages = [
+      [conv("p40", { updated_at: 40 }), conv("p30", { updated_at: 30 })],
+      [conv("p20", { updated_at: 20 }), conv("p10", { updated_at: 10 })],
+    ];
+    const before = data(...pages.slice(0, pageCount));
+    before.pages[0].has_more = pageCount > 1;
+    const { data: after, inserted } = insertNewRowsIntoPages(
+      before,
+      candidate("new", { updated_at: updatedAt }),
+      DEFAULT_FILTERS,
+      undefined,
+      undefined,
+      (a, b) => b.updated_at - a.updated_at,
+    );
+    expect(after!.pages.map((page) => page.data.map((c) => c.id))).toEqual(expected);
+    expect(inserted.map((c) => c.id)).toEqual(expected.flat().includes("new") ? ["new"] : []);
+  });
 });
 
 describe("settleOpenSessionRow", () => {
@@ -900,5 +943,125 @@ describe("insertCreatedRowIntoCaches", () => {
 
     insertCreatedRowIntoCaches(qc, row);
     expect(ids(qc, ["conversations", "", false])).toEqual(["fork", "old"]);
+  });
+});
+
+describe("markRecentlyCreated keep-alive window", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    clearRecentlyCreated();
+    setOmnigentHostConfig({});
+  });
+
+  const SECOND = 1_000;
+
+  /**
+   * Whether a row is kept. Above a window of 0, a row marked once counts as new exactly while
+   * it's kept.
+   */
+  function kept(id: string): boolean {
+    expect(isMarkedNew(id)).toBe(recentlyCreatedSessions.has(id));
+    return recentlyCreatedSessions.has(id);
+  }
+
+  /** Mark a row, then report whether it is still kept after `ms`. */
+  function keptAfter(ms: number): boolean {
+    vi.useFakeTimers();
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(ms);
+    return kept("new");
+  }
+
+  it.each<[number | undefined, number]>([
+    [undefined, 60],
+    [300, 300],
+    [24 * 60 * 60, 60 * 60],
+    [-5, 60],
+    [Number.NaN, 60],
+    [Number.POSITIVE_INFINITY, 60],
+  ])("with a host window of %s, keeps a row for %i seconds", (secs, windowSecs) => {
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: secs });
+    expect(keptAfter(windowSecs * SECOND - 1)).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(kept("new")).toBe(false);
+  });
+
+  it("keeps no new row at a window of 0; rows already kept keep their expiry", () => {
+    vi.useFakeTimers();
+    markRecentlyCreated(conv("before"));
+    vi.advanceTimersByTime(30 * SECOND);
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 0 });
+    markRecentlyCreated(conv("after"));
+    expect(recentlyCreatedSessions.has("after")).toBe(false);
+    vi.advanceTimersByTime(30 * SECOND - 1);
+    expect(recentlyCreatedSessions.has("before")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(recentlyCreatedSessions.has("before")).toBe(false);
+  });
+
+  it("still counts a row marked at a window of 0 as new, until unmarked, cleared or 60 seconds pass", () => {
+    vi.useFakeTimers();
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 0 });
+    markRecentlyCreated(conv("new"));
+    markRecentlyCreated(conv("undone"));
+    expect(recentlyCreatedSessions.size).toBe(0);
+    expect([isMarkedNew("new"), isMarkedNew("undone")]).toEqual([true, true]);
+    unmarkRecentlyCreated("undone");
+    expect(isMarkedNew("undone")).toBe(false);
+    vi.advanceTimersByTime(60 * SECOND - 1);
+    expect(isMarkedNew("new")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(isMarkedNew("new")).toBe(false);
+    markRecentlyCreated(conv("cleared"));
+    clearRecentlyCreated();
+    expect(isMarkedNew("cleared")).toBe(false);
+  });
+
+  it("reads the window on each create, so a new host value applies without a reload", () => {
+    vi.useFakeTimers();
+    markRecentlyCreated(conv("before"));
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 120 });
+    markRecentlyCreated(conv("after"));
+    vi.advanceTimersByTime(60 * SECOND);
+    expect(kept("before")).toBe(false);
+    expect(kept("after")).toBe(true);
+  });
+
+  it("keeps a row marked twice above a window of 0 new until its later mark ends", () => {
+    vi.useFakeTimers();
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 300 });
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(100 * SECOND);
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(300 * SECOND - 1);
+    expect(isMarkedNew("new")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(isMarkedNew("new")).toBe(false);
+  });
+
+  it("doesn't end a kept row's new mark early when it's marked again at a window of 0", () => {
+    vi.useFakeTimers();
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 300 });
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(100 * SECOND);
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 0 });
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(200 * SECOND - 1);
+    expect(kept("new")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(kept("new")).toBe(false);
+  });
+
+  it("doesn't let an earlier mark's timer end the row's next mark", () => {
+    vi.useFakeTimers();
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 0 });
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(30 * SECOND);
+    unmarkRecentlyCreated("new");
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(60 * SECOND - 1);
+    expect(isMarkedNew("new")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(isMarkedNew("new")).toBe(false);
   });
 });

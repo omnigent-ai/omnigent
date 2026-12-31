@@ -8,7 +8,7 @@ from typing import Any
 
 from omnigent.entities import InboxItem
 
-# Items one session may post.
+# Maximum open items and maximum posts in a rolling 24 hours, per session.
 INBOX_ITEMS_PER_SESSION = 10
 # Starts the duplicate key of a card the server posts itself, such as an owner notice
 # credited to the Lead. The session's cap never refuses one, though it counts toward it;
@@ -26,7 +26,11 @@ class DuplicateInboxItemError(Exception):
 
 
 class InboxSessionCapError(Exception):
-    """Raised when the posting session already holds its maximum number of items."""
+    """The session has too many open items, or must wait before posting again."""
+
+    def __init__(self, source_session_id: str, *, retry_after_s: int | None = None) -> None:
+        super().__init__(source_session_id)
+        self.retry_after_s = retry_after_s
 
 
 class InboxItemTooLargeError(Exception):
@@ -44,7 +48,8 @@ class NewInboxItem:
     :param title: One-line summary.
     :param body_md: Markdown body.
     :param links: Evidence links; the first is the primary link.
-    :param actions: Agent-defined actions, each ``{"label": ..., "prompt": ...}``.
+    :param actions: Agent-defined actions, each ``{"label": ..., "prompt": ...}``
+        plus an optional ``"target"``.
     :param media: Validated rich-content blocks, possibly empty.
     :param primary_link: Canonical form of the first link, or ``None``.
     :param topic: Normalized topic slug.
@@ -116,19 +121,19 @@ class InboxItemStore(ABC):
     def create(self, item: NewInboxItem, *, retire_item_id: str | None = None) -> InboxItem:
         """Insert *item* as an unread item, in one transaction with its admission checks.
 
-        Each session may hold :data:`INBOX_ITEMS_PER_SESSION` items; a server card
-        (:func:`is_server_card_key`) counts but is never refused. The count
+        Each session may hold :data:`INBOX_ITEMS_PER_SESSION` open items and post
+        that many in 24 hours. A server card counts but is never refused. The counts
         and the insert share one write transaction, which serializes them on
         SQLite; on databases with concurrent writers, posts racing for the last
         place can each commit, so the cap is a bound, not an exact limit.
 
         :param item: The item's fields.
-        :param retire_item_id: An expired item holding the same key; its key is
+        :param retire_item_id: An expired or withdrawn item holding the same key; its key is
             rewritten to ``"<key>#<its id>"`` in the same transaction so the
             unique index accepts the new item.
         :returns: The created item.
         :raises DuplicateInboxItemError: If another item already holds the key.
-        :raises InboxSessionCapError: If the session already holds its maximum.
+        :raises InboxSessionCapError: If either session limit has been reached.
         :raises InboxItemTooLargeError: If a text field is too large to store.
         """
         return self.create_with_result(item, retire_item_id=retire_item_id).item
@@ -231,6 +236,13 @@ class InboxItemStore(ABC):
             once no item is left past this one), and the newest scanned row's
             key as ``first_cursor`` on a walk that starts at the newest.
         """
+
+    @abstractmethod
+    def withdraw(
+        self, item_id: str, user_id: str, *, source_session_id: str, now: int
+    ) -> tuple[InboxItem, bool] | None:
+        """Dismiss the session's open post. Return the item and whether it changed,
+        or ``None`` for missing items, other owners or sources, and server cards."""
 
     @abstractmethod
     def update(

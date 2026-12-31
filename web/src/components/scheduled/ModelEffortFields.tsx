@@ -27,6 +27,7 @@ export function ModelEffortFields({
   onSelectOpenChange,
   idPrefix = "task",
   inheritedPermissionLabel,
+  unlistedPermissionLabel,
   defaultPermissionMode = "",
 }: {
   /** Selected model id/alias, or "" = agent default (nothing overridden). */
@@ -47,6 +48,8 @@ export function ModelEffortFields({
   idPrefix?: string;
   /** Offers an empty mode under this label because it inherits another session's. */
   inheritedPermissionLabel?: string;
+  /** Shows a mode the list doesn't offer under this label, without offering it as a choice. */
+  unlistedPermissionLabel?: string;
   /** The mode Default saves; "" leaves the mode empty. A listed mode hides Default once left. */
   defaultPermissionMode?: string;
 }) {
@@ -76,6 +79,11 @@ export function ModelEffortFields({
     (settings.harness !== "claude-native" && permissionMode === "default")
   )
     permissionSelectValue = PERMISSION_SELECT_DEFAULT;
+  const showsUnlistedPermission =
+    Boolean(unlistedPermissionLabel) &&
+    permissionSelectValue !== PERMISSION_SELECT_INHERITED &&
+    permissionSelectValue !== PERMISSION_SELECT_DEFAULT &&
+    !permissionOptions.some((option) => option.value === permissionSelectValue);
   // Once left, Default would duplicate a listed mode (Claude lists its default as Manual).
   const showsDefaultPermission =
     permissionSelectValue === PERMISSION_SELECT_DEFAULT ||
@@ -210,6 +218,11 @@ export function ModelEffortFields({
                   {m.label}
                 </SelectItem>
               ))}
+              {showsUnlistedPermission && (
+                <SelectItem value={permissionSelectValue} disabled>
+                  {unlistedPermissionLabel}
+                </SelectItem>
+              )}
             </SelectContent>
           </Select>
         </div>

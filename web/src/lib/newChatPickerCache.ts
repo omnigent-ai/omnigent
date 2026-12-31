@@ -17,6 +17,8 @@ const agentSchema = z.object({ name: z.string(), harness: z.string().nullable() 
 const previewSchema = z.object({
   agent: agentSchema,
   label: z.string(),
+  /** Agent named before the model; absent for a bare harness pick. */
+  agentName: z.string().optional(),
   model: z.string(),
   effort: z.string(),
   smartRouting: z.boolean(),
