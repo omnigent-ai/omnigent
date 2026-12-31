@@ -14,6 +14,7 @@ import {
   ConnectionList,
   CONNECTIONS_READ_ONLY,
 } from "./ConnectionRow";
+import { ReplySettingsSection } from "./ReplySettingsFields";
 import { useFactoryFeature } from "./useFactoryProject";
 import {
   factoryIntakePreset,
@@ -31,6 +32,7 @@ import {
   factoryKeys,
   getProjectConnections,
   listConnectionRules,
+  saveConnectionRuleReplySettings,
   type ConnectionRuleProvider,
   type ProjectConnections,
 } from "@/lib/factoryApi";
@@ -422,6 +424,13 @@ function RuleReadView({
                 action={rule.health.action === "repair_watcher" ? undefined : rule.health.action}
               >
                 <p>Events: {rule.events.map(humanizeKey).join(", ") || "Unavailable"}</p>
+                <ReplySettingsSection
+                  row={rule}
+                  editable={rule.can_manage}
+                  label={rule.source_label}
+                  queryKey={factoryKeys.connectionRules(projectId, provider)}
+                  save={(settings) => saveConnectionRuleReplySettings(projectId, rule.id, settings)}
+                />
               </ConnectionRow>
             )) ?? []
         }

@@ -351,20 +351,138 @@ def test_admin_access_alone_does_not_fire(stores: _Stores) -> None:
     assert stores.events(task) == []
 
 
-def test_only_sessions_the_owner_holds_a_grant_on_fire(stores: _Stores) -> None:
+@pytest.mark.parametrize(
+    "owner_on", [None, False, True], ids=["no-factory", "owner-off", "owner-on"]
+)
+def test_only_sessions_the_owner_holds_a_grant_on_fire(
+    stores: _Stores, db_uri: str, owner_on: bool | None, request: pytest.FixtureRequest
+) -> None:
+    """In a project live for its owner, a subscriber's grant short of ownership is hidden,
+    unless the project itself gives that subscriber a level, as an access check allows."""
+    from tests._helpers.statements import recorded_statements
+
+    member = "member@example.com"
+    stores.permissions.ensure_user(member)
+    project_id = None
+    if owner_on is not None:
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+        from omnigent.factory.runtime import FactoryRuntime
+        from omnigent.factory.share_provider import SqlProjectShareProvider
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        project_id = uuid.uuid4().hex
+        SqlAlchemyProjectStore(db_uri).create(project_id, "Work", BOB)
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=BOB, changes={"enabled": True}
+        )
+        runtime = FactoryRuntime(
+            db_uri,
+            enabled_for=lambda _: owner_on,
+            access_provider=SqlProjectShareProvider(db_uri),
+            project_store=SqlAlchemyProjectStore(db_uri),
+        )
+        request.addfinalizer(runtime.close)
+        session_triggers.configure(
+            stores.tasks,
+            stores.conversations,
+            stores.permissions,
+            factory_runtime=runtime,
+            listen_for_tickets=False,
+        )
+        project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=BOB)
+        assert project is not None
+        SqlProjectShareProvider(db_uri).grant(project, member, LEVEL_READ, actor=BOB)
     task = stores.task()
+    owner_task = stores.task(owner=BOB)
+    observer = "viewer@example.com"
+    stores.permissions.ensure_user(observer)
+    observer_task = stores.task(owner=observer)
+    member_task = stores.task(owner=member)
     bobs = stores.session(owner=BOB)
     public = stores.session(owner=BOB)
     stores.permissions.grant(RESERVED_USER_PUBLIC, public.id, LEVEL_READ)
-    shared = stores.session(owner=BOB)
+    shared = stores.session(owner=BOB, project_id=project_id, title="Project work")
     stores.permissions.grant(ALICE, shared.id, LEVEL_READ)
+    stores.permissions.grant(observer, shared.id, LEVEL_READ)
+    # A project member's own grant, which the live project's share filter drops.
+    stores.permissions.grant(member, shared.id, LEVEL_READ)
     child = stores.conversations.create_conversation(
-        agent_id=AGENT, parent_conversation_id=shared.id, kind="sub_agent"
+        agent_id=AGENT, parent_conversation_id=shared.id, kind="sub_agent", title="Child work"
     )
+    project_reads = []
+    # Project reads that opened their own checkout, whose first statements are PRAGMAs.
+    own_checkouts = 0
+
+    def read_projects(statements: list[str]) -> tuple[int, int, int]:
+        """Reads of the project row, joined or not, of its Lead, and of one user's share."""
+        nonlocal own_checkouts
+        counted = [
+            re.compile(r"\b(?:FROM|JOIN)\s+projects\b"),
+            re.compile(r"\bFROM\s+project_identities\b"),
+            re.compile(r"\bFROM\s+project_shares\b"),
+        ]
+        reads = [[i for i, sql in enumerate(statements) if read.search(sql)] for read in counted]
+        own_checkouts += sum(statements[index - 1].startswith("PRAGMA") for index in reads[0])
+        projects, leads, shares = map(len, reads)
+        return projects, leads, shares
+
+    session_reads = []
     for conv in (bobs, public, shared, child):
-        _notify("turn.completed", conv.id, occurrence="r")
+        with recorded_statements(db_uri) as statements:
+            # As a turn's end does, the caller hands over the session it already has.
+            _notify("turn.completed", conv.id, occurrence="r", conversation=conv)
+        project_reads.append(read_projects(statements))
+        session_reads.append(
+            sum(bool(re.search(r"\bFROM\s+conversations\b", s)) for s in statements)
+        )
     # A sub-agent is read through its root session's grants.
-    assert {e["session_id"] for e in stores.events(task)} == {shared.id, child.id}
+    heard = set() if owner_on else {shared.id, child.id}
+    assert {e["session_id"] for e in stores.events(task)} == heard
+    assert {e["session_id"] for e in stores.events(observer_task)} == heard
+    # The member's dropped grant still holds through the project's level.
+    assert {e["session_id"] for e in stores.events(member_task)} == {shared.id, child.id}
+    assert {e["session_id"] for e in stores.events(owner_task)} == {
+        bobs.id,
+        public.id,
+        shared.id,
+        child.id,
+    }
+    # The three subscribers' grants on the filed root share one read of its project and of its
+    # Lead. Each grant the live project drops then reads only that subscriber's share.
+    filed_reads = (0, 0, 0) if owner_on is None else (1, 1, 3) if owner_on else (1, 0, 0)
+    assert project_reads == [(0, 0, 0), (0, 0, 0), filed_reads, filed_reads]
+    # A sub-agent's event reads its root. A notified root is read again only in a live project,
+    # whose access follows where the root is filed now.
+    assert session_reads == [0, 0, int(bool(owner_on)), 1]
+    for session in (shared, child):
+        key = f"event:omnigent:{session.id}:turn.completed:r"
+        with recorded_statements(db_uri) as statements:
+            alices = render_event_prompt("Review.", key, owner_user_id=ALICE)
+        rendered_reads = (0, 0, 0) if owner_on is None else (1, 1, 1) if owner_on else (1, 0, 0)
+        assert read_projects(statements) == rendered_reads
+        assert ('"title"' in alices) == (not owner_on), alices
+        for reader in (BOB, member):
+            assert f'"title": "{session.title}"' in render_event_prompt(
+                "Review.", key, owner_user_id=reader
+            )
+    # The filter reads the project on its grant read's checkout, adding no connection.
+    assert own_checkouts == 0
+    if owner_on:
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        # Notified in the project that shares it with the member, then moved to another live
+        # project they have no share in before the worker ran: the member hears nothing.
+        moved_task = stores.task(owner=member)
+        other_id = uuid.uuid4().hex
+        SqlAlchemyProjectStore(db_uri).create(other_id, "Other work", BOB)
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            other_id, actor_user_id=BOB, changes={"enabled": True}
+        )
+        notified = stores.conversations.get_conversation(shared.id)
+        assert stores.conversations.set_conversation_project(shared.id, other_id)
+        _notify("turn.completed", shared.id, occurrence="moved", conversation=notified)
+        assert stores.events(moved_task) == []
 
 
 def test_a_task_without_an_owner_hears_only_the_local_users_sessions(stores: _Stores) -> None:

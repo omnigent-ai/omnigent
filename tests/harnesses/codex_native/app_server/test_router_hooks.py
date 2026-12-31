@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from omnigent.harnesses.codex_native.app_server import (
     trust_all_codex_hooks,
     trust_codex_router_hooks,
+    trust_plugin_codex_hooks,
+)
+from tests.harnesses.codex_native._hook_review_support import (
+    HOOK_REVIEW_SCREEN,
+    ONE_HOOK_REVIEW_SCREEN,
+    HookReviewTerminal,
+    run_hook_review_mirror_until,
 )
 from tests.harnesses.codex_native.app_server._support import (
     _CWD,
@@ -34,6 +43,8 @@ _ROUTER_GATE_COMMAND = (
     "/venv/bin/python -m omnigent.inner.hook_scripts.codex_router_hook "
     "route-subagent --bridge-dir /b --harness codex-native"
 )
+_PLUGIN_COMMAND = "bash /home/user/.codex/plugins/refresh/hook.sh"
+_PROJECT_COMMAND = "bash /home/user/repo/.codex/guard.sh"
 
 
 async def test_router_hooks_are_trusted_via_batchwrite() -> None:
@@ -175,6 +186,228 @@ async def test_trust_all_codex_hooks_reports_still_untrusted_without_raising() -
     )
 
     assert await trust_all_codex_hooks(client.request, cwd=_CWD) == ["theirs"]
+
+
+async def test_hook_review_after_startup_trust_closes_with_continue_never_trust_all() -> None:
+    """
+    A plugin hook that lands after startup is trusted, and Codex's review closes with Continue.
+
+    The menu only counts its hooks, so a same-count menu could hold a project hook
+    the listing missed. Trust all would trust it; Continue trusts nothing further.
+    """
+    codex = _FakeCodexClient(
+        hooks=[_hook("theirs", _USER_COMMAND, "untrusted", "sha256:theirs")],
+        late_hooks=[
+            _hook("plugin", _PLUGIN_COMMAND, "untrusted", "sha256:plugin", source="plugin")
+        ],
+    )
+    assert await trust_all_codex_hooks(codex.request, cwd=_CWD) == []
+    codex.reveal_late_hooks()
+    terminal = HookReviewTerminal(ONE_HOOK_REVIEW_SCREEN)
+    paths: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(200, json={"action": "accept"})
+
+    async with httpx.AsyncClient(
+        base_url="https://example.test", transport=httpx.MockTransport(respond)
+    ) as http:
+        await run_hook_review_mirror_until(
+            terminal.answered.is_set,
+            client=http,
+            session_id="conv_test",
+            terminal=terminal,  # type: ignore[arg-type]
+            poll_interval_s=0.01,
+            retrust=lambda hook_count: trust_plugin_codex_hooks(
+                codex.request, cwd=_CWD, review_hook_count=hook_count
+            ),
+        )
+
+    assert not [path for path in paths if path.endswith("/native-permission-request")]
+    # Option 3, "Continue without trusting"; option 2 is Trust all.
+    assert terminal.sent == ["Down", "Down", "Enter"]
+    assert {hook["key"]: hook["trustStatus"] for hook in codex.hooks} == {
+        "theirs": "trusted",
+        "plugin": "trusted",
+    }
+
+
+def _unsourced_hook(key: str, command: str, current_hash: str) -> dict[str, Any]:
+    """A hook from an older Codex whose ``hooks/list`` entry has no ``source`` field."""
+    hook = _hook(key, command, "untrusted", current_hash)
+    del hook["source"]
+    return hook
+
+
+async def test_mid_session_review_trusts_plugin_hooks_and_cards_project_hooks() -> None:
+    """
+    A plugin hook that appears mid-session is trusted; a project hook still gets a card.
+
+    Codex reports each hook's source. The re-trust covers only plugin-sourced
+    hooks, so the plugin's review is answered without a card, while a project
+    hook that the runner must not trust for the user is carded on its own.
+    """
+    codex = _FakeCodexClient(
+        hooks=[_hook("theirs", _USER_COMMAND, "untrusted", "sha256:theirs", source="user")],
+        late_hooks=[
+            _hook("plugin", _PLUGIN_COMMAND, "untrusted", "sha256:plugin", source="plugin"),
+            _hook("project", _PROJECT_COMMAND, "untrusted", "sha256:project", source="project"),
+            _unsourced_hook("legacy", _PLUGIN_COMMAND, "sha256:legacy"),
+        ],
+    )
+    assert await trust_all_codex_hooks(codex.request, cwd=_CWD) == []
+    codex.reveal_late_hooks()
+    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    cards: list[dict[str, Any]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/native-permission-request"):
+            cards.append(json.loads(request.content))
+        return httpx.Response(200, json={"action": "accept"})
+
+    async with httpx.AsyncClient(
+        base_url="https://example.test", transport=httpx.MockTransport(respond)
+    ) as http:
+        await run_hook_review_mirror_until(
+            terminal.answered.is_set,
+            client=http,
+            session_id="conv_test",
+            terminal=terminal,  # type: ignore[arg-type]
+            poll_interval_s=0.01,
+            retrust=lambda hook_count: trust_plugin_codex_hooks(
+                codex.request, cwd=_CWD, review_hook_count=hook_count
+            ),
+        )
+
+    assert len(cards) == 1
+    assert "about 2 new or changed hooks." in cards[0]["message"]
+    assert {hook["key"]: hook["trustStatus"] for hook in codex.hooks} == {
+        "theirs": "trusted",
+        "plugin": "trusted",
+        "project": "untrusted",
+        "legacy": "untrusted",
+    }
+    assert terminal.sent == ["Down", "Enter"]
+
+
+_LISTED_PLUGIN_HOOK = _hook(
+    "plugin", _PLUGIN_COMMAND, "untrusted", "sha256:plugin", source="plugin"
+)
+_TRUSTED_PLUGIN_HOOK = _hook(
+    "plugin", _PLUGIN_COMMAND, "trusted", "sha256:plugin", source="plugin"
+)
+_KEYLESS_HOOK = {
+    key: value
+    for key, value in _hook(
+        "keyless", _PROJECT_COMMAND, "untrusted", "sha256:keyless", source="project"
+    ).items()
+    if key != "key"
+}
+_TRUSTED_KEYLESS_HOOK = {**_KEYLESS_HOOK, "trustStatus": "trusted"}
+
+
+_REJECT_KEEPS = "reject continues without trusting them."
+_MAY_END_UP_TRUSTED = "plugin hooks may end up trusted whatever you choose"
+
+
+@pytest.mark.parametrize(
+    ("listings", "trust_writes", "card_says"),
+    [
+        pytest.param([{"result": {"data": []}}], 0, _REJECT_KEEPS, id="empty-discovery"),
+        pytest.param(
+            [{"result": {"data": [{"cwd": "/elsewhere", "hooks": []}]}}],
+            0,
+            _REJECT_KEEPS,
+            id="missing-cwd-entry",
+        ),
+        pytest.param(
+            [{"result": {"data": [{"cwd": _CWD, "hooks": []}]}}], 0, _REJECT_KEEPS, id="no-hooks"
+        ),
+        pytest.param(
+            [
+                {"result": {"data": [{"cwd": _CWD, "hooks": [_LISTED_PLUGIN_HOOK]}]}},
+                {"result": {"data": [{"cwd": _CWD, "hooks": [_TRUSTED_PLUGIN_HOOK]}]}},
+            ],
+            0,
+            _REJECT_KEEPS,
+            id="menu-counts-more-hooks",
+        ),
+        pytest.param(
+            [
+                {
+                    "result": {
+                        "data": [{"cwd": _CWD, "hooks": [_LISTED_PLUGIN_HOOK, _KEYLESS_HOOK]}]
+                    }
+                },
+                {
+                    "result": {
+                        "data": [
+                            {"cwd": _CWD, "hooks": [_TRUSTED_PLUGIN_HOOK, _TRUSTED_KEYLESS_HOOK]}
+                        ]
+                    }
+                },
+            ],
+            0,
+            _REJECT_KEEPS,
+            id="keyless-untrusted-hook",
+        ),
+        pytest.param(
+            [None, {"result": {"data": []}}], 1, _MAY_END_UP_TRUSTED, id="missing-verification"
+        ),
+        pytest.param(
+            [None, {"result": {"data": [{"cwd": _CWD, "hooks": [_TRUSTED_PLUGIN_HOOK]}]}}],
+            1,
+            _MAY_END_UP_TRUSTED,
+            id="re-list-drops-a-counted-hook",
+        ),
+    ],
+)
+async def test_review_the_listing_cannot_account_for_gets_a_card_not_trust_all(
+    listings: list[dict[str, Any] | None], trust_writes: int, card_says: str
+) -> None:
+    """
+    A review whose hooks the listing can't show gets a card, never an automatic Trust all.
+
+    Trust all would also trust the project hook in Codex's menu, so the review
+    stays with the person, who declines it here.
+    """
+    codex = _FakeCodexClient(
+        hooks=[
+            dict(_LISTED_PLUGIN_HOOK),
+            _hook("project", _PROJECT_COMMAND, "untrusted", "sha256:project", source="project"),
+        ],
+        list_overrides=listings,
+    )
+    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN.replace("3 hooks", "2 hooks"))
+    cards: list[dict[str, Any]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/native-permission-request"):
+            cards.append(json.loads(request.content))
+        return httpx.Response(200, json={"action": "decline"})
+
+    async with httpx.AsyncClient(
+        base_url="https://example.test", transport=httpx.MockTransport(respond)
+    ) as http:
+        await run_hook_review_mirror_until(
+            terminal.answered.is_set,
+            client=http,
+            session_id="conv_test",
+            terminal=terminal,  # type: ignore[arg-type]
+            poll_interval_s=0.01,
+            retrust=lambda hook_count: trust_plugin_codex_hooks(
+                codex.request, cwd=_CWD, review_hook_count=hook_count
+            ),
+        )
+
+    assert len(cards) == 1
+    # Once a trust write is sent, the card can't promise that reject trusts nothing.
+    assert card_says in cards[0]["message"]
+    # Down, Down picks "Continue without trusting"; Trust all would be Down, Enter.
+    assert terminal.sent == ["Down", "Down", "Enter"]
+    assert len(_batchwrite_calls(codex)) == trust_writes
+    assert {hook["key"]: hook["trustStatus"] for hook in codex.hooks}["project"] == "untrusted"
 
 
 async def test_trust_step_trusts_user_hooks_only_when_trust_all_enabled(

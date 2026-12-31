@@ -17,9 +17,12 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
+from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE, identity_launch_label_updates
+from omnigent.harness_aliases import canonicalize_harness
 from omnigent.models.model_override import validate_model_override
+from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, local_single_user_enabled
 from omnigent.server.proactive_agent import reject_proactive_agent_id
@@ -35,6 +38,24 @@ if TYPE_CHECKING:
     from omnigent.spec import AgentSpec
 
 _logger = logging.getLogger(__name__)
+
+
+def permission_mode_skips_approval(mode: str | None, *, harness: str | None) -> bool:
+    """Judge normalized launch modes conservatively for exact-value harnesses."""
+    harness = canonicalize_harness(harness)
+    if mode is None:
+        return harness == "cursor"
+    normalized = mode.strip()
+    if harness == "cursor":
+        normalized = normalized or "auto"
+        if normalized == "auto":
+            return True
+    elif harness == "genie":
+        normalized = normalized or "full-access"
+    elif mode != normalized and harness not in {"acp", *ACP_CLI_HARNESSES}:
+        # Other launch paths retain exact values or have no known normalization contract.
+        return True
+    return normalized in APPROVAL_SKIPPING_PERMISSION_MODES
 
 
 @dataclass(frozen=True)

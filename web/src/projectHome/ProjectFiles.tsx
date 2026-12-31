@@ -36,9 +36,9 @@ import {
   type Page,
   type ProjectFile,
 } from "@/lib/factoryApi";
-import { Link, useSearchParams } from "@/lib/routing";
+import { Link, useRebasePath, useSearchParams } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
-import { projectLinkHref, projectLinkName } from "@/lib/projectLinkUrl";
+import { openProjectLinkViewer, projectLinkHref, projectLinkName } from "@/lib/projectLinkUrl";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -422,6 +422,7 @@ export function ProjectFileRow({
   canEdit?: boolean;
 }) {
   const [search] = useSearchParams();
+  const rebasePath = useRebasePath();
   const ticketSearch = new URLSearchParams(search);
   if (file.ticket_id) ticketSearch.set("ticket", file.ticket_id);
   const isLink = file.type === "link";
@@ -449,6 +450,7 @@ export function ProjectFileRow({
               </button>
               <a
                 href={destination}
+                onClick={(event) => openProjectLinkViewer(event, destination, rebasePath)}
                 target="_blank"
                 rel="noopener noreferrer"
                 title={destination}

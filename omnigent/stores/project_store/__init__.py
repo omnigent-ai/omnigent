@@ -203,7 +203,9 @@ class ProjectStore(ABC):
         ...
 
     @abstractmethod
-    def delete(self, project_id: str, *, user_id: str | None) -> bool:
+    def delete(
+        self, project_id: str, *, user_id: str | None, actor_user_id: str | None = None
+    ) -> bool:
         """
         Delete an owned project. Idempotent.
 
@@ -212,6 +214,7 @@ class ProjectStore(ABC):
 
         :param project_id: Opaque project identifier.
         :param user_id: The requesting owner.
+        :param actor_user_id: A deleting Manager whose grant must survive cleanup retries.
         :returns: ``True`` if removed; ``False`` if not found / not owned.
         """
         ...
