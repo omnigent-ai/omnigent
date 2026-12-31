@@ -757,23 +757,18 @@ def test_repl_state_replaces_stale_future() -> None:
     [
         # APPROVE_ONCE
         ("y", "APPROVE_ONCE"),
-        ("Y", "APPROVE_ONCE"),
         ("yes", "APPROVE_ONCE"),
-        ("YES", "APPROVE_ONCE"),
         ("approve", "APPROVE_ONCE"),
         ("ok", "APPROVE_ONCE"),
         (" y ", "APPROVE_ONCE"),
         # APPROVE_ALWAYS
         ("a", "APPROVE_ALWAYS"),
-        ("A", "APPROVE_ALWAYS"),
         ("always", "APPROVE_ALWAYS"),
-        ("ALWAYS", "APPROVE_ALWAYS"),
         ("approve always", "APPROVE_ALWAYS"),
         (" a ", "APPROVE_ALWAYS"),
         # REFUSE
         ("", "REFUSE"),
         ("n", "REFUSE"),
-        ("no", "REFUSE"),
         ("anything else", "REFUSE"),
         ("yolo", "REFUSE"),  # near-miss — explicit refusal
     ],

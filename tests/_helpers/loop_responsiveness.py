@@ -31,6 +31,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -232,6 +233,61 @@ class GCRecorder:
 
 # Neither the isolated probe nor a pinned server can import checkout helpers.
 GC_BOOTSTRAP = "import gc, time\n" + inspect.getsource(GCRecorder)
+SERVER_LOOP_TIMINGS_BOOTSTRAP = (
+    GC_BOOTSTRAP
+    + """
+import asyncio
+import json
+import os
+import uvicorn
+
+main_loop = uvicorn.Server.main_loop
+
+
+async def monitored_loop(server):
+    loop = asyncio.get_running_loop()
+    recorder = GCRecorder()
+    lag = []
+    loop_holds = []
+    previous_thread_cpu = time.thread_time()
+    previous_process_cpu = time.process_time()
+
+    def tick(due):
+        nonlocal timer, previous_thread_cpu, previous_process_cpu
+        now = time.monotonic()
+        thread_cpu = time.thread_time()
+        process_cpu = time.process_time()
+        if now - due >= 0.001:
+            # High thread CPU means a busy loop; high process CPU alone points to other threads.
+            # Low CPU in both suggests the process was descheduled.
+            name = (
+                f"loop lag thread-cpu {(thread_cpu - previous_thread_cpu) * 1000:.1f} ms "
+                f"process-cpu {(process_cpu - previous_process_cpu) * 1000:.1f} ms"
+            )
+            lag.append((name, due, now))
+            loop_holds.append((process_cpu - previous_process_cpu, due, now))
+        previous_thread_cpu = thread_cpu
+        previous_process_cpu = process_cpu
+        timer = loop.call_later(0.005, tick, now + 0.005)
+
+    timer = loop.call_soon(tick, time.monotonic())
+    gc.callbacks.append(recorder)
+    try:
+        await main_loop(server)
+    finally:
+        timer.cancel()
+        gc.callbacks.remove(recorder)
+        with open(os.environ["E2E_SERVER_TIMINGS"], "w") as output:
+            json.dump({"events": lag + recorder.pauses, "loop_holds": loop_holds}, output)
+
+
+uvicorn.Server.main_loop = monitored_loop
+from omnigent.cli import main
+main()
+"""
+)
+
+
 _OUT_OF_PROCESS_PROBE = (
     GC_BOOTSTRAP
     + """
@@ -316,6 +372,57 @@ def out_of_process_probe(
                 record = json.loads(line)
                 record["gc_pauses"] = tuple(map(tuple, record["gc_pauses"]))
                 samples.append(ProbeSample(**record))
+
+
+def format_stall_diagnostics(
+    window: ProbeWindow,
+    samples: Sequence[ProbeSample],
+    *,
+    started_wall: float,
+    server_events: Sequence[tuple[str, float, float]] | None,
+    pytest_gc_pauses: Sequence[tuple[str, float, float]] = (),
+    milestones: Sequence[tuple[float, str]] = (),
+) -> str:
+    """Correlate the slowest probe with nearby samples and overlapping server events."""
+    origin = datetime.fromtimestamp(started_wall, UTC).isoformat(timespec="microseconds")
+
+    def offset(at: float | None) -> str:
+        return "-" if at is None else f"{(at - window.start) * 1000:.3f}"
+
+    diagnostics = [f"Stall diagnostics (ms from {origin})"]
+    if window.samples:
+        slow = max(window.samples, key=lambda sample: sample.latency_s)
+        index = samples.index(slow)
+        diagnostics.append("  probe start sent headers body total CPU GC-count (* slowest)")
+        for sample in samples[max(0, index - 10) : index + 11]:
+            cpu = "-" if sample.cpu_s is None else f"{sample.cpu_s * 1000:.3f}"
+            diagnostics.append(
+                f"  {'*' if sample is slow else ' '} {offset(sample.started)} "
+                f"{offset(sample.sent)} {offset(sample.headers)} {offset(sample.body)} "
+                f"{sample.latency_s * 1000:.3f} {cpu} {len(sample.gc_pauses)}"
+            )
+
+        def overlaps(source: str, events: Sequence[tuple[str, float, float]]) -> None:
+            matches = [
+                f"  {source} {name} {offset(start)}..{offset(end)} ({(end - start) * 1000:.3f} ms)"
+                for name, start, end in sorted(events, key=lambda event: event[1])
+                if start <= slow.finished and end >= slow.started
+            ]
+            diagnostics.extend(matches[:50] or [f"  {source} none overlapping slowest"])
+            if len(matches) > 50:
+                diagnostics.append(f"  {source} {len(matches) - 50} more events")
+
+        overlaps("probe", slow.gc_pauses)
+        if server_events is not None:
+            overlaps("server (loop lag >=1 ms or GC)", server_events)
+
+    diagnostics.extend(
+        f"  pytest {name} {offset(start)}..{offset(end)}"
+        for name, start, end in pytest_gc_pauses
+        if end - start >= 0.005
+    )
+    diagnostics.extend(f"  {event} {offset(at)}" for at, event in sorted(milestones))
+    return "\n".join(diagnostics[:160])
 
 
 def assert_responsive(window: ProbeWindow, *, max_latency_s: float, min_samples: int) -> None:
