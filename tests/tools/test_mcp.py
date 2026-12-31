@@ -913,10 +913,13 @@ def test_is_connection_error_httpx_timeout_not_transient() -> None:
 def test_anyio_cancel_scope_error_detected() -> None:
     """
     anyio marks its cancel-scope cancellation with a message; a task
-    cancelled by its owner has the same class but no message.
+    cancelled by its owner has the same class but no message. anyio
+    4.5-4.10 say "Cancelled by cancel scope", 4.11+ "Cancelled via".
     """
     scoped = asyncio.CancelledError("Cancelled via cancel scope 7f00; reason: deadline exceeded")
     assert _is_anyio_cancel_scope_error(scoped) is True
+    older = asyncio.CancelledError("Cancelled by cancel scope 7f00")
+    assert _is_anyio_cancel_scope_error(older) is True
     assert _is_anyio_cancel_scope_error(asyncio.CancelledError()) is False
     # anyio may re-wrap the original cancellation in __context__.
     try:

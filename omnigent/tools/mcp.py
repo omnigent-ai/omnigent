@@ -1724,30 +1724,38 @@ def _is_connection_error(exc: BaseException) -> bool:
 _REQUEST_TIMEOUT_CODE = int(httpx.codes.REQUEST_TIMEOUT)
 
 
+# The message anyio gives the ``CancelledError`` it delivers to a task
+# in a cancelled cancel scope. ``mcp`` only requires anyio>=4.5, and
+# the wording changed between anyio releases, so both spellings are
+# matched. A task cancelled by its owner carries no such message.
+_ANYIO_CANCEL_SCOPE_PREFIXES = (
+    "Cancelled via cancel scope ",
+    "Cancelled by cancel scope ",
+)
+
+
 def _is_anyio_cancel_scope_error(exc: BaseException) -> bool:
     """
     Whether *exc* is anyio's cancel-scope cancellation rather than a
     real cancellation of the task.
 
     anyio delivers a cancelled cancel scope as ``CancelledError``
-    with an args message starting ``"Cancelled via cancel scope "``
-    (sometimes wrapped, with the original in ``__context__``). A task
-    cancelled by its owner (the runner shutting down an in-flight
-    connect) gets the same class with no message. anyio itself uses
-    this message when deciding whether a cancellation may be
-    swallowed, so the same check is applied here.
+    whose args message names the scope (sometimes wrapped, with the
+    original in ``__context__``). A task cancelled by its owner (the
+    runner shutting down an in-flight connect) gets the same class
+    with no message. anyio itself uses this message when deciding
+    whether a cancellation may be swallowed, so the same check is
+    applied here.
 
     :param exc: The cancellation to classify.
     :returns: ``True`` for an anyio cancel-scope cancellation.
     """
     current: BaseException | None = exc
     while isinstance(current, asyncio.CancelledError):
-        if (
-            current.args
-            and isinstance(current.args[0], str)
-            and current.args[0].startswith("Cancelled via cancel scope ")
-        ):
-            return True
+        if current.args and isinstance(current.args[0], str):
+            message = current.args[0]
+            if message.startswith(_ANYIO_CANCEL_SCOPE_PREFIXES):
+                return True
         current = current.__context__
     return False
 
