@@ -140,6 +140,7 @@ async def check_private_manager_host(
     """
     from omnigent.db.account_authority import account_generation
     from omnigent.factory.beta.connection_rules import connection_owner
+    from omnigent.factory.team import is_team_host
     from omnigent.server.routes._host_launch import _deployment_is_sharded
     from omnigent.server.scheduled import fire as _fire
     from omnigent.stores.host_store import host_is_live
@@ -160,7 +161,12 @@ async def check_private_manager_host(
     )
     # Check the Lead even when keeping a valid pin: preparation cannot safely
     # attach a sandbox continuation, and must not disturb the working manager.
-    if lead_host is not None and lead_host.sandbox_provider is not None:
+    if (
+        lead_host is not None
+        and lead_host.sandbox_provider is not None
+        # A team's verified host is its project's lasting host, placed like any other.
+        and not (team is not None and is_team_host(team, lead_host.host_id, lead_host.user_id))
+    ):
         if team is not None:
             # A sandbox runs as the owner, and a team project's manager never does.
             raise OmnigentError(
@@ -223,9 +229,13 @@ async def prepare_private_manager_session(
     if task.execution_target == "connected_host" and task.host_id is None:
         raise OmnigentError("Start the Lead, then Repair the manager", code=ErrorCode.CONFLICT)
     try:
-        task = await _fire._resolve_effective_task(deps, task)
+        pinned = None
+        if task.execution_target == "connected_host" and task.host_id is not None:
+            # One authorization serves the whole preparation.
+            pinned = await _fire._authorize_task_host(deps, task, task.host_id)
+        task = await _fire._resolve_effective_task(deps, task, pinned)
         agent = await _fire._validate_fire_session_inputs(
-            deps, task, validate_workspace=task.execution_target == "connected_host"
+            deps, task, validate_workspace=task.execution_target == "connected_host", pinned=pinned
         )
         if isinstance(agent, tuple):
             raise OmnigentError(agent[0], code=agent[1])
