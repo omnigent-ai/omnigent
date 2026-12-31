@@ -356,6 +356,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
 from omnigent.server.routes._sessions.helpers import (
     _PER_PROMPT_ELICITATION_ID_RE,
     SessionLiveness,
+    _add_model_usage_delta,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
     _attention_for_runner,
@@ -2699,6 +2700,45 @@ def _subagent_costs_from_report(data: dict[str, Any]) -> dict[str, float]:
     return costs
 
 
+def _native_token_usage_delta(
+    current: dict[str, Any], old_tokens: dict[str, int]
+) -> dict[str, int]:
+    """Advance cumulative token high-water marks, independently of the displayed counts."""
+    checkpoint = current.get("native_token_usage")
+    checkpoint = checkpoint if isinstance(checkpoint, dict) else {}
+    previous = [old_tokens, checkpoint]
+    old_input = max(
+        int(usage.get("input_tokens", 0)) + int(usage.get("cache_read_input_tokens", 0))
+        for usage in previous
+    )
+    old_cached = max(int(usage.get("cache_read_input_tokens", 0)) for usage in previous)
+    old_output = max(int(usage.get("output_tokens", 0)) for usage in previous)
+    total_input = max(
+        old_input,
+        int(current.get("input_tokens", 0)) + int(current.get("cache_read_input_tokens", 0)),
+    )
+    cached = max(old_cached, int(current.get("cache_read_input_tokens", 0)))
+    output = max(old_output, int(current.get("output_tokens", 0)))
+    input_growth = total_input - old_input
+    # Cache corrections cannot turn previously counted tokens into new billable input.
+    cache_growth = min(input_growth, cached - old_cached)
+    current["native_token_usage"] = {
+        "input_tokens": total_input - cached,
+        "cache_read_input_tokens": cached,
+        "output_tokens": output,
+        "total_tokens": total_input + output,
+        "priced": checkpoint.get("priced", False),
+        "pending_by_model": checkpoint.get("pending_by_model", {}),
+    }
+    return {
+        "input_tokens": input_growth - cache_growth,
+        "cache_read_input_tokens": cache_growth,
+        "output_tokens": output - old_output,
+        "total_tokens": input_growth + output - old_output,
+        "cache_creation_input_tokens": 0,
+    }
+
+
 def _persist_native_cumulative_usage(
     session_id: str,
     data: dict[str, Any],
@@ -2711,8 +2751,8 @@ def _persist_native_cumulative_usage(
     per-response *deltas*, native harnesses (claude-native / codex-native)
     report *cumulative* session usage — so the flat session fields are written
     with SET semantics. The per-model ``by_model`` buckets are the exception:
-    they accumulate each report's growth (new - old) attributed to the active
-    model, so they stay correct across mid-session model switches (see below).
+    they accumulate token growth past the high-water marks attributed to the
+    active model, so lowered reports and model switches cannot duplicate it.
     The two paths never run for the same session, so they don't conflict.
 
     Reads explicit cumulative fields from the ``external_session_usage`` event's
@@ -2735,8 +2775,8 @@ def _persist_native_cumulative_usage(
       the daily rollup — that uses the authoritative ``total_cost_usd``.
     - ``cumulative_input_tokens`` / ``cumulative_output_tokens`` — total session
       tokens, e.g. codex-native's ``tokenUsage.total``. When
-      ``cumulative_cost_usd`` is absent, cost is computed from these via
-      :func:`fetch_model_pricing`.
+      ``cumulative_cost_usd`` is absent, new tokens are priced via
+      :func:`fetch_model_pricing` at the active model's rates.
     - ``cumulative_cache_read_input_tokens`` — the cached portion *included
       in* ``cumulative_input_tokens`` (e.g. codex-native's
       ``tokenUsage.total.cachedInputTokens``). Split out of the input total
@@ -2844,6 +2884,8 @@ def _persist_native_cumulative_usage(
             + int(current.get("cache_read_input_tokens", 0))
             + int(current.get("output_tokens", 0))
         )
+    has_tokens = cin is not None or cout is not None
+    token_delta = _native_token_usage_delta(current, old_tokens) if has_tokens else {}
 
     # Resolve the model for per-model attribution on any broadcast that carries
     # tokens OR a priced cost — both the token-pricing branch and the per-model
@@ -2860,7 +2902,6 @@ def _persist_native_cumulative_usage(
     # Computed once out of the pricing-only branch so attribution works even on
     # an unpriced turn. (The agent-cache lookup in ``_resolve_llm_model`` is
     # memoized, so resolving on cost-only polls is cheap.)
-    has_tokens = cin is not None or cout is not None
     needs_model = has_tokens or cost is not None
     model_name = (
         (
@@ -2871,9 +2912,18 @@ def _persist_native_cumulative_usage(
         if needs_model
         else None
     )
+    raw_checkpoint = current.get("native_token_usage")
+    checkpoint: dict[str, Any] = raw_checkpoint if isinstance(raw_checkpoint, dict) else {}
+    pending = checkpoint.get("pending_by_model", {})
+    if has_tokens and isinstance(model_name, str) and model_name and any(token_delta.values()):
+        _add_model_usage_delta(pending.setdefault(model_name, {}), token_delta, None)
     if cost is not None:
         # Monotonic: a reported total below the persisted one is ignored.
         current["total_cost_usd"] = max(old_cost, float(cost))
+        if float(cost) >= old_cost:
+            # An authoritative cumulative cost already includes the pending usage.
+            checkpoint["pending_by_model"] = {}
+            checkpoint["priced"] = True
     elif has_tokens:
         if isinstance(model_name, str) and model_name:
             from omnigent.llms.context_window import (
@@ -2884,6 +2934,18 @@ def _persist_native_cumulative_usage(
 
             harness, provider_entry = _resolve_session_pricing_context(conv)
             provider_config = load_config() if provider_entry is None else None
+            prior_models = current.get("by_model")
+            prior_models = prior_models if isinstance(prior_models, dict) else {}
+            # Legacy/unpriced single-model usage can seed the first estimate.
+            # Never infer a billed token total from legacy attribution buckets.
+            seed_estimate = (
+                not checkpoint["priced"]
+                and (not pending or (len(pending) == 1 and model_name in pending))
+                and (
+                    (len(prior_models) == 1 and model_name in prior_models)
+                    or (not prior_models and "total_cost_usd" not in current)
+                )
+            )
             pricing = fetch_model_pricing_with_provider(
                 model_name,
                 provider_config=provider_config,
@@ -2891,30 +2953,27 @@ def _persist_native_cumulative_usage(
                 provider_entry=provider_entry,
             )
             if pricing is not None:
-                # SET (cumulative) — price the running token totals.
-                # ``current`` carries the cache-read split when the harness
-                # reports it (codex-native does), so compute_llm_cost prices
-                # cache reads at their own rate; it falls back to the input
-                # rate for cache tokens when the catalog omits a cache price
-                # (e.g. ``databricks-*`` entries today).
-                # Monotonic, like the explicit-cost branch: token totals are
-                # also client-SET, so a lowered token report can't drop the
-                # priced cost below the persisted figure.
-                current["total_cost_usd"] = max(old_cost, compute_llm_cost(current, pricing))
+                # Reconcile only this model; other models may use different providers.
+                delta_cost = max(0.0, compute_llm_cost(pending.get(model_name, {}), pricing))
+                if seed_estimate:
+                    delta_cost = max(delta_cost, compute_llm_cost(checkpoint, pricing) - old_cost)
+                current["total_cost_usd"] = old_cost + delta_cost
+                checkpoint["priced"] = True
+                pending.pop(model_name, None)
 
-    # ADD this report's growth (new - old) to the active model, not the whole
-    # cumulative total, so per-model buckets sum to the flat total across model
-    # switches. Clamp >= 0 so a lowered report never claws a bucket back (flat
-    # tokens are SET not clamped, so buckets can exceed them then — fail-safe).
+    # Attribute growth past the high-water marks so lowered counts and recovery
+    # never bill or attribute old tokens again. Displayed tokens retain SET semantics.
     if isinstance(model_name, str) and model_name:
         bucket = _model_usage_bucket(current, model_name)
-        for key in _MODEL_TOKEN_KEYS:
-            if key in current:
-                bucket[key] = int(bucket.get(key, 0)) + max(0, int(current[key]) - old_tokens[key])
-        if "total_cost_usd" in current:
-            bucket["total_cost_usd"] = float(bucket.get("total_cost_usd", 0.0)) + max(
-                0.0, float(current["total_cost_usd"]) - old_cost
-            )
+        _add_model_usage_delta(
+            bucket,
+            {key: token_delta.get(key, 0) for key in _MODEL_TOKEN_KEYS if key in current},
+            (
+                max(0.0, float(current["total_cost_usd"]) - old_cost)
+                if "total_cost_usd" in current
+                else None
+            ),
+        )
 
     # Enforcement value read by the cost gate; never lowered, so a forged report
     # can't reset it. While the reporter's own figure lags it (e.g. after a Claude
