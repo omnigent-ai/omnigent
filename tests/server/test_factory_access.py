@@ -1771,6 +1771,7 @@ async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
         ("bounded", None),
         ("project_nonowner", "project_not_owner"),
         ("session_nonowner", "session_not_owner"),
+        ("no_grant", "not_found"),
         ("family_nonowner", "session_not_owner"),
         ("agent", "not_found"),
         ("deleted", "host_deleted"),
@@ -1905,6 +1906,18 @@ async def test_missing_history_owner_repair(runtime_init, db_uri, tmp_path, case
             }
             if case == "extra_field":
                 repair["title"] = "Example"
+            if case == "no_grant":
+                for session_id in ("f" * 32, sibling.id, root):
+                    baseline = await client.patch(
+                        f"/v1/sessions/{session_id}", headers=AS_BOB, json={"archived": True}
+                    )
+                    response = await client.patch(
+                        f"/v1/sessions/{session_id}", headers=AS_BOB, json=repair
+                    )
+                    assert baseline.status_code == 404, baseline.text
+                    assert response.status_code == baseline.status_code, response.text
+                    assert response.json() == baseline.json()
+                return
             query_cases = {
                 "stopped",
                 "split_store",

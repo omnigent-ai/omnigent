@@ -5927,15 +5927,19 @@ def register_core_routes(
             or project_store is None
         ):
             return None
+        if user_id is None:
+            return None
+        level = await _get_permission_level(user_id, session_id, permission_store)
+        if level is None:
+            return None
         if await asyncio.to_thread(conversation_store.get_conversation, session_id) is not None:
             return None
 
         def refuse(code: str) -> NoReturn:
             raise OmnigentError(f"Session repair refused: {code}", code=ErrorCode.CONFLICT)
 
-        if user_id is None or is_agent_connection(request):
+        if is_agent_connection(request):
             refuse("person_required")
-        level = await _get_permission_level(user_id, session_id, permission_store)
         if not level_satisfies(level, LEVEL_OWNER):
             refuse("session_not_owner")
         members = await asyncio.to_thread(
