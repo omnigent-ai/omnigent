@@ -1,6 +1,7 @@
-// Guards project-file routing keys for downloads, images, navigation, and pin identity.
+// Guards project-file viewer state, downloads, routing keys, and pin identity.
 import { expect, it } from "vitest";
 import {
+  projectFileContentViewerUrl,
   projectFileLinkWithoutSliceKey,
   projectViewerLinkWithoutSliceKey,
   withProjectSliceKey,
@@ -55,4 +56,27 @@ it.each([
   } finally {
     base.remove();
   }
+});
+
+it("keeps query-based content downloads out of viewer navigation", () => {
+  for (const query of ["?download=1", "?download", "?comment=target&download=1"]) {
+    expect(projectFileContentViewerUrl(`${content}${query}`)).toBeNull();
+    expect(projectFileContentViewerUrl(`${window.location.origin}${content}${query}`)).toBeNull();
+  }
+});
+
+it("preserves content comment targets and supported viewer state", () => {
+  const viewer = projectFileContentViewerUrl(
+    `${content}?comment=target%20review&ticket=ticket&full=1&${SLICE_KEY_PARAM}=project&ignored=1#section`,
+    (path) => `/workspace/omnigent${path}`,
+  )!;
+  expect(viewer.pathname).toBe("/workspace/omnigent/projects/project");
+  expect(Object.fromEntries(viewer.searchParams)).toEqual({
+    projectId: "project",
+    artifact: "file",
+    comment: "target review",
+    ticket: "ticket",
+    full: "1",
+  });
+  expect(viewer.hash).toBe("");
 });
