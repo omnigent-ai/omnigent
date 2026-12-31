@@ -203,6 +203,7 @@ from omnigent.stores.conversation_store import (
     SessionActivity,
     SessionConnectivity,
     SessionListCursor,
+    SessionRepairMember,
     SessionTodosUpdate,
     SpawnTreeUsage,
     StartupAttemptSuperseded,
@@ -4529,6 +4530,121 @@ class SqlAlchemyConversationStore(ConversationStore):
         if family_id is None:
             return [source]
         return self.get_session_families([family_id])[family_id]
+
+    def _session_repair_members(
+        self,
+        session: Session,
+        session_id: str,
+        *,
+        lock: bool = False,
+        history_session: Session | None = None,
+    ) -> list[SessionRepairMember]:
+        source = session.get(SqlConversationMetadata, (current_workspace_id(), session_id))
+        if source is None:
+            return []
+        ids = (
+            self._family_member_ids(session, source.family_id)
+            if source.family_id
+            else [session_id]
+        )
+        query = (
+            select(
+                SqlConversationMetadata.id,
+                SqlConversationMetadata.project_id,
+                SqlConversationMetadata.family_id,
+                SqlConversationMetadata.runner_id,
+                SqlConversationMetadata.host_id,
+            )
+            .where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id.in_(ids),
+            )
+            .order_by(SqlConversationMetadata.id)
+        )
+        rows = session.execute(query.with_for_update() if lock else query).all()
+        history_context = (
+            nullcontext(history_session)
+            if history_session is not None
+            else self._profile_label_session(
+                session, read_only=True, operation="read_session_repair_archive_state"
+            )
+        )
+        with history_context as history:
+            archived_query = (
+                select(SqlConversation.id, SqlConversation.archived)
+                .where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id.in_(ids),
+                )
+                .order_by(SqlConversation.id)
+            )
+            archived = dict(
+                history.execute(archived_query.with_for_update() if lock else archived_query)
+                .tuples()
+                .all()
+            )
+        return [
+            SessionRepairMember(
+                id=row.id,
+                project_id=row.project_id,
+                family_id=row.family_id,
+                runner_id=row.runner_id,
+                host_id=row.host_id,
+                archived=archived.get(row.id),
+            )
+            for row in rows
+        ]
+
+    def get_session_repair_members(self, session_id: str) -> list[SessionRepairMember]:
+        session_id = self._conversation_storage_id(uuid_to_bytes(session_id).hex())
+        with self._session("read_session_repair_members") as session:
+            return self._session_repair_members(session, session_id)
+
+    def repair_missing_session(
+        self, session_id: str, expected: list[SessionRepairMember], labels: dict[str, str]
+    ) -> bool:
+        session_id = self._conversation_storage_id(uuid_to_bytes(session_id).hex())
+        source = next((member for member in expected if member.id == session_id), None)
+        if source is None or source.archived is not None or not source.project_id:
+            return False
+
+        def write(session: Session) -> bool:
+            self._lock_session_family(session, source.family_id or session_id)
+            # Archive state commits while metadata locks prevent rebinding, including split stores.
+            with self._profile_label_session(
+                session, operation="repair_missing_session"
+            ) as history:
+                current = self._session_repair_members(
+                    session, session_id, lock=True, history_session=history
+                )
+                if current != expected or any(
+                    member.project_id != source.project_id or member.archived is False
+                    for member in current
+                ):
+                    raise OmnigentError(
+                        "Session repair refused: session_changed", code=ErrorCode.CONFLICT
+                    )
+                ids = [member.id for member in current]
+                history.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id.in_(ids),
+                        SqlConversationLabel.key == RETIRED_PROJECT_LABEL_KEY,
+                    )
+                )
+                if labels:
+                    _upsert_labels(history, session_id, labels, now_epoch())
+                session.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id.in_(ids),
+                    )
+                    .values(project_id=None)
+                )
+            return True
+
+        return run_write_transaction(self._session_immediate, "repair_missing_session", write)
 
     def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
         families: dict[str, list[Conversation]] = {family_id: [] for family_id in family_ids}
