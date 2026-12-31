@@ -5800,3 +5800,265 @@ def test_a_failure_is_recorded_even_if_its_wait_cannot_be_worked_out(
     monkeypatch.setattr(sqlalchemy_store, "next_scheduled_time", out_of_time)
     assert _start(store, task.id, run=run).status == "failed"
     assert store.get(task.id).next_run_at == run.scheduled_at + 120
+
+
+@pytest.mark.parametrize(
+    ("attempt", "previous_limited", "max_retries"),
+    [
+        (0, False, 0),
+        *((depth, limited, 0) for depth in (1, 199, 200, 201, 450) for limited in (False, True)),
+        # An error, a NULL code, a gap and an ordinary last failure consume four retries.
+        (450, False, 3),
+        (450, False, 4),
+    ],
+)
+def test_rate_limited_tries_and_claim_pending_run_parity(
+    store: SqlAlchemyScheduledTaskStore, attempt: int, previous_limited: bool, max_retries: int
+) -> None:
+    from dataclasses import replace
+
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import encode_scheduled_task_run_status
+    from omnigent.server.feature_flags import Feature
+    from omnigent.server.scheduled.schedule import RATE_LIMITED_STARTUP_ERROR_CODE
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import _rate_limited_tries_before
+    from tests._helpers.import_host_harness import serving_features
+
+    task = store.update(_due_task(store).id, max_retries=max_retries)
+    other = _due_task(store, "other")
+    ws = task.workspace_id
+    now = task.next_run_at - 1
+    original = "manual:history"
+    keys = [original, *(f"retry:{i}:{original}" for i in range(1, attempt + 1))]
+    pending = store.request_manual_run(task, now=now, trigger_key=keys[-1], host_id=task.host_id)
+    assert pending is not None
+
+    def failure(task_id: str, key: str, code: str | None) -> dict[str, Any]:
+        return {
+            "workspace_id": current_workspace_id(),
+            "scheduled_task_id": task_id,
+            "id": _uid(f"{task_id}:{key}"),
+            "trigger_key": key,
+            "status": encode_scheduled_task_run_status("failed"),
+            "scheduled_at": now - 1,
+            "error_code": code,
+        }
+
+    limited = RATE_LIMITED_STARTUP_ERROR_CODE
+    # Mix failures and holes across chunks. For the retry-limit cases keep exactly
+    # three non-limited positions before the final failure.
+    history = []
+    for index, key in enumerate(keys[:-1]):
+        position = index if max_retries else index % 200
+        if index == attempt - 1:
+            code = limited if previous_limited else "launch_failed"
+        elif position == 3:
+            continue
+        else:
+            code = {1: "host_offline", 2: None}.get(position, limited)
+        history.append(failure(task.id, key, code))
+    expected_count = sum(row["error_code"] == limited for row in history)
+
+    history.append(failure(task.id, "manual:unrelated", limited))
+    if attempt:
+        # Either missing scope predicate would turn an ordinary retry into a deferred start.
+        history.append(failure(other.id, keys[-2], limited))
+        with workspace_scope(ws + 1):
+            history.append(failure(task.id, keys[-2], limited))
+    with store._engine.begin() as connection:
+        connection.execute(sa.insert(SqlScheduledTaskRun), history)
+
+    with Session(store._engine) as session, serving_features(set()) as active:
+        row = session.get(SqlScheduledTaskRun, (ws, pending.id))
+        assert row is not None
+        for current in (False, True):
+            active.clear()
+            with recorded_statements(engines=[store._engine]) as off_sql:
+                off = _rate_limited_tries_before(session, row, current=current)
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            with recorded_statements(engines=[store._engine]) as on_sql:
+                on = _rate_limited_tries_before(session, row, current=current)
+            assert off == on == (expected_count, previous_limited)
+            assert len(off_sql) == int(attempt > 0)
+            assert all(
+                sql.lstrip().startswith("SELECT") and "FORCE INDEX" not in sql for sql in off_sql
+            )
+            assert len(on_sql) == (attempt + 199) // 200
+
+    if previous_limited or attempt - expected_count <= max_retries:
+        expected = replace(
+            pending,
+            status="starting",
+            fired_at=now,
+            lease_expires_at=now + 120,
+            prompt_dispatch="not_started",
+        )
+        expected_claim = (task, expected)
+    else:
+        expected = replace(
+            pending, status="skipped", finished_at=now, error_code="retry_cancelled"
+        )
+        expected_claim = None
+
+    with serving_features(set()) as active:
+        off_claim = store.claim_pending_run(pending, now=now, lease_seconds=120)
+        off_row = store.get_run(pending.id)
+        # Replay the same pending row against the same history after the live flag flip.
+        with store._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlScheduledTaskRun)
+                .where(
+                    SqlScheduledTaskRun.workspace_id == ws, SqlScheduledTaskRun.id == pending.id
+                )
+                .values(
+                    status=encode_scheduled_task_run_status("scheduled"),
+                    fired_at=None,
+                    finished_at=None,
+                    lease_expires_at=None,
+                    prompt_dispatch=None,
+                    error_code=None,
+                )
+            )
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        on_claim = store.claim_pending_run(pending, now=now, lease_seconds=120)
+        assert off_claim == on_claim == expected_claim
+        assert off_row == store.get_run(pending.id) == expected
+
+
+@pytest.mark.parametrize("current", [False, True])
+def test_rate_limited_tries_mysql_hint_and_sqlite_plan(
+    store: SqlAlchemyScheduledTaskStore, current: bool
+) -> None:
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.server.feature_flags import Feature
+    from omnigent.server.scheduled.schedule import earlier_trigger_keys
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import _rate_limited_tries_before
+    from tests._helpers.import_host_harness import serving_features
+
+    key = "retry:450:schedule:1700000000"
+    row = SqlScheduledTaskRun(workspace_id=7, scheduled_task_id=_uid("task"), trigger_key=key)
+    earlier = earlier_trigger_keys(key)
+    with Session(store._engine) as session, serving_features(set()) as active:
+        mysql_sql = []
+        reads = []
+
+        @sa.event.listens_for(session, "do_orm_execute")
+        def compile_mysql(state):
+            mysql_sql.append(str(state.statement.compile(dialect=mysql.dialect())))
+
+        @sa.event.listens_for(session.connection(), "before_cursor_execute")
+        def capture(_conn, _cursor, statement, params, *_args):
+            reads.append((statement, params))
+
+        for bounded in (False, True):
+            if bounded:
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+            mysql_sql.clear()
+            reads.clear()
+            assert _rate_limited_tries_before(session, row, current=current) == (0, False)
+            assert len(mysql_sql) == len(reads) == (3 if bounded else 1)
+            for sql in mysql_sql:
+                if bounded:
+                    assert "FORCE INDEX (uq_scheduled_task_runs_occurrence)" in sql
+                else:
+                    assert "FORCE INDEX" not in sql
+                assert ("FOR UPDATE" in sql) == current
+            if store._engine.dialect.name != "sqlite":
+                continue
+            chunks = [earlier[:200], earlier[200:400], earlier[400:]] if bounded else [earlier]
+            with store._engine.connect() as connection:
+                for (sql, params), chunk in zip(reads, chunks, strict=True):
+                    assert "FORCE INDEX" not in sql
+                    assert list(params[2:-1]) == chunk
+                    if bounded:
+                        plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)
+                        _assert_seeks(
+                            str(plan.all()),
+                            "USING INDEX",
+                            "workspace_id=?",
+                            "scheduled_task_id=?",
+                            "trigger_key=?",
+                        )
+
+
+@pytest.mark.parametrize("current", [False, True])
+def test_rate_limited_tries_d1_raw_bind_budget(
+    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch, current: bool
+) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import encode_scheduled_task_run_status
+    from omnigent.server.feature_flags import Feature
+    from omnigent.server.scheduled.schedule import (
+        RATE_LIMITED_STARTUP_ERROR_CODE,
+        earlier_trigger_keys,
+    )
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import _rate_limited_tries_before
+    from tests._helpers.import_host_harness import serving_features
+
+    key = "retry:105:schedule:1700000000"
+    earlier = earlier_trigger_keys(key)
+    run = SqlScheduledTaskRun(workspace_id=7, scheduled_task_id=_uid("task"), trigger_key=key)
+    history = [
+        {
+            "workspace_id": run.workspace_id,
+            "scheduled_task_id": run.scheduled_task_id,
+            "id": _uid(earlier[index]),
+            "trigger_key": earlier[index],
+            "scheduled_at": 1700000000 + index,
+            "status": encode_scheduled_task_run_status("failed"),
+            "error_code": "host_offline" if index == 98 else RATE_LIMITED_STARTUP_ERROR_CODE,
+        }
+        for index in (0, 96, 97, 98, 104)
+    ]
+    # The unbounded reference query would exceed D1's limit. Run it on the native store.
+    with Session(store._engine) as session, serving_features(set()):
+        session.execute(sa.insert(SqlScheduledTaskRun), history)
+        off = _rate_limited_tries_before(session, run, current=current)
+
+    base = "http://d1.test/db"
+    monkeypatch.setenv("CF_D1_BASE_URL", base)
+    reads = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params", [])
+        assert len(params) <= 100
+        if sql.lstrip().upper().startswith("SELECT"):
+            reads.append(params)
+        cursor = backing.execute(sql, params)
+        results = {
+            "columns": [column[0] for column in cursor.description or ()],
+            "rows": cursor.fetchall(),
+        }
+        return httpx.Response(
+            200,
+            json={"success": True, "result": [{"success": True, "results": results, "meta": {}}]},
+        )
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{base}/raw").mock(side_effect=raw)
+        engine = create_engine("cloudflare_d1://acct:token@db")
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            SqlScheduledTaskRun.__table__.create(engine)
+            with Session(engine) as session, serving_features({Feature.BOUNDED_STORE_READS_P1}):
+                session.execute(sa.insert(SqlScheduledTaskRun), history)
+                on = _rate_limited_tries_before(session, run, current=current)
+        finally:
+            engine.dispose()
+
+    assert off == on == (4, True)
+    assert [len(params) for params in reads] == [100, 11]
+    assert [params[2:-1] for params in reads] == [earlier[:97], earlier[97:]]
