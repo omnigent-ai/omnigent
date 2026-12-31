@@ -2622,6 +2622,35 @@ async def test_seed_rebuilds_usage_and_model() -> None:
     assert "external_model_change" not in _types(server.posts)
 
 
+@pytest.mark.parametrize("rebuild", ["seed", "catch_up"])
+async def test_history_rebuild_counts_the_current_roots_compaction(rebuild: str) -> None:
+    """Rebuilding the current root from history bills its compaction like its own totals do."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    history = list(reversed(load_messages()["data"]))
+    opencode.messages = history
+    fwd = _forwarder(server, opencode, opencode_session_id=_FIX_SESSION)
+    if rebuild == "seed":
+        await fwd.seed_dedupe_from_history()
+    else:
+        await fwd.catch_up_from_history()
+
+    totals = _fixture("session.usage.updated", -1).data
+    usage = _datas(server.posts, "external_session_usage")[-1]
+    assert (
+        usage["cumulative_cost_usd"],
+        usage["cumulative_input_tokens"],
+        usage["cumulative_output_tokens"],
+        usage["cumulative_cache_read_input_tokens"],
+    ) == (
+        round(totals["cost"], 6),
+        totals["tokens"]["input"],
+        totals["tokens"]["output"],
+        totals["tokens"]["cache"]["read"],
+    )
+    last_step = [message for message in history if message["type"] == "assistant"][-1]["tokens"]
+    assert usage["context_tokens"] == last_step["input"] + last_step["cache"]["read"]
+
+
 async def test_seed_cursor_stops_at_first_unsettled_message() -> None:
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     opencode.messages = [

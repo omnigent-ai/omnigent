@@ -252,6 +252,8 @@ class _RootUsage:
 
     # assistantMessageID -> step usage.
     steps: dict[str, _AssistantUsage] = field(default_factory=dict)
+    # Compaction message id -> its billed usage; never the context ring's latest step.
+    compactions: dict[str, _AssistantUsage] = field(default_factory=dict)
     # Authoritative cumulative totals from ``session.usage.updated``.
     totals: _UsageTotals | None = None
 
@@ -306,7 +308,7 @@ def _usage_sums(usage: _RootUsage) -> _UsageSums:
         )
     cost = 0.0
     input_tokens = output_tokens = cache_read_tokens = 0
-    for entry in usage.steps.values():
+    for entry in [*usage.steps.values(), *usage.compactions.values()]:
         cost += entry["cost"]
         tokens = entry["tokens"]
         input_tokens += _int_or_zero(tokens.get("input"))
@@ -1374,6 +1376,18 @@ class OpenCodeNativeForwarder:
         if usage is not None:
             self._usage_by_root.setdefault(root_id, _RootUsage()).steps[message_id] = usage
 
+    def _record_history_usage(self, root_id: str, message: Mapping[str, Any]) -> None:
+        """Record a history record's usage; assistant plus compaction records sum to billing."""
+        message_id = _str_field(message, "id")
+        kind = message.get("type")
+        if message_id is None or kind not in ("assistant", "compaction"):
+            return
+        usage = _step_usage(message, _model_ref(message.get("model")))
+        if usage is None:
+            return
+        root = self._usage_by_root.setdefault(root_id, _RootUsage())
+        (root.steps if kind == "assistant" else root.compactions)[message_id] = usage
+
     async def _on_usage_updated(self, event: OpenCodeEvent) -> None:
         """Handle ``session.usage.updated`` — authoritative cumulative totals."""
         turn = await self._active_turn(event)
@@ -1413,7 +1427,8 @@ class OpenCodeNativeForwarder:
         the context ring. Deduped so repeated edges don't spam identical posts.
         """
         if not any(
-            usage.steps or usage.totals is not None for usage in self._usage_by_root.values()
+            usage.steps or usage.compactions or usage.totals is not None
+            for usage in self._usage_by_root.values()
         ):
             return
         current = self._usage_by_root.get(self._opencode_session_id)
@@ -2178,19 +2193,10 @@ class OpenCodeNativeForwarder:
                     "OpenCode forwarder could not read usage of session=%s", root_id, exc_info=True
                 )
                 continue
-            steps: dict[str, _AssistantUsage] = {}
+            self._usage_by_root.setdefault(root_id, _RootUsage())
             for message in messages:
-                # Assistant and compaction records together sum to the session's billed totals.
-                if not isinstance(message, Mapping) or message.get("type") not in (
-                    "assistant",
-                    "compaction",
-                ):
-                    continue
-                message_id = _str_field(message, "id")
-                step = _step_usage(message, _model_ref(message.get("model")))
-                if message_id is not None and step is not None:
-                    steps[message_id] = step
-            self._usage_by_root[root_id] = _RootUsage(steps=steps)
+                if isinstance(message, Mapping):
+                    self._record_history_usage(root_id, message)
 
     def _mark_history_message(self, message: Mapping[str, Any]) -> None:
         """Pre-mark one history message's dedupe keys and record its usage."""
@@ -2201,10 +2207,10 @@ class OpenCodeNativeForwarder:
         if kind == "user":
             self.state.mark(self._key("user", message_id))
             return
+        self._record_history_usage(self._opencode_session_id, message)
         if kind != "assistant":
             return
         model = _model_ref(message.get("model"))
-        self._record_step_usage(self._opencode_session_id, message_id, message, model)
         if model is not None:
             self._last_model = model
         content = message.get("content")
@@ -2285,11 +2291,9 @@ class OpenCodeNativeForwarder:
         if kind == "user":
             await self._post_user_payload(turn, message_id, message)
             return
+        self._record_history_usage(turn.session_id, message)
         if kind != "assistant":
             return
-        self._record_step_usage(
-            turn.session_id, message_id, message, _model_ref(message.get("model"))
-        )
         content = message.get("content")
         text_ordinal = 0
         for item in content if isinstance(content, list) else []:
