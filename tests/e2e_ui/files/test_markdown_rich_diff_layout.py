@@ -552,15 +552,13 @@ def _assert_place_kept_across_widths(page: Page, index: int) -> None:
     before = _hold_at_the_top(page, index)
     previous = _height_above(page, index)
     print("DIAG start", previous)
-    page.evaluate(_WATCH, [index, 10])
     for width in (_NARROWER, _WIDER):
         _set_review_width(page, width)
         offsets = _settled_offset(page, index)
         height = _height_above(page, index)
         print("DIAG", width, previous, height, "SAME" if abs(height - previous) <= 10 else "ok")
-        for row in page.evaluate("window.__seen.splice(0)"):
-            print("DIAG  ", *row)
         if abs(height - previous) <= 10:
+            page.evaluate(_WATCH, [index, 10])
             page.wait_for_timeout(3_000)
             print("DIAG first row", page.evaluate("window.__seen[0]"))
             print("DIAG later", _height_above(page, index), page.evaluate("window.__seen"))
