@@ -1634,6 +1634,24 @@ class PersistentTaskScheduler:
                 if self._stopped:
                     return
                 assert task.next_run_at is not None
+                if self._deferred_by_stagger(task, now=cutoff, stagger_seconds=stagger_seconds):
+                    continue
+                try:
+                    if await self._validate_schedule(task):
+                        host_id = occurrence_host_id(task, scheduled_trigger_key(task.next_run_at))
+                        candidates.append((task, host_id))
+                except Exception:
+                    _logger.exception(
+                        _CLAIM_FAILURE_MESSAGE, task.id, extra=_claim_failure_event(task)
+                    )
+            owned = await self._owned_host_keys(
+                [host_ownership_key(task.workspace_id, host_id) for task, host_id in candidates],
+                operation="claim",
+            )
+            for task, host_id in candidates:
+                if host_ownership_key(task.workspace_id, host_id) not in owned:
+                    continue
+                assert task.next_run_at is not None
                 observation_key = (task.workspace_id, task.id)
                 if self._last_observed_due.get(observation_key) != task.next_run_at:
                     self._last_observed_due[observation_key] = task.next_run_at
@@ -1655,20 +1673,6 @@ class PersistentTaskScheduler:
                             schedule_anchor=task.created_at,
                         ),
                     )
-                if self._deferred_by_stagger(task, now=cutoff, stagger_seconds=stagger_seconds):
-                    continue
-                try:
-                    if await self._validate_schedule(task):
-                        host_id = occurrence_host_id(task, scheduled_trigger_key(task.next_run_at))
-                        candidates.append((task, host_id))
-                except Exception:
-                    _logger.exception(
-                        _CLAIM_FAILURE_MESSAGE, task.id, extra=_claim_failure_event(task)
-                    )
-            owned = await self._owned_host_keys(
-                [host_ownership_key(task.workspace_id, host_id) for task, host_id in candidates],
-                operation="claim",
-            )
             for task, host_id in candidates:
                 if self._stopped or len(self._startups) >= self._max_startups:
                     return
