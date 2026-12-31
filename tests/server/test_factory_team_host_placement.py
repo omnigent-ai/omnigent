@@ -440,6 +440,7 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
             )
     tunnel = _real_registry(app, monkeypatch, host)
     calls = _team_hook(factory, FactoryTeam("team-a", PRINCIPAL, host) if team else None)
+    factory.slack_bot_in_channel = lambda _project, _channel: True
     if kind == "slack_link":
         saved = await _link(client, project)
         assert saved.status_code == 200, saved.text

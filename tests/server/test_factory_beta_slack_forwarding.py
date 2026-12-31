@@ -186,6 +186,7 @@ async def _ensure(env: Any) -> Any:
         WatcherTarget(env.project, env.binding, "slack_binding"),
         env.agent_id,
         placement=env.placement,
+        actor=env.factory.project(env.project).user_id,
     )
 
 
