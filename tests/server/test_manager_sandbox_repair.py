@@ -23,7 +23,7 @@ from omnigent.entities import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta import slack_link
-from omnigent.factory.slack_trigger import factory_target
+from omnigent.factory.managed_tasks import WatcherTarget, watcher_target
 from omnigent.server.startup_inputs import StartupInputContext, session_inputs
 from tests.server.scheduled.test_fire import FakeStartupInputs, _drain_managed_launches
 from tests.server.test_factory_beta_slack_link import (  # noqa: F401 - the make fixture
@@ -164,7 +164,8 @@ def _watchers(app: Any, project: str, binding_id: str, owner: str | None) -> lis
     return [
         task
         for task in app.state.scheduled_task_store.list(owner_user_id=owner)
-        if factory_target(task.prompt) == (project, binding_id) and task.state != "deleted"
+        if watcher_target(task.prompt) == WatcherTarget(project, binding_id, "slack_binding")
+        and task.state != "deleted"
     ]
 
 
@@ -215,9 +216,9 @@ async def _deliver(app: Any, task_id: str, fake: Any, monkeypatch: Any) -> tuple
     replacement = app.state.scheduled_task_store.get(task_id)
     conversations = app.state.factory.conversation_store
     [saved] = conversations.list_pending_inputs(replacement.session_id)
-    target = factory_target(replacement.prompt)
+    target = watcher_target(replacement.prompt)
     assert target is not None
-    project, binding_id = target
+    project, binding_id = target.project_id, target.connection_id
     assert _binding_payload(app, project, binding_id)["manager_initializing"] == task_id
 
     async def accept(
@@ -558,10 +559,40 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
             app, client, db_uri, watcher.session_id, f"Slack {CHANNEL} {_ts(4)}"
         )
         assert stale.status_code == 403, stale.text
-        assert "Slack forwarding is not available" in stale.text
+        assert "Connection forwarding is not available" in stale.text
         assert len(_lead_inputs(app, project)) == 2
     finally:
         await runner.aclose()
+
+
+# Guards that Repair stops the sandbox of the row it checked, even once that row is purged;
+# a reviewer misses it because the re-read just before retirement looks like the same row.
+@pytest.mark.asyncio
+async def test_repair_stops_the_checked_watchers_sandbox_after_its_row_is_purged(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The old watcher's row goes after Repair saves its record and before it is retired."""
+    fake = _fake_launcher()
+    app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
+    tasks, beta = app.state.scheduled_task_store, app.state.factory.beta
+    sandbox = _sandbox_id_under(app, watcher)
+    write = beta.update_claim_metadata
+    purged: list[Any] = []
+
+    def purge_after_the_record(*args: Any, **kwargs: Any) -> Any:
+        written = write(*args, **kwargs)
+        if "slack_recovery" in args[3]:
+            monkeypatch.setattr(beta, "update_claim_metadata", write)
+            tasks.delete(watcher.id)
+            purged.append(tasks.get(watcher.id))
+        return written
+
+    monkeypatch.setattr(beta, "update_claim_metadata", purge_after_the_record)
+    repaired = await _repair(client, project, binding)
+    assert repaired.status_code == 200, repaired.text
+    assert purged == [None]
+    assert sandbox is not None and sandbox in fake.terminated
 
 
 # Guards that every refusal comes before any write and leaves the old watcher polling; a
@@ -719,10 +750,8 @@ async def test_a_resume_after_a_repairs_final_sync_is_applied_on_release(
     synchronize = slack_manager.synchronize_manager_state
     resumed: list[bool] = []
 
-    def resume_after_held_sync(
-        factory: Any, project_id: str, binding_id: str, **kwargs: Any
-    ) -> Any:
-        result = synchronize(factory, project_id, binding_id, **kwargs)
+    def resume_after_held_sync(factory: Any, target: Any, **kwargs: Any) -> Any:
+        result = synchronize(factory, target, **kwargs)
         held = _binding_payload(app, project, binding["id"]).get("manager_operation")
         if held is not None and not kwargs.get("prepared") and not resumed:
             resumed.append(True)
