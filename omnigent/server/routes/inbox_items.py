@@ -18,7 +18,7 @@ from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from omnigent.db.db_models import INBOX_MAX_STORED_BYTES
 from omnigent.debug_logging import debug_event
@@ -65,6 +65,8 @@ _ITEM_ID = re.compile(r"[0-9a-f]{32}")
 _CURSOR = re.compile(r"([0-9]{1,19}):([0-9a-f]{32})")
 # Largest value a signed 64-bit (BIGINT) timestamp column holds.
 MAX_EPOCH = 2**63 - 1
+# How far ahead an agent can schedule an item, as for its reminders.
+MAX_SHOW_AT_DAYS = 90
 # Matches the ``topic`` column, measured after normalization.
 MAX_TOPIC_CHARS = 128
 # Names the stored-size limit, so an agent whose post is refused knows to shorten it.
@@ -148,6 +150,7 @@ class CreateInboxItemRequest(BaseModel):
     media: list[InboxMediaBlock] = Field(default_factory=list, max_length=MAX_MEDIA_BLOCKS)
     topic: str = Field(min_length=1, max_length=100)
     expires_at: int | None = Field(default=None, gt=0, le=MAX_EPOCH)
+    show_at: AwareDatetime | None = None
 
 
 class UpdateInboxItemRequest(BaseModel):
@@ -334,6 +337,12 @@ def create_inbox_items_router(
                 "once lowercased",
                 code=ErrorCode.INVALID_INPUT,
             )
+        show_at = None if body.show_at is None else int(body.show_at.timestamp())
+        if show_at is not None and not 0 < show_at - time.time() <= MAX_SHOW_AT_DAYS * 86_400:
+            raise OmnigentError(
+                f"show_at must be in the future, at most {MAX_SHOW_AT_DAYS} days ahead",
+                code=ErrorCode.INVALID_INPUT,
+            )
         match = await asyncio.to_thread(
             lambda: find_duplicate(store, owner, inputs, now=int(time.time()))
         )
@@ -358,6 +367,7 @@ def create_inbox_items_router(
             topic=inputs.topic,
             dedupe_key=dedupe_key(inputs),
             expires_at=body.expires_at,
+            show_at=show_at,
         )
         retire = match.expired.id if match.expired is not None else None
         try:

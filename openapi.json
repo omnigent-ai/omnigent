@@ -2789,6 +2789,18 @@
             "title": "Media",
             "type": "array"
           },
+          "show_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Show At"
+          },
           "title": {
             "maxLength": 200,
             "minLength": 1,

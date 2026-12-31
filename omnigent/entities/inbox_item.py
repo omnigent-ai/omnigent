@@ -40,8 +40,8 @@ class InboxItem:
         ``"incorrect"``, ``"not_now"``), which makes it ``"dismissed"``. ``"withdrawn"`` also
         dismisses the item, but comes from its posting session, not the owner.
     :param feedback_text: The user's comment, or ``None``.
-    :param created_at: Unix epoch seconds when the item was posted, or when a snooze
-        brings it back.
+    :param created_at: Unix epoch seconds when the item was posted, or, if later, when a
+        snooze or the post's ``show_at`` makes it appear.
     :param resolved_at: When last resolved or withdrawn, in Unix epoch seconds, or ``None``.
     :param expires_at: Unix epoch seconds after which a new post with the
         same key creates a fresh item, or ``None`` for never.
