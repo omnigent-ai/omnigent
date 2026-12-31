@@ -344,6 +344,27 @@ describe("last-run failure warning", () => {
   });
 });
 
+describe("host offline label", () => {
+  it.each(["host_offline", "no_online_host"])(
+    "labels a run skipped with %s, without a failure warning",
+    (lastRunErrorCode) => {
+      renderRow(task({ lastRunStatus: "skipped", lastRunErrorCode }));
+      expect(screen.getByTestId("task-host-offline-label")).toHaveTextContent("Host offline");
+      expect(screen.queryByRole("img", { name: "Last run failed" })).toBeNull();
+    },
+  );
+
+  it.each([
+    ["failed", "host_offline"],
+    ["skipped", "task_paused"],
+    ["skipped", null],
+    ["succeeded", null],
+  ] as const)("is not shown for a %s run with code %s", (lastRunStatus, lastRunErrorCode) => {
+    renderRow(task({ lastRunStatus, lastRunErrorCode }));
+    expect(screen.queryByTestId("task-host-offline-label")).toBeNull();
+  });
+});
+
 it.each(["continue", "new"] as const)(
   "uses trigger controls only for continued templates: %s",
   async (sessionMode) => {

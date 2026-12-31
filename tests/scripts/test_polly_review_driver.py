@@ -15,6 +15,7 @@ import pytest
 import yaml
 
 from dev import polly_review
+from omnigent.inner._proc import process_alive
 from omnigent.inner.credential_proxy import CredentialRewriteRule
 from omnigent.inner.egress.certs import HostCertCache
 from omnigent.inner.egress.controller import apply_egress_env, start_egress_proxy
@@ -306,10 +307,7 @@ print('contained')
                 stopped.kill()
                 stopped.wait(timeout=5)
                 poll_until(
-                    lambda: all(
-                        not child.is_running() or child.status() == psutil.STATUS_ZOMBIE
-                        for child in descendants
-                    ),
+                    lambda: not any(process_alive(child.pid) for child in descendants),
                     timeout_s=5,
                     interval_s=0.05,
                 )
