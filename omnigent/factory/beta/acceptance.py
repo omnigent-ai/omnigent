@@ -22,7 +22,11 @@ if TYPE_CHECKING:
 
 CONNECTION_BACKLOG_LIMIT = 1_000
 PROJECT_BACKLOG_LIMIT = 5_000
+#: The most occurrences one accepted page may hold; a watcher splits larger pages.
+PAGE_OCCURRENCE_LIMIT = 500
 OVERLAP_SECONDS = 300
+#: Days a delivered or invalidated receipt stays as dedupe history.
+DELIVERY_RETENTION_DAYS = 7
 DeliveryState = Literal["pending", "held", "invalidated", "delivered"]
 DeliveryTarget = Literal["held", "invalidated", "delivered"]
 OPEN_DELIVERY_STATES = frozenset({"pending", "held"})
@@ -67,6 +71,20 @@ class DeliveryReason(str, Enum):
     ACCESS_UNAVAILABLE = "access_unavailable"
     SOURCE_ITEM_UNAVAILABLE = "source_item_unavailable"
     CONNECTION_CHANGED = "connection_changed"
+
+
+def authority_lost(rule: ConnectionRule, record: PendingDelivery) -> DeliveryReason | None:
+    """Why *rule* no longer authorizes *record*, or ``None``."""
+    if rule_authority_digest(rule) != record.authority_digest:
+        return DeliveryReason.CONNECTION_CHANGED
+    # The digest covers neither the rule's id nor the provider and instance of the event.
+    if (rule.id, rule.provider, rule.provider_instance) != (
+        record.connection_id,
+        record.provider,
+        record.provider_instance,
+    ):
+        return DeliveryReason.ACCESS_UNAVAILABLE
+    return None
 
 
 @dataclass(frozen=True, repr=False)

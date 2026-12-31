@@ -26,9 +26,10 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -723,7 +724,7 @@ async def _watch_loop(
         _app.unregister_timer(conversation_id, watch_id)
 
 
-def _active_watch_count(conversation_id: str) -> int:
+def active_watch_count(conversation_id: str) -> int:
     """Count all live watchers and in-flight reservations for ``conversation_id``.
 
     Includes completed step tasks (e.g. a finished ``/v1/info`` probe whose
@@ -736,6 +737,75 @@ def _active_watch_count(conversation_id: str) -> int:
     if not timers:
         return 0
     return sum(1 for key in timers if key.startswith(_WATCH_ID_PREFIX))
+
+
+@dataclass
+class _WatchAdmission:
+    """One ``sys_watch_set`` call's place, until its watch registers or the call ends."""
+
+    operation_id: str | None
+    watch_id: str | None = None
+
+
+# Watch calls still waiting on the server's review, per session, in arrival order.
+_pending_watch_admissions: dict[str, list[_WatchAdmission]] = {}
+_pending_watch_admissions_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def watch_admission(
+    conversation_id: str, operation_id: str | None = None
+) -> Iterator[Callable[[], int]]:
+    """Hold a place for one ``sys_watch_set`` call while the server reviews it.
+
+    Calls sent together would otherwise all report the same running count and all
+    skip the review below the cap, so each one also counts the calls ahead of it.
+    A call whose watch has registered counts as running instead, not twice, and
+    never counts its own watch, so resending it after a reconnect gets the same review.
+
+    :param conversation_id: The session setting the watch.
+    :param operation_id: The call's MCP operation id, which its registration names.
+    :returns: A function giving the session's running watches plus the calls ahead.
+    """
+    place = _WatchAdmission(operation_id)
+    with _pending_watch_admissions_lock:
+        _pending_watch_admissions.setdefault(conversation_id, []).append(place)
+
+    def watches_before() -> int:
+        from omnigent.runner import app as _app
+
+        with _pending_watch_admissions_lock:
+            pending = _pending_watch_admissions[conversation_id]
+            ahead = sum(call.watch_id is None for call in pending[: pending.index(place)])
+            own_watch_running = place.watch_id is not None and place.watch_id in (
+                _app._session_timers.get(conversation_id) or {}
+            )
+            return active_watch_count(conversation_id) - own_watch_running + ahead
+
+    try:
+        yield watches_before
+    finally:
+        with _pending_watch_admissions_lock:
+            pending = _pending_watch_admissions[conversation_id]
+            pending.remove(place)
+            if not pending:
+                del _pending_watch_admissions[conversation_id]
+
+
+def _register_admitted_watch(conversation_id: str, watch_id: str, task: asyncio.Task[Any]) -> None:
+    """Register *task* and hand its call's place over to it in one step."""
+    from omnigent.runner import app as _app
+    from omnigent.runner.mcp_execution_registry import executing_operation_id
+
+    operation_id = executing_operation_id(conversation_id)
+    with _pending_watch_admissions_lock:
+        _app.register_timer(conversation_id, watch_id, task)
+        if operation_id is None:
+            return
+        for call in _pending_watch_admissions.get(conversation_id, ()):
+            if call.operation_id == operation_id and call.watch_id is None:
+                call.watch_id = watch_id
+                return
 
 
 def _reservation_owned(conversation_id: str, watch_id: str, expected: asyncio.Task[Any]) -> bool:
@@ -825,8 +895,6 @@ async def execute_watch_set(
     engine has approved this exact call. Reserves watcher capacity and
     session-teardown ownership before any automatic baseline await.
     """
-    from omnigent.runner import app as _app
-
     validated = validate_watch_set_args(args)
     if isinstance(validated, str):
         return json.dumps({"error": validated})
@@ -865,7 +933,7 @@ async def execute_watch_set(
             }
         )
 
-    if _active_watch_count(conversation_id) >= MAX_WATCHERS_PER_SESSION:
+    if active_watch_count(conversation_id) >= MAX_WATCHERS_PER_SESSION:
         return json.dumps(
             {
                 "error": (
@@ -901,7 +969,7 @@ async def execute_watch_set(
                 _run_baseline(),
                 name=f"watch-baseline-{watch_id}",
             )
-            _app.register_timer(conversation_id, watch_id, baseline_task)
+            _register_admitted_watch(conversation_id, watch_id, baseline_task)
             _, base_err = await _await_owned_step(
                 conversation_id,
                 watch_id,
@@ -943,7 +1011,7 @@ async def execute_watch_set(
         ),
         name=f"watch-{watch_id}",
     )
-    _app.register_timer(conversation_id, watch_id, task)
+    _register_admitted_watch(conversation_id, watch_id, task)
 
     return json.dumps(
         {
