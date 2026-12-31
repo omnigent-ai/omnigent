@@ -51,15 +51,19 @@ async def client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[httpx.AsyncClient]:
     # param: (database scheduler, session_triggers feature)
-    persistent, triggers = getattr(request, "param", (True, True))
+    persistent, triggers, *webhooks = getattr(request, "param", (True, True))
     resolve = routes_tests.resolve_feature_flags
 
     def with_triggers(env: dict[str, str]) -> object:
         suffix = ",session_triggers" if triggers else ""
+        if webhooks:
+            suffix += ",webhook_triggers"
         return resolve({"OMNIGENT_FEATURES": env["OMNIGENT_FEATURES"] + suffix})
 
     monkeypatch.setattr(routes_tests, "resolve_feature_flags", with_triggers)
     app: FastAPI = _build_app(db_uri, tmp_path, persistent=persistent)
+    if len(webhooks) > 1:
+        app.state.automation_webhook_sender = webhooks[1]
     _make_user(db_uri)
     _register_host(app, _HOST, "alice@example.com")
     async with _serve(app, mock_llm, tmp_path) as client:
@@ -476,3 +480,106 @@ async def test_a_subscription_update_with_too_many_inputs_is_refused_before_merg
     assert response.status_code in (400, 422), response.text
     fetched = await client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
     assert fetched.json()["trigger_config"].get("muted_session_ids") in (None, [])
+
+
+async def test_webhook_requires_opt_in(client: httpx.AsyncClient, db_uri: str) -> None:
+    body = _trigger_body(
+        trigger_config={"provider": "webhook"},
+        session_mode="continue",
+        session_id=routes_tests._owned_session(db_uri),
+    )
+    result = await client.post("/v1/scheduled-tasks", json=body, headers=_headers())
+    assert result.status_code == 404
+
+
+@pytest.mark.parametrize("client", [(True, False, True)], indirect=True)
+async def test_webhook_requires_an_owned_session_and_a_bound_sender(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    url = "/v1/scheduled-tasks"
+    config = {"provider": "webhook"}
+    headers = _headers()
+    session = routes_tests._owned_session(db_uri)
+    body = _trigger_body(trigger_config=config, session_mode="continue", session_id=session)
+    for invalid in (
+        {"session_id": None},
+        {"session_id": None, "session_mode": "new"},
+        {"trigger_config": {**config, "sender": "other@example.com"}},
+        {"session_id": routes_tests._owned_session(db_uri, archived=True)},
+        {
+            "session_id": routes_tests._owned_session(
+                db_uri, labels={"omnigent.claude_native.permission_mode": "bypassPermissions"}
+            )
+        },
+    ):
+        rejected = await client.post(url, headers=headers, json={**body, **invalid})
+        assert rejected.status_code == 400, rejected.text
+    created = await client.post(url, headers=headers, json=body)
+    assert created.status_code == 200, created.text
+    task = created.json()
+    assert task["trigger_config"] == config
+    assert task["webhook_id"] != task["id"]
+    hook = f"/v1/webhooks/{task['webhook_id']}"
+    edit = f"{url}/{task['id']}"
+    assert (await client.get(edit, headers=headers)).json()["webhook_id"] == task["webhook_id"]
+    listing = (await client.get(url, headers=headers)).json()["scheduled_tasks"]
+    assert [entry["webhook_id"] for entry in listing] == [task["webhook_id"]]
+    for change in ({"session_id": None}, {"session_mode": "new"}, {"trigger_config": None}):
+        assert (await client.patch(edit, headers=headers, json=change)).status_code == 400
+    assert (await client.post(edit + "/run", headers=headers)).status_code == 400
+    assert (await client.post(hook, json={})).status_code == 401
+    _make_user(db_uri, "other@example.com")
+    denied = await client.post(hook, headers=_headers("other@example.com"), json={})
+    assert denied.status_code == 403
+    assert (await client.post(hook, headers=headers, json=[])).status_code == 400
+    oversized = await client.post(hook, headers=headers, json={"detail": "x" * 4096})
+    assert oversized.status_code == 413
+    keyed = {**headers, "Idempotency-Key": "delivery-1"}
+    payload = {"link": "https://example.com/evidence", "state": "failed"}
+    first = await client.post(hook, headers=keyed, json=payload)
+    assert first.status_code == 202, first.text
+    duplicate = await client.post(hook, headers=keyed, json=dict(reversed(payload.items())))
+    assert duplicate.status_code == 200
+    assert (await client.post(hook, headers=keyed, json={})).status_code == 409
+    for _ in range(2):
+        assert (await client.post(hook, headers=headers, json={})).status_code == 202
+    runs = SqlAlchemyScheduledTaskStore(db_uri).list_runs(task["id"])[0]
+    assert len(runs) == 3
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.update_conversation(session, archived=True)
+    assert (await client.post(hook, headers=keyed, json=payload)).status_code == 200
+    assert (await client.post(hook, headers=headers, json={})).status_code == 410
+    conversations.update_conversation(session, archived=False)
+    paused = await client.patch(edit, headers=headers, json={"state": "paused"})
+    assert paused.status_code == 200, paused.text
+    assert (await client.post(hook, headers=headers, json={})).status_code == 404
+    resumed = await client.patch(edit, headers=headers, json={"state": "active"})
+    assert resumed.json()["webhook_id"] != task["webhook_id"]
+    assert (await client.post(hook, headers=headers, json={})).status_code == 404
+
+
+async def _service_sender(request: object, owner: str) -> str:
+    assert owner == "alice@example.com"
+    return "sender@example.com"
+
+
+@pytest.mark.parametrize("client", [(True, False, True, _service_sender)], indirect=True)
+async def test_webhook_with_an_explicit_sender(client: httpx.AsyncClient, db_uri: str) -> None:
+    _make_user(db_uri, "sender@example.com")
+    session = routes_tests._owned_session(db_uri)
+    body = _trigger_body(
+        trigger_config={"provider": "webhook"}, session_mode="continue", session_id=session
+    )
+    created = await client.post("/v1/scheduled-tasks", headers=_headers(), json=body)
+    assert created.status_code == 200, created.text
+    hook = f"/v1/webhooks/{created.json()['webhook_id']}"
+    assert (await client.post(hook, json={}, headers=_headers())).status_code == 403
+    service = _headers("sender@example.com")
+    accepted = await client.post(hook, headers=service, json={"session_id": "another"})
+    assert accepted.status_code == 202, accepted.text
+    delivery = await client.post(
+        hook,
+        headers={**service, "Content-Type": "application/json"},
+        content='{"state":1,"state":2}',
+    )
+    assert delivery.status_code == 400

@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Collection, Iterator, Sequence
+from dataclasses import replace
 from functools import partial
 from itertools import batched
 from typing import Any, TypeVar, cast
@@ -85,6 +86,7 @@ from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import AGENT_REPORTED_ERROR_CODES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.scheduled import webhooks
 from omnigent.server.scheduled.rrule import RRuleSearchError
 from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_ERROR_CODE,
@@ -558,6 +560,8 @@ def _prune_event_runs(
     workspace_id: int,
     task_id: str,
     after: tuple[int, str] | None,
+    *,
+    before: int | None = None,
 ) -> tuple[int, str] | None:
     """Delete finished event runs older than the task's newest :data:`EVENT_RUN_HISTORY_KEEP`.
 
@@ -593,6 +597,8 @@ def _prune_event_runs(
     page = select(*order, SqlScheduledTaskRun.status, SqlScheduledTaskRun.trigger_key).where(
         *task_runs, keyset_after(dialect, order, tuple(cutoff), inclusive=True, descending=True)
     )
+    if before is not None:
+        page = page.where(SqlScheduledTaskRun.scheduled_at < before)
     if after is not None:
         page = page.where(keyset_after(dialect, order, after))
     rows = session.execute(page.order_by(*order).limit(_EVENT_RUN_PRUNE_LIMIT)).all()
@@ -1300,6 +1306,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
         # The stored prompt carries an event trigger as its first line.
         prompt=split_event_trigger(row.prompt)[1],
         trigger_config=split_event_trigger(row.prompt)[0],
+        webhook_id=vars(row).get("webhook_id"),
         user_id=row.user_id,
         account_generation=row.account_generation,
         agent_id=row.agent_id,
@@ -1534,6 +1541,10 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 created_at=created_at,
                 updated_at=None,
             )
+            if webhooks.is_webhook(trigger_config):
+                if session_mode != "continue" or not session_id:
+                    raise ValueError("A webhook needs an existing session")
+                row.webhook_id = uuid.uuid4().hex
             if kind == "timer":
                 # The timer route picked the first run from its own clock; deriving it
                 # again here could skip a firing that came due during the write.
@@ -1836,6 +1847,20 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 row.name = name
                 changed = True
             stored_trigger, stored_prompt = split_event_trigger(row.prompt)
+            if webhooks.is_webhook(stored_trigger):
+                if (
+                    (session_id is not _UNSET and session_id != row.session_id)
+                    or session_mode not in (None, "continue")
+                    or (agent_id is not None and agent_id != row.agent_id)
+                    or (trigger_config is not _UNSET and trigger_config != stored_trigger)
+                ):
+                    raise ValueError("A webhook cannot change its target")
+                if state == "paused":
+                    row.webhook_id = None
+                elif state == "active" and row.state != encode_scheduled_task_state("active"):
+                    row.webhook_id = uuid.uuid4().hex
+            elif trigger_config is not _UNSET and webhooks.is_webhook(trigger_config):
+                raise ValueError("Create a new automation for a webhook")
             joined = _joined_prompt(
                 stored_trigger if trigger_config is _UNSET else trigger_config,
                 stored_prompt if prompt is None else prompt,
@@ -3479,6 +3504,77 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         ]
         return tasks, rows[-1].id if len(rows) == limit else None
 
+    def _prune_history(
+        self, session: Session, workspace_id: int, task_id: str, *, before: int | None = None
+    ) -> None:
+        key = (workspace_id, task_id)
+        with self._prune_lock:
+            after = self._prune_cursors.get(key)
+        resume = _prune_event_runs(
+            session, self._engine.dialect.name, workspace_id, task_id, after, before=before
+        )
+        with self._prune_lock:
+            if resume is None:
+                self._prune_cursors.pop(key, None)
+            else:
+                self._prune_cursors[key] = resume
+
+    def get_webhook_ids(self, task_ids: builtins.list[str], owner: str) -> dict[str, str]:
+        result: dict[str, str] = {}
+        with self._session("get_webhook_ids") as session:
+            for chunk in batched(task_ids, 400):
+                rows = session.execute(
+                    select(SqlScheduledTask.id, SqlScheduledTask.webhook_id).where(
+                        SqlScheduledTask.workspace_id == current_workspace_id(),
+                        SqlScheduledTask.user_id == owner,
+                        SqlScheduledTask.id.in_(chunk),
+                        SqlScheduledTask.state == encode_scheduled_task_state("active"),
+                    )
+                )
+                result.update({key: value for key, value in rows if value})
+        return result
+
+    def get_webhook_task(self, webhook_id: str) -> ScheduledTask | None:
+        with self._session("get_webhook_task") as session:
+            row = session.scalar(
+                select(SqlScheduledTask).where(
+                    SqlScheduledTask.workspace_id == current_workspace_id(),
+                    SqlScheduledTask.webhook_id == webhook_id,
+                    SqlScheduledTask.state == encode_scheduled_task_state("active"),
+                )
+            )
+            if row is None:
+                return None
+            return replace(_to_entity(row), webhook_id=webhook_id)
+
+    def webhook_events(
+        self, task: ScheduledTask, webhook_id: str, keys: builtins.list[str]
+    ) -> builtins.list[dict[str, Any]]:
+        if task.workspace_id != current_workspace_id() or not 1 <= len(keys) <= 50:
+            return []
+        with self._session("load_webhook_events") as session:
+            active = session.scalar(
+                select(SqlScheduledTask.id).where(
+                    SqlScheduledTask.workspace_id == task.workspace_id,
+                    SqlScheduledTask.id == task.id,
+                    SqlScheduledTask.webhook_id == webhook_id,
+                    SqlScheduledTask.state == encode_scheduled_task_state("active"),
+                    SqlScheduledTask.session_id == task.session_id,
+                    SqlScheduledTask.agent_id == task.agent_id,
+                )
+            )
+            if active is None:
+                return []
+            rows = session.execute(
+                select(SqlScheduledTaskRun.trigger_key, SqlScheduledTaskRun.event_payload).where(
+                    SqlScheduledTaskRun.workspace_id == task.workspace_id,
+                    SqlScheduledTaskRun.scheduled_task_id == task.id,
+                    SqlScheduledTaskRun.trigger_key.in_(keys),
+                )
+            )
+            payloads = {key: payload for key, payload in rows if isinstance(payload, dict)}
+            return [payloads[key] for key in keys] if all(k in payloads for k in keys) else []
+
     def record_event_run(
         self,
         task: ScheduledTask,
@@ -3487,6 +3583,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         trigger_key: str,
         host_id: str | None,
         max_runs_per_minute: int,
+        event_payload: dict[str, Any] | None = None,
     ) -> EventRunOutcome:
         """Record a pending run for one event under the task lock, like a Run now request.
 
@@ -3515,7 +3612,37 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 SqlScheduledTaskRun.workspace_id == workspace_id,
                 SqlScheduledTaskRun.scheduled_task_id == task.id,
             )
-            if session.scalar(
+            if event_payload is not None:
+                target = webhooks.target(trigger_key)
+                if (
+                    not webhooks.is_webhook(stored_trigger)
+                    or not task.webhook_id
+                    or not task.session_id
+                    or target is None
+                    or target[0] != task.webhook_id
+                    or row.user_id != task.user_id
+                    or row.agent_id != task.agent_id
+                    or not session.scalar(
+                        select(SqlScheduledTask.id).where(
+                            SqlScheduledTask.workspace_id == workspace_id,
+                            SqlScheduledTask.id == task.id,
+                            SqlScheduledTask.webhook_id == task.webhook_id,
+                        )
+                    )
+                ):
+                    return "stale"
+                prior = session.scalar(
+                    select(SqlScheduledTaskRun.event_payload).where(
+                        *task_runs, SqlScheduledTaskRun.trigger_key == trigger_key
+                    )
+                )
+                if prior is not None:
+                    if webhooks.canonical(prior) != webhooks.canonical(event_payload):
+                        return "conflict"
+                    return "duplicate"
+            elif webhooks.is_webhook(stored_trigger):
+                return "inactive"
+            elif session.scalar(
                 select(SqlScheduledTaskRun.id).where(
                     *task_runs, SqlScheduledTaskRun.trigger_key == trigger_key
                 )
@@ -3534,6 +3661,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             ).all()
             event_runs = sum(1 for key in recent_keys if key and key.startswith("event:"))
             if event_runs >= max_runs_per_minute or len(recent_keys) >= 2 * max_runs_per_minute:
+                if event_payload is not None:
+                    return "rate_limited"
                 # One visible skip per minute, keyed so further drops add no rows.
                 limit_key = f"rate_limited:{now // _EVENT_RATE_WINDOW_SECONDS}"
                 if (
@@ -3561,17 +3690,20 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                         )
                     )
                 return "rate_limited"
-            session.add(
-                SqlScheduledTaskRun(
-                    workspace_id=workspace_id,
-                    id=uuid.uuid4().hex,
-                    scheduled_task_id=task.id,
-                    status=encode_scheduled_task_run_status("scheduled"),
-                    scheduled_at=now,
-                    trigger_key=trigger_key,
-                    host_id=host_id,
-                )
+            run = SqlScheduledTaskRun(
+                workspace_id=workspace_id,
+                id=uuid.uuid4().hex,
+                scheduled_task_id=task.id,
+                status=encode_scheduled_task_run_status("scheduled"),
+                scheduled_at=now,
+                trigger_key=trigger_key,
+                host_id=host_id,
             )
+            if event_payload is not None:
+                run.event_payload = event_payload
+            session.add(run)
+            if event_payload is not None:
+                self._prune_history(session, workspace_id, task.id, before=now - 86_400)
             return "recorded"
 
         return run_write_transaction(self._session_immediate, "record_event_run", write)
@@ -3603,6 +3735,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 or stored_trigger is None
                 or task.trigger_config is None
             ):
+                return dict.fromkeys(keys, "inactive")
+            if webhooks.is_webhook(stored_trigger):
                 return dict.fromkeys(keys, "inactive")
             if stored_trigger != task.trigger_config or row.session_id != task.session_id:
                 return dict.fromkeys(keys, "stale")
@@ -3667,15 +3801,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     )
                 for key in accepted:
                     outcomes[key] = "recorded"
-                key = (workspace_id, task.id)
-                with self._prune_lock:
-                    after = self._prune_cursors.get(key)
-                resume = _prune_event_runs(session, dialect, workspace_id, task.id, after)
-                with self._prune_lock:
-                    if resume is None:
-                        self._prune_cursors.pop(key, None)
-                    else:
-                        self._prune_cursors[key] = resume
+                self._prune_history(session, workspace_id, task.id)
             return outcomes
 
         return run_write_transaction(self._session_immediate, "record_event_runs", write)

@@ -148,7 +148,7 @@ from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _session_status_from_cache,
 )
-from omnigent.server.scheduled import session_triggers
+from omnigent.server.scheduled import session_triggers, webhooks
 from omnigent.server.scheduled.dispatch_scheduler import (
     TRIGGER_POLL_SECONDS,
     FireIdentity,
@@ -2105,7 +2105,7 @@ def session_approval_skipping_mode(
 
 def _asks_for_approval(task: ScheduledTask) -> bool:
     """Whether *task* selects a permission mode that keeps approval."""
-    return (
+    return webhooks.is_webhook(task.trigger_config) or (
         task.permission_mode is not None
         and task.permission_mode not in APPROVAL_SKIPPING_PERMISSION_MODES
     )
@@ -2250,6 +2250,11 @@ def check_continued_session(
         else:
             session_mode = session_approval_skipping_mode(conv, agents_by_id=agents_by_id)
     if session_mode is not None:
+        if webhooks.is_webhook(task.trigger_config):
+            return (
+                "webhooks require a session that asks for approval",
+                UNATTENDED_PERMISSION_ERROR_CODE,
+            )
         return (
             f"the session is in permission mode {session_mode!r}, which skips approval, but the "
             f"automation selects {task.permission_mode!r}, which asks for it; switch the session "
@@ -5563,7 +5568,40 @@ class ClaimedRunExecutor:
                     error_code="owner_identity_unavailable",
                 )
                 return
-            if is_event_trigger_key(lease.run.trigger_key):
+            authorized = manual_session_id(lease.run.trigger_key)
+            binding = webhooks.target(lease.run.trigger_key)
+            if binding is not None or webhooks.is_webhook(task.trigger_config):
+                runs = sorted([lease.run, *lease.followers], key=lambda r: (r.scheduled_at, r.id))
+                if (
+                    binding is None
+                    or not webhooks.is_webhook(task.trigger_config)
+                    or not task.continues_session
+                    or task.session_id != binding[1]
+                    or any(webhooks.target(run.trigger_key) != binding for run in runs)
+                    or not await asyncio.to_thread(webhooks.enabled, self._deps.app_state)
+                ):
+                    await recorder.finish(
+                        "failed",
+                        error="Webhook disabled or target changed",
+                        error_code="webhook_unavailable",
+                    )
+                    return
+                events = await asyncio.to_thread(
+                    self._deps.scheduled_task_store.webhook_events,
+                    task,
+                    binding[0],
+                    [original_trigger_key(run.trigger_key or "") for run in runs],
+                )
+                if len(events) != len(runs):
+                    await recorder.finish(
+                        "failed",
+                        error="Webhook or event no longer available",
+                        error_code="webhook_revoked",
+                    )
+                    return
+                authorized = binding[1]
+                task = replace(task, prompt=webhooks.render_prompt(task.prompt, events))
+            elif is_event_trigger_key(lease.run.trigger_key):
                 if not session_triggers.enabled():
                     await recorder.finish(
                         "skipped",
@@ -5617,7 +5655,7 @@ class ClaimedRunExecutor:
                 task,
                 self._fire_dispatch,
                 recorder,
-                authorized_session_id=manual_session_id(lease.run.trigger_key),
+                authorized_session_id=authorized,
             )
 
     async def _fail_revoked_fire(self, task: ScheduledTask, recorder: _FireRecorder) -> None:

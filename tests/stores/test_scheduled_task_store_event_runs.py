@@ -769,3 +769,54 @@ def test_events_that_each_get_a_fresh_sandbox_are_claimed_alone(
         if sql.lstrip().upper().startswith("SELECT") and re.search(r"FROM scheduled_tasks\b", sql)
     ]
     assert len(task_reads) == 1, task_reads
+
+
+def test_webhook_keys_survive_history_cleanup_and_throttling(
+    store: SqlAlchemyScheduledTaskStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.scheduled.webhooks import key_for_delivery
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "EVENT_RUN_HISTORY_KEEP", 1)
+    session = _uid("original")
+    task = store.create(
+        _uid("webhook"),
+        "watch",
+        "check",
+        EVENT_TRIGGER_RULE,
+        "alice@example.com",
+        _uid("agent"),
+        "UTC",
+        session_mode="continue",
+        session_id=session,
+        trigger_config={"provider": "webhook"},
+    )
+    hook = task.webhook_id
+    assert hook is not None
+
+    def record(at: int, key: str, state: str = "failed") -> str:
+        return store.record_event_run(
+            task,
+            now=at,
+            trigger_key=key_for_delivery(hook, session, key),
+            host_id=None,
+            max_runs_per_minute=1,
+            event_payload={"state": state},
+        )
+
+    assert record(1000, "one") == "recorded"
+    [pending] = store.list_pending_runs()
+    claimed = store.claim_pending_run(pending, now=1001, lease_seconds=120)
+    assert claimed is not None
+    store.transition_starting_run(
+        claimed[1], now=lambda: 1002, status="succeeded", conversation_id=session
+    )
+    assert record(1003, "two") == "rate_limited"
+    assert record(1003, "one") == "duplicate"
+    assert record(1003, "one", "ok") == "conflict"
+    assert record(1061, "two") == "recorded"
+    assert record(1122, "three") == "recorded"
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    assert record(1000 + 86400, "one") == "duplicate"
+    assert record(1001 + 86400, "four") == "recorded"
+    assert record(1100 + 86400, "one") == "recorded"

@@ -217,6 +217,7 @@ class ScheduledTask:
     project_id: str | None = None
     delegation_ref: str | None = None
     trigger_config: dict[str, Any] | None = None
+    webhook_id: str | None = field(default=None, compare=False, repr=False)
     owner_team: str | None = None
 
     @property

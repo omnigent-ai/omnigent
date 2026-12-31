@@ -116,7 +116,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
     without_legacy_sandbox_workspace,
 )
 from omnigent.server.routes.session_policies import require_registered_policy_handler
-from omnigent.server.scheduled import session_triggers
+from omnigent.server.scheduled import session_triggers, webhooks
 from omnigent.server.scheduled.harness_settings import (
     owned_project_continuation,
     owned_task_update_allowed,
@@ -150,6 +150,7 @@ from omnigent.server.scheduled.schedule import (
     is_trigger_automation,
     is_trigger_prompt,
     joins_session_sandbox,
+    occurrence_host_id,
     reserves_event_trigger_header,
     retry_attempt,
     timer_origin,
@@ -746,7 +747,12 @@ def _to_response(
         "name": task.name,
         "prompt": task.prompt,
         "rrule": None if hide_trigger_rrule and is_trigger_automation(task) else task.rrule,
-        "trigger_config": task.trigger_config,
+        "trigger_config": (
+            {"provider": webhooks.PROVIDER}
+            if webhooks.is_webhook(task.trigger_config)
+            else task.trigger_config
+        ),
+        **({"webhook_id": task.webhook_id} if task.webhook_id and viewer_role == "owner" else {}),
         # JSON key preserved for API/UI stability; the DB column + entity
         # attribute are now ``user_id``.
         "owner_user_id": task.user_id,
@@ -896,6 +902,10 @@ def _validate_trigger_or_400(
             "(session_mode 'continue').",
             code=ErrorCode.INVALID_INPUT,
         )
+    if webhooks.is_webhook(trigger_config):
+        if trigger_config != {"provider": webhooks.PROVIDER} or session_mode != "continue":
+            raise HTTPException(400, "A webhook must continue one session without extra options")
+        return trigger_config
     if not _session_triggers_enabled(request):
         raise OmnigentError(
             "Event-triggered automations are not enabled on this server "
@@ -1815,7 +1825,7 @@ def create_scheduled_tasks_router(
             replica owning that id, which the sandbox may not connect to.
         """
         if (
-            body.kind != "reminder"
+            (body.kind != "reminder" and not webhooks.is_webhook(body.trigger_config))
             or body.session_id is None
             or body.host_id is not None
             or body.workspace is not None
@@ -2320,6 +2330,92 @@ def create_scheduled_tasks_router(
             workflow_skill_prefix(harness), workflow.name, workflow.id, details
         )
 
+    async def _with_webhook_ids(
+        request: Request, tasks: list[ScheduledTask]
+    ) -> list[ScheduledTask]:
+        ids = [t.id for t in tasks if webhooks.is_webhook(t.trigger_config) and not t.webhook_id]
+        if not ids or not await asyncio.to_thread(webhooks.enabled, request.app.state):
+            return tasks
+        hooks = await asyncio.to_thread(store.get_webhook_ids, ids, _owner(request))
+        return [replace(t, webhook_id=hooks[t.id]) if t.id in hooks else t for t in tasks]
+
+    async def _webhook_sender(request: Request, owner: str) -> str:
+        state = request.app.state
+        if (
+            not auth_provider
+            or owner == RESERVED_USER_LOCAL
+            or not getattr(state, "scheduled_task_dispatch_enabled", False)
+            or not await asyncio.to_thread(webhooks.enabled, state)
+        ):
+            raise HTTPException(404, "Webhook unavailable")
+        resolve = getattr(state, "automation_webhook_sender", None)
+        sender = owner if resolve is None else await resolve(request, owner)
+        if not isinstance(sender, str) or not sender or sender == RESERVED_USER_LOCAL:
+            raise HTTPException(403, "No authorized webhook sender")
+        return sender
+
+    @router.post("/webhooks/{webhook_id}", status_code=202)
+    async def deliver_webhook(webhook_id: str, request: Request) -> JSONResponse:
+        caller = _owner(request)
+        if (
+            caller == RESERVED_USER_LOCAL
+            or not getattr(request.app.state, "scheduled_task_dispatch_enabled", False)
+            or not await asyncio.to_thread(webhooks.enabled, request.app.state)
+        ):
+            raise HTTPException(404, "Webhook unavailable")
+        if len(webhook_id) != 32 or any(c not in "0123456789abcdef" for c in webhook_id):
+            raise HTTPException(404, "Unknown webhook")
+        task = await asyncio.to_thread(store.get_webhook_task, webhook_id)
+        if (
+            task is None
+            or task.trigger_config is None
+            or not task.user_id
+            or not webhooks.is_webhook(task.trigger_config)
+        ):
+            raise HTTPException(404, "Unknown webhook")
+        sender = await _webhook_sender(request, task.user_id)
+        if caller != sender or task.trigger_config.get("sender") != sender:
+            raise HTTPException(403, "Sender not authorized")
+        if not task.session_id or not task.continues_session:
+            raise HTTPException(410, "The original session is unavailable")
+        await require_automation_scope(request, task.session_id, task.project_id)
+        payload, key = await webhooks.read_delivery(request)
+        trigger_key = webhooks.key_for_delivery(webhook_id, task.session_id, key)
+        if key is not None:
+            prior = await asyncio.to_thread(store.webhook_events, task, webhook_id, [trigger_key])
+            if prior:
+                if webhooks.canonical(prior[0]) != webhooks.canonical(payload):
+                    raise HTTPException(409, "This key identifies a different event")
+                return JSONResponse({"accepted": True}, status_code=200)
+        scheduler = _scheduler(request)
+        if scheduler is None:
+            raise HTTPException(503, "Scheduler unavailable", headers={"Retry-After": "5"})
+        try:
+            await _require_continuable(request, task)
+        except OmnigentError as exc:
+            if exc.code in (ErrorCode.NOT_FOUND, ErrorCode.INVALID_INPUT):
+                raise HTTPException(410, "The original session is unavailable") from None
+            raise
+        outcome = await asyncio.to_thread(
+            store.record_event_run,
+            task,
+            now=int(time.time()),
+            trigger_key=trigger_key,
+            host_id=occurrence_host_id(task, trigger_key),
+            max_runs_per_minute=session_triggers.max_event_runs_per_minute(task),
+            event_payload=payload,
+        )
+        if outcome == "duplicate":
+            return JSONResponse({"accepted": True}, status_code=200)
+        if outcome == "conflict":
+            raise HTTPException(409, "This key identifies a different event")
+        if outcome == "rate_limited":
+            raise HTTPException(429, "Webhook rate limit", headers={"Retry-After": "60"})
+        if outcome != "recorded":
+            raise HTTPException(410, "Webhook no longer active")
+        scheduler.wake()
+        return JSONResponse({"accepted": True}, status_code=202)
+
     @router.post("/scheduled-tasks")
     async def create_scheduled_task(
         request: Request,
@@ -2462,7 +2558,16 @@ def create_scheduled_tasks_router(
                 execution_target=body.execution_target,
             )
         )
-        if trigger_config is not None:
+        if webhooks.is_webhook(trigger_config):
+            if not body.session_id or body.session_mode != "continue" or body.workflow_id:
+                raise HTTPException(400, "A webhook needs the original session and a prompt")
+            if guarded or body.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+                raise HTTPException(403, "A webhook requires approval")
+            trigger_config = {
+                "provider": webhooks.PROVIDER,
+                "sender": await _webhook_sender(request, owner),
+            }
+        elif trigger_config is not None:
             await require_scoped_trigger_projects(request, trigger_config)
         if body.first_run_at is not None and not one_time_schedules_supported(request):
             # Only the database scheduler saves the next run the check compares.
@@ -2562,6 +2667,7 @@ def create_scheduled_tasks_router(
                             session_mode=body.session_mode,
                             session_id=body.session_id,
                             kind=body.kind,
+                            trigger_config=trigger_config,
                         ),
                     )
                     await _validate_task_harness(
@@ -2839,6 +2945,7 @@ def create_scheduled_tasks_router(
             )
             if paged or source is not None or cursor is None:
                 break
+        tasks = await _with_webhook_ids(request, tasks)
         task_ids = [t.id for t in tasks]
         stale = await asyncio.to_thread(store.list_stale_running_runs_for_tasks, task_ids)
         # Force-fail stale orphans FIRST so the completion badge below reports a
@@ -3046,6 +3153,8 @@ def create_scheduled_tasks_router(
         await asyncio.to_thread(force_fail_stale_runs, store, stale)
         latest_runs = await asyncio.to_thread(store.list_latest_runs_for_tasks, [task.id])
         owner_name = None
+        if role == "owner":
+            [task] = await _with_webhook_ids(request, [task])
         if role == "viewer":
             owner_name = (await _owner_display_names([task])).get(task.user_id or "", task.user_id)
         return _to_response(
@@ -3398,6 +3507,8 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
         _refuse_timer(task)
+        if webhooks.is_webhook(task.trigger_config):
+            raise HTTPException(400, "A webhook requires an event")
         restricted = await require_automation_scope(request, task.session_id, task.project_id)
         await asyncio.to_thread(manager_mutation_guard, request, task, "run")
         authorized_session = task.session_id if restricted else None
@@ -3475,6 +3586,15 @@ def create_scheduled_tasks_router(
         )
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         stored = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
+        if webhooks.is_webhook(stored.trigger_config):
+            if body.model_fields_set - {"state", "name", "prompt"}:
+                raise HTTPException(400, "A webhook cannot change its original session or trigger")
+            if body.state == "active":
+                sender = await _webhook_sender(request, owner)
+                if (stored.trigger_config or {}).get("sender") != sender:
+                    raise HTTPException(403, "Webhook sender changed")
+        elif webhooks.is_webhook(body.trigger_config):
+            raise HTTPException(400, "Create a separate automation for a webhook")
         automation_scope_cache: dict[str, Any] = {}
         target_session_id = (
             body.session_id if "session_id" in body.model_fields_set else stored.session_id
@@ -3974,8 +4094,12 @@ def create_scheduled_tasks_router(
         try:
             try:
                 # Inside the try, so a refusal deletes the agent copy bound above.
-                if keeps_session_sandbox and not fits_reminder(
-                    replace(continuing, rrule=fields.get("rrule", existing.rrule))
+                if (
+                    keeps_session_sandbox
+                    and existing.kind == "reminder"
+                    and not fits_reminder(
+                        replace(continuing, rrule=fields.get("rrule", existing.rrule))
+                    )
                 ):
                     raise OmnigentError(
                         _SESSION_SANDBOX_REMINDER_MSG, code=ErrorCode.INVALID_INPUT
@@ -4032,6 +4156,7 @@ def create_scheduled_tasks_router(
                 )
             if cancellation is not None:
                 raise cancellation
+            [updated] = await _with_webhook_ids(request, [updated])
             latest_runs = await asyncio.to_thread(store.list_latest_runs_for_tasks, [updated.id])
             return _to_response(
                 updated,

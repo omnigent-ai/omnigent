@@ -108,7 +108,7 @@ AdoptOutcome = Literal["adopted", "taken", "stale"]
 # How :meth:`ScheduledTaskStore.record_event_run` resolved: a new pending run, an
 # occurrence already recorded, the task's per-minute cap reached, a task changed since
 # it was read, or a task no longer active with an event trigger.
-EventRunOutcome = Literal["recorded", "duplicate", "rate_limited", "stale", "inactive"]
+EventRunOutcome = Literal["recorded", "duplicate", "conflict", "rate_limited", "stale", "inactive"]
 # Encoded trigger configs stay well below their column's 16,383 stored bytes once sealed.
 MAX_TRIGGER_CONFIG_CHARS = 12_000
 
@@ -580,6 +580,20 @@ class ScheduledTaskStore(ABC):
         del provider, after, limit
         return [], None
 
+    def get_webhook_ids(self, task_ids: builtins.list[str], owner: str) -> dict[str, str]:
+        del task_ids, owner
+        return {}
+
+    def get_webhook_task(self, webhook_id: str) -> ScheduledTask | None:
+        del webhook_id
+        return None
+
+    def webhook_events(
+        self, task: ScheduledTask, webhook_id: str, keys: builtins.list[str]
+    ) -> builtins.list[dict[str, Any]]:
+        del task, webhook_id, keys
+        return []
+
     def record_event_run(
         self,
         task: ScheduledTask,
@@ -588,12 +602,12 @@ class ScheduledTaskStore(ABC):
         trigger_key: str,
         host_id: str | None,
         max_runs_per_minute: int,
+        event_payload: dict[str, Any] | None = None,
     ) -> EventRunOutcome:
         """Record a pending run for one provider event, under the task lock.
 
         The run waits for the host owner's scheduler to claim it, like a Run now
-        request. ``trigger_key`` is the event's occurrence key, which also names
-        the event, so the run stores no other event data. Runs are unique per key,
+        request. ``trigger_key`` identifies one occurrence. Runs are unique per key,
         so a redelivered event is a ``"duplicate"``. Once the task has
         ``max_runs_per_minute`` runs from the last minute, a further event is
         dropped as ``"rate_limited"``, and one ``skipped`` run per minute records
@@ -610,7 +624,7 @@ class ScheduledTaskStore(ABC):
         :returns: How the event was recorded. Stores without event triggers
             return ``"inactive"``.
         """
-        del task, now, trigger_key, host_id, max_runs_per_minute
+        del task, now, trigger_key, host_id, max_runs_per_minute, event_payload
         return "inactive"
 
     def record_event_runs(

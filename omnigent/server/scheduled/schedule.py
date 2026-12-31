@@ -343,7 +343,7 @@ def joins_session_sandbox(task: ScheduledTask) -> bool:
     The reminder records that sandbox as its host and wakes it, never starting one.
     """
     return (
-        task.kind == "reminder"
+        (task.kind == "reminder" or (task.trigger_config or {}).get("provider") == "webhook")
         and task.execution_target == "managed_sandbox"
         and task.host_id is not None
     )

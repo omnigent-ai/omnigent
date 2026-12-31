@@ -3743,6 +3743,9 @@ def create_app(
                     session_busy=build_session_busy(fire_deps),
                     session_awaits_answer=build_session_awaits_answer(fire_deps),
                     groups_events=dispatch_hooks.groups_events,
+                    webhooks_enabled=lambda: app_inst.state.feature_flags.enabled(
+                        Feature.WEBHOOK_TRIGGERS
+                    ),
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,
                     lease_seconds=dispatch_config.lease_seconds,

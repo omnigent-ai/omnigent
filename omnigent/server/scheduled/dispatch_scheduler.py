@@ -18,7 +18,7 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import current_session_id_scope, debug_event, log_attributes_scope
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.server.proactive_agent import is_proactive_task
-from omnigent.server.scheduled import session_triggers
+from omnigent.server.scheduled import session_triggers, webhooks
 from omnigent.server.scheduled.config import DEFAULT_SCHEDULER_CONFIG, ScheduledTaskSchedulerConfig
 from omnigent.server.scheduled.rrule import RRuleSearchError, RRuleValidationError, validate_rrule
 from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
@@ -685,6 +685,7 @@ class PersistentTaskScheduler:
         session_busy: SessionBusy | None = None,
         session_awaits_answer: SessionAwaitsAnswer | None = None,
         groups_events: bool = False,
+        webhooks_enabled: Callable[[], bool] | None = None,
         now: Callable[[], float] = time.time,
         poll_seconds: float = DEFAULT_SCHEDULER_CONFIG.poll_seconds,
         renewal_seconds: float = DEFAULT_SCHEDULER_CONFIG.renewal_seconds,
@@ -724,6 +725,7 @@ class PersistentTaskScheduler:
         # Whether *on_fire* delivers the events claimed with a run (its lease's followers);
         # otherwise each event run is claimed alone.
         self._groups_events = groups_events
+        self._webhooks_enabled = webhooks_enabled
         # Tasks this replica is delivering a group of events into their continued session,
         # one group at a time; see _event_run_held. This replica owns the host, so it makes
         # every claim of them.
@@ -837,7 +839,11 @@ class PersistentTaskScheduler:
         async with self._poll_lock:
             # Only trigger events wake the scheduler; one queued before they were turned
             # off reads nothing, and the periodic poll carries on as before.
-            if self._stopped or not self._dispatching() or not session_triggers.enabled():
+            if self._stopped or not self._dispatching():
+                return
+            if not session_triggers.enabled() and not (
+                self._webhooks_enabled and await asyncio.to_thread(self._webhooks_enabled)
+            ):
                 return
             await self._claim_pending()
 
@@ -976,7 +982,9 @@ class PersistentTaskScheduler:
                 if (
                     self._groups_events
                     and is_event_trigger_key(run.trigger_key)
-                    and session_triggers.enabled()
+                    and (
+                        webhooks.target(run.trigger_key) is not None or session_triggers.enabled()
+                    )
                 ):
                     if (run.workspace_id, run.id) in grouped:
                         continue
