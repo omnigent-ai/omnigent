@@ -28,3 +28,17 @@ def factory_team(runtime: FactoryRuntime, project: Project) -> FactoryTeam | Non
     """
     hook = runtime.factory_team
     return hook(project) if hook is not None else None
+
+
+def is_team_host(team: FactoryTeam, host_id: str, host_user_id: str | None) -> bool:
+    """Whether the host *host_id*, registered to *host_user_id*, is *team*'s verified host.
+
+    The id may be spelled in any form the host registry accepts. The host must also be
+    registered to the team's principal, so the principal's other hosts never match.
+    """
+    from omnigent.server.host_registry import _canonical_host_id
+
+    return (
+        _canonical_host_id(host_id) == _canonical_host_id(team.host_id)
+        and host_user_id == team.principal_id
+    )

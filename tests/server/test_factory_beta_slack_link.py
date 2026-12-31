@@ -139,6 +139,14 @@ def _connect_manager_host(
     return host_id
 
 
+TEAM_HOOK_ERROR = "team directory unavailable"
+
+
+def _unreadable_team(_project: Any) -> None:
+    """A team hook that can't read the deployment's teams."""
+    raise RuntimeError(TEAM_HOOK_ERROR)
+
+
 def _links(project: str) -> str:
     return f"/v1/projects/{project}/slack/links"
 
@@ -306,6 +314,8 @@ async def test_link_prepares_an_unfiled_manager_with_automatic_review(make: Any)
 
     app, _, _, _, task = await _manager(make, executor={"config": {"harness": "claude-native"}})
     assert task.project_id is None and task.host_id is not None
+    # A personal project's watcher runs as its owner and names no team.
+    assert (task.user_id, task.owner_team) == (ALICE, None)
     session = app.state.factory.conversation_store.get_conversation(task.session_id)
     assert session.project_id is None
     assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
@@ -571,6 +581,7 @@ async def test_only_the_owner_changes_links_and_a_manager_is_refused(
         "channel_name": "ops",
         "linked_by": ALICE,
         "linked_at": linked["linked_at"],
+        "account_ref": {"principal_user_id": ALICE},
         "manager_task_id": linked["manager_task_id"],
         "created_manager_task_id": linked["manager_task_id"],
         "desired_state": "active",
@@ -734,8 +745,9 @@ async def test_one_slack_channel_per_project(make: Any, concurrent: bool) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("team_name", ["team-a", "😀" * 128], ids=["team", "longest_unicode"])
 async def test_team_projects_link_without_the_owner_sharing_pilot(
-    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, team_name: str
 ) -> None:
     """A verified team's new links skip its owner's sharing pilot, and settings say so."""
     from omnigent.factory.team import FactoryTeam
@@ -751,25 +763,27 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(
     assert await available() is False
     assert (await _link(client, project)).status_code == 403
 
-    def unreadable(_project: Any) -> FactoryTeam | None:
-        raise RuntimeError("team lookup failed")
-
     # Settings read an unreadable team as unavailable; a new link fails without a claim.
-    app.state.factory.factory_team = unreadable
+    app.state.factory.factory_team = _unreadable_team
     assert await available() is False
-    with pytest.raises(RuntimeError, match="team lookup failed"):
+    with pytest.raises(RuntimeError, match=TEAM_HOOK_ERROR):
         await _link(client, project)
     assert _claim(app) is None
     principal = "team-principal@example.test"
     team_host = _connect_manager_host(app, db_uri, monkeypatch, owner=principal)
     lead = app.state.factory.live_router_session(app.state.factory.project(project))
     app.state.factory.conversation_store.set_host_id(lead.id, team_host, workspace="/home/owner")
-    team = FactoryTeam("team-a", principal, team_host)
+    team = FactoryTeam(team_name, principal, team_host)
     app.state.factory.factory_team = lambda _project: team
     assert await available() is True
     linked = await _link(client, project)
     assert linked.status_code == 200, linked.text
-    # Fire stays owner-only, so a team-host pin needs repair.
+    # The watcher, kept for Repair, records the project's team as given and still runs as
+    # the project's owner.
+    doc = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, linked.json()["id"])
+    watcher = app.state.scheduled_task_store.get(doc.payload["manager_task_id"])
+    assert (watcher.owner_team, watcher.user_id) == (team_name, ALICE)
+    # Preparing the session checks the team-host pin as fire does, owner-only, so it needs Repair.
     reason = f"connected host {team_host!r} is not owned by the scheduled task owner"
     found = linked.json()
     assert (found["manager_state"], found["manager_reason"]) == ("needs_repair", reason)
@@ -780,10 +794,29 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(
 
     # A retry for the linked channel fails the same way and leaves the link and claim alone.
     before = stored()
-    app.state.factory.factory_team = unreadable
-    with pytest.raises(RuntimeError, match="team lookup failed"):
+    app.state.factory.factory_team = _unreadable_team
+    with pytest.raises(RuntimeError, match=TEAM_HOOK_ERROR):
         await _link(client, project)
     assert stored() == before
+
+
+@pytest.mark.asyncio
+async def test_a_link_saved_before_links_named_their_account_runs_as_its_linker(
+    make: Any,
+) -> None:
+    """A link without ``account_ref`` ran as the person who linked it, and still does."""
+    app, client, project, binding, task = await _manager(make)
+    assert app.state.factory.beta.update_claim_metadata(
+        project,
+        slack_link.BINDING_KIND,
+        binding["id"],
+        {"account_ref": None},
+        claim_kind=slack_link.CLAIM_KIND,
+    )
+    [listed] = (await client.get(_links(project))).json()["data"]
+    assert (listed["account_ref"], listed["manager_state"]) == (None, "active")
+    delivered, run = await _fire(app, task)
+    assert len(delivered) == 1, run
 
 
 @pytest.mark.asyncio
@@ -2038,9 +2071,6 @@ async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
     path = f"{_links(project)}/{binding['id']}"
     assert binding["desired_state"] == "active"
 
-    def unreadable(_project: Any) -> None:
-        raise RuntimeError("team directory unavailable")
-
     async def refused(action: str, task_id: str) -> None:
         # A team that can't be read refuses before the link or its scheduled watcher changes.
         def saved() -> tuple[Any, Any]:
@@ -2048,9 +2078,9 @@ async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
             return doc.payload, app.state.scheduled_task_store.get(task_id)
 
         before = saved()
-        app.state.factory.factory_team = unreadable
+        app.state.factory.factory_team = _unreadable_team
         try:
-            with pytest.raises(RuntimeError, match="team directory unavailable"):
+            with pytest.raises(RuntimeError, match=TEAM_HOOK_ERROR):
                 await client.post(f"{path}/{action}")
         finally:
             app.state.factory.factory_team = None
@@ -2512,11 +2542,8 @@ async def test_a_failing_team_hook_fails_link_reads_rather_than_read_as_personal
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     assert (await _link(client, project)).is_success
 
-    def unreadable(_project: Any) -> None:
-        raise RuntimeError("team directory unavailable")
-
-    app.state.factory.factory_team = unreadable
-    with pytest.raises(RuntimeError, match="team directory unavailable"):
+    app.state.factory.factory_team = _unreadable_team
+    with pytest.raises(RuntimeError, match=TEAM_HOOK_ERROR):
         await client.get(_links(project))
     # The summary counts links by state, and no rule provider posts as the bot, so neither
     # reads the team.
@@ -2532,14 +2559,11 @@ async def test_a_failing_team_hook_fails_link_writes_before_they_write(
     app, client, project, binding, _ = await _manager(make)
     fresh = await _project(client, db_uri)
 
-    def unreadable(_project: Any) -> None:
-        raise RuntimeError("team directory unavailable")
-
-    app.state.factory.factory_team = unreadable
+    app.state.factory.factory_team = _unreadable_team
     with recorded_statements(engines=[sa.Engine], own_work_only=True) as statements:
-        with pytest.raises(RuntimeError, match="team directory unavailable"):
+        with pytest.raises(RuntimeError, match=TEAM_HOOK_ERROR):
             await _link(client, fresh, "C0SECOND")
-        with pytest.raises(RuntimeError, match="team directory unavailable"):
+        with pytest.raises(RuntimeError, match=TEAM_HOOK_ERROR):
             await client.post(f"{_links(project)}/{binding['id']}/pause")
     assert not [sql for sql in statements if is_write_statement(sql)]
 
