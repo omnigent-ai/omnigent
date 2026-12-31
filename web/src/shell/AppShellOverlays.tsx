@@ -1,5 +1,6 @@
 import { lazy, memo, Suspense } from "react";
 import { KeyboardShortcutsDialog } from "@/components/KeyboardShortcutsDialog";
+import { InboxQuestionNotifier } from "@/components/inbox/SessionQuestions";
 import { ImportReviewGate } from "@/components/onboarding/HostImportReview";
 import { Toaster } from "@/components/ui/sonner";
 import { useLoadedConversationsSelector } from "@/hooks/useSidebarData";
@@ -164,6 +165,7 @@ export const AppShellOverlays = memo(function AppShellOverlays({
         activeSessionId={serverConversationId ?? null}
         enabled={isElectronShell() && !quickPick}
       />
+      {isFeatureEnabled(serverInfo, "inbox_decisions") && <InboxQuestionNotifier />}
       {/* Transient toasts (e.g. "session archived"). Mounted once here so
           any surface can fire one via showToast(). */}
       {/* Match the previous toast system's effectively unbounded stack so

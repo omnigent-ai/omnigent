@@ -9035,6 +9035,7 @@ const RENDERED_CONVERSATION_FIELDS: readonly (keyof Conversation)[] = [
   "pending_elicitations_count",
   "background_work_running",
   "blocked_on",
+  "open_question_count",
   "provisional",
   "nested_draft_source_id",
   "project_draft_name",

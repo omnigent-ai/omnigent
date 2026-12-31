@@ -59,7 +59,11 @@ import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { useHosts, type Host } from "@/hooks/useHosts";
 import { getSessionState, withUnreadState } from "@/hooks/useSessionState";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-import { useOptionalLoadedConversations, useOptionalSidebarShow } from "@/hooks/useSidebarData";
+import {
+  useOptionalLoadedConversations,
+  useOptionalSidebarShow,
+  useRowOverlay,
+} from "@/hooks/useSidebarData";
 import {
   isConversationUnseen,
   markConversationRead,
@@ -202,6 +206,7 @@ export function ProjectKanbanBoard({
   const projectId = useProjectNameResolution(projectName, projects)?.id ?? null;
   const query = useProjectSessions(projectName, true);
   const loaded = useOptionalLoadedConversations();
+  const overlay = useRowOverlay();
   // Read marks, drafts and project mutes live outside the query cache; re-render when they change.
   useUnseenTick();
   useSessionDraftIds();
@@ -209,12 +214,12 @@ export function ProjectKanbanBoard({
   const rows = useMemo(
     () =>
       projectBoardRows(
-        query.data?.pages.flatMap((page) => page.data) ?? [],
+        overlay(query.data?.pages.flatMap((page) => page.data) ?? []),
         loaded?.pages.flatMap((page) => page.data) ?? [],
         { id: projectId, name: projectName },
         viewerId,
       ),
-    [query.data, loaded, projectId, projectName, viewerId],
+    [query.data, loaded, overlay, projectId, projectName, viewerId],
   );
   const nestedCards = useProjectKanbanNestedCardsPreference();
   const columns = kanbanColumns(rows, columnOf, { nestedCards });

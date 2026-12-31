@@ -48,6 +48,7 @@ import {
 } from "@/lib/sessionVisibility";
 import { useIdentityReady, useViewerId } from "./useViewerId";
 import { sumPendingApprovals } from "@/lib/inbox";
+import { askingSessionsKey, withOpenQuestions } from "@/lib/openQuestions";
 import { useInterruptedRuns } from "./useInterruptedRuns";
 import { useAutomationInbox } from "./useAutomationInbox";
 import { useProactiveInbox } from "./useProactiveInbox";
@@ -197,9 +198,12 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   // Answers the server has not yet reflected are subtracted from the derived rows below.
   // Observation reads the raw counts, so the server's own count drops release them.
   const localResolutions = useLocalElicitationResolutions();
+  const proactiveInbox = useProactiveInbox(identityReady);
+  const askingSessions = askingSessionsKey(proactiveInbox.items);
   const applyLocalResolutions = useCallback(
-    (rows: Conversation[]) => applyLocalElicitationResolutions(rows, localResolutions),
-    [localResolutions],
+    (rows: Conversation[]) =>
+      withOpenQuestions(applyLocalElicitationResolutions(rows, localResolutions), askingSessions),
+    [localResolutions, askingSessions],
   );
   const rawLoadedRows = useMemo(
     () =>
@@ -271,7 +275,6 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   const comments = useCommentInbox(inboxRows);
   const automationInbox = useAutomationInbox(identityReady);
   const interruptedRuns = useInterruptedRuns(inboxRows);
-  const proactiveInbox = useProactiveInbox(identityReady);
   const inboxCount =
     sumPendingApprovals(inboxRows) +
     comments.items.length +
@@ -555,6 +558,18 @@ export function useLoadedConversation(id: string | null | undefined): Conversati
 export function useOptionalLoadedConversations() {
   return useContext(SidebarDataContext)?.loadedData;
 }
+
+/** The viewer's open Inbox items when a SidebarDataProvider is mounted, else ``undefined``. */
+export function useOptionalInboxItems() {
+  return useContext(SidebarDataContext)?.proactiveInbox;
+}
+
+/** Adds what the browser knows to rows from another list, as the sidebar's own rows have. */
+export function useRowOverlay(): (rows: Conversation[]) => Conversation[] {
+  return useContext(SidebarDataContext)?.applyLocalResolutions ?? sameRows;
+}
+
+const sameRows = (rows: Conversation[]) => rows;
 
 /** The sidebar's viewer, inferred while `/v1/me` retries, else the resolved viewer. */
 export function useSidebarViewerId(): string | null {
