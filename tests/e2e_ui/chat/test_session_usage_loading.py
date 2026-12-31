@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 import time
 from collections.abc import Callable
 from itertools import takewhile
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
 from playwright.sync_api import Locator, Page, Request, Response, Route, expect
-from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from tests.e2e_ui.chat.test_working_indicator_snapshot_reconcile import (
     _install_heartbeat_only_stream,
@@ -484,40 +486,36 @@ _PROBE = """
 """
 
 
-@pytest.mark.parametrize("held_ms", [0, 500, 1500])
-@pytest.mark.parametrize("turn", range(5))
-@pytest.mark.parametrize("wait", [False, True])
-def test_probe(
-    page: Page, seeded_session: tuple[str, str], held_ms: int, turn: int, wait: bool
-) -> None:
-    base_url, session_id = seeded_session
-    _publish_usage(base_url, session_id, 2.75, "legacy-model")
-    session_url = f"{base_url}/v1/sessions/{session_id}"
-    captured: list = []
+@pytest.fixture(scope="session", autouse=True)
+def _old_app() -> None:
+    assert Path(os.environ["OMNIGENT_WEB_UI_DIST"]).is_dir()
 
-    def legacy_snapshot(route: Route) -> None:
-        if not captured:
-            captured.append(
-                route.fetch(url=f"{session_url}?include_items=false&include_liveness=false")
-            )
-            page.wait_for_timeout(held_ms)
-        body = captured[0].json()
-        body.pop("usage_included", None)
-        route.fulfill(response=captured[0], body=json.dumps(body))
 
-    page.route(_session_read_matcher(session_url, include_usage=False), legacy_snapshot)
+def _build_old_app() -> None:
+    src = "/tmp/old-app"
+    for command, cwd in [
+        (["git", "fetch", "--depth=1", "origin", "refs/tags/v0.27.0:refs/tags/v0.27.0"], None),
+        (["git", "worktree", "add", "--detach", src, "v0.27.0"], None),
+        (["pnpm", "install", "--frozen-lockfile", "--filter", "web"], src),
+        (["pnpm", "--filter", "web", "run", "build"], src),
+    ]:
+        subprocess.run(command, cwd=cwd, check=True)
+    os.environ["OMNIGENT_WEB_UI_DIST"] = f"{src}/omnigent/server/static/web-ui"
+
+
+if os.environ.get("GITHUB_ACTIONS"):
+    _build_old_app()
+
+
+@pytest.mark.parametrize("turn", range(60))
+def test_probe(page: Page, seeded_session: tuple[str, str], turn: int) -> None:
     page.add_init_script(_PROBE)
-    page.goto(f"{base_url}/c/{session_id}")
-    if wait:
-        expect(page.get_by_placeholder("Send a message…")).to_be_focused()
-    panel = _usage_panel(page)
-    expect(panel.get_by_test_id("agent-info-session-cost")).to_have_text("$2.75")
-    closed = False
+    rate = [1, 2, 3][turn % 3]
+    page.context.new_cdp_session(page).send("Emulation.setCPUThrottlingRate", {"rate": rate})
     try:
-        panel.wait_for(state="hidden", timeout=2500)
-        closed = True
-    except PlaywrightTimeout:
-        pass
-    print("PROBE", "waited" if wait else "asis", held_ms, turn, "CLOSED" if closed else "kept")
-    print(page.evaluate("window.__log.slice(-25)"))
-    assert not closed
+        test_legacy_snapshot_usage_needs_no_separate_fetch(page, seeded_session)
+    except Exception:
+        print("PROBE", rate, turn, "CLOSED")
+        print(page.evaluate("window.__log.slice(-40)"))
+        raise
+    print("PROBE", rate, turn, "kept")
