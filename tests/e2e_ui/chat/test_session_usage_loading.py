@@ -484,19 +484,32 @@ _PROBE = """
 """
 
 
-@pytest.mark.parametrize("rate", [4, 8])
-@pytest.mark.parametrize("turn", range(8))
+@pytest.mark.parametrize("held_ms", [0, 500, 1500])
+@pytest.mark.parametrize("turn", range(5))
 @pytest.mark.parametrize("wait", [False, True])
 def test_probe(
-    page: Page, seeded_session: tuple[str, str], rate: int, turn: int, wait: bool
+    page: Page, seeded_session: tuple[str, str], held_ms: int, turn: int, wait: bool
 ) -> None:
     base_url, session_id = seeded_session
     _publish_usage(base_url, session_id, 2.75, "legacy-model")
+    session_url = f"{base_url}/v1/sessions/{session_id}"
+    captured: list = []
+
+    def legacy_snapshot(route: Route) -> None:
+        if not captured:
+            captured.append(
+                route.fetch(url=f"{session_url}?include_items=false&include_liveness=false")
+            )
+            page.wait_for_timeout(held_ms)
+        body = captured[0].json()
+        body.pop("usage_included", None)
+        route.fulfill(response=captured[0], body=json.dumps(body))
+
+    page.route(_session_read_matcher(session_url, include_usage=False), legacy_snapshot)
     page.add_init_script(_PROBE)
-    page.context.new_cdp_session(page).send("Emulation.setCPUThrottlingRate", {"rate": rate})
-    page.goto(f"{base_url}/c/{session_id}", wait_until="commit")
+    page.goto(f"{base_url}/c/{session_id}")
     if wait:
-        expect(page.get_by_placeholder("Send a message…")).to_be_focused(timeout=30000)
+        expect(page.get_by_placeholder("Send a message…")).to_be_focused()
     panel = _usage_panel(page)
     expect(panel.get_by_test_id("agent-info-session-cost")).to_have_text("$2.75")
     closed = False
@@ -505,6 +518,6 @@ def test_probe(
         closed = True
     except PlaywrightTimeout:
         pass
-    print("PROBE", "waited" if wait else "asis", rate, turn, "CLOSED" if closed else "kept")
+    print("PROBE", "waited" if wait else "asis", held_ms, turn, "CLOSED" if closed else "kept")
     print(page.evaluate("window.__log.slice(-25)"))
     assert not closed
