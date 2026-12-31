@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
+import pytest
 
 import omnigent.harnesses.opencode_native.forwarder as fwd_mod
 from omnigent.harnesses.opencode_native.client import OpenCodeEvent, OpenCodeSession
@@ -509,12 +510,15 @@ async def test_permission_asked_during_an_outage_is_answered_once() -> None:
     assert opencode.permission_replies == [(_SESSION, "per_1", "reject")]
 
 
-async def test_reconnect_after_an_unreadable_switch_keeps_the_joining_boundary() -> None:
-    """A root followed while its history failed replays only from the joining prompt."""
+@pytest.mark.parametrize("switch_read_fails", [True, False], ids=["unreadable", "readable"])
+@pytest.mark.parametrize("earlier_reply_running", [False, True], ids=["settled", "running"])
+async def test_reconnect_after_a_switch_keeps_the_joining_boundary(
+    switch_read_fails: bool, earlier_reply_running: bool
+) -> None:
+    """A followed root replays only from the joining prompt, even past a reply still running."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode)
     other = "ses_other"
-    opencode.message_snapshots = [[]]
     opencode.messages = [
         {"id": "msg_u0", "type": "user", "text": "earlier prompt", "time": {"created": 1}},
         _assistant("msg_a0", _text("earlier reply")),
@@ -523,7 +527,12 @@ async def test_reconnect_after_an_unreadable_switch_keeps_the_joining_boundary()
         {"id": "msg_u2", "type": "user", "text": "outage prompt", "time": {"created": 1}},
         _assistant("msg_a2", _text("outage reply")),
     ]
-    opencode.history_failures[other] = 1
+    # The joining-boundary read can find the earlier reply's text ended but its message open.
+    at_join = list(opencode.messages)
+    at_join[1] = _assistant("msg_a0", _text("earlier reply"), completed=not earlier_reply_running)
+    opencode.message_snapshots = [[], at_join]
+    if switch_read_fails:
+        opencode.history_failures[other] = 1
     live = _live_text_turn("msg_a1", "live reply", session_id=other)
     enqueued = _ev(
         "session.inbox.enqueued",
@@ -543,4 +552,4 @@ async def test_reconnect_after_an_unreadable_switch_keeps_the_joining_boundary()
         "outage prompt",
         "outage reply",
     ]
-    assert opencode.after_ids == [None, None, "msg_a0"]
+    assert opencode.after_ids == [None, None, "msg_u0" if earlier_reply_running else "msg_a0"]

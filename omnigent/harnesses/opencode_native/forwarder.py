@@ -2090,6 +2090,9 @@ class OpenCodeNativeForwarder:
         """
         Point the reconnect cursor at the newest settled message before the joining prompt.
 
+        Content before the prompt is marked as seen, so catch-up never posts it,
+        even from a message that was still running at the join.
+
         :returns: ``False`` while the root's history is unreadable; the prompt
             is kept so a later catch-up can retry instead of replaying it all.
         """
@@ -2108,15 +2111,18 @@ class OpenCodeNativeForwarder:
             )
             return False
         cursor: str | None = None
+        settled_prefix = True
         for message in messages:
+            if not isinstance(message, Mapping):
+                continue
             message_id = _str_field(message, "id")
-            if (
-                message_id is None
-                or message_id == prompt_id
-                or not _history_message_settled(message)
-            ):
+            if message_id == prompt_id:
                 break
-            cursor = message_id
+            self._mark_history_message(message)
+            if settled_prefix and message_id is not None and _history_message_settled(message):
+                cursor = message_id
+            else:
+                settled_prefix = False
         self._last_seen_message_id = cursor
         self._join_prompt_id = None
         return True
