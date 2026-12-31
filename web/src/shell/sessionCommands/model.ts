@@ -32,6 +32,8 @@ export interface SessionCommandFacts {
   factoryRole: boolean;
   /** It's a Factory role's current session, which offers no global Pin or Archive. */
   factoryRoleCurrent: boolean;
+  /** Its live Factory project's Share gives its access, so it has no Share of its own. */
+  projectAclOnly?: boolean;
   /** No pin slot is left, so pinning another session needs an unpin first. */
   atPinCapacity: boolean;
   /** A pin write is saving; pin writes don't overlap. */
@@ -59,6 +61,8 @@ export interface SessionCommandFacts {
     singleUser: boolean;
     /** The admin turned sharing off for this server. */
     sharingOff: boolean;
+    /** The server doesn't advertise Leave, or hasn't answered yet, so nobody leaves a session. */
+    leaveOff: boolean;
     /** The server creates nested agents. */
     siblingSessions: boolean;
     /** The server can mute a session for the viewer alone. */
@@ -105,6 +109,7 @@ export const OWNER_ONLY_REASONS = {
   stop: "Only the session owner can stop this session",
   archive: "Only the session owner can archive this session",
   unarchive: "Only the session owner can unarchive this session",
+  delete: "Only the session owner can delete this session",
 } as const;
 
 /** Why the owner's actions are greyed while no cached row says whose the session is. */
@@ -172,6 +177,8 @@ export const LOCAL_SHARING_REASON = "Sharing is unavailable from a local server.
 export type SessionShareFacts = Pick<SessionCommandFacts, "owner" | "ownerUnknown"> & {
   /** False for a sub-agent, which shares through its parent; unset when the row doesn't say. */
   topLevel?: boolean;
+  /** Its live Factory project's Share gives its access, so it has no Share of its own. */
+  projectAclOnly?: boolean;
   server: Pick<SessionCommandFacts["server"], "singleUser" | "sharingOff"> & { local?: boolean };
 };
 
@@ -179,7 +186,7 @@ export type SessionShareFacts = Pick<SessionCommandFacts, "owner" | "ownerUnknow
 export function sessionShareAvailability(facts: SessionShareFacts): CommandAvailability {
   const { server } = facts;
   // One user has nobody to share with, and a sub-agent inherits its parent's grants.
-  if (server.singleUser || facts.topLevel === false) return HIDDEN;
+  if (server.singleUser || facts.topLevel === false || facts.projectAclOnly) return HIDDEN;
   // Server-wide reasons outrank the viewer's own.
   if (server.sharingOff) return unavailableBecause(SHARING_OFF_REASON);
   if (server.local) return unavailableBecause(LOCAL_SHARING_REASON);
@@ -276,11 +283,14 @@ function availabilityOf(id: SessionCommandId, facts: SessionCommandFacts): Comma
         ownerOnly(facts, OWNER_ONLY_REASONS.unarchive),
       );
     // The owner deletes; anyone it's shared with leaves. One user only deletes.
-    // Neither is offered on a guess at whose session it is.
+    // Neither is offered on a guess at whose session it is. Where nobody can
+    // leave, the row menu greys the owner's Delete instead.
     case "delete":
       if (facts.ownerUnknown) return unavailableBecause(UNKNOWN_OWNER_REASON);
-      return when(owner || server.singleUser, AVAILABLE);
+      if (owner || server.singleUser) return AVAILABLE;
+      return when(server.leaveOff, unavailableBecause(OWNER_ONLY_REASONS.delete));
     case "leave":
+      if (server.leaveOff) return HIDDEN;
       if (facts.ownerUnknown) return unavailableBecause(UNKNOWN_OWNER_REASON);
       return when(!owner && !server.singleUser, AVAILABLE);
   }

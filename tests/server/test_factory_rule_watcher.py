@@ -1,0 +1,654 @@
+"""Guard a rule's watcher: one rule per source, started, run and retired by Slack's steps."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import uuid
+from dataclasses import replace
+from typing import Any
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+import sqlalchemy as sa
+from fastapi import FastAPI
+
+from omnigent.db.db_models import SqlScheduledTask
+from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta import connection_rule_reads
+from omnigent.factory.beta.connection_rules import (
+    RULE_CHANGED,
+    ConnectionAccountRef,
+    ConnectionRule,
+    ConnectionRuleStore,
+    connection_owner,
+)
+from omnigent.factory.beta.rule_watcher import rule_id, rule_payload, rule_target, save_rule
+from omnigent.factory.beta.slack_manager import watcher_configuration
+from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS, watcher_target
+from omnigent.factory.session_messaging import forwarding_destination
+from omnigent.factory.slack_trigger import ManagerPlacement
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
+from tests.server.test_factory_beta import ALICE, BOB
+from tests.server.test_factory_beta_slack_link import (
+    BOUND_CONNECTED_POLL_STATEMENTS,
+    _connection_usage,
+    _fire,
+    _manager,
+    _reply,
+)
+from tests.server.test_factory_beta_slack_link import make as make
+
+REPOSITORY_ID = 1296269
+JIRA_SITE = "11111111-2222-3333-4444-555555555555"
+UNSUPPORTED = "This server can't run this Jira watcher."
+# Each rule provider's instance, stored source scope and an event, as a client saves them.
+SOURCES = {
+    "github": (
+        "github.com",
+        {"repository_id": REPOSITORY_ID, "repository": "example/widgets"},
+        "issue_opened",
+    ),
+    "jira": (JIRA_SITE, {"project_id": "10000", "project": "EXAMPLE"}, "issue_created"),
+    "linear": ("linear.app", {"team_id": "team-1", "team": "Example"}, "issue_created"),
+    "pagerduty": (
+        "example.pagerduty.com",
+        {"service_id": "PEXAMPLE", "service": "Example"},
+        "incident_triggered",
+    ),
+}
+
+
+def _body(request_key: str = "save-1", **changes: Any) -> dict[str, Any]:
+    return {
+        "request_key": request_key,
+        "provider": "github",
+        "provider_instance": "github.com",
+        "source_scope": {"repository_id": REPOSITORY_ID, "repository": "example/widgets"},
+        "connection_ref": "octo",
+        "events": ["issue_opened"],
+        **changes,
+    }
+
+
+def _rules(project: str, rule: str | None = None) -> str:
+    base = f"/v1/projects/{project}/connections/rules"
+    return base if rule is None else f"{base}/{rule}"
+
+
+async def save(
+    client: httpx.AsyncClient, project: str, body: dict[str, Any], user: str = ALICE
+) -> httpx.Response:
+    return await client.post(_rules(project), json=body, headers={"X-Forwarded-Email": user})
+
+
+def watchers(app: FastAPI) -> list[Any]:
+    return [
+        task
+        for task in app.state.scheduled_task_store.list()
+        if (target := watcher_target(task.prompt)) and target.kind == "connection_rule"
+    ]
+
+
+async def rule_project(make: Any) -> tuple[FastAPI, httpx.AsyncClient, str]:
+    """A Factory project whose Lead runs on the Owner's connected host."""
+    app, client, project, _ = await make(
+        "factory", opted_in=True, people=True, executor={"config": {"harness": "claude-native"}}
+    )
+    return app, client, project
+
+
+def make_live(monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
+    """Run *provider*'s rules on this server, as the release that makes it live will."""
+    monkeypatch.setitem(PROVIDERS, provider, replace(PROVIDERS[provider], live=True))
+    live = tuple(name for name in RULE_PROVIDERS if PROVIDERS[name].live)
+    monkeypatch.setattr(connection_rule_reads, "LIVE_RULE_PROVIDERS", live)
+
+
+def _source_body(provider: str) -> dict[str, Any]:
+    instance, scope, event = SOURCES[provider]
+    return _body(provider=provider, provider_instance=instance, source_scope=scope, events=[event])
+
+
+async def saved_rule(
+    make: Any, provider: str = "github"
+) -> tuple[FastAPI, httpx.AsyncClient, str, ConnectionRule, Any]:
+    app, client, project = await rule_project(make)
+    response = await save(client, project, _source_body(provider))
+    assert response.status_code == 200, response.text
+    rule = ConnectionRuleStore(app.state.factory.beta).get(project, response.json()["id"])
+    [task] = watchers(app)
+    return app, client, project, rule, task
+
+
+def _jira_rule(project: str, **changes: Any) -> ConnectionRule:
+    """A Jira rule as a server that runs Jira watchers would store it."""
+    return ConnectionRule(
+        id=rule_id(project, JIRA_SITE, "jira:10000"),
+        project_id=project,
+        provider="jira",
+        provider_instance=JIRA_SITE,
+        source_scope={"project_id": "10000", "project": "EXAMPLE"},
+        scope_key="jira:10000",
+        account_ref=ConnectionAccountRef("example", ALICE),
+        events=["issue_created"],
+        filters={},
+        desired_state="active",
+        revision=1,
+        created_by=ALICE,
+        created_at=1,
+        request_key="jira-1",
+        **changes,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_owner_saves_one_rule_per_source_whose_watcher_runs_beside_the_lead(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project = await rule_project(make)
+    factory = app.state.factory
+    # The Owner fields come from the caller, whatever the body says.
+    forged = {"created_by": BOB, "account_ref": {"principal_user_id": BOB}}
+    response = await save(client, project, _body(**forged))
+    assert response.status_code == 200, response.text
+    rules = ConnectionRuleStore(factory.beta)
+    rule = rules.get(project, response.json()["id"])
+    assert rule is not None
+    key = f"github:{REPOSITORY_ID}"
+    assert rule.id == rule_id(project, "github.com", key)
+    assert (rule.scope_key, rule.created_by, rule.account_ref.principal_user_id) == (
+        key,
+        ALICE,
+        ALICE,
+    )
+    [task] = watchers(app)
+    assert (rule.manager_task_id, rule.manager_operation) == (task.id, None)
+    built = watcher_configuration(rule_target(rule), rule_payload(rule))
+    assert built is not None
+    assert {name: getattr(task, name) for name in built[1]} == built[1]
+    assert task.overlap_mode == "skip"
+    lead = factory.live_router_session(factory.project(project))
+    assert (task.state, task.project_id, task.host_id) == ("active", None, lead.host_id)
+    assert response.json()["health"]["state"] == "healthy"
+    # Until rule forwards land, the watcher's session can't message the Lead.
+    source = factory.conversation_store.get_conversation(task.session_id)
+    with pytest.raises(OmnigentError) as refused:
+        forwarding_destination(factory, app.state.scheduled_task_store, source)
+    assert refused.value.code == ErrorCode.FORBIDDEN
+
+    retried = await save(client, project, _body())
+    assert (retried.status_code, retried.json().get("id")) == (200, rule.id), retried.text
+    # The repository's stable id names the source, so a renamed one is the same source.
+    renamed = {"repository_id": REPOSITORY_ID, "repository": "example/renamed"}
+    second = await save(client, project, _body("save-2", source_scope=renamed))
+    assert second.status_code == 409, second.text
+    assert second.json()["error"]["message"] == "This project already has a rule for that source"
+    # Whatever its events, a second rule on the source is refused before any start.
+    other = replace(rule, request_key="save-3", events=["pr_opened"])
+    with pytest.raises(OmnigentError, match="already has a rule for that source"):
+        save_rule(factory, factory.project(project), other, ("unused", ()), ManagerPlacement())
+    assert [item.id for item in rules.list_by_project(project).items] == [rule.id]
+    assert [watcher.id for watcher in watchers(app)] == [task.id]
+    # The same name under another id is another repository, which its watcher reads by its id.
+    named = {"repository_id": REPOSITORY_ID + 1, "repository": "example/widgets"}
+    third = await save(client, project, _body("save-4", source_scope=named))
+    assert (third.status_code, third.json().get("id") == rule.id) == (200, False), third.text
+    [other] = [watcher for watcher in watchers(app) if watcher.id != task.id]
+    assert f"repositories/{REPOSITORY_ID}/issues" in task.prompt
+    assert f"repositories/{REPOSITORY_ID + 1}/issues" in other.prompt
+
+    # A Delete that lands after a retry found the watcher's task stays done.
+    found = connection_rule_reads.saved_watcher
+    checked, deleted = threading.Event(), threading.Event()
+
+    def found_before_the_delete(runtime: Any, saving: ConnectionRule) -> bool:
+        assert found(runtime, saving)
+        checked.set()
+        assert deleted.wait(10)
+        return True
+
+    monkeypatch.setattr(connection_rule_reads, "saved_watcher", found_before_the_delete)
+    pending = asyncio.create_task(save(client, project, _body()))
+    assert await asyncio.to_thread(checked.wait, 10)
+    removed = await client.delete(_rules(project, rule.id), headers={"X-Forwarded-Email": ALICE})
+    deleted.set()
+    assert removed.status_code == 200, removed.text
+    late = await pending
+    assert (late.status_code, late.json()["error"]["message"]) == (409, RULE_CHANGED)
+    assert [item.id for item in rules.list_by_project(project).items] == [third.json()["id"]]
+    assert [watcher.id for watcher in watchers(app)] == [other.id]
+    # A save after the Delete places and starts the watcher again.
+    monkeypatch.setattr(connection_rule_reads, "saved_watcher", found)
+    fresh = await save(client, project, _body())
+    assert (fresh.status_code, fresh.json().get("id")) == (200, rule.id), fresh.text
+    restored = rules.get(project, rule.id)
+    assert restored is not None and restored.manager_task_id not in (None, task.id)
+    assert sorted(watcher.id for watcher in watchers(app)) == sorted(
+        [restored.manager_task_id, other.id]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", RULE_PROVIDERS)
+async def test_a_client_sent_site_url_is_never_stored(make: Any, provider: str) -> None:
+    app, client, project = await rule_project(make)
+    instance, scope, event = SOURCES[provider]
+    sent = {**scope, "site_url": "https://example.test"}
+    body = _body(provider=provider, provider_instance=instance, source_scope=sent, events=[event])
+    response = await save(client, project, body)
+    rules = ConnectionRuleStore(app.state.factory.beta).list_by_project(project).items
+    definition = PROVIDERS[provider]
+    if definition.live:
+        assert response.status_code == 200, response.text
+        assert [rule.source_scope for rule in rules] == [scope]
+    else:
+        # A provider this server can't run is refused before anything is stored.
+        refusal = f"This server can't run this {definition.name} watcher."
+        assert (response.status_code, response.json()["error"]["message"]) == (409, refusal)
+        assert (rules, app.state.scheduled_task_store.list()) == ([], [])
+
+
+#: Scopes that only name their source, then GitHub repository ids that aren't positive numbers.
+_UNKEYED = [
+    *((provider, None, 400) for provider in RULE_PROVIDERS),
+    *(("github", source_id, 400) for source_id in (str(REPOSITORY_ID), 0, -1)),
+    # The body's schema refuses a bool before the save reads it.
+    ("github", True, 422),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "source_id", "status"), _UNKEYED)
+async def test_a_save_without_its_sources_stable_id_stores_nothing(
+    make: Any, provider: str, source_id: object, status: int
+) -> None:
+    """A rule is keyed by its source's stable id, so a scope that only names the source, or a
+    GitHub repository id that isn't a positive number, is refused before the live check, and
+    nothing is stored."""
+    app, client, project = await rule_project(make)
+    instance, scope, event = SOURCES[provider]
+    name = PROVIDERS[provider].source_name
+    sent = {name: scope[name]} if source_id is None else {**scope, "repository_id": source_id}
+    body = _body(provider=provider, provider_instance=instance, source_scope=sent, events=[event])
+    response = await save(client, project, body)
+    assert response.status_code == status, response.text
+    if status == 400:
+        message = "Give the source's instance and stable id"
+        assert response.json()["error"]["message"] == message
+    assert ConnectionRuleStore(app.state.factory.beta).list_by_project(project).items == []
+    assert app.state.scheduled_task_store.list() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["github", "jira"])
+async def test_a_retried_save_reports_a_failed_start_for_repair_to_recover(
+    make: Any, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    make_live(monkeypatch, provider)
+    app, client, project = await rule_project(make)
+    factory = app.state.factory
+    create = factory.slack_manager_create_session
+    failures = [OmnigentError("The Lead's host is unreachable", code=ErrorCode.CONFLICT)]
+
+    def fails_once(task: Any, owner: Any) -> Any:
+        if failures:
+            raise failures.pop()
+        return create(task, owner)
+
+    # The start stores its task's id, then fails to prepare the watcher's session.
+    monkeypatch.setattr(factory, "slack_manager_create_session", fails_once)
+    failed = await save(client, project, _source_body(provider))
+    assert failed.status_code == 409, failed.text
+    # As for a Slack link, a retry whose task exists returns the stored rule, which needs Repair.
+    retried = await save(client, project, _source_body(provider))
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["health"]["state"] == "needs_repair"
+    assert len(watchers(app)) == 1
+    repaired = await client.post(_rules(project, retried.json()["id"]) + "/repair")
+    assert repaired.json()["health"]["state"] == "healthy", repaired.text
+    [task] = watchers(app)
+    assert (task.state, task.session_id is not None) == ("active", True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["github", "jira"])
+async def test_a_retried_save_starts_again_when_its_watchers_task_was_never_created(
+    make: Any, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    make_live(monkeypatch, provider)
+    app, client, project = await rule_project(make)
+    tasks = app.state.scheduled_task_store
+    create = tasks.create
+    failures = [OmnigentError("Example task store failure", code=ErrorCode.CONFLICT)]
+
+    def fails_once(*args: Any, **kwargs: Any) -> Any:
+        if failures:
+            raise failures.pop()
+        return create(*args, **kwargs)
+
+    # The start stores its task's id, then fails to create the task.
+    monkeypatch.setattr(tasks, "create", fails_once)
+    body = _source_body(provider)
+    failed = await save(client, project, body)
+    assert failed.status_code == 409, failed.text
+    # As for a Slack link, a retry whose task is missing starts the watcher again.
+    retried = await save(client, project, body)
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["health"]["state"] == "healthy"
+    [task] = watchers(app)
+    assert (task.state, task.session_id is not None) == ("active", True)
+
+    async def no_host(*_: Any, **__: Any) -> None:
+        return None
+
+    # A retry whose task exists checks no host, so it answers while the Lead is away.
+    monkeypatch.setattr(app.state.factory, "slack_manager_check_host", no_host)
+    again = await save(client, project, body)
+    assert (again.status_code, again.json().get("id")) == (200, retried.json()["id"]), again.text
+    assert [watcher.id for watcher in watchers(app)] == [task.id]
+
+
+@pytest.mark.asyncio
+async def test_a_single_user_servers_rule_is_saved_under_its_local_owner(make: Any) -> None:
+    """An ownerless project's rule belongs to the local user, the owner disclosure reads."""
+    app, client, project, _ = await make(
+        "factory", opted_in=True, executor={"config": {"harness": "claude-native"}}
+    )
+    response = await client.post(_rules(project), json=_body())
+    assert response.status_code == 200, response.text
+    record = app.state.factory.project(project)
+    rule = ConnectionRuleStore(app.state.factory.beta).get(project, response.json()["id"])
+    assert record.user_id is None and connection_owner(record) == RESERVED_USER_LOCAL
+    assert (rule.account_ref.principal_user_id, rule.created_by) == (RESERVED_USER_LOCAL,) * 2
+
+
+@pytest.mark.asyncio
+async def test_a_jira_rule_is_refused_by_repair_and_by_a_second_save(make: Any) -> None:
+    """The routes refuse a Jira rule before any task exists; the shared steps' rows cover its
+    start, Resume and fire."""
+    app, client, project = await rule_project(make)
+    factory, tasks = app.state.factory, app.state.scheduled_task_store
+    rules = ConnectionRuleStore(factory.beta)
+    # A rule a Jira-capable server stored is refused by Repair before any task exists.
+    rule = _jira_rule(project)
+    assert rules.put(rule)
+    repaired = await client.post(_rules(project, rule.id) + "/repair")
+    assert (repaired.status_code, repaired.json()["error"]["message"]) == (409, UNSUPPORTED)
+    assert tasks.list() == []
+    # A second rule on its source is refused whatever its events, before any start.
+    other = replace(rule, request_key="jira-2", events=["assignee_changed"])
+    with pytest.raises(OmnigentError, match="already has a rule for that source"):
+        save_rule(factory, factory.project(project), other, ("unused", ()), ManagerPlacement())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["github", "jira"])
+async def test_pause_resume_repair_and_delete_change_the_watcher_through_its_rule(
+    make: Any, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    make_live(monkeypatch, provider)
+    app, client, project, rule, task = await saved_rule(make, provider)
+    tasks, url = app.state.scheduled_task_store, _rules(project, rule.id)
+    paused = await client.post(url + "/pause")
+    assert paused.status_code == 200, paused.text
+    assert (paused.json()["desired_state"], paused.json()["health"]["state"]) == (
+        "paused",
+        "paused",
+    )
+    assert tasks.get(task.id).state == "paused"
+    # While this server can't run the provider, Resume leaves its watcher paused.
+    monkeypatch.setitem(PROVIDERS, provider, replace(PROVIDERS[provider], live=False))
+    held = await client.post(url + "/resume")
+    assert (held.status_code, tasks.get(task.id).state) == (200, "paused"), held.text
+    make_live(monkeypatch, provider)
+    resumed = await client.post(url + "/resume")
+    assert resumed.json()["health"]["state"] == "healthy", resumed.text
+    assert tasks.get(task.id).state == "active"
+    # An edited watcher reads as needing Repair, which restores its rule's configuration.
+    tasks.update(task.id, rrule="FREQ=MINUTELY;INTERVAL=5")
+    assert (await client.get(url)).json()["health"]["state"] == "needs_repair"
+    # Its last reply names a checkpoint, which only a Slack watcher's Repair carries over.
+    _reply(app, task.session_id, "Done.\n\nCHECKED_THROUGH: 2026-01-01T00:00:00Z")
+    repaired = await client.post(url + "/repair")
+    assert repaired.json()["health"]["state"] == "healthy", repaired.text
+    [current] = watchers(app)
+    assert current.rrule == task.rrule
+    doc = app.state.factory.beta.get_doc(project, "connection_rule", rule.id)
+    assert not {"slack_checked_through", "slack_checkpoint_task_id"} & doc.payload.keys()
+    deleted = await client.delete(url)
+    assert deleted.json() == {"object": "connection_rule", "id": rule.id, "deleted": True}
+    assert (watchers(app), tasks.get(current.id)) == ([], None)
+    assert (await client.get(url)).status_code == 404
+    assert (await client.delete(url)).status_code == 404
+    # The save and the Delete each count once, by provider; the other changes and a
+    # second Delete count nothing.
+    assert _connection_usage(app, project) == [
+        ("connection.added", {"provider": provider}),
+        ("connection.removed", {"provider": provider}),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["save", "pause", "resume", "repair", "delete"])
+async def test_only_the_owner_changes_a_rule(make: Any, db_uri: str, action: str) -> None:
+    app, client, project, rule, task = await saved_rule(make)
+    entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+    app.state.factory.grant_project(entity, BOB, LEVEL_MANAGE, actor=ALICE)
+    headers = {"X-Forwarded-Email": BOB}
+    if action == "save":
+        response = await save(client, project, _body("save-2"), BOB)
+    elif action == "delete":
+        response = await client.delete(_rules(project, rule.id), headers=headers)
+    else:
+        response = await client.post(f"{_rules(project, rule.id)}/{action}", headers=headers)
+    assert response.status_code == 404, response.text
+    assert ConnectionRuleStore(app.state.factory.beta).get(project, rule.id) == rule
+    assert app.state.scheduled_task_store.get(task.id) == task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "placement",
+    [None, ManagerPlacement(execution_target="managed_sandbox")],
+    ids=["no-lead", "sandbox-lead"],
+)
+async def test_a_watcher_with_no_place_to_run_saves_nothing(
+    make: Any, monkeypatch: pytest.MonkeyPatch, placement: Any
+) -> None:
+    app, client, project = await rule_project(make)
+
+    async def place(*_: Any, **__: Any) -> Any:
+        return placement
+
+    monkeypatch.setattr(app.state.factory, "slack_manager_check_host", place)
+    response = await save(client, project, _body())
+    assert response.status_code == 409, response.text
+    assert ConnectionRuleStore(app.state.factory.beta).list_by_project(project).items == []
+    assert watchers(app) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("step", "cancels"), [("save", 0), ("save", 1), ("save", 2), ("repair", 1)]
+)
+async def test_a_save_or_repair_registers_its_watcher_with_a_legacy_scheduler(
+    make: Any, monkeypatch: pytest.MonkeyPatch, step: str, cancels: int
+) -> None:
+    app, client, project = await rule_project(make)
+    # With durable dispatch off, this scheduler loads tasks only when it starts.
+    scheduler = ScheduledTaskScheduler(app.state.scheduled_task_store, AsyncMock())
+    app.state.scheduled_task_dispatch_enabled = False
+    app.state.scheduled_task_scheduler = scheduler
+    loop = asyncio.get_running_loop()
+    request: list[asyncio.Task[httpx.Response]] = []
+    executor = app.state.factory.slack_manager_executor
+    run = executor.run
+
+    async def cancelled_after_the_write(func: Any, *args: Any, **kwargs: Any) -> Any:
+        def write(*inner: Any, **named: Any) -> Any:
+            written = func(*inner, **named)
+            # The client goes away once the watcher is stored, and is cancelled again while
+            # its request waits for the save.
+            loop.call_soon_threadsafe(request[0].cancel)
+            if cancels > 1:
+                loop.call_soon_threadsafe(loop.call_soon, request[0].cancel)
+            return written
+
+        return await run(write, *args, **kwargs)
+
+    await scheduler.start()
+    try:
+        first = (await save(client, project, _body())).json()["id"] if step == "repair" else None
+        replaced = [task.id for task in watchers(app)]
+        if cancels:
+            monkeypatch.setattr(executor, "run", cancelled_after_the_write)
+        sent = (
+            client.post(_rules(project, first) + "/repair")
+            if first
+            else save(client, project, _body())
+        )
+        request.append(asyncio.create_task(sent))
+        if cancels:
+            with pytest.raises(asyncio.CancelledError):
+                await request[0]
+        else:
+            response = await request[0]
+            assert response.status_code == 200, response.text
+        [task] = watchers(app)
+        assert task.id not in replaced and scheduler.next_run_at(task.id) is not None
+    finally:
+        scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_save_that_fails_after_its_request_is_cancelled_logs_the_failure(
+    make: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, client, project = await rule_project(make)
+    loop = asyncio.get_running_loop()
+    request: list[asyncio.Task[httpx.Response]] = []
+
+    def fails_after_the_client_goes_away(*_: Any) -> None:
+        loop.call_soon_threadsafe(request[0].cancel)
+        raise RuntimeError("Synthetic save failure")
+
+    monkeypatch.setattr(connection_rule_reads, "save_rule", fails_after_the_client_goes_away)
+    request.append(asyncio.create_task(save(client, project, _body())))
+    with caplog.at_level(logging.WARNING, connection_rule_reads.__name__):
+        with pytest.raises(asyncio.CancelledError):
+            await request[0]
+    [record] = [
+        record for record in caplog.records if record.name == connection_rule_reads.__name__
+    ]
+    assert str(record.exc_info[1]) == "Synthetic save failure"
+
+
+class _OwnerOff(FeatureFlags):
+    """Factory on for everyone but the project's owner."""
+
+    def enabled(self, feature: Feature) -> bool:
+        return feature is Feature.FACTORY or super().enabled(feature)
+
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        return user_id != ALICE if feature is Feature.FACTORY else super().enabled(feature)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["github", "jira"])
+async def test_a_fire_continues_the_watchers_session_with_its_saved_prompt_only(
+    make: Any, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    make_live(monkeypatch, provider)
+    app, _, _, _, task = await saved_rule(make, provider)
+    _, scope, event = SOURCES[provider]
+    source = scope[PROVIDERS[provider].source_name]
+    poll = PROVIDERS[provider].poll_instructions[event].format(**scope, source=source)
+    # The first run looks the source up the way its poll reads it, never by its name.
+    lookup = f"first look up the {PROVIDERS[provider].source_name} read-only"
+    assert poll in task.prompt and lookup in task.prompt
+    prompts: list[str] = []
+    delivered, run = await _fire(app, task, prompts=prompts)
+    assert delivered == [(task.session_id, task.prompt)]
+    # A Slack manager's sender note would tell a GitHub watcher about Slack senders.
+    assert prompts == [task.prompt]
+    assert run.status != "skipped", run.error
+    # Real polls are minutes apart, so each one writes its last_run_at stamp.
+    app.state.scheduled_task_store.update(task.id, last_run_at=1)
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        delivered, _ = await _fire(app, task)
+    # A rule's poll runs the statements a Slack manager's does.
+    queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
+    assert (len(delivered), len(queries)) == (1, BOUND_CONNECTED_POLL_STATEMENTS), queries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("closed", "state"),
+    [
+        ("owner_off", "active"),
+        ("paused", "active"),
+        ("operation", "active"),
+        ("shared", "paused"),
+        ("another_owner", "active"),
+        ("busy", "active"),
+    ],
+)
+async def test_a_closed_rule_watcher_runs_no_turn(
+    make: Any, db_uri: str, closed: str, state: str
+) -> None:
+    app, _, project, rule, task = await saved_rule(make)
+    factory, tasks = app.state.factory, app.state.scheduled_task_store
+    if closed == "owner_off":
+        app.state.feature_flags = _OwnerOff()
+    elif closed in ("paused", "operation"):
+        changes = (
+            {"desired_state": "paused"}
+            if closed == "paused"
+            else {
+                "manager_operation": {"token": uuid.uuid4().hex, "started_at": factory.beta.now()}
+            }
+        )
+        factory.beta.update_claim_metadata(
+            project, "connection_rule", rule.id, changes, claim_kind=None
+        )
+    elif closed == "shared":
+        # Shared while its header was edited away, then given its header back.
+        tasks.update(task.id, prompt="Watch")
+        app.state.permission_store.ensure_user(BOB)
+        app.state.permission_store.grant_for_scheduled_task(BOB, task.id, LEVEL_READ)
+        task = tasks.update(task.id, prompt=task.prompt)
+    elif closed == "another_owner":
+        app.state.permission_store.ensure_user(BOB)
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlScheduledTask)
+                .where(SqlScheduledTask.id == task.id)
+                .values(user_id=BOB)
+            )
+        task = tasks.get(task.id)
+    else:
+        # Run now while the last run still works: a skip-mode watcher skips it, unpaused.
+        factory.conversation_store.set_session_live_status(task.session_id, "running")
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        delivered, run = await _fire(app, task)
+    assert (delivered, run.status) == ([], "skipped"), run.error
+    beta = [sql for sql in statements if "beta_factory" in sql]
+    # Off for the project's owner reads nothing of Factory's.
+    assert closed != "owner_off" or beta == [], beta
+    assert tasks.get(task.id).state == state
+
+
+@pytest.mark.asyncio
+async def test_a_busy_slack_manager_still_runs(make: Any) -> None:
+    app, _, _, _, task = await _manager(make)
+    app.state.factory.conversation_store.set_session_live_status(task.session_id, "running")
+    delivered, run = await _fire(app, task)
+    assert (len(delivered), run.status) == (1, "succeeded"), run.error
