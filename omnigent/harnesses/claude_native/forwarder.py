@@ -1936,6 +1936,7 @@ async def forward_claude_transcript_to_session(
                             start_at_offset=start_at_offset,
                         )
                         transcript_root = sandboxed_transcript_root(bridge_dir)
+                        await asyncio.sleep(0.3)
                         hooks_cutoff_byte_offset, snapshot_end = await asyncio.to_thread(
                             _poll_snapshot,
                             bridge_dir / _HOOKS_FILE,
