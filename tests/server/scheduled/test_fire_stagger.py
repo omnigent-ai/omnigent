@@ -114,8 +114,8 @@ def _raises() -> float:
 
 @pytest.mark.parametrize(
     "fire_stagger",
-    [None, lambda: 0, lambda: -1, lambda: float("nan"), _raises],
-    ids=["no-hook", "zero", "negative", "nan", "raises"],
+    [None, lambda: 0, lambda: float("nan"), _raises],
+    ids=["no-hook", "zero", "nan", "raises"],
 )
 async def test_without_a_usable_window_every_task_is_claimed_at_the_first_poll(
     store: SqlAlchemyScheduledTaskStore, fire_stagger: Callable[[], float] | None

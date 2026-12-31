@@ -20,6 +20,7 @@ never rebuild either form ad hoc: wire traffic uses
 
 from __future__ import annotations
 
+import re
 import urllib.parse
 from dataclasses import dataclass
 
@@ -192,3 +193,58 @@ def display_server_url(base_url: str) -> str:
         ``"http://127.0.0.1:6767"``.
     """
     return ServerUrl.from_api_base(base_url).display
+
+
+def _is_public_workspace_host(
+    hostname: str,
+    *,
+    suffixes: tuple[str, str, str] = (
+        ".cloud.databricks.com",
+        ".gcp.databricks.com",
+        ".azuredatabricks.net",
+    ),
+) -> bool:
+    """Match standard workspace labels within the three public cloud namespaces."""
+    cloud, gcp, azure = (re.escape(suffix) for suffix in suffixes)
+    label = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+    return (
+        re.fullmatch(
+            rf"(?:{label}(?:{cloud}|{gcp})|adb-[0-9]+(?:\.[0-9]+)?{azure})",
+            hostname,
+            re.IGNORECASE,
+        )
+        is not None
+    )
+
+
+def workspace_browser_base(api_base: str, workspace_id: int) -> str | None:
+    """Map a bound public workspace API connection to its selected browser base.
+
+    Unlike display URLs for arbitrary servers, shared links must not expose a
+    private connection address. Only standard public workspace hosts qualify;
+    deployment-specific host overrides deliberately do not participate.
+    """
+    if type(workspace_id) is not int or workspace_id <= 0:
+        return None
+    if any(ord(char) <= 32 for char in api_base) or "\\" in api_base:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(api_base)
+        if (
+            parsed.scheme != "https"
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port is not None
+            or parsed.fragment
+            or parsed.path not in (WORKSPACE_API_PATH, WORKSPACE_API_PATH + "/")
+        ):
+            return None
+        if not _is_public_workspace_host(parsed.netloc):
+            return None
+        if parsed.query and urllib.parse.parse_qsl(parsed.query, keep_blank_values=True) != [
+            ("o", str(workspace_id))
+        ]:
+            return None
+    except ValueError:
+        return None
+    return ServerUrl(api_base=api_base, org_id=str(workspace_id)).display

@@ -1,5 +1,6 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
+import { Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -14,6 +15,7 @@ import {
   pinSpace,
 } from "@/spaces/api/spaceApi";
 import { SpaceListPage } from "./SpaceListPage";
+import { SpaceOpenPage } from "./SpaceOpenPage";
 import { SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 
@@ -69,7 +71,14 @@ afterEach(() => vi.clearAllMocks());
 
 describe("Space page", () => {
   it("lists the viewer's spaces and those shared with them, and opens one", async () => {
-    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    renderWithSpaces(
+      <Routes>
+        <Route path="/space" element={<SpaceListPage />} />
+        <Route path="/space/:spaceId" element={<SpaceOpenPage />} />
+      </Routes>,
+      { path: "/space" },
+    );
 
     expect(screen.getByRole("heading", { level: 1, name: "Spaces" })).toBeInTheDocument();
     const yours = await screen.findByTestId("spaces-list");
@@ -97,8 +106,6 @@ describe("Space page", () => {
     expect(screen.queryByRole("menuitem", { name: "Delete space" })).toBeNull();
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
 
-    // The list stays while the space's session is looked up, then that session opens with the
-    // space full screen, without the space's own page covering the screen first.
     let answer: (sessionId: string) => void = () => {};
     vi.mocked(getSpaceSession).mockReturnValue(
       new Promise<string>((resolve) => {
@@ -106,12 +113,11 @@ describe("Space page", () => {
       }),
     );
     vi.mocked(linkSpaceToSession).mockResolvedValue([]);
-    const open = within(yours).getByRole("button", { name: "Open Launch board" });
-    fireEvent.click(open);
+    fireEvent.click(within(yours).getByRole("button", { name: "Open Launch board" }));
+    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/space\/board$/);
+    expect(screen.getByText("Opening space…")).toBeVisible();
+    expect(screen.queryByTestId("spaces-list")).toBeNull();
     await waitFor(() => expect(getSpaceSession).toHaveBeenCalledWith("board"));
-    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/space$/);
-    expect(open).toHaveAttribute("aria-busy", "true");
-    expect(screen.getByTestId("space-row-opening")).toBeInTheDocument();
     act(() => answer("session-board"));
     await waitFor(() =>
       expect(screen.getByLabelText("location")).toHaveTextContent("/c/session-board?space=board"),
@@ -280,7 +286,7 @@ describe("Space page", () => {
     expect(opened.searchParams.get("prompt")).toMatch(/Watch our checkout error rate$/);
   });
 
-  describe("a Resume and an Open that overlap", () => {
+  it("cancels a pending draft resume when a space is selected", async () => {
     const draft = spaceFixture({
       id: "watch",
       name: "Checkout watch",
@@ -289,56 +295,36 @@ describe("Space page", () => {
     });
     let answerDraft: (space: typeof draft) => void = () => {};
     let answerSession: (sessionId: string) => void = () => {};
-    beforeEach(() => {
-      vi.mocked(listSpaces).mockResolvedValue([BOARD, draft]);
-      vi.mocked(getSpace).mockReturnValue(
-        new Promise((resolve) => {
-          answerDraft = resolve;
-        }),
-      );
-      vi.mocked(getSpaceSession).mockReturnValue(
-        new Promise<string>((resolve) => {
-          answerSession = resolve;
-        }),
-      );
-      vi.mocked(linkSpaceToSession).mockResolvedValue([]);
-    });
-    const location = () => screen.getByLabelText("location");
-
-    it.each(["the draft", "the space"])(
-      "opens the space when it was clicked after Resume, when %s answers first",
-      async (first) => {
-        renderWithSpaces(<SpaceListPage />, { path: "/space" });
-        fireEvent.click(
-          await screen.findByRole("button", { name: "Resume building Checkout watch" }),
-        );
-        fireEvent.click(screen.getByRole("button", { name: "Open Launch board" }));
-        await waitFor(() => expect(getSpaceSession).toHaveBeenCalledWith("board"));
-        if (first === "the draft") {
-          await act(async () => answerDraft(draft));
-          expect(location()).toHaveTextContent(/^\/space$/);
-          act(() => answerSession("session-board"));
-        } else {
-          act(() => answerSession("session-board"));
-          await waitFor(() => expect(location()).toHaveTextContent("/c/session-board?space=board"));
-          await act(async () => answerDraft(draft));
-        }
-        await waitFor(() => expect(location()).toHaveTextContent("/c/session-board?space=board"));
-      },
+    vi.mocked(listSpaces).mockResolvedValue([BOARD, draft]);
+    vi.mocked(getSpace).mockImplementation((id) =>
+      id === "watch"
+        ? new Promise((resolve) => {
+            answerDraft = resolve;
+          })
+        : Promise.resolve(BOARD),
     );
-
-    it("resumes the build when Resume was clicked after the space", async () => {
-      renderWithSpaces(<SpaceListPage />, { path: "/space" });
-      fireEvent.click(await screen.findByRole("button", { name: "Open Launch board" }));
-      await waitFor(() => expect(getSpaceSession).toHaveBeenCalledWith("board"));
-      fireEvent.click(screen.getByRole("button", { name: "Resume building Checkout watch" }));
-      // The space's spinner gives way to the newer action at once.
-      expect(screen.queryByTestId("space-row-opening")).toBeNull();
-      await act(async () => answerSession("session-board"));
-      expect(location()).toHaveTextContent(/^\/space$/);
-      act(() => answerDraft(draft));
-      await waitFor(() => expect(location()).toHaveTextContent("space_start=watch"));
-    });
+    vi.mocked(getSpaceSession).mockReturnValue(
+      new Promise((resolve) => {
+        answerSession = resolve;
+      }),
+    );
+    vi.mocked(linkSpaceToSession).mockResolvedValue([]);
+    renderWithSpaces(
+      <Routes>
+        <Route path="/space" element={<SpaceListPage />} />
+        <Route path="/space/:spaceId" element={<SpaceOpenPage />} />
+      </Routes>,
+      { path: "/space" },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Resume building Checkout watch" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Launch board" }));
+    await waitFor(() => expect(getSpaceSession).toHaveBeenCalledWith("board"));
+    await act(async () => answerDraft(draft));
+    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/space\/board$/);
+    await act(async () => answerSession("session-board"));
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("/c/session-board?space=board"),
+    );
   });
 
   it("doesn't reopen a draft the server says a session has already started", async () => {
