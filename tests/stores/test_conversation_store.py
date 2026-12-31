@@ -15597,3 +15597,313 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize(
+    ("members", "limit", "page_limits", "chunk_sizes"),
+    [
+        (0, 1050, [500], []),
+        (2, 1, [2], [1]),
+        (500, 499, [500], [200, 200, 99]),
+        (500, 500, [500, 1], [200, 200, 100]),
+        (501, 500, [500, 1], [200, 200, 100]),
+        (502, 501, [500, 2], [200, 200, 101]),
+        (1050, 1050, [500, 500, 51], [200, 200, 200, 200, 200, 50]),
+        (1051, 1050, [500, 500, 51], [200, 200, 200, 200, 200, 50]),
+    ],
+)
+def test_bounded_spawn_tree_usage_parity_and_query_plans(
+    conversation_store: SqlAlchemyConversationStore,
+    members: int,
+    limit: int,
+    page_limits: list[int],
+    chunk_sizes: list[int],
+) -> None:
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata, workspace_scope
+
+    store = conversation_store
+    engine = store._conv_engine
+    assert engine is store._engine
+    ws = 17
+    root = f"{1:032x}"
+    other_root = f"{2:032x}"
+    ids = [f"{2 * i + 1:032x}" for i in range(members)]
+    parents = [ids[(i - 1) // 2] if i else None for i in range(members)]
+    missing = {1, 199, 200, 499, 500, 999, 1000}
+    usage = [
+        {} if i in missing or i == 201 else {"total_cost_usd": i + 0.25} for i in range(members)
+    ]
+
+    def member(workspace: int, cid: str, tree: str, parent: str | None) -> dict[str, Any]:
+        return {
+            "workspace_id": workspace,
+            "id": cid,
+            "root_conversation_id": tree,
+            "parent_conversation_id": parent,
+            "created_at": 1,
+            "updated_at": 1,
+        }
+
+    # Even IDs interleave a second tree. The adjacent workspace owns metadata
+    # for a child whose metadata is absent in this workspace.
+    rows = [member(ws, cid, root, parents[i]) for i, cid in enumerate(ids)]
+    rows.extend(
+        member(ws, f"{2 * i + 2:032x}", other_root, other_root if i else None)
+        for i in (0, 1, 199, 499, 500, 999)
+    )
+    other_child = f"{3:032x}"
+    rows.extend([member(ws + 1, root, root, None), member(ws + 1, other_child, root, root)])
+    metadata = [
+        {
+            "workspace_id": ws,
+            "id": cid,
+            "session_usage": json.dumps(usage[i]) if usage[i] else None,
+        }
+        for i, cid in enumerate(ids)
+        if i not in missing
+    ]
+    metadata.extend(
+        {"workspace_id": ws + 1, "id": cid, "session_usage": '{"total_cost_usd": -1}'}
+        for cid in (root, other_child)
+    )
+    with engine.begin() as conn:
+        conn.execute(insert(SqlConversation), rows[::-1])
+        conn.execute(insert(SqlConversationMetadata), metadata[::-1])
+
+    compiled: list[str] = []
+
+    def compile_mysql(_conn, clause, *_args):
+        if clause.is_select:
+            compiled.append(str(clause.compile(dialect=mysql.dialect())))
+
+    event.listen(engine, "before_execute", compile_mysql)
+    try:
+        with workspace_scope(ws), serving_features(set()) as active:
+            with recorded_statements(engines=[engine]) as all_sql:
+                legacy = store.list_spawn_tree_usage(root, limit=limit)
+            legacy_sql = [sql for sql in all_sql if not sql.startswith("PRAGMA")]
+            assert len(legacy_sql) == len(compiled) == (2 if members else 1)
+            assert "FROM conversations" in legacy_sql[0]
+            if members:
+                assert "FROM omnigent_conversation_metadata" in legacy_sql[1]
+            assert all("FORCE INDEX" not in sql for sql in [*legacy_sql, *compiled])
+            compiled.clear()
+
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            with _capture_sql_with_params(engine) as captured:
+                bounded = store.list_spawn_tree_usage(root, limit=limit)
+            statements = [
+                (sql, params) for sql, params in captured if not sql.startswith("PRAGMA")
+            ]
+    finally:
+        event.remove(engine, "before_execute", compile_mysql)
+
+    assert bounded == legacy
+    expected_ids = ids[:limit]
+    assert bounded.has_more is (members > limit)
+    assert bounded.first_id == (expected_ids[0] if expected_ids else None)
+    assert bounded.last_id == (expected_ids[-1] if expected_ids else None)
+    assert [(r.id, r.parent_conversation_id, r.session_usage) for r in bounded.data] == list(
+        zip(expected_ids, parents[:limit], usage[:limit], strict=True)
+    )
+
+    assert len(statements) == len(compiled) == len(page_limits) + len(chunk_sizes)
+    pages = statements[: len(page_limits)]
+    chunks = statements[len(page_limits) :]
+    assert [_extract_sql_limits(sql, params) for sql, params in pages] == [
+        [size] for size in page_limits
+    ]
+    assert [len(params) - 1 for _, params in chunks] == chunk_sizes
+    for i, (sql, params) in enumerate(pages):
+        assert (
+            "FROM conversations FORCE INDEX (ix_conversations_root_conversation_id)" in compiled[i]
+        )
+        assert "ORDER BY conversations.id" in sql
+        if i:
+            assert re.search(r"conversations\.id\)?\s*>", sql)
+            if engine.dialect.name == "sqlite":
+                assert bytes(params[2]).hex() == ids[500 * i - 1]
+                assert params[-1] == 0  # SQLite emits OFFSET 0 even for keyset reads.
+    for i, (sql, params) in enumerate(chunks):
+        assert (
+            "FROM omnigent_conversation_metadata FORCE INDEX (PRIMARY)" in compiled[len(pages) + i]
+        )
+        assert "omnigent_conversation_metadata.id IN (" in sql
+        if engine.dialect.name == "sqlite":
+            assert params[0] == ws
+            assert [bytes(key).hex() for key in params[1:]] == expected_ids[
+                200 * i : 200 * (i + 1)
+            ]
+    if engine.dialect.name == "sqlite":
+        for sql, params in statements:
+            plan = _explain_driver(store, sql, params)
+            assert "TEMP B-TREE" not in plan, plan
+            if "FROM conversations" in sql:
+                assert "ix_conversations_root_conversation_id" in plan, plan
+
+    with workspace_scope(ws + 1), serving_features(set()) as active:
+        other = store.list_spawn_tree_usage(root, limit=1050)
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        assert store.list_spawn_tree_usage(root, limit=1050) == other
+        assert [(r.id, r.session_usage) for r in other.data] == [
+            (root, {"total_cost_usd": -1}),
+            (other_child, {"total_cost_usd": -1}),
+        ]
+
+
+@pytest.mark.parametrize("limit", [499, 600])
+def test_bounded_spawn_tree_usage_releases_warmed_single_connection(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, limit: int
+) -> None:
+    from sqlalchemy import insert
+    from sqlalchemy.pool import QueuePool
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+
+    uri = db_utils.normalize_database_url(db_uri)
+    engine = create_small_pool_engine(uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as patcher:
+            patcher.setitem(db_utils._engine_cache, uri, engine)
+            store = SqlAlchemyConversationStore(uri)
+            assert store._conv_engine is store._engine is engine
+            pool = engine.pool
+            assert isinstance(pool, QueuePool)
+            ids = [f"{i:032x}" for i in range(1, 602)]
+            with engine.begin() as conn:
+                conn.execute(
+                    insert(SqlConversation),
+                    [
+                        {
+                            "id": cid,
+                            "root_conversation_id": ids[0],
+                            "created_at": 1,
+                            "updated_at": 1,
+                        }
+                        for cid in ids
+                    ],
+                )
+                conn.execute(
+                    insert(SqlConversationMetadata),
+                    [
+                        {"id": cid, "session_usage": json.dumps({"tokens": i})}
+                        for i, cid in enumerate(ids)
+                    ],
+                )
+
+            # With one membership page, metadata chunking must release the
+            # shared checkout itself. With two, paging must release it first.
+            with shared_read_scope(), serving_features(set()) as active:
+                legacy = store.list_spawn_tree_usage(ids[0], limit=limit)
+                assert pool.checkedout() == 1
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+                with _capture_sql_with_params(engine) as statements:
+                    bounded = store.list_spawn_tree_usage(ids[0], limit=limit)
+                assert pool.checkedout() == 0
+                assert bounded == legacy
+                assert bounded.has_more and len(bounded.data) == limit
+                assert bounded.data[-1].session_usage == {"tokens": limit - 1}
+                assert sum(sql.startswith("SELECT") for sql, _ in statements) == (
+                    5 if limit == 600 else 4
+                )
+                assert store.list_spawn_tree_usage(ids[0], limit=1).data == legacy.data[:1]
+                assert pool.checkedout() == 1
+            assert pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+def test_bounded_spawn_tree_usage_d1_raw_bind_budget(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine, insert
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    ids = [f"{i:032x}" for i in range(1, 106)]
+
+    def seed(engine):
+        with engine.begin() as conn:
+            conn.execute(
+                insert(SqlConversation),
+                [
+                    {
+                        "id": cid,
+                        "root_conversation_id": ids[0],
+                        "parent_conversation_id": ids[0] if i else None,
+                        "created_at": 1,
+                        "updated_at": 1,
+                    }
+                    for i, cid in enumerate(ids)
+                ],
+            )
+            conn.execute(
+                insert(SqlConversationMetadata),
+                [
+                    {"id": cid, "session_usage": json.dumps({"tokens": i})}
+                    for i, cid in enumerate(ids)
+                ],
+            )
+
+    # The unchunked 105-ID query exceeds D1's bind budget, so run that
+    # reference read against the same data on the ordinary test backend.
+    seed(conversation_store._engine)
+    with serving_features(set()):
+        legacy = conversation_store.list_spawn_tree_usage(ids[0], limit=105)
+
+    metadata_chunks: list[int] = []
+
+    def handle_raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql = body["sql"]
+        params = body.get("params") or []
+        assert len(params) <= 100, sql
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        if "FROM omnigent_conversation_metadata" in sql:
+            assert "omnigent_conversation_metadata.id IN (" in sql
+            metadata_chunks.append(len(params) - 1)
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    uri = "cloudflare_d1://acct:token@db"
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle_raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            monkeypatch.setitem(db_utils._engine_cache, uri, engine)
+            SqlConversation.__table__.create(engine)
+            SqlConversationMetadata.__table__.create(engine)
+            seed(engine)
+            store = SqlAlchemyConversationStore(uri)
+            with serving_features(set()) as active:
+                short = store.list_spawn_tree_usage(ids[0], limit=99)
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+                assert store.list_spawn_tree_usage(ids[0], limit=99) == short
+                assert short.has_more and short.data == legacy.data[:99]
+                assert metadata_chunks == [99, 99]
+                metadata_chunks.clear()
+                full = store.list_spawn_tree_usage(ids[0], limit=105)
+            assert metadata_chunks == [99, 6]
+            assert full == legacy
+            assert len(full.data) == 105 and not full.has_more
+            assert full.data[-1].session_usage == {"tokens": 104}
+        finally:
+            engine.dispose()
