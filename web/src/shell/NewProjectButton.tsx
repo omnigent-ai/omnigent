@@ -75,7 +75,8 @@ import {
 } from "@/lib/sandboxRepositories";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 import { ProjectAgentFields } from "./ProjectAgentFields";
-import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
+import { guardModelPickerEscape } from "./ProjectModelPicker";
+import { useProjectAgentModelChoices } from "@/hooks/useAgentModelChoices";
 import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
 import { friendlyDirectoryError, friendlyProjectError } from "./projectCreationErrors";
 import { homeProjectLeadIssue } from "./newSessionHome/homeProjectLead";
@@ -306,11 +307,20 @@ export const NewProjectButton = memo(function NewProjectButton({
   const runsOnSandbox = sandboxProvider !== undefined;
   const hostTarget = runOn !== null && !runsOnSandbox ? runOn : null;
   const hostName = hosts.find((host) => host.host_id === hostTarget)?.name ?? "the host";
-  const modelChoices = useAgentModelChoices(
+  const effectiveProvider =
+    sandboxProvider ?? (serverInfo !== "loading" ? serverInfo.sandbox_provider : null);
+  const modelChoices = useProjectAgentModelChoices(
     choosingFactoryAgent ? (selectedAgent ?? null) : null,
     hostTarget ?? onlineHosts[0]?.host_id ?? null,
-    { poll: false },
+    runsOnSandbox ? effectiveProvider : undefined,
+    false,
   );
+  const modelBlocked =
+    choosingFactoryAgent &&
+    modelChoices.harnessTakesModel &&
+    (modelChoices.unsupported ||
+      (model !== NO_RUN_ON_TARGET &&
+        (modelChoices.pending || modelChoices.resolveModelId(model) === undefined)));
   const shownEffort = modelChoices.shownEffort(
     effort === NO_RUN_ON_TARGET ? null : effort,
     model === NO_RUN_ON_TARGET ? null : model,
@@ -320,8 +330,6 @@ export const NewProjectButton = memo(function NewProjectButton({
   const workingDirectoryRequired =
     factoryAvailable && factoryEnabled && folderMode && hostTarget !== null;
   const repositoryMode = repositoryCreation && (runsOnSandbox || sourceMode === "repository");
-  const effectiveProvider =
-    sandboxProvider ?? (serverInfo !== "loading" ? serverInfo.sandbox_provider : null);
   const repositoryCatalog =
     serverInfo !== "loading" && effectiveProvider
       ? (serverInfo.sandbox_provider_capabilities?.[effectiveProvider]?.repo_catalog ?? [])
@@ -470,7 +478,7 @@ export const NewProjectButton = memo(function NewProjectButton({
       if (factoryAvailable) await retryFactorySetup(factoryProject);
       return;
     }
-    if (roleModesLoading) return;
+    if (roleModesLoading || modelBlocked) return;
     if (projectLeadIssue) {
       setSubmitError(projectLeadIssue);
       return;
@@ -771,6 +779,7 @@ export const NewProjectButton = memo(function NewProjectButton({
           since Android's WebView reports no safe-area env(), and scroll the rest. */}
       <DialogContent
         className="max-h-[calc(100dvh_-_2_*_max(var(--omnigent-safe-top),var(--omnigent-safe-bottom))_-_2rem)] overflow-y-auto sm:max-w-lg"
+        onEscapeKeyDown={guardModelPickerEscape}
         onInteractOutside={(event) => {
           if (
             factoryAvailable &&
@@ -1164,6 +1173,7 @@ export const NewProjectButton = memo(function NewProjectButton({
           {factoryAvailable && factoryEnabled && (
             <ProjectAgentFields
               testIdPrefix="new-project"
+              modelTargetLabel={runsOnSandbox ? sandboxOptionLabel(effectiveProvider) : hostName}
               modelCatalogEmptyHint="No model catalog available — connect a host to choose from its models"
               agentId={agentId}
               setAgentId={setAgentId}
@@ -1222,7 +1232,7 @@ export const NewProjectButton = memo(function NewProjectButton({
               (factoryProject === null && name.trim() === "") ||
               isPending ||
               repositorySubmitting ||
-              (factoryProject === null && roleModesLoading) ||
+              (factoryProject === null && (roleModesLoading || modelBlocked)) ||
               (factoryProject !== null && !factoryAvailable)
             }
             onClick={() => void submit()}

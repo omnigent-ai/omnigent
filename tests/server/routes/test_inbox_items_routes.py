@@ -448,8 +448,9 @@ async def test_post_rejects_more_media_than_fits(
     assert "larger than" in resp.text
 
 
+@pytest.mark.parametrize("answered", [False, True])
 async def test_repeat_post_returns_the_existing_item(
-    client: httpx.AsyncClient, stores: SimpleNamespace
+    client: httpx.AsyncClient, stores: SimpleNamespace, answered: bool
 ) -> None:
     headers = _from(_session(stores))
     first = (await client.post("/v1/inbox/items", json=_body(), headers=headers)).json()
@@ -465,6 +466,22 @@ async def test_repeat_post_returns_the_existing_item(
 
     assert again.json() == {"item": first["item"], "duplicate": True}
     assert not any(row["event_name"] == "inbox_item_posted" for row in rows)
+
+    item = first["item"]
+    url = f"/v1/inbox/items/{item['id']}"
+    assert (await client.post(f"{url}/withdraw")).status_code == 403
+    wrong = await client.post(f"{url}/withdraw", headers=_from(_session(stores)))
+    assert wrong.status_code == 404
+    assert (await client.post(f"{url}/withdraw", headers=headers)).json()["withdrawn"] is True
+    if answered:
+        await client.patch(url, json={"resolution": "action_taken", "resolution_action": 0})
+        assert (await client.post(f"{url}/withdraw", headers=headers)).json()["withdrawn"] is False
+    again = (
+        await client.post("/v1/inbox/items", json=_body(title="Updated"), headers=headers)
+    ).json()
+    assert again["duplicate"] is answered
+    assert (again["item"]["id"] == item["id"]) is answered
+    assert again["item"]["resolution"] == ("action_taken" if answered else "none")
 
 
 async def test_an_expired_item_is_replaced(
@@ -580,6 +597,13 @@ async def test_post_cap_holds_under_concurrency_and_id_spellings(
     else:
         assert outcomes in ([200, 400], [200, 200])
     assert alias.status_code == 400
+    assert "wait for the user to answer one" in alias.json()["error"]["message"]
+    await client.post("/v1/inbox/items/mark-read", json={"dismiss": True})
+    daily = await client.post(
+        "/v1/inbox/items", json=_body(topic="new"), headers=_from(session_id)
+    )
+    assert daily.status_code == 400
+    assert "It can post again in about 24 hours." in daily.json()["error"]["message"]
 
 
 @pytest.mark.parametrize(
@@ -1207,6 +1231,7 @@ async def test_routes_are_off_without_the_feature(stores: SimpleNamespace, tmp_p
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
         assert (await c.get("/v1/inbox/items")).status_code == 404
         assert (await c.post("/v1/inbox/items/mark-read", json={})).status_code == 404
+        assert (await c.post(f"/v1/inbox/items/{'a' * 32}/withdraw")).status_code == 404
         info = (await c.get("/v1/info")).json()
         assert info["inbox_items_available"] is False
         assert info["inbox_mark_all_read"] is False
