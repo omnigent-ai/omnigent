@@ -5946,9 +5946,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             if len(rows) > MAX_STORED_PENDING_INPUTS:
                 raise OmnigentError("Too many startup inputs to read", code=ErrorCode.CONFLICT)
+            # Rows already arrive in SQL ``id`` order (including D1 base64 text), so a
+            # stable sort on ``position`` preserves exact SQL ``(position, id)`` order.
             rows = sorted(
                 (row for row in rows if after is None or row.position > after),
-                key=lambda row: (row.position, row.id),
+                key=lambda row: row.position,
             )
         else:
             # The cursor is the last returned position. The response-id index bounds

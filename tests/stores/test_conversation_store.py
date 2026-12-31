@@ -15597,3 +15597,231 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+def test_pending_inputs_page_parity_at_every_position(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A position cursor can land on a pending input, a transcript gap, or past the queue."""
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+
+    store = conversation_store
+    conversation_id = store.create_conversation().id
+    ws = current_workspace_id()
+    pending = _user_message("other conversation", PENDING_INPUT_RESPONSE_ID)
+    store.append(store.create_conversation().id, [pending])
+
+    for features in (set(), {Feature.BOUNDED_STORE_READS}):
+        with serving_features(features):
+            assert store.list_pending_inputs_page(conversation_id, limit=1) == ([], None)
+
+    # Reverse the index order and put a transcript item after every pending position.
+    statuses = ("in_progress", "incomplete", "completed", "failed")
+    batch = []
+    for index in range(50):
+        batch.append(
+            _user_message(f"pending {index}", PENDING_INPUT_RESPONSE_ID).model_copy(
+                update={
+                    "stable_id": f"{50 - index:032x}",
+                    "status": statuses[index % len(statuses)],
+                }
+            )
+        )
+        batch.append(_user_message(f"ordinary {index}"))
+    saved = store.append(conversation_id, batch)[::2]
+
+    with serving_features(set()) as active:
+        for after in (None, *range(-1, len(batch) + 1)):
+            start = 0 if after is None else after // 2 + 1
+            cursor = 2 * start if start + 1 < len(saved) else None
+            active.discard(Feature.BOUNDED_STORE_READS)
+            off = store.list_pending_inputs_page(conversation_id, after=after, limit=1)
+            active.add(Feature.BOUNDED_STORE_READS)
+            on = store.list_pending_inputs_page(conversation_id, after=after, limit=1)
+            assert off == on == (saved[start : start + 1], cursor), after
+
+        with workspace_scope(ws + 1):
+            assert store.list_pending_inputs_page(conversation_id, limit=1) == ([], None)
+            active.discard(Feature.BOUNDED_STORE_READS)
+            assert store.list_pending_inputs_page(conversation_id, limit=1) == ([], None)
+
+
+def test_pending_inputs_page_parity_at_storage_cap_and_overflow(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """The overflow guard counts the entire stored queue, even past the final cursor."""
+    from omnigent.errors import ErrorCode
+    from omnigent.stores.conversation_store import MAX_STORED_PENDING_INPUTS
+    from tests._helpers.saved_inputs import seed_saved_inputs
+
+    store = conversation_store
+    conversation_id = store.create_conversation().id
+    cap = MAX_STORED_PENDING_INPUTS
+    saved = seed_saved_inputs(
+        store,
+        conversation_id,
+        [
+            _user_message(str(index)).model_copy(
+                update={
+                    "stable_id": f"{cap - index:032x}",
+                    "status": "failed" if index % 2 else "in_progress",
+                }
+            )
+            for index in range(cap)
+        ],
+    )
+    with serving_features(set()) as active:
+        for limit in (50, cap, cap + 1):
+            after = None
+            for start in range(0, cap, limit):
+                active.discard(Feature.BOUNDED_STORE_READS)
+                off = store.list_pending_inputs_page(conversation_id, after=after, limit=limit)
+                active.add(Feature.BOUNDED_STORE_READS)
+                on = store.list_pending_inputs_page(conversation_id, after=after, limit=limit)
+                end = start + limit
+                assert off == on == (saved[start:end], end - 1 if end < cap else None)
+                after = on[1]
+
+        active.discard(Feature.BOUNDED_STORE_READS)
+        extra = seed_saved_inputs(store, conversation_id, [_user_message("overflow")])
+        for after, expected in ((cap - 1, extra), (cap, [])):
+            active.discard(Feature.BOUNDED_STORE_READS)
+            assert store.list_pending_inputs_page(conversation_id, after=after, limit=1) == (
+                expected,
+                None,
+            )
+            active.add(Feature.BOUNDED_STORE_READS)
+            with pytest.raises(OmnigentError, match="Too many startup inputs to read") as error:
+                store.list_pending_inputs_page(conversation_id, after=after, limit=1)
+            assert error.value.code == ErrorCode.CONFLICT
+
+
+def test_pending_inputs_page_sql_budget_mysql_hint_and_sqlite_plan(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Compile the executed queries for MySQL and explain the original SQLite driver binds."""
+    from omnigent.stores.conversation_store import MAX_STORED_PENDING_INPUTS
+
+    store = split_db_conversation_store
+    conversation_id = store.create_conversation().id
+    saved = store.append(
+        conversation_id, [_user_message(str(i), PENDING_INPUT_RESPONSE_ID) for i in range(3)]
+    )
+    mysql_queries = []
+
+    def compile_mysql(conn, clauseelement, multiparams, params, execution_options):
+        if clauseelement.is_select:
+            mysql_queries.append(str(clauseelement.compile(dialect=mysql.dialect())))
+
+    engine = store._conv_engine
+    event.listen(engine, "before_execute", compile_mysql)
+    try:
+        for bounded in (False, True):
+            with (
+                serving_features({Feature.BOUNDED_STORE_READS} if bounded else set()),
+                recorded_statements(engines=[store._engine, engine]) as statements,
+                _capture_sql_with_params(engine) as captured,
+            ):
+                page = store.list_pending_inputs_page(conversation_id, after=0, limit=1)
+            assert page == (saved[1:2], 1)
+            [(sql, params)] = [(s, p) for s, p in captured if not s.startswith("PRAGMA")]
+            assert [s for s in statements if not s.startswith("PRAGMA")] == [sql]
+            assert all("FORCE INDEX" not in s for s in statements)
+            assert "FROM conversation_items" in sql
+            expected_limit = MAX_STORED_PENDING_INPUTS + 1 if bounded else 2
+            assert _extract_sql_limits(sql, params) == [expected_limit]
+            plan = _explain_driver(store, sql, params)
+            assert "SEARCH conversation_items" in plan, plan
+            if bounded:
+                assert "ix_conversation_items_response_id" in plan, plan
+                assert "TEMP B-TREE" not in plan, plan
+    finally:
+        event.remove(engine, "before_execute", compile_mysql)
+
+    off_sql, on_sql = mysql_queries
+    assert "FORCE INDEX" not in off_sql
+    assert "FORCE INDEX (ix_conversation_items_response_id)" in on_sql
+
+
+@pytest.mark.parametrize("tied", [False, True], ids=["full-queue", "tied-position"])
+def test_pending_inputs_page_d1_parity_and_bind_budget(
+    monkeypatch: pytest.MonkeyPatch, tied: bool
+) -> None:
+    """Exercise D1's binary ID conversion on the wire, including its ordering for ties."""
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.stores.conversation_store import MAX_STORED_PENDING_INPUTS
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    conversation_id = uuid.uuid4().hex
+    cap = MAX_STORED_PENDING_INPUTS
+    ids = ["f" * 32, "0" * 32] if tied else [f"{i:032x}" for i in range(cap, 0, -1)]
+    reads = []
+
+    def handle_raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100, (sql, len(params))
+        if sql.split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        if "FROM conversation_items" in sql:
+            reads.append(sql)
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+        contextlib.ExitStack() as cleanup,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle_raw)
+        engine = create_engine(uri)
+        cleanup.callback(engine.dispose)
+        assert isinstance(engine.dialect, CloudflareD1Dialect)
+        table = SqlConversationItem.__table__
+        table.create(engine)
+        with patch.object(store_mod, "get_or_create_engine", return_value=engine):
+            store = SqlAlchemyConversationStore(uri)
+        with engine.begin() as connection:
+            connection.execute(
+                table.insert(),
+                [
+                    {
+                        "conversation_id": conversation_id,
+                        "id": item_id,
+                        "position": 0 if tied else index,
+                        "created_at": 1_700_000_000 + index,
+                        "response_id": PENDING_INPUT_RESPONSE_ID,
+                        "type": encode_item_type("message"),
+                        "status": encode_item_status("in_progress"),
+                        "data": _user_message(str(index)).data.model_dump_json(),
+                        "search_text": "",
+                    }
+                    for index, item_id in enumerate(ids)
+                ],
+            )
+
+        cases = (
+            [(None, 1), (None, 2)] if tied else [(None, 1), (0, cap), (cap - 2, 1), (cap - 1, 1)]
+        )
+        for after, limit in cases:
+            reads.clear()
+            with serving_features(set()) as active:
+                off = store.list_pending_inputs_page(conversation_id, after=after, limit=limit)
+                active.add(Feature.BOUNDED_STORE_READS)
+                on = store.list_pending_inputs_page(conversation_id, after=after, limit=limit)
+            assert len(reads) == 2
+            assert all("FORCE INDEX" not in sql for sql in reads)
+            start = 0 if after is None else after + 1
+            assert [item.id for item in off[0]] == ids[start : start + limit]
+            assert off[1] == on[1] == (start + limit - 1 if start + limit < len(ids) else None)
+            assert on == off
