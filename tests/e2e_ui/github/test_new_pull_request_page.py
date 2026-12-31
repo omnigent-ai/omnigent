@@ -1953,8 +1953,10 @@ def test_diagnose_menu_escape(
     )
     page.keyboard.press("Escape")
     expect(menu).to_have_count(0)
+    slow = page.context.new_cdp_session(page)
+    slow.send("Emulation.setCPUThrottlingRate", {"rate": 8})
     lost = []
-    for delay in [*range(312, 352, 2)] * 6:
+    for delay in [*range(230, 350, 6)] * 4:
         page.evaluate("document.activeElement?.blur()")
         page.wait_for_timeout(300)
         link.focus()
@@ -1967,9 +1969,9 @@ def test_diagnose_menu_escape(
             expect(page.get_by_test_id("pull-request-reference-card")).to_have_count(0)
         page.keyboard.press("Escape")
         try:
-            expect(menu).to_have_count(0, timeout=1_500)
+            expect(menu).to_have_count(0, timeout=4_000)
         except AssertionError:
             lost.append((delay, before, opened, page.evaluate(_LAYERS)))
             page.keyboard.press("Escape")
             expect(menu).to_have_count(0, timeout=5_000)
-    assert not lost, "LOST " + "\n".join(map(str, lost))
+    assert not lost, f"LOST {len(lost)} " + "\n".join(map(str, lost))
