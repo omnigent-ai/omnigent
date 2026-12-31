@@ -26,8 +26,15 @@ def test_probe(conversation_store, monkeypatch: pytest.MonkeyPatch) -> None:
         seen[(stmt[:60] + " ... " + stmt[-50:], reason and reason.group(0))] += 1
 
     def admin(sql: str):
+        try:
+            return run_admin(sql)
+        except sa.exc.SQLAlchemyError as exc:
+            print("ADMIN FAILED", sql[:80], str(exc)[:200])
+            return []
+
+    def run_admin(sql: str):
         with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
-            result = connection.exec_driver_sql(sql)
+            result = connection.execute(sa.text(sql))
             return result.fetchall() if result.returns_rows else None
 
     def deadlocks():
