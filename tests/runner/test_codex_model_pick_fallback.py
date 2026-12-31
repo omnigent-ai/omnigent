@@ -25,11 +25,13 @@ from omnigent.runner.app import ResolvedSpec
 from omnigent.runner.native import orchestration as runner_native
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.spec.types import AgentSpec, ExecutorSpec, ToolGroupsConfig
+from omnigent.terminals.registry import TerminalExitedDuringLaunch
 from tests.runner.conftest import (
     REAL_CODEX_LAUNCH_CATALOG,
     REAL_CODEX_REPROBED_LAUNCH_CATALOG,
     REAL_DATABRICKS_PROFILE_CODEX_MODELS,
 )
+from tests.runner.helpers import make_test_terminal_instance
 
 _CODEX_PATH = "/missing-test-bin/codex"
 _SESSION_ID = "c91a9d508b344ad59c65628ed80b5230"
@@ -345,6 +347,31 @@ async def test_equivalent_gateway_pick_launches_without_reset(
     assert harness.notices == []
     harness.probe.assert_not_awaited()
     harness.workspace_models.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_codex_exit_during_launch_leaves_its_cause_for_the_waiting_turn(
+    codex_launch_harness: _LaunchHarness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The turn waits on the bridge, so the exit must be recorded there, not only raised."""
+    harness = codex_launch_harness
+    monkeypatch.setenv("OMNIGENT_HARNESS_STDERR_ENABLED", "1")
+    harness.snapshot["model_override"] = None
+    instance = make_test_terminal_instance("codex", "main", tmp_path)
+    instance._remember_exit_status("1 2")
+    instance._last_exit_snapshot = "error: a made-up startup failure"
+    harness.registry.launch_auxiliary_terminal.side_effect = TerminalExitedDuringLaunch(instance)
+
+    with pytest.raises(TerminalExitedDuringLaunch):
+        await harness.launch()
+
+    failure = codex_native_bridge.read_bridge_startup_failure(
+        runner_native.codex_native_bridge_dir(_SESSION_ID)
+    )
+    assert failure is not None
+    assert failure.code == "codex_thread_not_started"
+    assert "Codex terminal exited with status 2 before becoming available." in failure.message
+    assert "a made-up startup failure" in failure.message
 
 
 @pytest.mark.asyncio
