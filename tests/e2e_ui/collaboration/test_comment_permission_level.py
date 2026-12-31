@@ -115,16 +115,21 @@ def _new_grant_level_select(dialog: Locator) -> Locator:
     return dialog.get_by_role("combobox", name="New user permission")
 
 
-def _expect_open_option_labels(page: Page, labels: list[str]) -> None:
-    """Assert the open select offers exactly *labels*, in display order.
+def _expect_option_labels(select: Locator, labels: list[str]) -> None:
+    """Assert the native role *select* offers exactly *labels*, in display order.
 
-    Each option's accessible name is its role label; the description beneath it
-    isn't part of the name.
+    Each option's accessible name is its role label; the description is the
+    option's title, not part of the name.
     """
-    options = page.get_by_role("option")
+    options = select.get_by_role("option")
     expect(options).to_have_count(len(labels))
     for index, label in enumerate(labels):
         expect(options.nth(index)).to_have_accessible_name(label)
+
+
+def _expect_picked(select: Locator, label: str) -> None:
+    """Assert the native role *select* shows *label*."""
+    expect(select.locator("option:checked")).to_have_text(label)
 
 
 def test_share_dialog_offers_and_grants_comment(
@@ -142,9 +147,9 @@ def test_share_dialog_offers_and_grants_comment(
         page.goto(f"{server.public_url}/c/{server.session_id}")
         dialog = _open_share_modal(page)
 
-        _new_grant_level_select(dialog).click()
-        _expect_open_option_labels(page, ["Viewer", "Commenter", "Editor"])
-        page.get_by_role("option", name="Commenter").click()
+        new_level = _new_grant_level_select(dialog)
+        _expect_option_labels(new_level, ["Viewer", "Commenter", "Editor"])
+        new_level.select_option(label="Commenter")
 
         dialog.get_by_placeholder("alice@example.com").fill(grantee)
         dialog.get_by_role("button", name="Invite").click()
@@ -152,28 +157,26 @@ def test_share_dialog_offers_and_grants_comment(
         poll_until(lambda: _permissions(server.base_url, server.session_id).get(grantee) == 5)
 
         row_select = dialog.get_by_role("combobox", name=f"Permission level for {grantee}")
-        expect(row_select).to_have_text("Commenter")
+        _expect_picked(row_select, "Commenter")
 
         # The row's own select offers the same three levels, and Commenter → Viewer
         # re-levels the grant.
-        row_select.click()
-        _expect_open_option_labels(page, ["Viewer", "Commenter", "Editor"])
-        page.get_by_role("option", name="Viewer").click()
+        _expect_option_labels(row_select, ["Viewer", "Commenter", "Editor"])
+        row_select.select_option(label="Viewer")
         poll_until(
             lambda: _permissions(server.base_url, server.session_id).get(grantee) == _LEVEL_READ
         )
 
         # Back to Commenter, then reload: the persisted grant renders as Commenter.
-        row_select.click()
-        page.get_by_role("option", name="Commenter").click()
+        row_select.select_option(label="Commenter")
         poll_until(
             lambda: _permissions(server.base_url, server.session_id).get(grantee) == _LEVEL_COMMENT
         )
         page.reload()
         dialog = _open_share_modal(page)
-        expect(
-            dialog.get_by_role("combobox", name=f"Permission level for {grantee}")
-        ).to_have_text("Commenter")
+        _expect_picked(
+            dialog.get_by_role("combobox", name=f"Permission level for {grantee}"), "Commenter"
+        )
 
 
 def test_read_only_sharing_offers_read_and_comment_only(
@@ -195,9 +198,9 @@ def test_read_only_sharing_offers_read_and_comment_only(
             "Viewers or Commenters."
         )
 
-        _new_grant_level_select(dialog).click()
-        _expect_open_option_labels(page, ["Viewer", "Commenter"])
-        page.get_by_role("option", name="Commenter").click()
+        new_level = _new_grant_level_select(dialog)
+        _expect_option_labels(new_level, ["Viewer", "Commenter"])
+        new_level.select_option(label="Commenter")
         dialog.get_by_placeholder("alice@example.com").fill(grantee)
         dialog.get_by_role("button", name="Invite").click()
         poll_until(
@@ -240,15 +243,10 @@ def test_comment_sharing_off_hides_option_but_renders_existing_grant(
         dialog = _open_share_modal(page)
         expect(dialog).to_contain_text("Choose who can see this session and what they can do.")
 
-        _new_grant_level_select(dialog).click()
-        _expect_open_option_labels(page, ["Viewer", "Editor"])
-        # Close the select by re-picking its current value; Escape can also
-        # dismiss the dialog underneath.
-        page.get_by_role("option", name="Viewer").click()
-        expect(dialog).to_be_visible()
+        _expect_option_labels(_new_grant_level_select(dialog), ["Viewer", "Editor"])
 
         row_select = dialog.get_by_role("combobox", name=f"Permission level for {grantee}")
-        expect(row_select).to_have_text("Commenter")
+        _expect_picked(row_select, "Commenter")
 
 
 # ---------------------------------------------------------------------------

@@ -688,8 +688,9 @@ async def serve_tunnel_call(
     )
     request_id = frame.request_id
     try:
-        async for response in _call(service, frame.method, frame.request):
-            yield HostWorkspaceReplyFrame(request_id, message=response.SerializeToString())
+        with snapshots.server_scope(frame.working_copy_snapshot):
+            async for response in _call(service, frame.method, frame.request):
+                yield HostWorkspaceReplyFrame(request_id, message=response.SerializeToString())
     except ConnectError as exc:
         yield HostWorkspaceReplyFrame(
             request_id,

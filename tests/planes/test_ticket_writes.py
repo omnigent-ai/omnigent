@@ -72,6 +72,7 @@ async def test_ticket_write_contract(
     claimed_user: str | None,
     numbers_ready: bool,
 ) -> None:
+    """Guard wire-model parity, attribution and persisted writes with optional ticket numbers."""
     permissions = SqlAlchemyPermissionStore(db_uri)
     board = _Board(
         db_uri,
@@ -148,6 +149,7 @@ async def test_ticket_write_contract(
                             **scope,
                             title="Investigate",
                             description="Initial details",
+                            priority=2,
                             labels=[{"key": "priority", "value": "low"}],
                         )
                     )
@@ -172,6 +174,7 @@ async def test_ticket_write_contract(
         assert created.labels == [{"key": "priority", "value": "low"}]
         ticket = factory.tickets.get_ticket(own.id, created.id)
         assert ticket is not None and ticket.requested_by == derived_user
+        assert ticket.priority == 2
         update = _json(TicketUpdateRequest(**scope, ticket_id=created.id, title="Investigated"))
         assert update.related_ids is None
         assert _json(update.model_copy(update={"related_ids": []})).related_ids == []
@@ -182,6 +185,7 @@ async def test_ticket_write_contract(
         assert updated.last_position == 1
         persisted = factory.tickets.get_ticket(own.id, created.id)
         assert persisted is not None and persisted.title == "Investigated"
+        assert persisted.priority == 2
 
         commented = _json(
             await receiver.comment(
@@ -199,6 +203,7 @@ async def test_ticket_write_contract(
         events = factory.tickets.list_events(own.id, created.id).items
         assert [event.position for event in events] == [0, 1, 2]
         assert [event.kind for event in events] == ["created", "updated", "comment"]
+        assert events[0].payload["priority"] == 2
         assert all(
             event.actor == EventActor(user_id=derived_user, session_id=session_id)
             for event in events
@@ -208,6 +213,16 @@ async def test_ticket_write_contract(
         assert commented.ticket.model_dump() == _write_receipt(
             get_ticket(factory, caller, created.id)
         )
+
+        for priority in (1, 0):
+            receipt = _json(
+                await receiver.update(
+                    _json(TicketUpdateRequest(**scope, ticket_id=created.id, priority=priority))
+                )
+            )
+            assert isinstance(receipt, TicketReceipt), receipt
+            saved = factory.tickets.get_ticket(own.id, created.id)
+            assert saved is not None and saved.priority == priority
 
         with recorded_statements(db_uri) as statements:
             filed = _json(
