@@ -146,11 +146,11 @@ export const GOLDEN_GROUPS: Record<string, GoldenGroup | null> = {
   },
   "In chats: preventsKeyboardSubmit": {
     title: "In chats",
-    rows: [9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 69],
+    rows: [38, 39, 70, 40, 9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 69],
   },
   "In chats: submitWithModEnter+preventsKeyboardSubmit": {
     title: "In chats",
-    rows: [9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 69],
+    rows: [38, 39, 70, 40, 9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 69],
   },
   "In chats: alwaysSteer": {
     title: "In chats",
@@ -162,11 +162,11 @@ export const GOLDEN_GROUPS: Record<string, GoldenGroup | null> = {
   },
   "In chats: preventsKeyboardSubmit+alwaysSteer": {
     title: "In chats",
-    rows: [9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 69],
+    rows: [38, 64, 70, 40, 9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 69],
   },
   "In chats: submitWithModEnter+preventsKeyboardSubmit+alwaysSteer": {
     title: "In chats",
-    rows: [9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 69],
+    rows: [38, 64, 70, 40, 9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 69],
   },
   "Navigation: -": { title: "Navigation", rows: [22] },
   "Navigation: native": { title: "Navigation", rows: [32] },

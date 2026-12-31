@@ -97,7 +97,7 @@ class _ManagedMemoryHandler(BaseHTTPRequestHandler):
                     "name": "memory-stores/support-memory/entries/entry-one",
                 }
                 if parsed.path.endswith("/permissions/self"):
-                    response = {"permission_level": "WRITE"}
+                    response = {"permission": "WRITE"}
                 elif parsed.path.endswith("/entries:search"):
                     response = {"results": [{"managed_memory_entry": entry, "score": 0.75}]}
                 elif parsed.path.endswith("/entries") and self.command == "GET":
@@ -296,7 +296,7 @@ def test_real_sdk_preserves_canonical_http_shapes_and_encodes_resource_ids(
         store_id="support/memory",
     )
 
-    client.get_effective_permission()
+    assert client.get_effective_permission() == {"permission": "WRITE"}
     created = client.create_entry(
         ManagedMemoryEntry(actor_id="alice@example.test", path="/preferences", content="Concise"),
         entry_id="entry one/part",

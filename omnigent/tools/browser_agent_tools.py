@@ -43,6 +43,8 @@ BROWSER_AGENT_TOOLS_TURN_KEY = "browser_agent_tools"
 BROWSER_TRUSTED_INPUT_TURN_KEY = "browser_trusted_input"
 # The server's live answer to whether agents' browser tools drive the host's Chrome.
 HOST_CHROME_AGENT_TOOLS_TURN_KEY = "chrome_browser_agent_tools"
+# The server's own ``chrome_browser`` answer, which gates the owner's Mac Chrome.
+CHROME_BROWSER_TURN_KEY = "chrome_browser"
 
 # "on": every browser tool, with trusted click and type; "trusted": the standard
 # five with trusted click and type; "standard": the standard five as they were.
@@ -145,14 +147,19 @@ def browser_agent_tools_turn_flag(labels: Mapping[str, str] | None) -> dict[str,
 
 def host_chrome_turn_flag() -> dict[str, bool]:
     """
-    The server's live host-Chrome answer, to spread into its per-turn runner message.
+    The server's live Chrome browser answers, to spread into its per-turn runner message.
 
-    :returns: ``{"chrome_browser_agent_tools": <on>}``, or ``{}`` outside a server.
+    :returns: ``{"chrome_browser_agent_tools": <on>, "chrome_browser": <on>}``, or
+        ``{}`` outside a server.
     """
-    from omnigent.server.feature_flags import host_chrome_agent_tools_stamp
+    from omnigent.server.feature_flags import chrome_browser_stamp, host_chrome_agent_tools_stamp
 
-    stamp = host_chrome_agent_tools_stamp()
-    return {} if stamp is None else {HOST_CHROME_AGENT_TOOLS_TURN_KEY: stamp}
+    flags: dict[str, bool] = {}
+    if (host_chrome := host_chrome_agent_tools_stamp()) is not None:
+        flags[HOST_CHROME_AGENT_TOOLS_TURN_KEY] = host_chrome
+    if (chrome_browser := chrome_browser_stamp()) is not None:
+        flags[CHROME_BROWSER_TURN_KEY] = chrome_browser
+    return flags
 
 
 def _is_browser_tool(name: object) -> bool:

@@ -169,7 +169,10 @@ def _split_from(page: Page, panes: Locator, keyboard: Locator) -> Locator:
     # Split right shows then.
     expect(keyboard).to_be_focused()
     expect(panes.get_by_test_id("pane-strip-split-right").first).to_be_attached(timeout=60_000)
-    page.keyboard.press("Meta+d")
+    connected_input = page.locator(
+        '[data-testid="terminal-view"][data-state="connected"] textarea'
+    )
+    keyboard.and_(connected_input).press("Meta+d", timeout=60_000)
     terminals = panes.get_by_test_id("terminal-view")
     expect(terminals).to_have_count(before + 1, timeout=60_000)
     return _connected(terminals.last)

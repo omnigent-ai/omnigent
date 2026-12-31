@@ -1,11 +1,12 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
+import { toast } from "sonner";
 import { type AuthenticatedRequestInit, authenticatedFetch } from "./identity";
 import { managerSetupFetch } from "./managerRouting";
-import { getApiBasePath } from "./basePath";
+import { getApiBasePath, withBasePath } from "./basePath";
 import { getOmnigentServerIdentity } from "./host";
 import { formatSessionCostUsd } from "./formatCost";
-import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
+import { grantCovers, LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 import type { Comment } from "@/hooks/useComments";
 import { observeFactoryRoleResource } from "./factoryRoleAccess";
@@ -16,7 +17,8 @@ import { partitionProposals } from "./mandateProposals";
  * Editors and Managers, including the project owner, may edit the board.
  */
 export function canEditBoard(level: number): boolean {
-  return level >= LEVEL_EDIT;
+  // Ranked, so a Comment grant (raw value 5) does not count as edit.
+  return grantCovers(level, LEVEL_EDIT);
 }
 
 /** An end stage's outcome: done counts as delivered, cancelled is finished without delivering. */
@@ -40,21 +42,55 @@ export interface StageEdit {
   moves: Record<string, string>;
 }
 
-/** Stored profiles describe configuration, not the resolved sign-off policy for a ticket. */
+export interface ApprovalLabelFilter {
+  key: string;
+  value?: string | null;
+  exclude?: boolean;
+}
+
+/** Filters within a condition must all match. */
+export interface ApprovalCondition {
+  stages?: string[];
+  no_kind?: boolean;
+  kinds: string[];
+  risk: boolean | null;
+  labels?: ApprovalLabelFilter[];
+  requester: "any" | "owner" | "non_owner" | "external";
+}
+export interface Approvers {
+  roles: ("owner" | "manager" | "editor")[];
+  members: string[];
+  revision?: string;
+}
+
+export const approverRoles = { owner: "Project owner", manager: "Managers", editor: "Editors" };
+
+export function approverNames({ roles, members }: Approvers) {
+  return [...roles.map((role) => approverRoles[role]), ...members.map((id) => "@" + id)];
+}
+
+export function describeApprovers(approvers: Approvers) {
+  return approverNames(approvers).join(", ");
+}
+
+export interface ApprovalRule {
+  /** Deprecated format-2 display flags; remove in 0.30.0. */
+  enabled?: boolean;
+  required?: boolean;
+  approvers?: Approvers;
+  id: string;
+  name: string;
+  ask_at?: "start" | "completion";
+  when: ApprovalCondition[];
+}
 export interface FactoryWorkRules {
+  approvals?: ApprovalRule[];
   format: number;
   kinds: {
     id: string;
     name: string;
-    file_by?: string;
     start?: { instructions?: string };
-    land?: { owner?: FactoryLandingProfile | null; non_owner?: FactoryLandingProfile | null };
   }[];
-}
-
-export interface FactoryLandingProfile {
-  allowed: boolean;
-  requires: string[];
 }
 
 /** `GET /v1/projects/{id}/factory`: the settings, as the caller's level sees them. */
@@ -73,12 +109,22 @@ export interface FactorySettings {
   permission_level: number;
   work_rules?: FactoryWorkRules | null;
   work_rules_fingerprint?: string;
+  software_template?: FactoryWorkRules;
+  approval_delegation?: boolean;
+  approval_label_filters?: boolean;
+  approval_limits?: { ordinary: number; confirmation_id: string };
+  kind_limit_reached?: boolean;
+  kind_slots_available?: number;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
   work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */
   board_readers?: string[];
   /** Returned only to the project owner; null or omitted when no Home space is linked. */
   home_space_id?: string | null;
+  /** The Space the Lead built for Home, offered to the owner; owner only, and older servers omit it. */
+  home_space_suggestion_id?: string | null;
+  /** Whether the owner hid the Home space suggestion for good; owner only, and older servers omit it. */
+  home_space_suggestion_dismissed?: boolean;
   /** Whether this server offers indexed ticket filters; older servers omit it. */
   ticket_filters?: boolean;
   ticket_action_filters?: { needs: string[]; unknown_counts: boolean };
@@ -88,7 +134,7 @@ export interface FactorySettings {
    */
   ticket_filter_groups?: string[];
   /**
-   * Most helper sessions a role is asked to run at once, from 1 to 20; 10 until set.
+   * Most helper sessions a role is asked to run at once, from 1 to 1000; 10 until set.
    * Returned only for a project with Factory on, and omitted by older servers.
    */
   max_concurrent_helpers?: number;
@@ -232,138 +278,6 @@ export function formatUtcDay(day: number): string {
   return new Date(day * 86_400_000).toISOString().slice(0, 10);
 }
 
-/** Counts of surviving usage events, rather than unique people or completed work. */
-export interface FactoryTelemetry {
-  object: "project.telemetry";
-  project_id: string;
-  first_day: number;
-  last_day: number;
-  counts: Record<string, number>;
-  by_day: { day: number; counts: Record<string, number> }[];
-  approximate: boolean;
-  reasons: string[];
-}
-
-export type FactoryKpiValueStatus = "met" | "missed" | "no_data" | "unavailable" | "not_measured";
-
-export interface FactoryKpiValuePoint {
-  day: number;
-  value: number | null;
-}
-
-/** Values and target results are computed by the server for completed UTC days. */
-export interface FactoryKpiValue {
-  name: string;
-  why: string;
-  metric: string;
-  target: number | null;
-  direction: "at_least" | "at_most" | null;
-  not_measured_reason: string | null;
-  value: number | null;
-  sample_size: number | null;
-  status: FactoryKpiValueStatus;
-  unavailable_reason: string | null;
-  by_day: FactoryKpiValuePoint[];
-  trend: {
-    first_day: number;
-    last_day: number;
-    value: number | null;
-    sample_size: number | null;
-    status: FactoryKpiValueStatus;
-    by_day: FactoryKpiValuePoint[];
-  } | null;
-}
-
-export interface FactoryKpiValues {
-  revision: number | null;
-  readable?: boolean;
-  unreadable_reason?: string | null;
-  first_day: number;
-  last_day: number;
-  kpis: FactoryKpiValue[];
-  approximate: boolean;
-  approximation_reasons: string[];
-  partial: boolean;
-  skipped: number;
-  skipped_by_source: Record<string, number>;
-  /** On a role's read, how its values are attributed; null or absent for the project's. */
-  role_scope?: string | null;
-}
-
-export interface FactoryMergedPr {
-  v: 1;
-  url: string;
-  merged_at: number | null;
-  session_id: string | null;
-  ticket_ids: string[];
-  ticket_count: number;
-}
-
-export interface FactoryPrRefresh {
-  complete: boolean;
-  building?: boolean;
-  generation?: string | null;
-  refreshed_at?: number | null;
-  count?: number | null;
-  skipped_invalid_urls?: number | null;
-}
-
-export interface FactoryPrBuild extends FactoryPrRefresh {
-  building: boolean;
-  progress: { phase: string; sources_read: number } | null;
-}
-
-export interface FactoryMetricPage<T> {
-  items: T[];
-  next_cursor: string | null;
-  unreadable: number;
-}
-
-export interface FactoryMergedPrPage extends FactoryMetricPage<FactoryMergedPr> {
-  refresh: FactoryPrRefresh | null;
-}
-
-/** Caller-reported commit counts, independent of the merged-PR index. */
-export interface FactoryCommitLineStats {
-  v: 1;
-  sha: string;
-  added: number;
-  removed: number;
-  raw_added: number;
-  raw_removed: number;
-  files: number;
-}
-
-export const FACTORY_KPI_METRICS = {
-  merged_prs: { label: "Merged PRs", unit: "count" },
-  spend_usd: { label: "Spend", unit: "USD" },
-  tickets_shipped: { label: "Tickets shipped", unit: "count" },
-  rework_tickets: { label: "Rework tickets", unit: "count" },
-  time_to_merged_median_hours: { label: "Median time to merge", unit: "hours" },
-  time_to_merged_p90_hours: { label: "90th percentile time to merge", unit: "hours" },
-  changes_landed: { label: "Changes landed", unit: "count" },
-  daily_active_humans: { label: "Daily active people", unit: "count" },
-  spend_per_finished_ticket_usd: { label: "Spend per finished ticket", unit: "USD" },
-  none: { label: "Not measured yet", unit: "" },
-} as const;
-
-export interface FactoryKpi {
-  name: string;
-  metric: keyof typeof FACTORY_KPI_METRICS;
-  why: string;
-  target: number | null;
-  direction: "at_least" | "at_most" | null;
-  not_measured_reason: string | null;
-}
-
-/** Definitions only; measured values are provided separately. */
-export interface FactoryKpis {
-  revision: number | null;
-  kpis: FactoryKpi[];
-  readable?: boolean;
-  unreadable_reason?: string;
-}
-
 export interface TicketLabel {
   key: string;
   value: string;
@@ -378,8 +292,11 @@ export interface TicketAsk {
   /** `question`, or the sign-off it waits on. */
   reason: string;
   question: string | null;
+  options?: string[];
   /** The people the server routed it to. */
   responders?: string[];
+  /** People who can settle a Technical review ask; older servers omit it. */
+  deciders?: string[];
   /** Where its `ask` event sits in the ticket's activity. */
   position?: number | null;
   raised_at?: number | null;
@@ -421,6 +338,8 @@ export interface TicketCardStatus {
 }
 
 export interface Ticket {
+  /** Older servers omit it: 0 none, 1 Urgent, 2 High, 3 Medium, 4 Low. */
+  priority?: number;
   id: string;
   /** Optional display number; older servers omit it. */
   number?: number | null;
@@ -472,14 +391,6 @@ export interface TicketSession {
   involvement: string | null;
 }
 
-/** A linked session with its card name and role id, both null when the viewer can't read it. */
-export interface NamedTicketSession extends TicketSession {
-  name: string | null;
-  identity_id: string | null;
-  /** Hidden from the viewer, unlike a session with no name; older servers leave it out. */
-  redacted?: boolean;
-}
-
 /**
  * One linked pull request's state as the viewer saw it: read when the ticket opens (reusing
  * one from the last minute), when its page's links change, and when a chat over it closes. The
@@ -509,6 +420,9 @@ export type TicketPullRequestRead =
 /** Read markers retained independently of disposable ticket pages, indexed by source cursor. */
 export type TicketReadPages = Record<string, TicketReadState[]>;
 
+/** The latest seen position the server acknowledged for each ticket the viewer read. */
+export type TicketSeenAcknowledgements = Record<string, number>;
+
 export interface TicketReadState {
   ticket_id: string;
   last_position: number;
@@ -529,6 +443,8 @@ export interface StageCount extends TicketCount {
 export interface TicketActions {
   needs?: "you" | "input";
   owner?: string | readonly string[];
+  /** Stage lists only; kind counts use group=kind and value instead. */
+  kind?: string;
   onUnsupportedOwnerFilter?: () => void;
 }
 
@@ -601,6 +517,7 @@ export interface TicketPullRequestOutput {
 }
 
 export interface TicketEdit {
+  priority?: 0 | 1 | 2 | 3 | 4;
   outputs?: TicketPullRequestOutput[];
   title?: string;
   description?: string;
@@ -612,31 +529,16 @@ export interface TicketEdit {
 
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
 export const factoryKeys = {
-  memoryEntries: (projectId: string) => ["factory", projectId, "memory-entries"] as const,
-  memoryEntry: (projectId: string, path: string | null) =>
-    ["factory", projectId, "memory-entry", path] as const,
+  connectionRules: (projectId: string, provider: ConnectionRuleProvider) =>
+    ["factory", projectId, "connection-rules", provider] as const,
+  memory: (projectId: string) => ["factory", projectId, "memory"] as const,
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
-  highlightsRefusal: (projectId: string) => ["factory", projectId, "highlights-refused"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
-  telemetry: (projectId: string, days: number) =>
-    ["factory", projectId, "telemetry", days] as const,
-  /** A project's values, or one role's when *identityId* names it. */
-  kpiValues: (projectId: string, days: number, identityId?: string) =>
-    identityId === undefined
-      ? (["factory", projectId, "kpi-values", days] as const)
-      : (["factory", projectId, "kpi-values", days, identityId] as const),
-  kpiValuesAll: (projectId: string) => ["factory", projectId, "kpi-values"] as const,
-  kpiValuesRefusal: (projectId: string) => ["factory", projectId, "kpi-values-refusal"] as const,
-  mergedPrs: (projectId: string) => ["factory", projectId, "merged-prs"] as const,
-  prMetricsRefusal: (projectId: string) => ["factory", projectId, "pr-metrics-refusal"] as const,
-  lineStats: (projectId: string) => ["factory", projectId, "line-stats"] as const,
-  kpis: (projectId: string) => ["factory", projectId, "kpis"] as const,
   mandateProposals: (projectId: string) => ["factory", projectId, "mandate-proposals"] as const,
   mandateProposalState: (projectId: string, proposalId: string) =>
     ["factory", projectId, "mandate-proposal-state", proposalId] as const,
-  kpisRefusal: (projectId: string) => ["factory", projectId, "kpis-refusal"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ownerFilterCandidates: (projectId: string, viewer: string) =>
     [
@@ -658,6 +560,7 @@ export const factoryKeys = {
       viewer,
       actions.needs ?? null,
       actions.owner ?? null,
+      ...(actions.kind === undefined ? [] : ["kind", actions.kind]),
     ] as const,
   boardReadState: (projectId: string, viewer: string | null) =>
     [
@@ -665,6 +568,16 @@ export const factoryKeys = {
       projectId,
       "board",
       "read-state",
+      getOmnigentServerIdentity(),
+      getApiBasePath(),
+      viewer,
+    ] as const,
+  boardSeenAcknowledgements: (projectId: string, viewer: string | null) =>
+    [
+      "factory",
+      projectId,
+      "board",
+      "seen-acknowledgements",
       getOmnigentServerIdentity(),
       getApiBasePath(),
       viewer,
@@ -703,8 +616,21 @@ export interface SlackManagerRecovery {
   failed: string[];
 }
 
+/** A connection's Lead reply settings, as the server reads and saves them. */
+export interface ReplySettings {
+  allow_lead_reply: boolean;
+  ask_ticket_link: boolean;
+  /** Slack only. */
+  post_as_bot?: boolean;
+}
+
+/** Every Slack link and rule view carries its reply settings, for every reader. */
+export interface ReplySettingsView extends ReplySettings {
+  post_as_bot_available: boolean;
+}
+
 /** One Slack channel link; private watcher fields are present only for the project owner. */
-export interface SlackLink {
+export interface SlackLink extends ReplySettingsView {
   manager_task_id?: string;
   retiring_manager_task_id?: string;
   created_manager_task_id?: string | null;
@@ -733,13 +659,64 @@ export interface ProjectConnections {
   configured_count_more: boolean;
   source_scan_complete: boolean;
   sources: {
-    provider: "jira" | "linear" | "github" | "pagerduty";
+    provider: ConnectionRuleProvider;
     automation_count: number;
     states: string[];
   }[];
   slack_count: number;
   slack_count_more: boolean;
 }
+
+const WATCHER_STATE_LABELS: ReadonlyMap<string, string> = new Map([
+  ["active", "Active"],
+  ["completed", "Completed"],
+  ["healthy", "Healthy"],
+  ["paused", "Paused"],
+  ["starting", "Starting"],
+  ["needs_repair", "Needs repair"],
+  ["lead_not_started", "Lead not started"],
+]);
+
+export function watcherStateLabel(state: string): string {
+  return WATCHER_STATE_LABELS.get(state) ?? "Unavailable";
+}
+
+export type WatcherAction = "repair_watcher" | "reconnect_account" | "delivery_recovery";
+
+export function watcherActionLabel(action: WatcherAction | null | undefined): string | undefined {
+  switch (action) {
+    case "repair_watcher":
+      return "Connect a host, then repair the watcher. Repair keeps it paused or active.";
+    case "reconnect_account":
+      return "Reconnect the account that set up this connection.";
+    case "delivery_recovery":
+      return "Start the project's Lead so events can be delivered.";
+    default:
+      return undefined;
+  }
+}
+
+export const CONNECTION_RULE_PROVIDERS = ["jira", "linear", "github", "pagerduty"] as const;
+export type ConnectionRuleProvider = (typeof CONNECTION_RULE_PROVIDERS)[number];
+
+interface ConnectionRuleRead extends ReplySettingsView {
+  object: "project.connection_rule";
+  id: string;
+  project_id: string;
+  provider: ConnectionRuleProvider;
+  source_label: string;
+  desired_state: string;
+  health: { state: string; action?: WatcherAction | null };
+  events: string[];
+  can_manage: false;
+}
+
+interface ConnectionRuleManager extends Omit<ConnectionRuleRead, "can_manage" | "health"> {
+  can_manage: true;
+  health: { state: string; action: WatcherAction | null };
+}
+
+export type ConnectionRule = ConnectionRuleRead | ConnectionRuleManager;
 
 /** A refused write, said plainly: the server stays the judge of who may do what. */
 export function writeErrorMessage(error: unknown): string {
@@ -760,8 +737,7 @@ export function factoryFilesUnsupported(error: unknown): boolean {
 }
 
 const PAGE = 50;
-/** Linked sessions an agent tooltip names; the server's largest ticket page. */
-const TICKET_SESSION_NAMES = 100;
+export const TICKET_EVENTS_PAGE_SIZE = PAGE;
 
 function projectPath(projectId: string, rest = ""): string {
   return `/v1/projects/${encodeURIComponent(projectId)}${rest}`;
@@ -784,7 +760,69 @@ function query(
   return text ? `?${text}` : "";
 }
 
-export { request as factoryRequest };
+// Deprecated previous-response fields; remove compatibility in 0.30.0.
+function normalizeApproval<T extends { id: string }>(
+  approval: T & { key?: string; required?: boolean; enabled?: boolean },
+): T {
+  const normalized = { ...approval, id: approval.id ?? approval.key ?? "" };
+  delete normalized.key;
+  delete normalized.required;
+  delete normalized.enabled;
+  return normalized;
+}
+
+function normalizeWorkRules(rules: FactoryWorkRules): FactoryWorkRules {
+  return {
+    ...rules,
+    approvals: rules.approvals?.map((rule) => ({
+      ...normalizeApproval(rule),
+      ...(rules.format === 2 && { enabled: rule.enabled, required: rule.required }),
+      when: rule.when.map((group) => ({ ...group, stages: group.stages ?? [] })),
+    })),
+  };
+}
+
+function normalizeFactoryResponse<T>(value: T): T {
+  if (!value || typeof value !== "object") return value;
+  if ("work_rules" in value || "software_template" in value) {
+    const settings = value as T & FactorySettings;
+    // Deprecated confirmation_key response alias; remove in 0.30.0.
+    const limits = settings.approval_limits as FactorySettings["approval_limits"] & {
+      confirmation_key?: string;
+    };
+    return {
+      ...settings,
+      ...(limits && {
+        approval_limits: {
+          ...limits,
+          confirmation_id: limits.confirmation_id ?? limits.confirmation_key ?? "",
+        },
+      }),
+      ...(settings.work_rules && { work_rules: normalizeWorkRules(settings.work_rules) }),
+      ...(settings.software_template && {
+        software_template: normalizeWorkRules(settings.software_template),
+      }),
+    };
+  }
+  return value;
+}
+
+/** Normalizes a sign-offs response; an older server may return pending rows without approvals. */
+function normalizeTicketSignOffs(signOffs: TicketSignOffs): TicketSignOffs {
+  return {
+    ...signOffs,
+    approvals: signOffs.approvals?.map((row) => ({
+      ...normalizeApproval(row),
+      ...(row.required === false && { required: false }),
+      stages: row.stages ?? [],
+    })),
+    pending: signOffs.pending.map((row) => ({
+      ...normalizeApproval(row),
+      stages: (row as { stages?: string[] }).stages ?? [],
+    })),
+    stored_commits: (signOffs.stored_commits ?? []).map(normalizeApproval),
+  };
+}
 
 async function request<T>(
   path: string,
@@ -798,7 +836,7 @@ async function request<T>(
         ? await managerSetupFetch(path, init)
         : await authenticatedFetch(path, init);
     if (!res.ok) throw await apiErrorFromResponse(res);
-    const value = (await res.json()) as T;
+    const value = normalizeFactoryResponse((await res.json()) as T);
     observer?.succeeded();
     return value;
   } catch (error) {
@@ -877,11 +915,12 @@ export function listFactoryMemoryEntries(
   projectId: string,
   pageToken: string | null,
   signal?: AbortSignal,
+  pathPrefix = "/",
 ): Promise<FactoryMemoryPage> {
   return request(
     projectPath(
       projectId,
-      `/memory/entries${query({ path_prefix: "/", page_size: 50, page_token: pageToken })}`,
+      `/memory/entries${query({ path_prefix: pathPrefix, page_size: 50, page_token: pageToken })}`,
     ),
     { signal },
   );
@@ -895,80 +934,44 @@ export function getFactoryMemoryEntry(
   return request(projectPath(projectId, `/memory/entry${query({ path })}`), { signal });
 }
 
-export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
-  return request(projectPath(projectId, `/telemetry${query({ days })}`));
-}
-
-/** A project's KPI values, or one role's own when *identityId* names it. */
-export function getFactoryKpiValues(
+export function searchFactoryMemoryEntries(
   projectId: string,
-  days: number,
+  text: string,
+  pageToken: string | null,
   signal?: AbortSignal,
-  identityId?: string,
-): Promise<FactoryKpiValues> {
-  return request(
-    projectPath(projectId, `/kpis/values${query({ days, identity_id: identityId })}`),
-    { signal },
-  );
-}
-
-export function listFactoryMergedPrs(
-  projectId: string,
-  after: string | null = null,
-  signal?: AbortSignal,
-): Promise<FactoryMergedPrPage> {
-  return request(
-    projectPath(projectId, `/factory/beta/merged-prs${query({ after, limit: PAGE })}`),
-    {
-      signal,
-    },
-  );
-}
-
-export function rebuildFactoryMergedPrs(
-  projectId: string,
-  signal?: AbortSignal,
-): Promise<FactoryPrBuild> {
-  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), {
+): Promise<{ hits: FactoryMemoryPage["entries"]; next_page_token: string | null }> {
+  return request(projectPath(projectId, "/memory/search"), {
     method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ query: text, path_prefix: "/", limit: 50, page_token: pageToken }),
+    retryRateLimited: true,
     signal,
   });
 }
 
-export function listFactoryLineStats(
-  projectId: string,
-  after: string | null = null,
-  signal?: AbortSignal,
-): Promise<FactoryMetricPage<FactoryCommitLineStats>> {
-  return request(
-    projectPath(projectId, `/factory/beta/line-stats${query({ after, limit: PAGE })}`),
-    {
-      signal,
-    },
+export function saveFactoryMemoryEntry(projectId: string, path: string, text: string) {
+  return send<FactoryMemoryEntry>(
+    projectPath(projectId, "/memory/entry"),
+    "PUT",
+    { path, text },
+    false,
+    { retryRateLimited: false },
   );
 }
 
-export function getFactoryKpis(projectId: string): Promise<FactoryKpis> {
-  return request(projectPath(projectId, "/kpis"));
-}
-
-/** Append a revision only if nobody has changed the definitions since this edit began. */
-export async function setFactoryKpis(
-  projectId: string,
-  kpis: FactoryKpi[],
-  baseRevision: number,
-): Promise<FactoryKpis> {
-  const res = await authenticatedFetch(projectPath(projectId, "/kpis"), {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ kpis, base_revision: baseRevision }),
+export function deleteFactoryMemoryEntry(projectId: string, path: string) {
+  return request<{ deleted: boolean }>(projectPath(projectId, `/memory/entry${query({ path })}`), {
+    method: "DELETE",
+    retryRateLimited: false,
   });
-  return readFactoryFormResponse(res);
 }
 
 export async function updateWorkRules(
   projectId: string,
-  rules: FactoryWorkRules,
+  rules:
+    | FactoryWorkRules
+    | { action: "add_kinds"; kinds: Omit<FactoryWorkRules["kinds"][number], "id">[] }
+    | { action: "add" | "remove"; value: string; start?: { instructions?: string } },
   fingerprint: string | undefined,
 ): Promise<FactorySettings> {
   const res = await authenticatedFetch(projectPath(projectId, "/factory/settings"), {
@@ -1004,7 +1007,7 @@ async function readFactoryFormResponse<T>(res: Response): Promise<T> {
     }
     throw await apiErrorFromResponse(res);
   }
-  return (await res.json()) as T;
+  return normalizeFactoryResponse((await res.json()) as T);
 }
 
 /** The owner's opt-in state; an off or unavailable Factory project reads as absent. */
@@ -1033,6 +1036,80 @@ export function listSlackLinks(
   after: string | null = null,
 ): Promise<Page<SlackLink>> {
   return request(projectPath(projectId, `/slack/links${query({ after, limit: PAGE })}`));
+}
+
+function validateConnectionRule(rule: ConnectionRule): ConnectionRule {
+  if (
+    !rule ||
+    rule.object !== "project.connection_rule" ||
+    typeof rule.id !== "string" ||
+    typeof rule.project_id !== "string" ||
+    !CONNECTION_RULE_PROVIDERS.includes(rule.provider) ||
+    typeof rule.source_label !== "string" ||
+    typeof rule.desired_state !== "string" ||
+    typeof rule.health?.state !== "string" ||
+    (rule.health.action != null && typeof rule.health.action !== "string") ||
+    (rule.can_manage && rule.health.action === undefined) ||
+    !Array.isArray(rule.events) ||
+    !rule.events.every((event) => typeof event === "string") ||
+    typeof rule.can_manage !== "boolean"
+  )
+    throw new Error("Invalid connection rule response");
+  return rule;
+}
+
+/** One manually requested page, in rule-id order, with at most 50 rows. */
+export async function listConnectionRules(
+  projectId: string,
+  provider: ConnectionRuleProvider,
+  after: string | null,
+  signal?: AbortSignal,
+): Promise<Page<ConnectionRule>> {
+  const page = await request<Page<ConnectionRule>>(
+    projectPath(projectId, `/connections/rules${query({ provider, after, limit: PAGE })}`),
+    { signal, retryRouting: false },
+  );
+  if (
+    !page ||
+    !Array.isArray(page.data) ||
+    page.data.length > PAGE ||
+    (page.next_cursor !== null && typeof page.next_cursor !== "string")
+  )
+    throw new Error("Invalid connection rules page");
+  for (const row of page.data) {
+    const rule = validateConnectionRule(row);
+    if (rule.project_id !== projectId || rule.provider !== provider)
+      throw new Error("Unexpected connection rule");
+  }
+  return page;
+}
+
+/** Replace a rule's reply settings (owner only); rules have no Post as @omni. */
+export async function saveConnectionRuleReplySettings(
+  projectId: string,
+  ruleId: string,
+  { allow_lead_reply, ask_ticket_link }: ReplySettings,
+): Promise<ConnectionRule> {
+  return validateConnectionRule(
+    await send(
+      projectPath(projectId, `/connections/rules/${encodeURIComponent(ruleId)}/reply-settings`),
+      "PUT",
+      { allow_lead_reply, ask_ticket_link },
+    ),
+  );
+}
+
+/** Replace a Slack link's reply settings (owner only). */
+export function saveSlackReplySettings(
+  projectId: string,
+  linkId: string,
+  { allow_lead_reply, ask_ticket_link, post_as_bot }: ReplySettings,
+): Promise<SlackLink> {
+  return send(
+    projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}/reply-settings`),
+    "PUT",
+    { allow_lead_reply, ask_ticket_link, post_as_bot },
+  );
 }
 
 /** Link a Slack channel to a Factory project (owner only). */
@@ -1120,6 +1197,15 @@ async function ticketPage(
   };
 }
 
+function kindFiltered<T>(page: T, kind: string | undefined): T {
+  if (kind !== undefined) {
+    const applied = page as { group?: unknown; value?: unknown };
+    if (applied.group !== "kind" || applied.value !== kind)
+      throw new ApiError("This server can't filter tickets by Kind.", 409, null);
+  }
+  return page;
+}
+
 /** One page of a stage's tickets, newest first. */
 export function listTickets(
   projectId: string,
@@ -1131,11 +1217,11 @@ export function listTickets(
   return ticketPage(
     projectPath(
       projectId,
-      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions) })}`,
+      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions), kind: actions.kind })}`,
     ),
     signal,
     actions,
-  );
+  ).then((page) => kindFiltered(page, actions.kind));
 }
 
 /** One page of the project's tickets, newest first, in one stage or, without `stageId`, all of them. */
@@ -1183,12 +1269,7 @@ export async function listCellTickets(
     ...actions,
     owner: params.owner,
   });
-  if (filter.group === "kind") {
-    const applied = page as Page<Ticket> & { group?: unknown; value?: unknown };
-    if (applied.group !== "kind" || applied.value !== filter.value)
-      throw new ApiError("This server does not support grouping by Kind.", 409, null);
-  }
-  return page;
+  return kindFiltered(page, filter.group === "kind" ? filter.value : undefined);
 }
 
 /** One page of the lanes the board splits into when grouped by *group*. */
@@ -1270,12 +1351,13 @@ export function listTicketEvents(
   after: string | null,
   newestFirst = false,
   sincePosition?: number,
+  beforePosition?: number,
 ): Promise<Page<TicketEvent>> {
   return request(
     ticketPath(
       projectId,
       ticketId,
-      `/events${query({ after, limit: PAGE, newest_first: newestFirst ? "true" : undefined, since_position: sincePosition })}`,
+      `/events${query({ after, limit: TICKET_EVENTS_PAGE_SIZE, newest_first: newestFirst ? "true" : undefined, since_position: sincePosition, before_position: beforePosition })}`,
     ),
   );
 }
@@ -1288,35 +1370,39 @@ export function listTicketSessions(
   return request(ticketPath(projectId, ticketId, `/sessions${query({ after, limit: PAGE })}`));
 }
 
-/** The first page of the ticket's linked sessions, named as its card names them. */
-export function listTicketSessionNames(
-  projectId: string,
-  ticketId: string,
-): Promise<Page<NamedTicketSession>> {
-  return request(
-    ticketPath(
-      projectId,
-      ticketId,
-      `/sessions${query({ limit: TICKET_SESSION_NAMES, names: "true" })}`,
-    ),
-  );
-}
-
 export interface TicketSignOffs {
+  membership?: string | null;
+  approvals?: {
+    id: string;
+    name: string;
+    /** Deprecated legacy Optional display; remove in 0.30.0. */
+    required?: boolean;
+    stages: string[];
+    ask_at?: "start" | "completion";
+    applies: boolean;
+    recorded: boolean;
+    approvers?: Approvers;
+    approved_by?: string | null;
+    scope: "ticket" | "commit";
+    action: "approve" | "withdraw" | null;
+    unavailable_reason: string | null;
+  }[];
   snapshot: string;
   last_position: number;
   pending: {
-    key: string;
+    id: string;
     scope: "ticket" | "commit";
     eligible: boolean;
     action: "approve" | null;
     unavailable_reason: string | null;
   }[];
-  stored_commits: { key: string; sha: string; freshness: "unverified" }[];
+  stored_commits: { id: string; sha: string; freshness: "unverified" }[];
 }
 
 export interface TicketSignOffSubmission {
-  key: "product-ok" | "risk-ok";
+  sha?: string;
+  id: string;
+  withdraw?: boolean;
   snapshot: string;
 }
 
@@ -1326,7 +1412,9 @@ export function getTicketSignOffs(
   ticketId: string,
   signal?: AbortSignal,
 ): Promise<TicketSignOffs> {
-  return request(ticketPath(projectId, ticketId, "/sign-offs"), { signal });
+  return request<TicketSignOffs>(ticketPath(projectId, ticketId, "/sign-offs"), { signal }).then(
+    normalizeTicketSignOffs,
+  );
 }
 
 /** An explicit human decision against a requirement snapshot; never retried automatically. */
@@ -1335,7 +1423,15 @@ export function approveTicketSignOff(
   ticketId: string,
   submission: TicketSignOffSubmission,
 ): Promise<TicketSignOffs> {
-  return send(ticketPath(projectId, ticketId, "/sign-offs"), "POST", submission);
+  // Deprecated key-only requests support older servers; remove in 0.30.0.
+  const { id, ...decision } = submission;
+  return send<TicketSignOffs>(
+    ticketPath(projectId, ticketId, "/sign-offs"),
+    "POST",
+    { ...decision, key: id },
+    false,
+    { retryRateLimited: false },
+  ).then(normalizeTicketSignOffs);
 }
 
 /** One page of the ticket's linked pull requests, newest first; a link can recur later. */
@@ -1359,7 +1455,7 @@ export function getTicketPullRequestStatuses(
 /** File a ticket in the project's first stage. */
 export function createTicket(
   projectId: string,
-  ticket: { title: string; description: string },
+  ticket: { title: string; description: string; labels?: TicketLabel[] },
 ): Promise<Ticket> {
   // A new ticket only adds, so one the rate limiter refused waits out the limit and is sent again.
   return send(projectPath(projectId, "/tickets"), "POST", ticket, false, {
@@ -1409,8 +1505,27 @@ export function markTicketSeen(
 /** One page of projects shared with the caller while Factory is enabled. */
 export function listSharedFactoryProjects(
   after: string | null,
+  signal?: AbortSignal,
 ): Promise<Page<{ id: string; name: string; owner_id?: string | null }>> {
-  return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`);
+  return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`, { signal });
+}
+
+/** A bounded shared-project window, including pages with no visible projects. */
+export async function listBoardReaderSharedProjects(signal?: AbortSignal) {
+  const projects: Awaited<ReturnType<typeof listSharedFactoryProjects>>["data"] = [];
+  const cursors = new Set<string>();
+  let after: string | null = null;
+  for (let pageIndex = 0; pageIndex < 5; pageIndex++) {
+    // Each request needs the preceding page's cursor.
+    // eslint-disable-next-line no-await-in-loop
+    const page = await listSharedFactoryProjects(after, signal);
+    projects.push(...page.data);
+    if (page.next_cursor === null) return { projects, truncated: false };
+    if (cursors.has(page.next_cursor)) throw new Error("Shared project paging did not advance");
+    cursors.add(page.next_cursor);
+    after = page.next_cursor;
+  }
+  return { projects, truncated: true };
 }
 
 /** The levels a Factory project is shared at, lowest first, as its share routes name them. */
@@ -1427,9 +1542,15 @@ export interface FactoryShare {
   factory_enabled: boolean;
 }
 
+export interface FactorySharesPage extends Page<FactoryShare> {
+  /** Live deployment policy; older servers omit this and offer all three levels. */
+  grantable_levels?: FactoryShareLevel[];
+}
+
 /** Only a Manager, the owner included, may list, grant or revoke a project's shares. */
 export function canManageShares(level: number): boolean {
-  return level >= LEVEL_MANAGE;
+  // Ranked, so a Comment grant (raw value 5) does not count as Manager.
+  return grantCovers(level, LEVEL_MANAGE);
 }
 
 /** A project's shares, apart from `factoryKeys` so a share change refreshes only them. */
@@ -1449,7 +1570,7 @@ function sharePath(projectId: string, userId?: string): string {
 export function listFactoryShares(
   projectId: string,
   after: string | null,
-): Promise<Page<FactoryShare>> {
+): Promise<FactorySharesPage> {
   return request(`${sharePath(projectId)}${query({ after, limit: SHARE_PAGE })}`);
 }
 
@@ -1481,6 +1602,19 @@ export interface ProjectIdentity {
   session_overrides: Record<string, unknown>;
   /** The session bound to the identity; it may have ended since. */
   active_session_id: string | null;
+  /** Optional sidebar summary; older servers omit it. */
+  active_session?: {
+    id: string;
+    title: string | null;
+    state: string;
+    pending_elicitations_count: number;
+    blocked_on: string | null;
+    updated_at: number;
+    host_id?: string | null;
+    harness?: string | null;
+    sandbox_status?: "starting" | "failed" | null;
+    is_sandbox?: boolean;
+  } | null;
   session_started_by?: string;
   session_stopped_by?: string;
   /** Set when an agent created the identity. */
@@ -1532,6 +1666,8 @@ export interface IdentitySessionStart {
   identity_id: string;
   session_id: string;
   created: boolean;
+  previous_session_id?: string;
+  session_notice?: string;
 }
 
 /** The Lead's id in the API. */
@@ -1676,12 +1812,19 @@ function identityPath(projectId: string, identityId: string, rest = ""): string 
 /** One bounded page of project identities, oldest first, with optional cancellation. */
 export async function listIdentities(
   projectId: string,
-  { after = null, signal }: { after?: string | null; signal?: AbortSignal } = {},
+  {
+    after = null,
+    signal,
+    includeSessions = false,
+  }: { after?: string | null; signal?: AbortSignal; includeSessions?: boolean } = {},
 ): Promise<IdentityPage> {
   const observer = observeFactoryRoleResource(projectId, "identities", signal);
   try {
     const page = await request<IdentityPage>(
-      projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
+      projectPath(
+        projectId,
+        `/identities${query({ after, limit: IDENTITY_PAGE, include_sessions: includeSessions ? "true" : undefined })}`,
+      ),
       { signal },
     );
     const value = { ...page, data: page.data.map(normalizeIdentity) };
@@ -1766,18 +1909,41 @@ export function deleteIdentity(
  * The route takes no body: the identity is in the path, and the server applies
  * only the identity's own settings.
  */
-export function startIdentitySession(
+export async function startIdentitySession(
   projectId: string,
   identityId: string,
 ): Promise<IdentitySessionStart> {
-  return request(identityPath(projectId, identityId, "/session"), { method: "POST" });
+  // Before a routing refusal, Start only makes idempotent repairs to stale sessions and
+  // role agents. A resend repeats them harmlessly, just like a second click.
+  const started = await request<IdentitySessionStart>(
+    identityPath(projectId, identityId, "/session"),
+    { method: "POST" },
+    true,
+  );
+  const previousSessionId = started.previous_session_id;
+  if (started.session_notice) {
+    toast.info(started.session_notice, {
+      ...(previousSessionId && {
+        action: {
+          label: "Open previous session",
+          onClick: () => window.location.assign(previousSessionHref(previousSessionId)),
+        },
+      }),
+    });
+  }
+  return started;
+}
+
+/** The previous session's page, under the deployment's base path. */
+export function previousSessionHref(sessionId: string): string {
+  return withBasePath(`/c/${encodeURIComponent(sessionId)}`);
 }
 
 export function stopIdentitySession(
   projectId: string,
   identityId: string,
 ): Promise<{ session_id: string | null; stopped: boolean }> {
-  // Archive routing refusals precede writes, so the bounded setup replay is safe here too.
+  // Stop routing refusals precede writes, so the bounded setup replay is safe here too.
   return request(identityPath(projectId, identityId, "/session/stop"), { method: "POST" }, true);
 }
 
@@ -1825,9 +1991,71 @@ export function setReviewStage(projectId: string, stageId: string): Promise<Fact
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { review_stage: stageId });
 }
 
+/** Hide the project's Home space suggestion for good (the owner, in person). */
+export function dismissHomeSpaceSuggestion(projectId: string): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", {
+    home_space_suggestion_dismissed: true,
+  });
+}
+
 /** Link or unlink the Space shown in the project's Home tab (the owner, in person). */
-export function setHomeSpace(projectId: string, spaceId: string | null): Promise<FactorySettings> {
-  return send(projectPath(projectId, "/factory/settings"), "PATCH", { home_space_id: spaceId });
+export async function setHomeSpace(
+  projectId: string,
+  spaceId: string | null,
+  expectedHomeSpaceId?: string,
+): Promise<FactorySettings> {
+  const path = projectPath(projectId, "/factory/settings");
+  const res = await authenticatedFetch(path, {
+    method: "PATCH",
+    retryRateLimited: true,
+    replaces: `factory-project:${projectId}:home_space`,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      home_space_id: spaceId,
+      ...(expectedHomeSpaceId === undefined ? {} : { expected_home_space_id: expectedHomeSpaceId }),
+    }),
+  });
+  if (
+    spaceId === null &&
+    expectedHomeSpaceId !== undefined &&
+    (await refusesExpectedHomeSpace(res))
+  ) {
+    return setHomeSpace(projectId, null);
+  }
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return normalizeFactoryResponse((await res.json()) as FactorySettings);
+}
+
+/**
+ * Link *spaceId* as Home only while none is linked (the owner, in person). A server that can't
+ * check that refuses the request, and it isn't retried, so an existing Home is never replaced.
+ */
+export function linkHomeSpaceIfEmpty(projectId: string, spaceId: string): Promise<FactorySettings> {
+  return send(
+    projectPath(projectId, "/factory/settings"),
+    "PATCH",
+    { home_space_id: spaceId, require_no_home_space: true },
+    false,
+    { retryRateLimited: true, replaces: `factory-project:${projectId}:home_space` },
+  );
+}
+
+/** Older servers reject the conditional unlink field before applying any changes. */
+async function refusesExpectedHomeSpace(res: Response): Promise<boolean> {
+  if (res.status !== 422) return false;
+  const body = (await res
+    .clone()
+    .json()
+    .catch(() => null)) as { detail?: unknown } | null;
+  return (
+    Array.isArray(body?.detail) &&
+    body.detail.some(
+      (issue: { type?: unknown; loc?: unknown }) =>
+        issue?.type === "extra_forbidden" &&
+        Array.isArray(issue.loc) &&
+        issue.loc.at(-1) === "expected_home_space_id",
+    )
+  );
 }
 
 /** Files and ticket attachments share the project's authorized content endpoint. */
@@ -2018,4 +2246,51 @@ export async function readProjectFileContent(url: string, signal?: AbortSignal):
   const response = await authenticatedFetch(url, { signal });
   if (!response.ok) throw await apiErrorFromResponse(response);
   return response.blob();
+}
+
+/** A Lead edit keeps current kind ids and leaves new ones for the server to assign. */
+export interface RoleWorkRules {
+  format: 3;
+  kinds: { id?: string | null; name: string; start?: { instructions?: string } }[];
+  approvals: ApprovalRule[];
+}
+
+export type WorkRulesProposalStatus =
+  | {
+      id: string;
+      state: "pending";
+      rules: RoleWorkRules;
+      reasons: string[];
+      changes?: string[];
+      base_revision: string;
+      stale: boolean;
+    }
+  | { id: string; state: "accepted" }
+  | { id: string; state: "dismissed" }
+  | { id: string; state: "replaced" };
+
+function workRulesProposalPath(projectId: string, proposalId: string): string {
+  return projectPath(projectId, `/factory/work-rules-proposals/${encodeURIComponent(proposalId)}`);
+}
+
+export function getWorkRulesProposalState(
+  projectId: string,
+  proposalId: string,
+): Promise<WorkRulesProposalStatus> {
+  return request(workRulesProposalPath(projectId, proposalId));
+}
+
+/** Only the project owner, in person, can accept an approval change. */
+export function acceptWorkRulesProposal(
+  projectId: string,
+  proposalId: string,
+): Promise<{ accepted: boolean }> {
+  return request(`${workRulesProposalPath(projectId, proposalId)}/accept`, { method: "POST" });
+}
+
+export function dismissWorkRulesProposal(
+  projectId: string,
+  proposalId: string,
+): Promise<{ dismissed: boolean }> {
+  return request(`${workRulesProposalPath(projectId, proposalId)}/dismiss`, { method: "POST" });
 }

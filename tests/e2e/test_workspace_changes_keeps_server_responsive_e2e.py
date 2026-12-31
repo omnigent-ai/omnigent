@@ -10,10 +10,13 @@ server waits behind it.
 The server and runner are real, and nothing is slowed. The workspace is a git
 repository with 9,900 untracked build outputs, just under the runner's
 10,000-entry listing cap. A few Changes panels list the changes at once while a probe GETs
-``/health`` every 25 ms. Every probe call that overlaps the listings must answer
-within the limit, and each listing must carry every file. The probe runs outside
-pytest so its GC cannot inflate server latency. On failure, pytest GC pauses and
-listing milestones help locate the stall.
+``/health`` every 25 ms. The server must never keep its loop from running for
+longer than the limit while it uses CPU itself, every probe call must answer
+within a looser wall-clock limit, and each listing must carry every file. A CI
+machine can pause the whole server for longer than the first limit; the server
+uses almost no CPU then, which tells the pause apart from a regression. On
+failure, correlate probe stages with server loop lag, GC pauses and listing
+milestones.
 
 Run:
     uv run --no-sync pytest \\
@@ -39,8 +42,11 @@ import yaml
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from tests._helpers.loop_responsiveness import (
+    SERVER_LOOP_TIMINGS_BOOTSTRAP,
+    GCRecorder,
     ProbeWindow,
     assert_responsive,
+    format_stall_diagnostics,
     out_of_process_probe,
 )
 from tests._helpers.server_runner import server_runner
@@ -51,10 +57,11 @@ _REPO = Path(__file__).resolve().parents[2]
 # few files the runner itself adds to the workspace.
 _FILE_COUNT = 9_900
 _LISTINGS = 3
-# A healthy call answers in a few milliseconds during the listings. Parsing and
-# rendering one 10,000-entry listing on the loop holds every call for well over
-# 100 ms.
-_MAX_PROBE_LATENCY_S = 0.05
+# Server CPU time, on any thread, while the loop is late. Healthy is a few milliseconds.
+# Parsing and rendering one 10,000-entry listing on the loop takes well over 100 ms.
+_MAX_LOOP_HOLD_CPU_S = 0.05
+# Catches a loop blocked without using CPU. Machine pauses have reached 0.15 s here.
+_MAX_PROBE_LATENCY_S = 0.5
 _MIN_PROBE_CALLS = 5
 
 
@@ -122,9 +129,15 @@ def test_listing_a_large_set_of_workspace_changes_keeps_other_requests_fast(
 ) -> None:
     # The runner's sockets live under TMPDIR; keep it short for the AF_UNIX path limit.
     runner_tmp = tempfile.mkdtemp(prefix="changes-loop-", dir="/tmp")
+    server_timings = tmp_path / "server-timings.json"
     try:
         with (
-            server_runner(tmp_path / "stack", server_cwd=_REPO) as stack,
+            server_runner(
+                tmp_path / "stack",
+                server_cwd=_REPO,
+                server_bootstrap=SERVER_LOOP_TIMINGS_BOOTSTRAP,
+                server_env={"E2E_SERVER_TIMINGS": str(server_timings)},
+            ) as stack,
             httpx.Client(base_url=stack.base_url, trust_env=False, timeout=120.0) as client,
         ):
             expected = _untracked_build_outputs(stack.workspace, _FILE_COUNT)
@@ -137,17 +150,7 @@ def test_listing_a_large_set_of_workspace_changes_keeps_other_requests_fast(
             start_together = threading.Barrier(_LISTINGS)
 
             listing_events: list[tuple[float, str]] = []
-            gc_starts: dict[int, float] = {}
-            gc_pauses: list[tuple[int, float, float]] = []
-
-            def record_gc(phase: str, info: dict[str, int]) -> None:
-                generation = info["generation"]
-                now = time.monotonic()
-                if phase == "start":
-                    gc_starts[generation] = now
-                elif generation in gc_starts:
-                    start = gc_starts.pop(generation)
-                    gc_pauses.append((generation, start, now - start))
+            record_gc = GCRecorder()
 
             def list_changes(index: int) -> httpx.Response:
                 with httpx.Client(base_url=stack.base_url, trust_env=False, timeout=120.0) as own:
@@ -218,35 +221,29 @@ def test_listing_a_large_set_of_workspace_changes_keeps_other_requests_fast(
         assert_responsive(window, max_latency_s=_MAX_PROBE_LATENCY_S, min_samples=_MIN_PROBE_CALLS)
     except AssertionError as stalled:
         problems.append(str(stalled))
-    if problems:
-        diagnostics = ["Stall diagnostics (monotonic offsets from listing window start):"]
-        for sample in window.samples:
-            if sample.latency_s <= _MAX_PROBE_LATENCY_S:
-                continue
-            collections = [
-                f"gen{generation} +{start - started:.3f}s {duration * 1000:.1f} ms"
-                for generation, start, duration in gc_pauses
-                if duration >= 0.005
-                and start <= sample.finished
-                and start + duration >= sample.started
-            ]
-            milestones = [
-                f"{event} +{at - started:.3f}s"
-                for at, event in sorted(listing_events)
-                if sample.started - 0.05 <= at <= sample.finished + 0.05
-            ]
-            diagnostics.append(
-                f"  subprocess +{sample.started - started:.3f}s {sample.latency_s * 1000:.1f} ms: "
-                f"GC: {', '.join(collections) or 'none >=5 ms'}; "
-                f"listings: {', '.join(milestones) or 'none nearby'}"
+    timings = json.loads(server_timings.read_text()) if server_timings.exists() else None
+    if timings is None:
+        problems.append("the server wrote no loop timings")
+    else:
+        hold_cpu_s = max(
+            (cpu for cpu, due, now in timings["loop_holds"] if due <= ended and now >= started),
+            default=0.0,
+        )
+        print(f"busiest loop hold: {hold_cpu_s * 1000:.1f} ms of server CPU")
+        if hold_cpu_s > _MAX_LOOP_HOLD_CPU_S:
+            problems.append(
+                f"the server held its loop with {hold_cpu_s * 1000:.0f} ms of its own work "
+                f"(limit {_MAX_LOOP_HOLD_CPU_S * 1000:.0f} ms)"
             )
-        diagnostics.extend(
-            f"  pytest GC gen{generation} +{start - started:.3f}s {duration * 1000:.1f} ms"
-            for generation, start, duration in gc_pauses
-            if duration >= 0.005
+    if problems:
+        problems.append(
+            format_stall_diagnostics(
+                window,
+                independent_samples,
+                started_wall=started_wall,
+                server_events=timings["events"] if timings is not None else None,
+                pytest_gc_pauses=record_gc.pauses,
+                milestones=listing_events,
+            )
         )
-        diagnostics.extend(
-            f"  {event} +{at - started:.3f}s" for at, event in sorted(listing_events)
-        )
-        problems.append("\n".join(diagnostics))
     assert not problems, "\n\n".join(problems)

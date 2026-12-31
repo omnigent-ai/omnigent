@@ -8,8 +8,9 @@ identity's agent; everyone else sees only which of them are set.
 A Manager in person edits protected identities (the Lead, and the chosen router
 and reviewers), deletes, retires and restores identities, and chooses the router
 and reviewers.
-An agent acts at its user's level, may edit only unprotected identities an agent
-created, and never sets owner-only overrides.
+An agent acts at its own principal's level and never sets owner-only overrides.
+The current router may edit protected identities' names and instructions; other
+agents may edit only unprotected identities, whoever created them.
 
 Each function takes a caller that has passed the Factory gate, and re-checks the
 level it needs, so routes and tools share one set of rules.
@@ -25,11 +26,12 @@ from typing import Any
 from fastapi import HTTPException, Request
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import current_workspace_id
+from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
+from omnigent.db.envelope_rows import get_envelope_row
 from omnigent.db.utils import now_epoch
-from omnigent.entities import Agent, Project
+from omnigent.entities import Agent, Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, not_found
+from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, agent_caller, not_found
 from omnigent.factory.agent_rules import (
     find_agent,
     require_spec_keeps_approval,
@@ -55,9 +57,12 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import factory_settings, validate_reviewers
 from omnigent.factory.role_agents import (
     PreparedAgent,
+    effective_native_copy,
     minted_role_agent_id,
+    native_role_copy_source,
     prepare_role_agent,
     role_agent_id,
+    split_agent_reference,
 )
 from omnigent.factory.role_launch import (
     MissingRolePermissionDefault,
@@ -67,7 +72,11 @@ from omnigent.factory.role_launch import (
     role_permission_args,
 )
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.session_overlay import uses_sandbox_placement, with_project_defaults
+from omnigent.factory.session_overlay import (
+    SANDBOX_HOST_CHOICE,
+    uses_sandbox_placement,
+    with_project_defaults,
+)
 from omnigent.factory.ticket_store import parse_id
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -96,12 +105,20 @@ def _identity_not_found() -> OmnigentError:
 class _RoleAgents:
     """One request's agent rows, including misses and host-specific default choices."""
 
-    def __init__(self, factory: FactoryRuntime, project: Project, request: Request | None):
+    def __init__(
+        self,
+        factory: FactoryRuntime,
+        project: Project,
+        request: Request | None,
+        *,
+        router_session: Conversation | None = None,
+    ):
         self.factory = factory
         self.project = project
         self.host_store = getattr(request.app.state, "host_store", None) if request else None
         self.hosts: dict[str, Host] | None = None
         self.request = request
+        self.router_session = router_session
         self.agents: dict[str, Agent | None] = {}
         self.by_name: dict[str, Agent | None] = {}
         self.defaults: dict[str | None, Agent | None] = {}
@@ -112,7 +129,11 @@ class _RoleAgents:
         store = self.factory.agent_store
         if not identities or store is None:
             return
-        requested = {identity.agent_id for identity in identities if identity.agent_id}
+        references = {
+            identity.id: split_agent_reference(self.project, identity.id, identity.agent_id)
+            for identity in identities
+        }
+        requested = {agent_id for pair in references.values() for agent_id in pair if agent_id}
         project_agent = self.project.config.get("agent_id")
         if isinstance(project_agent, str):
             requested.add(project_agent)
@@ -120,7 +141,7 @@ class _RoleAgents:
         agent_ids = {agent_id for agent_id in canonical.values() if agent_id}
         agents = store.get_many(list(agent_ids), include_project=True)
         for key, agent_id in canonical.items():
-            self.agents[key] = agents.get(agent_id) if agent_id else None
+            self.agents[agent_id or key] = agents.get(agent_id) if agent_id else None
         for agent in agents.values():
             if agent.operator_authored:
                 self.by_name[agent.name] = agent
@@ -129,7 +150,7 @@ class _RoleAgents:
         if not project_agent and self.host_store is not None:
             host_ids: set[str] = set()
             for identity in identities:
-                if identity.agent_id:
+                if references[identity.id][0]:
                     continue
                 host_id = self._launch_settings(identity.session_overrides).get("host_id")
                 if isinstance(host_id, str) and (parsed := parse_id(host_id)):
@@ -137,13 +158,14 @@ class _RoleAgents:
             self.hosts = self.host_store.get_hosts(host_ids)
 
     def _launch_settings(self, overrides: Mapping[str, Any]) -> dict[str, Any]:
-        return with_project_defaults(
-            overrides,
-            self.project.config,
-            managed=uses_sandbox_placement(overrides, self.project.config),
-        )
+        managed = uses_sandbox_placement(overrides, self.project.config)
+        settings = with_project_defaults(overrides, self.project.config, managed=managed)
+        if managed or overrides.get("host_id") == SANDBOX_HOST_CHOICE:
+            settings["host_id"] = SANDBOX_HOST_CHOICE
+        return settings
 
     def get(self, agent_id: str) -> Agent | None:
+        agent_id = parse_id(agent_id) or agent_id
         if agent_id not in self.agents:
             agent = find_agent(self.factory, agent_id)
             self.agents[agent_id] = agent
@@ -151,9 +173,17 @@ class _RoleAgents:
                 self.by_name[agent.name] = agent
         return self.agents[agent_id]
 
-    def resolve(self, agent_id: str | None, settings: Mapping[str, Any]) -> Agent | None:
-        from omnigent.factory.identity_sessions import default_project_agent
+    def resolve(
+        self,
+        agent_id: str | None,
+        settings: Mapping[str, Any],
+        role_copy: tuple[str, str] | None = None,
+    ) -> Agent | None:
+        """The agent a session with these settings runs, as Start resolves it.
 
+        *role_copy* is the role's identity id and its stored automatic copy, which
+        :func:`effective_native_copy` judges against the host's native default.
+        """
         if agent_id:
             agent = self.get(agent_id)
             if agent and usable_by_identities(agent, self.project):
@@ -167,12 +197,24 @@ class _RoleAgents:
         if agent_id:
             # A deleted assignment requires an explicit replacement.
             return None
+        host_default = self._host_default(settings)
+        if role_copy is None:
+            return host_default
+        identity_id, copy_id = role_copy
+        return effective_native_copy(
+            self.project, identity_id, copy_id, host_default, self.get(copy_id)
+        )
+
+    def _host_default(self, settings: Mapping[str, Any]) -> Agent | None:
+        """The native default the settings' host resolves, or ``None``."""
+        from omnigent.factory.identity_sessions import default_project_agent
+
         host_id = settings.get("host_id")
         if host_id is not None and not isinstance(host_id, str):
             return None
         if host_id not in self.defaults:
             host = None
-            if self.host_store is not None and host_id:
+            if self.host_store is not None and host_id and host_id != SANDBOX_HOST_CHOICE:
                 from omnigent.server.routes._host_launch import require_host_owner
 
                 try:
@@ -189,15 +231,36 @@ class _RoleAgents:
                 self.request,
                 self.factory,
                 host_id,
+                project=self.project,
                 configured_harnesses=host.configured_harnesses if host else None,
                 by_name=self.by_name,
+                router_session=self.router_session,
             )
             self.defaults[host_id] = agent
             if agent:
                 self.agents[agent.id] = agent
         return self.defaults[host_id]
 
-    def spec(self, agent: Agent, *, memory_only: bool = False) -> AgentSpec | None:
+    def project_harness(self, *, memory_only: bool = True) -> str | None:
+        """Resolve the named project agent without loading a cold spec on reads."""
+        saved = self.project.config.get("harness")
+        if isinstance(saved, str) and saved:
+            return saved
+        configured = self.project.config.get("agent_id")
+        if not isinstance(configured, str):
+            return None
+        agent = self.get(configured)
+        if agent is None or not usable_by_identities(agent, self.project):
+            return None
+        try:
+            spec = self.spec(agent, memory_only=memory_only, quiet=True)
+        except OmnigentError:
+            return None
+        return resolve_launch_harness(agent, None, spec)
+
+    def spec(
+        self, agent: Agent, *, memory_only: bool = False, quiet: bool = False
+    ) -> AgentSpec | None:
         failure_key = (current_workspace_id(), agent.id)
         revision = (agent.version, agent.bundle_location)
         failures = self.factory.identity_spec_failures
@@ -217,9 +280,13 @@ class _RoleAgents:
                         failures.pop(failure_key, None)
                 except Exception:
                     failures[failure_key] = revision
-                    _logger.exception("agent %r spec failed to load", agent.id)
-            self.specs[agent.id] = spec
-        spec = self.specs[agent.id]
+                    if quiet:
+                        _logger.warning("agent %r spec failed to load", agent.id)
+                    else:
+                        _logger.exception("agent %r spec failed to load", agent.id)
+            if spec is not None or (not memory_only and cache is not None):
+                self.specs[agent.id] = spec
+        spec = self.specs.get(agent.id)
         if spec is None:
             if memory_only and failures.get(failure_key) != revision:
                 return None
@@ -238,6 +305,11 @@ class _RoleAgents:
         current: ProjectIdentity | None = None,
     ) -> None:
         """Check changed launch choices while allowing an unreadable role to be reset."""
+        current_reference = (
+            split_agent_reference(self.project, current.id, current.agent_id)
+            if current
+            else (None, None)
+        )
         if isinstance(agent_id, str) and (current is None or agent_id != current.agent_id):
             agent = self.get(agent_id)
             if agent is None or not usable_by_identities(agent, self.project):
@@ -258,10 +330,16 @@ class _RoleAgents:
             not isinstance(mode, str) or mode in APPROVAL_SKIPPING_PERMISSION_MODES
         ):
             return
-        selected = current.agent_id if current and agent_id is UNCHANGED_AGENT else agent_id
+        if current is None:
+            selected = (agent_id if isinstance(agent_id, str) else None, None)
+        else:
+            stored = current.agent_id if agent_id is UNCHANGED_AGENT else agent_id
+            selected = split_agent_reference(
+                self.project, current.id, stored if isinstance(stored, str) else None
+            )
         if (
             current
-            and selected == current.agent_id
+            and selected == current_reference
             and previous.get("harness") == proposed.get("harness")
             and previous.get("host_id") == proposed.get("host_id")
             and (mode is None or mode == previous.get("permission_mode"))
@@ -273,7 +351,19 @@ class _RoleAgents:
             after = self._launch_settings(proposed)
             if all(before.get(key) == after.get(key) for key in ("model", "cost_control")):
                 return
-        harness, _ = self.launch(selected if isinstance(selected, str) else None, proposed, name)
+        role_copy = (current.id, selected[1]) if current and selected[1] else None
+        harness, _ = self.launch(
+            selected[0],
+            proposed,
+            name,
+            role_copy=role_copy,
+            has_own_agent=bool(selected[0])
+            and not (
+                current
+                and selected[0] == current.agent_id
+                and agent_is_role_copy(self.project, current)
+            ),
+        )
         if mode is not None and harness is not None:
             role_create_permission_args(harness, mode)
 
@@ -284,9 +374,11 @@ class _RoleAgents:
         name: str,
         *,
         memory_only: bool = False,
+        role_copy: tuple[str, str] | None = None,
+        has_own_agent: bool | None = None,
     ) -> tuple[str | None, AgentSpec | None]:
         settings = self._launch_settings(overrides)
-        agent = self.resolve(agent_id, settings)
+        agent = self.resolve(agent_id, settings, role_copy)
         if agent is None:
             raise OmnigentError(
                 "Choose an agent for this role before setting its permission mode, "
@@ -294,6 +386,18 @@ class _RoleAgents:
                 code=ErrorCode.INVALID_INPUT,
             )
         spec = self.spec(agent, memory_only=memory_only)
+        if has_own_agent is None:
+            has_own_agent = agent_id is not None and role_copy is None
+        if agent_id is not None and agent.id != parse_id(agent_id):
+            has_own_agent = False
+        settings = with_project_defaults(
+            overrides,
+            self.project.config,
+            managed=uses_sandbox_placement(overrides, self.project.config),
+            has_own_agent=has_own_agent,
+            agent_harness=resolve_launch_harness(agent, None, spec),
+            project_agent_harness=self.project_harness(),
+        )
         override = settings.get("harness")
         if _spec_routes_its_own_harness(
             spec,
@@ -334,9 +438,27 @@ class _RoleAgents:
         }
         unknown = view.copy()
         try:
-            settings = with_project_defaults(identity.session_overrides, self.project.config)
+            explicit, automatic = split_agent_reference(
+                self.project, identity.id, identity.agent_id
+            )
+            role_copy = (identity.id, automatic) if automatic else None
+            settings = identity_launch_settings(
+                self.project,
+                identity,
+                agent=self.resolve(
+                    explicit, self._launch_settings(identity.session_overrides), role_copy
+                ),
+            )
             harness, spec = self.launch(
-                identity.agent_id, identity.session_overrides, identity.name, memory_only=True
+                explicit,
+                identity.session_overrides,
+                identity.name,
+                # An automatic copy's harness is its bundle's, which a name cannot tell after an
+                # edit, so its spec is loaded when it is not in memory.
+                memory_only=automatic is None,
+                role_copy=role_copy,
+                has_own_agent=identity.agent_id is not None
+                and not agent_is_role_copy(self.project, identity),
             )
             # A pending route or unverified executor has no permission vocabulary yet.
             if (spec is None and settings.get("harness") is not None) or (
@@ -446,21 +568,52 @@ def router_identity(
 
 def agent_is_role_copy(project: Project, identity: ProjectIdentity) -> bool:
     """Whether the identity's agent is the one its role was given: a copy of
-    the default the project names NOW.
+    the default the project names NOW, or an automatic copy of a native default.
 
-    The comparison is a pure derivation from the role and that current
-    default — no agent read at all — so nothing else can collide with it: a
-    chosen agent, a fork, another role's copy never carries this id. A role
-    still on its copy of a default the project has since replaced reads as a
-    choice too, which is what it runs; the view marks only the default's own
-    copy, so the board can tell the project's default, which is no choice
-    at all, from a real one.
+    An automatic native copy inherits: the role's next start gives it a copy of
+    whatever default the project names, or runs the host's native default when none
+    is named, so it reads as the project's default either way. The comparisons are
+    pure derivations from the role — no agent read at all — so nothing else can
+    collide with them: a chosen agent, a fork, another role's copy never carries
+    these ids. A role still on its copy of a default the project has since replaced
+    reads as a choice too, which is what it runs.
     """
+    if identity.agent_id is None:
+        return False
+    if native_role_copy_source(project, identity.id, identity.agent_id) is not None:
+        return True
     configured = project.config.get("agent_id")
-    if not isinstance(configured, str) or identity.agent_id is None:
+    if not isinstance(configured, str):
+        return False
+    configured = parse_id(configured)
+    if configured is None:
         return False
     return identity.agent_id == role_agent_id(
         current_workspace_id(), project.id, identity.id, configured
+    )
+
+
+def identity_launch_settings(
+    project: Project,
+    identity: ProjectIdentity,
+    *,
+    managed: bool = False,
+    agent: Agent | None = None,
+    spec: AgentSpec | None = None,
+    project_agent_harness: str | None = None,
+    request_fields: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Merge stored settings for both the permission display and session creation."""
+    return with_project_defaults(
+        identity.session_overrides,
+        project.config,
+        managed=managed,
+        has_own_agent=identity.agent_id is not None
+        and not agent_is_role_copy(project, identity)
+        and (agent is None or agent.id == parse_id(identity.agent_id)),
+        agent_harness=resolve_launch_harness(agent, None, spec) if agent is not None else None,
+        project_agent_harness=project_agent_harness,
+        request_fields=request_fields,
     )
 
 
@@ -537,6 +690,8 @@ def list_identities(
     after: str | None,
     limit: int,
     launch_request: Request | None = None,
+    sandbox_placements: dict[str, bool] | None = None,
+    loaded_hosts: dict[str, Host] | None = None,
 ) -> dict[str, Any]:
     """One page of the project's identities, oldest first, and its router."""
     project = caller.project
@@ -549,7 +704,16 @@ def list_identities(
     )
     router_id = router_identity(factory, project, all_identities)
     settings = factory_settings(project.config)
-    return {
+    if sandbox_placements is not None:
+        sandbox_placements.update(
+            {
+                api_identity_id(item.id): uses_sandbox_placement(
+                    item.session_overrides, project.config
+                )
+                for item in page.items
+            }
+        )
+    result = {
         "object": "list",
         "data": [
             {
@@ -573,6 +737,9 @@ def list_identities(
             present=[item.id for item in all_identities],
         ),
     }
+    if loaded_hosts is not None:
+        loaded_hosts.update(agents.hosts or {})
+    return result
 
 
 def _reviewers_view(
@@ -602,6 +769,52 @@ def get_identity(
     )
 
 
+def _canonical_agent_choice(agent_id: object) -> object:
+    """A supplied agent id in the spelling persistence stores, so every comparison sees one id.
+
+    An id that does not parse is left as it is: the agent lookup then refuses it.
+    """
+    if isinstance(agent_id, str):
+        return parse_id(agent_id) or agent_id
+    return agent_id
+
+
+def _refuse_automatic_copy(
+    factory: FactoryRuntime,
+    project: Project,
+    agent_id: str,
+    current_agent_id: str | None,
+    identity_id: str | None,
+) -> None:
+    """Refuse an owner's explicit choice of an automatic native copy, a role's own or any
+    other role's.
+
+    Factory sets those copies itself: a role's start moves its copy with the host's
+    default, so a choice of one would be overwritten, or mistaken for an inherited
+    default. Keeping the role's current agent is no new choice and passes. The copies
+    are recognized by derivation from the project's roles, so the bounded role list
+    is read — a check on an explicit choice only, never on a start.
+
+    :raises OmnigentError: ``INVALID_INPUT`` when *agent_id* is an automatic copy.
+    """
+    if agent_id == current_agent_id:
+        return
+    role_ids = [
+        item.id
+        for item in factory.identities.list_identities(project.id, limit=IDENTITY_PAGE_MAX).items
+    ]
+    if identity_id is not None and identity_id not in role_ids:
+        role_ids.append(identity_id)
+    if any(
+        native_role_copy_source(project, role_id, agent_id) is not None for role_id in role_ids
+    ):
+        raise OmnigentError(
+            "That agent is a role's automatic copy of a native default, which follows its "
+            "role's host. Choose another agent, or Project default.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
 def create_identity(
     factory: FactoryRuntime,
     caller: FactoryCaller,
@@ -620,9 +833,12 @@ def create_identity(
     _require_level(caller, LEVEL_MANAGE, "Adding an identity")
     factory.require_coordination(caller.source_session_id, "Adding identities")
     agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
+    agent_id = _canonical_agent_choice(agent_id)
     agents = _RoleAgents(factory, caller.project, launch_request)
     if _owner_in_person(caller):
         agents.validate(name, agent_id, session_overrides)
+        if isinstance(agent_id, str):
+            _refuse_automatic_copy(factory, caller.project, agent_id, None, None)
     minted: PreparedAgent | None = None
     # The identity's id is drawn up front so the role's own agent — whose id
     # derives from it — can be prepared before the row exists.
@@ -655,6 +871,14 @@ def create_identity(
         agent_id=agent_id,
         identity_id=identity_id,
         minted_agent=minted,
+    )
+    factory.queue_usage(
+        "role.created",
+        project_id=caller.project.id,
+        user_id=None if caller.source_session_id else caller.user_id,
+        session_id=caller.source_session_id,
+        author=caller.author_kind,
+        subject_id=identity.id,
     )
     return _view(factory, caller, identity, agents=agents)
 
@@ -689,10 +913,20 @@ def update_identity(
     agent_id: object = UNCHANGED_AGENT,
 ) -> dict[str, Any]:
     """Rename an identity or change its instructions or overrides (Manager or more;
-    a person for protected identities, the owner for credential-bearing overrides).
+    a person or current router for protected text, the owner for credential overrides).
 
     A rename keeps the identity's id, so whatever refers to it by id follows.
     """
+    if caller.source_session_id is not None:
+        caller = agent_caller(
+            factory,
+            caller.project,
+            caller.source_session_id,
+            caller.user_id,
+            caller.level_cap,
+            require_current_role=True,
+            credential_owner=caller.principal_id,
+        )
     _require_level(caller, LEVEL_MANAGE, "Editing an identity")
     factory.require_coordination(caller.source_session_id, "Editing identities")
     current: ProjectIdentity | None = None
@@ -713,6 +947,7 @@ def update_identity(
                 key: value for key, value in session_overrides.items() if key != "agent_id"
             }
     agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
+    agent_id = _canonical_agent_choice(agent_id)
     if agent_id is None and _owner_in_person(caller):
         # "Project default" returns the role to its own copy of the default —
         # the copy creation mints, re-minted here if the role's was released —
@@ -732,15 +967,42 @@ def update_identity(
         if current is None:
             raise _identity_not_found()
         agents.validate(current.name, agent_id, session_overrides, current)
+        if isinstance(agent_id, str):
+            _refuse_automatic_copy(factory, caller.project, agent_id, current.agent_id, current.id)
+
+    def record_update(before: ProjectIdentity, after: ProjectIdentity) -> None:
+        fields = [
+            field
+            for field in ("name", "instructions", "agent_id")
+            if getattr(before, field) != getattr(after, field)
+        ]
+        fields.extend(
+            field
+            for field in ("model", "effort", "scope")
+            if before.session_overrides.get(field) != after.session_overrides.get(field)
+        )
+        if fields:
+            factory.queue_usage(
+                "role.updated",
+                project_id=caller.project.id,
+                user_id=None if caller.source_session_id else caller.user_id,
+                session_id=caller.source_session_id,
+                author=caller.author_kind,
+                subject_id=after.id,
+                props={"fields": fields},
+            )
+
     identity = factory.identities.update_identity(
         caller.project.id,
         identity_id,
         actor_user_id=caller.principal_id,
         by_agent=caller.source_session_id is not None,
+        caller_session_id=caller.source_session_id,
         agent_id=agent_id,
         name=name,
         instructions=instructions,
         session_overrides=session_overrides,
+        on_updated=record_update,
     )
     if identity is None:
         raise _identity_not_found()
@@ -761,6 +1023,14 @@ def delete_identity(
         by_agent=caller.source_session_id is not None,
     ):
         raise _identity_not_found()
+    factory.queue_usage(
+        "role.deleted",
+        project_id=caller.project.id,
+        user_id=None if caller.source_session_id else caller.user_id,
+        session_id=caller.source_session_id,
+        author=caller.author_kind,
+        subject_id=key,
+    )
     return {"object": "project.identity.deleted", "id": api_identity_id(key), "deleted": True}
 
 
@@ -875,7 +1145,8 @@ def set_reviewer(
     With *by_lead*, the project's Lead chooses them through its tool, which has checked
     that the call comes from the Lead's own session: only on a project set up since the
     Lead could, while no one has set or cleared them, and never the Lead itself. Any
-    choice ends that, so changing them after it stays with a person.
+    choice ends that, so changing them after it stays with a person. Additional reviewers
+    in that initial choice must have been created by a person.
 
     Work that goes to one reviewer, such as a ticket that moves into review, goes to
     the first one listed.
@@ -910,6 +1181,16 @@ def set_reviewer(
                 "are the owner's to choose: they can do it in the Team panel",
                 code=ErrorCode.FORBIDDEN,
             )
+        if by_lead:
+            for identity_id in keys[1:]:
+                identity = get_envelope_row(
+                    session, SqlProjectIdentity, (current_workspace_id(), project.id, identity_id)
+                )
+                if identity is not None and identity.created_by_session_id is not None:
+                    raise OmnigentError(
+                        "Extra reviewers must be identities created by a person",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
         if project.user_id == caller.user_id:
             return
         level = factory.project_level(project, caller.user_id, session=session)

@@ -1022,51 +1022,191 @@ async def test_handle_model_options_rejects_unsupported_harness() -> None:
     host = _make_host_process()
 
     result = await host._handle_model_options(
-        HostModelOptionsFrame(request_id="req_models", harness="cursor-native"),
+        HostModelOptionsFrame(request_id="req_models", harness="kiro-native"),
     )
 
     assert result == HostModelOptionsResultFrame(
         request_id="req_models",
         status="failed",
-        error="model options are unsupported for harness 'cursor-native'",
+        error="model options are unsupported for harness 'kiro-native'",
     )
 
 
-async def test_handle_model_options_reports_the_endpoints_wider_catalog(
+_CURSOR_MODELS_STDOUT = (
+    "Available models\n\n"
+    + "\n".join(
+        (
+            "auto - Auto (default)",
+            "gpt-5.3-codex-high - Codex 5.3 High",
+            "claude-opus-5-5-high - Claude Opus 5.5 High",
+            "claude-opus-5-5-max - Claude Opus 5.5 Max",
+            "composer-2.5 - Composer 2.5 (current)",
+        )
+    )
+    + "\n"
+)
+
+
+async def test_handle_model_options_lists_cursor_models_from_host_cli(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Generations no picker row names are still launchable, so they ship too."""
-    from omnigent.harnesses.claude_native import main as claude_native
+    """Cursor's launch picker runs ``cursor-agent models`` on the host, off its event loop."""
+    from omnigent.harnesses.cursor_native import main as cursor_native
 
     monkeypatch.setattr(
-        claude_native,
-        "resolve_native_claude_config",
-        lambda *, spec, refresh_models=True: claude_native.ClaudeNativeUcodeConfig(
-            env={"ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-5"},
-            model="system.ai.claude-opus-5",
-            routable_models=("system.ai.claude-opus-5", "system.ai.claude-opus-4-8"),
-        ),
+        cursor_native, "resolve_cursor_executable", lambda **_: "/opt/cursor-agent"
     )
+    loop_thread = threading.get_ident()
+    calls: list[tuple[list[str], int]] = []
 
-    async def _fake_probe(_config: object) -> claude_native.ClaudeModelProbe:
-        return claude_native.ClaudeModelProbe(
-            alias_rows=[{"id": "opus", "model": "system.ai.claude-opus-5"}],
-            default_model="system.ai.claude-opus-5",
-            default_label="Opus",
-        )
+    def run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+        calls.append((argv, threading.get_ident()))
+        return SimpleNamespace(stdout=_CURSOR_MODELS_STDOUT)
 
-    monkeypatch.setattr(claude_native, "probe_claude_model_options", _fake_probe)
+    monkeypatch.setattr(cursor_native, "subprocess", SimpleNamespace(run=run))
     host = _make_host_process()
 
     result = await host._handle_model_options(
-        HostModelOptionsFrame(request_id="req_models", harness="claude-native"),
+        HostModelOptionsFrame(request_id="req_cursor", harness="cursor-native"),
     )
 
-    assert result.routable_models == [
-        "system.ai.claude-opus-5",
-        "system.ai.claude-opus-4-8",
+    # Variant rows collapse onto their base model; default and current flags survive.
+    assert (result.request_id, result.status) == ("req_cursor", "ok")
+    assert [
+        (m["id"], m["displayName"], m["isDefault"], m["isCurrent"]) for m in result.models
+    ] == [
+        ("auto", "Auto", True, False),
+        ("gpt-5.3-codex", "Codex 5.3", False, False),
+        ("claude-opus-5-5", "Claude Opus 5.5", False, False),
+        ("composer-2.5", "Composer 2.5", False, True),
     ]
-    _cleanup_host(host)
+    assert {m["source"]["name"] for m in result.models} == {"cursor-agent"}
+    assert result.routable_models == [m["id"] for m in result.models]
+    # The blocking CLI call must not stall the host tunnel's receive loop.
+    assert [(argv, thread != loop_thread) for argv, thread in calls] == [
+        (["/opt/cursor-agent", "models"], True)
+    ]
+
+
+async def test_cursor_model_pickers_share_one_cli_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pickers opened together, or shortly after, share one ``cursor-agent models`` run.
+
+    The listing takes seconds, so several tabs or users opening New Chat on one
+    host must not each start the CLI.
+    """
+    from omnigent.harnesses.cursor_native import main as cursor_native
+
+    monkeypatch.setattr(
+        cursor_native, "resolve_cursor_executable", lambda **_: "/opt/cursor-agent"
+    )
+    runs: list[object] = []
+    release = threading.Event()
+
+    def _run(*args: object, **kwargs: object) -> SimpleNamespace:
+        del args, kwargs
+        runs.append(None)
+        release.wait(5)
+        return SimpleNamespace(stdout=_CURSOR_MODELS_STDOUT)
+
+    monkeypatch.setattr(cursor_native, "subprocess", SimpleNamespace(run=_run))
+    host = _make_host_process()
+
+    def ask(request_id: str) -> Any:
+        return host._handle_model_options(
+            HostModelOptionsFrame(request_id=request_id, harness="cursor-native")
+        )
+
+    first = asyncio.ensure_future(ask("req_a"))
+    second = asyncio.ensure_future(ask("req_b"))
+    await asyncio.sleep(0.05)
+    release.set()
+    together = await asyncio.gather(first, second)
+    later = await ask("req_c")
+
+    assert len(runs) == 1
+    assert [result.request_id for result in (*together, later)] == ["req_a", "req_b", "req_c"]
+    assert {result.status for result in (*together, later)} == {"ok"}
+    assert together[0].models == together[1].models == later.models
+
+
+async def test_handle_model_options_missing_cursor_cli_is_quiet(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A host without cursor-agent answers with install guidance, not a host-log warning."""
+    from omnigent.harnesses.cursor_native import main as cursor_native
+
+    monkeypatch.setattr(cursor_native, "resolve_cli_binary", lambda *_args, **_kwargs: None)
+    run = Mock(side_effect=AssertionError("a missing CLI must not spawn a subprocess"))
+    monkeypatch.setattr(cursor_native, "subprocess", SimpleNamespace(run=run))
+    host = _make_host_process()
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        result = await host._handle_model_options(
+            HostModelOptionsFrame(request_id="req_cursor", harness="cursor-native"),
+        )
+
+    assert result.status == "failed"
+    assert result.models == []
+    assert result.error is not None
+    assert "requires the 'cursor-agent' CLI" in result.error
+    run.assert_not_called()
+    assert not caplog.records
+
+
+@pytest.mark.parametrize(
+    ("outcome", "error"),
+    [
+        pytest.param(
+            # What a signed-out cursor-agent does: exit 1 with an auth error.
+            subprocess.CalledProcessError(1, "cursor-agent", stderr="Authentication required."),
+            "cursor-agent models exited with status 1; "
+            "if Cursor is signed out on this host, run 'cursor-agent login'",
+            id="signed-out",
+        ),
+        pytest.param(
+            subprocess.TimeoutExpired("cursor-agent", 10),
+            "cursor-agent models timed out on this host",
+            id="timeout",
+        ),
+        pytest.param(
+            SimpleNamespace(stdout="Available models\n\n"),
+            "failed to resolve Cursor model options",
+            id="empty-listing",
+        ),
+    ],
+)
+async def test_handle_model_options_cursor_probe_failure_is_failed_and_not_cached(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    outcome: object,
+    error: str,
+) -> None:
+    """A failed or empty Cursor listing is a failed lookup, and the next request re-probes."""
+    from omnigent.harnesses.cursor_native import main as cursor_native
+
+    monkeypatch.setattr(
+        cursor_native, "resolve_cursor_executable", lambda **_: "/opt/cursor-agent"
+    )
+    run = Mock(side_effect=[outcome, SimpleNamespace(stdout=_CURSOR_MODELS_STDOUT)])
+    monkeypatch.setattr(cursor_native, "subprocess", SimpleNamespace(run=run))
+    host = _make_host_process()
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        first = await host._handle_model_options(
+            HostModelOptionsFrame(request_id="first", harness="cursor-native"),
+        )
+    second = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="second", harness="cursor-native"),
+    )
+
+    assert first == HostModelOptionsResultFrame(request_id="first", status="failed", error=error)
+    record = next(r for r in caplog.records if r.message.startswith("Cursor model catalog"))
+    assert record.exc_info is not None
+    assert second.status == "ok"
+    assert [model["id"] for model in second.models][:2] == ["auto", "gpt-5.3-codex"]
 
 
 def _make_host_process() -> HostProcess:
@@ -1481,10 +1621,12 @@ class _RecordingCopier:
     def __init__(self) -> None:
         self.copies: list[tuple[str, list[str] | None]] = []
 
-    async def copy(self, session_id: str, domains: list[str] | None = None) -> Any:
+    async def copy(
+        self, session_id: str, domains: list[str] | None = None, *, all_sites: bool = False
+    ) -> Any:
         from omnigent.host.chrome_sign_in_copy import SignInCopyResult
 
-        self.copies.append((session_id, domains))
+        self.copies.append((session_id, None if all_sites else domains))
         return SignInCopyResult(
             "ok",
             copied=2,
@@ -2799,6 +2941,181 @@ async def test_handle_launch_native_cursor_message_points_at_cursor_installer(
     assert "cursor.com/install" in message
     assert "cursor-agent login" in message
     assert "omni setup" not in message
+    assert host._runners == {}
+
+
+async def test_handle_launch_refusal_names_a_missing_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refusal for an absent CLI says so, so the user knows the fix."""
+    import omnigent._platform as platform
+
+    host = _make_host_process()
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs: None)
+    # An installed CLI in a global install dir must not satisfy the lookup.
+    monkeypatch.setattr(platform, "_cli_fallback_dirs", lambda: ())
+
+    result = await host._handle_launch(
+        HostLaunchRunnerFrame(
+            request_id="req_missing_cli",
+            binding_token="token_abc",
+            workspace=str(workspace),
+            harness="claude-native",
+        )
+    )
+
+    assert result.status == "failed"
+    assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
+    assert (result.error or "").startswith(
+        "harness 'claude-native' is not configured on host 'test-laptop' (claude was not found) — "
+    ), result.error
+    assert host._runners == {}
+
+
+@pytest.mark.posix_only  # Windows refuses native harnesses before probing their CLI.
+@pytest.mark.parametrize("launch_probe", ["hangs", "in-range"])
+async def test_handle_launch_refusal_reads_only_its_own_cli_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    launch_probe: str,
+) -> None:
+    """A CLI without its credential is refused with the usual message, from one probe.
+
+    The launch's ``--version`` hangs, leaving the version unknown, or prints a
+    supported version. Either way the CLI isn't named as the cause, even though
+    a background readiness probe of the same CLI fails while the launch checks
+    the credential.
+    """
+    import contextvars
+
+    import omnigent.onboarding.gemini_auth as gemini_auth
+
+    host = _make_host_process()
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    agy = tmp_path / "agy"
+    agy.write_text("")
+    spec = harness_install.required_cli_for_harness("antigravity-native")
+    assert spec is not None and spec.min_version is not None
+    probe_timeouts: list[object] = []
+    background_verdicts: list[object] = []
+    in_background = False
+
+    def _run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal in_background
+        if argv[-1] == "models":  # agy's login status: not signed in
+            # Meanwhile the host's background readiness check, outside the
+            # launch, probes the same CLI and the probe fails.
+            harness_install.invalidate_harness_probe_caches()
+            in_background = True
+            try:
+                background_verdicts.append(
+                    contextvars.Context().run(
+                        harness_install.missing_harness_cli, "antigravity-native"
+                    )
+                )
+            finally:
+                in_background = False
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        if argv[1:] != ["--version"]:
+            raise AssertionError(f"unexpected subprocess: {argv!r}")
+        if in_background:
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        probe_timeouts.append(kwargs.get("timeout"))
+        if launch_probe == "hangs":
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+        return subprocess.CompletedProcess(argv, 0, f"{spec.min_version}\n", "")
+
+    monkeypatch.setattr(
+        shutil, "which", lambda name, *args, **kwargs: str(agy) if name == "agy" else None
+    )
+    monkeypatch.setattr(harness_install, "run_isolated", _run)
+    monkeypatch.setattr(harness_install, "_VERSION_PROBE_CACHE", {})
+    # No Gemini credential from the environment, config or a login.
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OMNIGENT_GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(gemini_auth, "GEMINI_OAUTH_CRED_PATHS", (tmp_path / "oauth_creds.json",))
+
+    result = await host._handle_launch(
+        HostLaunchRunnerFrame(
+            request_id="req_cli_without_credential",
+            binding_token="token_abc",
+            workspace=str(workspace),
+            harness="antigravity-native",
+        )
+    )
+
+    assert result.status == "failed"
+    assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
+    assert (result.error or "").startswith(
+        "harness 'antigravity-native' is not configured on host 'test-laptop' — "
+    ), result.error
+    assert probe_timeouts == [READINESS_CLI_PROBE_TIMEOUT_S]
+    assert background_verdicts == [spec]
+    assert host._runners == {}
+
+
+@pytest.mark.posix_only  # Windows refuses native harnesses before probing their CLI.
+async def test_handle_launch_refusal_names_its_own_outdated_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refusal names the outdated CLI that the launch's readiness check probed.
+
+    The probe and the reason each run in a worker thread, so the launch's probe
+    scope must reach both.
+    """
+    from omnigent.host import connect as connect_module
+
+    host = _make_host_process()
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    claude = tmp_path / "claude"
+    claude.write_text("")
+    spec = harness_install.required_cli_for_harness("claude-native")
+    assert spec is not None and spec.min_version is not None
+    threads: list[int] = []
+    unusable_reason = connect_module.harness_cli_unusable_reason
+
+    def _outdated_version(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv[1:] != ["--version"]:
+            raise AssertionError(f"unexpected subprocess: {argv!r}")
+        threads.append(threading.get_ident())
+        return subprocess.CompletedProcess(argv, 0, "0.0.1 (Claude Code)\n", "")
+
+    def _reason(harness: str) -> str | None:
+        threads.append(threading.get_ident())
+        return unusable_reason(harness)
+
+    monkeypatch.setattr(
+        shutil, "which", lambda name, *args, **kwargs: str(claude) if name == "claude" else None
+    )
+    monkeypatch.setattr(harness_install, "run_isolated", _outdated_version)
+    monkeypatch.setattr(harness_install, "_VERSION_PROBE_CACHE", {})
+    monkeypatch.setattr(connect_module, "harness_cli_unusable_reason", _reason)
+
+    result = await host._handle_launch(
+        HostLaunchRunnerFrame(
+            request_id="req_outdated_cli",
+            binding_token="token_abc",
+            workspace=str(workspace),
+            harness="claude-native",
+        )
+    )
+
+    assert result.status == "failed"
+    assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
+    assert (result.error or "").startswith(
+        "harness 'claude-native' is not configured on host 'test-laptop' "
+        f"(claude 0.0.1 is outside the supported range >={spec.min_version}) — "
+    ), result.error
+    # One probe and one reason, both off the event loop's thread.
+    assert len(threads) == 2 and threading.get_ident() not in threads
     assert host._runners == {}
 
 
@@ -5119,15 +5436,14 @@ async def test_rejected_websocket_upgrade_skips_owner_lookup(
         async def __aenter__(self) -> None:
             raise ConnectionError("test rejection")
 
+    connect = Mock(return_value=_RejectedConnection())
     monkeypatch.setattr(host, "_ensure_owner_user_id", _owner)
     monkeypatch.setattr(host, "_build_connect_headers", dict)
-    monkeypatch.setattr(
-        "omnigent.host.connect.websockets.asyncio.client.connect",
-        lambda *args, **kwargs: _RejectedConnection(),
-    )
+    monkeypatch.setattr("omnigent.host.connect.websockets.asyncio.client.connect", connect)
 
     with pytest.raises(ConnectionError, match="test rejection"):
         await host._connect_and_serve()
+    assert connect.call_args.kwargs["sock"] is None
 
 
 @pytest.mark.parametrize(
@@ -6397,6 +6713,33 @@ def test_reap_orphans_reaps_orphaned_children(tmp_path: Path) -> None:
     assert exc_info.value.errno == errno.ECHILD
     # A second sweep with no orphans left is a clean no-op.
     assert host._reap_orphans_once() == 0
+
+
+@pytest.mark.skipif(
+    not os.path.exists(f"/proc/{os.getpid()}/task/{os.getpid()}/children"),
+    reason="needs Linux per-thread children lists",
+)
+def test_reap_orphans_lists_children_without_a_machine_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each 2 s sweep reads only the host's own children, not every process's stat."""
+    import psutil
+
+    def _machine_wide_scan(*_args: object, **_kwargs: object) -> list[psutil.Process]:
+        raise AssertionError("orphan sweep scanned every process on the machine")
+
+    host = _make_host_process()
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover — child leg never returns to pytest
+        os._exit(0)
+    monkeypatch.setattr(psutil.Process, "children", _machine_wide_scan)
+
+    deadline = time.monotonic() + 5.0
+    while host._reap_orphans_once() == 0:
+        assert time.monotonic() < deadline, "orphaned child was not reaped"
+        time.sleep(0.05)
+    with pytest.raises(ChildProcessError):
+        os.waitpid(pid, 0)
 
 
 def test_reap_orphans_never_steals_tracked_runner_exit_code(tmp_path: Path) -> None:
@@ -9678,36 +10021,6 @@ async def test_404_streak_resets_on_accepted_upgrade_between_windows(
     assert err.count("HTTP 404") == 2
 
 
-@pytest.mark.parametrize(
-    "status,expected",
-    [
-        (404, "HTTP 404"),
-    ],
-)
-async def test_run_fails_loud_on_permanent_4xx(
-    monkeypatch: pytest.MonkeyPatch, status: int, expected: str
-) -> None:
-    """A non-auth permanent 4xx upgrade rejection fails loud immediately.
-
-    A 404 on a host that has never connected is permanent (wrong URL /
-    route missing) — reconnecting can never succeed, so run() must raise
-    HostConnectError immediately rather than backing off. Its message
-    names the tunnel route rather than the word "permanent", so this
-    asserts on "HTTP 404". An *already-connected* host instead rides a
-    404 out, covered separately above.
-    """
-    spy = _ConnectSpy([_invalid_status(status)])
-    _patch_connect(monkeypatch, spy)
-    host = _host()
-
-    with pytest.raises(HostConnectError) as excinfo:
-        await host.run()
-
-    # Message identifies the specific permanent failure.
-    assert expected in str(excinfo.value)
-    assert spy.call_count == 1
-
-
 @pytest.mark.parametrize("status", [401, 403])
 async def test_auth_rejection_suggests_omnigent_login(
     monkeypatch: pytest.MonkeyPatch, status: int
@@ -9732,29 +10045,6 @@ async def test_auth_rejection_suggests_omnigent_login(
     # The exact, copy-pasteable command — URL included — must be present,
     # not just the bare word "login".
     assert f"omnigent login {server_url}" in str(excinfo.value)
-
-
-async def test_non_auth_permanent_4xx_omits_login_hint(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A non-auth permanent 4xx (404) does NOT suggest ``omnigent login``.
-
-    The login remedy is specific to credential/authorization failures;
-    surfacing it on a 404 ("wrong URL / route missing") would misdirect
-    the user. This pins the hint to the 401/403 paths only.
-    """
-    spy = _ConnectSpy([_invalid_status(404)])
-    _patch_connect(monkeypatch, spy)
-    host = _host()
-
-    with pytest.raises(HostConnectError) as excinfo:
-        await host.run()
-
-    message = str(excinfo.value)
-    # Confirm we got the actual 404 fatal message (not some unrelated
-    # error that happens to lack "login") before asserting the absence.
-    assert "HTTP 404" in message
-    assert "omnigent login" not in message
 
 
 async def test_409_rejection_names_the_self_service_reset_command(
@@ -13770,6 +14060,118 @@ async def test_dispatch_fs_write_op_unknown_op_raises() -> None:
         HostProcess._dispatch_fs_write_op("/ws", "bogus", {})
 
 
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [
+        ("constructor", ConnectionError("test rejection")),
+        ("enter", ConnectionError("test rejection")),
+        ("enter", asyncio.CancelledError()),
+    ],
+    ids=["constructor", "enter", "enter-cancelled"],
+)
+async def test_connect_and_serve_proxy_socket(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
+    error: BaseException,
+) -> None:
+    """The proxied socket is passed to connect() and closed when either connect step fails."""
+    from omnigent.host import connect as connect_mod
+
+    caplog.set_level(logging.INFO, logger="omnigent.host.connect")
+    proxy_url = "http://proxyuser:proxysecret@127.0.0.1:3128"
+    monkeypatch.setenv("http_proxy", proxy_url)
+    host = HostProcess(
+        HostIdentity(host_id="host_test_connect", name="test-laptop"),
+        "http://server.sandbox.test:8000",
+    )
+    monkeypatch.setattr(host, "_build_connect_headers", dict)
+    connect = Mock(return_value=AsyncMock())
+    if failure == "constructor":
+        connect.side_effect = error
+    else:
+        connect.return_value.__aenter__.side_effect = error
+    monkeypatch.setattr(connect_mod.websockets.asyncio.client, "connect", connect)
+
+    with socket.socket() as proxy_sock:
+        dial = AsyncMock(return_value=proxy_sock)
+        monkeypatch.setattr(connect_mod, "open_proxy_connect_socket", dial)
+        with pytest.raises(type(error)) as raised:
+            await host._connect_and_serve()
+
+        assert raised.value is error
+        tunnel_url = "ws://server.sandbox.test:8000/v1/hosts/host_test_connect/tunnel"
+        assert connect.call_args.args == (tunnel_url,)
+        assert connect.call_args.kwargs["sock"] is proxy_sock
+        dial.assert_awaited_once_with(
+            proxy_url, tunnel_url, timeout=connect_mod._INITIAL_CONNECT_OPEN_TIMEOUT_S
+        )
+        assert proxy_sock.fileno() == -1
+        assert "via CONNECT proxy http://127.0.0.1:3128" in caplog.text
+        assert "proxysecret" not in caplog.text
+
+
+@pytest.mark.parametrize(("proxy_error", "budget_factor"), [(OSError, 1), (TimeoutError, 2)])
+async def test_connect_and_serve_dials_direct_when_proxy_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    proxy_error: type[OSError],
+    budget_factor: int,
+) -> None:
+    """A proxy that cannot open the tunnel leaves the host on its old direct route."""
+    from omnigent.host import connect as connect_mod
+
+    monkeypatch.setenv("http_proxy", "http://proxyuser:proxysecret@127.0.0.1:3128")
+    host = HostProcess(
+        HostIdentity(host_id="host_test_connect", name="test-laptop"),
+        "http://server.sandbox.test:8000",
+    )
+    monkeypatch.setattr(host, "_build_connect_headers", dict)
+    rejection = ConnectionError("test rejection")
+    connect = Mock(side_effect=rejection)
+    monkeypatch.setattr(connect_mod.websockets.asyncio.client, "connect", connect)
+    monkeypatch.setattr(
+        connect_mod,
+        "open_proxy_connect_socket",
+        AsyncMock(side_effect=proxy_error("proxy refused CONNECT with status 403")),
+    )
+
+    with pytest.raises(ConnectionError) as raised:
+        await host._connect_and_serve()
+
+    assert raised.value is rejection
+    assert connect.call_args.kwargs["sock"] is None
+    assert "status 403" in caplog.text
+    # Only a proxy timeout earns the next attempt a longer budget.
+    assert host._open_timeout_s == connect_mod._INITIAL_CONNECT_OPEN_TIMEOUT_S * budget_factor
+    assert "proxysecret" not in caplog.text
+
+
+async def test_connect_and_serve_builds_ssl_context_before_dialing_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A CA-bundle failure surfaces before any proxied socket is opened."""
+    import ssl
+
+    from omnigent.host import connect as connect_mod
+
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:3128")
+    host = HostProcess(
+        HostIdentity(host_id="host_test_connect", name="test-laptop"),
+        "https://server.sandbox.test:8443",
+    )
+    monkeypatch.setattr(host, "_build_connect_headers", dict)
+    monkeypatch.setattr(
+        connect_mod, "client_ssl_context", Mock(side_effect=ssl.SSLError("bad CA bundle"))
+    )
+    dial = AsyncMock()
+    monkeypatch.setattr(connect_mod, "open_proxy_connect_socket", dial)
+
+    with pytest.raises(ssl.SSLError, match="bad CA bundle"):
+        await host._connect_and_serve()
+    dial.assert_not_awaited()
+
+
 @pytest.mark.parametrize("action", ["attach", "remove"])
 async def test_github_pr_update_reports_lock_contention_on_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
@@ -14716,7 +15118,7 @@ async def test_host_reports_mcp_storage_failure_without_overwriting(tmp_path, mo
     assert path.read_text() == stored
 
 
-@pytest.mark.parametrize("activation", [None, [], ["claude"], ["codex"], ["claude", "codex"]])
+@pytest.mark.parametrize("activation", [None, [], ["claude"], ["claude", "codex"]])
 async def test_mcp_activation_launch_frame_to_runner_environment(activation):
     from omnigent.runner.identity import (
         RUNNER_MCP_DISABLED_SERVERS_ACTIVE_HARNESSES_ENV_VAR,

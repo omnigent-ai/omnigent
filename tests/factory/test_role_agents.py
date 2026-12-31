@@ -7,22 +7,31 @@ import uuid
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from omnigent.db.db_models import current_workspace_id
+from omnigent.db.utils import builtin_agent_id
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import identities, project_agents
+from omnigent.factory import identities, project_agents, role_agents
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import (
     IDENTITY_MAX_COUNT,
     LEAD_IDENTITY_UUID,
     identity_key,
 )
-from omnigent.factory.role_agents import mint_lead_agent, role_agent_id
+from omnigent.factory.role_agents import (
+    mint_lead_agent,
+    mint_role_copy,
+    native_copy_id,
+    native_role_copy_source,
+    role_agent_id,
+)
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -32,16 +41,23 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.session import bundle_files
+from tests._helpers.statements import recorded_statements
 
 OWNER, MANAGER = "owner@example.com", "manager@example.com"
 
 _SPEC = b"spec_version: 1\nname: default-agent\nexecutor:\n  config:\n    harness: claude-native\n"
 
 
-def _agent(agents: SqlAlchemyAgentStore, artifacts: LocalArtifactStore, name: str) -> str:
+def _agent(
+    agents: SqlAlchemyAgentStore,
+    artifacts: LocalArtifactStore,
+    name: str,
+    *,
+    spec: bytes = _SPEC,
+) -> str:
     """An agent with a real bundle: a server one, like the seeded native agents."""
     agent_id = uuid.uuid4().hex
-    artifacts.put(f"{agent_id}/bundle", bundle_files({"config.yaml": _SPEC}))
+    artifacts.put(f"{agent_id}/bundle", bundle_files({"config.yaml": spec}))
     agents.create(agent_id, name, f"{agent_id}/bundle")
     return agent_id
 
@@ -148,6 +164,413 @@ def test_each_new_role_gets_its_own_agent(board: Any) -> None:
     assert not {pm_agent, qa_agent, lead.agent_id} & personal
     in_project = {item.id for item in agents.list_project_agents(OWNER, project_id).data}
     assert {pm_agent, qa_agent, lead.agent_id} <= in_project
+
+
+@pytest.mark.parametrize(
+    ("selection", "project_harness", "saved_project_harness", "role_overrides"),
+    [
+        pytest.param("own", "codex-native", True, {}, id="own-different"),
+        pytest.param("own", "claude-native", True, {}, id="own-matching"),
+        pytest.param("default", "codex-native", True, {}, id="default-inherited"),
+        pytest.param("default-copy", "codex-native", True, {}, id="copy-inherited"),
+        pytest.param("deleted", "codex-native", True, {}, id="deleted-fallback"),
+        pytest.param("own", "codex-native", False, {}, id="own-cold-project"),
+        pytest.param("default", "codex-native", False, {}, id="default-agent-harness"),
+        pytest.param("default-copy", "codex-native", False, {}, id="copy-cold-prepared"),
+        pytest.param("default", "codex-native", "auto", {}, id="default-saved-auto"),
+        pytest.param("own", "codex-native", "auto", {}, id="own-saved-auto"),
+        pytest.param(
+            "default",
+            "codex-native",
+            "auto",
+            {"harness": "claude-native"},
+            id="auto-project-explicit-role",
+        ),
+        pytest.param("own", "codex-native", True, {"harness": "claude-native"}, id="own-explicit"),
+        pytest.param(
+            "default", "codex-native", True, {"harness": "claude-native"}, id="default-explicit"
+        ),
+        pytest.param(
+            "own",
+            "codex-native",
+            True,
+            {"harness": "codex-native", "model": "role-model", "effort": "low"},
+            id="own-model-and-effort",
+        ),
+        pytest.param(
+            "own",
+            "codex-native",
+            True,
+            {"harness": "claude-native", "model": "role-model"},
+            id="own-model",
+        ),
+        pytest.param(
+            "own",
+            "codex-native",
+            True,
+            {"harness": "claude-native", "effort": "low"},
+            id="own-effort",
+        ),
+        pytest.param(
+            "own",
+            "claude-native",
+            True,
+            {"harness": "claude-native", "model": "role-model"},
+            id="own-matching-explicit-partial",
+        ),
+    ],
+)
+def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
+    board: Any,
+    db_uri: str,
+    selection: str,
+    project_harness: str,
+    saved_project_harness: bool | str,
+    role_overrides: dict[str, str],
+) -> None:
+    """Roles inherit model and effort defaults only for the project's harness."""
+    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.server.launch_resolver import resolve_launch_harness
+
+    factory, project_id, agents, artifacts, _default = board
+    projects = SqlAlchemyProjectStore(db_uri)
+    initial = factory.project(project_id)
+    assert initial is not None
+    project_agent_harness = "claude-native" if saved_project_harness is True else project_harness
+    project_agent_id = _agent(
+        agents,
+        artifacts,
+        CLAUDE_NATIVE_AGENT_NAME
+        if selection in {"default", "default-copy"} and saved_project_harness is False
+        else "project-native-agent",
+        spec=_SPEC.replace(b"claude-native", project_agent_harness.encode()),
+    )
+    projects.update(
+        project_id,
+        user_id=OWNER,
+        config={**initial.config, "agent_id": project_agent_id, "harness": "claude-native"},
+    )
+    if selection == "default-copy":
+        created = _role(factory, _caller(factory, project_id), "Reviewer")
+        identity = factory.identities.get_identity(project_id, created["id"])
+    else:
+        identity = factory.identities.create_identity(
+            project_id,
+            actor_user_id=OWNER,
+            name="Reviewer",
+            agent_id=_agent(agents, artifacts, "chosen-agent")
+            if selection in {"own", "deleted"}
+            else None,
+        )
+    assert identity is not None and "harness" not in identity.session_overrides
+    identity = factory.identities.update_identity(
+        project_id,
+        identity.id,
+        actor_user_id=OWNER,
+        session_overrides=role_overrides,
+    )
+    assert identity is not None
+    initial = factory.project(project_id)
+    assert initial is not None
+    project = projects.update(
+        project_id,
+        user_id=OWNER,
+        config={
+            **initial.config,
+            **(
+                {"harness": "auto" if saved_project_harness == "auto" else project_harness}
+                if saved_project_harness
+                else {}
+            ),
+            "model": "project-model",
+            "effort": "high",
+            "permission_mode": "plan" if project_harness == "claude-native" else "read-only",
+        },
+    )
+    assert project is not None
+    if not saved_project_harness:
+        project = projects.update(
+            project_id,
+            user_id=OWNER,
+            config={key: value for key, value in project.config.items() if key != "harness"},
+        )
+        assert project is not None
+    factory.agent_cache.evict(project_agent_id)
+    if selection == "deleted":
+        assert identity.agent_id is not None
+        assert agents.delete(identity.agent_id)
+    if identity.agent_id is not None:
+        factory.agent_cache.evict(identity.agent_id)
+    start = factory.identity_session_fields(project, identity.id, explicit=set())
+    if (
+        selection == "default"
+        and saved_project_harness is False
+        and project_harness == "codex-native"
+        and not role_overrides
+    ):
+        assert start.fields.get("model_override") == "project-model"
+        assert start.fields.get("reasoning_effort") == "high"
+    if selection == "own" and saved_project_harness is False:
+        factory.agent_cache.evict(project_agent_id)
+    cold_prepared_copy = (
+        selection == "default-copy"
+        and saved_project_harness is False
+        and project_harness == "codex-native"
+        and not role_overrides
+    )
+    if cold_prepared_copy:
+        factory.agent_cache.evict(identity.agent_id)
+    settings, agent = factory.identity_session_settings(
+        project,
+        identity.id,
+        explicit=set(),
+        prepared=start,
+        validate_own_agent=cold_prepared_copy,
+    )
+    assert start.fields == settings.fields
+    assert agent is not None
+    spec = factory.agent_cache.peek_spec(agent.id, agent.bundle_location)
+    expected_harness = canonicalize_harness(role_overrides.get("harness")) or (
+        "auto"
+        if saved_project_harness == "auto"
+        else "claude-native"
+        if selection == "own"
+        else project_harness
+    )
+    different = saved_project_harness != "auto" and expected_harness != project_harness
+    assert (
+        resolve_launch_harness(agent, start.fields.get("harness_override"), spec)
+        == expected_harness
+    )
+    assert start.fields.get("model_override") == role_overrides.get(
+        "model", None if different else "project-model"
+    )
+    assert start.fields.get("reasoning_effort") == role_overrides.get(
+        "effort", None if different else "high"
+    )
+    assert start.fields.get("permission_mode") == (
+        None
+        if selection == "own" or "harness" in role_overrides or saved_project_harness is not True
+        else project.config["permission_mode"]
+    )
+    stored = factory.identities.get_identity(project_id, identity.id)
+    assert stored is not None and stored.session_overrides == role_overrides
+    view = identities.identity_view(stored, {}, None, owner=True)
+    assert view["session_overrides"] == role_overrides
+    if selection == "own" and saved_project_harness is True and not role_overrides:
+        own_harness, _ = identities._RoleAgents(factory, project, None).launch(
+            str(uuid.UUID(identity.agent_id)), {}, identity.name
+        )
+        assert own_harness == "claude-native"
+    if selection == "deleted" and saved_project_harness is True and not role_overrides:
+        permission = identities._RoleAgents(factory, project, None).permission_view(
+            stored, owner=True
+        )
+        assert permission["effective_harness"] == project_harness
+        assert permission["effective_permission_mode"] == project.config["permission_mode"]
+
+
+@pytest.mark.parametrize(
+    "project_harness, expected",
+    [
+        ("native-pi", {"model": "project-model", "effort": "high"}),
+        ("native-goose", {}),
+    ],
+    ids=["matching-alias", "different-alias"],
+)
+def test_project_harness_aliases_preserve_only_matching_launch_defaults(
+    project_harness: str, expected: dict[str, str]
+) -> None:
+    from omnigent.factory.session_overlay import with_project_defaults
+
+    merged = with_project_defaults(
+        {},
+        {"harness": project_harness, "model": "project-model", "effort": "high"},
+        has_own_agent=True,
+        agent_harness="pi-native",
+    )
+    assert {key: merged[key] for key in ("model", "effort") if key in merged} == expected
+    assert merged.get("harness") == (project_harness if expected else None)
+
+
+@pytest.mark.parametrize("dashed", [False, True])
+def test_project_harness_reads_use_cached_specs_or_native_agent_names(
+    board: Any, db_uri: str, dashed: bool
+) -> None:
+    """Reading defaults never opens a cold project spec, including custom native agents."""
+    from omnigent.native.native_coding_agents import CODEX_NATIVE_AGENT_NAME
+
+    factory, project_id, agents, artifacts, _default = board
+    for name in ("custom-project-agent", CODEX_NATIVE_AGENT_NAME):
+        agent_id = _agent(
+            agents,
+            artifacts,
+            name,
+            spec=_SPEC.replace(b"claude-native", b"codex-native"),
+        )
+        project = SqlAlchemyProjectStore(db_uri).update(
+            project_id,
+            user_id=OWNER,
+            config={"agent_id": str(uuid.UUID(agent_id)) if dashed else agent_id},
+        )
+        assert project is not None
+        role_agents = identities._RoleAgents(factory, project, None)
+        agent = agents.get(agent_id)
+        assert agent is not None
+        with recorded_statements(db_uri) as statements:
+            assert role_agents.get(agent_id) is not None
+            harness = role_agents.project_harness()
+        assert sum("FROM agents" in sql for sql in statements) == 1
+        assert harness == ("codex-native" if name == CODEX_NATIVE_AGENT_NAME else None)
+        assert factory.agent_cache.peek_spec(agent.id, agent.bundle_location) is None
+        factory.agent_cache.load_spec(agent.id, agent.bundle_location, expand_env=True)
+        role_agents = identities._RoleAgents(factory, project, None)
+        assert role_agents.project_harness() == "codex-native"
+
+
+@pytest.mark.parametrize("requested_harness", ["codex-native", "claude-native", "auto", None])
+def test_request_harness_controls_project_model_inheritance(
+    board: Any, db_uri: str, requested_harness: str | None
+) -> None:
+    """Explicit request harnesses decide compatibility of inherited project model and effort."""
+    from omnigent.server.launch_resolver import resolve_launch_harness
+    from omnigent.server.schemas import ProjectSessionCreateRequest
+
+    factory, project_id, agents, artifacts, default = board
+    own = _agent(agents, artifacts, "own-claude")
+    identity = factory.identities.create_identity(
+        project_id, actor_user_id=OWNER, name="Reviewer", agent_id=own
+    )
+    projects = SqlAlchemyProjectStore(db_uri)
+    projects.update(
+        project_id,
+        user_id=OWNER,
+        config={
+            "agent_id": default,
+            "harness": "codex-native",
+            "model": "project-model",
+            "effort": "high",
+        },
+    )
+    request = ProjectSessionCreateRequest(
+        project_id=project_id,
+        project_identity_id=identity.id,
+        harness_override=requested_harness,
+    )
+    project = factory.project(project_id)
+    assert project is not None
+    start = factory.identity_session_fields(
+        project,
+        identity.id,
+        explicit=request.model_fields_set,
+        request_fields={"harness_override": request.harness_override},
+    )
+    agent = agents.get(own)
+    assert agent is not None
+    spec = factory.agent_cache.peek_spec(agent.id, agent.bundle_location)
+    assert resolve_launch_harness(agent, request.harness_override, spec) == (
+        requested_harness or "claude-native"
+    )
+    compatible = requested_harness == "codex-native"
+    assert start.fields.get("model_override") == ("project-model" if compatible else None)
+    assert start.fields.get("reasoning_effort") == ("high" if compatible else None)
+
+
+def test_cold_project_harness_lookup_keeps_later_role_permissions_readable(board: Any) -> None:
+    """A memory-only miss for the Lead must not poison an automatic role's full spec read."""
+    factory, project_id, agents, _artifacts, default = board
+    project = factory.project(project_id)
+    assert project is not None
+    mint_lead_agent(factory, project, OWNER)
+    lead = factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert lead is not None and lead.agent_id is not None
+    lead_agent = agents.get_for_factory(lead.agent_id)
+    source = agents.get(default)
+    assert lead_agent is not None and source is not None
+    factory.agent_cache.load_spec(lead_agent.id, lead_agent.bundle_location)
+    role = factory.identities.create_identity(project_id, actor_user_id=OWNER, name="Reviewer")
+    automatic = mint_role_copy(
+        factory,
+        project,
+        source,
+        native_copy_id(project_id, role.id, CLAUDE_NATIVE_AGENT_NAME),
+    )
+    assert automatic is not None
+    role = factory.identities.update_identity(
+        project_id, role.id, actor_user_id=OWNER, agent_id=automatic.id
+    )
+    assert role is not None
+    factory.agent_cache.evict(default)
+    listing = identities._RoleAgents(factory, project, None)
+    listing.prefetch([lead, role])
+    assert listing.permission_view(lead, owner=True)["effective_harness"] == "claude-native"
+    listed_role = listing.permission_view(role, owner=True)
+    individual = identities._RoleAgents(factory, project, None).permission_view(role, owner=True)
+    assert listed_role["effective_harness"] == "claude-native"
+    assert "plan" in listed_role["available_permission_modes"]
+    assert listed_role == individual
+
+
+@pytest.mark.parametrize("damage", ["archive", "schema"])
+def test_a_broken_project_bundle_does_not_block_a_valid_own_agent(
+    board: Any, db_uri: str, damage: str
+) -> None:
+    """Project metadata failures spare valid own agents while launch validation stays closed."""
+    factory, project_id, agents, artifacts, _default = board
+    broken_id = _agent(agents, artifacts, "broken-project-agent", spec=b"spec_version: 1\n")
+    if damage == "archive":
+        artifacts.put(f"{broken_id}/bundle", b"not an archive")
+    own_id = _agent(agents, artifacts, "valid-role-agent")
+    identity = factory.identities.create_identity(
+        project_id,
+        actor_user_id=OWNER,
+        name="Reviewer",
+        agent_id=own_id,
+        session_overrides={"model": "role-model", "effort": "low"},
+    )
+    project = SqlAlchemyProjectStore(db_uri).update(
+        project_id,
+        user_id=OWNER,
+        config={"agent_id": broken_id, "model": "project-model", "effort": "high"},
+    )
+    assert project is not None
+    start = factory.identity_session_fields(project, identity.id, explicit=set())
+    assert start.fields["agent_id"] == own_id
+    assert start.fields["model_override"] == "role-model"
+    assert start.fields["reasoning_effort"] == "low"
+    assert start.project_agent_harness is None
+    assert start.project_agents[broken_id] is not None
+
+    factory.identities.update_identity(
+        project_id, identity.id, actor_user_id=OWNER, agent_id=broken_id
+    )
+    with pytest.raises(OmnigentError, match="Couldn't read the agent"):
+        factory.identity_session_fields(project, identity.id, explicit=set())
+
+
+def test_broken_placement_specs_report_unavailable_without_tracebacks(
+    board: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A broken role bundle keeps placement readable and reports its unavailable model quietly."""
+    from starlette.requests import Request
+
+    from omnigent.factory.identity_placement import PlacementChoices
+
+    factory, project_id, agents, artifacts, _default = board
+    agent_id = _agent(agents, artifacts, "broken-role-agent", spec=b"invalid: [")
+    identity = factory.identities.create_identity(
+        project_id, actor_user_id=OWNER, name="Reviewer", agent_id=agent_id
+    )
+    project = factory.project(project_id)
+    assert project is not None
+    request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace())})
+    for _ in range(2):
+        view = PlacementChoices(
+            request, factory, project, _caller(factory, project_id), identity, [identity]
+        ).view()
+        assert "model" in view["unavailable"]
+    warnings = [record for record in caplog.records if "spec failed to load" in record.message]
+    assert warnings and all(record.exc_info is None for record in warnings)
 
 
 def test_a_chosen_agent_stays_by_reference(board: Any) -> None:
@@ -291,7 +714,7 @@ def test_an_operator_default_with_settings_of_its_own_is_not_copied(
             {
                 "config.yaml": (
                     b"spec_version: 1\nname: secrets-default\n"
-                    b"executor:\n  config:\n    harness: claude-native\n"
+                    b"executor:\n  config:\n    harness: codex-native\n"
                     b"llm:\n  model: openai/gpt-4o\n"
                     b"  connection:\n    api_key: ${ROLE_AGENT_TEST_KEY}\n"
                 )
@@ -330,6 +753,49 @@ def test_an_operator_default_with_settings_of_its_own_is_not_copied(
         start, agent = factory.identity_session_settings(project, role["id"], explicit=set())
         assert "agent_id" not in start.fields
         assert agent is not None and agent.id == default
+
+    inherited = factory.identities.create_identity(
+        project_id, actor_user_id=OWNER, name="Inherited"
+    )
+    source = agents.get(_default)
+    assert source is not None
+    old_copy = mint_role_copy(
+        factory,
+        project,
+        source,
+        native_copy_id(project_id, inherited.id, CLAUDE_NATIVE_AGENT_NAME),
+    )
+    assert old_copy is not None
+    factory.identities.update_identity(
+        project_id, inherited.id, actor_user_id=OWNER, agent_id=old_copy.id
+    )
+    updated = projects.update(
+        project_id,
+        user_id=OWNER,
+        config={"agent_id": interpolating, "model": "project-model", "effort": "high"},
+    )
+    assert updated is not None
+    start, agent = factory.identity_session_settings(
+        updated, inherited.id, explicit=set(), validate_own_agent=True
+    )
+    assert agent is not None and agent.id == interpolating
+    assert start.fields["model_override"] == "project-model"
+    assert start.fields["reasoning_effort"] == "high"
+    assert start.project_agent_harness == "codex-native"
+    shared_copy = mint_role_copy(
+        factory,
+        updated,
+        agent,
+        role_agent_id(current_workspace_id(), project_id, inherited.id, agent.id),
+    )
+    assert shared_copy is None
+    with recorded_statements(db_uri) as statements:
+        repeated, again = factory.identity_session_settings(
+            updated, inherited.id, explicit=set(), validate_own_agent=True, prepared=start
+        )
+    assert sum("FROM agents" in sql for sql in statements) == 1
+    assert again is not None and again.id == interpolating
+    assert repeated.fields == start.fields
 
 
 def test_a_fork_of_a_role_agent_is_the_owners_own_once_promoted(board: Any) -> None:
@@ -584,3 +1050,94 @@ def test_a_skillful_operator_default_is_copied(board: Any, db_uri: str) -> None:
 
     assert carried(spec) == carried(source_spec)
     assert carried(spec.sub_agents[0]) == carried(source_spec.sub_agents[0])
+
+
+def test_a_role_claims_its_copy_of_a_native_default_once(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no project default, a role's copy of a native default is minted once,
+    claimed while the role is still unclaimed, and yields to a choice made meanwhile."""
+    factory, project_id, agents, artifacts, _default = board
+    unnamed = SqlAlchemyProjectStore(db_uri).update(
+        project_id, user_id=OWNER, config={"workspace": "/work/p"}
+    )
+    assert unnamed is not None and "agent_id" not in unnamed.config
+    owner = _caller(factory, project_id)
+    # Seeding names a native default's row by its built-in id, which the copy derives from.
+    native_id = builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME)
+    artifacts.put(f"{native_id}/bundle", bundle_files({"config.yaml": _SPEC}))
+    agents.create(native_id, CLAUDE_NATIVE_AGENT_NAME, f"{native_id}/bundle")
+    native = agents.get(native_id)
+    assert native is not None and native.operator_authored
+    project = factory.project(project_id)
+    assert project is not None
+
+    pm = _role(factory, owner, "PM")
+    assert pm["agent_id"] is None
+    first = mint_role_copy(
+        factory, project, native, native_copy_id(project_id, pm["id"], CLAUDE_NATIVE_AGENT_NAME)
+    )
+    again = mint_role_copy(
+        factory, project, native, native_copy_id(project_id, pm["id"], CLAUDE_NATIVE_AGENT_NAME)
+    )
+    assert first is not None and again is not None and first.id == again.id
+    assert first.id == native_copy_id(project_id, pm["id"], CLAUDE_NATIVE_AGENT_NAME)
+    assert first.project_id == project_id and first.name == CLAUDE_NATIVE_AGENT_NAME
+    claimed = factory.identities.claim_role_agent(
+        project_id, pm["id"], expected_agent_id=None, agent_id=first.id
+    )
+    assert claimed is not None and claimed.agent_id == first.id
+    # A start that read the role before this claim finds its copy already claimed.
+    raced = factory.identities.claim_role_agent(
+        project_id, pm["id"], expected_agent_id=None, agent_id=again.id
+    )
+    assert raced is not None and raced.agent_id == first.id
+    stored = factory.identities.get_identity(project_id, pm["id"])
+    assert stored is not None and identities.agent_is_role_copy(project, stored)
+    assert first.id not in {item.id for item in agents.list_user_agents(OWNER).data}
+
+    # An owner's choice made while the role's copy is in flight stands.
+    chosen_id = uuid.uuid4().hex
+    artifacts.put(f"{chosen_id}/bundle", bundle_files({"config.yaml": _SPEC}))
+    agents.create_user_agent(chosen_id, "chosen", f"{chosen_id}/bundle", owner=OWNER)
+    qa = _role(factory, owner, "QA")
+    identities.update_identity(factory, owner, qa["id"], agent_id=chosen_id)
+    qa_copy = mint_role_copy(
+        factory, project, native, native_copy_id(project_id, qa["id"], CLAUDE_NATIVE_AGENT_NAME)
+    )
+    assert qa_copy is not None
+    lost = factory.identities.claim_role_agent(
+        project_id, qa["id"], expected_agent_id=None, agent_id=qa_copy.id
+    )
+    assert lost is not None and lost.agent_id == chosen_id
+
+    # An uncopyable default is not copied: the role keeps running it by reference.
+    reviewer = _role(factory, owner, "Reviewer")
+    monkeypatch.setattr(role_agents, "_loads_like_the_copy", lambda bundle: False)
+    assert (
+        mint_role_copy(
+            factory,
+            project,
+            native,
+            native_copy_id(project_id, reviewer["id"], CLAUDE_NATIVE_AGENT_NAME),
+        )
+        is None
+    )
+    assert (
+        agents.get_for_factory(
+            native_copy_id(project_id, reviewer["id"], CLAUDE_NATIVE_AGENT_NAME)
+        )
+        is None
+    )
+
+
+def test_an_automatic_native_copy_never_has_a_named_copys_id() -> None:
+    """A role's copy of a named default that is a native agent keeps the named copy's
+    id, so the id alone tells an automatic copy from a copy of a named default."""
+    project_id, identity_id = uuid.uuid4().hex, uuid.uuid4().hex
+    named_id = role_agent_id(
+        current_workspace_id(), project_id, identity_id, builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME)
+    )
+    automatic_id = native_copy_id(project_id, identity_id, CLAUDE_NATIVE_AGENT_NAME)
+    assert automatic_id != named_id
+    assert native_role_copy_source(SimpleNamespace(id=project_id), identity_id, named_id) is None

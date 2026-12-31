@@ -16,6 +16,7 @@ import asyncio
 import inspect
 import json
 import os
+import shlex
 import sys
 import types
 from pathlib import Path
@@ -28,6 +29,7 @@ from omnigent.inner.copilot_executor import (
     COPILOT_HOST_ENV_VAR,
     CopilotExecutor,
     CopilotGatewayConfig,
+    CopilotProviderConfig,
     _accumulate_usage,
     _ambient_github_token,
     _build_copilot_prompt,
@@ -317,24 +319,34 @@ def test_usage_accumulation_and_finalize() -> None:
     assert _finalize_usage({}) is None
 
 
-def test_usage_accumulates_copilot_aic_cost() -> None:
+@pytest.mark.parametrize(
+    ("first_nano_aiu", "second_nano_aiu", "expected_cost"),
+    [
+        (1_832_000_000, 68_000_000, 0.019),
+        (0, 0, 0.0),
+        (0, 68_000_000, 0.00068),
+        (1_832_000_000, 0, 0.01832),
+    ],
+)
+def test_usage_accumulates_copilot_aic_cost(
+    first_nano_aiu: int, second_nano_aiu: int, expected_cost: float
+) -> None:
     # ``copilotUsage.totalNanoAiu`` (the authoritative AI-credit cost) is summed
     # across the turn's usage events and converted to ``cost_usd`` in finalize:
     # 1 AIC = 1e9 nano-AIU = $0.01, so nano-AIU / 1e11 = USD.
     acc: dict[str, int] = {}
     _accumulate_usage(
         acc,
-        {"inputTokens": 10, "outputTokens": 2, "copilotUsage": {"totalNanoAiu": 1_832_000_000}},
+        {"inputTokens": 10, "outputTokens": 2, "copilotUsage": {"totalNanoAiu": first_nano_aiu}},
     )
     _accumulate_usage(
         acc,
-        {"inputTokens": 3, "outputTokens": 1, "copilotUsage": {"totalNanoAiu": 68_000_000}},
+        {"inputTokens": 3, "outputTokens": 1, "copilotUsage": {"totalNanoAiu": second_nano_aiu}},
     )
     usage = _finalize_usage(acc)
     assert usage is not None
     assert usage["input_tokens"] == 13
-    # (1_832_000_000 + 68_000_000) / 1e11 = 0.019 USD (1.9 AIC).
-    assert usage["cost_usd"] == pytest.approx(0.019)
+    assert usage["cost_usd"] == pytest.approx(expected_cost)
     # The private accumulator key must not leak into the usage dict.
     assert "_cost_nano_aiu" not in usage
 
@@ -1629,6 +1641,140 @@ async def test_gateway_token_command_failure_is_reported_without_output(
     assert "partial-secret-output" not in errors[0].message
     assert state["create_kwargs"] == []
     await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_compatible_provider_session_uses_byok_without_github_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _no_github_lookup(host: str | None = None) -> str:
+        raise AssertionError("provider mode must not resolve a GitHub token")
+
+    monkeypatch.setattr(copilot_executor, "_ambient_github_token", _no_github_lookup)
+    state = _install_fake_copilot(monkeypatch, [[_ev("ASSISTANT_MESSAGE", content="ok")]])
+    provider = CopilotProviderConfig(
+        type="openai",
+        base_url="https://llm.example.com/v1",
+        auth_command="printf fixture-key",
+        wire_api="responses",
+    )
+    # Not a Copilot catalog id, and kept as is: the provider serves it.
+    ex = CopilotExecutor(model="databricks-claude-sonnet-4-6", provider=provider)
+    events = [e async for e in ex.run_turn([_user("hi")], [], "SYS")]
+    assert [e for e in events if isinstance(e, TurnComplete)]
+    client_kwargs = state["client_kwargs"][0]
+    assert client_kwargs["use_logged_in_user"] is False
+    assert "github_token" not in client_kwargs
+    create_kwargs = state["create_kwargs"][0]
+    assert create_kwargs["model"] == "databricks-claude-sonnet-4-6"
+    assert create_kwargs["provider"] == {
+        "type": "openai",
+        "base_url": "https://llm.example.com/v1",
+        "bearer_token": "fixture-key",
+        "wire_api": "responses",
+    }
+    await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_compatible_provider_resumes_only_when_the_bearer_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    state = _install_fake_copilot(
+        monkeypatch,
+        [[_ev("ASSISTANT_MESSAGE", content=text)] for text in ("one", "two", "three")],
+    )
+    key_file = tmp_path / "key"
+    key_file.write_text("fixture-key-1")
+    provider = CopilotProviderConfig(
+        type="openai",
+        base_url="https://llm.example.com/v1",
+        auth_command=f"cat {shlex.quote(str(key_file))}",
+    )
+    ex = CopilotExecutor(model="gpt-5-5", provider=provider)
+
+    async def reply(text: str) -> str | None:
+        events = [e async for e in ex.run_turn([_user(text)], [], "SYS")]
+        assert not [e for e in events if isinstance(e, ExecutorError)]
+        [turn] = [e for e in events if isinstance(e, TurnComplete)]
+        return turn.response
+
+    assert await reply("first") == "one"
+    session_state = ex._session_states["conv1"]
+    session_id = session_state.session.session_id
+    # Same key after the interval: no resume.
+    session_state.token_minted_at -= provider.refresh_interval_s + 1
+    assert await reply("second") == "two"
+    assert state["resume_calls"] == []
+    # Rotated key after the interval: resume with the new bearer.
+    key_file.write_text("fixture-key-2")
+    session_state.token_minted_at -= provider.refresh_interval_s + 1
+    assert await reply("third") == "three"
+    [(resumed_id, resume_kwargs)] = state["resume_calls"]
+    assert resume_kwargs["provider"]["bearer_token"] == "fixture-key-2"
+    # The conversation continues on the same SDK session identity.
+    assert resumed_id == session_id
+    assert len(state["create_kwargs"]) == 1
+    await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_compatible_provider_token_failure_names_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _install_fake_copilot(monkeypatch)
+    provider = CopilotProviderConfig(
+        type="anthropic",
+        base_url="https://llm.example.com",
+        auth_command="echo partial-secret-output; exit 1",
+    )
+    ex = CopilotExecutor(model="claude-sonnet-4-6", provider=provider)
+    events = [e async for e in ex.run_turn([_user("hi")], [], "SYS")]
+    errors = [e for e in events if isinstance(e, ExecutorError)]
+    assert errors and "Copilot model provider" in errors[0].message
+    assert "partial-secret-output" not in errors[0].message
+    assert state["create_kwargs"] == []
+    await ex.close()
+
+
+def test_compatible_provider_config_matches_the_installed_sdk() -> None:
+    session_module = pytest.importorskip("copilot.session")
+    provider_keys = (
+        session_module.ProviderConfig.__required_keys__
+        | session_module.ProviderConfig.__optional_keys__
+    )
+    provider = CopilotProviderConfig(
+        type="openai",
+        base_url="https://llm.example.com/v1",
+        auth_command="true",
+        wire_api="completions",
+    )
+    assert set(provider.provider_config("bearer")) <= provider_keys
+    anthropic = CopilotProviderConfig(
+        type="anthropic", base_url="https://llm.example.com", auth_command="true"
+    )
+    assert set(anthropic.provider_config("bearer")) <= provider_keys
+
+
+def test_anthropic_provider_sends_the_key_in_both_auth_headers() -> None:
+    provider = CopilotProviderConfig(
+        type="anthropic", base_url="https://llm.example.com", auth_command="true"
+    )
+    # Anthropic's API reads x-api-key (the SDK's api_key); gateways read the bearer.
+    assert provider.provider_config("fixture-key") == {
+        "type": "anthropic",
+        "base_url": "https://llm.example.com",
+        "api_key": "fixture-key",
+        "headers": {"Authorization": "Bearer fixture-key"},
+    }
+
+
+def test_executor_rejects_gateway_and_provider_together(tmp_path: Any) -> None:
+    provider = CopilotProviderConfig(
+        type="openai", base_url="https://x.example", auth_command="true"
+    )
+    with pytest.raises(ValueError, match="not both"):
+        CopilotExecutor(gateway=_gateway(tmp_path), provider=provider)
 
 
 @pytest.mark.asyncio

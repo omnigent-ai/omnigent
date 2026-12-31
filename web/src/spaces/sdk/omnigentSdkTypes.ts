@@ -138,7 +138,8 @@ export interface OmnigentClientContext {
   /**
    * `id` is opaque and stable within this space, and is what records' `createdBy` and
    * `updatedBy` hold for the viewer, so `record.createdBy === context.viewer.id` tells the
-   * viewer's own. `displayName` is a real name, or `null` when the server has none; never a
+   * viewer's own. Records that came with a copy of a space name an ID of no viewer.
+   * `displayName` is a real name, or `null` when the server has none; never a
    * login or email.
    */
   viewer: { id: string; displayName: string | null };
@@ -484,6 +485,10 @@ export interface OmnigentClient {
     readonly colorScheme: "light" | "dark";
     /** Why this viewer can't do what `requirement` needs, for the page's own messages; null when they can. */
     blockedReason: (requirement: OmnigentRequirement) => string | null;
+    /** False while Omnigent keeps the page off screen or its tab is hidden. Absent on older hosts. */
+    readonly visible: boolean;
+    /** Calls `listener(visible)` when that changes, never for a repeat. Returns an unsubscribe function. */
+    onVisibilityChange: (listener: (visible: boolean) => void) => () => void;
   };
   /** Rejects outstanding calls with `DISPOSED`, stops watches, and closes the port. */
   dispose: () => void;

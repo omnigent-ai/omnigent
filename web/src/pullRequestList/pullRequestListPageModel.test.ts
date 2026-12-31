@@ -392,12 +392,17 @@ describe("pageStatus", () => {
       ["approved", "approved", "approved"],
       ["changes_requested", "changes_requested", "changes-requested"],
       ["review_requested", "review_required", "review-requested"],
+      ["review_required", "review_required", "review-requested"],
     ] as const) {
       expect(status(entry({ review })).meaning).toBe(meaning);
       expect(status(entry({ mergeReadinessView: readiness(readinessStatus) })).meaning).toBe(
         meaning,
       );
     }
+    expect(status(entry({ review: "review_required" }))).toMatchObject({
+      label: "Review Required",
+      tone: "warning",
+    });
   });
 
   it("names every page state's meaning, so each draws its own icon", () => {

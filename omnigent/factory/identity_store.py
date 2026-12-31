@@ -9,9 +9,8 @@ The project's Lead is the identity with the reserved id :data:`LEAD_IDENTITY_UUI
 shown in the API as :data:`LEAD_IDENTITY_ID`, so the primary key allows one per
 project. The store keeps the data rules: name and size limits, the override
 allowlist, and the owner-only rules, checked against the locked project row.
-Callers check Manager and Editor levels before calling it. The first reviewer stays in
-a scalar setting; extra reviewers are bound to it in a separate setting and must be
-roles created by people, so older servers also protect them from agent edits.
+Callers check Manager and Editor levels before calling it. The first reviewer stays
+in a scalar setting; extra reviewers are bound to it in a separate setting.
 """
 
 from __future__ import annotations
@@ -446,7 +445,7 @@ def reviewer_identities(
 
 def reviewer_identity(settings: Mapping[str, Any]) -> str | None:
     """The first of the project's reviewers, if any, for work that goes to just one,
-    such as handing over a ticket that moves into review."""
+    such as relaying a worker's comment on a ticket in review to the Reviewer."""
     reviewers = reviewer_identities(settings)
     return reviewers[0] if reviewers else None
 
@@ -1051,8 +1050,14 @@ class SqlAlchemyProjectIdentityStore:
                 identity,
                 [_identity(item, self._session_ids) for item in rows],
             )
-            if set(changes) - (placement_keys | {"agent_id"}):
+            if set(changes) - (placement_keys | {"agent_id", "harness"}):
                 raise _invalid("Only placement and agent choices can change on this route")
+            agent_changed = (
+                "agent_id" in changes
+                and _agent_reference(changes["agent_id"]) != identity.agent_id
+            )
+            if "harness" in changes and not agent_changed:
+                raise _invalid("A harness repair requires an agent change")
             _overrides(
                 {
                     field: value
@@ -1088,15 +1093,18 @@ class SqlAlchemyProjectIdentityStore:
         *,
         actor_user_id: str | None,
         by_agent: bool = False,
+        caller_session_id: str | None = None,
         name: str | None = None,
         instructions: str | None = None,
         session_overrides: Mapping[str, Any] | None = None,
         agent_id: object = UNCHANGED_AGENT,
         agent_id_if_unset: str | None = None,
+        on_updated: Callable[[ProjectIdentity, ProjectIdentity], None] | None = None,
     ) -> ProjectIdentity | None:
         """Change the given fields; replace the editable session override overlay.
 
         Managers in person edit protected identities: the Lead, router and Reviewer.
+        The verified current router may also edit their names and instructions.
         An agent (*by_agent*) may edit any unprotected identity, whoever created it,
         but never its owner-only overrides. Omitted owner-only keys are preserved
         unless the owner edits in person. The Lead keeps its name.
@@ -1107,6 +1115,7 @@ class SqlAlchemyProjectIdentityStore:
         It is not a person's choice, so it needs no owner-in-person check.
 
         :returns: The identity, or ``None`` when it doesn't exist.
+        :param on_updated: Receives the before and after snapshots after commit.
         """
         key = self._key(project_id, identity_id)
         if key is None:
@@ -1127,13 +1136,14 @@ class SqlAlchemyProjectIdentityStore:
         agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
         stored_overrides = _overrides(session_overrides) if session_overrides is not None else None
 
-        def write(session: Session) -> ProjectIdentity | None:
+        def write(session: Session) -> tuple[ProjectIdentity, ProjectIdentity] | None:
             require_active_account(session, actor_user_id)
             project = _locked_project(session, key[1])
             _require_attributable(project, actor_user_id)
             row = get_envelope_row(session, SqlProjectIdentity, key)
             if row is None:
                 return None
+            previous = _identity(row, self._session_ids)
             settings = _settings(project)
             protected = protected_identities(settings)
             router = effective_router(settings, identity_ids(session, key[1]))
@@ -1142,9 +1152,30 @@ class SqlAlchemyProjectIdentityStore:
                     router, "the identity that receives the project's routed events"
                 )
             if by_agent and (role := protected.get(row.id)) is not None:
-                raise OmnigentError(
-                    f"Only a Manager in person can edit {role}", code=ErrorCode.FORBIDDEN
-                )
+                router_text_edit = False
+                if (
+                    caller_session_id is not None
+                    and router is not None
+                    and agent_id is UNCHANGED_AGENT
+                    and session_overrides is None
+                ):
+                    active_session_id = session.scalar(
+                        select(SqlProjectIdentity.active_session_id)
+                        .where(
+                            SqlProjectIdentity.workspace_id == key[0],
+                            SqlProjectIdentity.project_id == key[1],
+                            SqlProjectIdentity.id == router,
+                        )
+                        .with_for_update()
+                    )
+                    router_text_edit = (
+                        active_session_id is not None
+                        and active_session_id == self._session_ids.to_stored(caller_session_id)
+                    )
+                if not router_text_edit:
+                    raise OmnigentError(
+                        f"Only a Manager in person can edit {role}", code=ErrorCode.FORBIDDEN
+                    )
             if stored_name is not None and stored_name != row.name:
                 if row.id == LEAD_IDENTITY_UUID:
                     raise _invalid("the Lead can't be renamed")
@@ -1157,7 +1188,6 @@ class SqlAlchemyProjectIdentityStore:
             if stored_instructions is not None and stored_instructions != row.instructions:
                 row.instructions = stored_instructions
             # Canonicalize old rows even when this edit only changes ordinary metadata.
-            previous = _identity(row, self._session_ids)
             row.agent_id = previous.agent_id
             remaining = _stored_overrides(row.session_overrides)
             if "agent_id" in remaining:
@@ -1187,16 +1217,59 @@ class SqlAlchemyProjectIdentityStore:
                 row.session_overrides = next_overrides
             row.updated_at = now_epoch()
             flush_envelope_rows(session)
-            return _identity(row, self._session_ids)
+            return previous, _identity(row, self._session_ids)
 
-        identity = _sized(
+        result = _sized(
             lambda: run_write_transaction(
                 self._session_immediate, "update_project_identity", write
             )
         )
-        if identity is not None:
+        if result is not None:
             log_stored_redactions(key[1], found)
-        return identity
+            if on_updated is not None:
+                on_updated(*result)
+            return result[1]
+        return None
+
+    def claim_role_agent(
+        self,
+        project_id: str,
+        identity_id: str,
+        *,
+        expected_agent_id: str | None,
+        agent_id: str,
+    ) -> ProjectIdentity | None:
+        """Give the role *agent_id*, but only while it still runs *expected_agent_id*.
+
+        A session start claims its role's own copy of the host's native default
+        this way. The check and the write share the project-locked transaction, so
+        an agent the owner chose meanwhile stands: nothing is written, and the
+        role comes back as it is. A start is no person's choice, so no owner check.
+
+        :returns: The role as stored after the claim, or ``None`` when it doesn't exist.
+        """
+        key = self._key(project_id, identity_id)
+        if key is None:
+            return None
+        stored_claim = _agent_reference(agent_id)
+
+        def write(session: Session) -> ProjectIdentity | None:
+            _locked_project(session, key[1])
+            row = get_envelope_row(session, SqlProjectIdentity, key)
+            if row is None:
+                return None
+            current = _identity(row, self._session_ids)
+            if current.agent_id != expected_agent_id:
+                return current
+            row.agent_id = stored_claim
+            flush_envelope_rows(session)
+            return _identity(row, self._session_ids)
+
+        return _sized(
+            lambda: run_write_transaction(
+                self._session_immediate, "claim_project_identity_agent", write
+            )
+        )
 
     def prepare_session_start[T](
         self, project_id: str, identity_id: str, prepare: Callable[[ProjectIdentity], T]

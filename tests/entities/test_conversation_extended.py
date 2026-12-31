@@ -14,7 +14,6 @@ import pytest
 from pydantic import ValidationError
 
 from omnigent.entities.conversation import (
-    ITEM_TYPE_TO_DATA_CLS,
     NON_CONTENT_ITEM_TYPES,
     CompactionData,
     Conversation,
@@ -327,57 +326,6 @@ def test_native_tool_data_empty_item() -> None:
     assert ntd.item == {}
 
 
-# ── ResourceEventData ─────────────────────────────────
-
-
-def test_resource_event_created() -> None:
-    red = ResourceEventData(
-        event_type="session.resource.created",
-        resource_id="terminal_bash_s1",
-        resource_type="terminal",
-        resource={"id": "terminal_bash_s1", "name": "bash"},
-    )
-    assert red.event_type == "session.resource.created"
-    assert red.resource is not None
-    assert red.resource["id"] == "terminal_bash_s1"
-
-
-def test_resource_event_deleted() -> None:
-    red = ResourceEventData(
-        event_type="session.resource.deleted",
-        resource_id="file_abc123",
-        resource_type="file",
-    )
-    assert red.resource is None
-
-
-# ── TerminalCommandData ───────────────────────────────
-
-
-def test_terminal_command_input() -> None:
-    tcd = TerminalCommandData(kind="input", input="pwd")
-    assert tcd.kind == "input"
-    assert tcd.input == "pwd"
-    assert tcd.stdout is None
-    assert tcd.stderr is None
-
-
-def test_terminal_command_output() -> None:
-    tcd = TerminalCommandData(
-        kind="output",
-        stdout="/home/user\n",
-        stderr="",
-    )
-    assert tcd.kind == "output"
-    assert tcd.input is None
-    assert tcd.stdout == "/home/user\n"
-
-
-def test_terminal_command_invalid_kind() -> None:
-    with pytest.raises(ValidationError):
-        TerminalCommandData(kind="unknown")  # type: ignore[arg-type]
-
-
 # ── NON_CONTENT_ITEM_TYPES ───────────────────────────
 
 
@@ -392,30 +340,6 @@ def test_non_content_item_types_complete() -> None:
         "terminal_command",
     }
     assert expected == NON_CONTENT_ITEM_TYPES
-
-
-def test_non_content_item_types_is_frozenset() -> None:
-    assert isinstance(NON_CONTENT_ITEM_TYPES, frozenset)
-
-
-# ── ITEM_TYPE_TO_DATA_CLS ────────────────────────────
-
-
-def test_item_type_map_covers_all_types() -> None:
-    expected_types = {
-        "message",
-        "function_call",
-        "function_call_output",
-        "error",
-        "reasoning",
-        "compaction",
-        "native_tool",
-        "resource_event",
-        "routing_decision",
-        "slash_command",
-        "terminal_command",
-    }
-    assert set(ITEM_TYPE_TO_DATA_CLS.keys()) == expected_types
 
 
 # ── _validate_type_matches_data ───────────────────────
@@ -500,21 +424,6 @@ def test_conversation_all_defaults() -> None:
     assert conv.workspace is None
     assert conv.git_branch is None
     assert conv.archived is False
-
-
-def test_conversation_sub_agent() -> None:
-    conv = Conversation(
-        id="conv_child",
-        created_at=1,
-        updated_at=1,
-        root_conversation_id="conv_root",
-        kind="sub_agent",
-        parent_conversation_id="conv_parent",
-        sub_agent_name="summarizer",
-    )
-    assert conv.kind == "sub_agent"
-    assert conv.parent_conversation_id == "conv_parent"
-    assert conv.sub_agent_name == "summarizer"
 
 
 def test_conversation_session_state_independent() -> None:

@@ -34,19 +34,24 @@ import uuid
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import yaml
 from sqlalchemy.exc import IntegrityError
 
 from omnigent.db.db_models import current_workspace_id
+from omnigent.db.utils import builtin_agent_id
 from omnigent.entities import Agent, Project
 from omnigent.errors import OmnigentError
 from omnigent.factory.agent_rules import agent_owner, find_agent, usable_by_identities
+from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
 from omnigent.server.bundles import _read_bundle_for_copy, copy_agent_bundle
 from omnigent.spec import extract_safe
 from omnigent.spec import load as load_spec
 from omnigent.spec.tar_utils import ExtractionError
+
+if TYPE_CHECKING:
+    from omnigent.native.native_coding_agents import NativeCodingAgent
 
 _logger = logging.getLogger(__name__)
 
@@ -90,6 +95,12 @@ class PreparedAgent:
 #: the owner's authority, never the id's unguessability, the same as every
 #: built-in's deterministic id — so a predictable shape gives nothing away.
 _ROLE_AGENT_ID_NAMESPACE = uuid.UUID("6d0bc14e-a076-4fcd-9890-6a4561185d9a")
+
+#: The namespace an automatic native copy's id derives in, distinct from the role's
+#: namespace above. A copy of a named default that happens to be a native agent must
+#: never look like an automatic copy: its id is the role's named-default id, and an
+#: automatic copy's id is this one, so the id alone says which the role holds.
+_NATIVE_COPY_ID_NAMESPACE = uuid.UUID("3f9a2c71-6b8e-4d15-9a2f-c4e1b7d05a86")
 
 
 def role_agent_id(
@@ -240,6 +251,83 @@ def prepare_role_agent(
         return None
 
 
+def native_copy_id(project_id: str, identity_id: str, native_agent_name: str) -> str:
+    """The id of a role's automatic copy of the native default named *native_agent_name*.
+
+    Derived in its own namespace from the native's built-in id, not its row's id, so
+    the copy names the same native default on every server, and never equals the id
+    of the role's copy of a named default.
+    """
+    return uuid.uuid5(
+        _NATIVE_COPY_ID_NAMESPACE,
+        f"{current_workspace_id()}/{project_id}/{identity_id}/{builtin_agent_id(native_agent_name)}",
+    ).hex
+
+
+def native_role_copy_source(
+    project: Project, identity_id: str, agent_id: str | None
+) -> NativeCodingAgent | None:
+    """The native default *agent_id* is a role's automatic copy of, or ``None``.
+
+    A pure derivation: no agent is read. Only the automatic copies' own namespace
+    matches, so a role's copy of a named default is never one, whichever agent it
+    copies.
+    """
+    if agent_id is None:
+        return None
+    for native in NATIVE_CODING_AGENTS:
+        if agent_id == native_copy_id(project.id, identity_id, native.agent_name):
+            return native
+    return None
+
+
+def split_agent_reference(
+    project: Project, identity_id: str, agent_id: str | None
+) -> tuple[str | None, str | None]:
+    """A role's stored agent as ``(explicit, automatic)``: an explicit choice, or an automatic
+    native copy the role's host default may replace. Exactly one is set, or neither.
+
+    A pure derivation, no read. Start, the views and the edits resolve the pair alike, so
+    an automatic copy never reads as a choice in one place and as inherited in another.
+    """
+    if (
+        agent_id is not None
+        and native_role_copy_source(project, identity_id, agent_id) is not None
+    ):
+        return None, agent_id
+    return agent_id, None
+
+
+def effective_native_copy(
+    project: Project,
+    identity_id: str,
+    stored_copy_id: str,
+    host_native: Agent | None,
+    loaded_copy: Agent | None,
+) -> Agent | None:
+    """The agent an automatic copy runs: decided here for Start, the views, the edits and
+    placement alike, so they cannot disagree.
+
+    The host's native default is the source the copy follows. Start reuses the role's
+    stored copy of that same default when it is loaded and usable, so that copy is what
+    runs, edits to it included. With no usable native default, the stored copy runs if it
+    is usable. Otherwise the native default runs by reference, and Start copies it. Nothing
+    is minted here.
+    """
+    copy_usable = loaded_copy is not None and usable_by_identities(loaded_copy, project)
+    if host_native is None or not usable_by_identities(host_native, project):
+        return loaded_copy if copy_usable else None
+    if (
+        loaded_copy is not None
+        and copy_usable
+        and loaded_copy.id
+        == stored_copy_id
+        == native_copy_id(project.id, identity_id, host_native.name)
+    ):
+        return loaded_copy
+    return host_native
+
+
 def mint_role_agent(factory: RoleAgentSource, project: Project, identity_id: str) -> Agent | None:
     """Store a fresh agent for a role that already exists: its copy of the
     default the project names NOW.
@@ -254,9 +342,35 @@ def mint_role_agent(factory: RoleAgentSource, project: Project, identity_id: str
     this server can copy: the role then inherits, as plain as that.
     """
     source = default_role_agent(factory, project)
-    if source is None or factory.agent_store is None:
+    if source is None:
         return None
-    agent_id = role_agent_id(current_workspace_id(), project.id, identity_id, source.id)
+    copy_id = role_agent_id(current_workspace_id(), project.id, identity_id, source.id)
+    return _mint_copy_of(factory, project, source, copy_id)
+
+
+def mint_role_copy(
+    factory: RoleAgentSource, project: Project, source: Agent, copy_id: str
+) -> Agent | None:
+    """Store a role's copy of *source* under *copy_id* when a session starts: an existing
+    copy is reused, a missing one is minted again under the same id.
+
+    A failure of any kind returns ``None``: the session then runs *source* by
+    reference, and a copy never fails a start.
+    """
+    try:
+        return _mint_copy_of(factory, project, source, copy_id)
+    except Exception:
+        _logger.warning("Could not give the role its own copy of a default", exc_info=True)
+        return None
+
+
+def _mint_copy_of(
+    factory: RoleAgentSource, project: Project, source: Agent, agent_id: str
+) -> Agent | None:
+    """The role's copy of *source* under *agent_id*: the existing one when it has it,
+    else a new one."""
+    if factory.agent_store is None:
+        return None
     retained = factory.agent_store.get_for_factory(agent_id)
     if retained is not None:
         return retained

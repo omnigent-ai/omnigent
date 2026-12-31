@@ -323,6 +323,8 @@ def test_custom_agent_message_render_parity(
     custom_agent_session: tuple[str, str],
     mock_llm_server_url: str,
 ) -> None:
+    # The parity assertions inspect all five turns together in the virtualized transcript.
+    page.set_viewport_size({"width": 1280, "height": 1200})
     base_url, session_id = custom_agent_session
     _run_render_parity_journey(
         page,

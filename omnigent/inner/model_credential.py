@@ -9,6 +9,7 @@ import contextlib
 import json
 import math
 import re
+import shlex
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -22,6 +23,31 @@ _BASE64URL_RE = re.compile(rb"[A-Za-z0-9_-]+\Z")
 class _Credential:
     token: str
     expires_at: float
+
+
+def static_printf_secret(command: str | None) -> str | None:
+    """Return the literal key iff *command* is Omnigent's static-key helper form.
+
+    Only an exact ``printf %s <shlex.quote(key)>`` round-trip is recognized,
+    so a user-supplied command that merely *looks* similar (e.g.
+    ``printf %s "$TOKEN"``, which a shell would expand, or anything with
+    trailing shell syntax) is never treated as a static key.
+
+    :param command: An auth-helper command, e.g. ``"printf %s sk-dummy"``.
+    :returns: The literal key, or ``None`` when *command* is not that form.
+    """
+    if not command or not command.startswith("printf %s "):
+        return None
+    try:
+        parts = shlex.split(command, posix=True)
+    except ValueError:
+        return None
+    if len(parts) != 3 or parts[0] != "printf" or parts[1] != "%s" or not parts[2]:
+        return None
+    secret = parts[2]
+    if command != f"printf %s {shlex.quote(secret)}":
+        return None
+    return secret
 
 
 def _numeric_date(value: object) -> float:

@@ -1,13 +1,14 @@
 // Guards project document viewing and editing, comment permissions and HTTP lifecycle contracts.
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
-import { useLocation } from "react-router-dom";
+import { useLocation, useNavigationType } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { onlineManager } from "@tanstack/react-query";
+import { onlineManager, QueryClient } from "@tanstack/react-query";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import userEvent from "@testing-library/user-event";
 import { readProjectFileDraft, saveProjectFileDraft } from "./projectFileDrafts";
+import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { factoryKeys } from "@/lib/factoryApi";
 import { FileViewer, PROJECT_COMMENT_LINK_MAX_PAGES } from "@/shell/FileViewer";
 import { ProjectFilesView } from "./ProjectFilesView";
@@ -37,7 +38,12 @@ const click = (name: string | RegExp) => fireEvent.click(button(name));
 const fill = (label: string, value: string) =>
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 function URLState() {
-  return <output data-testid="url">{useLocation().search}</output>;
+  const { search, hash } = useLocation();
+  return (
+    <output data-testid="url" data-navigation={useNavigationType()}>
+      {search + hash}
+    </output>
+  );
 }
 
 afterEach(() => {
@@ -87,6 +93,100 @@ function stubIntersectionObservers() {
 }
 
 describe("Factory files", () => {
+  it("uses the shared empty state", async () => {
+    await serve();
+    mount(
+      <ProjectFilesView projectId="project" projectName="Example" canEdit={false} level={2} />,
+      undefined,
+      ["/?folder=design%2Fresearch"],
+    );
+    expect(await screen.findByText("This folder is empty.")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Saved project files: uploads and ticket attachments. Files that the Lead and roles write in their working folders are in their sessions.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  const readableLead = {
+    active_session_id: "session-lead",
+    active_session: {
+      id: "session-lead",
+      title: "Lead",
+      state: "idle",
+      pending_elicitations_count: 0,
+      blocked_on: null,
+      updated_at: 0,
+    },
+  };
+  it.each([
+    { roster: "a readable session", session: readableLead, canEdit: true, linked: true },
+    { roster: "a readable session", session: readableLead, canEdit: false, linked: true },
+    {
+      roster: "no session",
+      session: { active_session_id: null, active_session: null },
+      canEdit: true,
+      linked: false,
+    },
+    // Only the server's readable summary links; a bare id may name an unreadable session.
+    {
+      roster: "an id without its readable session",
+      session: { active_session_id: "session-lead" },
+      canEdit: true,
+      linked: false,
+    },
+  ])(
+    "offers the cached Lead session for $roster with edit access $canEdit",
+    async ({ session, canEdit, linked }) => {
+      const state = await serve();
+      const client = new QueryClient();
+      client.setQueryData(
+        factoryKeys.identities("project"),
+        page([{ id: "lead", name: "Lead", is_lead: true, ...session }]),
+      );
+      mount(
+        <ProjectFilesView projectId="project" projectName="Example" canEdit={canEdit} level={2} />,
+        client,
+      );
+      await screen.findByRole("button", { name: /Design notes/ });
+      const link = screen.queryByRole("link", { name: "Open the Lead's session" });
+      if (linked) expect(link).toHaveAttribute("href", "/c/session-lead");
+      else expect(link).not.toBeInTheDocument();
+      expect(state.requests.some(({ url }) => url.pathname.endsWith("/identities"))).toBe(false);
+    },
+  );
+
+  it("keeps the unsupported-server state unchanged", async () => {
+    const state = await serve();
+    state.onRequest = ({ url }) =>
+      url.pathname.endsWith("/files")
+        ? json({ error: { code: "not_found", message: "Not found" } }, 404)
+        : undefined;
+    mount(<ProjectFilesView projectId="project" projectName="Example" canEdit level={2} />);
+    await screen.findByText("Files are not available on this server.");
+    expect(screen.queryByText(/Saved project files:/)).not.toBeInTheDocument();
+  });
+
+  it.each(["files", "folders"])(
+    "does not call a folder empty while more %s remain to load",
+    async (source) => {
+      const state = await serve();
+      state.onRequest = ({ url }) => {
+        if (url.pathname.endsWith(`/${source}`))
+          return json(page(source === "files" ? [state.file] : [], "older"));
+        return undefined;
+      };
+      const client = mount(
+        <ProjectFilesView projectId="project" projectName="Example" canEdit={false} level={2} />,
+        undefined,
+        ["/?folder=design%2Fresearch"],
+      );
+      await screen.findByRole("button", { name: `Load more ${source}` });
+      await waitFor(() => expect(client.isFetching()).toBe(0));
+      expect(screen.queryByText("This folder is empty.")).toBeNull();
+    },
+  );
+
   it("bounds automatic loading and preserves a fallback after a sparse page", async () => {
     const observer = stubIntersectionObservers();
     const state = await serve();
@@ -485,9 +585,10 @@ describe("Factory files", () => {
         fireEvent.click(open);
       }
       await screen.findByRole("heading", { name: "Design notes" });
-      if (source === "video")
+      if (source === "video") {
+        fireEvent.click(await screen.findByRole("button", { name: /^Play video:/ }));
         await waitFor(() => expect(document.querySelector("video")).not.toBeNull());
-      else await screen.findByText(state.content as string);
+      } else await screen.findByText(state.content as string);
       if (source === "factory-off") {
         fill("File comment", "Draft before Factory turns off");
         await waitFor(() => expect(client.isFetching()).toBe(0));
@@ -514,7 +615,7 @@ describe("Factory files", () => {
       if (management) {
         await manage();
         fill("Move to folder", "archive");
-        if (source === "delete") click("Delete file…");
+        if (source === "delete") click("Delete file");
         const oldControl = button(source === "move" ? "Move" : "Delete permanently");
         expect(oldControl).toBeEnabled();
         act(downgrade);
@@ -590,6 +691,7 @@ describe("Factory files", () => {
 
   it.each([
     ["text/plain", 2],
+    ["text/html", 2],
     ["application/pdf", 8],
     ["image/png", 10],
     ["video/mp4", 50],
@@ -597,6 +699,9 @@ describe("Factory files", () => {
     const state = await serve();
     Object.assign(state.file, { content_type: mime, bytes: limit * 1024 * 1024 });
     mount();
+    // A video's bytes load on Play, not with the preview.
+    if (mime.startsWith("video/"))
+      fireEvent.click(await screen.findByRole("button", { name: /^Play video:/ }));
     await waitFor(() =>
       expect(state.requests.some((r) => r.url.pathname.endsWith("/content"))).toBe(true),
     );
@@ -620,7 +725,24 @@ describe("Factory files", () => {
     expect(state.requests.filter((r) => r.url.pathname.endsWith("/comments"))).toHaveLength(2);
   });
 
-  it.each(["text/html", "image/svg+xml", "application/octet-stream"])(
+  it("previews uploaded HTML in the shared sandbox", async () => {
+    const state = await serve();
+    state.file.content_type = "text/html";
+    state.content = "<h1>Project preview</h1><script>unsafe()</script>";
+    mount();
+    const frame = await screen.findByTitle("HTML preview");
+    expect(frame.tagName).toBe("IFRAME");
+    expect(frame.getAttribute("srcdoc")).toContain(state.content);
+    expect(frame).toHaveAttribute("sandbox");
+    const sandbox = frame.getAttribute("sandbox")!;
+    expect(sandbox).not.toContain("allow-same-origin");
+    expect(sandbox).not.toContain("allow-top-navigation");
+    expect(
+      screen.queryByText("Preview unavailable for this file type. Download to open it."),
+    ).toBeNull();
+  });
+
+  it.each(["image/svg+xml", "application/octet-stream"])(
     "keeps unsupported uploaded bytes inert: %s",
     async (mime) => {
       const state = await serve();
@@ -914,9 +1036,10 @@ describe("Factory files", () => {
     state.onRequest = undefined;
     fireEvent.click(remove);
     click("Delete permanently");
-    await screen.findByText("No files loaded in this folder.");
+    await waitFor(() => expect(remove).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "Open folder design" })).toBeInTheDocument();
+    expect(screen.queryByText("This folder is empty.")).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(remove).not.toBeInTheDocument();
   });
 
   it("closes a hosted file opened while its row deletion was pending", async () => {
@@ -946,7 +1069,7 @@ describe("Factory files", () => {
       ["/?artifact=file&comment=comment"],
     );
     await manage();
-    click("Delete file…");
+    click("Delete file");
     let confirm = await screen.findByRole("button", { name: "Delete permanently" });
     fireEvent.click(
       within(confirm.closest<HTMLElement>('[role="dialog"]')!).getByRole("button", {
@@ -954,7 +1077,7 @@ describe("Factory files", () => {
       }),
     );
     expect(writes(state)).toEqual([]);
-    click("Delete file…");
+    click("Delete file");
     confirm = await screen.findByRole("button", { name: "Delete permanently" });
     fireEvent.click(confirm);
     fireEvent.keyDown(document, { key: "Escape" });
@@ -968,8 +1091,10 @@ describe("Factory files", () => {
     );
   });
 
+  const savedFileUrl = `${window.location.origin}/v1/projects/project/files/other/content`;
   it.each([
     ["https://example.com/doc", 1],
+    [savedFileUrl, 1],
     ["javascript:alert(1)", 1],
     ["javascript:alert(1)", 2],
   ] as const)(
@@ -978,7 +1103,8 @@ describe("Factory files", () => {
       const state = await serve();
       Object.assign(state.file, {
         type: "link",
-        link_url: destination,
+        link_url:
+          destination === savedFileUrl ? `${destination}?${SLICE_KEY_PARAM}=project` : destination,
         description: "Keep description",
         content_type: "application/x.omnigent-link",
       });
@@ -996,13 +1122,17 @@ describe("Factory files", () => {
         />,
       );
       if (level === 1) {
+        if (destination === savedFileUrl) {
+          const rowLink = await screen.findByRole("link", { name: "Open link: Design notes" });
+          expect(rowLink).toHaveAttribute("href", destination);
+        }
         fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
         await screen.findByText("Keep description");
         expect(screen.queryByRole("button", { name: "Edit link" })).toBeNull();
         expect(screen.queryByRole("button", { name: /Actions for/ })).toBeNull();
-        expect(!!screen.queryByRole("link", { name: /Open link/ })).toBe(
-          destination.startsWith("https:"),
-        );
+        const openLink = screen.queryByRole("link", { name: /Open link/ });
+        if (destination.startsWith("javascript:")) expect(openLink).toBeNull();
+        else expect(openLink).toHaveAttribute("href", destination);
         expect(state.requests.some((r) => /\/(content|comments)$/.test(r.url.pathname))).toBe(
           false,
         );
@@ -1011,7 +1141,7 @@ describe("Factory files", () => {
           await screen.findByRole("button", { name: "Actions for Design notes" }),
           { button: 0 },
         );
-        fireEvent.click(await screen.findByRole("menuitem", { name: "Rename…" }));
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
         await screen.findByLabelText("Name");
         fill("Name", "Revised title");
         fill("URL", "https://example.com/revised");
@@ -1048,7 +1178,7 @@ describe("Factory files", () => {
           await screen.findByRole("button", { name: "Actions for Design notes" }),
           { button: 0 },
         );
-        fireEvent.click(await screen.findByRole("menuitem", { name: "Move to…" }));
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Move to" }));
         fill("Move to folder", "archive");
         click("Move");
       } else {
@@ -1256,6 +1386,35 @@ describe("Factory files", () => {
     },
   );
 
+  it("renders a project Markdown file over 50,000 characters in Preview", async () => {
+    const state = await serve();
+    state.content =
+      "# Execution design\n\n| Prerequisite | Current evidence |\n|---|---|\n" +
+      `| Pipeline access | Read-only |\n\n${"Confirm each item before claiming readiness. ".repeat(1200)}`;
+    mount();
+    await mode("Preview");
+    const preview = within(await screen.findByRole("region", { name: "File preview" }));
+    expect(await preview.findByRole("heading", { name: "Execution design" })).toBeVisible();
+    expect(preview.getByRole("table")).toBeVisible();
+  });
+
+  // The multibyte file is under 256 Ki characters but over 256 KiB of UTF-8.
+  it.each([
+    ["ASCII", "Confirm each item before claiming readiness. ".repeat(6000)],
+    ["multibyte", "确认每一项后再声明就绪。\n".repeat(8000)],
+  ])(
+    "keeps a project Markdown file over the large-preview size as plain text (%s)",
+    async (_, body) => {
+      const state = await serve();
+      state.content = `# Execution design\n\n${body}`;
+      mount();
+      await mode("Preview");
+      const preview = within(await screen.findByRole("region", { name: "File preview" }));
+      expect(await preview.findByText(/^# Execution design/)).toBeVisible();
+      expect(preview.queryByRole("heading", { name: "Execution design" })).toBeNull();
+    },
+  );
+
   // Closing a menu must not return focus to its trigger while Find is accepting input.
   it("keeps Find focused after the File actions menu closes", async () => {
     vi.spyOn(Range.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect());
@@ -1289,7 +1448,7 @@ describe("Factory files", () => {
                 id: "saved",
                 type: "link",
                 title: "Saved review",
-                link_url: `${window.location.origin}/projects/Example?projectId=project&artifact=other`,
+                link_url: `${window.location.origin}/projects/Example?projectId=project&artifact=other&${SLICE_KEY_PARAM}=project`,
               },
             ]),
           )
@@ -1302,6 +1461,10 @@ describe("Factory files", () => {
       </>,
     );
     const external = await screen.findByRole("link", { name: "Open link: Saved review" });
+    expect(external).toHaveAttribute(
+      "href",
+      `${window.location.origin}/projects/Example?projectId=project&artifact=other`,
+    );
     expect(external).toHaveAttribute("target", "_blank");
     expect(fireEvent.click(external)).toBe(true);
     expect(screen.getByTestId("url").textContent).toBe("");
@@ -1312,6 +1475,25 @@ describe("Factory files", () => {
     expect(fireEvent.click(external)).toBe(true);
     expect(screen.getByTestId("url").textContent).toBe("?artifact=file");
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
+  });
+
+  it("opens a legacy keyed viewer URL and replaces only its routing key", async () => {
+    const state = await serve();
+    const search = "?projectId=project&artifact=other&name=a%20b&name=a%2fb";
+    mount(
+      <>
+        <URLState />
+        <ProjectFileViewerHost projectId="project" level={2} />
+      </>,
+      undefined,
+      [`/projects/Example${search}&${SLICE_KEY_PARAM}=project#section`],
+    );
+    await screen.findByRole("dialog");
+    await waitFor(() => expect(screen.getByTestId("url").textContent).toBe(`${search}#section`));
+    expect(screen.getByTestId("url")).toHaveAttribute("data-navigation", "REPLACE");
+    expect(state.requests.some((request) => request.url.pathname.endsWith("/files/other"))).toBe(
+      true,
+    );
   });
 
   // Authored links may already contain the deployment prefix, including absolute same-origin URLs.
@@ -1352,6 +1534,14 @@ describe("Factory files", () => {
         const contentLink = (id: string, query = "") =>
           `${authoredBase}/v1/projects/project/files/${id}/content${query}`;
         state.content = `[External guide](https://example.com/guide)\n\n[Relative notes](notes.txt)\n\n[Related notes](${contentLink("other")})\n\n[Download](${contentLink("other", "?download=1")})\n\n[Same-file review](${contentLink("file", "?comment=target")})\n\n[Session conversation](/c/conversation-id)\n\n[Other project](/projects/Other?projectId=other&artifact=file)\n\n[Protocol-relative guide](//docs.example.test/guide)`;
+        if (canonical) {
+          state.content += `\n\n[Hosted review](${viewerLink("other", "&comment=a%20b#section")})`;
+          const keyedReview = viewerLink(
+            "other",
+            `&${SLICE_KEY_PARAM}=project&comment=a%20b#section`,
+          );
+          state.content += `\n\n[Keyed review](${keyedReview})`;
+        }
         state.comments = [
           comment,
           { ...comment, id: "target", body: "Target review", status: "addressed" },
@@ -1498,11 +1688,13 @@ describe("Factory files", () => {
         const copied = new URL(await navigator.clipboard.readText());
         expect.soft(copied.pathname).toBe(`${deploymentBase}${prefix}/projects/project`);
         expect(copied.searchParams.get("artifact")).toBe("file");
+        expect(copied.searchParams.has(SLICE_KEY_PARAM)).toBe(false);
         fireEvent.click(within(toolbar()).getByRole("button", { name: "Open in new tab" }));
         const openedViewer = new URL(opened.pop()!);
         expect.soft(openedViewer.pathname).toBe(`${deploymentBase}${prefix}/projects/project`);
         expect(openedViewer.searchParams.get("artifact")).toBe("file");
         expect(openedViewer.searchParams.get("full")).toBe("1");
+        expect(openedViewer.searchParams.has(SLICE_KEY_PARAM)).toBe(false);
         fireEvent.click(await preview().findByText("Relative notes"));
         expect(paths).toEqual([]);
         expect(screen.getByTestId("url")).toHaveTextContent("comment=linked");
@@ -1546,6 +1738,12 @@ describe("Factory files", () => {
         );
         // A different-file link must not unmount an unsent body and its original anchor.
         await expectGuardedLink();
+        if (canonical) {
+          for (const name of ["Hosted review", "Keyed review"]) {
+            fireEvent.click(preview().getByRole("link", { name }));
+            expect.soft(opened.pop(), name).toBe(viewerLink("other", "&comment=a%20b#section"));
+          }
+        }
         expect(comments().getByLabelText("File comment")).toHaveValue(
           "Keep the original link excerpt",
         );
@@ -1603,9 +1801,19 @@ describe("Factory files", () => {
         expect(paths).toEqual([]);
       });
 
-      it("resolves paged comments and follows copied review links", async () => {
-        const { state, opened, copyReview, viewerTree, expectGuardedLink, stopPagination } =
-          await openViewer({ paginate: true });
+      async function returnToRelated(opened: string[]) {
+        const before = opened.length;
+        fireEvent.click(await preview().findByRole("link", { name: "Related notes" }));
+        expect(opened).toHaveLength(before);
+        expect(
+          await waitFor(() => preview().getByRole("heading", { name: "Related document" })),
+        ).toBeInTheDocument();
+        expect(screen.getByTestId("url")).toHaveTextContent("artifact=other");
+      }
+
+      const routes = bounded ? ["Load more comments"] : ["Copied review", "Origin-relative review"];
+      it.each(routes)("resolves paged comments via %s", async (name) => {
+        const { state, opened, copyReview } = await openViewer({ paginate: true });
         const unresolved = "Linked comment could not be resolved.";
         if (bounded) {
           expect(await viewer().findByText(unresolved)).toBeVisible();
@@ -1616,7 +1824,7 @@ describe("Factory files", () => {
             ),
           );
           expect(await viewer().findByText(unresolved)).toBeVisible();
-          fireEvent.click(comments().getByRole("button", { name: "Load more comments" }));
+          fireEvent.click(comments().getByRole("button", { name }));
         }
         expect(await waitFor(() => comments().getByText("Linked review"))).toBeVisible();
         const commentReads = state.requests.filter((r) => r.url.pathname.endsWith("/comments"));
@@ -1637,77 +1845,71 @@ describe("Factory files", () => {
         expect(commentReads.every((r) => r.url.searchParams.get("limit") === "50")).toBe(true);
         const copiedComment = await copyReview();
         expect(new URL(copiedComment).searchParams.get("comment")).toBe("linked");
+        expect(new URL(copiedComment).searchParams.has(SLICE_KEY_PARAM)).toBe(false);
         await mode("Preview", toolbar());
         fireEvent.click(await preview().findByRole("link", { name: "Related notes" }));
         expect(
           await waitFor(() => preview().getByRole("heading", { name: "Related document" })),
         ).toBeInTheDocument();
         if (!bounded) {
-          const followCopied = async (name: string) => {
-            const before = opened.length;
-            const permalink = await preview().findByRole("link", { name });
-            fireEvent.click(permalink);
-            await waitFor(() =>
-              expect(screen.getByTestId("url")).toHaveTextContent("artifact=file"),
-            );
-            expect(screen.getByTestId("url")).toHaveTextContent("comment=linked");
-            expect(await waitFor(() => comments().getByText("Linked review"))).toBeVisible();
-            expect(comments().getByText("Linked review").closest(".rounded-lg")).toHaveClass(
-              "border-primary",
-            );
-            expect(screen.getAllByRole("dialog")).toHaveLength(1);
-            expect(opened).toHaveLength(before);
-          };
-          const returnToRelated = async () => {
-            const before = opened.length;
-            fireEvent.click(await preview().findByRole("link", { name: "Related notes" }));
-            expect(opened).toHaveLength(before);
-            expect(
-              await waitFor(() => preview().getByRole("heading", { name: "Related document" })),
-            ).toBeInTheDocument();
-            expect(screen.getByTestId("url")).toHaveTextContent("artifact=other");
-          };
-          await followCopied("Copied review");
-          await returnToRelated();
-          await followCopied("Origin-relative review");
-          if (canonical) {
-            const card = comments().getByText("Linked review").closest(".rounded-lg")!;
-            fireEvent.click(
-              within(card as HTMLElement).getByRole("button", { name: "Edit comment" }),
-            );
-            fill("Edit file comment", "Keep after remote deletion");
-            cleanup();
-            const originalComments = state.comments;
-            state.comments = originalComments.filter((item) => item.id !== "linked");
-            state.commentStatus = 500;
-            mount(viewerTree, undefined, ["/?artifact=file"]);
-            const retry = await screen.findByRole("button", { name: "Retry comments" });
-            await expectGuardedLink();
-            state.commentStatus = 200;
-            fireEvent.click(retry);
-            const more = await screen.findByRole("button", { name: "Load more comments" });
-            await expectGuardedLink();
-            fireEvent.click(more);
-            await waitFor(() => expect(more).not.toBeInTheDocument());
-            await returnToRelated();
-
-            // The next complete response restores the comment. Check the guard with its card unmounted.
-            state.comments = originalComments;
-            stopPagination();
-            fireEvent.click(await preview().findByRole("link", { name: "Copied review" }));
-            expect(await screen.findByLabelText("Edit file comment")).toHaveValue(
-              "Keep after remote deletion",
-            );
-            fireEvent.click(comments().getByRole("button", { name: /^Open/ }));
-            await expectGuardedLink();
-            fireEvent.click(comments().getByRole("button", { name: /^Resolved/ }));
-            fill("Edit file comment", "Linked review!");
-            fill("Edit file comment", "Linked review");
-          }
-          await returnToRelated();
+          const before = opened.length;
+          const permalink = await preview().findByRole("link", { name });
+          fireEvent.click(permalink);
+          await waitFor(() => expect(screen.getByTestId("url")).toHaveTextContent("artifact=file"));
+          expect(screen.getByTestId("url")).toHaveTextContent("comment=linked");
+          expect(await waitFor(() => comments().getByText("Linked review"))).toBeVisible();
+          expect(comments().getByText("Linked review").closest(".rounded-lg")).toHaveClass(
+            "border-primary",
+          );
+          expect(screen.getAllByRole("dialog")).toHaveLength(1);
+          expect(opened).toHaveLength(before);
+          await returnToRelated(opened);
         }
         expect(paths).toEqual([]);
       });
+
+      if (canonical) {
+        it("protects a linked review edit across remote deletion and restoration", async () => {
+          const { state, opened, copyReview, viewerTree, expectGuardedLink, stopPagination } =
+            await openViewer({ paginate: true });
+          expect(await waitFor(() => comments().getByText("Linked review"))).toBeVisible();
+          await copyReview();
+          const card = comments().getByText("Linked review").closest(".rounded-lg")!;
+          fireEvent.click(
+            within(card as HTMLElement).getByRole("button", { name: "Edit comment" }),
+          );
+          fill("Edit file comment", "Keep after remote deletion");
+          cleanup();
+          const originalComments = state.comments;
+          state.comments = originalComments.filter((item) => item.id !== "linked");
+          state.commentStatus = 500;
+          mount(viewerTree, undefined, ["/?artifact=file"]);
+          const retry = await screen.findByRole("button", { name: "Retry comments" });
+          await expectGuardedLink();
+          state.commentStatus = 200;
+          fireEvent.click(retry);
+          const more = await screen.findByRole("button", { name: "Load more comments" });
+          await expectGuardedLink();
+          fireEvent.click(more);
+          await waitFor(() => expect(more).not.toBeInTheDocument());
+          await returnToRelated(opened);
+
+          // The next complete response restores the comment. Check the guard with its card unmounted.
+          state.comments = originalComments;
+          stopPagination();
+          fireEvent.click(await preview().findByRole("link", { name: "Copied review" }));
+          expect(await screen.findByLabelText("Edit file comment")).toHaveValue(
+            "Keep after remote deletion",
+          );
+          fireEvent.click(comments().getByRole("button", { name: /^Open/ }));
+          await expectGuardedLink();
+          fireEvent.click(comments().getByRole("button", { name: /^Resolved/ }));
+          fill("Edit file comment", "Linked review!");
+          fill("Edit file comment", "Linked review");
+          await returnToRelated(opened);
+          expect(paths).toEqual([]);
+        });
+      }
     },
   );
 });
@@ -2013,7 +2215,7 @@ describe("project comment draft lifetimes", () => {
       }
       const finish = status === 500 ? holdRequest(state, "DELETE") : null;
       await manage();
-      click("Delete file…");
+      click("Delete file");
       fireEvent.click(await screen.findByRole("button", { name: "Delete permanently" }));
       if (finish) {
         cleanup();

@@ -67,7 +67,8 @@ together in Comments.
   provider, or else to the one linked repo whose PR numbers it falls near (half
   the lowest to twice the highest), and stay text when two repos could be meant.
   All of them stay text in tool output, code, existing links and after an
-  escaped `#`. Full PR URLs link as before.
+  escaped `#`. Full PR URLs link as before. One written alone as inline code
+  links too, with the chat's PR menu and opening preference but no status or card.
 - `chat-link-menu`: With `pull_requests_v2`, right-click, Shift+F10 or the Menu
   key on a PR link in chat, a side chat included, opens a menu. It offers **Link
   to this session**, **Open in workspace sidebar** (where the sidebar shows PRs in

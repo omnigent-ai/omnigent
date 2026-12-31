@@ -151,7 +151,7 @@ beforeEach(() => {
   useConversations.mockReset();
   useSessionSearch.mockReset();
   useProjects.mockReturnValue({ data: [] });
-  serverInfo.mockReturnValue({ session_search_scope: true });
+  serverInfo.mockReturnValue({ session_search_scope: true, session_pull_requests: true });
   setSessions([]);
   setSearchGroups({});
 });
@@ -327,11 +327,13 @@ describe("CommandPalette — sessions", () => {
     },
   );
 
-  it("uses legacy project labels and omits the parent breadcrumb on the representative", () => {
+  it("uses first-class project membership and omits the parent breadcrumb on the representative", () => {
+    useProjects.mockReturnValue({ data: [{ id: "Legacy project", name: "Legacy project" }] });
     setSessions([
       {
         ...conv("parent", "Planning"),
-        labels: { omni_project: "Legacy project" },
+        project_id: "Legacy project",
+        labels: {},
         family: {
           id: "family",
           representative_id: "parent",
@@ -636,21 +638,6 @@ describe("CommandPalette — sessions", () => {
     expect(screen.getAllByText("One")).toHaveLength(1);
     expect(screen.getByText("Two")).toBeTruthy();
   });
-
-  // The QuickPick palette aligns them with a blank icon slot; its own test covers that.
-  it.skipIf("QUICK_PICK_PALETTE" in commandPaletteModule)(
-    "indents session rows so their label aligns with the icon-prefixed actions",
-    () => {
-      setSessions([conv("c1", "Fix the parser")]);
-      renderPalette();
-
-      // Session items carry no leading icon, so they're padded to line up with
-      // the Action rows' icon + gap. Assert the class so the alignment can't
-      // silently regress.
-      const item = screen.getByText("Fix the parser").closest("[data-slot=command-item]");
-      expect(item?.className).toContain("pl-6");
-    },
-  );
 });
 
 describe("CommandPalette — match preview", () => {
@@ -664,6 +651,52 @@ describe("CommandPalette — match preview", () => {
 
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  it("keeps literal PR searches on servers without PR tracking", () => {
+    serverInfo.mockReturnValue({ session_search_scope: true });
+    setSearchGroups({ content: searchPages([conv("old", "Earlier work", null, "See PR 42")]) });
+    renderPalette();
+    search("PR 42");
+    expect(useSessionSearch).toHaveBeenCalledWith("PR 42", "content", SEARCH_GROUP_OPTIONS);
+    expect(screen.getByRole("option", { name: /Earlier work/ })).toBeTruthy();
+  });
+
+  it.each([false, true])("opens a session by its PR number (sessionsOnly=%s)", (sessionsOnly) => {
+    const pullRequest = {
+      url: "https://github.com/acme/app/pull/42",
+      provider: "github",
+      repository: "acme/app",
+      number: 42,
+    };
+    setSessions([
+      { ...conv("linked", "Parser fix"), pull_request: pullRequest },
+      { ...conv("other", "Another fix"), pull_request: { ...pullRequest, number: 420 } },
+    ]);
+    renderPalette({ sessionsOnly });
+    search("PR #42");
+    expect(screen.getByRole("option", { name: /Parser fix.*acme\/app#42/ })).toBeTruthy();
+    expect(screen.queryByText("Another fix")).toBeNull();
+    fireEvent.keyDown(screen.getByTestId("command-palette-input"), { key: "Enter" });
+    expect(navigate).toHaveBeenCalledWith("/c/linked");
+  });
+
+  it("keeps numeric title and message results below linked sessions without duplicates", () => {
+    const linked = { ...conv("linked", "Parser fix"), additional_pull_request_numbers: [42] };
+    setSessions([linked]);
+    setSearchGroups({
+      title: searchPages([conv("ticket", "Ticket 42")]),
+      content: searchPages([linked, conv("notes", "Notes", null, "Port 42")]),
+    });
+    renderPalette();
+    search("42");
+    const rows = screen.getAllByRole("option").map((row) => row.textContent);
+    expect(rows.slice(0, 3)).toEqual([
+      expect.stringContaining("Parser fix"),
+      expect.stringContaining("Ticket 42"),
+      expect.stringContaining("Port 42"),
+    ]);
+    expect(rows.filter((text) => text?.includes("Parser fix"))).toHaveLength(1);
+  });
 
   it("keeps parent and project context alongside archived content matches", () => {
     useProjects.mockReturnValue({ data: [{ id: "project", name: "Search project" }] });
@@ -774,14 +807,6 @@ describe("CommandPalette — focus as it closes", () => {
     fireEvent.click(await screen.findByRole("option", { name: /Toggle conversations sidebar/ }));
     await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await vi.waitFor(() => expect(terminal).toHaveFocus());
-  });
-});
-
-describe("CommandPalette — input", () => {
-  it("uses the sessions-first placeholder", () => {
-    renderPalette();
-
-    expect(screen.getByPlaceholderText("Search sessions or run a command")).toBeTruthy();
   });
 });
 

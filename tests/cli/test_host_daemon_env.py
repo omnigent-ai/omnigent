@@ -31,7 +31,37 @@ _PROXY_ENV: Final = {
     "https_proxy": "http://lower-https-proxy.example.com:3128",
     "all_proxy": "socks5://lower-proxy.example.com:1080",
     "no_proxy": "localhost,127.0.0.2",
+    "Http_Proxy": "http://mixed-http-proxy.example.com:3128",
+    "Https_Proxy": "http://mixed-https-proxy.example.com:3128",
+    "All_Proxy": "http://mixed-proxy.example.com:3128",
+    "No_Proxy": "direct.example.com",
+    "HTTP_proxy": "",
+    "NO_proxy": "",
 }
+
+
+@pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
+def test_host_extension_and_harness_temp_root_cross_daemon_boundary(
+    monkeypatch: pytest.MonkeyPatch, server_url: str | None
+) -> None:
+    monkeypatch.setenv("OMNIGENT_HOST_EXTENSION", "example")
+    monkeypatch.setenv("OMNIGENT_HARNESS_TMP_PARENT", "/tmp/example-harness")
+    monkeypatch.delenv(RUNNER_ENV_PASSTHROUGH_ENV_VAR, raising=False)
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
+    daemon_env = _build_host_daemon_env(server_url=server_url)
+    assert daemon_env["OMNIGENT_HOST_EXTENSION"] == "example"
+    assert daemon_env["OMNIGENT_HARNESS_TMP_PARENT"] == "/tmp/example-harness"
+
+    runner_env = _build_runner_env(
+        daemon_env,
+        server_url=server_url or "http://localhost:6767",
+        runner_id="runner_example",
+        binding_token="synthetic-binding-token",
+        workspace="/tmp/example-workspace",
+        parent_pid=12345,
+    )
+    assert "OMNIGENT_HOST_EXTENSION" not in runner_env
+    assert runner_env["OMNIGENT_HARNESS_TMP_PARENT"] == "/tmp/example-harness"
 
 
 @pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
@@ -166,6 +196,7 @@ def test_host_daemon_env_preserves_proxy_vars_and_provider_secret_split(
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "corp")
     monkeypatch.setenv("OPENAI_API_KEY", "local-provider-secret")
+    monkeypatch.setenv("UNRELATED_PROXY", "private-value")
 
     # When
     env = _build_host_daemon_env(server_url=server_url)
@@ -176,6 +207,7 @@ def test_host_daemon_env_preserves_proxy_vars_and_provider_secret_split(
     assert env.get("OPENAI_API_KEY") == (
         "local-provider-secret" if keeps_provider_secret else None
     )
+    assert "UNRELATED_PROXY" not in env
 
 
 def test_runner_env_excludes_proxy_vars_by_default() -> None:
@@ -200,7 +232,7 @@ def test_runner_env_excludes_proxy_vars_by_default() -> None:
 def test_runner_env_explicit_proxy_passthrough_remains_available() -> None:
     """Runner proxy forwarding remains opt-in through the existing passthrough."""
     # Given
-    explicit_names = {"HTTPS_PROXY", "http_proxy"}
+    explicit_names = {"HTTPS_PROXY", "http_proxy", "Http_Proxy", "HTTP_proxy", "NO_proxy"}
     base_env = {
         "PATH": "/usr/bin",
         **_PROXY_ENV,

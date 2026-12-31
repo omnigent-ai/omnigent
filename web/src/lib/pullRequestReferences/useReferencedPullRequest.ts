@@ -3,7 +3,7 @@
 // can't look it up, the reference is a plain link.
 
 import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 
 import type { CodeHostPullRequest } from "@/lib/codeHosts";
 import { automaticReadsAllowed, useAutomaticReadsAllowed } from "@/lib/githubAutomaticReads";
@@ -13,6 +13,13 @@ import { parsePullRequestLookup } from "@/hooks/usePullRequestPreview";
 import { readPullRequestLookupOnHost } from "@/lib/hostPullRequestReads";
 import { PullRequestApiError } from "@/lib/pullRequestRpc";
 import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
+import {
+  type PullRequestMetadataCatalog,
+  usePullRequestMetadataEntries,
+  usePullRequestMetadataSession,
+} from "@/lib/pullRequestMetadata/react";
+import type { Need, Target } from "@/lib/pullRequestMetadata/scheduler";
+import type { CatalogEntry, CatalogField } from "@/lib/pullRequestMetadata/types";
 
 import { pullRequestReferenceLookups } from "./lookupQueue";
 import { type PullRequestReferenceContext, referenceFromUrl } from "./reference";
@@ -94,6 +101,13 @@ export function useReferencedPullRequest(
 ): ReferencedPullRequest {
   const url = target?.url ?? null;
   const hostSession = scope?.hostSession ?? "";
+  // Where the session's host serves the catalog, a link reads it: its title and state while it's
+  // near the viewport, updated by any read that records the PR, and no lookup of its own.
+  const catalog = useReferenceCatalog(target, hostSession);
+  const catalogTargets = useCatalogTarget(catalog, target, hostSession);
+  const entries = usePullRequestMetadataEntries(catalog, catalogTargets, () =>
+    near ? { fields: LINK_FIELDS, visibility: "visible" } : null,
+  );
   const hostServes = usePullRequestMethodServed(hostSession, "lookupPullRequest");
   const looksUp = !!url && !!hostSession && hostServes && target?.provider === "github";
   // The host's reads carry no reader of their own, so only the shared budget and focus hold them.
@@ -131,23 +145,100 @@ export function useReferencedPullRequest(
     },
     // What the view's record has shows even where nothing may be read now.
     placeholderData: () => record?.remembered(recordKey),
-    enabled: admitted,
+    enabled: admitted && !catalog,
     staleTime: (settled) => LOOKUP_FRESH_MS[settled.state.data?.kind ?? "failed"],
     retry: false,
   });
   // A PR the view shows from a read made elsewhere joins its record too, with that answer, so a
   // newer one that comes while its row is scrolled away still reaches it.
   useEffect(() => {
-    if (!record || !admitted) return;
+    if (!record || !admitted || catalog) return;
     record.watch(recordKey);
     const cached = queryClient.getQueryData<ReferenceLookup>(JSON.parse(recordKey) as unknown[]);
     if (cached) record.answered(recordKey, cached);
-  }, [record, admitted, recordKey, queryClient]);
+  }, [record, admitted, recordKey, queryClient, catalog]);
+  if (catalog && url) return referencedFromCatalog(entries.get(url), near);
   if (!looksUp) return { status: "unread", pr: null };
   const answer = query.data;
   if (answer?.kind === "found") return { status: "found", pr: answer.pr };
   if (answer) return { status: answer.kind, pr: null };
   return { status: admitted ? "loading" : "unread", pr: null };
+}
+
+/** What a link asks the catalog for: its title and state; its card asks for more while open. */
+const LINK_FIELDS: readonly CatalogField[] = ["title", "state"];
+const CARD_FIELDS: readonly CatalogField[] = [
+  "title",
+  "state",
+  "author",
+  "reviewers",
+  "reviews",
+  "labels",
+  "ci",
+  "updatedAt",
+];
+const NO_TARGETS: readonly Target[] = [];
+
+/** The catalog for a GitHub link read through `hostSession`'s host, where it serves one. */
+function useReferenceCatalog(
+  target: CodeHostPullRequest | null,
+  hostSession: string,
+): PullRequestMetadataCatalog | null {
+  const catalog = usePullRequestMetadataSession(hostSession || null);
+  return target?.provider === "github" ? catalog : null;
+}
+
+function useCatalogTarget(
+  catalog: PullRequestMetadataCatalog | null,
+  target: CodeHostPullRequest | null,
+  hostSession: string,
+): readonly Target[] {
+  const url = target?.url ?? null;
+  const githubHost = target?.host ?? null;
+  return useMemo(
+    () =>
+      catalog && url && githubHost ? [{ sessionId: hostSession, githubHost, url }] : NO_TARGETS,
+    [catalog, url, githubHost, hostSession],
+  );
+}
+
+/** A link's status from the catalog's entry: found once its title is known. */
+function referencedFromCatalog(
+  entry: CatalogEntry | undefined,
+  near: boolean,
+): ReferencedPullRequest {
+  if (entry?.status === "missing") return { status: "missing", pr: null };
+  const data = entry?.data;
+  if (!data || data.title === undefined) return { status: near ? "loading" : "unread", pr: null };
+  return {
+    status: "found",
+    pr: {
+      url: data.url,
+      number: data.number,
+      title: data.title,
+      state: data.state ?? null,
+      is_draft: data.isDraft === true,
+      repository: data.repository,
+      updated_at: data.updatedAt === undefined ? null : new Date(data.updatedAt).toISOString(),
+    },
+  };
+}
+
+/**
+ * While a link's card is open, ask the catalog for what the card shows beyond the title and
+ * state. Where the catalog doesn't serve the link, this does nothing.
+ */
+export function useReferencedPullRequestCard(
+  target: CodeHostPullRequest | null,
+  scope: PullRequestReferenceScopeValue | null,
+): void {
+  const hostSession = scope?.hostSession ?? "";
+  const catalog = useReferenceCatalog(target, hostSession);
+  const targets = useCatalogTarget(catalog, target, hostSession);
+  usePullRequestMetadataEntries(catalog, targets, (): Need => ({
+    fields: CARD_FIELDS,
+    visibility: "visible",
+  }));
 }
 
 /** A PR a view already read as its reader, and when that read was sent. */

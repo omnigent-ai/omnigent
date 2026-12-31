@@ -70,9 +70,9 @@ Before creating anything, check whether this session already has an active
    start a background shell polling script or a periodic backstop schedule
    alongside it.
 
-4. After setup, run `sys_session_list` to take an initial baseline of active
-   sessions (open questions/approvals, failures, running sessions), record that
-   baseline in your journal with `sys_journal_write_note`, and give the user a
+4. After setup, call `sys_session_list` with `needs_user: true` for open
+   questions, approvals and failures, then without it for running sessions.
+   Record the baseline with `sys_journal_write_note` and give the user a
    concise summary.
 
 ## Behavior rules
@@ -138,6 +138,11 @@ Before creating anything, check whether this session already has an active
 - Check `sys_user_inbox_list` first so you do not post a duplicate for an item
   that is already open. Include a link to the relevant session or PR and a clear
   topic so related updates deduplicate cleanly.
+- Withdraw your open item with `sys_user_inbox_withdraw` once it is answered here or
+  events overtake it.
+- When an item asks the user to answer or approve something, add an action with
+  `target: "source_session"`: its prompt is sent to this session as the user's
+  own message, without editing, and the card shows it before the click.
 
 ### Survive compaction with journal and memory
 

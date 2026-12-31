@@ -18,7 +18,7 @@ from omnigent.runner.native.orchestration import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.spec.types import AgentSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -26,7 +26,7 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
-from omnigent.stores.memory_store import MemoryActor, MemoryEntry, MemoryPage
+from omnigent.stores.memory_store import MemoryActor, MemoryEntry, MemoryPage, MemoryStore
 from omnigent.stores.memory_store.hindsight_store import HindsightMemoryStore
 from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -53,6 +53,12 @@ def with_permissions() -> bool:
 
 
 @pytest.fixture
+def memory_store_override() -> MemoryStore | None:
+    """An external backend can run the same authenticated route scenarios."""
+    return None
+
+
+@pytest.fixture
 def auth_app(
     runtime_init: None,
     db_uri: str,
@@ -60,11 +66,12 @@ def auth_app(
     monkeypatch: pytest.MonkeyPatch,
     memory_backend: str,
     with_permissions: bool,
+    memory_store_override: MemoryStore | None,
 ) -> FastAPI:
     """An auth-enabled app with a memory store and memory turned on (it is opt-in)."""
     monkeypatch.setenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-credentials"))
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
-    memory_store = (
+    memory_store = memory_store_override or (
         HindsightMemoryStore(FakeHindsight())
         if memory_backend == "hindsight"
         else SqlAlchemyMemoryStore(db_uri)
@@ -434,6 +441,7 @@ async def test_tool_call_in_a_session_shared_with_editors_is_refused_but_readers
     permissions.grant("bob", session["id"], LEVEL_EDIT)
     refused = await _write(auth_client, headers, "/b", "y")
     assert refused.status_code == 403
+    assert "cannot use the owner's private tools or data" in refused.text
     # Direct use of the API (no calling session) is the owner's own call and still works.
     assert (await _write(auth_client, ALICE, "/c", "z")).status_code == 200
 
@@ -511,6 +519,23 @@ async def test_memory_tools_are_refused_once_the_session_is_shared_with_an_edito
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user("bob")
     permissions.grant("bob", session["id"], LEVEL_EDIT)
+
+    result = await _tool(auth_client, session["id"], "memory_write", path="/a", content="x")
+
+    assert result["error"] == "server returned 403"
+    assert (await auth_client.get("/v1/memory/entries", headers={**ALICE})).json()["entries"] == []
+
+
+async def test_memory_tools_are_refused_once_the_session_is_shared_with_a_commenter(
+    auth_client: httpx.AsyncClient, db_uri: str
+):
+    # Bob's comments reach Alice's agent, so his Comment grant closes her memory to it
+    # as an Edit grant would.
+    session = await _create_session_as(auth_client, "", "alice")
+    auth_client.headers.update({**ALICE, **_bind_runner(db_uri, session["id"])})
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("bob")
+    permissions.grant("bob", session["id"], LEVEL_COMMENT)
 
     result = await _tool(auth_client, session["id"], "memory_write", path="/a", content="x")
 

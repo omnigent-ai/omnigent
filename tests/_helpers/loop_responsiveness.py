@@ -31,6 +31,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -54,6 +55,11 @@ class ProbeSample:
     started: float
     latency_s: float
     error: str | None = None
+    sent: float | None = None
+    headers: float | None = None
+    body: float | None = None
+    cpu_s: float | None = None
+    gc_pauses: tuple[tuple[str, float, float], ...] = ()
 
     @property
     def finished(self) -> float:
@@ -210,12 +216,85 @@ class ResponsivenessProbe:
         return ProbeWindow(label, start, end, overlapping)
 
 
-_OUT_OF_PROCESS_PROBE = """
+class GCRecorder:
+    """Record collection intervals on the same monotonic clock as the samples."""
+
+    def __init__(self) -> None:
+        self.pauses: list[tuple[str, float, float]] = []
+        self.started = 0.0
+
+    def __call__(self, phase: str, info: dict[str, int]) -> None:
+        now = time.monotonic()
+        if phase == "start":
+            self.started = now
+        else:
+            self.pauses.append((f"GC gen{info['generation']}", self.started, now))
+
+
+# Neither the isolated probe nor a pinned server can import checkout helpers.
+GC_BOOTSTRAP = "import gc, time\n" + inspect.getsource(GCRecorder)
+SERVER_LOOP_TIMINGS_BOOTSTRAP = (
+    GC_BOOTSTRAP
+    + """
+import asyncio
+import json
+import os
+import uvicorn
+
+main_loop = uvicorn.Server.main_loop
+
+
+async def monitored_loop(server):
+    loop = asyncio.get_running_loop()
+    recorder = GCRecorder()
+    lag = []
+    loop_holds = []
+    previous_thread_cpu = time.thread_time()
+    previous_process_cpu = time.process_time()
+
+    def tick(due):
+        nonlocal timer, previous_thread_cpu, previous_process_cpu
+        now = time.monotonic()
+        thread_cpu = time.thread_time()
+        process_cpu = time.process_time()
+        if now - due >= 0.001:
+            # High thread CPU means a busy loop; high process CPU alone points to other threads.
+            # Low CPU in both suggests the process was descheduled.
+            name = (
+                f"loop lag thread-cpu {(thread_cpu - previous_thread_cpu) * 1000:.1f} ms "
+                f"process-cpu {(process_cpu - previous_process_cpu) * 1000:.1f} ms"
+            )
+            lag.append((name, due, now))
+            loop_holds.append((process_cpu - previous_process_cpu, due, now))
+        previous_thread_cpu = thread_cpu
+        previous_process_cpu = process_cpu
+        timer = loop.call_later(0.005, tick, now + 0.005)
+
+    timer = loop.call_soon(tick, time.monotonic())
+    gc.callbacks.append(recorder)
+    try:
+        await main_loop(server)
+    finally:
+        timer.cancel()
+        gc.callbacks.remove(recorder)
+        with open(os.environ["E2E_SERVER_TIMINGS"], "w") as output:
+            json.dump({"events": lag + recorder.pauses, "loop_holds": loop_holds}, output)
+
+
+uvicorn.Server.main_loop = monitored_loop
+from omnigent.cli import main
+main()
+"""
+)
+
+
+_OUT_OF_PROCESS_PROBE = (
+    GC_BOOTSTRAP
+    + """
 import http.client
 import json
 import select
 import sys
-import time
 from urllib.parse import urlsplit
 
 url = urlsplit(sys.argv[1])
@@ -223,24 +302,38 @@ connection_type = (
     http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
 )
 connection = connection_type(url.hostname, url.port, timeout=60)
+recorder = GCRecorder()
+gc.callbacks.append(recorder)
 with open(sys.argv[2], "w", buffering=1) as output:
     while True:
+        recorder.pauses.clear()
+        sent = headers = body = None
+        cpu_start = time.process_time()
         started = time.monotonic()
         error = None
         try:
             connection.request("GET", url.path or "/")
+            sent = time.monotonic()
             response = connection.getresponse()
+            headers = time.monotonic()
             response.read()
+            body = time.monotonic()
             if response.status != 200:
                 error = f"HTTP {response.status}"
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"[:300]
             connection.close()
-        output.write(json.dumps([started, time.monotonic() - started, error]) + "\\n")
+        latency = time.monotonic() - started
+        cpu = time.process_time() - cpu_start
+        output.write(json.dumps(dict(
+            started=started, latency_s=latency, error=error, sent=sent, headers=headers,
+            body=body, cpu_s=cpu, gc_pauses=recorder.pauses,
+        )) + "\\n")
         if select.select([sys.stdin], [], [], float(sys.argv[3]))[0]:
             break
 connection.close()
 """
+)
 
 
 @contextmanager
@@ -275,9 +368,61 @@ def out_of_process_probe(
                 process.wait(timeout=65)
             finally:
                 terminate_process(process)
-            samples.extend(
-                ProbeSample(*json.loads(line)) for line in output.read_text().splitlines()
+            for line in output.read_text().splitlines():
+                record = json.loads(line)
+                record["gc_pauses"] = tuple(map(tuple, record["gc_pauses"]))
+                samples.append(ProbeSample(**record))
+
+
+def format_stall_diagnostics(
+    window: ProbeWindow,
+    samples: Sequence[ProbeSample],
+    *,
+    started_wall: float,
+    server_events: Sequence[tuple[str, float, float]] | None,
+    pytest_gc_pauses: Sequence[tuple[str, float, float]] = (),
+    milestones: Sequence[tuple[float, str]] = (),
+) -> str:
+    """Correlate the slowest probe with nearby samples and overlapping server events."""
+    origin = datetime.fromtimestamp(started_wall, UTC).isoformat(timespec="microseconds")
+
+    def offset(at: float | None) -> str:
+        return "-" if at is None else f"{(at - window.start) * 1000:.3f}"
+
+    diagnostics = [f"Stall diagnostics (ms from {origin})"]
+    if window.samples:
+        slow = max(window.samples, key=lambda sample: sample.latency_s)
+        index = samples.index(slow)
+        diagnostics.append("  probe start sent headers body total CPU GC-count (* slowest)")
+        for sample in samples[max(0, index - 10) : index + 11]:
+            cpu = "-" if sample.cpu_s is None else f"{sample.cpu_s * 1000:.3f}"
+            diagnostics.append(
+                f"  {'*' if sample is slow else ' '} {offset(sample.started)} "
+                f"{offset(sample.sent)} {offset(sample.headers)} {offset(sample.body)} "
+                f"{sample.latency_s * 1000:.3f} {cpu} {len(sample.gc_pauses)}"
             )
+
+        def overlaps(source: str, events: Sequence[tuple[str, float, float]]) -> None:
+            matches = [
+                f"  {source} {name} {offset(start)}..{offset(end)} ({(end - start) * 1000:.3f} ms)"
+                for name, start, end in sorted(events, key=lambda event: event[1])
+                if start <= slow.finished and end >= slow.started
+            ]
+            diagnostics.extend(matches[:50] or [f"  {source} none overlapping slowest"])
+            if len(matches) > 50:
+                diagnostics.append(f"  {source} {len(matches) - 50} more events")
+
+        overlaps("probe", slow.gc_pauses)
+        if server_events is not None:
+            overlaps("server (loop lag >=1 ms or GC)", server_events)
+
+    diagnostics.extend(
+        f"  pytest {name} {offset(start)}..{offset(end)}"
+        for name, start, end in pytest_gc_pauses
+        if end - start >= 0.005
+    )
+    diagnostics.extend(f"  {event} {offset(at)}" for at, event in sorted(milestones))
+    return "\n".join(diagnostics[:160])
 
 
 def assert_responsive(window: ProbeWindow, *, max_latency_s: float, min_samples: int) -> None:
