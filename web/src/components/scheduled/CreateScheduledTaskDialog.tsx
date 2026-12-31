@@ -329,6 +329,7 @@ function ScheduledTaskDialogContent({
   initialName,
   initialPrompt,
   initialTrigger = null,
+  initialTriggerFields,
   initialProject,
   factoryIntakePreset = false,
   initialTemplateId,
@@ -348,6 +349,8 @@ function ScheduledTaskDialogContent({
   initialPrompt?: string;
   /** Open on a Jira/Slack/GitHub/Linear trigger template instead of a plain prompt. */
   initialTrigger?: TriggerSource | null;
+  /** Opens that trigger's form filled in, under `initialName`, instead of blank. */
+  initialTriggerFields?: TriggerFields;
   /** The owning project selected by a project-scoped setup entry point. */
   initialProject?: { id: string; name: string };
   /** A Factory preset pins its supplied name/instructions and starts source comments off. */
@@ -871,7 +874,7 @@ function ScheduledTaskDialogContent({
         }
       } else {
         setName(
-          factoryIntakePreset && initialTrigger
+          (factoryIntakePreset || initialTriggerFields) && initialTrigger
             ? (initialName ?? TRIGGER_TEMPLATES[initialTrigger].name)
             : initialTrigger
               ? TRIGGER_TEMPLATES[initialTrigger].name
@@ -887,7 +890,7 @@ function ScheduledTaskDialogContent({
         setStartNewSession(false);
         setTrigger(sourceSession ? null : initialTrigger);
         setTriggerFields({
-          ...emptyTriggerFields(initialTrigger ?? "jira"),
+          ...(initialTriggerFields ?? emptyTriggerFields(initialTrigger ?? "jira")),
           ...(factoryIntakePreset && initialTrigger && !sourceSession
             ? { instructions: parts.userPrompt, linkBack: false, linkBackTouched: true }
             : {}),
@@ -925,6 +928,7 @@ function ScheduledTaskDialogContent({
     initialName,
     initialPrompt,
     initialTrigger,
+    initialTriggerFields,
     initialProject,
     factoryIntakePreset,
     initialSchedule,

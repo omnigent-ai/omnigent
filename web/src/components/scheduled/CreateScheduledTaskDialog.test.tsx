@@ -43,6 +43,7 @@ import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import type { ServerInfo } from "@/lib/capabilities";
 import type { AutomationSourceSession } from "@/lib/automationFromSession";
 import { MemoryRouter } from "react-router-dom";
+import { AUTOMATION_TEMPLATES } from "./automationTemplates";
 import {
   decodeTriggerPrompt,
   emptyTriggerFields,
@@ -4431,6 +4432,33 @@ describe("automation trigger type", () => {
     });
     expect(decodeTriggerPrompt(mutateAsync.mock.calls[0][0].prompt)?.instructions).toBe(
       "Investigate it.",
+    );
+  });
+
+  it("needs only a repository to save the first-pass reviews card", async () => {
+    const card = AUTOMATION_TEMPLATES.find((template) => template.id === "first-pass-review")!;
+    render(
+      dialog({
+        initialName: card.prefill.name,
+        initialTrigger: card.trigger,
+        initialTriggerFields: card.triggerFields,
+      }),
+    );
+    expect(screen.getByTestId("task-name-input")).toHaveValue("First-pass reviews");
+    expect(screen.getByTestId("task-trigger-event")).toHaveTextContent("Review requested");
+    expect(screen.getByTestId("task-trigger-target")).toHaveValue("me");
+    expect(
+      screen.getByRole("checkbox", { name: "Comment the session link on it" }),
+    ).not.toBeChecked();
+    expect(screen.getByTestId("create-scheduled-task-submit")).toBeDisabled();
+    type("task-trigger-scope", "acme/app");
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    const { name, templateId, prompt } = mutateAsync.mock.calls[0][0];
+    expect({ name, templateId }).toEqual({ name: "First-pass reviews", templateId: "github" });
+    expect(prompt).toContain("repo:acme/app is:pr is:open -is:draft user-review-requested:@me");
+    expect(decodeTriggerPrompt(prompt)?.instructions).toContain(
+      "Don't post anything on GitHub until I answer.",
     );
   });
 

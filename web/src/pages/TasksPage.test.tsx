@@ -56,6 +56,7 @@ vi.mock("@/components/scheduled/CreateScheduledTaskDialog", () => ({
     initialName,
     initialPrompt,
     initialTrigger,
+    initialTriggerFields,
     initialTemplateId,
     initialSchedule,
     sessionLink,
@@ -68,6 +69,7 @@ vi.mock("@/components/scheduled/CreateScheduledTaskDialog", () => ({
     initialName?: string;
     initialPrompt?: string;
     initialTrigger?: string | null;
+    initialTriggerFields?: { event: string };
     initialTemplateId?: string;
     initialSchedule?: string;
     sessionLink?: string;
@@ -79,6 +81,7 @@ vi.mock("@/components/scheduled/CreateScheduledTaskDialog", () => ({
         data-initial-name={initialName ?? ""}
         data-initial-prompt={initialPrompt ?? ""}
         data-initial-trigger={initialTrigger ?? ""}
+        data-initial-trigger-event={initialTriggerFields?.event ?? ""}
         data-initial-template={initialTemplateId ?? ""}
         data-initial-schedule={initialSchedule ?? ""}
         data-session-link={sessionLink ?? ""}
@@ -370,7 +373,7 @@ describe("TasksPage list", () => {
     const suggestions = screen.getByTestId("tasks-suggestions");
     expect(within(suggestions).getByText("Suggested")).toBeInTheDocument();
     const cards = within(suggestions).getAllByTestId(/^suggestion-/);
-    expect(cards).toHaveLength(6);
+    expect(cards).toHaveLength(7);
     expect(cards.map((r) => r.getAttribute("data-testid"))).toEqual([
       "suggestion-trigger-jira",
       "suggestion-trigger-slack",
@@ -378,6 +381,7 @@ describe("TasksPage list", () => {
       "suggestion-trigger-linear",
       "suggestion-trigger-pagerduty",
       "suggestion-trigger-google_calendar",
+      "suggestion-first-pass-review",
     ]);
     expect(within(suggestions).getByText("Jira tickets")).toBeInTheDocument();
     expect(within(suggestions).getByText("Slack messages")).toBeInTheDocument();
@@ -385,6 +389,7 @@ describe("TasksPage list", () => {
     expect(within(suggestions).getByText("Linear issues")).toBeInTheDocument();
     expect(within(suggestions).getByText("PagerDuty incidents")).toBeInTheDocument();
     expect(within(suggestions).getByText("Google Calendar events")).toBeInTheDocument();
+    expect(within(suggestions).getByText("First-pass reviews")).toBeInTheDocument();
   });
 
   it("shows suggestions below populated lists and the full gallery on Templates", () => {
@@ -400,7 +405,7 @@ describe("TasksPage list", () => {
     const suggestions = screen.getByTestId("tasks-suggestions");
     expect(screen.getByRole("tab", { name: "Templates" })).toHaveAttribute("aria-selected", "true");
     const cards = within(suggestions).getAllByTestId(/^suggestion-/);
-    expect(cards).toHaveLength(6);
+    expect(cards).toHaveLength(7);
     expect(cards.map((c) => c.getAttribute("data-testid"))).toEqual([
       "suggestion-trigger-jira",
       "suggestion-trigger-slack",
@@ -408,6 +413,7 @@ describe("TasksPage list", () => {
       "suggestion-trigger-linear",
       "suggestion-trigger-pagerduty",
       "suggestion-trigger-google_calendar",
+      "suggestion-first-pass-review",
     ]);
     const jiraCard = within(suggestions).getByTestId("suggestion-trigger-jira");
     expect(jiraCard).toHaveTextContent("Jira tickets");
@@ -759,6 +765,28 @@ describe("template prefill", () => {
       });
     },
   );
+
+  it("opens first-pass reviews on GitHub's review requests, then drops them", () => {
+    setTasks([]);
+    renderPage();
+    fireEvent.click(screen.getByTestId("suggestion-first-pass-review"));
+    const dialog = screen.getByTestId("manual-dialog-open");
+    expect(dialog).toHaveAttribute("data-initial-name", "First-pass reviews");
+    expect(dialog).toHaveAttribute("data-initial-trigger", "github");
+    expect(dialog).toHaveAttribute("data-initial-trigger-event", "review");
+    expect(analytics).toHaveBeenCalledWith({
+      type: "click",
+      componentId: "tasks.template.first-pass-review",
+      componentKind: "button",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Close setup" }));
+    fireEvent.click(screen.getByTestId("suggestion-trigger-github"));
+    expect(screen.getByTestId("manual-dialog-open")).toHaveAttribute(
+      "data-initial-trigger-event",
+      "",
+    );
+  });
 
   it("reseeds from another card after closing, and starts manual creation empty", () => {
     setTasks([]);
