@@ -35,8 +35,11 @@ from typing import Any
 
 import httpx
 import pytest
+from httpx_sse import EventSource, connect_sse
 
+from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from tests._helpers.live_server import isolated_local_server
+from tests._helpers.polling import poll_until
 
 _REPO = Path(__file__).resolve().parents[2]
 # Selects uvicorn's HTTP implementation for a single-process server and
@@ -178,6 +181,28 @@ def _server(tmp_path: Path, serving: str) -> Iterator[tuple[str, Path | None]]:
         yield base_url, used
 
 
+def _import_session(client: httpx.Client) -> str:
+    imported = client.post(
+        "/v1/imports",
+        json={
+            "source": "claude",
+            "external_session_id": f"teardown-{uuid.uuid4().hex}",
+            "items": [
+                {
+                    "type": "message",
+                    "response_id": "turn-0",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "hi"}],
+                    },
+                }
+            ],
+        },
+    )
+    imported.raise_for_status()
+    return str(imported.json()["session_id"])
+
+
 @pytest.mark.parametrize("traffic", ["idle", "streaming"])
 @pytest.mark.parametrize("serving", ["httptools", "h11", "two-process"])
 def test_closed_tab_tears_down_its_stream(tmp_path: Path, serving: str, traffic: str) -> None:
@@ -187,25 +212,7 @@ def test_closed_tab_tears_down_its_stream(tmp_path: Path, serving: str, traffic:
             base_url=base_url, headers={"X-Forwarded-Email": _ALICE}, trust_env=False, timeout=30
         ) as client,
     ):
-        imported = client.post(
-            "/v1/imports",
-            json={
-                "source": "claude",
-                "external_session_id": f"teardown-{uuid.uuid4().hex}",
-                "items": [
-                    {
-                        "type": "message",
-                        "response_id": "turn-0",
-                        "data": {
-                            "role": "user",
-                            "content": [{"type": "input_text", "text": "hi"}],
-                        },
-                    }
-                ],
-            },
-        )
-        imported.raise_for_status()
-        session_id = imported.json()["session_id"]
+        session_id = _import_session(client)
 
         def open_file() -> int:
             response = client.post(
@@ -296,3 +303,124 @@ def test_closed_tab_tears_down_its_stream(tmp_path: Path, serving: str, traffic:
     if serving != "two-process":
         expected = {"httptools": "HttpToolsProtocol", "h11": "H11Protocol"}[serving]
         assert expected in served_by, served_by
+
+
+# Observe completed teardown without publishing a probe event into the replay window.
+_REPLAY_BOOTSTRAP = """
+import os
+from pathlib import Path
+from omnigent.runtime import session_stream
+from omnigent.cli import main
+
+unregister = session_stream.unregister_subscription
+def observe_teardown(session_id, subscription):
+    unregister(session_id, subscription)
+    if not session_stream.has_subscribers(session_id):
+        Path(os.environ["E2E_STREAM_CLOSED"]).touch()
+
+session_stream.unregister_subscription = observe_teardown
+session_stream._REPLAY_BUFFER_MAX_EVENTS = 4
+main()
+"""
+
+
+def _publish_delta(client: httpx.Client, session: str, text: str) -> None:
+    response = client.post(
+        f"{session}/events",
+        json={"type": "external_output_text_delta", "data": {"delta": text}},
+        headers={"Origin": OMNIGENT_INTERNAL_WS_ORIGIN},
+    )
+    response.raise_for_status()
+
+
+def _deltas(source: EventSource) -> Iterator[tuple[str, str]]:
+    for frame in source.iter_sse():
+        if frame.event == "response.output_text.delta":
+            yield frame.id, frame.json()["delta"]
+
+
+def _epoch(source: EventSource, resume: str) -> str:
+    source.response.raise_for_status()
+    assert source.response.headers["X-Omnigent-Stream-Resume"] == resume
+    epoch = source.response.headers["X-Omnigent-Stream-Epoch"]
+    assert epoch
+    return epoch
+
+
+def test_session_stream_replay_across_disconnect_and_restart(tmp_path: Path) -> None:
+    closed = tmp_path / "closed"
+    with (
+        isolated_local_server(
+            tmp_path, bootstrap=_REPLAY_BOOTSTRAP, env={"E2E_STREAM_CLOSED": str(closed)}
+        ) as url,
+        httpx.Client(base_url=url, trust_env=False) as client,
+    ):
+        session = f"/v1/sessions/{_import_session(client)}"
+        stream = f"{session}/stream"
+        with connect_sse(client, "GET", stream) as source:
+            epoch = _epoch(source, "none")
+            _publish_delta(client, session, "before")
+            cursor, text = next(_deltas(source))
+            assert text == "before"
+            wire_epoch, generation, sequence = cursor.split(":")
+            assert wire_epoch == epoch and int(generation) > 0 and int(sequence) > 0
+
+        poll_until(closed.exists, timeout_s=5)
+        missed = ["first missed", "second missed"]
+        for text in missed:
+            _publish_delta(client, session, text)
+
+        def expected(offset: int, text: str) -> tuple[str, str]:
+            return f"{epoch}:{generation}:{int(sequence) + offset}", text
+
+        with connect_sse(client, "GET", stream, headers={"Last-Event-ID": cursor}) as source:
+            assert _epoch(source, "hit") == epoch
+            _publish_delta(client, session, "live")
+            frames = _deltas(source)
+            for offset, text in enumerate([*missed, "live"], 1):
+                assert next(frames) == expected(offset, text)
+
+        with connect_sse(client, "GET", stream, params={"last_event_id": cursor}) as source:
+            assert _epoch(source, "hit") == epoch
+            _publish_delta(client, session, "query live")
+            frames = _deltas(source)
+            for offset, text in enumerate([*missed, "live", "query live"], 1):
+                assert next(frames) == expected(offset, text)
+
+        _publish_delta(client, session, "evict first missed")
+        snapshot = "".join(["before", *missed, "live", "query live", "evict first missed"])
+        for invalid in (
+            "malformed",
+            f"{epoch}:{generation}:9999",
+            f"wrong:{generation}:1",
+            cursor,
+        ):
+            with connect_sse(client, "GET", stream, headers={"Last-Event-ID": invalid}) as source:
+                assert _epoch(source, "miss") == epoch
+                frames = _deltas(source)
+                assert next(frames) == ("", snapshot)
+                _publish_delta(client, session, "after miss")
+                event_id, text = next(frames)
+                assert event_id.startswith(f"{epoch}:{generation}:")
+                assert text == "after miss"
+                snapshot += text
+
+        restart_cursor = event_id
+        with connect_sse(
+            client, "GET", stream, headers={"Last-Event-ID": restart_cursor}
+        ) as source:
+            assert _epoch(source, "hit") == epoch
+
+    with (
+        isolated_local_server(tmp_path) as url,
+        httpx.Client(base_url=url, trust_env=False) as client,
+    ):
+        with connect_sse(
+            client, "GET", stream, headers={"Last-Event-ID": restart_cursor}
+        ) as source:
+            restarted_epoch = _epoch(source, "miss")
+            assert restarted_epoch != epoch
+            _publish_delta(client, session, "after restart")
+            event_id, text = next(_deltas(source))
+            assert event_id.split(":")[0] == restarted_epoch
+            assert text == "after restart"
