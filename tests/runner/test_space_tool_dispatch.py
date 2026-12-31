@@ -219,7 +219,11 @@ async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
     listed = await _call(
         server, "sys_space_records", space_id=space_id, op="list", collection="cards"
     )
-    assert listed["items"] == [replaced]
+    # The note about who wrote the text comes once per answer, beside the records.
+    note = replaced["authors_note"]
+    record = {key: value for key, value in replaced.items() if key != "authors_note"}
+    assert record["authors"] == {"created_by": {"you": True}, "updated_by": {"you": True}}
+    assert listed["items"] == [record] and listed["authors_note"] == note
     fetched = await _call(
         server,
         "sys_space_records",
@@ -272,6 +276,9 @@ async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
     )
     drafts = await _call(server, "sys_space_comment_list", space_id=space_id, status="draft")
     assert [item["id"] for item in drafts["items"]] == [comment.json()["id"]]
+    assert drafts["items"][0]["author"] == {"you": True} and drafts["authors_note"]
+    in_browser = (await server.get(f"/v1/spaces/{space_id}/comments")).json()
+    assert "authors_note" not in in_browser and "author" not in in_browser["items"][0]
     await _call(server, "sys_space_rename", space_id=space_id, name="Launch board")
     addressed = await _call(
         server,
@@ -281,6 +288,12 @@ async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
         status="addressed",
     )
     assert addressed["status"] == "addressed"
+    assert addressed["author"] == {"you": True} and addressed["authors_note"]
+    reopened = await server.patch(
+        f"/v1/spaces/{space_id}/comments/{comment.json()['id']}", json={"status": "draft"}
+    )
+    assert reopened.json()["status"] == "draft"
+    assert "author" not in reopened.json() and "authors_note" not in reopened.json()
     listed_spaces = await _call(server, "sys_space_list")
     assert [item["name"] for item in listed_spaces["items"]] == ["Launch board"]
     got = await _call(server, "sys_space_get", space_id=space_id)
@@ -342,7 +355,7 @@ async def test_record_calls_follow_a_publish_made_meanwhile(server: httpx.AsyncC
         server, "sys_space_records", space_id=space_id, op="list", collection="cards"
     )
     assert published_second
-    assert page == {"items": [], "next_cursor": None}
+    assert page["items"] == [] and page["next_cursor"] is None
 
 
 @pytest.mark.parametrize(

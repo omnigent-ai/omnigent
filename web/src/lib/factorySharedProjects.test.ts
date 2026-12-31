@@ -1,4 +1,4 @@
-// Guards against publishing an incomplete picker when shared-project paging fails.
+// Guards shared scans against partial failures, lost page caps and dropped abort signals.
 import { afterEach, expect, it, vi } from "vitest";
 import { listBoardReaderSharedProjects } from "./factoryApi";
 
@@ -35,7 +35,7 @@ it("returns the first 1,000 projects after five pages with a remaining cursor", 
         id: `shared-${page}-${index}`,
         name: `Team ${page}-${index}`,
       })),
-      next_cursor: `page-${page + 1}`,
+      next_cursor: page < 6 ? `page-${page + 1}` : null,
     });
   });
   vi.stubGlobal("fetch", fetch);

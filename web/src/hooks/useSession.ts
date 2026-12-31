@@ -103,6 +103,32 @@ export function useSession(conversationId: string | null | undefined): UseSessio
 }
 
 /**
+ * {@link useSession}, but re-read from the server each time ``active`` turns on.
+ *
+ * For a view opened later, such as a dialog: a field changed since the cache was
+ * filled (for example an idle session's permission mode) would otherwise show
+ * stale. One read per activation; nothing while inactive and no polling.
+ */
+export function useSessionReadWhenActive(
+  conversationId: string | null | undefined,
+  active: boolean,
+): UseSessionResult {
+  const serverId = isTempConvId(conversationId) ? null : (conversationId ?? null);
+  const { data, isLoading, error } = useQuery({
+    ...sessionQueryOptions(serverId),
+    enabled: active && serverId !== null,
+    staleTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  return {
+    session: data ?? null,
+    isLoading,
+    error: (error as Error | null) ?? null,
+  };
+}
+
+/**
  * Resolve the top-level root of a session's spawn tree by walking the
  * ``parentSessionId`` chain upward.
  *
