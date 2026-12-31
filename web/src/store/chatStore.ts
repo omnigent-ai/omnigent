@@ -8638,7 +8638,7 @@ export async function startStreamPump(
       window.setTimeout(() => {
         if (controller.signal.aborted || isConversationDisposed(id)) return;
         if (withStatus) runGuardedStatusReconcile();
-        else void recoverPromptMissedByFirstOpen(id, get);
+        else void recoverPromptMissedByFirstOpen(id, controller, set, get);
         const launch = get().sandboxStatus;
         if (launch !== null && launch.stage !== "failed") void reconcileLaunchStatus(id, set, get);
       }, delayMs),
@@ -9558,17 +9558,23 @@ function queueAnsweredElicitationRechecks(
  * Show a prompt raised between the bind's session read and the first stream open, which is in
  * neither. Reads the session only when the sidebar counts more prompts than the chat shows.
  */
-async function recoverPromptMissedByFirstOpen(id: string, get: Getter): Promise<void> {
+async function recoverPromptMissedByFirstOpen(
+  id: string,
+  controller: AbortController,
+  set: Setter,
+  get: Getter,
+): Promise<void> {
   const shown = get().blocks.filter((b) => b.type === "elicitation" && b.status === "pending");
   if (shown.length >= (cachedConversationRow(id)?.pending_elicitations_count ?? 0)) return;
   const revisionsBeforeFetch = new Map(elicitationVerdictRevisions.get(id));
   let session: Session;
   try {
-    session = await getSessionSlim(id);
+    session = await getSessionSlim(id, { signal: controller.signal });
   } catch {
     return;
   }
-  if (isConversationDisposed(id)) return;
+  // The chat was closed, and maybe opened again, during the read.
+  if (controller.signal.aborted) return;
   // A prompt answered during the read can still be listed in it.
   const prompts = pendingElicitationBlocksFromSnapshot(session).filter(
     (b) =>
@@ -9576,7 +9582,7 @@ async function recoverPromptMissedByFirstOpen(id: string, get: Getter): Promise<
       elicitationVerdictRevision(id, b.elicitationId) ===
         (revisionsBeforeFetch.get(b.elicitationId) ?? 0),
   );
-  setterFor(id)((s) => {
+  set((s) => {
     const blocks = reconcileElicitationBlocks(
       s.blocks,
       prompts,
