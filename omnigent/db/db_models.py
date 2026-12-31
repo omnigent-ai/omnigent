@@ -2231,7 +2231,7 @@ class SqlScheduledTask(OmnigentBase):
 
     __tablename__ = "scheduled_tasks"
     webhook_id: Mapped[str | None] = mapped_column(
-        Uuid16(), nullable=True, deferred=True, deferred_raiseload=True
+        Uuid16().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
     )
     account_generation: Mapped[str | None] = mapped_column(String(32), nullable=True)
     next_run_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -2426,7 +2426,7 @@ class SqlScheduledTaskRun(OmnigentBase):
 
     __tablename__ = "scheduled_task_runs"
     event_payload: Mapped[dict[str, Any] | None] = mapped_column(
-        EnvelopedJSON(8_191, max_decoded_bytes=6_144),
+        EnvelopedJSON(8_191, max_decoded_bytes=6_144).evaluates_none(),
         nullable=True,
         deferred=True,
         deferred_raiseload=True,
