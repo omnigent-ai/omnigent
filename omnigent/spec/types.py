@@ -922,7 +922,8 @@ class ToolGroupsConfig:
         ``sys_session_update``.
     :param user_inbox: ``sys_user_inbox_post``, ``sys_user_inbox_list`` and
         ``sys_user_inbox_withdraw``. The runner drops these tools unless the server
-        offers the Inbox to the session's owner.
+        offers the Inbox to the session's owner, and adds ``sys_user_inbox_ask``
+        when the server enables the ``inbox_decisions`` feature.
     :param memory: The ``memory_*`` long-term memory tools (5).
     :param files: ``sys_files_upload``, ``sys_files_list`` and ``sys_files_download``,
         which share workspace files through the session's file store. Off by
@@ -1705,6 +1706,8 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
     # Not read from YAML: the runner clears it when the server's memory backend
     # has no search, which drops ``memory_search`` from the memory tools.
     memory_search_available: bool = True
+    # Set by the runner, never from YAML: the server takes questions that wait in the Inbox.
+    inbox_decisions_available: bool = False
     # Server-derived runtime choice; never read from agent YAML.
     memory_opted_out: bool = False
     memory_preference_available: bool = False

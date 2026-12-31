@@ -20,7 +20,11 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from omnigent.entities import InboxItem
-from omnigent.stores.inbox_item_store import SERVER_CARD_KEY_PREFIX, InboxItemStore
+from omnigent.stores.inbox_item_store import (
+    DECISION_KEY_PREFIX,
+    SERVER_CARD_KEY_PREFIX,
+    InboxItemStore,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -45,7 +49,7 @@ _TOPIC_SEPARATORS = re.compile(r"[\s_]+")
 class DedupeInputs:
     """The fields a duplicate key is built from.
 
-    :param kind: ``"followup"``, ``"info"``, or ``"reminder"``.
+    :param kind: ``"followup"``, ``"info"``, ``"reminder"``, or ``"decision"``.
     :param primary_link: Canonical primary link, or ``None``.
     :param topic: Normalized topic slug.
     """
@@ -144,7 +148,8 @@ _KEY_FORMULAS: dict[str, Callable[[DedupeInputs], str]] = {"v1": _key_v1}
 
 def dedupe_key(inputs: DedupeInputs, version: str = CURRENT_KEY_VERSION) -> str:
     """Return the versioned key for *inputs*, e.g. ``"v1:3f2a..."``."""
-    return f"{version}:{_KEY_FORMULAS[version](inputs)}"
+    prefix = DECISION_KEY_PREFIX if inputs.kind == "decision" else ""
+    return f"{prefix}{version}:{_KEY_FORMULAS[version](inputs)}"
 
 
 def server_card_key(inputs: DedupeInputs) -> str:

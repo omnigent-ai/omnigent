@@ -89,6 +89,7 @@ class Feature(StrEnum):
     PROACTIVE_AGENT = "proactive_agent"
     MAIN_SESSION = "main_session"
     USER_INBOX = "user_inbox"
+    INBOX_DECISIONS = "inbox_decisions"
     PI_CLAUDE_PLUGINS = "pi_claude_plugins"
     MEMORY = "memory"
     ISOLATE_HOST_TOOL_PROCESSES = "isolate_host_tool_processes"
@@ -696,6 +697,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         # Clients probe inbox_items_available in GET /v1/info.
         frontend_visible=False,
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.INBOX_DECISIONS,
+        description=(
+            "Agents ask questions that wait in the Inbox, and the user's answers and replies "
+            "reach the session that posted the item, even once its host was away"
+        ),
+        owner="server",
+        review_by_release="0.36.0",
     ),
     FeatureDefinition(
         feature=Feature.PI_CLAUDE_PLUGINS,

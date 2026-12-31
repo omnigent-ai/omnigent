@@ -24,6 +24,7 @@ import base64
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import io
 import json
 import logging
@@ -559,7 +560,12 @@ _SPACE_TOOLS = SPACE_TOOL_NAMES
 # Priority 5l.2: Owner Inbox — the runner proxies /v1/inbox/items. Registered
 # only for agents that opt into ``tool_groups.user_inbox``.
 _USER_INBOX_TOOLS = frozenset(
-    {"sys_user_inbox_post", "sys_user_inbox_list", "sys_user_inbox_withdraw"}
+    {
+        "sys_user_inbox_post",
+        "sys_user_inbox_ask",
+        "sys_user_inbox_list",
+        "sys_user_inbox_withdraw",
+    }
 )
 
 # Priority 5l.3: Long-term memory — proxied to the server's /v1/memory routes, which
@@ -6783,6 +6789,12 @@ _USER_INBOX_TARGET_UNSUPPORTED_NOTE = (
 )
 
 
+_USER_INBOX_ASKED_DETAIL = (
+    "The user's answer arrives here as a new message. Finish what doesn't depend on it, then "
+    "end your turn."
+)
+
+
 def _rejects_action_target_only(resp: httpx.Response) -> bool:
     """
     Return whether every 422 validation error rejects only an action's ``target`` field.
@@ -6812,6 +6824,23 @@ def _rejects_action_target_only(resp: httpx.Response) -> bool:
         ):
             return False
     return True
+
+
+def _inbox_question(args: _JsonObject, conversation_id: str) -> _JsonObject:
+    """The Inbox item for *conversation_id*'s ``sys_user_inbox_ask`` call with *args*."""
+    questions = args.get("questions")
+    # Only the same call from the same session is a repeat: a looser match would hand one
+    # question the answer to another, such as an approval meant for a different change.
+    asked = json.dumps([conversation_id, args], sort_keys=True)
+    digest = hashlib.sha256(asked.encode()).hexdigest()[:12]
+    return {
+        "kind": "decision",
+        "title": args.get("title"),
+        "body_md": args.get("context_md"),
+        "links": args.get("links") or [],
+        "topic": f"{str(args.get('title'))[:80]} {digest}",
+        "media": [{"type": "questions", "questions": questions}],
+    }
 
 
 async def _execute_user_inbox_tool(
@@ -6861,7 +6890,7 @@ async def _execute_user_inbox_tool(
         )
 
     try:
-        if tool_name in ("sys_user_inbox_post", "sys_user_inbox_withdraw"):
+        if tool_name != "sys_user_inbox_list":
             if conversation_id is None:
                 return json.dumps({"error": f"{tool_name} requires a session"})
             post_headers = {ORCHESTRATION_SOURCE_HEADER: conversation_id}
@@ -6875,9 +6904,11 @@ async def _execute_user_inbox_tool(
                     )
                 )
                 return _server_error(resp) if resp.status_code >= 400 else json.dumps(resp.json())
+            asks = tool_name == "sys_user_inbox_ask"
+            item = _inbox_question(args, conversation_id) if asks else args
             resp = await wait_out_rate_limits(
                 lambda: server_client.post(
-                    "/v1/inbox/items", json=args, headers=post_headers, timeout=30.0
+                    "/v1/inbox/items", json=item, headers=post_headers, timeout=30.0
                 )
             )
             note: str | None = None
@@ -6905,6 +6936,16 @@ async def _execute_user_inbox_tool(
             if resp.status_code >= 400:
                 return _server_error(resp)
             reply = resp.json()
+            if asks:
+                posted = reply["item"]
+                asked = {"item_id": posted["id"], "duplicate": reply["duplicate"]}
+                if not reply["duplicate"]:
+                    return json.dumps({**asked, "detail": _USER_INBOX_ASKED_DETAIL})
+                asked |= {f: posted[f] for f in ("status", "resolution", "feedback_text")}
+                if posted["resolved_at"] is not None:
+                    resolved_at = datetime.fromtimestamp(posted["resolved_at"], UTC)
+                    asked["resolved_at"] = resolved_at.isoformat()
+                return json.dumps(asked)
             if note is not None and isinstance(reply, dict):
                 reply = {**reply, "note": note}
             return json.dumps(reply)

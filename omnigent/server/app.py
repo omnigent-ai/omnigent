@@ -4034,11 +4034,11 @@ def create_app(
         else None
     )
     app.state.startup_inputs = startup_inputs
-    # Factory hands ticket activity to sessions through the same saved inputs; without
-    # managed launches it gets a queue of its own, which only Factory deliveries fill.
+    # Factory's ticket activity and Inbox answers reach sessions through the same saved
+    # inputs; without managed launches they get a queue of their own.
     factory_inputs = (
         startup_inputs
-        if startup_inputs is not None or project_store is None
+        if startup_inputs is not None or (project_store is None and inbox_item_store is None)
         else ManagedStartupInputs(
             conversation_store, host_registry, runner_recovery_enabled=runner_inputs_recovery
         )
@@ -4249,6 +4249,9 @@ def create_app(
 
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
+    app.state.inbox_decisions_available = lambda: (
+        inbox_items_available() and app.state.feature_flags.enabled(Feature.INBOX_DECISIONS)
+    )
     app.state.factory_enabled_for = factory_enabled_for
     # The forwarded cap switch is read with no user, neither a named owner nor the current
     # request's, so saving, enforcing and clearing a cap all get the same switch answer.
@@ -6276,6 +6279,7 @@ def create_app(
             create_inbox_items_router(
                 inbox_item_store,
                 enabled=inbox_items_enabled_for,
+                decisions_enabled=app.state.inbox_decisions_available,
                 conversation_store=conversation_store,
                 agent_store=agent_store,
                 agent_cache=agent_cache,
@@ -7720,6 +7724,8 @@ def create_app(
 
         async def _on_host_connected(host_id: str, owner: str | None) -> None:
             await _on_hosts_changed(host_id, owner)
+            if factory_inputs is not None and app.state.inbox_decisions_available():
+                factory_inputs.own_host_connected(app, host_id)
             connection = host_registry.get(host_id)
             if connection is not None and host_session_recoverer is not None:
                 host_session_recoverer.schedule_retirement(connection)

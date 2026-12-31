@@ -10,10 +10,12 @@ the web app, with no schema change.
 from __future__ import annotations
 
 import json
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from omnigent.entities.session_journal import InvalidJournalEntryError
+from omnigent.entities.workflow_questions import normalize_questions
 from omnigent.server.inbox_chart import InboxChartV1
 
 MAX_MEDIA_BLOCKS = 3
@@ -34,9 +36,30 @@ class ChartBlock(BaseModel):
         return {"type": self.type, "chart": self.chart.stored()}
 
 
+class QuestionsBlock(BaseModel):
+    """What a decision asks, in the form ``sys_workflow_request_input`` uses."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["questions"]
+    questions: list[dict[str, Any]]
+
+    @field_validator("questions", mode="before")
+    @classmethod
+    def _normalized(cls, value: object) -> list[dict[str, Any]]:
+        try:
+            return normalize_questions(value)
+        except InvalidJournalEntryError as exc:
+            raise ValueError(str(exc)) from exc
+
+    def stored(self) -> dict[str, Any]:
+        """The block as stored and returned."""
+        return {"type": self.type, "questions": self.questions}
+
+
 # The block types the server accepts. Add a type as a union member with a
-# ``type`` literal and annotate the union with ``Field(discriminator="type")``.
-InboxMediaBlock = ChartBlock
+# ``type`` literal.
+InboxMediaBlock = Annotated[ChartBlock | QuestionsBlock, Field(discriminator="type")]
 
 
 def stored_media(blocks: list[InboxMediaBlock]) -> list[dict[str, Any]]:

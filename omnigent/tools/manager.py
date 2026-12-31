@@ -58,6 +58,7 @@ from omnigent.tools.builtins import (
     SysTimerCancelTool,
     SysTimerSetTool,
     SysTriggerSubscriptionUpdateTool,
+    SysUserInboxAskTool,
     SysUserInboxListTool,
     SysUserInboxPostTool,
     SysUserInboxWithdrawTool,
@@ -282,6 +283,8 @@ class ToolManager:
             return
         for tool in (SysUserInboxPostTool(), SysUserInboxListTool(), SysUserInboxWithdrawTool()):
             self._tools[tool.name()] = tool
+        if self._spec.inbox_decisions_available:
+            self._tools[SysUserInboxAskTool.name()] = SysUserInboxAskTool()
 
     def _register_memory_tools(self) -> None:
         """

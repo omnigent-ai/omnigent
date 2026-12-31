@@ -1978,8 +1978,10 @@ def _load_agent_spec_bundle(
     """Extract and load a fresh bundle while the runner's worker lock is held."""
     from omnigent.automations_availability import (
         AUTOMATIONS_HEADER,
+        INBOX_DECISIONS_HEADER,
         SPACES_HEADER,
         USER_INBOX_HEADER,
+        with_inbox_decisions,
         without_scheduled_task_tools,
         without_space_tools,
         without_user_inbox_tools,
@@ -2029,6 +2031,8 @@ def _load_agent_spec_bundle(
         # tools need the server to turn them on.
         if resp.headers.get(USER_INBOX_HEADER) != "1":
             spec = without_user_inbox_tools(spec)
+        if resp.headers.get(INBOX_DECISIONS_HEADER) == "1":
+            spec = with_inbox_decisions(spec)
         # Only a server with spaces on sends "1"; older ones send nothing.
         if resp.headers.get(SPACES_HEADER) != "1":
             spec = without_space_tools(spec)

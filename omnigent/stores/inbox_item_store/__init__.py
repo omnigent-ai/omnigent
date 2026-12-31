@@ -16,6 +16,11 @@ INBOX_ITEMS_PER_SESSION = 10
 SERVER_CARD_KEY_PREFIX = "server:"
 
 
+# Starts the duplicate key of a decision, which waits for an answer: a bulk dismissal,
+# which reads no content, leaves it open.
+DECISION_KEY_PREFIX = "ask:"
+
+
 def is_server_card_key(dedupe_key: str) -> bool:
     """Whether *dedupe_key* marks a card the server posted, not the session's agent."""
     return dedupe_key.startswith(SERVER_CARD_KEY_PREFIX)
@@ -215,7 +220,8 @@ class InboxItemStore(ABC):
         stays closed. Dismiss mode walks one bounded page over the owner's
         creation index — immutable ordering keys, so no status flip can be
         missed — and closes every still-open item in that page with the
-        ``not_now`` resolution, advancing the cursor over closed rows too.
+        ``not_now`` resolution, except a decision, advancing the cursor over the
+        others too.
         A write re-checks each item's status, so an item resolved
         concurrently keeps its resolution, action index, and feedback. Call
         again with the returned cursor until it is ``None``.

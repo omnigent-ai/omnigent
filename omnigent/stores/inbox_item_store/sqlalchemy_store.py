@@ -37,6 +37,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import InboxItem
 from omnigent.stores.inbox_item_store import (
+    DECISION_KEY_PREFIX,
     INBOX_ITEMS_PER_SESSION,
     DuplicateInboxItemError,
     InboxItemCreateResult,
@@ -432,6 +433,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                 SqlInboxItem.agent_id,
                 SqlInboxItem.status,
                 SqlInboxItem.resolution,
+                SqlInboxItem.dedupe_key,
             ).where(
                 SqlInboxItem.workspace_id == current_workspace_id(),
                 SqlInboxItem.user_id == user_id,
@@ -464,7 +466,9 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             ids = [
                 row.id
                 for row in batch
-                if row.status in open_codes and (agent_id is None or row.agent_id == agent_id)
+                if row.status in open_codes
+                and (agent_id is None or row.agent_id == agent_id)
+                and not row.dedupe_key.startswith(DECISION_KEY_PREFIX)
             ]
             if ids:
                 # One UPDATE per batch; CASE preserves feedback using the

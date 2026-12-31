@@ -11,6 +11,8 @@ from omnigent.spec.types import AgentSpec
 AUTOMATIONS_HEADER = "X-Omnigent-Automations"
 # Same, for the owner-Inbox tools; runners keep them only when it is "1".
 USER_INBOX_HEADER = "X-Omnigent-User-Inbox"
+# Same, for ``sys_user_inbox_ask``, which runners add only when it is "1".
+INBOX_DECISIONS_HEADER = "X-Omnigent-Inbox-Decisions"
 # Same, for the space tools; runners keep them only when it is "1".
 SPACES_HEADER = "X-Omnigent-Spaces"
 # Sent by the runner on its bundle download: the tool groups added after older runners
@@ -36,6 +38,15 @@ def without_user_inbox_tools(spec: AgentSpec) -> AgentSpec:
         spec,
         tool_groups=replace(spec.tool_groups, user_inbox=False),
         sub_agents=[without_user_inbox_tools(child) for child in spec.sub_agents],
+    )
+
+
+def with_inbox_decisions(spec: AgentSpec) -> AgentSpec:
+    """Return *spec* and its sub-agents with ``sys_user_inbox_ask`` offered."""
+    return replace(
+        spec,
+        inbox_decisions_available=True,
+        sub_agents=[with_inbox_decisions(child) for child in spec.sub_agents],
     )
 
 
