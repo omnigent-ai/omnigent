@@ -194,3 +194,28 @@ async def test_list_hosts_malformed_body_raises_omnigent_error(body: dict[str, A
             await client.list_hosts()
     finally:
         await _close(client, original, mock_transport)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "last_page",
+    [
+        {"data": []},
+        {"data": ["unexpected"], "next_cursor": None},
+        {"data": [], "next_cursor": "same"},
+    ],
+)
+async def test_factory_scan_rejects_incomplete_or_looping_pages(last_page: dict[str, Any]) -> None:
+    """A monitor must not silently miss the rest of the queue or follow a cursor forever."""
+    pages = iter([{"data": [], "next_cursor": "same"}, last_page])
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/prefix/v1/projects/board/tickets/stalled"
+        assert request.url.params["stage_id"] == "open"
+        return httpx.Response(200, json=next(pages))
+
+    async with OmnigentClient(
+        "http://test/prefix", transport=httpx.MockTransport(respond)
+    ) as client:
+        with pytest.raises(OmnigentError, match="Factory"):
+            await anext(client.factory.iter_stalled_tickets("board", stage_id="open"))

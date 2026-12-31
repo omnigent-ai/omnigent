@@ -27,8 +27,8 @@ of this guide:
 - **No local port forward.** Islo can't forward a sandbox→laptop callback
   port, so the interactive in-sandbox `omnigent login` / App OAuth step is
   skipped automatically (as on Modal and Daytona).
-- **No lifetime cap.** Islo sandboxes run until deleted (like Daytona,
-  unlike Modal's 24 h).
+- **No lifetime cap.** Islo sandboxes run until deleted (unlike Modal's
+  24 h, or Daytona's lifetime timer that keepalives push back).
 
 ## Prerequisites
 
@@ -498,10 +498,9 @@ guide](../modal/README.md#git-credentials-private-repositories).
   yourself. The policy is set when the sandbox is created, so changing it
   affects new managed sandboxes, not existing ones. This uses Islo's
   pause/resume lifecycle because the workspace survives and Omnigent can
-  wake it on the next message. Daytona's 15-minute provider default is
-  disabled in Omnigent instead, because Daytona auto-stop would otherwise
-  kill the host between turns; `sandbox.daytona.auto_stop_minutes` opts in
-  to a longer Daytona idle stop.
+  wake it on the next message. Daytona instead stops a sandbox 24 hours
+  after its last keepalive by default; `sandbox.daytona.auto_stop_minutes`
+  shortens that.
 - **Managed resume.** Paused or stopped server-managed Islo sandboxes can
   resume in place under the same sandbox id and workspace. Session delete
   still deletes the sandbox. This resume path is what wakes a 15-minute

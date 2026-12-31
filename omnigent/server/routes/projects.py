@@ -18,23 +18,29 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Query, Request
 
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.access import project_access
 from omnigent.factory.project_settings import factory_enabled, project_config_view
 from omnigent.factory.session_overlay import auto_compact_window_value
 from omnigent.runner.identity import PROJECT_MOVE_TARGET_HEADER
 from omnigent.server.agent_session_scope import agent_scope_enabled
-from omnigent.server.auth import AuthProvider
+from omnigent.server.auth import LEVEL_MANAGE, AuthProvider
+from omnigent.server.owner_system_prompt import (
+    AGENT_SYSTEM_PROMPT_REFUSAL,
+    PROJECT_SYSTEM_PROMPT_KEY,
+)
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
     factory_project_runtime_target,
     validate_factory_project_runtime_config,
 )
+from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.routes.sessions import announce_projects_changed
 from omnigent.server.schemas import (
     CreateProjectRequest,
@@ -53,6 +59,10 @@ from omnigent.stores.project_store import (
     apply_project_order,
 )
 from omnigent.stores.project_store.factory_seal import open_factory_settings_batch
+from omnigent.stores.user_settings_store import SYSTEM_PROMPT_MAX_CHARS
+
+if TYPE_CHECKING:
+    from omnigent.factory.runtime import FactoryRuntime
 
 _logger = logging.getLogger(__name__)
 _DEFAULT_PROJECT_PAGE = 50
@@ -168,6 +178,21 @@ async def _shared_page(
     return [shared_project_response(project, level) for project, level in shared], cursor
 
 
+def _check_system_prompt(config: Mapping[str, Any] | None) -> None:
+    """Refuse a saved project system prompt that is not text within the limit; null is unset.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for a non-string or too-long value.
+    """
+    prompt = (config or {}).get(PROJECT_SYSTEM_PROMPT_KEY)
+    if prompt is not None and (
+        not isinstance(prompt, str) or len(prompt.strip()) > SYSTEM_PROMPT_MAX_CHARS
+    ):
+        raise OmnigentError(
+            f"System prompt must be text of at most {SYSTEM_PROMPT_MAX_CHARS} characters",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
 def _check_auto_compact_window(config: Mapping[str, Any] | None) -> None:
     """Refuse a saved project ``auto_compact_window`` the identity override would refuse.
 
@@ -189,13 +214,13 @@ def create_projects_router(
     :param auth_provider: Auth provider used to identify the requesting user.
         ``None`` in single-user mode (owner scope is ``None``).
     :param conversation_store: Resolves the calling session an agent tool names.
-    :param permission_store: Checks whether that session is shared with edit access.
+    :param permission_store: Checks that the caller owns that session.
     :returns: A configured :class:`APIRouter`.
     """
     router = APIRouter()
 
     async def _require_private_source(request: Request, user_id: str | None) -> None:
-        """Refuse an agent-tool write whose calling session is shared with edit access."""
+        """Refuse an agent-tool write whose calling session is not the caller's own, bound one."""
         if conversation_store is not None:
             await asyncio.to_thread(
                 require_named_source_private,
@@ -240,6 +265,9 @@ def create_projects_router(
                 {"project_id": ""},
             )
         _check_auto_compact_window(body.config)
+        _check_system_prompt(body.config)
+        if request_from_agent(request) and body.config.get(PROJECT_SYSTEM_PROMPT_KEY) is not None:
+            raise OmnigentError(AGENT_SYSTEM_PROMPT_REFUSAL, code=ErrorCode.FORBIDDEN)
         if body.factory_enabled:
             await _validate_factory_runtime(request, user_id, body.config)
         project = await asyncio.to_thread(
@@ -387,6 +415,13 @@ def create_projects_router(
         await _require_private_source(request, user_id)
         expected_runtime_config: dict[str, Any] | None = None
         _check_auto_compact_window(body.config)
+        _check_system_prompt(body.config)
+        if request_from_agent(request) and body.config is not None:
+            # An agent may resave the prompt it can already see, e.g. when it changes the icon.
+            current = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+            saved_prompt = current.config.get(PROJECT_SYSTEM_PROMPT_KEY) if current else None
+            if body.config.get(PROJECT_SYSTEM_PROMPT_KEY) != saved_prompt:
+                raise OmnigentError(AGENT_SYSTEM_PROMPT_REFUSAL, code=ErrorCode.FORBIDDEN)
         if body.config is not None:
             factory_enabled_for = getattr(request.app.state, "factory_enabled_for", None)
             if callable(factory_enabled_for) and factory_enabled_for(user_id):
@@ -421,20 +456,53 @@ def create_projects_router(
         open_settings = _opens_settings(request, user_id)
         return await asyncio.to_thread(_to_response_or_plain, project, open_settings)
 
+    def _project_to_delete(
+        request: Request, factory: FactoryRuntime, project_id: str, user_id: str | None
+    ) -> Project | None:
+        """The caller's own project, or a Factory project a person deletes with Manage.
+
+        :raises OmnigentError: As clearing the project's tickets refuses the caller.
+        """
+        owned = project_store.get(project_id, user_id=user_id)
+        if owned is not None or not (factory.may_be_enabled() and factory.tables_ready()):
+            return owned
+        if not factory.enabled_for(user_id):
+            return None
+        if not factory.supports_manager_project_deletion():
+            return None
+        project = factory.project(project_id, refresh_gate=False)
+        if (
+            project is None
+            or not factory_enabled(project.config)
+            or not factory.enabled_for(project.user_id)
+        ):
+            return None
+        project_access(
+            factory, project_id, user_id, min_level=LEVEL_MANAGE, cleanup=True, project=project
+        )
+        if request_from_agent(request):
+            raise OmnigentError(
+                "Only a person can do this, not an agent", code=ErrorCode.FORBIDDEN
+            )
+        return project
+
     @router.delete("/projects/{project_id}")
     async def delete_project(request: Request, project_id: str) -> dict[str, Any]:
-        """Delete one of the caller's projects.
+        """Delete one of the caller's projects, or a Factory project they manage.
 
         Member sessions are not deleted; they are left for the caller to
         unfile (clearing their ``project_id``). Factory tickets must first be
         explicitly removed through POST ``/projects/{project_id}/tickets:delete-all``
         until its ``remaining`` count is zero; this DELETE never removes tickets.
+        A Manager of a Factory project that is on deletes it as its owner would,
+        unless the access provider has custom transactional grant cleanup.
 
         :param request: The incoming request, used to identify the user.
         :param project_id: The project to delete.
         :returns: ``{"id": ..., "object": "project.deleted", "deleted": True}``.
         :raises OmnigentError: 401 if unauthenticated, 404 if not found / not
-            owned by the caller; 409 if tickets remain or another bounded
+            owned or managed by the caller; 403 for a member without Manage or an
+            agent acting for a Manager; 409 if tickets remain or another bounded
             share-cleanup batch requires retrying DELETE.
         """
         user_id = require_user(request, auth_provider)
@@ -443,8 +511,13 @@ def create_projects_router(
             factory = getattr(request.app.state, "factory", None)
             project = None
             cleanup_users = None
+            owner_id = user_id
             if factory is not None:
-                project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+                project = await asyncio.to_thread(
+                    _project_to_delete, request, factory, project_id, user_id
+                )
+                if project is not None:
+                    owner_id = project.user_id
                 if factory.tables_ready() and project is not None and "factory" in project.config:
                     remaining = await asyncio.to_thread(
                         factory.tickets.count_project_tickets, project.id, limit=1
@@ -460,7 +533,14 @@ def create_projects_router(
                             "Project cleanup is incomplete; retry deletion",
                             code=ErrorCode.CONFLICT,
                         )
-            deleted = await asyncio.to_thread(project_store.delete, project_id, user_id=user_id)
+            if owner_id != user_id:
+                deleted = await asyncio.to_thread(
+                    project_store.delete, project_id, user_id=owner_id, actor_user_id=user_id
+                )
+            else:
+                deleted = await asyncio.to_thread(
+                    project_store.delete, project_id, user_id=owner_id
+                )
             if not deleted:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
             if factory is not None and project is not None:
@@ -482,8 +562,10 @@ def create_projects_router(
                         project_id,
                         type(cleanup).__name__,
                     )
-            # Drop the folder from the owner's other connected clients live.
-            announce_projects_changed(user_id)
+            # Drop the folder from the owner's and a deleting Manager's other clients live.
+            announce_projects_changed(owner_id)
+            if owner_id != user_id:
+                announce_projects_changed(user_id)
             return {"id": project_id, "object": "project.deleted", "deleted": True}
 
     return router

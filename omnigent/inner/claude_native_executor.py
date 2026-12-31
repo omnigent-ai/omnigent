@@ -20,6 +20,7 @@ from omnigent.harnesses.claude_native.bridge import (
     MANAGED_SANDBOX_SIGN_IN_REMEDY,
     REQUEST_SESSION_ID_ENV_VAR,
     SWITCH_MODEL_DIALOG_HINT,
+    ClaudeAddDirectoryPrompt,
     ClaudeComposerNotCleared,
     ClaudeInputBoxOccupied,
     ClaudeMessageNotAccepted,
@@ -464,25 +465,38 @@ class ClaudeNativeExecutor(Executor):
         # custom slot; anything else is ignored and the pane keeps its model.
         wanted_model_arg = self._model_command_arg(wanted_model)
         try:
-            with telemetry.span("claude_native.inject"):
-                hold_deadline: float | None = None
-                while True:
+            hold_deadline: float | None = None
+            announced_add_directory = False
+            while True:
+                refusal: (
+                    ClaudeUserPromptPending
+                    | ClaudeTerminalDialog
+                    | ClaudeComposerNotCleared
+                    | None
+                ) = None
+                # One span per delivery attempt; the hold between attempts yields to the chat.
+                with telemetry.span("claude_native.inject"):
                     try:
                         await self._inject_turn(text, notices, wanted_model, wanted_model_arg)
-                        break
                     except (
                         ClaudeUserPromptPending,
                         ClaudeTerminalDialog,
                         ClaudeComposerNotCleared,
                     ) as exc:
-                        # Refused before the message was typed: hold it and retry.
                         if not _can_hold_refusal(exc):
                             raise
-                        if hold_deadline is None:
-                            hold_deadline = asyncio.get_running_loop().time() + _MESSAGE_HOLD_S
-                        if not await self._hold_message(exc, hold_deadline):
-                            raise
-                        wanted_model_arg = self._model_command_arg(wanted_model)
+                        refusal = exc
+                if refusal is None:
+                    break
+                # Refused before the message was typed: hold it and retry.
+                if isinstance(refusal, ClaudeAddDirectoryPrompt) and not announced_add_directory:
+                    announced_add_directory = True
+                    yield TextChunk(text=refusal.waiting_message)
+                if hold_deadline is None:
+                    hold_deadline = asyncio.get_running_loop().time() + _MESSAGE_HOLD_S
+                if not await self._hold_message(refusal, hold_deadline):
+                    raise refusal
+                wanted_model_arg = self._model_command_arg(wanted_model)
         except ClaudeTerminalExited as exc:
             # Claude Code exits 0 on /quit or a closed window. The turn still
             # fails, but the person's own teardown is not a defect; a pane that
@@ -535,7 +549,13 @@ class ClaudeNativeExecutor(Executor):
                 "claude-native: terminal surface blocks delivery; message not delivered",
                 extra={"session_id": self._request_session_id},
             )
-            yield ExecutorError(message=describe_exception(exc), code=exc.code, undelivered=True)
+            yield ExecutorError(
+                message=describe_exception(exc),
+                code=exc.code,
+                title=exc.title,
+                remediation=exc.remediation,
+                undelivered=True,
+            )
             return
         except ClaudeUserPromptPending as exc:
             # A question or permission prompt held the message before its submit

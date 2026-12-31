@@ -96,7 +96,10 @@ beforeEach(() => {
   viewer.id = "alice.smith@example.com";
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe("SidebarServerPicker", () => {
   it("keeps the profile footer in a browser without native server actions", async () => {
@@ -388,6 +391,58 @@ describe("SidebarServerPicker", () => {
     );
   });
 
+  it("tells apart two workspaces on the page's own host", async () => {
+    getServerPicker.mockResolvedValue({
+      currentOrigin: "https://shared.example.com",
+      currentServer: "https://shared.example.com/omnigent?o=1",
+      recentServers: ["https://shared.example.com/?o=1", "https://shared.example.com/?o=2"],
+    });
+    renderPicker();
+    await openMenu();
+    const rows = screen
+      .getAllByRole("menuitem")
+      .filter((item) => /shared\.example\.com/.test(item.textContent ?? ""));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveAttribute("data-disabled");
+    expect(rows[0]).toHaveTextContent("shared.example.com · 1");
+    expect(rows[1]).toHaveTextContent("shared.example.com · 2");
+    fireEvent.click(rows[1]);
+    await waitFor(() =>
+      expect(switchServer).toHaveBeenCalledWith("https://shared.example.com/?o=2"),
+    );
+  });
+
+  it.each([
+    [
+      "the current server names none",
+      "https://shared.example.com/omnigent",
+      "https://shared.example.com/?o=2",
+    ],
+    [
+      "the saved server names none",
+      "https://shared.example.com/omnigent?o=2",
+      "https://shared.example.com/",
+    ],
+  ])("keeps another workspace on the page's own host when %s", async (_case, current, saved) => {
+    getServerPicker.mockResolvedValue({
+      currentOrigin: "https://shared.example.com",
+      currentServer: current,
+      recentServers: [saved],
+    });
+    renderPicker();
+    await openMenu();
+    const savedRow = screen
+      .getAllByRole("menuitem")
+      .find(
+        (item) =>
+          !item.hasAttribute("data-disabled") &&
+          /shared\.example\.com/.test(item.textContent ?? ""),
+      );
+    expect(savedRow).toBeDefined();
+    fireEvent.click(savedRow!);
+    await waitFor(() => expect(switchServer).toHaveBeenCalledWith(saved));
+  });
+
   it("names a recent by the server the user picked for it", async () => {
     getServerPicker.mockResolvedValue({
       currentOrigin: "http://localhost:8000",
@@ -549,6 +604,22 @@ describe("SidebarServerPicker", () => {
     await openMenu();
     expect(await screen.findByText("Connect to new server…")).toBeInTheDocument();
     expect(screen.queryByTestId("sidebar-server-sign-out")).toBeNull();
+    // Shells that don't offer it get no Reload.
+    expect(screen.queryByTestId("sidebar-server-reload")).toBeNull();
+  });
+
+  it("reloads the page when the shell offers Reload", async () => {
+    const reload = vi.fn();
+    vi.stubGlobal("location", { ...window.location, reload });
+    getServerPicker.mockResolvedValue({
+      currentOrigin: "https://omni.example",
+      recentServers: [],
+      offersReload: true,
+    });
+    renderPicker();
+    await openMenu();
+    fireEvent.click(await screen.findByTestId("sidebar-server-reload"));
+    expect(reload).toHaveBeenCalledOnce();
   });
 
   it("doesn't offer the workspace host it moved to as another server", async () => {

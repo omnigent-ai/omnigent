@@ -1956,6 +1956,7 @@ async def _send_hello(
     except Exception:  # noqa: BLE001 — telemetry errors must not abort hello
         pass
 
+    from omnigent.factory.connection_deliveries import CAP_CONNECTION_DELIVERY_NOTICE
     from omnigent.harnesses.codex_native.side_chat import CAP_SIDE_CHAT_SETTINGS
     from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME, CAP_MCP_REGISTRY, CAP_TCP_EGRESS
     from omnigent.inner.native_attachments import (
@@ -1981,6 +1982,7 @@ async def _send_hello(
                     CAP_CODEX_SIDE_CHAT_RESUME,
                     CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS,
                     CAP_PROJECT_INSTRUCTION_REFRESH,
+                    CAP_CONNECTION_DELIVERY_NOTICE,
                     BINARY_REQUEST_BODY_CAPABILITY,
                     *([EVENT_INGEST_CAPABILITY] if event_dispatcher is not None else []),
                 ],
