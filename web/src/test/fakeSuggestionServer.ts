@@ -116,6 +116,10 @@ export function fakeSuggestionServer(
     if (!record) throw new Error(`no such suggestion ${id}`);
     if (typeof body.status === "string") {
       record.status = body.status as Suggestion["status"];
+    } else if (typeof body.snoozed_until === "number") {
+      const now = Math.floor(Date.now() / 1000);
+      record.status = body.snoozed_until > now ? "snoozed" : "read";
+      record.createdAt = Math.max(body.snoozed_until, now);
     } else {
       const resolution = String(body.resolution);
       record.status =

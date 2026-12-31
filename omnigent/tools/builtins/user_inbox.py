@@ -39,7 +39,8 @@ class SysUserInboxPostTool(Tool):
         """:returns: Human-readable description of the tool."""
         return (
             "Post one item to the user's Inbox, which they read after this conversation: a "
-            "follow-up, a piece of information, or a reminder. Unless your instructions say "
+            "follow-up, a piece of information, or a reminder (set show_at if it is due "
+            "later). Unless your instructions say "
             "otherwise, post only when the user asked you to remind or notify them later, or "
             "when you find something they must act on after this session ends and would "
             "otherwise miss. Do not post to report progress or a finished task, to repeat what "
@@ -162,6 +163,14 @@ class SysUserInboxPostTool(Tool):
                             ),
                             "items": {"type": "object"},
                         },
+                        "show_at": {
+                            "type": "string",
+                            "description": (
+                                "Optional time the item should appear, as ISO-8601 with a UTC "
+                                "offset or 'Z', e.g. '2026-11-12T15:00:00-08:00', at most 90 "
+                                "days ahead. Until then it waits under Later in the Inbox."
+                            ),
+                        },
                         "expires_at": {
                             "type": "integer",
                             "description": (
@@ -192,7 +201,9 @@ class SysUserInboxListTool(Tool):
             f"List the user's Inbox items from the last {USER_INBOX_LIST_WINDOW_DAYS} days in "
             "every status, with each item's topic and how the user responded: read, done (an "
             "action taken, or already done), or a Dismiss reason (useful, not relevant, "
-            "incorrect, not now). A withdrawn item was taken back by its posting agent. "
+            "incorrect, not now). A withdrawn item was taken back by its posting agent. A "
+            "snoozed one is hidden until its created_at, because the user put it off or its "
+            "post set show_at. "
             "Use it before posting to avoid repeats and to learn what the "
             "user wants."
         )

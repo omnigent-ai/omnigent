@@ -55,6 +55,7 @@ class NewInboxItem:
     :param topic: Normalized topic slug.
     :param dedupe_key: Versioned duplicate-detection key.
     :param expires_at: Unix epoch seconds after which the key may be reused.
+    :param show_at: Unix epoch seconds until which the item starts out snoozed.
     """
 
     user_id: str
@@ -70,6 +71,7 @@ class NewInboxItem:
     topic: str
     dedupe_key: str
     expires_at: int | None = None
+    show_at: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -243,6 +245,18 @@ class InboxItemStore(ABC):
     ) -> tuple[InboxItem, bool] | None:
         """Dismiss the session's open post. Return the item and whether it changed,
         or ``None`` for missing items, other owners or sources, and server cards."""
+
+    @abstractmethod
+    def snooze(self, item_id: str, user_id: str, *, until: int) -> InboxItem | None:
+        """Hide an open item until *until*, when it comes back unread and on top.
+
+        *until* becomes its ``created_at``; a past time brings it back at once, read.
+        Meanwhile its status is ``"snoozed"``, and only a listing of those or of every
+        status has it. Read marks and dismissing in bulk skip it.
+
+        :returns: The item, unchanged if it is closed, or ``None`` if missing or owned
+            by someone else.
+        """
 
     @abstractmethod
     def update(

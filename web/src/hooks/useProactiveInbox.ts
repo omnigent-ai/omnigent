@@ -564,6 +564,8 @@ export function useProactiveInbox(
       else state.replies.set(id, status);
       state.listeners.forEach((listener) => listener());
     },
+    /** Whether an item can be hidden until a time; older servers can't. */
+    canSnooze: enabled && info.inbox_snooze === true,
     /** Whether {@link markAllRead} is available; older servers mark one item at a time. */
     canMarkAllRead: enabled && info.inbox_mark_all_read === true,
     /**

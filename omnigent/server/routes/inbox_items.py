@@ -18,7 +18,7 @@ from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from omnigent.db.db_models import INBOX_MAX_STORED_BYTES
 from omnigent.debug_logging import debug_event
@@ -65,13 +65,15 @@ _ITEM_ID = re.compile(r"[0-9a-f]{32}")
 _CURSOR = re.compile(r"([0-9]{1,19}):([0-9a-f]{32})")
 # Largest value a signed 64-bit (BIGINT) timestamp column holds.
 MAX_EPOCH = 2**63 - 1
+# How far ahead an agent can schedule an item, as for its reminders.
+MAX_SHOW_AT_DAYS = 90
 # Matches the ``topic`` column, measured after normalization.
 MAX_TOPIC_CHARS = 128
 # Names the stored-size limit, so an agent whose post is refused knows to shorten it.
 _STORED_SIZE_LIMIT = f"at most {INBOX_MAX_STORED_BYTES:,} bytes after compression"
 
 InboxItemKind = Literal["followup", "info", "reminder"]
-InboxItemStatus = Literal["unread", "read", "done", "dismissed"]
+InboxItemStatus = Literal["unread", "read", "snoozed", "done", "dismissed"]
 InboxItemResolution = Literal[
     "none", "action_taken", "already_done", "useful", "not_relevant", "incorrect", "not_now"
 ]
@@ -148,6 +150,7 @@ class CreateInboxItemRequest(BaseModel):
     media: list[InboxMediaBlock] = Field(default_factory=list, max_length=MAX_MEDIA_BLOCKS)
     topic: str = Field(min_length=1, max_length=100)
     expires_at: int | None = Field(default=None, gt=0, le=MAX_EPOCH)
+    show_at: AwareDatetime | None = None
 
 
 class UpdateInboxItemRequest(BaseModel):
@@ -156,6 +159,8 @@ class UpdateInboxItemRequest(BaseModel):
     ``status`` marks an open item read or unread. ``resolution`` closes an item
     (or reopens it with ``"none"``) and moves its status to match;
     ``"action_taken"`` also needs ``resolution_action``, the action's index.
+    ``snoozed_until``, sent alone, hides an open item until that time in epoch
+    seconds; a past time brings it back now.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -164,9 +169,12 @@ class UpdateInboxItemRequest(BaseModel):
     resolution: InboxItemResolution | None = None
     resolution_action: int | None = Field(default=None, ge=0, lt=MAX_ACTIONS_PER_ITEM)
     feedback_text: str | None = Field(default=None, max_length=MAX_FEEDBACK_CHARS)
+    snoozed_until: int | None = Field(default=None, ge=0, le=MAX_EPOCH)
 
     @model_validator(mode="after")
     def _check_combination(self) -> UpdateInboxItemRequest:
+        if self.snoozed_until is not None and self.model_fields_set != {"snoozed_until"}:
+            raise ValueError("snoozed_until goes alone")
         if self.status is not None and self.resolution is not None:
             raise ValueError("set status or resolution, not both")
         if (self.resolution == "action_taken") != (self.resolution_action is not None):
@@ -329,6 +337,12 @@ def create_inbox_items_router(
                 "once lowercased",
                 code=ErrorCode.INVALID_INPUT,
             )
+        show_at = None if body.show_at is None else int(body.show_at.timestamp())
+        if show_at is not None and not 0 < show_at - time.time() <= MAX_SHOW_AT_DAYS * 86_400:
+            raise OmnigentError(
+                f"show_at must be in the future, at most {MAX_SHOW_AT_DAYS} days ahead",
+                code=ErrorCode.INVALID_INPUT,
+            )
         match = await asyncio.to_thread(
             lambda: find_duplicate(store, owner, inputs, now=int(time.time()))
         )
@@ -353,6 +367,7 @@ def create_inbox_items_router(
             topic=inputs.topic,
             dedupe_key=dedupe_key(inputs),
             expires_at=body.expires_at,
+            show_at=show_at,
         )
         retire = match.expired.id if match.expired is not None else None
         try:
@@ -507,16 +522,21 @@ def create_inbox_items_router(
         status = (
             _RESOLUTION_STATUS[body.resolution] if body.resolution is not None else body.status
         )
+        until = body.snoozed_until
         try:
             item = await asyncio.to_thread(
-                lambda: store.update(
-                    item_id,
-                    owner,
-                    status=status,
-                    resolution=body.resolution,
-                    resolution_action=body.resolution_action,
-                    feedback_text=body.feedback_text,
-                    now=int(time.time()),
+                lambda: (
+                    store.snooze(item_id, owner, until=until)
+                    if until is not None
+                    else store.update(
+                        item_id,
+                        owner,
+                        status=status,
+                        resolution=body.resolution,
+                        resolution_action=body.resolution_action,
+                        feedback_text=body.feedback_text,
+                        now=int(time.time()),
+                    )
                 )
             )
         except InboxItemTooLargeError as exc:
@@ -526,6 +546,8 @@ def create_inbox_items_router(
             ) from exc
         if item is None:
             raise OmnigentError("Inbox item not found", code=ErrorCode.NOT_FOUND)
+        if until is not None and item.status in ("snoozed", "read"):
+            _log_item_update(item, "snooze", "none")
         # A late read/unread PATCH cannot reopen a resolved item.
         if body.resolution is not None or (body.status is not None and item.status == body.status):
             _log_item_update(

@@ -73,6 +73,11 @@ def _resolution_envelope(
     return stored
 
 
+def _snoozed(row: SqlInboxItem) -> bool:
+    """Whether an open item waits to come back: a snooze dates it when that is."""
+    return row.status in _OPEN_STATUS_CODES and row.created_at > now_epoch()
+
+
 def _to_entity(row: SqlInboxItem) -> InboxItem:
     """Convert an ORM row to an :class:`InboxItem`."""
     content = row.content
@@ -91,7 +96,7 @@ def _to_entity(row: SqlInboxItem) -> InboxItem:
         primary_link=content["primary_link"],
         topic=content["topic"],
         dedupe_key=row.dedupe_key,
-        status=decode_inbox_item_status(row.status),
+        status="snoozed" if _snoozed(row) else decode_inbox_item_status(row.status),
         resolution=reason,
         feedback_text=text,
         created_at=row.created_at,
@@ -109,6 +114,11 @@ def _sized(write: Callable[[], _T]) -> _T:
         if isinstance(exc.orig, ValueError):
             raise InboxItemTooLargeError(str(exc.orig)) from exc
         raise
+
+
+def _shown_by_now() -> ColumnElement[bool]:
+    """Leaves out snoozed items; see :func:`_snoozed`."""
+    return SqlInboxItem.created_at <= now_epoch()
 
 
 def _expired(item: InboxItem) -> bool:
@@ -258,7 +268,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                     "primary_link": item.primary_link,
                     "media": item.media,
                 },
-                created_at=created_at,
+                created_at=max(created_at, item.show_at or 0),
                 expires_at=item.expires_at,
             )
             session.add(row)
@@ -286,8 +296,14 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             SqlInboxItem.workspace_id == current_workspace_id(),
             SqlInboxItem.user_id == user_id,
         )
-        if status is not None:
-            stmt = stmt.where(SqlInboxItem.status == encode_inbox_item_status(status))
+        if status == "snoozed":
+            stmt = stmt.where(
+                SqlInboxItem.status == encode_inbox_item_status("unread"), ~_shown_by_now()
+            )
+        elif status is not None:
+            stmt = stmt.where(
+                SqlInboxItem.status == encode_inbox_item_status(status), _shown_by_now()
+            )
         if created_after is not None:
             stmt = stmt.where(SqlInboxItem.created_at >= created_after)
         if after is not None:
@@ -387,6 +403,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                 SqlInboxItem.workspace_id == current_workspace_id(),
                 SqlInboxItem.user_id == user_id,
                 SqlInboxItem.status == encode_inbox_item_status("unread"),
+                _shown_by_now(),
             )
             .limit(limit)
             .subquery()
@@ -435,6 +452,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             ).where(
                 SqlInboxItem.workspace_id == current_workspace_id(),
                 SqlInboxItem.user_id == user_id,
+                _shown_by_now(),
             )
             if after is not None:
                 stmt = stmt.where(
@@ -527,6 +545,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             SqlInboxItem.workspace_id == current_workspace_id(),
             SqlInboxItem.user_id == user_id,
             SqlInboxItem.status == unread,
+            _shown_by_now(),
         )
         if after is not None:
             stmt = stmt.where(self._before_cursor(after))
@@ -572,9 +591,26 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             row.status = encode_inbox_item_status("dismissed")
             row.resolution = _resolution_envelope("withdrawn", None, _answer(row.resolution)[2])
             row.resolved_at = now
+            row.created_at = min(row.created_at, now_epoch())
             return _to_entity(row), True
 
         return run_write_transaction(self._session_immediate, "withdraw_inbox_item", write)
+
+    def snooze(self, item_id: str, user_id: str, *, until: int) -> InboxItem | None:
+        """See base class."""
+
+        def write(session: Session) -> InboxItem | None:
+            require_active_account(session, user_id)
+            row = self._owned_row(session, item_id, user_id, for_update=True)
+            if row is None:
+                return None
+            if row.status in _OPEN_STATUS_CODES:
+                now = now_epoch()
+                row.status = encode_inbox_item_status("unread" if until > now else "read")
+                row.created_at = max(until, now)
+            return _to_entity(row)
+
+        return run_write_transaction(self._session_immediate, "snooze_inbox_item", write)
 
     def update(
         self,
@@ -595,11 +631,14 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             if row is None:
                 return None
             reason, action, text = _answer(row.resolution)
-            # A read or unread mark never reopens a resolved item; only a
-            # resolution of "none" does, and it sets the status itself.
-            if status is not None and (resolution is not None or row.status in _OPEN_STATUS_CODES):
+            # A read or unread mark never reopens a resolved item or brings a snoozed one
+            # back; a resolution, even "none", does and sets the status itself.
+            if status is not None and (
+                resolution is not None or (row.status in _OPEN_STATUS_CODES and not _snoozed(row))
+            ):
                 row.status = encode_inbox_item_status(status)
             if resolution is not None:
+                row.created_at = min(row.created_at, now_epoch())
                 reason, action = resolution, resolution_action
                 if resolution != "none":
                     row.resolved_at = now

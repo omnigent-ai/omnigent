@@ -8,6 +8,7 @@ import logging
 import threading
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -895,6 +896,66 @@ async def test_list_and_resolve(client: httpx.AsyncClient, stores: SimpleNamespa
     assert too_late.status_code == 422
     late_read = (await client.patch(url, json={"status": "read"})).json()
     assert (late_read["status"], late_read["resolution"]) == ("dismissed", "not_now")
+
+
+async def test_a_snoozed_item_leaves_the_open_list_until_it_is_brought_back(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    posted = await client.post("/v1/inbox/items", json=_body(), headers=_from(_session(stores)))
+    item = posted.json()["item"]
+    url = f"/v1/inbox/items/{item['id']}"
+    until = item["created_at"] + 3_600
+
+    async def listed(*statuses: str) -> list[str]:
+        page = await client.get("/v1/inbox/items", params={"status": list(statuses)})
+        return [entry["id"] for entry in page.json()["data"]]
+
+    with capture_debug_rows("server") as rows:
+        snoozed = (await client.patch(url, json={"snoozed_until": until})).json()
+        assert (snoozed["status"], snoozed["unread_count"]) == ("snoozed", 0)
+        assert snoozed["created_at"] == until
+        assert (await listed("unread", "read"), await listed("snoozed")) == ([], [item["id"]])
+        back = (await client.patch(url, json={"snoozed_until": 0})).json()
+        assert (back["status"], await listed("read")) == ("read", [item["id"]])
+        # A snooze that arrives after the answer changes nothing.
+        await client.patch(url, json={"resolution": "useful"})
+        late = (await client.patch(url, json={"snoozed_until": until})).json()
+        assert (late["status"], late["resolution"]) == ("dismissed", "useful")
+    events = [row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated"]
+    assert [(event["operation"], event["status"]) for event in events] == [
+        ("snooze", "snoozed"),
+        ("snooze", "read"),
+        ("patch", "dismissed"),
+    ]
+
+    for body in ({"snoozed_until": until, "status": "read"}, {"snoozed_until": -1}):
+        assert (await client.patch(url, json=body)).status_code == 422
+    assert (await client.get("/v1/info")).json()["inbox_snooze"] is True
+
+
+async def test_an_agent_schedules_an_item_for_later(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    source = _from(_session(stores))
+    due = (datetime.now(UTC) + timedelta(days=3)).replace(microsecond=0)
+    local = due.astimezone(timezone(timedelta(hours=-8))).isoformat()
+
+    async def post(show_at: str) -> httpx.Response:
+        return await client.post("/v1/inbox/items", json=_body(show_at=show_at), headers=source)
+
+    posted = (await post(local)).json()
+    assert (posted["item"]["status"], posted["duplicate"]) == ("snoozed", False)
+    assert posted["item"]["created_at"] == due.timestamp()
+    assert (await post(local)).json() == {"item": posted["item"], "duplicate": True}
+    page = (await client.get("/v1/inbox/items", params={"status": ["unread", "read"]})).json()
+    assert (page["data"], page["unread_count"]) == ([], 0)
+
+    for days in (-1, 91):
+        refused = await post((due + timedelta(days=days - 3)).isoformat())
+        assert refused.status_code == 400
+        assert "at most 90 days ahead" in refused.json()["error"]["message"]
+    # A time without an offset could mean any time zone.
+    assert (await post(due.replace(tzinfo=None).isoformat())).status_code == 422
 
 
 async def test_response_event_records_bounded_fields_without_feedback(

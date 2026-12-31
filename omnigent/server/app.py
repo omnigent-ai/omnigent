@@ -439,6 +439,8 @@ class ServerInfoResponse(BaseModel):
     # (unread or read) items with the ``not_now`` resolution, atomically
     # open-only.
     inbox_dismiss_all: bool = False
+    # Whether ``PATCH /v1/inbox/items/{item_id}`` takes ``snoozed_until``.
+    inbox_snooze: bool = False
     # Whether the deployment offers the proactive agent to this caller; each
     # user's own on/off state is at ``GET /v1/proactive-agent/settings``.
     proactive_agent_available: bool = False
@@ -5922,6 +5924,7 @@ def create_app(
                 "inbox_items_available": app.state.inbox_items_available(),
                 "inbox_mark_all_read": app.state.inbox_items_available(),
                 "inbox_dismiss_all": app.state.inbox_items_available(),
+                "inbox_snooze": app.state.inbox_items_available(),
                 "proactive_agent_available": app.state.proactive_agent_available(),
                 "automation_trigger_poll_minutes": trigger_poll_minutes,
                 "branding": branding_snapshot.config(),

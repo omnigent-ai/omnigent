@@ -53,6 +53,7 @@ import {
   AlertTriangleIcon,
   ArrowRightIcon,
   CheckIcon,
+  ClockIcon,
   HandIcon,
   InboxIcon,
   LightbulbIcon,
@@ -69,6 +70,7 @@ import {
   useApprovalVerdicts,
   usePendingApprovalItems,
 } from "@/components/approvals/pendingApprovals";
+import { LaterMenu } from "@/components/inbox/LaterMenu";
 import { SuggestionMedia } from "@/components/inbox/SuggestionMedia";
 import {
   DropdownMenu,
@@ -112,18 +114,20 @@ import {
   OPEN_SUGGESTION_STATUSES,
   PROACTIVE_AGENT_DISPLAY_NAME,
   PROACTIVE_INBOX_QUERY_ROOT,
+  snoozedUntilText,
   suggestionKindLabel,
   suggestionLinkTarget,
   suggestionOutcome,
   suggestionPreview,
   unreadCountText,
   type Suggestion,
+  type SuggestionStatus,
   type SuggestionUpdate,
 } from "@/lib/proactiveInbox";
 import { isEditorLevel } from "@/lib/permissionsApi";
 import { markReplyDelivered } from "@/lib/inboxReplyDelivery";
 import { randomUUID } from "@/lib/randomUUID";
-import { relativeTime } from "@/lib/relativeTime";
+import { longRelativeTime, relativeTime } from "@/lib/relativeTime";
 import { describeSendFailure } from "@/lib/sendFailure";
 import { ApiError, HOST_OFFLINE_CODE, SANDBOX_STARTING_CODE, postEvent } from "@/lib/sessionsApi";
 import { Link, useNavigate } from "@/lib/routing";
@@ -215,12 +219,17 @@ async function sendUserMessage(
 
 // The per-item fallback lists only unread items to mark read.
 const UNREAD_ONLY = ["unread"] as const;
-const CLOSED_STATUSES = ["done", "dismissed"] as const;
+/** The tabs of what has left the open list, for now or for good. */
+const AWAY_STATUSES: Partial<Record<InboxFilter, readonly SuggestionStatus[]>> = {
+  later: ["snoozed"],
+  closed: ["done", "dismissed"],
+};
 
 const INBOX_TABS: { value: InboxFilter; label: string }[] = [
   { value: "all", label: "All" },
   { value: "awaiting", label: "Awaiting response" },
   { value: "advisor", label: PROACTIVE_AGENT_DISPLAY_NAME },
+  { value: "later", label: "Later" },
   { value: "closed", label: "Closed" },
 ];
 
@@ -236,6 +245,10 @@ const EMPTY_STATES: Record<InboxFilter, { title: string; body: string }> = {
   advisor: {
     title: `No suggestions from ${PROACTIVE_AGENT_DISPLAY_NAME}`,
     body: "Follow-ups, related information, and reminders about your recent work will show up here.",
+  },
+  later: {
+    title: "Nothing for later",
+    body: "Items for later wait here until their time comes.",
   },
   closed: {
     title: "Nothing closed yet",
@@ -312,12 +325,17 @@ export function InboxPage() {
     advisorAvailable && advisorSettingsQuery.isError && advisorSettings === undefined;
   const filter: InboxFilter = storedFilter === "advisor" && !advisorTab ? "all" : storedFilter;
   const advisorOnly = filter === "advisor";
-  const closedOnly = filter === "closed";
+  const awayStatuses = AWAY_STATUSES[filter];
+  const away = awayStatuses !== undefined;
   const isAdvisorItem = (item: Suggestion) =>
     advisorSettings !== undefined && item.agentId === advisorSettings.agent_id;
-  const closedInbox = useProactiveInbox(identityReady && closedOnly, CLOSED_STATUSES);
+  const awayInbox = useProactiveInbox(identityReady && away, awayStatuses);
   const proactiveInbox = useProactiveInbox(identityReady, OPEN_SUGGESTION_STATUSES);
-  const listedInbox = closedOnly ? closedInbox : proactiveInbox;
+  const listedInbox = away ? awayInbox : proactiveInbox;
+  const tabs = INBOX_TABS.filter(
+    ({ value }) =>
+      (value !== "advisor" || advisorTab) && (value !== "later" || proactiveInbox.canSnooze),
+  );
   // True while "Mark all as read" is still listing or marking suggestions.
   const [markingAll, setMarkingAll] = useState(false);
   // Manual expand/collapse toggles keyed by entry key. Anything not in
@@ -451,7 +469,7 @@ export function InboxPage() {
     !(advisorOnly && advisorSettings === undefined) &&
     proactiveInbox.hasMarkAllContinuation(scopeAgentId);
   const showMarkAllRead =
-    filter !== "awaiting" && !closedOnly && (markAllReadCount > 0 || markingAll || resumingMarkAll);
+    filter !== "awaiting" && !away && (markAllReadCount > 0 || markingAll || resumingMarkAll);
   /** Refetch, then report that the walk stopped partway: its remaining rows
       may hold open items or only closed history — the walk stopped either
       way. */
@@ -541,11 +559,11 @@ export function InboxPage() {
     }
   };
 
-  const groups = groupInboxEntries<InboxEntry>([
+  const recencyGroups = groupInboxEntries<InboxEntry>([
     ...visibleSuggestions.map((item) => ({
       kind: "suggestion" as const,
       key: `suggestion:${item.id}`,
-      at: closedOnly ? (item.resolvedAt ?? item.createdAt) : item.createdAt,
+      at: filter === "closed" ? (item.resolvedAt ?? item.createdAt) : item.createdAt,
       item,
     })),
     ...visibleAutomations.map((item) => ({
@@ -573,6 +591,16 @@ export function InboxPage() {
       item,
     })),
   ]);
+  // Put-off items are dated ahead, so they are listed soonest first instead.
+  const groups =
+    filter === "later" && recencyGroups.length > 0
+      ? [
+          {
+            label: "Coming up",
+            entries: recencyGroups.flatMap(({ entries }) => entries).reverse(),
+          },
+        ]
+      : recencyGroups;
   // The newest approval starts expanded, else the newest interrupted run, so its
   // Resume is one click away.
   const defaultExpandedKey = visibleApprovals[0]
@@ -589,7 +617,7 @@ export function InboxPage() {
   // approvals exist, we just couldn't fetch them) and get a banner.
   const assembling =
     (!advisorOnly &&
-      !closedOnly &&
+      !away &&
       (conversationsQuery.isLoading ||
         isFetchingNextPage ||
         snapshotQueries.some((q) => q.isLoading) ||
@@ -598,7 +626,7 @@ export function InboxPage() {
     (showSuggestions && (listedInbox.isLoading || (advisorOnly && advisorSettingsPending)));
   const failedSnapshots = snapshotQueries.filter((q) => q.isError);
   const failedSessionCount =
-    advisorOnly || closedOnly
+    advisorOnly || away
       ? 0
       : failedSnapshots.length +
         commentInbox.failedCount +
@@ -696,17 +724,21 @@ export function InboxPage() {
         }
       });
   };
-  const reopenSuggestion = async (id: string) => {
-    if (await proactiveInbox.update(id, { resolution: "none" })) {
+  const bringBack = async (id: string, snoozed: boolean) => {
+    if (
+      await proactiveInbox.update(id, snoozed ? { snoozedUntil: null } : { resolution: "none" })
+    ) {
       // The open list no longer holds the item, so a refetch puts it back.
       void queryClient.invalidateQueries({ queryKey: [PROACTIVE_INBOX_QUERY_ROOT] });
     }
   };
-  const dismissSuggestion = async (id: string, change: SuggestionUpdate, done: boolean) => {
+  /** Take an item off the open list, then say so with a way back. */
+  const putAway = async (id: string, change: SuggestionUpdate, message: string) => {
     if (!(await proactiveInbox.update(id, change))) return;
-    toast(done ? "Marked as done" : "Dismissed", {
-      action: { label: "Undo", onClick: () => void reopenSuggestion(id) },
-    });
+    // It comes back closed, so opening it marks it read.
+    setExpandedOverrides(({ [`suggestion:${id}`]: _open, ...rest }) => rest);
+    const undo = () => void bringBack(id, "snoozedUntil" in change);
+    toast(message, { action: { label: "Undo", onClick: undo } });
   };
   const rowsById = new Map(allRows.map((row) => [row.id, row]));
   const renderEntry = (entry: InboxEntry) => {
@@ -715,9 +747,9 @@ export function InboxPage() {
       trackClick(`inbox.${entry.kind}.toggle_expanded`, "button");
       setExpandedOverrides((prev) => ({ ...prev, [entry.key]: !expanded }));
     };
-    if (entry.kind === "suggestion" && closedOnly) {
+    if (entry.kind === "suggestion" && away) {
       return (
-        <ClosedSuggestionCard
+        <AwaySuggestionCard
           key={entry.key}
           item={entry.item}
           at={entry.at}
@@ -725,7 +757,7 @@ export function InboxPage() {
           fromAdvisor={isAdvisorItem(entry.item)}
           expanded={expanded}
           onToggle={onToggle}
-          onReopen={() => void reopenSuggestion(entry.item.id)}
+          onBringBack={() => void bringBack(entry.item.id, entry.item.status === "snoozed")}
         />
       );
     }
@@ -798,6 +830,15 @@ export function InboxPage() {
             </p>
           )}
           <InboxActions>
+            {proactiveInbox.canSnooze && (
+              <LaterMenu
+                className={OUTLINE_ACTION}
+                disabled={replying}
+                onChoose={(until) =>
+                  void putAway(item.id, { snoozedUntil: until }, snoozedUntilText(until))
+                }
+              />
+            )}
             {/* Split button: Dismiss closes the item at once; the caret opens
                 the reason menu for a dismissal that says why. */}
             <ButtonGroup>
@@ -807,7 +848,7 @@ export function InboxPage() {
                 className={OUTLINE_ACTION}
                 componentId="inbox.suggestion.dismiss"
                 disabled={replying}
-                onClick={() => void dismissSuggestion(item.id, DISMISS_WITHOUT_REASON, false)}
+                onClick={() => void putAway(item.id, DISMISS_WITHOUT_REASON, "Dismissed")}
               >
                 Dismiss
               </Button>
@@ -830,10 +871,10 @@ export function InboxPage() {
                       key={reason.resolution}
                       onSelect={() => {
                         trackClick(`inbox.suggestion.dismiss.${reason.resolution}`, "button");
-                        void dismissSuggestion(
+                        void putAway(
                           item.id,
                           { resolution: reason.resolution },
-                          reason.resolution === "already_done",
+                          reason.resolution === "already_done" ? "Marked as done" : "Dismissed",
                         );
                       }}
                     >
@@ -1144,19 +1185,17 @@ export function InboxPage() {
           aria-label="Inbox filter"
           className="gap-1 mobile-app:max-w-full mobile-app:flex-wrap mobile-app:justify-start"
         >
-          {INBOX_TABS.filter(({ value }) => value !== "advisor" || advisorTab).map(
-            ({ value, label }) => (
-              <TabsTrigger
-                key={value}
-                value={value}
-                // The list is not rendered as tab panels, so no panel id exists to point at.
-                aria-controls={undefined}
-                className="h-7 mobile-touch-target mobile-app:h-auto flex-none mobile-app:whitespace-normal px-3 text-foreground/70"
-              >
-                {label}
-              </TabsTrigger>
-            ),
-          )}
+          {tabs.map(({ value, label }) => (
+            <TabsTrigger
+              key={value}
+              value={value}
+              // The list is not rendered as tab panels, so no panel id exists to point at.
+              aria-controls={undefined}
+              className="h-7 mobile-touch-target mobile-app:h-auto flex-none mobile-app:whitespace-normal px-3 text-foreground/70"
+            >
+              {label}
+            </TabsTrigger>
+          ))}
         </TabsList>
       </Tabs>
 
@@ -1243,7 +1282,7 @@ export function InboxPage() {
           <div className="flex flex-col items-center gap-2 py-16 text-center">
             <InboxIcon className="size-8 text-muted-foreground/50" />
             <p className="text-ui font-medium">
-              {(!advisorOnly && !closedOnly && hasNextPage) ||
+              {(!advisorOnly && !away && hasNextPage) ||
               (showUnread && automationInbox.hasNextPage) ||
               (showSuggestions && listedInbox.hasNextPage)
                 ? "Nothing waiting in the loaded items"
@@ -1267,7 +1306,7 @@ export function InboxPage() {
           </div>
         )}
       </div>
-      {!advisorOnly && !closedOnly && hasNextPage && (
+      {!advisorOnly && !away && hasNextPage && (
         <Button
           variant="outline"
           disabled={conversationsQuery.isFetching}
@@ -1303,7 +1342,7 @@ export function InboxPage() {
       {isFeatureEnabled(serverInfo, "quick_pick_palette") && (
         <InboxPaletteCommands
           filter={filter}
-          tabs={INBOX_TABS.filter(({ value }) => value !== "advisor" || advisorTab)}
+          tabs={tabs}
           entries={groups.flatMap((group) => group.entries)}
           taskDetailsEnabled={taskDetailsEnabled}
           resumeSending={(item) => resumeStatuses[interruptedRunKey(item)]?.state === "sending"}
@@ -1332,6 +1371,7 @@ function InboxCard({
   title,
   preview,
   at,
+  when,
   unread,
   expanded,
   onToggle,
@@ -1345,6 +1385,8 @@ function InboxCard({
   preview: ReactNode;
   /** Epoch seconds. */
   at: number;
+  /** Shown instead of how long ago `at` was. */
+  when?: string;
   unread: boolean;
   expanded: boolean;
   onToggle: () => void;
@@ -1390,7 +1432,7 @@ function InboxCard({
         )}
         <span className="min-w-8 shrink-0 text-right text-sm text-muted-foreground">
           {/* Server timestamps are epoch seconds; relativeTime takes ms. */}
-          {relativeTime(at * 1000)}
+          {when ?? relativeTime(at * 1000)}
         </span>
         {unread ? (
           <span
@@ -1505,15 +1547,15 @@ function SuggestionOrigin({ sessionId, row }: { sessionId: string; row?: Convers
   );
 }
 
-/** A suggestion the viewer or its session closed: how it ended, and a way back. */
-function ClosedSuggestionCard({
+/** A suggestion that was put off or closed: until when or how, and a way back. */
+function AwaySuggestionCard({
   item,
   at,
   sourceRow,
   fromAdvisor,
   expanded,
   onToggle,
-  onReopen,
+  onBringBack,
 }: {
   item: Suggestion;
   at: number;
@@ -1521,18 +1563,20 @@ function ClosedSuggestionCard({
   fromAdvisor: boolean;
   expanded: boolean;
   onToggle: () => void;
-  onReopen: () => void;
+  onBringBack: () => void;
 }) {
   const { label, reopenable } = suggestionOutcome(item);
+  const snoozed = item.status === "snoozed";
   return (
     <InboxCard
-      testId="inbox-closed-suggestion"
+      testId={snoozed ? "inbox-snoozed-suggestion" : "inbox-closed-suggestion"}
       dataKind={item.kind}
-      tile={<KindTile icon={CheckIcon} tone="gray" />}
+      tile={<KindTile icon={snoozed ? ClockIcon : CheckIcon} tone="gray" />}
       kindLabel={suggestionKindLabel(item.kind)}
       title={item.title}
       preview={label}
       at={at}
+      when={snoozed ? longRelativeTime(at * 1000) : undefined}
       unread={false}
       expanded={expanded}
       onToggle={onToggle}
@@ -1552,10 +1596,10 @@ function ClosedSuggestionCard({
             variant="outline"
             size="xs"
             className={OUTLINE_ACTION}
-            componentId="inbox.suggestion.reopen"
-            onClick={onReopen}
+            componentId={snoozed ? "inbox.suggestion.unsnooze" : "inbox.suggestion.reopen"}
+            onClick={onBringBack}
           >
-            Reopen
+            {snoozed ? "Move to Inbox" : "Reopen"}
           </Button>
         </InboxActions>
       )}

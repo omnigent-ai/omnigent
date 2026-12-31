@@ -326,6 +326,77 @@ def test_unread_count_is_bounded(store: SqlAlchemyInboxItemStore) -> None:
     assert store.count_unread("alice", limit=2) == 2
 
 
+def _listed(store: SqlAlchemyInboxItemStore, *statuses: str) -> list[str]:
+    items, _ = store.list_for_user("alice", statuses=frozenset(statuses) or None)
+    return [item.id for item in items]
+
+
+def test_a_snoozed_item_stays_out_of_the_way_until_its_time(
+    store: SqlAlchemyInboxItemStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_000
+    monkeypatch.setattr("omnigent.stores.inbox_item_store.sqlalchemy_store.now_epoch", lambda: now)
+    item = store.create(_new())
+    now = 1_001
+    other = store.create(_new("v1:other"))
+    store.update(item.id, "alice", status="read", now=now)
+
+    snoozed = store.snooze(item.id, "alice", until=2_000)
+
+    assert snoozed == replace(item, status="snoozed", created_at=2_000)
+    assert _listed(store, "unread", "read") == [other.id]
+    assert _listed(store, "snoozed") == [item.id]
+    assert _listed(store) == [item.id, other.id]
+    assert store.count_unread("alice", limit=9) == 1
+    # Neither a late read mark nor a bulk change reaches it.
+    assert store.update(item.id, "alice", status="read", now=now) == snoozed
+    assert store.mark_read_batch("alice", limit=9).ids == [other.id]
+    assert store.mark_read_batch("alice", limit=9, dismiss=True).ids == [other.id]
+
+    now = 2_000
+    assert _listed(store, "unread") == [item.id]
+    assert store.count_unread("alice", limit=9) == 1
+    assert _listed(store, "snoozed") == []
+
+
+def test_bringing_back_or_closing_a_snoozed_item_ends_the_snooze(
+    store: SqlAlchemyInboxItemStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_000
+    monkeypatch.setattr("omnigent.stores.inbox_item_store.sqlalchemy_store.now_epoch", lambda: now)
+    back, dismissed, withdrawn = (store.create(_new(f"v1:{n}")) for n in range(3))
+    for item in (back, dismissed, withdrawn):
+        store.snooze(item.id, "alice", until=9_000)
+    now = 1_500
+
+    # The user is looking at an item they bring back, so it is not new to them.
+    assert store.snooze(back.id, "alice", until=0) == replace(back, status="read", created_at=now)
+    store.update(dismissed.id, "alice", status="dismissed", resolution="not_now", now=now)
+    store.withdraw(withdrawn.id, "alice", source_session_id=_SESSION, now=now)
+
+    assert set(_listed(store, "dismissed")) == {dismissed.id, withdrawn.id}
+    closed = store.get(dismissed.id, "alice")
+    assert closed is not None and closed.created_at == now
+    # Only the owner can snooze an item, and only while it is open.
+    assert store.snooze(dismissed.id, "alice", until=9_000) == closed
+    assert store.snooze(back.id, "bob", until=9_000) is None
+
+
+def test_a_scheduled_item_starts_snoozed_and_can_be_withdrawn(
+    store: SqlAlchemyInboxItemStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_000
+    monkeypatch.setattr("omnigent.stores.inbox_item_store.sqlalchemy_store.now_epoch", lambda: now)
+    item = store.create(_new(show_at=2_000))
+    dropped = store.create(_new("v1:dropped", show_at=2_000))
+    assert (item.status, item.created_at) == ("snoozed", 2_000)
+    assert _listed(store, "unread") == []
+    store.withdraw(dropped.id, "alice", source_session_id=_SESSION, now=now)
+
+    now = 2_000
+    assert _listed(store, "unread") == [item.id]
+
+
 def _status(store: SqlAlchemyInboxItemStore, item_id: str, user_id: str = "alice") -> str:
     item = store.get(item_id, user_id)
     assert item is not None

@@ -2,10 +2,11 @@
 // calls, and pure helpers the Inbox page renders from. Kept free of React so
 // the mapping, cache updates, and link checks are unit-testable.
 import { authenticatedFetch } from "@/lib/identity";
+import { formatMessageTimestamp } from "@/lib/relativeTime";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 
 export type SuggestionKind = "followup" | "info" | "reminder";
-export type SuggestionStatus = "unread" | "read" | "done" | "dismissed";
+export type SuggestionStatus = "unread" | "read" | "snoozed" | "done" | "dismissed";
 type UserResolution =
   "none" | "action_taken" | "already_done" | "useful" | "not_relevant" | "incorrect" | "not_now";
 export type SuggestionResolution = UserResolution | "withdrawn" | "answered";
@@ -56,6 +57,7 @@ export interface Suggestion {
   resolutionAction?: number | null;
   feedbackText?: string | null;
   resolvedAt?: number | null;
+  /** When it was posted, or when a snooze brings it back. */
   createdAt: number;
 }
 
@@ -111,8 +113,11 @@ export const DISMISS_REASONS: readonly {
   { resolution: "not_now", label: "Not now" },
 ];
 
-/** How a closed item ended, and whether the viewer can put it back in the open list. */
+/** Why an item left the open list, and whether the viewer can put it back there. */
 export function suggestionOutcome(item: Suggestion): { label: string; reopenable: boolean } {
+  if (item.status === "snoozed") {
+    return { label: snoozedUntilText(item.createdAt), reopenable: true };
+  }
   const reason = DISMISS_REASONS.find(({ resolution }) => resolution === item.resolution);
   if (reason) {
     const label = reason.resolution === "not_now" ? "Dismissed" : reason.label;
@@ -129,6 +134,22 @@ export function suggestionOutcome(item: Suggestion): { label: string; reopenable
 
 /** What the plain Dismiss click records: the least committal dismissal. */
 export const DISMISS_WITHOUT_REASON: SuggestionUpdate = { resolution: "not_now" };
+
+export const snoozedUntilText = (until: number) => `Hidden until ${formatMessageTimestamp(until)}`;
+
+/** When the Later menu offers to bring an item back, in epoch seconds, soonest first. */
+export function snoozeChoices(now: Date = new Date()): { label: string; until: number }[] {
+  const inAnHour = new Date(now.getTime() + 60 * 60_000);
+  const morningIn = (days: number) =>
+    new Date(now.getFullYear(), now.getMonth(), now.getDate() + days, 9);
+  const daysToMonday = 8 - (now.getDay() || 7);
+  return [
+    { label: "In 1 hour", at: inAnHour },
+    { label: "Tomorrow", at: morningIn(1) },
+    // On a Sunday, tomorrow is Monday.
+    ...(daysToMonday > 1 ? [{ label: "Monday", at: morningIn(daysToMonday) }] : []),
+  ].map(({ label, at }) => ({ label, until: Math.floor(at.getTime() / 1000) }));
+}
 
 export function suggestionFromWire(wire: SuggestionWire): Suggestion {
   return {
@@ -191,9 +212,13 @@ export async function listSuggestions(
   };
 }
 
-/** A PATCH body: mark read or unread, or close the item with a resolution. */
+/**
+ * A PATCH body: mark read or unread, hide until a time (`null` brings the item
+ * back now), or close the item with a resolution.
+ */
 export type SuggestionUpdate =
   | { status: "read" | "unread" }
+  | { snoozedUntil: number | null }
   | { resolution: "action_taken"; resolutionAction: number }
   | { resolution: Exclude<UserResolution, "action_taken"> };
 
@@ -212,9 +237,11 @@ export async function updateSuggestion(
   const body =
     "status" in update
       ? { status: update.status }
-      : update.resolution === "action_taken"
-        ? { resolution: update.resolution, resolution_action: update.resolutionAction }
-        : { resolution: update.resolution };
+      : "snoozedUntil" in update
+        ? { snoozed_until: update.snoozedUntil ?? 0 }
+        : update.resolution === "action_taken"
+          ? { resolution: update.resolution, resolution_action: update.resolutionAction }
+          : { resolution: update.resolution };
   const res = await authenticatedFetch(`/v1/inbox/items/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
@@ -317,6 +344,7 @@ export function reconcileMarkAllRead(
 /** The status an update moves an item to, matching the server's rules. */
 export function statusAfterUpdate(update: SuggestionUpdate): SuggestionStatus {
   if ("status" in update) return update.status;
+  if ("snoozedUntil" in update) return update.snoozedUntil === null ? "read" : "snoozed";
   if (update.resolution === "none") return "read";
   return update.resolution === "action_taken" || update.resolution === "already_done"
     ? "done"

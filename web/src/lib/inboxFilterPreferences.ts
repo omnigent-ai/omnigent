@@ -6,11 +6,13 @@
 const STORAGE_KEY = "omnigent:inbox-filter";
 
 /** Which slice of the Inbox is shown. */
-export type InboxFilter = "all" | "awaiting" | "advisor" | "closed";
+export type InboxFilter = "all" | "awaiting" | "advisor" | "later" | "closed";
 
 export const DEFAULT_INBOX_FILTER: InboxFilter = "all";
 
-const INBOX_FILTERS = new Set<string>(["all", "awaiting", "advisor", "closed"]);
+const INBOX_FILTERS = new Set<string>(["all", "awaiting", "advisor", "later", "closed"]);
+/** Tabs of what has left the open list; a return visit starts from what is open. */
+const NOT_KEPT = new Set<string>(["later", "closed"]);
 
 /** Return whether a string is a known Inbox tab value. */
 export function isInboxFilter(value: string): value is InboxFilter {
@@ -25,7 +27,7 @@ export function readInboxFilter(): InboxFilter {
   if (typeof window === "undefined") return DEFAULT_INBOX_FILTER;
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    return raw !== null && raw !== "closed" && isInboxFilter(raw) ? raw : DEFAULT_INBOX_FILTER;
+    return raw !== null && !NOT_KEPT.has(raw) && isInboxFilter(raw) ? raw : DEFAULT_INBOX_FILTER;
   } catch {
     return DEFAULT_INBOX_FILTER;
   }
@@ -33,7 +35,7 @@ export function readInboxFilter(): InboxFilter {
 
 /** Persist the Inbox tab. Swallows quota/access errors. */
 export function writeInboxFilter(value: InboxFilter): void {
-  if (typeof window === "undefined" || value === "closed") return;
+  if (typeof window === "undefined" || NOT_KEPT.has(value)) return;
   try {
     window.localStorage.setItem(STORAGE_KEY, value);
   } catch {
