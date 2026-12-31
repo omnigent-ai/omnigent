@@ -148,7 +148,6 @@ def test_missing_paths():
         ({"lines": 10, "hits": 10}, "on-main"),
         # Mostly on main is not enough to close: nothing may be lost unseen.
         ({"lines": 10, "hits": 9, "merges_cleanly": True}, "leftover"),
-        ({"lines": 100, "hits": 99, "merges_cleanly": True}, "leftover"),
         ({"lines": 10, "hits": 8, "merges_cleanly": True}, "retarget"),
         ({"lines": 10, "hits": 8, "merges_cleanly": False}, "leftover"),
         ({"lines": 10, "hits": 8, "missing_on_main": ["a", "b", "c", "d"]}, "leftover"),

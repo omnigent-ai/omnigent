@@ -1145,7 +1145,7 @@ class RunnerMcpManager:
                 except Exception as exc:  # noqa: BLE001
                     record_connection_outcome(server.config.transport, "error")
                     async with self._lock:
-                        server.error = f"{type(exc).__name__}: {exc}"
+                        server.error = _describe_error(exc)
                         server.connection = None
                         server.tools = []
                     _logger.warning(
@@ -1219,3 +1219,11 @@ class RunnerMcpManager:
                 }
             )
         return {"specs": out_specs}
+
+
+def _describe_error(exc: BaseException) -> str:
+    """Name an error, listing the leaf errors of an ExceptionGroup instead of its opaque text."""
+    if isinstance(exc, BaseExceptionGroup):
+        leaves = "; ".join(_describe_error(child) for child in exc.exceptions)
+        return f"{type(exc).__name__}: {leaves}"
+    return f"{type(exc).__name__}: {exc}"

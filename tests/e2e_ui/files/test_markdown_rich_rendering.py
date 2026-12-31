@@ -184,9 +184,14 @@ def test_markdown_renders_rich_constructs_and_source_toggle(
     # Copy across a reflowed source newline without replacing it with a space.
     lines = _WRAPPED_PARAGRAPH.splitlines()
     last_word, first_word = lines[0].rsplit(" ", 1)[1], lines[1].split(" ", 1)[0]
+    # The closing View mode menu hands focus back to its button, away from the editor.
+    expect(file_viewer.get_by_role("button", name=re.compile(r"^View mode")).first).to_be_focused()
     editor.locator("h1").click()
+    # ProseMirror puts its own selection back 20 ms after focus. A timer set later
+    # fires later, so the selection made here is not undone.
     editor.locator("span.md-soft-break").first.evaluate(
-        """(span, [before, after]) => {
+        """async (span, [before, after]) => {
+            await new Promise(resolve => setTimeout(resolve, 20));
             window.getSelection().setBaseAndExtent(
                 span.previousSibling, span.previousSibling.textContent.length - before,
                 span.nextSibling, after,

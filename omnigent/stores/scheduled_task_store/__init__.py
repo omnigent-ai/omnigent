@@ -115,13 +115,23 @@ MAX_TRIGGER_CONFIG_CHARS = 12_000
 
 @dataclass(frozen=True)
 class AutomationFailure:
-    """Latest sessionless failure, without prompts or raw error details."""
+    """Latest failure without a session, or one its agent reported, without raw details."""
 
     task_id: str
     task_name: str
     run_id: str
     scheduled_at: int
     finished_at: int | None
+    error_code: str | None
+    # The run's own text, only for a failure its agent reported or that paused the automation.
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class LatestRunSummary:
+    """A task's latest run, as the task list shows it."""
+
+    status: str
     error_code: str | None
 
 
@@ -227,6 +237,7 @@ class ScheduledTaskStore(ABC):
         first_run_at: int | None = None,
         kind: str = "automation",
         schedule_anchor: int | None = None,
+        owner_team: str | None = None,
     ) -> ScheduledTask:
         """
         Insert a new scheduled task.
@@ -288,6 +299,8 @@ class ScheduledTaskStore(ABC):
             timestamp, which anchors its interval phase and ``COUNT``; ``None`` uses
             now. A copy passes its original's so it runs on the same occurrences.
             The first run is still the next occurrence after now.
+        :param owner_team: The team that owns the task, or ``None`` for a personal task.
+            ``user_id`` stays its creator. It is written only here; no update changes it.
         :returns: The newly created :class:`ScheduledTask`.
         :raises ScheduledTaskFirstRunMismatchError: If ``first_run_at`` is set and
             the first run differs; nothing is saved.
@@ -364,6 +377,8 @@ class ScheduledTaskStore(ABC):
         exclude_agent_ids: frozenset[str] = frozenset(),
     ) -> tuple[builtins.list[AutomationFailure], tuple[int, str] | None]:
         """Page owned tasks and return their latest failures without a session.
+
+        A failure the run's agent reported shows even with a session, with its reason.
 
         The cursor advances over examined tasks, including healthy/deleted tasks,
         so an empty page can still have a continuation. Legacy stores return empty.
@@ -872,35 +887,41 @@ class ScheduledTaskStore(ABC):
         ...
 
     @abstractmethod
-    def list_running_runs_for_tasks(
+    def list_stale_running_runs_for_tasks(
         self,
         scheduled_task_ids: builtins.list[str],
     ) -> builtins.list[ScheduledTaskRun]:
-        """
-        List ``running`` runs for the given tasks in the current workspace.
+        """Return a page of these tasks' running runs past the stale-run age.
 
-        Powers the lazy-on-read stale backstop on the scheduled-task LIST
-        endpoint: the route resolves the owner's tasks, then this returns their
-        still-``running`` runs so the route can force-fail the ones past the max
-        age. Workspace-scoped (filters on ``current_workspace_id()``) like every
-        other read; an empty id list returns an empty list.
-
-        :param scheduled_task_ids: Task ids (already owner-scoped by the caller).
-        :returns: ``running`` :class:`ScheduledTaskRun` instances for those
-            tasks, ordered ``scheduled_at DESC, id DESC``.
+        Read at most ``_RUNNING_RUN_PAGE_SIZE`` (100), workspace-scoped and ordered
+        ``scheduled_at DESC, id DESC`` within the page. Failing them removes them
+        from the next read, so later reads reach the rest. Empty ids return an empty list.
         """
         ...
 
-    @abstractmethod
     def list_latest_run_status_for_tasks(
         self,
         scheduled_task_ids: builtins.list[str],
     ) -> dict[str, str]:
+        """Return ``{task_id: status}`` for each task's latest run.
+
+        See :meth:`list_latest_runs_for_tasks`.
         """
-        Return each task's MOST RECENT run status, reading one run per task.
+        return {
+            task_id: run.status
+            for task_id, run in self.list_latest_runs_for_tasks(scheduled_task_ids).items()
+        }
+
+    @abstractmethod
+    def list_latest_runs_for_tasks(
+        self,
+        scheduled_task_ids: builtins.list[str],
+    ) -> dict[str, LatestRunSummary]:
+        """
+        Return each task's MOST RECENT run status and error code, reading one run per task.
 
         Powers the Tasks-list completion badge: the route resolves the owner's
-        tasks, then this returns ``{task_id: status}`` for the single latest run
+        tasks, then this returns ``{task_id: summary}`` for the single latest run
         per task, so a page of N tasks costs one query per 500 tasks instead of N
         per-row ``/runs`` fetches. A task with no runs is simply absent from the map (the
         caller renders "never run").
@@ -913,13 +934,13 @@ class ScheduledTaskStore(ABC):
         stale ``running`` runs BEFORE calling this so a dead orphan reports
         ``failed`` rather than a stuck ``running``. A retry that never started
         (``skipped``) is passed over, however many there are: the task reports its
-        newest run that is not one.
+        newest run that is not one. A retry skipped because its host was offline is
+        not passed over; it is the latest run.
 
         Workspace-scoped (filters on ``current_workspace_id()``) like every other
         read; an empty id list returns an empty map without a query.
 
         :param scheduled_task_ids: Task ids (already owner-scoped by the caller).
-        :returns: ``{scheduled_task_id: latest_run_status}`` for tasks that have
-            at least one run.
+        :returns: ``{scheduled_task_id: summary}`` for tasks that have at least one run.
         """
         ...
