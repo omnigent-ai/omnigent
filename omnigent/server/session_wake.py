@@ -40,6 +40,10 @@ wake_starts: WorkspaceScopedCache[str, asyncio.Task[SessionWakeOutcome]] = Works
 wake_start_failures: WorkspaceScopedCache[str, tuple[int, float]] = WorkspaceScopedCache(
     lambda: cachetools.LRUCache(maxsize=2048)
 )
+# A host can reconnect without delivering its held input, so success cannot reset this gap.
+_held_turn_wake_started_at: WorkspaceScopedCache[str, float] = WorkspaceScopedCache(
+    lambda: cachetools.LRUCache(maxsize=2048)
+)
 # The clock those backoffs run on.
 wake_clock = time.monotonic
 
@@ -53,6 +57,32 @@ def wake_due(session_id: str) -> bool:
     return failed is None or wake_clock() >= failed[1]
 
 
+def start_held_turn_wake(
+    conv: Conversation,
+    app_state: Any,
+    conversation_store: Any,
+    runner_router: Any,
+    *,
+    failure_message: str,
+) -> asyncio.Task[SessionWakeOutcome] | None:
+    """Space held-turn wake starts without changing ordinary wakes or failure backoff.
+
+    Only a scheduled task records a start; skipped attempts never extend the gap.
+    """
+    from omnigent.server.managed_hosts import UNATTENDED_RELAUNCH_BACKOFF_BASE_S
+
+    now = wake_clock()
+    previous = _held_turn_wake_started_at.get(conv.id)
+    if previous is not None and now - previous < UNATTENDED_RELAUNCH_BACKOFF_BASE_S:
+        return None
+    task = start_session_wake(
+        conv, app_state, conversation_store, runner_router, failure_message=failure_message
+    )
+    if task is not None:
+        _held_turn_wake_started_at[conv.id] = now
+    return task
+
+
 def start_session_wake(
     conv: Conversation,
     app_state: Any,
@@ -60,6 +90,7 @@ def start_session_wake(
     runner_router: Any,
     *,
     request: Any = None,
+    keyed_wake: bool | None = None,
     failure_message: str,
     runner_only: bool = False,
     expected_host_id: str | None = None,
@@ -74,6 +105,8 @@ def start_session_wake(
     is checked before starting and at runner bind. LAUNCHED also covers riding another
     flight's runner.
     The task reports its outcome; ``None`` means deduplication or backoff prevented scheduling.
+
+    :param keyed_wake: Route by the host's own id; ``None`` decides from labels and request.
     """
     if not wake_due(conv.id):
         return None
@@ -140,6 +173,7 @@ def start_session_wake(
                 conversation_store=conversation_store,
                 runner_router=runner_router,
                 request=request,
+                keyed_wake=keyed_wake,
                 unattended=True,
                 runner_only=runner_only,
                 expected_host_id=expected_host_id,

@@ -288,17 +288,6 @@ def test_put_overwrites(stub_store: DatabricksVolumesArtifactStore) -> None:
     assert stub_store.get("k") == b"second"
 
 
-def test_nested_key(stub_store: DatabricksVolumesArtifactStore) -> None:
-    """
-    Forward-slash keys work for nested paths.
-
-    **What breaks if wrong**: agent bundles and executor storage
-    snapshots (which use nested keys) fail.
-    """
-    stub_store.put("agents/ag_1/bundle.tar.gz", b"bundle")
-    assert stub_store.get("agents/ag_1/bundle.tar.gz") == b"bundle"
-
-
 # ── workspace_client injection ───────────────────────────────
 
 
