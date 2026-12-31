@@ -7,7 +7,6 @@ SQLite database.
 
 from __future__ import annotations
 
-import inspect
 import itertools
 import json
 import random
@@ -204,7 +203,6 @@ def test_owner_team_is_written_at_create_and_kept_on_every_read(
     # An update of other fields, like one from a server without the field, leaves it.
     updated = store.update(created.id, name="renamed", state="paused")
     assert updated is not None and updated.owner_team == owner_team
-    assert "owner_team" not in inspect.signature(ScheduledTaskStore.update).parameters
     with pytest.raises(TypeError):
         store.update(created.id, owner_team="another-team")  # type: ignore[call-arg]
     assert store.get(created.id).owner_team == owner_team

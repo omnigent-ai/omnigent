@@ -707,6 +707,9 @@ async def manager_agent(
         )
 
     def available_services() -> tuple[str, ...]:
+        if placement.owner_team is not None:
+            # A team's watcher uses no person's own services, so none is checked.
+            return ()
         allowed: list[str] = []
         unavailable = (ErrorCode.FORBIDDEN, ErrorCode.CONFLICT, ErrorCode.INVALID_INPUT)
         check = partial(selection.validate, request, spec=spec, user_id=caller.project.user_id)

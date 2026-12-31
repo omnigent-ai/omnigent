@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from omnigent.entities import Project
+    from omnigent.entities import Conversation, Project
     from omnigent.factory.runtime import FactoryRuntime
+
+
+#: Why this server runs no team work: a team task's run, or a prompt to its session.
+TEAM_EXECUTION_UNAVAILABLE = "Team execution is not available yet."
 
 
 @dataclass(frozen=True)
@@ -42,3 +47,55 @@ def is_team_host(team: FactoryTeam, host_id: str, host_user_id: str | None) -> b
         _canonical_host_id(host_id) == _canonical_host_id(team.host_id)
         and host_user_id == team.principal_id
     )
+
+
+def _is_family_root(conv: Conversation) -> bool:
+    return conv.root_conversation_id in (None, conv.id)
+
+
+def may_be_a_watchers(conv: Conversation) -> bool:
+    """Whether *conv*'s family may be a watcher's, as its own row shows: it's a sub-agent, or
+    it carries a watcher's origin label. Reads nothing."""
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
+
+    return not _is_family_root(conv) or bool(conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY))
+
+
+def family_root(
+    state: Any, conv: Conversation, known: Mapping[str, Conversation | None] | None = None
+) -> Conversation | None:
+    """The root of *conv*'s session family, or None if it's gone, from *known* rows this request
+    read with all their labels, or else read with only its origin and lineage labels. Blocking."""
+    from omnigent.server.agent_session_scope import SESSION_SCOPE_LABEL_KEYS
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
+
+    if _is_family_root(conv):
+        return conv
+    if known is not None and conv.root_conversation_id in known:
+        return known[conv.root_conversation_id]
+    return state.factory.conversation_store.get_conversation(
+        conv.root_conversation_id,
+        label_keys=(SCHEDULED_TASK_ORIGIN_LABEL_KEY, *SESSION_SCOPE_LABEL_KEYS),
+    )
+
+
+def watcher_records_a_team(
+    state: Any,
+    conv: Conversation,
+    known: Mapping[str, Conversation | None] | None = None,
+    *,
+    missing_task: bool = True,
+) -> bool:
+    """Whether the automation that started *conv*'s family records a team, however it's filed,
+    or its root is gone. A gone task answers *missing_task*; *known* is as above. Blocking."""
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
+
+    root = family_root(state, conv, known)
+    if root is None:
+        return True
+    task_id = root.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
+    if not task_id:
+        return False
+    tasks = getattr(state, "scheduled_task_store", None)
+    task = tasks.get(task_id) if tasks is not None else None
+    return missing_task if task is None else task.owner_team is not None

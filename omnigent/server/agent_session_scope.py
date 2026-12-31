@@ -93,6 +93,15 @@ def agent_scope_enabled(connection: HTTPConnection) -> bool:
     )
 
 
+def lineage_parent_id(conversation: Any) -> str | None:
+    """The session *conversation* was started from: its parent, or a side chat's source."""
+    return (
+        conversation.parent_conversation_id
+        or getattr(conversation, "side_chat_parent_id", None)
+        or (conversation.labels or {}).get(SIDE_CHAT_SOURCE_LABEL_KEY)
+    )
+
+
 class AgentSessionScope:
     """Decide session access, mutations and creation using one bounded policy."""
 
@@ -127,11 +136,7 @@ class AgentSessionScope:
     def _lineage(self, conversation: Any, cache: dict[str, Any]) -> list[Any] | None:
         """Return at most 32 ancestors, or None if the root cannot be reached."""
         chain = [conversation]
-        while parent_id := (
-            chain[-1].parent_conversation_id
-            or getattr(chain[-1], "side_chat_parent_id", None)
-            or (chain[-1].labels or {}).get(SIDE_CHAT_SOURCE_LABEL_KEY)
-        ):
+        while parent_id := lineage_parent_id(chain[-1]):
             if len(chain) >= _MAX_LINEAGE:
                 return None
             parent = self._get(parent_id, cache)

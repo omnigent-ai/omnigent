@@ -604,13 +604,14 @@ async def _authorize_host_for_workspace(
     host_id: str,
     host_store: Any | None,
     host_registry: Any,
+    host: Any | None = None,
 ) -> str | None:
     """
     Authorize host ownership and classify a wrong-replica landing.
 
     Ownership runs FIRST — before any agent-spec load or the
     ``host.stat`` round-trip the caller performs next. A non-owner must
-    be rejected (403/404 via the shared ``resolve_host_owner``) before
+    be rejected (403/404 via the shared ``require_host_owner``) before
     we touch the host or even read the agent bundle (cross-user host
     probe).
 
@@ -619,20 +620,18 @@ async def _authorize_host_for_workspace(
     :param host_store: Persistent host registrations; ``None`` skips
         the ownership check (minimal test wirings).
     :param host_registry: Live host tunnels on this replica.
+    :param host: The host's row, if the caller read it this request.
     :returns: The host's display name for error messages, or ``None``.
     :raises WrongReplicaError: When the host is live but its tunnel is on
         another replica.
     """
-    from omnigent.server.routes._host_launch import resolve_host_owner
+    from omnigent.server.routes._host_launch import require_host_owner
 
     if host_store is None:
         return None
-    host = await asyncio.to_thread(
-        resolve_host_owner,
-        user_id=user_id,
-        host_id=host_id,
-        host_store=host_store,
-    )
+    if host is None:
+        host = await asyncio.to_thread(host_store.get_host, host_id)
+    host = require_host_owner(host, user_id=user_id)
     # Wrong-replica classification, same as the /v1/hosts/* endpoints and
     # RunnerRouter: validate_workspace does a local host_registry miss
     # → "host is offline" (invalid_input), which the client can't recover
@@ -688,8 +687,10 @@ async def validate_existing_host_workspace(
     agent_cache: AgentCache | None,
     host_store: Any | None,
     host_registry: Any | None,
+    host: Any | None = None,
 ) -> str:
-    """Validate a connected-host workspace against the agent's os_env boundary."""
+    """Validate a connected-host workspace against the agent's os_env boundary. *host* is
+    the host's row, if the caller read it this request."""
     workspace = _require_absolute_host_workspace(workspace)
     if agent_cache is None:
         # Should never happen in production — the route factory always wires
@@ -710,6 +711,7 @@ async def validate_existing_host_workspace(
         host_id=host_id,
         host_store=host_store,
         host_registry=host_registry,
+        host=host,
     )
 
     # Read the agent's os_env.cwd — None when the spec has no os_env block

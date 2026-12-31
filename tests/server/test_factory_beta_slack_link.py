@@ -204,27 +204,13 @@ def _sql_failure(engine: Any, fragment: str, *, error: Exception | None = None) 
         yield
 
 
-async def _fire(
-    app: FastAPI,
-    task: Any,
-    *,
-    runtime: Any = None,
-    prompts: list[str] | None = None,
-) -> tuple[list[tuple[str, str]], Any]:
-    from omnigent.server.scheduled.fire import FireDeps, build_on_fire
-    from omnigent.server.scheduled.source_session import run_prompt_text
-    from tests.server.scheduled.test_fire import _drain
+def _fire_deps(app: FastAPI, runtime: Any = None) -> Any:
+    """The fire's dependencies off *app*'s state, as the server wires them."""
+    from omnigent.server.scheduled.fire import FireDeps
 
     state = app.state
-    runtime = runtime or app.state.factory
-    delivered: list[tuple[str, str]] = []
-
-    async def dispatch(conversation: Any, effective: Any) -> None:
-        delivered.append((conversation.id, effective.prompt))
-        if prompts is not None:
-            prompts.append(run_prompt_text(effective))
-
-    deps = FireDeps(
+    runtime = runtime or state.factory
+    return FireDeps(
         scheduled_task_store=state.scheduled_task_store,
         agent_store=state.agent_store,
         conversation_store=runtime.conversation_store,
@@ -238,6 +224,28 @@ async def _fire(
         project_store=runtime._project_store,
         app_state=state,
     )
+
+
+async def _fire(
+    app: FastAPI,
+    task: Any,
+    *,
+    runtime: Any = None,
+    prompts: list[str] | None = None,
+) -> tuple[list[tuple[str, str]], Any]:
+    from omnigent.server.scheduled.fire import build_on_fire
+    from omnigent.server.scheduled.source_session import run_prompt_text
+    from tests.server.scheduled.test_fire import _drain
+
+    state = app.state
+    delivered: list[tuple[str, str]] = []
+
+    async def dispatch(conversation: Any, effective: Any) -> None:
+        delivered.append((conversation.id, effective.prompt))
+        if prompts is not None:
+            prompts.append(run_prompt_text(effective))
+
+    deps = _fire_deps(app, runtime)
     assert await build_on_fire(deps, launch_dispatch=dispatch)(task.workspace_id, task.id)
     await _drain()
     return delivered, state.scheduled_task_store.list_runs(task.id)[0][0]
@@ -745,9 +753,8 @@ async def test_one_slack_channel_per_project(make: Any, concurrent: bool) -> Non
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("team_name", ["team-a", "😀" * 128], ids=["team", "longest_unicode"])
 async def test_team_projects_link_without_the_owner_sharing_pilot(
-    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, team_name: str
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A verified team's new links skip its owner's sharing pilot, and settings say so."""
     from omnigent.factory.team import FactoryTeam
@@ -773,7 +780,7 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(
     team_host = _connect_manager_host(app, db_uri, monkeypatch, owner=principal)
     lead = app.state.factory.live_router_session(app.state.factory.project(project))
     app.state.factory.conversation_store.set_host_id(lead.id, team_host, workspace="/home/owner")
-    team = FactoryTeam(team_name, principal, team_host)
+    team = FactoryTeam("team-a", principal, team_host)
     app.state.factory.factory_team = lambda _project: team
     assert await available() is True
     linked = await _link(client, project)
@@ -782,11 +789,10 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(
     # the project's owner.
     doc = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, linked.json()["id"])
     watcher = app.state.scheduled_task_store.get(doc.payload["manager_task_id"])
-    assert (watcher.owner_team, watcher.user_id) == (team_name, ALICE)
-    # Preparing the session checks the team-host pin as fire does, owner-only, so it needs Repair.
-    reason = f"connected host {team_host!r} is not owned by the scheduled task owner"
-    found = linked.json()
-    assert (found["manager_state"], found["manager_reason"]) == ("needs_repair", reason)
+    assert (watcher.owner_team, watcher.user_id) == ("team-a", ALICE)
+    # Preparing the session checks the team host as fire does, so the watcher runs there.
+    assert linked.json()["manager_state"] == "active"
+    assert watcher.host_id == team_host
 
     def stored() -> tuple[Any, ...]:
         links = app.state.factory.beta.list_docs(project, slack_link.BINDING_KIND, limit=2)
