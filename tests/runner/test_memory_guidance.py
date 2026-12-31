@@ -11,6 +11,8 @@ import pytest
 
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.memory_guidance import (
+    _INDEX_PAGE_SIZE,
+    _MAX_INDEX_CHARS,
     claude_memory_import_note,
     codex_memory_import_note,
     count_claude_memory_notes,
@@ -92,11 +94,16 @@ def _spec(memory: bool = True, *, search: bool = True) -> AgentSpec:
     )
 
 
-def _listed(text: str) -> list[dict[str, str]]:
-    """The index: the JSON list on the line after the not-instructions note."""
+def _index_json(text: str) -> str:
+    """The serialized index on the line after the not-instructions note."""
     lines = text.splitlines()
     note = next(i for i, line in enumerate(lines) if _NOT_INSTRUCTIONS in line)
-    return json.loads(lines[note + 1])
+    return lines[note + 1]
+
+
+def _listed(text: str) -> list[dict[str, str]]:
+    """The parsed index on the line after the not-instructions note."""
+    return json.loads(_index_json(text))
 
 
 def _paths(text: str) -> list[str]:
@@ -138,6 +145,25 @@ def test_guidance_lists_each_memory_and_names_every_tool() -> None:
     ]
     for tool in ("memory_search", "memory_get", "memory_list", "memory_write", "memory_delete"):
         assert tool in text
+
+
+def test_index_uses_compact_json_and_preserves_untrusted_string_content() -> None:
+    description = 'Keep the text ": " and ", " plus the quoted value "note" intact.'
+    expected = [
+        {
+            "path": "/projects/api/context",
+            "description": description,
+            "updated": "1970-01-01",
+        }
+    ]
+
+    text = format_memory_guidance(
+        [_entry("/projects/api/context", description)], truncated=False, search=True
+    )
+    serialized = _index_json(text)
+
+    assert json.loads(serialized) == expected
+    assert serialized == json.dumps(expected, ensure_ascii=False, separators=(",", ":"))
 
 
 def test_guidance_says_what_to_save_where_and_what_to_skip() -> None:
@@ -217,8 +243,8 @@ def test_index_is_bounded_and_says_when_it_is_cut() -> None:
     text = format_memory_guidance(entries, truncated=False, search=True)
 
     listed = _listed(text)
-    assert len(json.dumps(listed, ensure_ascii=False)) <= 8000
-    assert 0 < len(listed) < 100
+    assert len(_index_json(text)) <= _MAX_INDEX_CHARS
+    assert 0 < len(listed) < _INDEX_PAGE_SIZE
     assert [item["path"] for item in listed] == [e["path"] for e in entries[: len(listed)]]
     assert "More memories exist than are listed" in text
 
@@ -228,7 +254,8 @@ def test_index_lists_at_most_a_hundred_memories() -> None:
         [_entry(f"/{i}", None, None) for i in range(150)], truncated=False, search=True
     )
 
-    assert len(_listed(text)) == 100
+    assert len(_listed(text)) == _INDEX_PAGE_SIZE
+    assert len(_index_json(text)) <= _MAX_INDEX_CHARS
     assert "More memories exist than are listed" in text
 
 
