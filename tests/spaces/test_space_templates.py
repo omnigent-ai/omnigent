@@ -21,7 +21,7 @@ from omnigent.stores.space_store import (
     InvalidInput,
     NotFound,
 )
-from tests._helpers.file_access import posix_path
+from tests._helpers.file_access import posix_path, record_file_access
 from tests.spaces.conftest import (
     EDIT,
     ON_PRODUCTION_HANDLES,
@@ -928,7 +928,9 @@ def _name_another_owner(spaces: Fixture, app: dict) -> Callable[[], str]:
     return named
 
 
-def test_listing_templates_repairs_one_whose_settings_name_someone_else(spaces: Fixture) -> None:
+def test_listing_templates_repairs_one_whose_settings_name_someone_else(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from omnigent.stores.space_store.deadline import write_fence
 
     app = publish_template(spaces)
@@ -940,11 +942,30 @@ def test_listing_templates_repairs_one_whose_settings_name_someone_else(spaces: 
         assert spaces.service(1).templates()["items"] == []
     assert named() == person(3)
 
+    opened, _ = record_file_access(monkeypatch, spaces.layout.root, binary_reads_only=True)
+    read_at_commit: list[int] = []
+
+    def noting_settings_commits(real):  # type: ignore[no-untyped-def]
+        def commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if "/settings/current/" in posix_path(target):
+                read_at_commit.append(len(opened))
+            return real(source, target, *args, **kwargs)
+
+        return commit
+
+    monkeypatch.setattr(os, "replace", noting_settings_commits(os.replace))
+    monkeypatch.setattr(os, "link", noting_settings_commits(os.link))
     # Not left out of its owner's templates until they open the space: the listing repairs it.
     items = spaces.service(1).templates()["items"]
     assert [(item["template_id"], item["shared_via"]) for item in items] == [
         (app["template_id"], "owner")
     ]
+    # Before the repair is written, the listing reads the settings once to see it is due and
+    # once under the lock, three files each here; the other four are the store's own.
+    read = [
+        path for path in opened[: read_at_commit[0]] if "/settings/current/" in posix_path(path)
+    ]
+    assert len(read) == 10
     assert named() == person(1)
 
 

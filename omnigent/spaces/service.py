@@ -1266,7 +1266,7 @@ class SpaceService:
         # cache reads from the store, so the head read here is never a stale cached one.
         store = self._state(space)
         current = store.get("settings", "current")
-        value = {**self._settings(space), **changes}
+        value = {**self._settings_from(space, current), **changes}
         operation_id = "settings-" + _digest(
             [current.version if current else None, value, self.viewer.user_id]
         )
