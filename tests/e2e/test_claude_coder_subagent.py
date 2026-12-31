@@ -20,6 +20,7 @@ import time
 import uuid
 
 import httpx
+import pytest
 
 from tests._helpers.messages import all_message_text as _extract_all_text
 from tests._helpers.polling import poll_until
@@ -160,6 +161,9 @@ def test_claude_coder_spawns_reviewer(
     assert len(text) > 20, f"Expected substantial output, got: {text!r}"
 
 
+# Older servers don't stop the sub-agents, and older runners let their results wake the parent.
+@pytest.mark.min_server_version("0.28.0")
+@pytest.mark.min_runner_version("0.28.0")
 def test_interrupting_parent_stops_its_running_sub_agents(
     http_client: httpx.Client,
     live_runner_id: str,
