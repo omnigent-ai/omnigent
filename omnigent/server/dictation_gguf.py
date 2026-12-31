@@ -34,6 +34,7 @@ GGUF_BACKEND_ENV = "OMNIGENT_DICTATION_GGUF_BACKEND"
 
 _TRANSCRIBE_OK = 0
 _TRANSCRIBE_TIMESTAMPS_NONE = 0
+_TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE = 11
 _TRANSCRIBE_STYLE_DEFAULT = 0
 _TRANSCRIBE_STYLE_VERBATIM = 1
 _TRANSCRIBE_STYLE_CLEAN = 2
@@ -166,6 +167,8 @@ def _bind_library(library_path: Path) -> ctypes.CDLL:
     lib.transcribe_model_free.restype = None
     lib.transcribe_model_backend.argtypes = [ctypes.c_void_p]
     lib.transcribe_model_backend.restype = ctypes.c_char_p
+    lib.transcribe_model_supports.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.transcribe_model_supports.restype = ctypes.c_bool
 
     lib.transcribe_session_params_init.argtypes = [ctypes.POINTER(_SessionParams)]
     lib.transcribe_session_params_init.restype = None
@@ -275,6 +278,8 @@ class GgufDictationEngine:
             if transcript_mode is not None
             else os.environ.get("OMNIGENT_DICTATION_TRANSCRIPT_MODE", "verbatim")
         ).strip().lower() or "verbatim"
+        if not lib.transcribe_model_supports(model_handle, _TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE):
+            mode = "default"
         self._style = (
             _TRANSCRIBE_STYLE_CLEAN
             if mode == "clean"
@@ -318,7 +323,9 @@ class GgufDictationEngine:
             self._lib.transcribe_run_params_init(ctypes.byref(run_params))
             run_params.timestamps = _TRANSCRIBE_TIMESTAMPS_NONE
             run_params.transcript_style = self._style
-            lang_bytes = self._language.encode("utf-8")
+            lang_bytes = (
+                None if self._language.lower() == "auto" else self._language.encode("utf-8")
+            )
             run_params.language = lang_bytes
             float_ptr = audio.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
             _check_status(

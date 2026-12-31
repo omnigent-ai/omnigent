@@ -29,7 +29,29 @@ def test_gguf_availability(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
     assert dictation.engine_availability() == (True, None)
 
 
-def test_gguf_inference(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("mode", "supported", "expected"),
+    [
+        ("verbatim", False, 0),
+        ("clean", False, 0),
+        ("verbatim", True, 1),
+        ("clean", True, 2),
+        ("default", True, 0),
+    ],
+)
+@pytest.mark.parametrize(
+    ("language", "expected_language"),
+    [(None, None), ("auto", None), (" AUTO ", None), ("", None), ("en", b"en"), ("zh", b"zh")],
+)
+def test_gguf_inference(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: str,
+    supported: bool,
+    expected: int,
+    language: str | None,
+    expected_language: bytes | None,
+) -> None:
     """Exercise the registry and session lifecycle without loading native code."""
     model = tmp_path / "model.gguf"
     model.touch()
@@ -39,7 +61,13 @@ def test_gguf_inference(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
     monkeypatch.setattr(
         dictation_gguf, "find_transcribe_library", lambda: tmp_path / "libtranscribe.so"
     )
+    monkeypatch.setenv("OMNIGENT_DICTATION_TRANSCRIPT_MODE", mode)
+    if language is None:
+        monkeypatch.delenv("OMNIGENT_DICTATION_LANGUAGE", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_DICTATION_LANGUAGE", language)
     lib = Mock()
+    lib.transcribe_model_supports.return_value = supported
     lib.transcribe_model_load_file.return_value = 0
     lib.transcribe_model_backend.return_value = b"cpu"
     lib.transcribe_session_init.return_value = 0
@@ -51,6 +79,9 @@ def test_gguf_inference(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
     assert isinstance(engine, dictation_gguf.GgufDictationEngine)
     assert engine.transcribe_samples(np.zeros(1600)) == "hello"
     assert lib.transcribe_run.call_args.args[2] == 1600
+    assert lib.transcribe_model_supports.call_args.args[1] == 11
+    assert lib.transcribe_run.call_args.args[3]._obj.transcript_style == expected
+    assert lib.transcribe_run.call_args.args[3]._obj.language == expected_language
     engine.close()
     engine.close()
     lib.transcribe_session_free.assert_called_once()
