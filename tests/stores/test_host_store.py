@@ -3459,3 +3459,157 @@ async def test_deleted_automation_session_retains_reusable_sandbox(
     tasks.delete(task.id)
     retained_host = host_store.get_host(host_id, include_deleted=True)
     assert retained_host is not None and retained_host.deleted_at is not None
+
+
+@pytest.mark.parametrize("backend", ["configured", "d1"])
+def test_host_identity_taken_key_parity_and_statement_budget(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    """Both keys stay reserved until cleanup, including across UUID spelling changes."""
+    from contextlib import contextmanager, nullcontext
+
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.util.uuid import InvalidUuidError
+    from tests._helpers.statements import recorded_statements
+
+    @contextmanager
+    def d1_store():
+        import json
+        import sqlite3
+        from contextlib import closing
+
+        import httpx
+        import respx
+        from sqlalchemy import create_engine
+        from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+        from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+        def raw(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            sql, params = body["sql"], body.get("params") or []
+            assert len(params) <= 100, sql
+            if sql.split()[0].upper() in _TXN_KEYWORDS:
+                return httpx.Response(200, json=_d1_response([], []))
+            cursor = backing.execute(sql, params)
+            columns = [column[0] for column in cursor.description or ()]
+            return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+        monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+        uri = "cloudflare_d1://acct:token@db"
+        with (
+            closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+            respx.mock() as router,
+        ):
+            router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+            engine = create_engine(uri)
+            try:
+                assert isinstance(engine.dialect, CloudflareD1Dialect)
+                SqlHost.__table__.create(engine)
+                monkeypatch.setattr(
+                    "omnigent.stores.host_store.get_or_create_engine", lambda _: engine
+                )
+                yield HostStore(uri)
+            finally:
+                engine.dispose()
+
+    owner = "owner@example.com"
+    other = "other@example.com"
+    workspace = current_workspace_id()
+    with d1_store() if backend == "d1" else nullcontext(HostStore(db_uri)) as store:
+        with store._engine.begin() as connection:
+            for host_id, name, deleted_at in [
+                (_LIVE_HOST, "live", None),
+                (_TOMBSTONED_HOST, "retired", now_epoch()),
+            ]:
+                connection.execute(
+                    insert(SqlHost).values(
+                        workspace_id=workspace,
+                        host_id=host_id,
+                        user_id=owner,
+                        name=name,
+                        status=encode_host_status("offline" if deleted_at else "online"),
+                        created_at=now_epoch(),
+                        updated_at=now_epoch(),
+                        deleted_at=deleted_at,
+                    )
+                )
+
+        cases = [
+            (_LIVE_HOST.upper(), other, "new", True, 1),
+            (str(uuid.UUID(_TOMBSTONED_HOST)).upper(), None, "new", True, 1),
+            (str(uuid.UUID(_LIVE_HOST)), None, "live", True, 1),
+            (_LIVE_HOST, owner, "live", True, 1),
+            (_TOMBSTONED_HOST, owner, "retired", True, 1),
+            (_LIVE_HOST, owner, "retired", True, 1),
+            (_FRESH_HOST, owner, "live", True, 2),
+            (_FRESH_HOST, owner, "retired", True, 2),
+            (_FRESH_HOST, None, "live", False, 2),
+            (_FRESH_HOST, other, "retired", False, 2),
+            (_FRESH_HOST, owner, "new", False, 2),
+        ]
+        for scope in (workspace, workspace + 1):
+            with workspace_scope(scope), serving_features(set()) as active:
+                for host_id, user_id, name, taken, probes in cases:
+                    active.clear()
+                    with recorded_statements(engines=[store._engine]) as legacy:
+                        off = store.host_identity_taken(
+                            host_id=host_id, user_id=user_id, name=name
+                        )
+                    assert all("FORCE INDEX" not in sql.upper() for sql in legacy)
+                    reads = [sql for sql in legacy if not sql.startswith("PRAGMA")]
+                    assert len(reads) == 1 and reads[0].upper().count("EXISTS") == 2, legacy
+
+                    active.add(Feature.BOUNDED_STORE_READS)
+                    with recorded_statements(engines=[store._engine]) as bounded:
+                        on = store.host_identity_taken(host_id=host_id, user_id=user_id, name=name)
+                    expected = taken and scope == workspace
+                    assert off is on is expected, (scope, host_id, user_id, name)
+                    reads = [sql for sql in bounded if not sql.startswith("PRAGMA")]
+                    assert len(reads) == (probes if scope == workspace else 2), bounded
+                    assert all("LIMIT" in sql.upper() for sql in reads)
+
+        for invalid_id in ("not-a-uuid", "z" * 32):
+            for features in (set(), {Feature.BOUNDED_STORE_READS}):
+                with serving_features(features), pytest.raises(StatementError) as error:
+                    store.host_identity_taken(host_id=invalid_id, user_id=owner, name="live")
+                assert isinstance(error.value.orig, InvalidUuidError)
+
+
+def test_host_identity_taken_mysql_hints_and_sqlite_point_plans(host_store: HostStore) -> None:
+    """A miss exercises both index probes even on an empty, unanalyzed SQLite table."""
+    from tests.stores.test_conversation_store import _capture_sql_with_params
+    from tests.stores.test_mysql_index_hints import _mysql_reads
+
+    engine = host_store._engine
+    for enabled in (False, True):
+        with (
+            serving_features({Feature.BOUNDED_STORE_READS} if enabled else set()),
+            _mysql_reads(engine) as mysql,
+            _capture_sql_with_params(engine) as executed,
+        ):
+            taken = host_store.host_identity_taken(
+                host_id=_FRESH_HOST, user_id="owner@example.com", name="new"
+            )
+            assert taken is False
+        if enabled:
+            assert len(mysql) == 2
+            assert "FORCE INDEX (PRIMARY)" in mysql[0]
+            assert "FORCE INDEX (uq_hosts_workspace_user_id_name)" in mysql[1]
+        else:
+            assert len(mysql) == 1 and "FORCE INDEX" not in mysql[0].upper()
+
+        if engine.dialect.name == "sqlite":
+            with engine.connect() as connection:
+                plans = [
+                    row[3].upper()
+                    for sql, params in executed
+                    if not sql.startswith("PRAGMA")
+                    for row in connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)
+                ]
+            assert not any("TEMP B-TREE" in plan or "SCAN HOSTS" in plan for plan in plans), plans
+            searches = [plan for plan in plans if "SEARCH HOSTS" in plan]
+            assert len(searches) == 2, plans
+            assert "(WORKSPACE_ID=? AND HOST_ID=?)" in searches[0], plans
+            assert "(WORKSPACE_ID=? AND USER_ID=? AND NAME=?)" in searches[1], plans
