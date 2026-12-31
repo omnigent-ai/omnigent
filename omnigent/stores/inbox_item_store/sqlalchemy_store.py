@@ -32,10 +32,12 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
 from omnigent.entities import InboxItem
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.stores.inbox_item_store import (
     INBOX_ITEMS_PER_SESSION,
     DuplicateInboxItemError,
@@ -129,6 +131,11 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.inbox_item_store",
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.inbox_item_store",
+            reuse_shared_reads=False,
         )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
@@ -381,6 +388,53 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
 
     def count_unread(self, user_id: str, *, limit: int) -> int:
         """See base class."""
+        if bounded_store_reads_p2_enabled():
+            if limit <= 0:
+                return 0
+            workspace_id = current_workspace_id()
+            unread_code = encode_inbox_item_status("unread")
+            dialect_name = self._engine.dialect.name
+            page_cap = 500
+            multi_page = limit > page_cap
+            if multi_page:
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_page else self._session
+            counted = 0
+            cursor: tuple[int, str] | None = None
+            while counted < limit:
+                page_limit = min(page_cap, limit - counted)
+                stmt = (
+                    select(SqlInboxItem.created_at, SqlInboxItem.id)
+                    .with_hint(
+                        SqlInboxItem,
+                        "FORCE INDEX (ix_inbox_items_user_status_created)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlInboxItem.workspace_id == workspace_id,
+                        SqlInboxItem.user_id == user_id,
+                        SqlInboxItem.status == unread_code,
+                    )
+                    .order_by(SqlInboxItem.created_at.desc(), SqlInboxItem.id.desc())
+                    .limit(page_limit)
+                )
+                if cursor is not None:
+                    stmt = stmt.where(
+                        keyset_after(
+                            dialect_name,
+                            (SqlInboxItem.created_at, SqlInboxItem.id),
+                            cursor,
+                            descending=True,
+                        )
+                    )
+                with session_maker("count_unread_inbox_items") as session:
+                    page = list(session.execute(stmt).all())
+                counted += len(page)
+                if len(page) < page_limit:
+                    break
+                cursor = (page[-1][0], page[-1][1])
+            return counted
+
         bounded = (
             select(SqlInboxItem.id)
             .where(

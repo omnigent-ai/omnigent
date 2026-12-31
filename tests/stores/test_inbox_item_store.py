@@ -755,3 +755,221 @@ def test_mysql_sparse_agent_batch_reads_one_bounded_page(
     # One bounded read over the immutable owner/creation index: a sparse page
     # costs more batches, never a longer scan.
     _assert_one_bounded_read(plans)
+
+
+@pytest.mark.parametrize("unread", [0, 1, 499, 500, 501, 1050])
+def test_count_unread_page_boundaries_and_isolation(
+    store: SqlAlchemyInboxItemStore, unread: int
+) -> None:
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlInboxItem, current_workspace_id, workspace_scope
+    from omnigent.db.enum_codecs import encode_inbox_item_status
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    def check(user_id: str, limit: int, expected: int) -> None:
+        with serving_features(set()) as active:
+            legacy = store.count_unread(user_id, limit=limit)
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            bounded = store.count_unread(user_id, limit=limit)
+        assert bounded == legacy == expected, (current_workspace_id(), user_id, limit)
+
+    if unread == 0:
+        check("alice", 1050, 0)
+
+    ws = current_workspace_id()
+
+    def row(index: int, status: str = "unread", owner: str = "alice", workspace: int = ws):
+        return {
+            "workspace_id": workspace,
+            "user_id": owner,
+            "id": f"{index:032x}",
+            "source_session_id": f"{index // INBOX_ITEMS_PER_SESSION:032x}",
+            "agent_id": "a" * 32,
+            "dedupe_key": f"v1:{index}",
+            "content": {},
+            "status": encode_inbox_item_status(status),
+            "created_at": 1_700_000_000 + index % 3,
+        }
+
+    rows = [row(index * 2) for index in range(unread)]
+    rows.extend(
+        [
+            row(1, "read"),
+            row(3, "dismissed"),
+            row(5, owner="bob"),
+            row(0, workspace=ws + 1),
+            row(2, workspace=ws + 1),
+        ]
+    )
+    with store._engine.begin() as connection:
+        connection.execute(insert(SqlInboxItem), rows)
+
+    for limit in sorted({0, max(0, unread - 1), unread, unread + 1, 499, 500, 501, 1051}):
+        check("alice", limit, min(unread, limit))
+    check("bob", 1051, 1)
+    with workspace_scope(ws + 1):
+        check("alice", 1051, 2)
+        check("bob", 1051, 0)
+
+
+def test_count_unread_legacy_sql_budget(store: SqlAlchemyInboxItemStore) -> None:
+    from tests._helpers.import_host_harness import serving_features
+    from tests._helpers.statements import recorded_statements
+
+    store.create(_new())
+    with serving_features(set()), recorded_statements(engines=[store._engine]) as statements:
+        assert store.count_unread("alice", limit=1050) == 1
+
+    sql = [" ".join(stmt.upper().split()) for stmt in statements]
+    (query,) = [stmt for stmt in sql if not stmt.startswith("PRAGMA ")]
+    assert re.match(r"SELECT COUNT\(\*\).* FROM \(SELECT INBOX_ITEMS\.ID\b", query), query
+    assert " LIMIT " in query and "FORCE INDEX" not in query
+
+
+def test_count_unread_page_plans_and_single_connection_pool(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import event, insert
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.db.db_models import SqlInboxItem
+    from omnigent.db.enum_codecs import encode_inbox_item_status
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.inbox_item_store import sqlalchemy_store
+    from tests._helpers.import_host_harness import serving_features
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        monkeypatch.setattr(
+            sqlalchemy_store, "get_or_create_engine", lambda *args, **kwargs: engine
+        )
+        store = SqlAlchemyInboxItemStore(db_uri)
+        with engine.begin() as connection:
+            connection.execute(
+                insert(SqlInboxItem).values(
+                    user_id="alice",
+                    agent_id="a" * 32,
+                    source_session_id=_SESSION,
+                    content={},
+                    created_at=100,
+                    status=encode_inbox_item_status("unread"),
+                ),
+                [{"id": f"{index:032x}", "dedupe_key": f"v1:{index}"} for index in range(1051)],
+            )
+
+        events = []
+        reads = []
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().upper().startswith("SELECT"):
+                mysql_sql = str(context.compiled.statement.compile(dialect=mysql.dialect()))
+                reads.append((statement, parameters, mysql_sql))
+
+        event.listen(engine, "checkout", lambda *args: events.append("out"))
+        event.listen(engine, "checkin", lambda *args: events.append("in"))
+        with serving_features(set()) as active, shared_read_scope():
+            legacy = store.count_unread("alice", limit=1050)
+            assert events == ["out"]
+            (legacy_read,) = reads
+            assert "FORCE INDEX" not in legacy_read[2]
+            reads.clear()
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            assert store.count_unread("alice", limit=1050) == legacy == 1050
+            assert events == ["out", "in"] * 4
+            pages = reads.copy()
+            assert store.count_unread("alice", limit=1) == 1
+        assert events == ["out", "in"] * 5
+
+        index_name = "ix_inbox_items_user_status_created"
+        assert len(pages) == 3
+        for statement, parameters, mysql_sql in pages:
+            assert f"FORCE INDEX ({index_name})" in mysql_sql
+            if engine.dialect.name == "sqlite":
+                assert "FORCE INDEX" not in statement
+                with engine.connect() as connection:
+                    plan = connection.exec_driver_sql(
+                        "EXPLAIN QUERY PLAN " + statement, parameters
+                    )
+                    details = [row[3] for row in plan]
+                assert any(index_name in step for step in details), details
+                assert not any("TEMP B-TREE" in step.upper() for step in details), details
+    finally:
+        engine.dispose()
+
+
+def test_count_unread_d1_multipage_bind_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.db.enum_codecs import encode_inbox_item_status
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.inbox_item_store import sqlalchemy_store
+    from tests._helpers.import_host_harness import serving_features
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        backing.execute("CREATE TABLE inbox_items (workspace_id, user_id, status, created_at, id)")
+        backing.executemany(
+            "INSERT INTO inbox_items VALUES (?, 'alice', ?, 100, ?)",
+            [
+                (
+                    current_workspace_id(),
+                    encode_inbox_item_status("unread"),
+                    base64.b64encode(index.to_bytes(16)).decode("ascii"),
+                )
+                for index in range(607)
+            ],
+        )
+        page_sizes = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            sql = body["sql"]
+            params = body.get("params") or []
+            assert len(params) <= 100, sql
+            operation = sql.lstrip().split()[0].upper()
+            if operation in _TXN_KEYWORDS:
+                return httpx.Response(200, json=_d1_response([], []))
+            cursor = backing.execute(sql, params)
+            columns = [column[0] for column in cursor.description or ()]
+            rows = cursor.fetchall()
+            if operation == "SELECT" and "inbox_items" in sql:
+                page_sizes.append(len(rows))
+            return httpx.Response(200, json=_d1_response(columns, rows))
+
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle)
+        uri = "cloudflare_d1://acct:token@db"
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            monkeypatch.setattr(
+                sqlalchemy_store, "get_or_create_engine", lambda *args, **kwargs: engine
+            )
+            store = SqlAlchemyInboxItemStore(uri)
+            for limit, expected in [(600, 600), (700, 607)]:
+                page_sizes.clear()
+                with serving_features(set()) as active:
+                    legacy = store.count_unread("alice", limit=limit)
+                    assert page_sizes == [1]
+                    page_sizes.clear()
+                    active.add(Feature.BOUNDED_STORE_READS_P2)
+                    assert store.count_unread("alice", limit=limit) == legacy == expected
+                    assert page_sizes == [500, expected - 500]
+        finally:
+            engine.dispose()
