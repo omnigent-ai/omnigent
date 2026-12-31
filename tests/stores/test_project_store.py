@@ -8,29 +8,35 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy import event
 from sqlalchemy.dialects import mysql, sqlite
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, StatementError
 
 import omnigent.factory.ticket_store as ticket_store_module
 import omnigent.stores.project_store.sqlalchemy_store as project_store_module
+from omnigent.db import utils as db_utils
 from omnigent.db.db_models import (
     ConversationBase,
+    InvalidUuidError,
     OmnigentBase,
     SqlProject,
     SqlProjectShare,
     SqlProjectTicketCounter,
+    current_workspace_id,
+    workspace_scope,
 )
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import create_small_pool_engine, run_write_transaction
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
+from omnigent.server.feature_flags import Feature, FeatureFlags, serve_feature_flags
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import (
     SqlAlchemyProjectStore,
@@ -38,6 +44,7 @@ from omnigent.stores.project_store.sqlalchemy_store import (
     _ticket_number_schema_ready,
 )
 from tests._helpers.statements import is_write_statement, recorded_statements
+from tests.db.test_d1_fts_dialect import d1_engine as d1_engine
 
 
 # projects.id is a Uuid16 column (16 raw bytes) read back as bare 32-char hex.
@@ -789,6 +796,243 @@ def test_list_page_walks_the_owner_index_with_a_keyset_cursor(
                 connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
             )
         assert "ix_projects_user_id" in plan and "TEMP B-TREE" not in plan, plan
+
+
+def _set_page_flag(enabled: bool) -> None:
+    features = frozenset({Feature.BOUNDED_STORE_READS_P1}) if enabled else frozenset()
+    serve_feature_flags(lambda: FeatureFlags(enabled_features=features))
+
+
+@contextmanager
+def _legacy_page_reads(
+    store: SqlAlchemyProjectStore,
+) -> Generator[list[tuple[str, Any]], None, None]:
+    """Count the whole operation, including setup and any unexpected non-project queries."""
+    _set_page_flag(False)
+    with (
+        recorded_statements(engines=[store._engine]) as statements,
+        _project_reads(store) as reads,
+    ):
+        yield reads
+    setup = (
+        ["PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000"]
+        if store._engine.dialect.name == "sqlite"
+        else []
+    )
+    assert statements == setup + [sql for sql, _ in reads]
+    assert all("FORCE INDEX" not in sql for sql in statements)
+
+
+def _seed_page_projects(
+    store: SqlAlchemyProjectStore, count: int, *, user_id: str | None = "alice"
+) -> list[str]:
+    # Non-monotonic ids force a real tie-break within each second and a reset across seconds.
+    rows = [
+        {
+            "id": _uid(f"page-{index}"),
+            "name": f"Page {index}",
+            "user_id": user_id,
+            "created_at": 1_700_000_000 + index // 600,
+            "updated_at": 1_700_001_000 + index,
+            "config": '{"workspace": "example"}',
+        }
+        for index in range(count)
+    ]
+    if rows:
+        with store._engine.begin() as connection:
+            connection.execute(sa.insert(SqlProject), rows)
+    return [row["id"] for row in sorted(rows, key=lambda row: (row["created_at"], row["id"]))]
+
+
+@pytest.mark.parametrize(
+    ("count", "limit", "expected_limits"),
+    [
+        (0, 1050, [500]),
+        (2, 1, [2]),
+        (21, 20, [21]),
+        (500, 499, [500]),
+        (500, 500, [500, 1]),
+        (501, 500, [500, 1]),
+        (502, 501, [500, 2]),
+        (999, 1050, [500, 500]),
+        (1050, 1050, [500, 500, 51]),
+        (1051, 1050, [500, 500, 51]),
+    ],
+)
+def test_list_page_bounded_lookahead(
+    store: SqlAlchemyProjectStore, count: int, limit: int, expected_limits: list[int]
+) -> None:
+    ids = _seed_page_projects(store, count)
+    store.create(_uid("other-owner"), "Other", "bob")
+    with workspace_scope(current_workspace_id() + 1):
+        _seed_page_projects(store, 2)
+
+    with _legacy_page_reads(store) as legacy:
+        expected = store.list_page(user_id="alice", limit=limit)
+    assert len(legacy) == 1 and "LIMIT" in legacy[0][0]
+    assert [p.id for p in expected[0]] == ids[:limit]
+    assert expected[1] is (count > limit)
+
+    _set_page_flag(True)
+    with _project_reads(store) as bounded:
+        assert store.list_page(user_id="alice", limit=limit) == expected
+    assert len(bounded) == len(expected_limits)
+    assert all("LIMIT" in sql for sql, _ in bounded)
+    if store._engine.dialect.name == "sqlite":
+        assert tuple(legacy[0][1])[-2:] == (limit + 1, 0)
+        assert [tuple(params)[-2:] for _, params in bounded] == [
+            (size, 0) for size in expected_limits
+        ]
+
+
+@pytest.mark.parametrize("user_id", ["alice", None])
+def test_list_page_tied_cursors_and_alternate_uuid(
+    store: SqlAlchemyProjectStore, user_id: str | None
+) -> None:
+    ids = _seed_page_projects(store, 600, user_id=user_id)
+    store.create(_uid("other-owner"), "Other", "bob")
+    after = None
+    for start in range(0, 600, 20):
+        _set_page_flag(False)
+        expected = store.list_page(user_id=user_id, limit=20, after_id=after)
+        _set_page_flag(True)
+        page, more = store.list_page(user_id=user_id, limit=20, after_id=after)
+        assert (page, more) == expected
+        assert [p.id for p in page] == ids[start : start + 20]
+        assert more is (start + 20 < 600)
+        after = str(uuid.UUID(page[-1].id)).upper()
+    for enabled in (False, True):
+        _set_page_flag(enabled)
+        assert store.list_page(user_id=user_id, limit=20, after_id=after) == ([], False)
+
+
+def test_list_page_rejects_invalid_cursors_and_limits(store: SqlAlchemyProjectStore) -> None:
+    other = store.create(_uid("other-owner"), "Other", "bob")
+    with workspace_scope(current_workspace_id() + 1):
+        foreign = store.create(_uid("other-workspace"), "Foreign", "alice")
+    for enabled in (False, True):
+        _set_page_flag(enabled)
+        for after in (_uid("missing"), other.id, foreign.id):
+            with pytest.raises(
+                ValueError, match=r"^after must be the id of one of your projects$"
+            ):
+                store.list_page(user_id="alice", limit=20, after_id=after)
+        with pytest.raises(StatementError) as malformed:
+            store.list_page(user_id="alice", limit=20, after_id="not-a-uuid")
+        assert isinstance(malformed.value.orig, InvalidUuidError)
+        with recorded_statements(engines=[store._engine]) as statements:
+            for limit in (0, -1):
+                with pytest.raises(ValueError, match=r"^limit must be positive$"):
+                    store.list_page(user_id="alice", limit=limit)
+        assert statements == []
+
+
+def test_list_page_cursor_sql_and_index_plans(store: SqlAlchemyProjectStore) -> None:
+    ids = _seed_page_projects(store, 602)
+    mysql_sql: list[str] = []
+
+    def compile_mysql(_conn: Any, clause: Any, *_args: Any) -> None:
+        if isinstance(clause, sa.sql.Select):
+            mysql_sql.append(str(clause.compile(dialect=mysql.dialect())))
+
+    event.listen(store._engine, "before_execute", compile_mysql)
+    try:
+        with _legacy_page_reads(store) as legacy:
+            expected = store.list_page(user_id="alice", after_id=ids[0], limit=600)
+        (cursor, _), (page, _) = legacy
+        assert "LIMIT" not in cursor and "LIMIT" in page
+        assert len(mysql_sql) == 2
+        assert all("FORCE INDEX" not in sql for sql in mysql_sql)
+
+        mysql_sql.clear()
+        _set_page_flag(True)
+        with _project_reads(store) as reads:
+            assert store.list_page(user_id="alice", after_id=ids[0], limit=600) == expected
+    finally:
+        event.remove(store._engine, "before_execute", compile_mysql)
+
+    lookup, first, second = mysql_sql
+    assert "FROM projects FORCE INDEX (PRIMARY)" in lookup
+    assert all("FROM projects FORCE INDEX (ix_projects_user_id)" in sql for sql in (first, second))
+    assert len(reads) == 3
+    if store._engine.dialect.name == "mysql":
+        assert "FORCE INDEX (PRIMARY)" in reads[0][0]
+        assert all("FORCE INDEX (ix_projects_user_id)" in sql for sql, _ in reads[1:])
+    if store._engine.dialect.name == "sqlite":
+        with store._engine.connect() as connection:
+            for sql, params in reads[1:]:
+                plan = str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all())
+                assert "SEARCH projects USING INDEX ix_projects_user_id" in plan, plan
+                assert "TEMP B-TREE" not in plan, plan
+
+
+def _store_with_engine(uri: str, engine: sa.Engine) -> SqlAlchemyProjectStore:
+    previous = db_utils._engine_cache.get(uri)
+    db_utils._engine_cache[uri] = engine
+    try:
+        return SqlAlchemyProjectStore(uri)
+    finally:
+        if previous is None:
+            db_utils._engine_cache.pop(uri)
+        else:
+            db_utils._engine_cache[uri] = previous
+
+
+def test_list_page_releases_warmed_single_connection(db_uri: str) -> None:
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        store = _store_with_engine(db_uri, engine)
+        ids = _seed_page_projects(store, 602)
+        _set_page_flag(False)
+        with db_utils.shared_read_scope():
+            assert store.get(ids[0], user_id="alice") is not None
+            expected = store.list_page(user_id="alice", limit=600, after_id=ids[0])
+        assert [p.id for p in expected[0]] == ids[1:601] and expected[1]
+
+        events: list[str] = []
+
+        def checkout(*_args: Any) -> None:
+            events.append("out")
+
+        def checkin(*_args: Any) -> None:
+            events.append("in")
+
+        event.listen(engine, "checkout", checkout)
+        event.listen(engine, "checkin", checkin)
+        _set_page_flag(True)
+        with db_utils.shared_read_scope():
+            assert store.get(ids[0], user_id="alice") is not None
+            assert events == ["out"]
+            assert store.list_page(user_id="alice", limit=600, after_id=ids[0]) == expected
+            # The ambient checkout, cursor lookup and two pages must each return the slot.
+            assert events == ["out", "in"] * 4
+            assert store.get(ids[-1], user_id="alice") is not None
+        assert events == ["out", "in"] * 5
+    finally:
+        engine.dispose()
+
+
+def test_list_page_d1_bind_budget(d1_engine: sa.Engine) -> None:
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    # The shared fixture serves the real dialect's /raw requests via respx and in-memory sqlite3.
+    assert isinstance(d1_engine.dialect, CloudflareD1Dialect)
+    table = SqlProject.__table__
+    assert isinstance(table, sa.Table)
+    table.create(d1_engine)
+    store = _store_with_engine(str(d1_engine.url), d1_engine)
+    _seed_page_projects(store, 602)
+    # D1 orders its base64-encoded UUIDs differently from SQLite's binary UUIDs.
+    ordered = store.list(user_id="alice")
+    with _legacy_page_reads(store) as legacy:
+        expected = store.list_page(user_id="alice", limit=600, after_id=ordered[0].id)
+    assert expected == (ordered[1:601], True)
+    _set_page_flag(True)
+    with recorded_statements(engines=[d1_engine]) as statements, _project_reads(store) as bounded:
+        assert store.list_page(user_id="alice", limit=600, after_id=ordered[0].id) == expected
+    assert statements == [sql for sql, _ in bounded]
+    assert len(legacy) == 2 and len(bounded) == 3
+    assert all(0 < len(params) <= 100 for _, params in [*legacy, *bounded])
 
 
 def test_owner_page_cursor_is_scalar_ranges_on_mysql() -> None:
