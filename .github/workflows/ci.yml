@@ -135,19 +135,59 @@ jobs:
         with:
           harness: pi
 
+      - name: Prepare test system dependency cache
+        id: system-dependencies
+        env:
+          EXTRA_PACKAGES: ${{ matrix.group == 'inner-rest' && 'dbus-daemon gnome-keyring' || '' }}
+        run: |
+          packages="ripgrep bubblewrap tmux"
+          {
+            echo "packages=$packages"
+            echo "extra-packages=$EXTRA_PACKAGES"
+            echo "image=$ImageOS-$ImageVersion"
+            echo "package-hash=$(printf '%s\n' "$packages" "$EXTRA_PACKAGES" | sha256sum | cut -d ' ' -f 1)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Cache test system dependencies
+        id: apt-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/apt-cache
+          key: apt-v1-${{ runner.os }}-${{ steps.system-dependencies.outputs.image }}-${{ matrix.group == 'inner-rest' && 'inner-rest' || 'base' }}-${{ steps.system-dependencies.outputs.package-hash }}
+
       - name: Install test system dependencies
         timeout-minutes: 5
         # ripgrep: the Grep tool prefers it. bubblewrap: the linux_bwrap sandbox
         # needs it. tmux: the integration-mock shard spawns harness terminals.
         # apparmor sysctl: Ubuntu 24.04 blocks unprivileged user namespaces
         # that bwrap needs; scope is the ephemeral runner.
+        env:
+          PACKAGES: ${{ steps.system-dependencies.outputs.packages }}
+          EXTRA_PACKAGES: ${{ steps.system-dependencies.outputs.extra-packages }}
+          CACHE_HIT: ${{ steps.apt-cache.outputs.cache-hit }}
         run: |
-          apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          sudo apt-get "${apt_options[@]}" update
-          sudo apt-get "${apt_options[@]}" install -y ripgrep bubblewrap tmux
-          if [ "${{ matrix.group }}" = "inner-rest" ]; then
-            sudo apt-get "${apt_options[@]}" install -y --no-install-recommends dbus-daemon gnome-keyring
+          apt_cache="$HOME/apt-cache"
+          mkdir -p "$apt_cache/archives/partial" "$apt_cache/lists/partial"
+          apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
+            -o "Dir::Cache::Archives=$apt_cache/archives" -o "Dir::State::Lists=$apt_cache/lists"
+            -o APT::Keep-Downloaded-Packages=true)
+          read -r -a packages <<< "$PACKAGES"
+          read -r -a extra_packages <<< "$EXTRA_PACKAGES"
+          install_packages() {
+            sudo apt-get "${apt_options[@]}" install -y "$@" "${packages[@]}" || return
+            if [ "${#extra_packages[@]}" -gt 0 ]; then
+              sudo apt-get "${apt_options[@]}" install -y --no-install-recommends "$@" "${extra_packages[@]}" || return
+            fi
+          }
+          # A cache hit stays offline; incomplete caches retry with fresh lists.
+          if [ "$CACHE_HIT" != "true" ] || ! install_packages --no-download; then
+            # Seed from the image's lists so update fetches only what changed.
+            sudo cp -a /var/lib/apt/lists/. "$apt_cache/lists/"
+            sudo apt-get "${apt_options[@]}" update
+            install_packages
           fi
+          sudo rm -rf "$apt_cache"/{archives,lists}/{lock,partial}
+          sudo chown -R "$(id -u):$(id -g)" "$apt_cache"
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Cache virtualenv
