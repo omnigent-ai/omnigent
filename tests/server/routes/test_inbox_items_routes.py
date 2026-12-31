@@ -45,6 +45,7 @@ from omnigent.stores.inbox_item_store import InboxItemTooLargeError
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
+from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
 
@@ -187,6 +188,25 @@ async def _posted(
     resp = await client.post("/v1/inbox/items", json=item, headers=_from(source))
     assert resp.status_code == 200, resp.text
     return source, f"/v1/sessions/{source}/inbox-items/{resp.json()['item']['id']}/answer"
+
+
+def _connect_host(client: Any, stores: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Connect the posting sessions' host to *client*'s server; return its saved-input queue.
+
+    What the host is sent lands in the queue's ``sent``.
+    """
+    inputs = client._transport.app.state.session_inputs
+    inputs.sent = []
+
+    async def dispatch(context: Any, session_id: str, event: Any) -> dict[str, bool]:
+        assert await context.claim(stores.conversations, session_id)
+        inputs.sent.append(event.data["content"][0]["text"])
+        return {"queued": True}
+
+    host = SimpleNamespace(host_id="e" * 32, registered_with_managed_token=False)
+    monkeypatch.setattr(inputs, "dispatch", dispatch)
+    monkeypatch.setattr(inputs.hosts, "get", lambda _host_id: host)
+    return inputs
 
 
 def _saved(stores: SimpleNamespace, session_id: str) -> list[str]:
@@ -1327,7 +1347,10 @@ async def test_a_decision_needs_well_formed_questions(
 
 
 async def test_without_the_feature_nothing_new_is_asked_or_replied_to(
-    client: httpx.AsyncClient, asking: httpx.AsyncClient, stores: SimpleNamespace
+    client: httpx.AsyncClient,
+    asking: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     refused = await client.post(
         "/v1/inbox/items", json=_decision(), headers=_from(_session(stores))
@@ -1335,10 +1358,36 @@ async def test_without_the_feature_nothing_new_is_asked_or_replied_to(
     assert refused.status_code == 400
     _, reply_url = await _posted(client, stores, _body())
     assert (await client.post(reply_url, json={"note": "Later"})).status_code == 404
-    # One asked before the feature was turned off can still be answered.
+    # One asked before the feature was turned off can still be answered, but only while its
+    # host is here: nothing would deliver the answer later.
     source, answer_url = await _posted(asking, stores, _decision())
-    assert (await client.post(answer_url, json={"note": "Your call"})).status_code == 200
-    assert len(_saved(stores, source)) == 1
+    assert (await client.post(answer_url, json={"note": "Your call"})).status_code == 503
+    assert _saved(stores, source) == []
+    inputs = _connect_host(client, stores, monkeypatch)
+    answered = await client.post(answer_url, json={"note": "Your call"})
+    assert (answered.status_code, answered.json()["delivery"]) == (200, "sent")
+    await inputs.shutdown()
+
+
+async def test_an_answer_saved_while_its_host_comes_back_is_sent_at_once(
+    asking: httpx.AsyncClient, stores: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, url = await _posted(asking, stores, _decision())
+    inputs = asking._transport.app.state.session_inputs  # type: ignore[attr-defined]
+    save = inputs.enqueue
+
+    async def enqueue(*args: Any, **kwargs: Any) -> Any:
+        saved = await save(*args, **kwargs)
+        # The connection's own look for saved answers ran before this one was there.
+        _connect_host(asking, stores, monkeypatch)
+        return saved
+
+    monkeypatch.setattr(inputs, "enqueue", enqueue)
+    try:
+        assert (await asking.post(url, json={"note": "Yes"})).json()["delivery"] == "sent"
+        await poll_until_async(lambda: len(inputs.sent) == 1, timeout_s=10)
+    finally:
+        await inputs.shutdown()
 
 
 async def test_an_answer_becomes_the_sessions_next_message_and_closes_the_item(

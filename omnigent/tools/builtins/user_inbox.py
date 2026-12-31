@@ -205,7 +205,9 @@ class SysUserInboxAskTool(Tool):
             "each option leads to and which you recommend. Ask everything about one subject in "
             "one call. Then finish what doesn't depend on the answer and end your turn; don't "
             "poll. Withdraw the item with sys_user_inbox_withdraw once you no longer need it. "
-            "duplicate: true means you already asked this; the reply says how it stands."
+            "duplicate: true means you already asked exactly this; the reply says how it stands "
+            "and when it was closed. If an old answer may no longer hold, ask again and say in "
+            "context_md what has changed."
         )
 
     def get_schema(self) -> dict[str, Any]:
