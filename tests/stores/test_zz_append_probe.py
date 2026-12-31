@@ -1,0 +1,102 @@
+"""Temporary probe: which statement CockroachDB aborts when one session gets concurrent appends."""
+
+import collections
+import re
+import threading
+import time
+
+import pytest
+import sqlalchemy as sa
+
+from tests.stores.test_activity_error import _error, _text, _user
+
+VARIANTS = ["base", "nopipe", "nopipelock", "updatelock", "base", "updatelock"]
+
+
+def test_probe(conversation_store, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = conversation_store
+    engine = store._conv_engine
+    seen: collections.Counter = collections.Counter()
+    exhausted: list[str] = []
+
+    @sa.event.listens_for(engine, "handle_error")
+    def on_error(ctx) -> None:
+        stmt = re.sub(r"\s+", " ", ctx.statement or "<commit/none>")
+        reason = re.search(r"\((ABORT_REASON\w+|RETRY\w+)|deadlock", str(ctx.original_exception))
+        seen[(stmt[:60] + " ... " + stmt[-50:], reason and reason.group(0))] += 1
+
+    def admin(sql: str):
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            result = connection.exec_driver_sql(sql)
+            return result.fetchall() if result.returns_rows else None
+
+    def deadlocks():
+        rows = admin(
+            "SELECT name, value FROM crdb_internal.node_metrics WHERE name LIKE '%deadlock%'"
+        )
+        return dict(rows)
+
+    print(
+        "\nSETTINGS",
+        admin(
+            "SELECT variable, value FROM [SHOW ALL CLUSTER SETTINGS]"
+            " WHERE variable LIKE '%pipelin%'"
+            " OR variable LIKE '%lock_table%' OR variable LIKE '%deadlock%'"
+        ),
+    )
+    for number, variant in enumerate(VARIANTS):
+        for key, value in {
+            "kv.transaction.write_pipelining.enabled": variant != "nopipe",
+            "kv.transaction.write_pipelining.locking_reads.enabled": variant != "nopipelock",
+        }.items():
+            try:
+                admin(f"SET CLUSTER SETTING {key} = {str(value).lower()}")
+            except Exception as exc:
+                print("SETTING FAILED", key, str(exc)[:200])
+        store._supports_for_update = variant != "updatelock"
+        time.sleep(1)
+        seen.clear()
+        exhausted.clear()
+        before = deadlocks()
+        started = time.monotonic()
+        took: list[float] = []
+        for _ in range(12):
+            conv = store.create_conversation()
+            store.append(conv.id, [_user("hi")])
+
+            def worker(n: int, conv_id: str = conv.id, took: list[float] = took) -> None:
+                for i in range(10):
+                    item = _error(response_id=f"w{n}_{i}") if (n + i) % 2 else _text("ok")
+                    begin = time.monotonic()
+                    try:
+                        store.append(conv_id, [item])
+                    except Exception as exc:
+                        exhausted.append(str(exc)[:300])
+                    took.append(time.monotonic() - begin)
+
+            threads = [threading.Thread(target=worker, args=(n,)) for n in range(6)]
+            [t.start() for t in threads]
+            [t.join() for t in threads]
+        after = deadlocks()
+        took.sort()
+        print(
+            f"\n=== {number} {variant}: {time.monotonic() - started:.1f}s"
+            f", 720 appends, lost {len(exhausted)},"
+            f" errors {sum(seen.values())}, p50 {took[360]:.3f} max {took[-1]:.3f}"
+        )
+        print(
+            "   deadlock metrics",
+            {k: after[k] - before.get(k, 0) for k in after if after[k] != before.get(k, 0)},
+        )
+        for key, count in seen.most_common(8):
+            print("  ", count, key)
+        for line in exhausted[:2]:
+            print("   LOST", line)
+        if number == 0:
+            for row in admin(
+                "SELECT contending_pretty_key, index_name, contention_type, count(*),"
+                " max(contention_duration)"
+                " FROM crdb_internal.transaction_contention_events"
+                " GROUP BY 1, 2, 3 ORDER BY 4 DESC LIMIT 12"
+            ):
+                print("   CONTENTION", row)
