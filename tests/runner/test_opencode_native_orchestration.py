@@ -103,6 +103,8 @@ def _seed_source(workspace: str, bridge_session: str = "ses_src") -> None:
     with sqlite3.connect(opencode_db_path_for_bridge_dir(source_dir)) as conn:
         conn.execute("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_suspended INTEGER)")
         conn.execute("INSERT INTO session_v2 VALUES ('ses_src', NULL)")
+        # The source's server still claims the session its TUI is on.
+        conn.execute("INSERT OR IGNORE INTO session_v2 VALUES (?, 1)", (bridge_session,))
     conn.close()
     write_bridge_state(
         source_dir,
@@ -118,6 +120,8 @@ def _seed_source(workspace: str, bridge_session: str = "ses_src") -> None:
 @pytest.mark.parametrize("bridge_session", ["ses_src", "ses_switched_in_tui"])
 def test_prepare_native_fork_copies_source_db(bridge_root: Path, bridge_session: str) -> None:
     """The clone forks the session the source's TUI is on, not its first one."""
+    import sqlite3
+
     _seed_source("/repo", bridge_session)
     clone_dir = opencode_bridge.prepare_bridge_dir("conv_clone")
 
@@ -126,7 +130,10 @@ def test_prepare_native_fork_copies_source_db(bridge_root: Path, bridge_session:
     )
 
     assert source_session == bridge_session
-    assert opencode_db_path_for_bridge_dir(clone_dir).is_file()
+    with sqlite3.connect(opencode_db_path_for_bridge_dir(clone_dir)) as conn:
+        claims = dict(conn.execute("SELECT id, time_suspended FROM session_v2").fetchall())
+    conn.close()
+    assert source_session in claims and claims[source_session] is None
 
 
 @pytest.mark.parametrize(
