@@ -1428,6 +1428,17 @@ describe("side-chat interrupt", () => {
     });
   });
 
+  it("preserves a failed dictation partial across a retry", () => {
+    conversationRegistry.acquire(childId).setState({ sessionStatus: "running" });
+    renderPane(<SideChatPane childId={childId} />);
+    act(() => mic.current!.onInterim!("first correction"));
+    act(() => mic.current!.onFinishStart!());
+    act(() => mic.current!.onListeningChange!(false));
+    act(() => mic.current!.onVoiceStart!());
+    act(() => mic.current!.onTranscript("second correction"));
+    expect(screen.getByTestId("side-chat-input")).toHaveValue("first correction second correction");
+  });
+
   it("keeps finished dictation in a busy side chat without interrupting", () => {
     conversationRegistry.acquire(childId).setState({ sessionStatus: "running" });
     renderPane(<SideChatPane childId={childId} />);
@@ -2548,6 +2559,18 @@ describe("grid cell composer shares its session's draft", () => {
       pinnedConversationId: childId,
       replyDraft: queued.replyDraft,
     });
+  });
+
+  it("queues finished dictation in a busy full grid session", () => {
+    writeAlwaysSteer(false);
+    conversationRegistry.acquire(childId).setState({ sessionStatus: "running" });
+    gridCell();
+    act(() => mic.current!.onTranscript("follow up"));
+    act(() => mic.current!.onVoiceSend!());
+    expect(useChatStore.getState().queuedMessages).toEqual([
+      expect.objectContaining({ text: "follow up", conversationId: childId }),
+    ]);
+    expect(sessionsApi.interrupt).not.toHaveBeenCalled();
   });
 
   it("posts a cell's /side command into its busy session, and queues other messages", () => {

@@ -1,38 +1,24 @@
 "use client";
 
 import { ENTER_KEY, KeyboardShortcutTooltip } from "@/components/KeyboardShortcut";
-import {
-  composerTargetElement,
-  type ComposerTextTarget,
-} from "@/components/composer/engine/composerInput";
+import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
 import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/ui/toast";
 import { useVoiceDictationHotkey, VOICE_DICTATION_KEYS } from "@/hooks/useVoiceDictationHotkey";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { insertComposerText } from "@/lib/composerText";
-import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { DictationBusyError, DictationSession } from "@/lib/dictation";
+import {
+  consumeDictationRepeats,
+  dictationKeyOwner,
+  registerListeningMic,
+} from "@/lib/dictationKeys";
+import { useIsEmbedded } from "@/lib/embedded";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { isElectronShell, startSystemDictation, supportsSystemDictation } from "@/lib/nativeBridge";
 import { cn } from "@/lib/utils";
 import { ArrowUpIcon, Loader2Icon, MicIcon } from "lucide-react";
 import { type RefObject, memo, useCallback, useEffect, useRef, useState } from "react";
-
-// Focus chooses between live takes. Away from either composer, the newest take owns keys.
-const listeningMics = new Map<HTMLButtonElement, ComposerMicButtonProps["inputRef"]>();
-
-function keyboardOwner(target: EventTarget | null) {
-  let latest: HTMLButtonElement | undefined;
-  for (const [button, input] of listeningMics) {
-    if (
-      target instanceof Node &&
-      (button.contains(target) ||
-        (input?.current && composerTargetElement(input.current).contains(target)))
-    )
-      return button;
-    latest = button;
-  }
-  return latest;
-}
 
 // Local-only types; speech-input.tsx already augments Window globally.
 interface SpeechRecognitionLike {
@@ -123,6 +109,8 @@ export interface ComposerMicButtonProps {
   /** Fired when Esc ends dictation. The parent should restore the text it
    *  snapshotted in {@link onVoiceStart}, discarding what was dictated. */
   onVoiceDiscard?: () => void;
+  /** Hold ordinary submission until the pending transcript has settled. */
+  onFinishStart?: () => void;
   /** Submit the rendered draft after a mic click or Enter flushes the take. */
   onVoiceSend?: () => void;
   /** Called when a take starts or ends listening; while listening, Enter and Esc
@@ -149,6 +137,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   onVoiceStart,
   onVoiceDiscard,
   onVoiceSend,
+  onFinishStart,
   onListeningChange,
   inputRef,
 }: ComposerMicButtonProps) {
@@ -404,6 +393,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   // composer can't accept text.
   useEffect(() => {
     if (!(disabled && isListening)) return;
+    discardingRef.current = true;
     pendingSendRef.current = false;
     if (sessionRef.current) {
       sessionRef.current.cancel();
@@ -425,6 +415,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   // new-chat dialog closes while dictating).
   useEffect(
     () => () => {
+      discardingRef.current = true;
       sessionRef.current?.cancel();
       sessionRef.current = null;
     },
@@ -508,6 +499,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       const session = sessionRef.current;
       if (session) {
         sessionRef.current = null;
+        onFinishStart?.();
         const tail = (await session.stop())?.trim();
         const drop = disabledRef.current || discardingRef.current;
         if (!drop && tail === undefined) {
@@ -586,7 +578,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       setConnecting(false);
       serverBusyRef.current = false;
     },
-    [reportError],
+    [reportError, onFinishStart],
   );
   toggleServerRef.current = toggleServer;
 
@@ -627,6 +619,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
           pendingSendRef.current = send;
           webSpeechTakeRef.current = null;
           recognition.stop();
+          onFinishStart?.();
         } else {
           discardingRef.current = false;
           const now = Date.now();
@@ -655,6 +648,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
       systemDictation,
       startMacDictation,
       toggleServer,
+      onFinishStart,
     ],
   );
 
@@ -662,6 +656,7 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   const hotkeyEnabled = enableHotkey && canDictate && !disabled;
   useVoiceDictationHotkey(toggle, hotkeyEnabled);
 
+  const embedded = useIsEmbedded();
   const buttonRef = useRef<HTMLButtonElement>(null);
   const composingTarget = useRef<EventTarget | null>(null);
   useEffect(() => {
@@ -685,17 +680,17 @@ export const ComposerMicButton = memo(function ComposerMicButton({
   useEffect(() => {
     const button = buttonRef.current;
     if (!isListening || !button) return;
-    listeningMics.set(button, inputRef);
+    const unregister = registerListeningMic(button, { inputRef, embedded });
     const handler = (e: globalThis.KeyboardEvent): void => {
       if (e.key !== "Enter" && e.key !== "Escape") return;
       if (
-        keyboardOwner(e.target) !== button ||
+        dictationKeyOwner(e) !== button ||
         isImeCompositionKeyEvent({ nativeEvent: e }, composingTarget.current === e.target)
       )
         return;
       if (e.key === "Enter") {
         const newline = e.shiftKey || e.altKey;
-        if (newline && e.target !== button) return;
+        if (newline && !e.composedPath().includes(button)) return;
         e.preventDefault();
         e.stopPropagation();
         if (e.repeat) return;
@@ -705,7 +700,10 @@ export const ComposerMicButton = memo(function ComposerMicButton({
             input.focus();
             insertComposerText(input, "\n");
           }
-        } else toggle(true);
+        } else {
+          consumeDictationRepeats(embedded);
+          toggle(true);
+        }
       } else if (!e.repeat && !e.metaKey && !e.ctrlKey && !e.altKey) {
         // Cancel: flag the discard so trailing results are dropped, revert the
         // composer, then tear the take down immediately (no tail flush, no send).
@@ -732,10 +730,10 @@ export const ComposerMicButton = memo(function ComposerMicButton({
     };
     window.addEventListener("keydown", handler, true);
     return () => {
-      listeningMics.delete(button);
+      unregister();
       window.removeEventListener("keydown", handler, true);
     };
-  }, [isListening, toggle, inputRef]);
+  }, [isListening, toggle, inputRef, embedded]);
 
   if (!canDictate) return null;
 

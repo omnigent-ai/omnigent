@@ -12,6 +12,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Iterator
+from unittest.mock import Mock, patch
 
 import pytest
 import uvicorn
@@ -88,6 +89,47 @@ def test_remote_engine_relays_finalized_utterances(worker_url: str) -> None:
     else:
         raise AssertionError("finalized never arrived")
     assert handle.finish() == ""
+
+
+def test_remote_finish_includes_finals_since_last_feed() -> None:
+    socket = Mock()
+    socket.recv.side_effect = [
+        '{"type":"ready"}',
+        '{"type":"final","text":"late words"}',
+        '{"type":"stopped","text":"and tail"}',
+    ]
+    with patch("websockets.sync.client.connect", return_value=socket):
+        handle = dictation.RemoteDictationEngine("ws://example.test").create_stream()
+        assert handle.finish() == "late words and tail"
+    socket.close.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["disconnect", "timeout", "send"])
+def test_remote_finish_requires_acknowledgment(
+    failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    socket = Mock()
+    closed = threading.Event()
+    socket.close.side_effect = closed.set
+
+    def receive(timeout: float | None = None) -> str:
+        if timeout is not None:
+            return '{"type":"ready"}'
+        if failure != "disconnect":
+            closed.wait(timeout=5)
+        raise ConnectionError("worker disconnected")
+
+    socket.recv.side_effect = receive
+    if failure == "send":
+        socket.send.side_effect = ConnectionError("stop failed")
+    if failure == "timeout":
+        monkeypatch.setattr(dictation, "_REMOTE_STOP_TIMEOUT_S", 0)
+    with patch("websockets.sync.client.connect", return_value=socket):
+        handle = dictation.RemoteDictationEngine("ws://example.test").create_stream()
+        expected = {"disconnect": RuntimeError, "timeout": TimeoutError, "send": ConnectionError}
+        with pytest.raises(expected[failure]):
+            handle.finish()
+    socket.close.assert_called_once()
 
 
 def test_remote_stream_close_releases_worker_slot(worker_url: str) -> None:

@@ -25,7 +25,7 @@
 //
 // Offsets this hook derives are only meaningful against the draft they were
 // measured in, so they live together in one "produced" record that is dropped
-// the moment a draft arrives that the hook didn't write. Ownership is tracked
+// on external edits except a newline at the dictated caret. Ownership is tracked
 // rather than re-derived by comparing text: an edit away and back (an undo, or
 // the same string retyped) restores equality, and acting on that would slice a
 // spent interim span out of characters that by then belong to the user.
@@ -113,6 +113,18 @@ function regionAfterEdit(
   return null;
 }
 
+// A newline at the dictated caret belongs to the user. Keep only the words before it replaceable.
+function afterNewline(previous: Produced | null, draft: string): Produced | null {
+  if (!previous?.region) return null;
+  const { value, tail, region } = previous;
+  if (draft !== value.slice(0, tail) + "\n" + value.slice(tail)) return null;
+  return {
+    value: draft,
+    tail,
+    region: { start: region.start, text: value.slice(region.start, tail) },
+  };
+}
+
 export function useDictationInsert(
   draft: string,
   /**
@@ -128,6 +140,8 @@ export function useDictationInsert(
   /** The input's text now, or null: an editor the setter writes through holds edits not rendered yet. */
   readDraft?: () => string | null,
 ): {
+  beginFinish: () => void;
+  isFinishing: () => boolean;
   /** Pin a final utterance, replacing any pending interim region. */
   appendFinal: (text: string) => void;
   /** Replace the pending interim region ("" clears it). */
@@ -143,6 +157,7 @@ export function useDictationInsert(
   // win, and written on insert so a second transcript in the same batch
   // doesn't read a pre-render value.
   const draftRef = useRef(draft);
+  const finishing = useRef(false);
   // What this hook last wrote, or null when it doesn't own the draft. Ownership
   // is tracked rather than inferred by comparing text: an edit away and back
   // (an undo, or the same string retyped) restores equality, and trusting that
@@ -152,7 +167,8 @@ export function useDictationInsert(
   if (draftRef.current !== draft) {
     // The draft changed under us. Released here rather than in an effect so a
     // transcript arriving before effects flush can't act on a dead region.
-    if (producedRef.current?.value !== draft) producedRef.current = null;
+    if (producedRef.current?.value !== draft)
+      producedRef.current = afterNewline(producedRef.current, draft);
     draftRef.current = draft;
   }
   // Whether the textarea has EVER held focus. Until it has, its selectionStart
@@ -195,7 +211,7 @@ export function useDictationInsert(
       // the hook gives up the draft, as a render would, and builds on the text the input holds.
       const held = readDraft?.() ?? null;
       if (held !== null && held !== draftRef.current) {
-        producedRef.current = null;
+        producedRef.current = afterNewline(producedRef.current, held);
         wantCaretRef.current = null;
         draftRef.current = held;
       }
@@ -282,12 +298,17 @@ export function useDictationInsert(
   );
 
   return {
+    beginFinish: useCallback(() => {
+      finishing.current = true;
+    }, []),
+    isFinishing: useCallback(() => finishing.current, []),
     appendFinal: useCallback((text: string) => insert(text, true), [insert]),
     replaceInterim: useCallback((text: string) => insert(text, false), [insert]),
     noteFocus: useCallback(() => {
       focusedRef.current = true;
     }, []),
     release: useCallback(() => {
+      finishing.current = false;
       producedRef.current = null;
       wantCaretRef.current = null;
       setInterimPending(false);

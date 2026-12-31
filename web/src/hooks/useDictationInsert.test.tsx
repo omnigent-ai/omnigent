@@ -4,7 +4,7 @@
 //
 // Invariant under test throughout: dictation must never delete text it
 // didn't write. The interim region is replaced only while the draft is still
-// verbatim the string the hook produced.
+// unchanged apart from a newline inserted at the dictated caret.
 //
 // The caret is read off a real textarea, so most tests render one and drive
 // it (focus + setSelectionRange) the way a user's click would.
@@ -93,6 +93,16 @@ function renderDictation(
 }
 
 describe("useDictationInsert", () => {
+  it("revises the partial once when the user adds a newline at its caret", () => {
+    const composer = renderComposer("draft");
+    composer.click(5);
+    composer.replaceInterim("last");
+    composer.setRaw("draft last\n");
+    composer.replaceInterim("last sentence");
+    composer.appendFinal("last sentence.");
+    expect(composer.value).toBe("draft last sentence.\n");
+  });
+
   it("streams interim text as a replaceable trailing region", () => {
     const { result } = renderDictation();
     act(() => result.current.replaceInterim("hello"));

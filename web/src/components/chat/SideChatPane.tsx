@@ -1606,7 +1606,7 @@ function SideChatComposer({
   };
 
   const submit = ({ queue = false }: ComposerSendOptions = {}) => {
-    if (settingsSavePending()) return;
+    if (dictation.isFinishing() || settingsSavePending()) return;
     const trimmed = outgoingText;
     const refused = () => {
       if (highlight.refusal === null) return false;
@@ -2014,8 +2014,12 @@ function SideChatComposer({
               <ComposerMicButton
                 className="size-8 md:size-7"
                 disabled={!ready}
+                onFinishStart={dictation.beginFinish}
+                onListeningChange={(listening) => {
+                  if (!listening) dictation.release();
+                }}
                 onVoiceSend={() => {
-                  if (!busy) submit();
+                  if (fullSession || !busy) submit();
                 }}
                 onVoiceStart={() => voiceEditsRef.current.clear()}
                 onVoiceDiscard={() => {

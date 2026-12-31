@@ -8256,7 +8256,7 @@ describe("Composer reply quotes", () => {
     expect(tooltipKeys(tooltip)).toEqual(["Esc"]);
   });
 
-  function startVoiceDuringTurn() {
+  function startVoiceDuringTurn(running = true) {
     const recognizer = Object.assign(new EventTarget(), { start: vi.fn(), stop: vi.fn() });
     vi.stubGlobal("SpeechRecognition", function SpeechRecognition() {
       return recognizer;
@@ -8264,7 +8264,7 @@ describe("Composer reply quotes", () => {
     onTestFinished(() => {
       vi.unstubAllGlobals();
     });
-    const props = composerProps({ status: "streaming", isWorking: true });
+    const props = composerProps(running ? { status: "streaming", isWorking: true } : {});
     renderWithTooltips(<Composer {...props} />);
     fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
     act(() => {
@@ -8272,6 +8272,24 @@ describe("Composer reply quotes", () => {
     });
     return { recognizer, props };
   }
+
+  it("holds ordinary Send until the pending dictation tail arrives", async () => {
+    const { recognizer, props } = startVoiceDuringTurn(false);
+    fireEvent.change(textarea(), { target: { value: "prefix" } });
+    fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(props.onSend).not.toHaveBeenCalled();
+    await act(async () => {
+      recognizer.dispatchEvent(
+        Object.assign(new Event("result"), {
+          resultIndex: 0,
+          results: [{ isFinal: true, 0: { transcript: "tail" } }],
+        }),
+      );
+      recognizer.dispatchEvent(new Event("end"));
+    });
+    expect(props.onSend).toHaveBeenCalledExactlyOnceWith("prefix tail", undefined);
+  });
 
   it("keeps dictation live through IME confirmation and absorbs Enter repeats until end", async () => {
     localStorage.setItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY, "false");

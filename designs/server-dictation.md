@@ -220,7 +220,9 @@ Vite dev proxy keep working). Callbacks: `onPartial`, `onFinal`, `onError`;
 `stop()` sends `{"type":"stop"}`, resolves with the flushed tail, and
 releases the mic tracks and audio context. An acknowledged empty tail is
 valid. A missing worklet flush or server acknowledgment returns `null`
-and leaves the draft for review without sending.
+and leaves the draft for review without sending. The remote relay requires
+a worker acknowledgment and includes any finals received since the last
+feed in its response.
 
 Availability comes from the existing `/v1/info` capability context
 (`useServerInfo().dictation_available`) — no extra request.
@@ -252,7 +254,10 @@ Cmd/Ctrl+Enter) flushes the tail once, calls optional `onVoiceSend`, and
 turns the mic off. The parent sends that draft once and does not use the
 agent Interrupt control. A busy side chat keeps the draft for later.
 If multiple mics listen, the focused mic or its editor owns Enter and
-Escape. Outside those controls, the most recent take owns the keys.
+Escape. With neutral page focus the most recent visible take owns the keys.
+Other fields, terminals and the host page keep their keyboard input.
+A held Enter stays consumed until release or window blur. While the tail
+is pending, ordinary Send waits for the same finish.
 A sentence that arrives after the send is dropped. Escape restores the
 pre-take snapshot without sending or interrupting a running turn.
 Shift+Enter and Alt+Enter stay newlines. The ⌘⌥V hotkey still only toggles the take: stopping with the

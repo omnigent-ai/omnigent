@@ -21,6 +21,8 @@ import type { AnyBlock } from "@/lib/blocks";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
 import type { DictationSessionEvents } from "@/lib/dictation";
+import { EmbeddedProvider } from "@/lib/embedded";
+import { setEmbedRoot } from "@/lib/host";
 import { isMacPlatform } from "@/lib/hotkeys";
 import { AskUserQuestionForm } from "./blocks/AskUserQuestionForm";
 import { useChatStore } from "@/store/chatStore";
@@ -963,6 +965,135 @@ describe("ComposerMicButton (server dictation)", () => {
       }
     },
   );
+
+  it("keeps host keys outside an embedded mic and reserves the embedded chord for dictation", async () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = document.createElement("div");
+    host.attachShadow({ mode: "open" }).append(root);
+    setEmbedRoot(root);
+    const { blocks, submitApproval } = useChatStore.getState();
+    const approve = vi.fn();
+    const send = vi.fn();
+    useChatStore.setState({
+      blocks: [{ type: "elicitation", elicitationId: "pending", status: "pending" }] as AnyBlock[],
+      submitApproval: approve,
+    });
+    try {
+      renderHook(() => useApproveHotkey(false), { wrapper: EmbeddedProvider });
+      render(
+        <EmbeddedProvider>
+          <ComposerMicButton onTranscript={vi.fn()} onVoiceSend={send} />
+        </EmbeddedProvider>,
+        { container: root },
+      );
+      const mic = root.querySelector("button")!;
+      fireEvent.click(mic);
+      act(() => handlers.start?.({}));
+      expect(fireEvent.keyDown(host, { key: "Enter" })).toBe(true);
+      expect(stopSpy).not.toHaveBeenCalled();
+      fireEvent.keyDown(mic, { key: "Enter", ctrlKey: true, composed: true });
+      act(() => handlers.end?.({}));
+      expect(send).toHaveBeenCalledOnce();
+      fireEvent.keyDown(mic, { key: "Enter", ctrlKey: true, composed: true, repeat: true });
+      expect(approve).not.toHaveBeenCalled();
+      fireEvent.keyUp(mic, { key: "Enter", composed: true });
+      fireEvent.keyDown(mic, { key: "Enter", ctrlKey: true, composed: true });
+      expect(approve).toHaveBeenCalledOnce();
+    } finally {
+      setEmbedRoot(null);
+      host.remove();
+      useChatStore.setState({ blocks, submitApproval });
+    }
+  });
+
+  it("leaves terminal and page keys alone when a grid chat is inert", async () => {
+    const onVoiceSend = vi.fn();
+    const { container } = renderServerMode({ onVoiceSend });
+    await clickMic();
+    container.setAttribute("inert", "");
+    const terminal = render(<div className="xterm" />).container.firstElementChild!;
+    expect(fireEvent.keyDown(terminal, { key: "Enter" })).toBe(true);
+    expect(fireEvent.keyDown(document.body, { key: "Enter" })).toBe(true);
+    expect(sessionStopMock).not.toHaveBeenCalled();
+    expect(onVoiceSend).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    "does not send to a listening mic when another editor owns Enter (primary %s)",
+    async (primary) => {
+      const onVoiceSend = vi.fn();
+      render(
+        <>
+          <textarea data-composer-input="" />
+          <textarea data-composer-input="" />
+          <input />
+        </>,
+      );
+      const [main, side, search] = screen.getAllByRole("textbox");
+      renderServerMode({
+        enableHotkey: primary,
+        inputRef: { current: (primary ? main : side) as HTMLTextAreaElement },
+        onVoiceSend,
+      });
+      await clickMic();
+      expect(fireEvent.keyDown(primary ? side : main, { key: "Enter" })).toBe(true);
+      expect(fireEvent.keyDown(search, { key: "Enter" })).toBe(true);
+      expect(sessionStopMock).not.toHaveBeenCalled();
+      expect(onVoiceSend).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["failed", "retained"])(
+    "holds Enter repeats through a %s finish until release",
+    async (outcome) => {
+      const send = vi.fn();
+      render(<textarea onKeyDown={send} />);
+      const editor = screen.getByRole("textbox") as HTMLTextAreaElement;
+      sessionStopMock.mockResolvedValue(outcome === "failed" ? null : "tail");
+      renderServerMode({ inputRef: { current: editor } });
+      await clickMic();
+      await act(async () => {
+        fireEvent.keyDown(editor, { key: "Enter" });
+      });
+      expect(screen.getByRole("button")).toHaveAttribute("aria-pressed", "false");
+      fireEvent.keyDown(editor, { key: "Enter", repeat: true });
+      expect(send).not.toHaveBeenCalled();
+      fireEvent.keyUp(editor, { key: "Enter" });
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(send).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("ignores a delayed server tail after disable and re-enable", async () => {
+    const onVoiceSend = vi.fn();
+    const onTranscript = vi.fn();
+    let resolveStop!: (text: string) => void;
+    sessionStopMock.mockReturnValue(
+      new Promise<string>((resolve) => {
+        resolveStop = resolve;
+      }),
+    );
+    const view = renderServerMode({ onVoiceSend, onTranscript });
+    await clickMic();
+    await clickMic();
+    const mic = (disabled: boolean) => (
+      <CapabilitiesContext.Provider value={DICTATION_INFO}>
+        <ComposerMicButton
+          disabled={disabled}
+          onVoiceSend={onVoiceSend}
+          onTranscript={onTranscript}
+        />
+      </CapabilitiesContext.Provider>
+    );
+    view.rerender(mic(true));
+    view.rerender(mic(false));
+    await act(async () => {
+      resolveStop("late correction");
+    });
+    expect(onVoiceSend).not.toHaveBeenCalled();
+    expect(onTranscript).not.toHaveBeenCalled();
+  });
 
   it.each(["editor", "outside"])("routes plain Enter to one take with focus %s", async (focus) => {
     const sendMain = vi.fn();

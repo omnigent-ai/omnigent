@@ -26,6 +26,7 @@ import { isClaudeMcpUrlConsent } from "@/lib/claudeMcpUrl";
 import { create } from "zustand";
 
 import { schemaFields } from "@/components/blocks/ElicitationSchemaForm";
+import { dictationKeyOwner } from "@/lib/dictationKeys";
 import { useIsEmbedded } from "@/lib/embedded";
 import { getEmbedRoot } from "@/lib/host";
 import {
@@ -159,8 +160,9 @@ export function useApproveHotkey(isMac = isMacPlatform(), disabled = false): voi
       // Embedded, keys from the host page around the app aren't the app's.
       const embedRoot = getEmbedRoot();
       if (isEmbedded && (!embedRoot || !e.composedPath().includes(embedRoot))) return;
+      if ((e.key === "Enter" || e.key === "Escape") && (e.repeat || dictationKeyOwner(e))) return;
       if (e.key === "Escape") {
-        if (e.repeat || e.isComposing || !matchesShortcut(e, "approval.decline")) return;
+        if (e.isComposing || !matchesShortcut(e, "approval.decline")) return;
         if (escapeBelongsElsewhere(e.target)) return;
         const { blocks, submitApproval } = useChatStore.getState();
         const target = approveHotkeyTarget(blocks);
@@ -174,9 +176,6 @@ export function useApproveHotkey(isMac = isMacPlatform(), disabled = false): voi
       // Platform command modifier, not Alt/Shift (mirrors the session-switch guard):
       // only ⌘↵ on macOS and only Ctrl+↵ on Win/Linux.
       if (!matchesShortcut(e, "approval.accept", { mac: isMac })) return;
-
-      // A listening mic owns Enter even when focus is on its button.
-      if (document.querySelector("[data-dictating]")) return;
 
       // Mid-composition chord — a send intent aimed at the draft, not a
       // verdict. Leave the event for the composer's own handler (whose

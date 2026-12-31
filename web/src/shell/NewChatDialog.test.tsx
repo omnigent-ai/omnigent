@@ -7,6 +7,7 @@ import {
   resetCodeMirrorComposerLoadForTests,
 } from "@/components/composer/engine/codeMirrorComposerLoader";
 import { composerTargetOf } from "@/components/composer/engine/composerInput";
+import { DictationSession, type DictationSessionEvents } from "@/lib/dictation";
 import { insertComposerText } from "@/lib/composerText";
 import { testAgent } from "@/test/agentFixtures";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
@@ -4477,6 +4478,32 @@ describe("NewChatLandingScreen", () => {
     const tooltip = await screen.findByTestId("new-chat-landing-host-tooltip");
     expect(tooltip).toHaveTextContent("Host: None");
     expect(tooltip).not.toHaveTextContent("Status:");
+  });
+
+  it("keeps the failed dictation draft when a second take starts", async () => {
+    vi.stubGlobal("SpeechRecognition", undefined);
+    vi.stubGlobal("webkitSpeechRecognition", undefined);
+    let events!: DictationSessionEvents;
+    vi.spyOn(DictationSession, "start").mockImplementation(async (callbacks) => {
+      events = callbacks;
+      return { stop: async () => null, cancel: vi.fn() } as unknown as DictationSession;
+    });
+    renderLanding({ dictation_available: true });
+    const mic = screen.getByRole("button", { name: "Voice dictation" });
+    const input = screen.getByTestId("new-chat-landing-input");
+    await act(async () => {
+      fireEvent.click(mic);
+    });
+    act(() => events.onPartial("keep these words"));
+    await act(async () => {
+      fireEvent.click(mic);
+    });
+    expect(input).toHaveValue("keep these words");
+    await act(async () => {
+      fireEvent.click(mic);
+    });
+    act(() => events.onFinal("and these"));
+    expect(input).toHaveValue("keep these words and these");
   });
 
   it("renders the reference two-layer composer with one in-form control row", () => {
