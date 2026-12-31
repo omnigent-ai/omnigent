@@ -1894,6 +1894,51 @@ class SqlAlchemyBetaFactoryStore:
 
         return self._write("delete_doc", write)
 
+    def put_unique_doc(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        payload: dict[str, Any],
+        conflicts: Callable[[dict[str, Any]], bool],
+    ) -> bool:
+        """Insert under the kind lock after a bounded, fail-closed uniqueness check."""
+        project = _project(project_id)
+        spec = _doc_kind(kind, project)
+        raw_key = _key(spec, key)
+        _refuse_paired(kind)
+        _require_version(payload)
+        if not self._gate(project):
+            return False
+        workspace, now = current_workspace_id(), int(self._clock())
+        self._take_write(workspace, project, kind, spec)
+
+        def write(session: Session) -> bool:
+            self._lock_kind(session, workspace, project, spec, now)
+            rows = session.execute(
+                select(*_DOC_COLUMNS)
+                .where(
+                    SqlBetaFactoryDoc.workspace_id == workspace,
+                    SqlBetaFactoryDoc.project_id == project,
+                    SqlBetaFactoryDoc.kind == spec.code,
+                )
+                .limit(spec.cap + 1)
+            ).all()
+            if len(rows) > spec.cap:
+                raise BetaStoreError("kind exceeds its document cap")
+            for row in rows:
+                doc = self._doc(project, kind, row)
+                if doc is None:
+                    raise BetaUnreadableDocumentError("cannot check uniqueness safely")
+                if conflicts(doc.payload):
+                    return False
+            self._upsert(
+                session, workspace, project, spec, raw_key, now, payload, insert_only=True
+            )
+            return True
+
+        return self._write("put_unique_doc", write)
+
     def reserve_doc(
         self,
         project_id: str,
