@@ -15597,3 +15597,225 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+def test_child_conversation_ids_by_parent_full_batches_and_sql_budget(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Check both entry points, including a timestamp tie spanning rows 500 and 501."""
+    from functools import partial
+
+    from omnigent.db.db_models import SqlConversation, current_workspace_id, workspace_scope
+
+    store = split_db_conversation_store
+    workspace = current_workspace_id()
+    parents = [f"ab{index:030x}" for index in range(25)]
+    dense, empty, last = parents[0], parents[1], parents[-1]
+    children = [f"cd{index:030x}" for index in range(503)]
+    sparse_child = "ef" * 16
+    foreign_child = "aa" * 16
+
+    def row(child: str, parent: str | None, stamp: int, owner: int = workspace) -> SqlConversation:
+        return SqlConversation(
+            workspace_id=owner,
+            id=child,
+            parent_conversation_id=parent,
+            root_conversation_id=parent or child,
+            created_at=stamp,
+            updated_at=stamp,
+        )
+
+    with Session(store._conv_engine) as session, session.begin():
+        session.add_all(row(parent, None, 1) for parent in parents)
+        session.add_all(row(child, dense, 10 + index // 6) for index, child in enumerate(children))
+        session.add(row(sparse_child, last, 2))
+        session.add(row(dense, None, 1, workspace + 1))
+        session.add(row(foreign_child, dense, 2, workspace + 1))
+
+    query = [*parents, dense, empty.upper(), str(uuid.UUID(empty)), last]
+    expected = {parent: [] for parent in query}
+    expected[dense] = children[::-1]
+    expected[last] = [sparse_child]
+    engines = [store._engine, store._conv_engine]
+    with Session(store._conv_engine) as supplied, serving_features(set()) as active:
+        for read in (
+            store.list_child_conversation_ids_by_parent,
+            partial(store._child_conversation_ids_by_parent, supplied),
+        ):
+            for ids, wanted in [([], {}), ([dense], {dense: children[::-1]}), (query, expected)]:
+                active.clear()
+                with recorded_statements(engines=engines) as statements:
+                    off = read(ids)
+                reads = [sql for sql in statements if not sql.startswith("PRAGMA")]
+                assert len(reads) == int(bool(ids)), statements
+                if ids:
+                    assert "parent_conversation_id IN" in reads[0]
+                    assert not any(word in reads[0] for word in ("LIMIT", "UNION", "FORCE INDEX"))
+                else:
+                    assert not statements
+                active.add(Feature.BOUNDED_STORE_READS)
+                with recorded_statements(engines=engines) as statements:
+                    on = read(ids)
+                assert list(on.items()) == list(off.items()) == list(wanted.items())
+                if not ids:
+                    assert not statements
+            with workspace_scope(workspace + 1):
+                on = read(query)
+                active.clear()
+                off = read(query)
+                assert on == off == {**expected, dense: [foreign_child], last: []}
+
+    with serving_features(set()) as active:
+        with _capture_conversation_selects(store) as legacy:
+            store.list_child_conversation_ids_by_parent(query)
+        active.add(Feature.BOUNDED_STORE_READS)
+        with _capture_conversation_selects(store) as bounded, _capture_driver_sql(store) as sql:
+            store.list_child_conversation_ids_by_parent(query)
+
+    assert len(legacy) == 1
+    assert "FORCE INDEX" not in str(legacy[0].compile(dialect=mysql.dialect()))
+    assert len(bounded) == len(sql) == 3
+    assert [statement.count("UNION ALL") + 1 for statement, _ in sql] == [20, 1, 5]
+    for clause, (statement, params) in zip(bounded, sql, strict=True):
+        branches = statement.count("UNION ALL") + 1
+        compiled = str(clause.compile(dialect=mysql.dialect()))
+        assert compiled.count("FORCE INDEX (idx_conversations_parent)") == branches
+        plan = _explain_driver(store, statement, params)
+        assert plan.count("idx_conversations_parent") == branches, plan
+        assert "TEMP B-TREE" not in plan.upper(), plan
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        pytest.param(
+            "uppercase",
+            marks=pytest.mark.xfail(strict=True, raises=KeyError, reason="OFF keys by bare hex"),
+        ),
+        pytest.param(
+            "dashed",
+            marks=pytest.mark.xfail(strict=True, raises=KeyError, reason="OFF keys by bare hex"),
+        ),
+        pytest.param(
+            "mixed",
+            marks=pytest.mark.xfail(
+                strict=True, raises=AssertionError, reason="OFF leaves noncanonical keys empty"
+            ),
+        ),
+    ],
+)
+def test_child_conversation_ids_by_parent_populated_uuid_alias_parity(
+    conversation_store: SqlAlchemyConversationStore, spelling: str
+) -> None:
+    parent = conversation_store.create_conversation(conversation_id="ab" * 16).id
+    child = conversation_store.create_conversation(kind="sub_agent", parent_conversation_id=parent)
+    uppercase, dashed = parent.upper(), str(uuid.UUID(parent))
+    ids = {
+        "uppercase": [uppercase],
+        "dashed": [dashed],
+        "mixed": [uppercase, parent, dashed, uppercase],
+    }[spelling]
+    with serving_features({Feature.BOUNDED_STORE_READS}) as active:
+        on = conversation_store.list_child_conversation_ids_by_parent(ids)
+        assert on == {key: [child.id] for key in ids}
+        active.clear()
+        off = conversation_store.list_child_conversation_ids_by_parent(ids)
+    assert list(off.items()) == list(on.items())
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="SQLite OFF breaks ties by rowid")
+def test_child_conversation_ids_by_parent_sqlite_reverse_insertion_parity(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = split_db_conversation_store
+    parent = store.create_conversation().id
+    with patch("omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", return_value=42):
+        for child in ["ff" * 16, "01" * 16]:
+            store.create_conversation(
+                kind="sub_agent", parent_conversation_id=parent, conversation_id=child
+            )
+    with serving_features(set()) as active:
+        off = store.list_child_conversation_ids_by_parent([parent])
+        active.add(Feature.BOUNDED_STORE_READS)
+        on = store.list_child_conversation_ids_by_parent([parent])
+    assert off == on
+
+
+def test_child_conversation_ids_by_parent_d1_raw_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D1 orders the three tied IDs as base64 text (A, 0, /), not by decoded hex."""
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlConversation
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    requests: list[str] = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params", [])
+        assert len(params) <= 100, sql
+        requests.append(sql)
+        if sql.split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or []]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    parents = [f"ab{index:030x}" for index in range(25)]
+    newer = [f"cd{index:030x}" for index in range(498)]
+    tied = ["00" * 16, "d0" * 16, "ff" * 16]
+    expected = {parent: [] for parent in parents}
+    expected[parents[0]] = [*reversed(newer), *tied]
+    expected[parents[-1]] = ["10" * 16, "ef" * 16]
+    rows = [
+        {
+            "id": child,
+            "root_conversation_id": parent,
+            "parent_conversation_id": parent,
+            "created_at": 1 if child in tied else stamp,
+            "updated_at": stamp,
+        }
+        for parent, children in expected.items()
+        for stamp, child in enumerate(reversed(children), 1)
+    ]
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        uri = "cloudflare_d1://acct:token@db"
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            with patch(
+                "omnigent.stores.conversation_store.sqlalchemy_store.get_or_create_engine",
+                return_value=engine,
+            ):
+                store = SqlAlchemyConversationStore(uri)
+            with engine.begin() as connection:
+                SqlConversation.__table__.create(connection)
+                connection.execute(SqlConversation.__table__.insert(), rows)
+            with serving_features(set()) as active:
+                requests.clear()
+                off = store.list_child_conversation_ids_by_parent(parents)
+                assert len(requests) == 1
+                assert off == expected
+                active.add(Feature.BOUNDED_STORE_READS)
+                requests.clear()
+                on = store.list_child_conversation_ids_by_parent(parents)
+                assert [sql.count("UNION ALL") + 1 for sql in requests] == [20, 1, 5]
+                dense = on[parents[0]]
+                assert len(dense) == len(set(dense)) == 501
+                assert dense[-3:] == tied
+                assert list(on.items()) == list(off.items())
+        finally:
+            engine.dispose()
