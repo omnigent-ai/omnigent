@@ -5989,7 +5989,8 @@ def register_core_routes(
         host_ids = {member.host_id for member in members if member.host_id}
         for host_id in host_ids:
             if (
-                (registry is None or registry.get(host_id) is None)
+                _deployment_is_sharded()
+                and (registry is None or registry.get(host_id) is None)
                 and runner_router is not None
                 and await asyncio.to_thread(runner_router.host_is_on_another_replica, host_id)
             ):

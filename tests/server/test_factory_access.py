@@ -1775,6 +1775,7 @@ async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
         ("family_nonowner", "session_not_owner"),
         ("agent", "not_found"),
         ("wrong_replica", "wrong_replica"),
+        ("unsharded", "host_not_connected"),
         ("spans_replicas", "family_spans_replicas"),
         ("deleted", "host_deleted"),
         ("unknown", "unknown"),
@@ -1804,12 +1805,16 @@ async def test_missing_history_owner_repair(
     hosts = HostStore(db_uri)
     app.state.host_store = hosts
     registry = app.state.host_registry
-    remote_host_id = _HOST_ID if case == "wrong_replica" else "c" * 32
+    remote_host_id = _HOST_ID if case in {"wrong_replica", "unsharded"} else "c" * 32
     monkeypatch.setattr(
         app.state.runner_router,
         "host_is_on_another_replica",
-        lambda host_id: case in {"wrong_replica", "spans_replicas"} and host_id == remote_host_id,
+        lambda host_id: (
+            case in {"wrong_replica", "spans_replicas", "unsharded"} and host_id == remote_host_id
+        ),
     )
+    if case in {"wrong_replica", "spans_replicas", "unsharded"}:
+        monkeypatch.setattr(routes_core, "_deployment_is_sharded", lambda: case != "unsharded")
     comm = None
     task = None
     try:
@@ -1875,7 +1880,7 @@ async def test_missing_history_owner_repair(
             # The history loss is at the storage boundary; metadata and grants survive.
             with sessions._conv_engine.begin() as connection:
                 connection.execute(sa.delete(SqlConversation).where(SqlConversation.id == root))
-            if case not in {"offline", "other_host_owner", "wrong_replica"}:
+            if case not in {"offline", "other_host_owner", "wrong_replica", "unsharded"}:
                 host_app = FastAPI()
                 host_app.include_router(
                     create_host_tunnel_router(
