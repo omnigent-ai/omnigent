@@ -247,8 +247,8 @@ const EMPTY_STATES: Record<InboxFilter, { title: string; body: string }> = {
     body: "Follow-ups, related information, and reminders about your recent work will show up here.",
   },
   later: {
-    title: "Nothing put off",
-    body: "Items you put off with Later wait here until their time comes.",
+    title: "Nothing for later",
+    body: "Items for later wait here until their time comes.",
   },
   closed: {
     title: "Nothing closed yet",
@@ -596,7 +596,7 @@ export function InboxPage() {
     filter === "later" && recencyGroups.length > 0
       ? [
           {
-            label: "Coming back",
+            label: "Coming up",
             entries: recencyGroups.flatMap(({ entries }) => entries).reverse(),
           },
         ]
