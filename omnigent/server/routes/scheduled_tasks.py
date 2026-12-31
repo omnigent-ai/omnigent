@@ -61,7 +61,7 @@ from omnigent.factory.managed_tasks import (
     manager_ownership_policy,
     request_managed_tasks,
 )
-from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined
+from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined, to_thread_joined
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runtime import pending_elicitations
 from omnigent.server.agent_session_scope import (
@@ -83,7 +83,11 @@ from omnigent.server.project_session_cleanup import (
     project_fence_options,
 )
 from omnigent.server.routes._agent_origin import require_agent_origin
-from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
+from omnigent.server.routes._auth_helpers import (
+    is_session_owner,
+    require_access_and_level,
+    require_user,
+)
 from omnigent.server.routes._host_launch import resolve_host_owner
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
@@ -112,7 +116,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
     without_legacy_sandbox_workspace,
 )
 from omnigent.server.routes.session_policies import require_registered_policy_handler
-from omnigent.server.scheduled import session_triggers
+from omnigent.server.scheduled import ci_babysit, session_triggers
 from omnigent.server.scheduled.harness_settings import (
     owned_project_continuation,
     owned_task_update_allowed,
@@ -197,6 +201,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_OUTCOME_LABEL_KEY,
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
     LoopSessionSupersededError,
 )
 from omnigent.stores.permission_store import MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE
@@ -219,7 +224,7 @@ from omnigent.tools.builtins.timer import (
     resolve_durable_timer_min_seconds,
     validate_timer_set_args,
 )
-from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 from omnigent.util.uuid import normalize_uuid
 
 _logger = logging.getLogger(__name__)
@@ -273,6 +278,14 @@ _SESSION_SANDBOX_REMINDER_MSG = (
     "for that session: an automation can't continue a session in a sandbox it didn't "
     "start. Create an automation instead."
 )
+
+
+class SetCiBabysitRequest(BaseModel):
+    """The person chooses a linked PR, never a polling command or a wake prompt."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    url: str = Field(min_length=1, max_length=2048)
+    enabled: bool
 
 
 class ScheduledRunOutcomeRequest(BaseModel):
@@ -4155,6 +4168,143 @@ def create_scheduled_tasks_router(
             raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
         return (None if user_id == RESERVED_USER_LOCAL else user_id), conv
 
+    async def _ci_watch(
+        request: Request, session_id: str, watch: ci_babysit.Watch
+    ) -> tuple[str | None, Conversation, ScheduledTask | None]:
+        if not await asyncio.to_thread(request.app.state.ci_babysit_enabled):
+            raise HTTPException(status_code=404, detail="CI babysitting is disabled")
+        user_id, conv = await _timer_session(
+            request,
+            session_id,
+            label_keys=(
+                watch.label,
+                LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+                SIDE_CHAT_LABEL_KEY,
+                CLOSED_LABEL_KEY,
+            ),
+        )
+        if request_from_agent(request) or not await asyncio.to_thread(
+            is_session_owner,
+            user_id or RESERVED_USER_LOCAL,
+            conv,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        ):
+            raise OmnigentError(
+                "Only the session owner can manage CI babysitting", code=ErrorCode.FORBIDDEN
+            )
+        task_id = conv.labels.get(watch.label)
+        task = await asyncio.to_thread(store.get, task_id) if task_id else None
+        if (
+            task is None
+            or not ci_babysit.is_watch(task)
+            or task.session_id != session_id
+            or task.user_id != user_id
+            or task.state not in ("active", "paused")
+            or ci_babysit.Watch.model_validate(task.trigger_config).url != watch.url
+        ):
+            task = None
+        return user_id, conv, task
+
+    def _ci_status(task: ScheduledTask | None) -> dict[str, Any]:
+        if task is None:
+            return {"state": "off", "wakes": 0, "last_head": None}
+        watch = ci_babysit.Watch.model_validate(task.trigger_config)
+        state = "paused" if task.state == "paused" else "watching"
+        if state == "watching" and watch.at_hourly_limit(int(time.time())):
+            state = "cooldown"
+        return {"state": state, "wakes": len(watch.wakes), "last_head": watch.head}
+
+    @timers.get("/sessions/{session_id}/pull-requests/ci-babysit", include_in_schema=False)
+    async def get_ci_babysit(
+        request: Request, session_id: str, url: str = Query(min_length=1, max_length=2048)
+    ) -> dict[str, Any]:
+        """The saved watch, even while the session's machine is offline."""
+        _, _, task = await _ci_watch(request, session_id, ci_babysit.watch_for_url(url))
+        return _ci_status(task)
+
+    @timers.put("/sessions/{session_id}/pull-requests/ci-babysit", include_in_schema=False)
+    async def set_ci_babysit(
+        request: Request, session_id: str, body: SetCiBabysitRequest
+    ) -> dict[str, Any]:
+        """Start or stop a conditional timer for this PR, independently of other PRs and /loop."""
+        from omnigent.server.scheduled.fire import timer_route_host_id
+
+        watch = ci_babysit.watch_for_url(body.url)
+        user_id, conv, task = await _ci_watch(request, session_id, watch)
+        if not body.enabled:
+            if task is not None:
+                await asyncio.to_thread(
+                    conversation_store.replace_label_if,
+                    conv.id,
+                    watch.label,
+                    expected=task.id,
+                    value=None,
+                )
+                await asyncio.to_thread(store.delete, task.id)
+            return _ci_status(None)
+        if task is not None and task.state == "active":
+            return _ci_status(task)
+        if (
+            conv.archived
+            or conv.agent_id is None
+            or conv.parent_conversation_id is not None
+            or conv.labels.get(SIDE_CHAT_LABEL_KEY)
+            or LOOP_TIMER_SUPERSEDED_LABEL_KEY in conv.labels
+            or is_session_closed(conv.labels, conv.title, conversation_id=conv.id)
+        ):
+            raise OmnigentError(
+                "CI babysitting needs an open, top-level session", code=ErrorCode.INVALID_INPUT
+            )
+        pr = await ci_babysit.read_pull_request(request.app.state, conv, watch, user_id)
+        if pr is None:
+            raise OmnigentError(
+                "Choose an open GitHub pull request linked to this session",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        route = await asyncio.to_thread(
+            timer_route_host_id, getattr(request.app.state, "host_store", None), conv
+        )
+        interval = ci_babysit.POLL_SECONDS
+        # Check for an existing failure on the next scheduler pass.
+        first = int(time.time()) + 1
+        async with _allocated_task_id(user_id, "CI babysit") as task_id:
+            candidate, cancellation = await _save_allocated_task(
+                scheduled_task_id=task_id,
+                name="CI babysit",
+                prompt="Check pull request CI.",
+                user_id=user_id,
+                agent_id=conv.agent_id,
+                timezone="UTC",
+                host_id=route,
+                kind="timer",
+                session_mode="continue",
+                session_id=conv.id,
+                trigger_config=watch.model_dump(mode="json"),
+                state="paused",
+                rrule=timer_rule(interval, repeat=True),
+                first_run_at=first,
+                schedule_anchor=first - interval,
+            )
+
+        def activate() -> ScheduledTask | None:
+            if not conversation_store.replace_label_if(
+                conv.id, watch.label, expected=conv.labels.get(watch.label), value=candidate.id
+            ):
+                store.delete(candidate.id)
+                return None
+            if task is not None:
+                store.delete(task.id)
+            return store.update(candidate.id, state="active")
+
+        active = await to_thread_joined(activate)
+        if cancellation is not None:
+            raise cancellation
+        if active is None:
+            # Another tab won the race. Report the watch that owns the slot.
+            _, _, active = await _ci_watch(request, session_id, watch)
+        return _ci_status(active)
+
     # A session remembers its running /loop in a label holding its timer's id,
     # changed by compare-and-swap, so clients arming or stopping at once, on any
     # replica, agree on which loop runs without listing timers.
@@ -4282,8 +4432,6 @@ def create_scheduled_tasks_router(
             raise OmnigentError(
                 "This session has no agent for a timer to wake", code=ErrorCode.INVALID_INPUT
             )
-        from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
-
         if conv.parent_conversation_id is not None or conv.labels.get(SIDE_CHAT_LABEL_KEY):
             if origin == "loop":
                 raise OmnigentError(

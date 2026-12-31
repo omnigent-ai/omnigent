@@ -834,6 +834,7 @@ def create_sessions_router(
     register_runner_ingest: Callable[..., None] | None = None,
     register_startup_dispatch: Callable[..., None] | None = None,
     register_initial_file_upload: Callable[..., None] | None = None,
+    register_ci_reader: Callable[..., None] | None = None,
     register_session_create: Callable[..., None] | None = None,
     register_session_archive: Callable[..., None] | None = None,
     register_role_session_replace: Callable[..., None] | None = None,
@@ -909,6 +910,7 @@ def create_sessions_router(
     :param pull_request_refresher: The app-owned refresher of stored session
         PRs; ``None`` builds one for this router, as focused router tests do.
     :param read_only_code_hosts: Host patterns whose pull requests are served read-only.
+    :param register_ci_reader: Receives the owner-scoped read used by CI watches.
     :param register_session_create: Receives the JSON create, for server routes that
         start a session for the person making their request.
     :param register_session_archive: Receives the owner archive operation used by
@@ -986,6 +988,7 @@ def create_sessions_router(
         permission_store=permission_store,
         host_registry=host_registry,
         register_initial_file_upload=register_initial_file_upload,
+        register_ci_reader=register_ci_reader,
         pull_request_refresher=pull_request_refresher,
         read_only_code_hosts=read_only_code_hosts,
     )

@@ -36,8 +36,8 @@ from omnigent.server.auth import (
 )
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import ManagedLaunchTracker
+from omnigent.server.scheduled import ci_babysit, telemetry
 from omnigent.server.scheduled import fire as fire_mod
-from omnigent.server.scheduled import telemetry
 from omnigent.server.scheduled.dispatch_scheduler import (
     FireIdentityRevoked,
     PersistentTaskScheduler,
@@ -4497,6 +4497,127 @@ def timer_sessions(db_uri: str) -> SqlAlchemyConversationStore:
         conversation_id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo"
     )
     return sessions
+
+
+async def test_ci_watch_only_wakes_on_new_failures_and_stops_on_merge(
+    store, timer_sessions
+) -> None:
+    """The scheduler and store survive silent checks without losing the last delivered failures."""
+    watch = ci_babysit.watch_for_url("https://github.com/example/app/pull/42")
+    timer = _set_timer(store, repeat=True, seconds=ci_babysit.POLL_SECONDS)
+    store.update(timer.id, trigger_config=watch.model_dump(mode="json"))
+    timer_sessions.set_labels(_CONV_ID, {watch.label: timer.id})
+    enabled = False
+    pr = {
+        "url": watch.url,
+        "author": "Contributor",
+        "state": "OPEN",
+        "is_draft": False,
+        "head_sha": "a" * 40,
+        "checks_supported": True,
+        "checks": {"failing": 0},
+    }
+    # Replace the two external boundaries: reads on the user's machine and model dispatch.
+    read = AsyncMock(return_value={"selected_account": "contributor", "pr": pr})
+    state = SimpleNamespace(ci_babysit_enabled=lambda: enabled, read_ci_pull_request=read)
+    dispatch = AsyncMock()
+    deps = _timer_deps(store, conversation_store=timer_sessions, app_state=state)
+    clock = FakeClock(timer.next_run_at)
+
+    async def poll() -> None:
+        # A new scheduler on each tick keeps the test independent of any in-memory cache.
+        executor = ClaimedRunExecutor(deps, launch_dispatch=dispatch, now=clock.now)
+        scheduler = PersistentTaskScheduler(
+            store,
+            executor.fire,
+            executor.recover,
+            now=clock.now,
+            ci_babysit_enabled=state.ci_babysit_enabled,
+        )
+        await scheduler.poll_once()
+        await _drain(scheduler)
+        clock.advance(ci_babysit.POLL_SECONDS)
+
+    await poll()
+    read.assert_not_awaited()
+    assert not _runs(store, timer)
+    enabled = True
+    await poll()
+    pr["checks"] = {"failing": 1, "runs": [{"bucket": "failing", "name": "unit", "url": "run1"}]}
+    pr["is_draft"] = True
+    await poll()
+    dispatch.assert_not_awaited()
+    pr["is_draft"] = False
+    await poll()
+    dispatch.assert_awaited_once()
+    assert watch.url in dispatch.await_args.args[1].prompt
+    await poll()
+    dispatch.assert_awaited_once()
+    pr["checks"]["runs"][0]["url"] = "run2"
+    await poll()
+    assert dispatch.await_count == 2
+    pr["head_sha"] = "b" * 40
+    await poll()
+    assert dispatch.await_count == 3
+    assert pr["head_sha"] in dispatch.await_args.args[1].prompt
+    pr["state"] = "MERGED"
+    await poll()
+    assert dispatch.await_count == 3
+    assert not timer_sessions.get_labels(_CONV_ID, (watch.label,))
+    assert store.get(timer.id) is None or store.get(timer.id).state == "deleted"
+
+
+@pytest.mark.parametrize("stop", ["owner", "feature"])
+async def test_stopping_a_ci_watch_during_a_host_read_blocks_delivery(
+    store, timer_sessions, stop
+) -> None:
+    watch = ci_babysit.watch_for_url("https://github.com/example/app/pull/42")
+    task = _set_timer(store, repeat=True)
+    store.update(task.id, trigger_config=watch.model_dump(mode="json"))
+    timer_sessions.set_labels(_CONV_ID, {watch.label: task.id})
+    enabled = True
+
+    async def read(*_args):
+        nonlocal enabled
+        if stop == "owner":
+            timer_sessions.delete_label(_CONV_ID, watch.label)
+        else:
+            enabled = False
+        return {
+            "selected_account": "owner",
+            "pr": {
+                "url": watch.url,
+                "state": "OPEN",
+                "author": "owner",
+                "is_draft": False,
+                "head_sha": "a" * 40,
+                "checks_supported": True,
+                "checks": {"failing": 1},
+            },
+        }
+
+    state = SimpleNamespace(ci_babysit_enabled=lambda: enabled, read_ci_pull_request=read)
+    deps = _timer_deps(store, conversation_store=timer_sessions, app_state=state)
+    claimed = _claim_timer(store, repeat=True, task=store.get(task.id))
+    dispatch = AsyncMock()
+    await ClaimedRunExecutor(deps, launch_dispatch=dispatch).fire(claimed.task, claimed.lease)
+    dispatch.assert_not_awaited()
+    assert _runs(store, task)[0].status == "skipped"
+
+
+def test_ci_wakes_are_bounded_and_coalesced_per_head() -> None:
+    watch = ci_babysit.watch_for_url("https://github.com/example/app/pull/42")
+    failed = [{"bucket": "failing", "name": name} for name in ("lint", "unit")]
+    pr = {"head_sha": "a" * 40, "is_draft": False, "checks": {"failing": 2, "runs": failed}}
+    updated, _ = ci_babysit.failure_wake(watch, pr, 100)
+    failed.pop()
+    pr["checks"]["failing"] = 1
+    assert ci_babysit.failure_wake(updated, pr, 200) is None
+    capped = watch.model_copy(update={"wakes": tuple(range(100, 106))})
+    assert ci_babysit.failure_wake(capped, pr, 3699) is None
+    assert ci_babysit.failure_wake(capped, pr, 3700) is not None
+    exhausted = watch.model_copy(update={"wakes": tuple(range(30))})
+    assert ci_babysit.failure_wake(exhausted, pr, 5000) is None
 
 
 def _wake_failure_pause(enabled: bool = True) -> SimpleNamespace:

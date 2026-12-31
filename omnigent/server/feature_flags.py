@@ -70,6 +70,7 @@ class Feature(StrEnum):
     AUTOMATION_RANDOM_MINUTE = "automation_random_minute"
     AUTOMATION_FAILURE_BACKOFF = "automation_failure_backoff"
     SESSION_TIMERS = "session_timers"
+    CI_BABYSIT = "ci_babysit"
     TIMER_WAKE_FAILURE_PAUSE = "timer_wake_failure_pause"
     TIMER_IDENTITY_RETRIES = "timer_identity_retries"
     TIMER_HOST_RETRIES = "timer_host_retries"
@@ -419,6 +420,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.26.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.CI_BABYSIT,
+        description=(
+            "Let a session owner watch their linked GitHub pull requests for failing CI "
+            "and wake the session on new failures. Requires durable session timers."
+        ),
+        owner="server",
+        review_by_release="0.34.0",
     ),
     FeatureDefinition(
         feature=Feature.SESSION_TIMERS,
