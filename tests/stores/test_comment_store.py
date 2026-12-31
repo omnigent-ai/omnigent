@@ -1431,3 +1431,234 @@ def test_delete_conversation_batch_bounds_each_transaction(
     assert store.list_for_conversation(other) == [kept]
     with pytest.raises(ValueError):
         store.delete_conversation_batch(conversation, limit=0)
+
+
+def test_comment_fingerprints_batch_parity_and_sql_budget(
+    store: SqlAlchemyCommentStore, db_uri: str, clock: dict[str, int]
+) -> None:
+    import uuid
+
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.entities.comment import PullRequestCommentAnchor
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests._helpers.statements import recorded_statements
+
+    ids = [f"abcdef{i:026x}" for i in range(205)]
+    anchor = PullRequestCommentAnchor(
+        "https://github.com/acme/app/pull/1", "LEFT", 9, 7, "a" * 40, "b" * 40
+    )
+    expected = {}
+    # Put distinct maxima on both sides of each batch boundary and in the short tails.
+    for i in range(0, len(ids), 20):
+        clock["now"] = 1_000 + i
+        review = store.add(ids[i], "a.py", "review", 0, 1)
+        expected[ids[i]] = CommentsFingerprint(count=1, last_updated_at=review.updated_at)
+    for i in sorted([*range(19, len(ids), 20), 24, 104, 204]):
+        store.add(ids[i], "a.py", "draft", 0, 1)
+        pr = store.add(ids[i], "a.py", "PR", 0, 0, anchor_metadata=anchor)
+        clock["now"] = 2_000 + i
+        store.update_comment(pr.id, ids[i], status="addressed")
+        expected[ids[i]] = CommentsFingerprint(count=2, last_updated_at=clock["now"] * _US)
+
+    ws = current_workspace_id()
+    other = {}
+    with workspace_scope(ws + 1):
+        clock["now"] = 9_000
+        for cid in (ids[0], ids[1], ids[-1]):
+            comment = store.add(cid, "b.py", "other workspace", 0, 1)
+            other[cid] = CommentsFingerprint(count=1, last_updated_at=comment.updated_at)
+
+    setup = (
+        ["PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000"]
+        if store.transaction_engine.dialect.name == "sqlite"
+        else []
+    )
+    for size in (0, 1, 20, 25, 105, 205):
+        batch = [cid.upper() for cid in reversed(ids[:size])]
+        aliases = []
+        if size > 1:
+            batch[0] = str(uuid.UUID(ids[size - 1]))
+            aliases = [batch[0], str(uuid.UUID(ids[0])), ids[0]]
+        for workspace, data, query in ((ws, expected, batch), (ws + 1, other, batch + aliases)):
+            with workspace_scope(workspace), serving_features(set()) as active:
+                with recorded_statements(db_uri) as off_sql:
+                    off = store.get_comments_fingerprints(query)
+                active.add(Feature.BOUNDED_STORE_READS)
+                with recorded_statements(db_uri) as on_sql:
+                    on = store.get_comments_fingerprints(query)
+
+            assert on == off == {cid: data[cid] for cid in ids[:size] if cid in data}
+            if not size:
+                assert off_sql == on_sql == []
+                continue
+            assert len(off_sql) == len(setup) + 1 and off_sql[:-1] == setup
+            aggregate = off_sql[-1].upper()
+            assert "COUNT(" in aggregate and "MAX(" in aggregate and "GROUP BY" in aggregate
+            assert "FORCE INDEX" not in aggregate
+            widths = [sql.count("UNION ALL") + 1 for sql in on_sql if "FROM comments" in sql]
+            assert widths == [min(20, size - start) for start in range(0, size, 20)]
+
+
+def test_comment_fingerprints_invalid_uuid_after_full_batch(store: SqlAlchemyCommentStore) -> None:
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.server.feature_flags import Feature
+    from omnigent.util.uuid import InvalidUuidError
+    from tests._helpers.import_host_harness import serving_features
+
+    ids = [f"{i:032x}" for i in range(20)]
+    store.add(ids[0], "a.py", "first batch", 0, 1)
+    query = [*ids, "z" * 32]
+    with serving_features(set()) as active:
+        with pytest.raises(StatementError) as off:
+            store.get_comments_fingerprints(query)
+        active.add(Feature.BOUNDED_STORE_READS)
+        with pytest.raises(StatementError) as on:
+            store.get_comments_fingerprints(query)
+    assert isinstance(off.value.orig, InvalidUuidError)
+    assert isinstance(on.value.orig, InvalidUuidError)
+    assert on.value.orig.args == off.value.orig.args
+
+
+def test_comment_fingerprints_warmed_single_connection_across_batches(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.pool import QueuePool
+
+    from omnigent.db import utils as db_utils
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests._helpers.statements import recorded_statements
+
+    engine = db_utils.create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setitem(db_utils._engine_cache, db_uri, engine)
+            store = SqlAlchemyCommentStore(db_uri)
+            ids = [f"{i:032x}" for i in range(41)]
+            for cid in ids[::20]:
+                store.add(cid, "a.py", "review", 0, 1)
+            assert isinstance(engine.pool, QueuePool)
+            with db_utils.shared_read_scope(), serving_features(set()) as active:
+                off = store.get_comments_fingerprints(ids)
+                assert set(off) == set(ids[::20])
+                assert engine.pool.checkedout() == 1
+                active.add(Feature.BOUNDED_STORE_READS)
+                with recorded_statements(engines=[engine]) as statements:
+                    assert store.get_comments_fingerprints(ids) == off
+                assert sum("FROM comments" in sql for sql in statements) == 3
+                assert engine.pool.checkedout() == 0
+                assert store.list_for_conversation(ids[-1])
+            assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+def test_comment_fingerprints_d1_raw_batch_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlComment
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    reads = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        sql = payload["sql"]
+        params = payload.get("params") or []
+        assert len(params) <= 100, (sql, len(params))
+        if sql.split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        if "FROM comments" in sql:
+            reads.append(sql)
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            monkeypatch.setitem(db_utils._engine_cache, uri, engine)
+            SqlComment.__table__.create(engine)
+            store = SqlAlchemyCommentStore(uri)
+            ids = [f"deadbeef{i:024x}" for i in range(45)]
+            expected = {}
+            for cid in (ids[0], ids[19], ids[20], ids[39], ids[-1]):
+                comment = store.add(cid, "a.py", "review", 0, 1)
+                expected[cid] = CommentsFingerprint(count=1, last_updated_at=comment.updated_at)
+            with serving_features(set()) as active:
+                off = store.get_comments_fingerprints(ids)
+                assert len(reads) == 1 and "GROUP BY" in reads[0]
+                reads.clear()
+                active.add(Feature.BOUNDED_STORE_READS)
+                assert store.get_comments_fingerprints(ids) == off == expected
+                assert [sql.count("UNION ALL") + 1 for sql in reads] == [20, 20, 5]
+        finally:
+            engine.dispose()
+
+
+def test_comment_fingerprints_primary_key_plans(store: SqlAlchemyCommentStore) -> None:
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.comment_store.sqlalchemy_store import _build_fingerprint_batch_stmt
+    from tests._helpers.import_host_harness import serving_features
+
+    ids = [f"{i:032x}" for i in range(21)]
+    store.add(ids[-1], "a.py", "tail", 0, 1)
+    engine = store.transaction_engine
+    reads = []
+
+    def capture(
+        _conn: Any, _cursor: Any, sql: str, params: Any, context: Any, _many: bool
+    ) -> None:
+        if "FROM comments" in sql:
+            reads.append((sql, params, context.compiled.statement))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with serving_features(set()) as active:
+            off = store.get_comments_fingerprints(ids)
+            active.add(Feature.BOUNDED_STORE_READS)
+            assert store.get_comments_fingerprints(ids) == off
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    legacy, full, tail = reads
+    legacy_mysql = str(legacy[2].compile(dialect=mysql.dialect()))
+    assert "GROUP BY" in legacy_mysql and "FORCE INDEX" not in legacy_mysql
+    for batch, (sql, params, _) in ((ids[:20], full), (ids[20:], tail)):
+        # MySQL accepts ORDER BY/LIMIT directly in each parenthesized UNION branch.
+        stmt = _build_fingerprint_batch_stmt(
+            current_workspace_id(), batch, 500, is_sqlite_family=False
+        )
+        compiled = str(stmt.compile(dialect=mysql.dialect()))
+        assert compiled.count("FROM comments FORCE INDEX (PRIMARY)") == len(batch)
+        if engine.dialect.name == "sqlite":
+            with engine.connect() as conn:
+                plan = [
+                    row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)
+                ]
+            seeks = [step for step in plan if "SEARCH comments" in step]
+            assert len(seeks) == len(batch), plan
+            assert all("workspace_id=? AND conversation_id=?" in step for step in seeks), plan
+            assert not any("SCAN comments" in step or "TEMP B-TREE" in step for step in plan), plan
