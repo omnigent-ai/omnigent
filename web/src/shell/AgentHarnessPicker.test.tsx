@@ -10,6 +10,7 @@ import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { StoryQueryRouter } from "@/storybook/StoryProviders";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { writeHideUnconfiguredHarnesses } from "@/lib/harnessVisibilityPreferences";
+import { readNewChatPickerCache, writeNewChatPickerCache } from "@/lib/newChatPickerCache";
 import {
   HIDDEN_PICKER_AGENTS_STORAGE_KEY,
   writeHiddenPickerAgents,
@@ -102,6 +103,9 @@ function renderPicker(props: {
   hasAgents?: boolean;
   host?: Host;
   onPrefetchEntries?: (ids: string[]) => void;
+  triggerDetails?: { label: string; value: string }[];
+  loading?: boolean;
+  cacheKey?: string;
 }) {
   const picker = (open = props.open, openNonce = props.openNonce) => (
     <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>
@@ -130,6 +134,9 @@ function renderPicker(props: {
             onCreateCustomAgent={() => undefined}
             sandboxSelected={props.sandboxSelected ?? false}
             allowCreateCustomAgent={props.allowCreateCustomAgent ?? true}
+            triggerDetails={props.triggerDetails}
+            loading={props.loading}
+            cacheKey={props.cacheKey}
           />
         </TooltipProvider>
       </StoryQueryRouter>
@@ -534,4 +541,110 @@ describe("AgentHarnessPicker per-entry visibility", () => {
       expect(screen.queryByTestId("new-chat-landing-all-hidden") !== null).toBe(pointsAtSettings);
     },
   );
+});
+
+describe("AgentHarnessPicker trigger for an agent on a harness", () => {
+  const reviewer = agent({
+    id: "agent-reviewer",
+    name: "reviewer",
+    display_name: "Reviewer",
+    harness: "codex-native",
+    builtin: false,
+    mine: true,
+  });
+  const codexDetails = [
+    { label: "Model", value: "GPT-5.5" },
+    { label: "Effort", value: "High" },
+  ];
+  const trigger = () => screen.getByTestId("new-chat-landing-agent-select");
+
+  it("names the selected custom agent before its model and effort", () => {
+    renderPicker({
+      harnessEntries: [codex],
+      agentEntries: [reviewer],
+      effectiveAgentId: reviewer.id,
+      agentLabel: "Reviewer",
+      triggerDetails: codexDetails,
+    });
+
+    expect(screen.getByTestId("new-chat-landing-agent-config-value")).toHaveTextContent(
+      "ReviewerGPT-5.5High",
+    );
+    expect(trigger()).toHaveAccessibleName("Reviewer, Model GPT-5.5, Effort High");
+  });
+
+  it("names a server-registered agent that the picker groups with the harnesses", () => {
+    const serverAgent = agent({
+      id: "agent-triage",
+      name: "triage",
+      display_name: "Triage",
+      harness: "codex-native",
+      builtin: false,
+    });
+    renderPicker({
+      harnessEntries: [codex, serverAgent],
+      agentEntries: [],
+      effectiveAgentId: serverAgent.id,
+      agentLabel: "Triage",
+      triggerDetails: codexDetails,
+    });
+
+    expect(screen.getByTestId("new-chat-landing-agent-name-value")).toHaveTextContent("Triage");
+    expect(trigger()).toHaveAccessibleName("Triage, Model GPT-5.5, Effort High");
+  });
+
+  it("keeps a bare harness pick to its model and effort", () => {
+    renderPicker({
+      harnessEntries: [codex],
+      agentEntries: [reviewer],
+      effectiveAgentId: codex.id,
+      agentLabel: "Codex",
+      triggerDetails: codexDetails,
+    });
+
+    expect(screen.queryByTestId("new-chat-landing-agent-name-value")).toBeNull();
+    expect(screen.getByTestId("new-chat-landing-agent-config-value")).toHaveTextContent(
+      "GPT-5.5High",
+    );
+  });
+
+  it("does not repeat an agent name the trigger already shows instead of a model", () => {
+    renderPicker({
+      harnessEntries: [codex],
+      agentEntries: [polly],
+      effectiveAgentId: polly.id,
+      agentLabel: "Polly",
+      triggerDetails: [{ label: "SDK", value: "Genie" }],
+    });
+
+    expect(screen.queryByTestId("new-chat-landing-agent-name-value")).toBeNull();
+    expect(screen.getByTestId("new-chat-landing-agent-model-value")).toHaveTextContent("Polly");
+  });
+
+  const cacheKey = "omnigent:new-chat-picker:test-agent-name";
+  afterEach(() => writeNewChatPickerCache(cacheKey, null));
+
+  it("keeps the agent name in the preview shown while the picker loads", () => {
+    const view = renderPicker({
+      harnessEntries: [codex],
+      agentEntries: [reviewer],
+      effectiveAgentId: reviewer.id,
+      agentLabel: "Reviewer",
+      triggerDetails: codexDetails,
+      cacheKey,
+    });
+    view.unmount();
+    expect(readNewChatPickerCache(cacheKey)?.agentName).toBe("Reviewer");
+
+    renderPicker({
+      harnessEntries: [],
+      agentEntries: [],
+      effectiveAgentId: null,
+      hasAgents: false,
+      loading: true,
+      cacheKey,
+    });
+    expect(screen.getByTestId("new-chat-landing-agent-name-value")).toHaveTextContent("Reviewer");
+    expect(screen.getByTestId("new-chat-landing-agent-model-value")).toHaveTextContent("GPT-5.5");
+  });
 });

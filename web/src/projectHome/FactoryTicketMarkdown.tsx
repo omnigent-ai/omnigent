@@ -240,21 +240,25 @@ export function TicketMarkdown({
   sessionId,
   projectId,
   className,
+  allowLongTokens,
   personMentions,
   roleMentions,
   linkComponent,
   linkedPullRequests,
   incompleteAt,
+  maxMarkdownLength,
 }: {
   children: string;
   sessionId?: string | null;
   projectId?: string;
   className?: string;
+  allowLongTokens?: boolean;
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
   linkComponent?: NonNullable<ComponentProps<typeof ProseMarkdown>["components"]>["a"];
   linkedPullRequests?: LoadedTicketPullRequests;
   incompleteAt?: number;
+  maxMarkdownLength?: number;
 }) {
   const pullRequests = useTicketPullRequestReferences(linkedPullRequests);
   return (
@@ -283,8 +287,10 @@ export function TicketMarkdown({
                     : false
                 }
                 allowWorkspaceImages={Boolean(projectId)}
+                allowLongTokens={allowLongTokens}
                 personMentions={personMentions}
                 roleMentions={roleMentions}
+                maxMarkdownLength={maxMarkdownLength}
               >
                 {document}
               </ProseMarkdown>

@@ -198,6 +198,8 @@ export interface SettingsAvailability {
   sessionTitleInstructions: boolean;
   /** The server stores each user's coding agent mode. */
   codingAgentMode: boolean;
+  /** The server stores the caller's default system prompt for new sessions. */
+  defaultSystemPrompt: boolean;
   /** The server offers the proactive agent. */
   proactiveAgent: boolean;
   /** The server offers the current user managed memory. */

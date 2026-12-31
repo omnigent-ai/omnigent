@@ -17,6 +17,7 @@ import pytest
 
 from omnigent.harnesses.claude_native.bridge import (
     REQUEST_SESSION_ID_ENV_VAR,
+    ClaudeAddDirectoryPrompt,
     ClaudeComposerNotCleared,
     ClaudeInputBoxOccupied,
     ClaudePromptTimeout,
@@ -25,7 +26,7 @@ from omnigent.harnesses.claude_native.bridge import (
 )
 from omnigent.inner import claude_native_executor
 from omnigent.inner.claude_native_executor import ClaudeNativeExecutor
-from omnigent.inner.executor import ExecutorError, TurnComplete
+from omnigent.inner.executor import ExecutorError, TextChunk, TurnComplete
 
 _REFUSAL = "Answer the pending Claude question or permission request before sending a message."
 _NOT_CLEARED = (
@@ -515,3 +516,59 @@ async def test_a_terminal_dialog_that_awaits_no_answer_is_reported_at_once(
     assert events[0].undelivered is True
     assert pane.deliveries == 1
     assert pane.polls == 0
+
+
+def _add_directory_prompt() -> ClaudeAddDirectoryPrompt:
+    return ClaudeAddDirectoryPrompt(
+        "Claude Code is waiting for an answer in its terminal (Adding a new directory:)",
+        directory="/tmp",
+        options=("No, start without it", "Yes, add it"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_add_directory_question_says_once_that_the_message_waits_for_the_answer(
+    pane: _Pane, tmp_path: Path
+) -> None:
+    """The chat says what Claude Code asks and which choices answer it, then the message goes."""
+    pane.refusals = [_add_directory_prompt(), _add_directory_prompt()]
+    pane.pending_polls = 0
+    pane.dialog_polls = 2
+
+    events = await _run(tmp_path)
+
+    assert events == [
+        TextChunk(text=_add_directory_prompt().waiting_message),
+        TurnComplete(response=None),
+    ], "One waiting message, however often the question refuses the retry."
+    assert '"No, start without it" or "Yes, add it"' in events[0].text
+    assert pane.delivered == ["hello from the web"]
+    assert pane.deliveries == 3
+    assert pane.kills == 0
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_add_directory_question_names_the_manual_step(
+    pane: _Pane, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the hold the error card names the question and the choice to make, not a dismissal."""
+    monkeypatch.setattr(claude_native_executor, "_MESSAGE_HOLD_S", 0.05, raising=False)
+    monkeypatch.setattr(claude_native_executor, "_MESSAGE_HOLD_POLL_S", 0.01, raising=False)
+    pane.refusals = [_add_directory_prompt()]
+    pane.pending_polls = 0
+    pane.dialog_polls = 10**6
+
+    events = await _run(tmp_path)
+
+    assert len(events) == 2 and isinstance(events[0], TextChunk)
+    error = events[1]
+    assert isinstance(error, ExecutorError)
+    assert error.code == "claude_terminal_dialog_open"
+    assert error.title == "Claude Code is asking whether to add /tmp"
+    assert error.remediation == (
+        'Open Claude Code\'s terminal and choose "No, start without it" or '
+        '"Yes, add it", then resend your message.'
+    )
+    assert error.undelivered is True
+    assert pane.delivered == []
+    assert pane.kills == 0

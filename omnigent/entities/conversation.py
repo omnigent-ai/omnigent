@@ -364,6 +364,8 @@ class StartupInputOptions(BaseModel):
     factory_level_cap: SkipJsonSchema[int | None] = None
     factory_source_session_id: SkipJsonSchema[str | None] = None
     factory_delivery: SkipJsonSchema[bool] = False
+    #: Server-only: the connection delivery a validated forward's notice names.
+    factory_connection_delivery: SkipJsonSchema[dict[str, str] | None] = None
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.
