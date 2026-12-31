@@ -1567,7 +1567,7 @@ describe("Sidebar session list", () => {
       renderSidebar(true, "/settings", undefined, undefined, [], onClose);
 
       expect(screen.getByRole("complementary", { name: "Conversations" })).toHaveClass(
-        "max-md:w-[var(--sidebar-width)]",
+        "max-md:w-[var(--omnigent-sidebar-width)]",
       );
       // Docked beside the page, the sidebar keeps its separator and adds a
       // pointer-only band that straddles the divider for a finger.

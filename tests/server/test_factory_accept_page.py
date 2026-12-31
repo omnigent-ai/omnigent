@@ -71,7 +71,7 @@ def ready(request: pytest.FixtureRequest) -> tuple[Any, Any, Any]:
     # The rule watches the provider instance its occurrences come from.
     rule = replace(_rule(project, _task(tasks), "jira", "current"), provider_instance=RESTRICTED)
     rules = ConnectionRuleStore(beta)
-    assert rules.put(rule, expected_revision=None)
+    assert rules.put(rule)
     return beta, rules, rule
 
 
@@ -149,18 +149,20 @@ def test_replay_and_restricted_payload(ready: Any) -> None:
 
 @pytest.mark.parametrize("fence", ["task", "missing", "paused", "source_scope", "account_ref"])
 def test_stale_watcher_writes_nothing(ready: Any, fence: str) -> None:
-    beta, rules, rule = ready
+    beta, _, rule = ready
     if fence == "missing":
         rule = replace(rule, id=uuid.uuid4().hex)
     elif fence == "paused":
-        assert rules.put(replace(rule, revision=2, desired_state="paused"), expected_revision=1)
+        _write_rule(beta, rule, desired_state="paused")
     # The source authority changes under the same task after the page was fetched.
     elif fence == "source_scope":
-        changed = replace(rule, revision=2, source_scope={"project": "OTHER"})
-        assert rules.put(changed, expected_revision=1)
+        _write_rule(beta, rule, source_scope={"project": "OTHER"})
     elif fence == "account_ref":
-        account = replace(rule.account_ref, connection_ref="other")
-        assert rules.put(replace(rule, revision=2, account_ref=account), expected_revision=1)
+        account = {
+            "connection_ref": "other",
+            "principal_user_id": rule.account_ref.principal_user_id,
+        }
+        _write_rule(beta, rule, account_ref=account)
     task = "stale" if fence == "task" else rule.manager_task_id
     with recorded_statements(engines=[beta._engine]) as statements:
         result = beta.accept_page(rule, task, PageResult((occurrence(),)))
@@ -349,7 +351,7 @@ def test_workspace_isolation(ready: Any) -> None:
         assert beta.accept_page(rule, rule.manager_task_id, page).stale
         assert checkpoint(beta, rule) is None
         assert receipts(beta, rule) == []
-        assert rules.put(rule, expected_revision=None)
+        assert rules.put(rule)
         assert beta.accept_page(rule, rule.manager_task_id, page).accepted == 1
         assert len(receipts(beta, rule)) == 1
     assert len(receipts(beta, rule)) == 1
@@ -397,7 +399,7 @@ def test_counter_invariant_after_accept_replay_stale_and_full(ready: Any) -> Non
     ).backlog_full
     assert_backlog_matches_receipts(beta, rule)
     other = replace(rule, id=uuid.uuid4().hex)
-    assert rules.put(other, expected_revision=None)
+    assert rules.put(other)
     assert (
         beta.accept_page(other, other.manager_task_id, PageResult((occurrence("other"),))).accepted
         == 1
@@ -467,7 +469,7 @@ def test_transition_missing_does_not_initialize_counters(ready: Any, db_uri: str
 def test_recount_repairs_drift_and_removes_zero_connection(ready: Any) -> None:
     beta, rules, rule = ready
     other = replace(rule, id=uuid.uuid4().hex)
-    assert rules.put(other, expected_revision=None)
+    assert rules.put(other)
     beta.accept_page(
         rule, rule.manager_task_id, PageResult((occurrence("one"), occurrence("two")))
     )
@@ -560,7 +562,7 @@ def test_receipt_cap_refuses_whole_page(ready: Any, monkeypatch: pytest.MonkeyPa
     saved_checkpoint = checkpoint(beta, rule)
     backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
     fresh = replace(rule, id=uuid.uuid4().hex)
-    assert rules.put(fresh, expected_revision=None)
+    assert rules.put(fresh)
     assert fresh.id not in backlog.payload["project_by_connection"]
     result = beta.accept_page(
         fresh,
@@ -922,7 +924,7 @@ def test_real_receipt_cap_refuses_page_and_changes_nothing(ready: Any) -> None:
     before = checkpoint(beta, rule)
     backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
     fresh = replace(rule, id=uuid.uuid4().hex)
-    assert rules.put(fresh, expected_revision=None)
+    assert rules.put(fresh)
     assert fresh.id not in backlog.payload["project_by_connection"]
     page = PageResult((occurrence("next"),), next_cursor="after")
     result = beta.accept_page(fresh, fresh.manager_task_id, page)
@@ -1002,7 +1004,7 @@ def test_disconnect_last_connection_keeps_dedupe_history_for_reconnect(ready: An
     # Remove the rule, then connect a new one for the same source and destination.
     assert beta.delete_doc(rule.project_id, "connection_rule", rule.id)
     again = replace(rule, id=uuid.uuid4().hex)
-    assert rules.put(again, expected_revision=None)
+    assert rules.put(again)
     replay = beta.accept_page(again, again.manager_task_id, page)
     assert (replay.accepted, replay.duplicate, replay.dropped) == (0, 3, 0)
     assert {doc.key for doc in receipts(beta, rule)} == keys
@@ -1021,7 +1023,7 @@ def test_kept_history_cannot_be_reobserved_by_new_rule(ready: Any) -> None:
     beta.accept_page(rule, rule.manager_task_id, PageResult())
     assert beta.delete_doc(rule.project_id, "connection_rule", rule.id)
     other = replace(rule, id=uuid.uuid4().hex)
-    assert rules.put(other, expected_revision=None)
+    assert rules.put(other)
     older = occurrence("even-older", when=TIME - timedelta(seconds=1))
     result = beta.accept_page(other, other.manager_task_id, PageResult((older, old)))
     # The new rule has no low water yet, so only the kept receipt for "old" dedupes it.
@@ -1031,7 +1033,7 @@ def test_kept_history_cannot_be_reobserved_by_new_rule(ready: Any) -> None:
 def test_recount_removes_deleted_rule_from_registry(ready: Any) -> None:
     beta, rules, rule = ready
     other = replace(rule, id=uuid.uuid4().hex)
-    assert rules.put(other, expected_revision=None)
+    assert rules.put(other)
     beta.accept_page(rule, rule.manager_task_id, PageResult())
     beta.accept_page(other, other.manager_task_id, PageResult())
     assert beta.recount_delivery_backlog(rule.project_id).recounted
@@ -1115,7 +1117,7 @@ def test_stored_authority_matches_under_both_locks(ready: Any, target: Any) -> N
 def test_stored_authority_rejects_stale_decision(
     ready: Any, db_uri: str, target: Any, change: str
 ) -> None:
-    beta, rules, rule = ready
+    beta, _, rule = ready
     item = replace(occurrence(), provider_instance=rule.provider_instance)
     if change == "provider_instance":
         item = replace(item, provider_instance="other")
@@ -1123,11 +1125,9 @@ def test_stored_authority_rejects_stale_decision(
         item = replace(item, provider="linear")
     beta.accept_page(rule, rule.manager_task_id, PageResult((item,)))
     if change == "authority":
-        assert rules.put(
-            replace(rule, revision=2, source_scope={"project": "OTHER"}), expected_revision=1
-        )
+        _write_rule(beta, rule, source_scope={"project": "OTHER"})
     elif change == "paused":
-        assert rules.put(replace(rule, revision=2, desired_state="paused"), expected_revision=1)
+        _write_rule(beta, rule, desired_state="paused")
     elif change == "deleted":
         assert beta.delete_doc(rule.project_id, "connection_rule", rule.id)
     elif change == "legacy":
@@ -1158,12 +1158,10 @@ def test_stored_authority_rejects_stale_decision(
 
 
 def test_invalidation_skips_the_authority_recheck(ready: Any) -> None:
-    beta, rules, rule = ready
+    beta, _, rule = ready
     item = occurrence()
     beta.accept_page(rule, rule.manager_task_id, PageResult((item,)))
-    assert rules.put(
-        replace(rule, revision=2, source_scope={"project": "OTHER"}), expected_revision=1
-    )
+    _write_rule(beta, rule, source_scope={"project": "OTHER"})
     assert beta.delete_doc(rule.project_id, "connection_rule", rule.id)
     result = beta.transition_delivery(
         rule.project_id,
@@ -1192,22 +1190,25 @@ def assignment(changelog_id: str, when: datetime) -> SourceOccurrence:
     )
 
 
+def _write_rule(beta: Any, rule: Any, **changes: Any) -> None:
+    """Write *rule*'s stored fields as its lifecycle steps do, outside the rule's revision."""
+    assert beta.update_claim_metadata(
+        rule.project_id, "connection_rule", rule.id, changes, claim_kind=None
+    )
+
+
 @pytest.mark.parametrize("repaired", [False, True])
 def test_lost_acknowledgment_and_reassignment_around_watcher_repair(
     ready: Any, request: pytest.FixtureRequest, repaired: bool
 ) -> None:
-    beta, rules, rule = ready
+    beta, _, rule = ready
     first = PageResult((assignment("10001", TIME),), next_cursor="after-10001")
     assert beta.accept_page(rule, rule.manager_task_id, first).accepted == 1
     if repaired:
         # Repair gives the watcher a new manager task; only that task may accept pages.
         _, _, _, tasks, _ = request.getfixturevalue("connections")
-        repaired_rule = replace(
-            rule,
-            manager_task_id=_task(tasks).id,
-            revision=rule.revision + 1,
-        )
-        assert rules.put(repaired_rule, expected_revision=rule.revision)
+        repaired_rule = replace(rule, manager_task_id=_task(tasks).id)
+        _write_rule(beta, repaired_rule, manager_task_id=repaired_rule.manager_task_id)
         assert beta.accept_page(rule, rule.manager_task_id, first).stale
         rule = repaired_rule
     before = receipts(beta, rule)
@@ -1234,20 +1235,17 @@ def test_lost_acknowledgment_and_reassignment_around_watcher_repair(
 def test_checkpoint_progress_is_bound_to_its_source_authority(
     ready: Any, request: pytest.FixtureRequest, edit: str
 ) -> None:
-    beta, rules, rule = ready
+    beta, _, rule = ready
     beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence("a"),)))
     beta.accept_page(rule, rule.manager_task_id, PageResult(next_cursor="a-cursor"))
     assert checkpoint(beta, rule).payload["low_water"] == TIME.timestamp()
     if edit == "source":
-        edited = replace(rule, revision=2, source_scope={"project": "OTHER"})
+        edited = replace(rule, source_scope={"project": "OTHER"})
+        _write_rule(beta, edited, source_scope=edited.source_scope)
     else:
         _, _, _, tasks, _ = request.getfixturevalue("connections")
-        edited = replace(
-            rule,
-            revision=2,
-            manager_task_id=_task(tasks).id,
-        )
-    assert rules.put(edited, expected_revision=1)
+        edited = replace(rule, manager_task_id=_task(tasks).id)
+        _write_rule(beta, edited, manager_task_id=edited.manager_task_id)
     task = edited.manager_task_id
     retry = beta.accept_page(edited, task, PageResult(retry_reason="provider_unavailable"))
     late = occurrence("b", when=TIME - timedelta(seconds=OVERLAP_SECONDS + 1))
@@ -1299,7 +1297,7 @@ def test_damaged_backlog_is_unreadable_on_the_unlocked_path(ready: Any, db_uri: 
     beta, rules, rule = ready
     # A rule in another project, so an empty backlog would point the check at the wrong one.
     rule = replace(rule, id=uuid.uuid4().hex, project_id=uuid.uuid4().hex)
-    assert rules.put(rule, expected_revision=None)
+    assert rules.put(rule)
     item = replace(occurrence(), provider_instance=rule.provider_instance)
     assert beta.accept_page(rule, rule.manager_task_id, PageResult((item,))).accepted == 1
     before = receipts(beta, rule)
