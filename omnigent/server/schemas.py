@@ -2482,6 +2482,8 @@ class SessionFamily(BaseModel):
     id: str
     representative_id: str | None
     representative_title: str | None = None
+    # The representative is a worker that a role session in this family started.
+    role_created: bool = False
     pinned: bool = False
     pinned_at: str | None = None
 
@@ -6817,6 +6819,25 @@ class SessionTitleInstructionsResponse(BaseModel):
     max_chars: int
 
 
+class DefaultSystemPromptRequest(BaseModel):
+    """Replace the caller's default system prompt; null or blank clears it.
+
+    The stripped value may hold at most 8,000 characters. The raw bound only caps
+    request size before stripping.
+    """
+
+    instructions: str | None = Field(..., max_length=32_000)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class DefaultSystemPromptResponse(BaseModel):
+    """The caller's saved default system prompt and the limit the server enforces."""
+
+    instructions: str | None
+    max_chars: int
+
+
 # ── Projects ──────────────────────────────────────────────────────
 
 
@@ -6893,6 +6914,8 @@ class SessionProjectSummary(BaseModel):
     :param icon: Chosen emoji icon from ``config``, or ``None`` when unset.
     :param muted: Whether the owner muted the project's notifications.
     :param factory_enabled: Whether the project's config enables Factory.
+    :param sessions_follow_project_acl: Whether the project's Share alone gives its sessions'
+        access now, so they refuse their own shares. Sent only when true.
     """
 
     id: str
@@ -6900,6 +6923,7 @@ class SessionProjectSummary(BaseModel):
     icon: str | None = None
     muted: bool = False
     factory_enabled: bool = False
+    sessions_follow_project_acl: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class CreateProjectRequest(BaseModel):

@@ -149,6 +149,7 @@ def link_home_space(
         changes={HOME_SPACE_SETTING: space_id},
         actor_level=caller.level,
         authorize=authorize,
+        home_space_caller="agent",
     )
     if updated is None:
         raise not_found()

@@ -16,11 +16,15 @@ from omnigent.server.schemas import SessionFamily
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.server.sharing_settings import SiblingSessionDestinations
 from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationStore,
     ProjectFence,
     family_pinned_label_key,
+    family_representative,
+    is_agent_created,
 )
 from omnigent.stores.permission_store import PermissionStore
 
@@ -127,6 +131,18 @@ async def complete_sibling_creation(
         raise
 
 
+def _role_created(representative: Conversation, members: list[Conversation]) -> bool:
+    """Whether a role session in *members* started *representative* in its own project."""
+    labels = representative.labels or {}
+    creator = labels.get(CREATED_BY_SESSION_LABEL_KEY)
+    return is_agent_created(labels) and any(
+        member.id == creator
+        and PROJECT_IDENTITY_LABEL_KEY in (member.labels or {})
+        and member.project_id == representative.project_id
+        for member in members
+    )
+
+
 def project_families(
     conversations: ConversationStore,
     permissions: PermissionStore | None,
@@ -177,12 +193,12 @@ def project_families(
         seen.add(family_id)
         members = members_by_family.get(family_id, [])
         owned = [member for member in members if member.id in member_owners]
-        active = [member for member in owned if not member.archived]
-        representative = (active or owned)[0] if owned else None
+        representative = family_representative(owned, family_id)
         info = SessionFamily(
             id=family_id,
             representative_id=representative.id if representative else None,
             representative_title=representative.title if representative else None,
+            role_created=representative is not None and _role_created(representative, owned),
             pinned=pin_key in item.labels,
             pinned_at=item.labels.get(pin_key),
         )

@@ -163,11 +163,14 @@ def test_a_live_item_matches_until_it_expires() -> None:
     assert find_duplicate(_Lookup({}), "alice", _INPUTS, now=1).existing is None  # type: ignore[arg-type]
 
 
-def test_dismissed_items_still_suppress() -> None:
-    item = _item(status="dismissed", resolution="not_relevant")
+@pytest.mark.parametrize("reason", ["not_relevant", "withdrawn", "action_taken"])
+def test_only_a_withdrawn_resolution_allows_replacement(reason: str) -> None:
+    item = _item(status="done" if reason == "action_taken" else "dismissed", resolution=reason)
     lookup = _Lookup({dedupe_key(_INPUTS): item})
-
-    assert find_duplicate(lookup, "alice", _INPUTS, now=1).existing == item  # type: ignore[arg-type]
+    match = find_duplicate(lookup, "alice", _INPUTS, now=1)  # type: ignore[arg-type]
+    assert (match.existing, match.expired) == (
+        (None, item) if reason == "withdrawn" else (item, None)
+    )
 
 
 def test_legacy_versions_still_match(monkeypatch: pytest.MonkeyPatch) -> None:
