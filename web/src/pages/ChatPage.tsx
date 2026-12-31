@@ -5138,7 +5138,7 @@ function ComposerImpl(
     });
   };
 
-  // Takes a queued row back out of the queue into the composer, as ↑ and Ctrl+C do.
+  // Shared by ↑ and Ctrl+C.
   const recallQueuedMessage = (ta: ComposerTextTarget, queued: QueuedMessage) => {
     resetCursor();
     restoreFiles(queued.files ?? []);
@@ -5173,7 +5173,7 @@ function ComposerImpl(
       composerEmptyForRecall && draft.quotes.length === 0 && !hasPendingInitialMessage
         ? unansweredPromptText(blocks, pendingUserMessages)
         : null;
-    // An unsent first message is put back by the stop itself.
+    // Nothing to put back (a draft, an answered prompt), so only stop, as Esc does.
     if (prompt === null) {
       onStop();
       return true;
