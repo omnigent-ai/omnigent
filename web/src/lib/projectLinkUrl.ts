@@ -1,3 +1,4 @@
+import { isPlainPrimaryClick } from "./isPlainPrimaryClick";
 import { parseHttpUrl } from "./openLinkInApp";
 import {
   projectFileContentViewerUrl,
@@ -45,15 +46,7 @@ export function openProjectLinkViewer(
   href: string,
   rebasePath: (path: string) => string,
 ): void {
-  if (
-    event.defaultPrevented ||
-    event.button !== 0 ||
-    event.ctrlKey ||
-    event.metaKey ||
-    event.shiftKey ||
-    event.altKey
-  )
-    return;
+  if (!isPlainPrimaryClick(event)) return;
   const viewer = projectFileContentViewerUrl(href, rebasePath);
   if (!viewer) return;
   event.preventDefault();
