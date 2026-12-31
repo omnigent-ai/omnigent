@@ -6777,10 +6777,11 @@ async def test_factory_native_override_keeps_its_own_permission_default(
 
 # Both create formats check the normalized spec mode before persistence.
 @pytest.mark.parametrize(
-    ("path", "mode", "status"),
+    ("path", "harness", "mode", "status"),
     [
-        ("json", " auto ", 400),
-        ("multipart", " bypassPermissions ", 400),
+        ("json", "cursor", " auto ", 400),
+        ("multipart", "cursor", " bypassPermissions ", 400),
+        ("multipart", "claude-sdk", " default ", 400),
     ],
 )
 async def test_factory_session_create_checks_normalized_permission_modes(
@@ -6788,13 +6789,14 @@ async def test_factory_session_create_checks_normalized_permission_modes(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     path: str,
+    harness: str,
     mode: str,
     status: int,
 ) -> None:
-    """Both create formats judge the permission mode the Cursor worker will use."""
+    """Create validation follows the worker's permission-mode spelling rules."""
     from tests._helpers.session import post_session_bundle
 
-    executor = f"harness: cursor\n    permission_mode: {json.dumps(mode)}"
+    executor = f"harness: {harness}\n    permission_mode: {json.dumps(mode)}"
     agent_id = uuid.uuid4().hex
     monkeypatch.setitem(AGENT_SPECS, agent_id, ("approval-worker", executor))
     client = client_for("factory")
@@ -6823,7 +6825,11 @@ async def test_factory_session_create_checks_normalized_permission_modes(
         )
     assert response.status_code == status, response.text
     if status == 400:
-        assert "skips approval" in response.text
+        if harness == "claude-sdk":
+            assert "Unrecognized permission_mode" in response.text
+            assert "without surrounding whitespace" in response.text
+        else:
+            assert "skips approval" in response.text
         assert conversations.list_conversations(limit=100, kind=None).data == before
     else:
         assert conversations.get_conversation(response.json()["id"]) is not None
@@ -6870,6 +6876,29 @@ async def test_factory_session_edit_checks_normalized_permission_label(
         assert "Unrecognized permission_mode" in response.text
         assert "without surrounding whitespace" in response.text
         assert conversations.get_conversation(target.id) == target
+
+
+async def test_role_session_edit_checks_exact_permission_mode(
+    client_for: Any, db_uri: str
+) -> None:
+    """Role edits explain padded values using the refusal's permission-mode rules."""
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    target = conversations.create_conversation(
+        agent_id=NATIVE_AGENT_ID,
+        project_id=project_id,
+        harness_override="cursor",
+        labels={ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"},
+    )
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, target.id, LEVEL_OWNER)
+    response = await client.patch(
+        f"/v1/sessions/{target.id}", json={"permission_mode": " ask "}, headers=HEADERS
+    )
+    assert response.status_code == 400, response.text
+    assert "Unrecognized permission_mode" in response.text
+    assert "without surrounding whitespace" in response.text
+    assert conversations.get_conversation(target.id) == target
 
 
 # Cross-host creates distinguish inherited restrictions from an ordinary creator's guard.

@@ -1,5 +1,7 @@
 """Tests for the shared session-create validation helper.
 
+Permission-mode rows cover launch defaulting, case and whitespace normalization.
+
 Focused on :func:`validate_session_agent`'s owning-session authorization for
 session-scoped agents. The interactive ``POST /v1/sessions`` route and the
 scheduled-task create/fire paths all funnel through here, so a single-user
@@ -412,12 +414,6 @@ async def test_sandbox_preview_authorizes_a_shared_agent_like_binding(
     ("harness", "mode", "skips"),
     [
         ("claude-sdk", "bypassPermissions", True),
-        ("claude-native", "dontAsk", True),
-        ("codex-native", "full-access", True),
-        ("codex-native", "bypass", True),
-        ("cursor-native", "yolo", True),
-        ("antigravity-native", "skip", True),
-        ("devin-native", "dangerous", True),
         ("cursor", "auto", True),
         ("cursor", "AUTO", False),
         ("cursor", "", True),

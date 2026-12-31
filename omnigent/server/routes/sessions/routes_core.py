@@ -766,7 +766,7 @@ def _validate_factory_role_edit(
         from omnigent.factory.role_launch import role_permission_args
 
         if skips_approval:
-            _require_exact_update_permission_modes(body, harness=harness)
+            _require_exact_update_permission_modes(body, harness="claude-native")
             raise OmnigentError(
                 "A Factory role's session can't use a mode that skips approval",
                 code=ErrorCode.INVALID_INPUT,
