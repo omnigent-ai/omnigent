@@ -78,6 +78,7 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
@@ -85,6 +86,7 @@ from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import AGENT_REPORTED_ERROR_CODES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
 from omnigent.server.scheduled.rrule import RRuleSearchError
 from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_ERROR_CODE,
@@ -1420,6 +1422,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.scheduled_task_store",
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.scheduled_task_store",
+            reuse_shared_reads=False,
         )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
@@ -3686,6 +3693,43 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         """Seek the expired-claims index: pending runs have status ``scheduled`` and no lease."""
         if limit < 1:
             raise ValueError("The page size (limit) for fetching pending runs must be at least 1.")
+        if bounded_store_reads_p1_enabled():
+            scheduled_code = encode_scheduled_task_run_status("scheduled")
+            columns = (SqlScheduledTaskRun.workspace_id, SqlScheduledTaskRun.id)
+            page_cap = 500
+            release_shared_read_session(self._engine)
+            collected: builtins.list[ScheduledTaskRun] = []
+            cursor: TaskCursor | None = after
+            while len(collected) < limit:
+                page_limit = min(page_cap, max(limit - len(collected), 100))
+                stmt = (
+                    select(SqlScheduledTaskRun)
+                    .with_hint(
+                        SqlScheduledTaskRun,
+                        "FORCE INDEX (ix_scheduled_task_runs_expired_claims)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlScheduledTaskRun.status == scheduled_code,
+                        SqlScheduledTaskRun.lease_expires_at.is_(None),
+                    )
+                    .order_by(*columns)
+                    .limit(page_limit)
+                )
+                if cursor is not None:
+                    stmt = stmt.where(self._cursor_after(columns, cursor))
+                with self._unshared_session("discover_pending_runs") as session:
+                    page = list(session.scalars(stmt).all())
+                for row in page:
+                    if row.trigger_key is not None:
+                        collected.append(_run_to_entity(row))
+                        if len(collected) >= limit:
+                            break
+                if len(page) < page_limit:
+                    break
+                cursor = (page[-1].workspace_id, page[-1].id)
+            return collected
+
         with self._session("discover_pending_runs") as session:
             columns = (SqlScheduledTaskRun.workspace_id, SqlScheduledTaskRun.id)
             stmt = (

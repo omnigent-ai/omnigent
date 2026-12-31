@@ -5800,3 +5800,251 @@ def test_a_failure_is_recorded_even_if_its_wait_cannot_be_worked_out(
     monkeypatch.setattr(sqlalchemy_store, "next_scheduled_time", out_of_time)
     assert _start(store, task.id, run=run).status == "failed"
     assert store.get(task.id).next_run_at == run.scheduled_at + 120
+
+
+def test_pending_runs_empty_and_invalid_limits(store: SqlAlchemyScheduledTaskStore) -> None:
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    for enabled in (set(), {Feature.BOUNDED_STORE_READS_P1}):
+        with serving_features(enabled):
+            for limit in (-1, 0):
+                with pytest.raises(ValueError, match="at least 1"):
+                    store.list_pending_runs(limit=limit)
+            assert store.list_pending_runs(limit=1) == []
+
+
+@pytest.mark.parametrize(
+    ("after", "limit"),
+    [
+        (None, 1000),
+        ((0, f"{0:032x}"), 1000),
+        ((0, f"{50:032x}"), 1000),
+        (None, 1),
+        (None, 125),
+        ((0, f"{625:032x}"), 100),
+        ((1, f"{649:032x}"), 3),
+        ((7, f"{650:032x}"), 1),
+    ],
+)
+def test_pending_runs_page_past_null_triggers(
+    store: SqlAlchemyScheduledTaskStore, after: tuple[int, str] | None, limit: int
+) -> None:
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import encode_scheduled_task_run_status
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    scheduled = encode_scheduled_task_run_status("scheduled")
+    task_id = _uid("pending")
+    # Reuse IDs across workspaces so an ID-only seek drops valid runs.
+    pending = [(ws, f"{i:032x}") for ws in (0, 1, 7) for i in range(601, 651)]
+    null_keys = [(0, f"{i:032x}") for i in range(1, 601)]
+    keys = null_keys + pending
+    rows = [
+        {
+            "workspace_id": ws,
+            "id": run_id,
+            "scheduled_task_id": task_id,
+            "status": scheduled,
+            "scheduled_at": 1000 - index,
+            "lease_expires_at": None,
+            "trigger_key": None if index < len(null_keys) else f"manual:{run_id}",
+        }
+        for index, (ws, run_id) in enumerate(keys)
+    ]
+    rows.extend(
+        [
+            dict(rows[-1], id=f"{1:032x}", trigger_key="manual:leased", lease_expires_at=1),
+            dict(
+                rows[-1],
+                id=f"{2:032x}",
+                trigger_key="manual:running",
+                status=encode_scheduled_task_run_status("running"),
+            ),
+        ]
+    )
+    with store._engine.begin() as conn:
+        conn.execute(sa.insert(SqlScheduledTaskRun), rows)
+
+    pages: list[tuple[str, Any]] = []
+    mysql_sql: list[str] = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if "FROM scheduled_task_runs" in statement:
+            pages.append((statement, parameters))
+            mysql_sql.append(str(context.compiled.statement.compile(dialect=mysql.dialect())))
+            assert len(pages) <= len(keys) + 1, "pending run scan did not advance"
+
+    index_name = "ix_scheduled_task_runs_expired_claims"
+    sa.event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        with serving_features(set()) as active:
+            with recorded_statements(engines=[sa.Engine], own_work_only=True) as statements:
+                legacy = store.list_pending_runs(after=after, limit=limit)
+            # Count the entire operation, including reads outside the runs table.
+            if store._engine.dialect.name == "sqlite":
+                setup, timeout, *statements = statements
+                assert setup.startswith("PRAGMA foreign_keys")
+                assert timeout.startswith("PRAGMA busy_timeout")
+                assert pages[0][1][-2:] == (limit, 0)
+            [sql] = statements
+            assert "trigger_key IS NOT NULL" in sql
+            assert "FORCE INDEX" not in sql
+            [legacy_mysql] = mysql_sql
+            assert "FORCE INDEX" not in legacy_mysql
+
+            pages.clear()
+            mysql_sql.clear()
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            bounded = store.list_pending_runs(after=after, limit=limit)
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", capture)
+
+    expected = [key for key in pending if after is None or key > after][:limit]
+    assert [(run.workspace_id, run.id) for run in bounded] == expected
+    assert bounded == legacy
+    assert pages
+    if sum(after is None or key > after for key in null_keys) >= 500:
+        assert len(pages) >= 2
+    for sql in mysql_sql:
+        assert f"FORCE INDEX ({index_name})" in sql
+    remaining = [key for key in keys if after is None or key > after]
+    cursor = after
+    for sql, params in pages:
+        assert "trigger_key" not in sql.split("WHERE", 1)[1]
+        assert "LIMIT" in sql
+        if store._engine.dialect.name == "sqlite":
+            assert "LIMIT ? OFFSET ?" in sql
+            page_size, offset = params[-2:]
+            assert 0 < page_size <= 500 and offset == 0
+            # Resume after the last raw row, even when the whole page was discarded.
+            if cursor is not None:
+                assert params[1:-2] == (cursor[0], bytes.fromhex(cursor[1]))
+            if len(remaining) >= page_size:
+                cursor = remaining[page_size - 1]
+                remaining = remaining[page_size:]
+    _assert_sqlite_seeks(store, pages, index_name)
+
+
+def test_pending_runs_release_warmed_single_connection(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db import utils
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import encode_scheduled_task_run_status
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    engine = utils.create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setitem(utils._engine_cache, utils.normalize_database_url(db_uri), engine)
+            store = SqlAlchemyScheduledTaskStore(db_uri)
+        with engine.begin() as conn:
+            conn.execute(
+                sa.insert(SqlScheduledTaskRun),
+                [
+                    {
+                        "id": f"{i:032x}",
+                        "scheduled_task_id": _uid("single-connection"),
+                        "scheduled_at": i,
+                        "status": encode_scheduled_task_run_status("scheduled"),
+                        "trigger_key": "manual:last" if i == 101 else None,
+                    }
+                    for i in range(1, 102)
+                ],
+            )
+        with serving_features(set()) as active, utils.shared_read_scope():
+            legacy = store.list_pending_runs(limit=1)
+            assert [run.id for run in legacy] == [f"{101:032x}"]
+            assert engine.pool.checkedout() == 1
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            assert store.list_pending_runs(limit=1) == legacy
+            assert engine.pool.checkedout() == 0
+            active.clear()
+            assert store.list_pending_runs(limit=1) == legacy
+            assert engine.pool.checkedout() == 1
+        assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+def test_pending_runs_cloudflare_d1_parity_and_bind_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import encode_scheduled_task_run_status
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    uri = "cloudflare_d1://acct:token@db"
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    bind_counts: list[int] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql = body["sql"]
+        params = body.get("params", [])
+        bind_counts.append(len(params))
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            with monkeypatch.context() as patch:
+                patch.setitem(utils._engine_cache, uri, engine)
+                store = SqlAlchemyScheduledTaskStore(uri)
+            SqlScheduledTaskRun.__table__.create(engine)
+            with engine.begin() as conn:
+                conn.execute(
+                    sa.insert(SqlScheduledTaskRun),
+                    [
+                        {
+                            "workspace_id": ws,
+                            "id": f"{i:032x}",
+                            "scheduled_task_id": _uid("d1-task"),
+                            "scheduled_at": i,
+                            "status": encode_scheduled_task_run_status("scheduled"),
+                            "trigger_key": None if ws == 0 else f"manual:{i}",
+                        }
+                        for ws in (0, 1, 7)
+                        for i in range(1, 61)
+                    ],
+                )
+
+            bind_counts.clear()
+            with serving_features(set()) as active:
+                legacy = store.list_pending_runs(limit=110)
+                assert len(legacy) == 110
+                after = (legacy[-1].workspace_id, legacy[-1].id)
+                tail = store.list_pending_runs(after=after, limit=110)
+                assert len(tail) == 10
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+                before = len(bind_counts)
+                assert store.list_pending_runs(limit=110) == legacy
+                assert len(bind_counts) - before >= 2
+                assert store.list_pending_runs(after=after, limit=110) == tail
+            assert max(bind_counts) <= 100
+        finally:
+            engine.dispose()
