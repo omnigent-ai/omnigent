@@ -321,7 +321,7 @@ _subagent_recovery_locks: dict[str, asyncio.Lock] = {}
 _subagent_wake_fences: dict[str, list[int]] = {}
 # The latest wake each fence held back, with its order position and a call that schedules it.
 _fenced_subagent_wakes: dict[str, tuple[int, Callable[[], object]]] = {}
-# Orders interrupts against sub-agent dispatches; a clock tick can hold several of them.
+# One increasing order shared by interrupts, sub-agent dispatches and held wakes.
 _subagent_wake_order = itertools.count()
 
 # Per-(parent, agent_type) monotonic ordinal counter for structured
@@ -1099,7 +1099,7 @@ def fence_subagent_wakes(parent_session_id: str) -> Callable[[], None]:
     Stop sub-agent results from waking an interrupted parent.
 
     The results still reach the parent's inbox. The fence lifts once the parent
-    sends a sub-agent new work (:func:`lift_subagent_wake_fence`). A wake it held
+    sends its own sub-agent new work (:func:`lift_subagent_wake_fence`). A wake it held
     back (:func:`hold_fenced_subagent_wake`) runs once every fence is withdrawn.
 
     :param parent_session_id: Interrupted parent session id, e.g. ``"conv_parent123"``.

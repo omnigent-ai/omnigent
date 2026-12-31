@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -1785,34 +1784,85 @@ async def test_interrupted_parent_does_not_wait_on_its_sub_agents(
     assert statuses[-1] == expected_status, statuses
 
 
+_OWN_CHILD_ID = "1a9cf84a190d53d5e9b6ec4e9c534f31"
+_OTHER_SESSION_ID = "e3099fa95ced5bb8786b79a131429c78"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("tool_name", "executor_name", "output", "lifts"),
+    ("tool_name", "arguments", "executor_name", "output", "lifts"),
     [
-        ("sys_session_send", "_execute_subagent_tool", '{"session_id": "conv_child"}', True),
-        ("sys_session_message", "_execute_session_message", '{"status": "sent"}', True),
-        ("sys_session_create", "_execute_session_create", '{"session_id": "conv_child"}', True),
-        ("sys_session_send", "_execute_subagent_tool", "Error: unknown agent 'reviewer'", False),
-        ("sys_session_message", "_execute_session_message", '{"error": "refused"}', False),
-        ("sys_session_list", "_execute_session_query_tool", '{"data": []}', False),
+        ("sys_session_send", {}, "_execute_subagent_tool", '{"session_id": "conv_child"}', True),
+        (
+            "sys_session_message",
+            {"session_id": _OWN_CHILD_ID},
+            "_execute_session_message",
+            '{"queued": true}',
+            True,
+        ),
+        ("sys_session_create", {}, "_execute_session_create", '{"session_id": "c"}', True),
+        (
+            "sys_session_send",
+            {},
+            "_execute_subagent_tool",
+            "Error: unknown agent 'reviewer'",
+            False,
+        ),
+        (
+            "sys_session_message",
+            {"session_id": _OWN_CHILD_ID},
+            "_execute_session_message",
+            '{"error": "refused"}',
+            False,
+        ),
+        (
+            "sys_session_message",
+            {"session_id": "lead"},
+            "_execute_session_message",
+            '{"queued": true}',
+            False,
+        ),
+        (
+            "sys_session_message",
+            {"session_id": _OTHER_SESSION_ID},
+            "_execute_session_message",
+            '{"queued": true}',
+            False,
+        ),
+        (
+            "sys_session_create",
+            {"placement": "same_host"},
+            "_execute_session_create",
+            '{"conversation_id": "c"}',
+            False,
+        ),
+        ("sys_session_list", {}, "_execute_session_query_tool", '{"data": []}', False),
     ],
 )
 async def test_only_new_sub_agent_work_lifts_the_wake_fence(
     _clean_subagent_registry: None,
     monkeypatch: pytest.MonkeyPatch,
     tool_name: str,
+    arguments: dict[str, str],
     executor_name: str,
     output: str,
     lifts: bool,
 ) -> None:
-    """A successful send of sub-agent work lifts an interrupt's fence; other calls keep it."""
+    """Successfully giving the parent's own sub-agent work lifts its fence; other calls keep it."""
     from omnigent.runner import tool_dispatch
 
     monkeypatch.setattr(tool_dispatch, executor_name, AsyncMock(return_value=output))
+    monkeypatch.setitem(
+        subagent_work._child_session_parents,
+        _OWN_CHILD_ID,
+        subagent_work._ChildParentMeta(
+            parent_id=PARENT_SESSION_ID, title="reviewer:a", tool="reviewer", session_name="a"
+        ),
+    )
     subagent_work.fence_subagent_wakes(PARENT_SESSION_ID)
 
     await tool_dispatch.execute_tool(
-        tool_name=tool_name, arguments="{}", conversation_id=PARENT_SESSION_ID
+        tool_name=tool_name, arguments=json.dumps(arguments), conversation_id=PARENT_SESSION_ID
     )
 
     assert subagent_work.subagent_wakes_fenced(PARENT_SESSION_ID) is not lifts
@@ -1840,10 +1890,9 @@ async def test_send_overtaken_by_an_interrupt_keeps_the_wake_fence(
 
 
 def test_withdrawing_one_interrupts_fence_keeps_the_others(
-    _clean_subagent_registry: None, monkeypatch: pytest.MonkeyPatch
+    _clean_subagent_registry: None,
 ) -> None:
-    """A failed interrupt withdraws only its own fence, even within one clock tick."""
-    monkeypatch.setattr(time, "monotonic", lambda: 1.0)
+    """A failed interrupt withdraws only its own fence, even when withdrawn twice."""
     withdraw_first = subagent_work.fence_subagent_wakes(PARENT_SESSION_ID)
     withdraw_second = subagent_work.fence_subagent_wakes(PARENT_SESSION_ID)
 

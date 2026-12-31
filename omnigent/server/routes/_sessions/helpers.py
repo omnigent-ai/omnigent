@@ -5954,6 +5954,7 @@ def _publish_child_status_to_parent(session_id: str, status: str) -> None:
             conv.parent_conversation_id if conv else None,
             _session_status_cache.get(session_id),
             handoffs=handoffs,
+            side_chat=conv is not None and is_side_chat_child(conv.labels),
         )
         if conv is None or conv.parent_conversation_id is None:
             return

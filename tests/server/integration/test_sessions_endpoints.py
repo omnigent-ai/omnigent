@@ -63,6 +63,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.tools.builtins.load_skill import format_skill_meta_text
+from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.helpers import create_test_agent, register_test_runner
@@ -12334,24 +12335,47 @@ async def test_interrupt_confirmed_by_runner_publishes_interrupted(
         _forget_turn_state(session_id)
 
 
-@pytest.mark.parametrize("max_cascaded", [64, 1])
+def _serve_interrupt_sub_agents(monkeypatch: pytest.MonkeyPatch, *, enabled: bool) -> None:
+    """Serve ``interrupt_sub_agents`` as this server's live flag."""
+    from omnigent.server import feature_flags
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+
+    features = frozenset({Feature.INTERRUPT_SUB_AGENTS} if enabled else ())
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: FeatureFlags(features))
+
+
+@pytest.mark.parametrize(
+    ("max_cascaded", "enabled"), [(64, True), (2, True), (1, True), (64, False)]
+)
 async def test_interrupt_stops_running_sub_agents_parents_first(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     db_uri: str,
     max_cascaded: int,
+    enabled: bool,
 ) -> None:
     """
-    Interrupting a session interrupts its running sub-agents at every depth, up to a bound.
+    With its flag on, an interrupt also stops running sub-agents at every depth, up to a bound.
 
     Each is fenced off from its own sub-agents' wakes before they are
-    interrupted, and an idle sub-agent is left alone.
+    interrupted; idle sub-agents and side chats are left alone. Only a bound
+    that leaves a running sub-agent out is reported. Off, nothing is looked up.
     """
+    from omnigent.harnesses.codex_native.side_chat import SIDE_CHAT_DISPLAY_NAME
     from omnigent.server import session_live_state
     from omnigent.server.routes._sessions.helpers import _publish_status
     from omnigent.server.routes.sessions import routes_events
 
+    _serve_interrupt_sub_agents(monkeypatch, enabled=enabled)
     monkeypatch.setattr(routes_events, "_MAX_CASCADED_INTERRUPTS", max_cascaded)
+    lookups: list[str] = []
+
+    def _active_sub_agent_ids(parent_id: str, *, limit: int) -> list[str]:
+        lookups.append(parent_id)
+        return session_live_state.active_sub_agent_ids(parent_id, limit=limit)
+
+    monkeypatch.setattr(routes_events, "active_sub_agent_ids", _active_sub_agent_ids)
     interrupted = _record_interrupted_events(monkeypatch)
     forwarded: list[tuple[str, dict[str, Any]]] = []
     sub_agents: dict[str, str] = {}
@@ -12366,6 +12390,7 @@ async def test_interrupt_stops_running_sub_agents_parents_first(
         for name, parent, status in (
             ("running", session_id, "running"),
             ("idle", session_id, "idle"),
+            ("side chat", session_id, "running"),
             ("grandchild", "running", "waiting"),
         ):
             sub_agents[name] = store.create_conversation(
@@ -12373,6 +12398,11 @@ async def test_interrupt_stops_running_sub_agents_parents_first(
                 title=f"researcher:{name}",
                 parent_conversation_id=sub_agents.get(parent, session_id),
                 agent_id=agent_id,
+                labels=(
+                    {"omnigent.codex_native.agent_nickname": SIDE_CHAT_DISPLAY_NAME}
+                    if name == "side chat"
+                    else None
+                ),
             ).id
             _publish_status(sub_agents[name], status)
         # The running sub-agents are indexed once their status reaches the live-state worker.
@@ -12384,7 +12414,7 @@ async def test_interrupt_stops_running_sub_agents_parents_first(
     try:
         assert resp.status_code == 202, resp.text
         expected = [session_id, sub_agents["running"], sub_agents["grandchild"]][
-            : 1 + max_cascaded
+            : 1 + max_cascaded if enabled else 1
         ]
         assert [(path, body) for path, body in forwarded if body.get("type") == "interrupt"] == [
             (
@@ -12394,8 +12424,61 @@ async def test_interrupt_stops_running_sub_agents_parents_first(
             for stopped in expected
         ]
         assert [stopped for stopped, _ in interrupted] == expected
+        assert ("stops only its first" in caplog.text) is (enabled and max_cascaded < 2)
+        assert bool(lookups) is enabled
     finally:
         for stopped in (session_id, *sub_agents.values()):
+            _forget_turn_state(stopped)
+
+
+async def test_interrupt_answers_without_waiting_out_a_slow_sub_agent(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """Stop answers within its bound while a sub-agent's interrupt is slow, which still lands."""
+    from omnigent.server import session_live_state
+    from omnigent.server.routes._sessions.helpers import _publish_status
+    from omnigent.server.routes.sessions import routes_events
+
+    _serve_interrupt_sub_agents(monkeypatch, enabled=True)
+    monkeypatch.setattr(routes_events, "_CASCADED_INTERRUPT_WAIT_S", 0.05)
+    interrupted = _record_interrupted_events(monkeypatch)
+    release = asyncio.Event()
+    # Unblocks a cascade that holds the Stop request open instead of answering.
+    asyncio.get_running_loop().call_later(5, release.set)
+    sub_agent: list[str] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        if sub_agent and request.url.path == f"/v1/sessions/{sub_agent[0]}/events":
+            await release.wait()
+        return httpx.Response(204)
+
+    def _add_sub_agent(agent_id: str, session_id: str) -> None:
+        sub_agent.append(
+            SqlAlchemyConversationStore(db_uri)
+            .create_conversation(
+                kind="sub_agent",
+                title="researcher:slow",
+                parent_conversation_id=session_id,
+                agent_id=agent_id,
+            )
+            .id
+        )
+        _publish_status(sub_agent[0], "running")
+        session_live_state.submit("test barrier", lambda: None).result(timeout=10)
+
+    session_id, resp = await _post_interrupt_with_runner(
+        client, monkeypatch, _handler, before_interrupt=_add_sub_agent
+    )
+    try:
+        assert resp.status_code == 202, resp.text
+        assert [stopped for stopped, _ in interrupted] == [session_id]
+        release.set()
+        await poll_until_async(lambda: len(interrupted) == 2, timeout_s=5)
+        assert [stopped for stopped, _ in interrupted] == [session_id, sub_agent[0]]
+    finally:
+        for stopped in (session_id, *sub_agent):
             _forget_turn_state(stopped)
 
 

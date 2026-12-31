@@ -748,6 +748,7 @@ def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider()
             feature_flags.rotation_moves_scheduled_tasks_enabled
         ),
         Feature.WORKER_TASK_CHAIN_REVIEW: feature_flags.worker_task_chain_review_enabled,
+        Feature.INTERRUPT_SUB_AGENTS: feature_flags.interrupt_sub_agents_enabled,
     }
     definitions = {definition.feature: definition for definition in FEATURE_DEFINITIONS}
     for feature in gates:

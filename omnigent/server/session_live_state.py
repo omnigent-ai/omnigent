@@ -51,7 +51,7 @@ from typing import TYPE_CHECKING, Any
 from cachetools import LRUCache
 
 from omnigent.db.enum_codecs import SESSION_LIVE_STATUS
-from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 from omnigent.entities.scheduled_task import agent_reported_failure
 from omnigent.runtime import pending_elicitations
 from omnigent.stores.conversation_store import (
@@ -110,6 +110,8 @@ _handoffs: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 # Only active children are indexed; run pages never enumerate a parent's history.
 _active_child_parents: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 _active_children: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache()
+# Codex ``/side`` forks among them, which interrupting their parent leaves running.
+_active_side_chats: WorkspaceScopedSet[str] = WorkspaceScopedSet()
 _child_activity_lock = threading.Lock()
 # This process's own last touch_runner_liveness() stamp per runner id.
 # Never erased by clear_runner_liveness — only configure() resets it.
@@ -146,6 +148,7 @@ def configure(
     with _child_activity_lock:
         _active_child_parents.clear()
         _active_children.clear()
+        _active_side_chats.clear()
 
 
 def records_recovery_turns(store: ConversationStore) -> bool:
@@ -188,6 +191,7 @@ def record_recovery_turn(
 
 def _remove_active_child(session_id: str) -> None:
     """Caller holds the activity lock."""
+    _active_side_chats.discard(session_id)
     parent_id = _active_child_parents.pop(session_id, None)
     if parent_id is not None:
         children = _active_children[parent_id]
@@ -197,7 +201,12 @@ def _remove_active_child(session_id: str) -> None:
 
 
 def record_child_status(
-    session_id: str, parent_id: str | None, status: str | None, *, handoffs: int
+    session_id: str,
+    parent_id: str | None,
+    status: str | None,
+    *,
+    handoffs: int,
+    side_chat: bool = False,
 ) -> None:
     """Maintain this replica's live-child rollup from ordered status events."""
     with _child_activity_lock:
@@ -207,6 +216,8 @@ def record_child_status(
         if parent_id is not None and status in ("running", "waiting"):
             _active_child_parents[session_id] = parent_id
             _active_children.setdefault(parent_id, set()).add(session_id)
+            if side_chat:
+                _active_side_chats.add(session_id)
 
 
 def has_active_child(parent_id: str) -> bool:
@@ -215,16 +226,20 @@ def has_active_child(parent_id: str) -> bool:
         return bool(_active_children.get(parent_id))
 
 
-def active_child_ids(parent_id: str, *, limit: int) -> list[str]:
+def active_sub_agent_ids(parent_id: str, *, limit: int) -> list[str]:
     """
-    Return up to *limit* running or waiting direct children this replica observes.
+    Return up to *limit* running or waiting direct sub-agents this replica observes.
+
+    Side chats are left out.
 
     :param parent_id: Parent session id, e.g. ``"conv_parent123"``.
     :param limit: Most ids to return, e.g. ``64``.
     :returns: Child session ids, e.g. ``["conv_child1"]``.
     """
     with _child_activity_lock:
-        return list(itertools.islice(_active_children.get(parent_id, ()), limit))
+        children = _active_children.get(parent_id, ())
+        sub_agents = (child for child in children if child not in _active_side_chats)
+        return list(itertools.islice(sub_agents, limit))
 
 
 def conversation_store() -> ConversationStore | None:

@@ -400,9 +400,6 @@ _TURN_ACTOR_LABEL = "omnigent.turn_actor"
 # as _execute_subagent_tool.
 _SESSION_CREATE_TOOLS = frozenset({"sys_session_create"})
 
-# Tools that can hand a sub-agent new work whose result wakes the caller.
-_SUBAGENT_WORK_TOOLS = _SUBAGENT_TOOLS | _SESSION_CREATE_TOOLS | {SysSessionMessageTool.name()}
-
 # Priority 5f.0: Session query tools — peek/list/close/get_info/share. The
 # runner has no in-process ConversationStore, so these read/mutate session
 # state via the Omnigent server's existing REST endpoints (GET /items, GET
@@ -9727,6 +9724,17 @@ async def _fetch_peek_meta(
     return _PeekMeta(agent=parsed.agent, title=parsed.title, pending_elicitations=pending)
 
 
+def _hands_own_subagent_work(
+    tool_name: str, args: _JsonObject, conversation_id: str | None
+) -> bool:
+    """Whether a call can give the caller's own sub-agent work whose result wakes the caller."""
+    if tool_name == SysSessionMessageTool.name():
+        return _own_child_message_target(args.get("session_id"), conversation_id) is not None
+    if tool_name in _SESSION_CREATE_TOOLS:
+        return args.get("placement", "child") == "child"
+    return tool_name in _SUBAGENT_TOOLS
+
+
 def _tool_call_succeeded(output: str) -> bool:
     """
     Whether a sub-agent work tool's result reports success.
@@ -9855,7 +9863,11 @@ async def execute_tool(
         )
     from omnigent.runner.subagent_work import lift_subagent_wake_fence, next_subagent_wake_order
 
-    dispatched_at = next_subagent_wake_order() if tool_name in _SUBAGENT_WORK_TOOLS else None
+    dispatched_at = (
+        next_subagent_wake_order()
+        if _hands_own_subagent_work(tool_name, args, conversation_id)
+        else None
+    )
     try:
         if mcp_manager is not None:
             # All MCP tool calls are routed through the AP server's
