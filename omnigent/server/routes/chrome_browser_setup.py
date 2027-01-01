@@ -64,6 +64,7 @@ from omnigent.server.feature_flags import (
 )
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import is_session_owner, require_access, require_user
+from omnigent.server.routes._host_access import HostAccessCheck
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.server.routes.hosts import proxy_host_rpc
 from omnigent.stores import ConversationStore
@@ -200,7 +201,9 @@ def create_chrome_browser_setup_router(
         )
 
     deployment_dependency = Depends(current_deployment_profile_setup)
-    router = APIRouter(dependencies=[Depends(require_chrome_browser)])
+    router = APIRouter(
+        dependencies=[Depends(require_chrome_browser), Depends(HostAccessCheck(auth_provider))]
+    )
 
     async def owned_host(request: Request, session_id: str) -> HostConnection | JSONResponse:
         user_id = require_user(request, auth_provider)

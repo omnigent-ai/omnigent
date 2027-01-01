@@ -24,6 +24,7 @@ import { FactoryAccessRow } from "./FactoryAccessRow";
 import { FactoryApprovalRules } from "./FactoryApprovalRules";
 import { FactoryWorkRulesEditor } from "./FactoryWorkRulesEditor";
 import { FactoryHelperLimitField } from "./FactoryHelperLimitField";
+import { FactoryOptInField } from "./FactoryOptInField";
 import { FactorySessionDefaults } from "./FactorySessionDefaults";
 import { AttentionCount } from "./FactoryAttentionBadges";
 import { pendingProposalsLabel, usePendingMandateProposals } from "./usePendingMandateProposals";
@@ -65,6 +66,7 @@ export function FactoryRulesOverview({
   projectId,
   settings,
   owner,
+  creatorControls,
   active,
   onMandate,
   onStages,
@@ -75,6 +77,7 @@ export function FactoryRulesOverview({
   projectId: string;
   settings: FactorySettings;
   owner: boolean;
+  creatorControls: boolean;
   active: boolean;
   onMandate: () => void;
   onStages?: () => void;
@@ -279,7 +282,7 @@ export function FactoryRulesOverview({
           {work && approvals ? (
             <FactoryApprovalRules
               stages={settings.stages.stages}
-              key={projectId + String(owner)}
+              key={projectId + String(creatorControls)}
               projectId={projectId}
               work={work}
               rules={approvals}
@@ -306,7 +309,7 @@ export function FactoryRulesOverview({
               }}
               template={settings.software_template}
               limits={settings.approval_limits}
-              fingerprint={owner ? settings.work_rules_fingerprint : undefined}
+              fingerprint={creatorControls ? settings.work_rules_fingerprint : undefined}
             />
           ) : (
             <p className="text-muted-foreground">
@@ -396,7 +399,7 @@ export function FactoryRulesOverview({
               )}
             </>
           )}
-          {owner && (
+          {creatorControls && (
             <div className="space-y-3 border-t border-border/60 pt-3">
               <h4 className="font-medium">Other projects' Leads that may read this board</h4>
               <p className="text-muted-foreground">
@@ -409,6 +412,7 @@ export function FactoryRulesOverview({
                   key={projectId}
                   projectId={projectId}
                   readers={settings.board_readers}
+                  active={active && selected === "people"}
                 />
               ) : (
                 <p>Board readers: Not available yet</p>
@@ -424,7 +428,9 @@ export function FactoryRulesOverview({
             <div className="min-w-0 flex-1">
               <h4 className="font-medium">Session defaults</h4>
               <p className="text-muted-foreground">
-                Host, working directory, worktree, agent, model and effort for new sessions.
+                {onSettings
+                  ? "Host, working directory, worktree, agent, model and effort for new sessions."
+                  : "Model and effort for new sessions."}
               </p>
             </div>
             {onSettings && (
@@ -441,9 +447,11 @@ export function FactoryRulesOverview({
           )}
           {!onSettings && !manage && (
             <p className="text-muted-foreground">
-              Session defaults are read-only. Managers can change model and effort; only the owner
-              can change where and what runs as them.
+              Session defaults are read-only. The project owner or a Manager can change them.
             </p>
+          )}
+          {!onSettings && creatorControls && active && selected === "advanced" && (
+            <FactoryOptInField projectId={projectId} />
           )}
           {settings.max_concurrent_helpers !== undefined && (
             <div className="space-y-3 border-t border-border/60 pt-3">

@@ -80,7 +80,8 @@ import {
   LEVEL_READ,
   workspaceSharingBlocked,
 } from "@/lib/permissionsApi";
-import { useRebasePath } from "@/lib/routing";
+import { Link, useRebasePath } from "@/lib/routing";
+import { useFactorySessionProjectSharePath } from "@/projectHome/useFactorySessionRole";
 import { automationSharePath } from "@/lib/automationFromSession";
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
 import type { SavedWorkflow } from "@/hooks/useSavedWorkflows";
@@ -248,7 +249,9 @@ export type SharedWorkflow = Pick<SavedWorkflow, "id" | "name">;
 
 /** The space fields its share dialog shows; with its owner and viewer, it lists the owner. */
 export type SharedSpace = Pick<Space, "id" | "name"> &
-  Partial<Pick<Space, "owner_id" | "viewer_id" | "share_mode" | "template_id">>;
+  Partial<
+    Pick<Space, "owner_id" | "viewer_id" | "share_mode" | "template_id" | "published_revision">
+  >;
 
 /**
  * The levels a space can be shared at, as its share dialog names them. "Can use as template"
@@ -354,10 +357,6 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   // set when it is made. Template use is offered where the server supports template links.
   const templateLinks = info !== "loading" && info.space_template_links === true;
   const templateMode = templateLinks && space?.share_mode === "template";
-  // A deployment's own access rules can share templates without grants kept here; then the
-  // dialog offers the template link, not a list of grants it can't read.
-  const grantsManaged =
-    !space || info === "loading" || info.space_sharing !== false || !templateLinks;
   const spaceLevels = SPACE_LEVELS.filter((level) =>
     templateMode ? level.value === 0 : level.value !== 0,
   );
@@ -365,6 +364,21 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   const sharingOff = sharingMode === "off";
   const sharingReadOnly = sharingMode === "read_only" || sharingMode === "restricted_read_only";
   const { session, error: sessionError } = useSession(open && !sharingOff ? sessionId : null);
+  const projectSharePath = useFactorySessionProjectSharePath(
+    sessionId !== null && session?.id === sessionId
+      ? {
+          id: session.id,
+          project_id: session.projectId,
+          parent_session_id: session.parentSessionId,
+        }
+      : null,
+  );
+  // A deployment's own access rules can share templates without grants kept here; then the
+  // dialog offers the template link, not a list of grants it can't read. A live Factory
+  // project's Share gives its sessions' access, so their grants are managed there.
+  const grantsManaged =
+    !projectSharePath &&
+    (!space || info === "loading" || info.space_sharing !== false || !templateLinks);
   const sharingWorkspace = workspace ?? (filePath ? session?.workspace : undefined);
   const workspaceBlocked =
     sharingMode === "restricted_read_only" && workspaceSharingBlocked(sharingWorkspace);
@@ -663,13 +677,15 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
     description = `${SHARING_OFF_REASON} The people below keep their access until you remove it.`;
   } else if (space && templateMode) {
     description =
-      "Can use as template lets people make a space of their own from its page and defaults. They never see this space, its data or its drafts.";
+      "Can use as template lets people make a space of their own from its published page, guide and sample data. They never see this space itself, its live records or its drafts.";
   } else if (space) {
     description = sharingReadOnly
       ? "This server allows read-only sharing — invite others to view this space."
       : "Can view lets people use it; Can edit also lets them change its data and publish versions, which decide what its actions ask an agent to do; Can manage also lets them share and delete it.";
   } else if (filePath) {
     description = "This link opens the selected file in full screen.";
+  } else if (projectSharePath) {
+    description = "People get access to this session from its project.";
   } else if (sharingReadOnly) {
     description = commentSharingEnabled
       ? "This server allows read-only sharing, so people can only be added as Viewers or Commenters."
@@ -757,6 +773,19 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
             and whenever its sharing changes. General access isn&apos;t affected.
           </AutomationCallout>
         )}
+        {space && !revokeOnly && space.published_revision && (
+          <Alert role="note" className="bg-muted/50">
+            <InfoIcon />
+            <AlertTitle>
+              {templateMode ? "Its code and guide are copied" : "They will see its records"}
+            </AlertTitle>
+            <AlertDescription>
+              {templateMode
+                ? "Anyone who uses this template gets a copy of its code and guide, and can read both. Its live records aren't copied."
+                : "Anyone you share this space with can see its records and comments."}
+            </AlertDescription>
+          </Alert>
+        )}
         {filePath && (
           <Alert role="note" className="bg-muted/50">
             <InfoIcon />
@@ -770,6 +799,23 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
               Includes all messages. New invites default to Viewer; existing roles stay.
             </AlertDescription>
           </Alert>
+        )}
+
+        {projectSharePath && (
+          <section className="min-w-0 space-y-1.5" data-testid="share-project-access">
+            <h3 className="text-sm font-medium text-muted-foreground">People with access</h3>
+            <p className="text-ui">
+              Manage who has access in{" "}
+              <Link
+                to={projectSharePath}
+                className="font-medium text-primary hover:underline"
+                onClick={() => onOpenChange(false)}
+              >
+                Project Share
+              </Link>
+              .
+            </p>
+          </section>
         )}
 
         {/* Current grants. DialogContent is a grid, and grid items default to
@@ -988,7 +1034,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
           </form>
         )}
 
-        {!readOnlyShare && (publicSharingEnabled || publicGrant) && (
+        {!readOnlyShare && grantsManaged && (publicSharingEnabled || publicGrant) && (
           <section className="min-w-0 space-y-1.5" aria-labelledby={generalAccessHeadingId}>
             <h3 id={generalAccessHeadingId} className="text-sm font-medium text-muted-foreground">
               General access

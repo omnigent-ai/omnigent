@@ -126,6 +126,21 @@ def test_crdb_pool_overrides_accept_sqlalchemy_ranges(
     assert captured["pool_timeout"] == 0.25
 
 
+def test_env_int_accepts_its_maximum_and_refuses_bad_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_EXAMPLE_LIMIT", "100")
+    assert utils.env_int("OMNIGENT_EXAMPLE_LIMIT", 10, minimum=1, maximum=100) == 100
+    for value, refusal in (
+        ("abc", "must be an integer"),
+        ("0", "must be at least 1"),
+        ("101", "must be at most 100"),
+    ):
+        monkeypatch.setenv("OMNIGENT_EXAMPLE_LIMIT", value)
+        with pytest.raises(RuntimeError, match=f"OMNIGENT_EXAMPLE_LIMIT {refusal}"):
+            utils.env_int("OMNIGENT_EXAMPLE_LIMIT", 10, minimum=1, maximum=100)
+
+
 def test_prepare_crdb_schema_transaction_uses_serializable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
