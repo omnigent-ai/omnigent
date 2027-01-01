@@ -69,10 +69,13 @@ def build_session_history(
     _session_histories: dict[str, list[_JsonObject]],
     _session_spec_cache: dict[str, _SpecEntry | None],
     server_client: httpx.AsyncClient,
+    server_stores_checkpoints: Callable[[], bool] = lambda: False,
 ) -> SessionHistory:
     """Build the session-history helpers over the runner app's session state.
 
     The keyword arguments are the runner app's shared session state and helpers.
+    ``server_stores_checkpoints`` reports whether the connected server honors a
+    compaction event's ``after_item_id``.
     """
 
     async def _seed_last_server_item_id(session_id: str) -> None:
@@ -87,12 +90,6 @@ def build_session_history(
         :param session_id: Session/conversation identifier,
             e.g. ``"conv_abc123"``.
         """
-        last_id = await _fetch_newest_item_id(session_id)
-        if last_id:
-            _last_server_item_id[session_id] = last_id
-
-    async def _fetch_newest_item_id(session_id: str) -> str | None:
-        """Return the ID of the session's newest stored item, or ``None`` if there is none."""
         try:
             resp = await server_client.get(
                 f"/v1/sessions/{session_id}/items",
@@ -101,23 +98,24 @@ def build_session_history(
             )
             if resp.status_code != 200:
                 _logger.warning(
-                    "Newest-item read returned %d for session=%s",
+                    "Last-item seed returned %d for session=%s",
                     resp.status_code,
                     session_id,
                     extra={"session_id": session_id},
                 )
-                return None
+                return
             page_items = resp.json().get("data", [])
         except (httpx.HTTPError, ValueError):
             _logger.warning(
-                "Newest-item read failed for session=%s",
+                "Last-item seed failed for session=%s",
                 session_id,
                 exc_info=True,
                 extra={"session_id": session_id},
             )
-            return None
+            return
         last_id = page_items[0].get("id") if page_items else None
-        return last_id or None
+        if last_id:
+            _last_server_item_id[session_id] = last_id
 
     async def _load_history_as_input(
         session_id: str,
@@ -363,24 +361,32 @@ def build_session_history(
         }
         if compacted_messages:
             compaction_event["compacted_messages"] = compacted_messages
-        if covered_item_id is not None and await _fetch_newest_item_id(conv) != covered_item_id:
-            # Readers replay only items stored after a compaction row, so a
-            # checkpoint missing messages sent while it was built stays unstored.
+        request: _JsonObject = {"type": "compaction", "data": compaction_event}
+        if covered_item_id is not None:
+            # Readers replay only items stored after a compaction row, so the
+            # server stores this checkpoint only while its input is the newest item.
+            request["after_item_id"] = covered_item_id
+        if covered_item_id is not None and not server_stores_checkpoints():
             _logger.info(
-                "Not persisting harness compaction for %s: items were stored after its input",
+                "Not persisting harness compaction for %s: the server cannot store it "
+                "conditionally",
                 conv,
                 extra={"session_id": conv},
             )
         else:
             try:
-                await server_client.post(
+                response = await server_client.post(
                     f"/v1/sessions/{conv}/events",
-                    json={
-                        "type": "compaction",
-                        "data": compaction_event,
-                    },
+                    json=request,
                     timeout=10.0,
                 )
+                if response.status_code == 409:
+                    _logger.info(
+                        "Not persisting harness compaction for %s: items were stored after "
+                        "its input",
+                        conv,
+                        extra={"session_id": conv},
+                    )
             except (httpx.HTTPError, RuntimeError):
                 _logger.warning(
                     "Failed to persist harness compaction item for %s",

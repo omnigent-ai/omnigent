@@ -715,7 +715,8 @@ _server_accepts_inferred_status = False
 # Whether the current server supports input-only settlement; cleared on reconnect.
 _server_accepts_input_only_failures = False
 # Whether the current server keeps a denied restored-history summary from
-# replacing the turn's own reply; cleared on reconnect.
+# replacing the turn's own reply and stores its checkpoint conditionally;
+# cleared on reconnect.
 _server_accepts_replay_summary_policy = False
 # Queued on a session's event stream to make an open stream deliver its held
 # input-only reports; never sent.
@@ -5809,6 +5810,7 @@ def create_runner_app(
         _session_histories=_session_histories,
         _session_spec_cache=_session_spec_cache,
         server_client=server_client,
+        server_stores_checkpoints=lambda: _server_accepts_replay_summary_policy,
     )
     _append_cancellation_items = _session_history.append_cancellation_items
     _convert_raw_items_to_input = _session_history.convert_raw_items_to_input

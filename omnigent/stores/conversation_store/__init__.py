@@ -1777,6 +1777,7 @@ class ConversationStore(ABC):
         delivery_claim: DeliveryClaim | None = None,
         label_change: LabelChange | None = None,
         startup_failure_claim: str | None = None,
+        after_item_id: str | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation. Assigns a globally unique
@@ -1806,6 +1807,9 @@ class ConversationStore(ABC):
         :param delivery_claim: Validate this receipt in the input save transaction,
             completing it only when complete is True. A lost claim raises CONFLICT
             without saving anything. None preserves the ordinary append behavior.
+        :param after_item_id: Append only if, under the conversation lock, this item
+            is stored, no message, tool call, tool output, error or compaction follows
+            it, and no other input is pending. Return no items otherwise.
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
         """

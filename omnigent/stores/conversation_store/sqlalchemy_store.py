@@ -428,6 +428,8 @@ _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS = (
 )
 # Labels an agent-output append reads under the row lock it already takes.
 _AGENT_OUTPUT_LABEL_KEYS = (*_SCHEDULED_RUN_ACTIVITY_LABEL_KEYS, RUN_INTERRUPTED_AT_LABEL_KEY)
+# Item types a history replay reads after a compaction row.
+_REPLAYED_ITEM_TYPES = ("message", "function_call", "function_call_output", "error", "compaction")
 
 
 # Transaction-wide candidate ceiling for bounded append stable-ID probes (<= 10,001).
@@ -1306,6 +1308,33 @@ def _pending_inputs_to_settle(session: Session, conversation_id: str) -> list[Sq
     if len(rows) > MAX_STORED_PENDING_INPUTS:
         raise OmnigentError("Too many startup inputs to settle", code=ErrorCode.CONFLICT)
     return rows
+
+
+def _is_newest_replayed_item(session: Session, conversation_id: str, item_id: str) -> bool:
+    """Whether *item_id* is stored, no replayed item follows it, and no other input is pending.
+
+    A pending input is delivered under its own id at its own, earlier position.
+    """
+    scope = (
+        SqlConversationItem.workspace_id == current_workspace_id(),
+        SqlConversationItem.conversation_id == conversation_id,
+    )
+    position = session.scalar(
+        select(SqlConversationItem.position).where(*scope, SqlConversationItem.id == item_id)
+    )
+    if position is None:
+        return False
+    pending = select(SqlConversationItem.id).where(
+        *scope,
+        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+        SqlConversationItem.id != item_id,
+    )
+    later = select(SqlConversationItem.id).where(
+        *scope,
+        SqlConversationItem.position > position,
+        SqlConversationItem.type.in_([encode_item_type(name) for name in _REPLAYED_ITEM_TYPES]),
+    )
+    return all(session.scalar(query.limit(1)) is None for query in (pending, later))
 
 
 def _fetch_labels(
@@ -6771,6 +6800,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         delivery_claim: DeliveryClaim | None = None,
         label_change: LabelChange | None = None,
         startup_failure_claim: str | None = None,
+        after_item_id: str | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation.
@@ -6783,6 +6813,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             e.g. ``"conv_abc123"``.
         :param items: List of :class:`NewConversationItem` objects
             to persist.
+        :param after_item_id: Append only while this is the newest item a
+            replay reads and no other input is pending; otherwise store nothing.
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
         """
@@ -6923,6 +6955,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     or current.get(STARTUP_SETTLED_BY_LABEL, "") != startup_failure_claim
                 ):
                     return []
+            if after_item_id is not None and not _is_newest_replayed_item(
+                session, conversation_id, after_item_id
+            ):
+                return []
 
             # Idempotent-append probe: rows already stored under a stable id are
             # those items' result. Each id is a bind parameter, so probe in bounded

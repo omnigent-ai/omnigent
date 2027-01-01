@@ -96,7 +96,8 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # keeps the tracked turn; an older server would end that turn instead.
     accepts_input_only_failures: bool = False
     # The policy endpoint treats an evaluation marked ``replay_summary`` as a side
-    # call; an older server would let a denied summary replace the turn's reply.
+    # call, and a compaction event honors ``after_item_id``. An older server would
+    # let a denied summary replace the turn's reply and store every checkpoint.
     accepts_replay_summary_policy: bool = False
     # Whether the server can route. The runner holds no routing backends of
     # its own, so this is how it learns to advertise ``sys_advise_models``.

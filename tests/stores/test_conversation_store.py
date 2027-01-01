@@ -33,6 +33,7 @@ from omnigent.entities import (
     NewConversationItem,
     ReasoningData,
     ResourceEventData,
+    RoutingDecisionData,
 )
 from omnigent.errors import OmnigentError, StaleCursorError
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
@@ -13383,6 +13384,76 @@ def test_append_with_stable_id_is_idempotent(
 
     page = conversation_store.list_items(conv.id)
     assert [i.id for i in page.data if i.id == stable] == [stable]
+
+
+def _user_input(*, pending: bool = False) -> NewConversationItem:
+    return NewConversationItem(
+        type="message",
+        response_id=PENDING_INPUT_RESPONSE_ID if pending else "resp_input",
+        stable_id=uuid.uuid4().hex if pending else None,
+        status="in_progress" if pending else "completed",
+        data=MessageData(role="user", content=[{"type": "input_text", "text": "hi"}]),
+    )
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "stored"),
+    [
+        pytest.param(None, None, True, id="newest"),
+        pytest.param(
+            None,
+            NewConversationItem(
+                type="routing_decision",
+                response_id="resp_routed",
+                data=RoutingDecisionData(model="model-a", applied=True, rationale="Simple."),
+            ),
+            True,
+            id="later-routing-decision",
+        ),
+        pytest.param(None, _message("reply"), False, id="later-message"),
+        pytest.param(None, _user_input(pending=True), False, id="later-pending-input"),
+        pytest.param(_user_input(pending=True), None, False, id="earlier-pending-input"),
+        pytest.param("anchor", None, True, id="pending-anchor"),
+    ],
+)
+def test_append_after_item_stores_only_while_that_item_is_newest(
+    conversation_store: SqlAlchemyConversationStore,
+    before: NewConversationItem | Literal["anchor"] | None,
+    after: NewConversationItem | None,
+    stored: bool,
+) -> None:
+    """A conditional checkpoint is refused when a replay would miss an item behind it."""
+    conv = conversation_store.create_conversation()
+    if isinstance(before, NewConversationItem):
+        conversation_store.append(conv.id, [before])
+    [anchor] = conversation_store.append(conv.id, [_user_input(pending=before == "anchor")])
+    if after is not None:
+        conversation_store.append(conv.id, [after])
+    checkpoint = NewConversationItem(
+        type="compaction",
+        response_id="compact_1",
+        data=CompactionData(summary="Summary", last_item_id=anchor.id, token_count=1),
+    )
+
+    persisted = conversation_store.append(conv.id, [checkpoint], after_item_id=anchor.id)
+
+    assert [item.type for item in persisted] == (["compaction"] if stored else [])
+    assert len(conversation_store.list_items(conv.id, type="compaction").data) == int(stored)
+
+
+def test_append_after_a_missing_item_stores_nothing(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    conv = conversation_store.create_conversation()
+    conversation_store.append(conv.id, [_user_input()])
+    checkpoint = NewConversationItem(
+        type="compaction",
+        response_id="compact_1",
+        data=CompactionData(summary="Summary", last_item_id="f" * 32, token_count=1),
+    )
+
+    assert conversation_store.append(conv.id, [checkpoint], after_item_id="f" * 32) == []
+    assert conversation_store.list_items(conv.id, type="compaction").data == []
 
 
 @pytest.mark.parametrize("reject_ambiguous", [False, True])

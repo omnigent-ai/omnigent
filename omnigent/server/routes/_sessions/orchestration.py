@@ -10989,6 +10989,7 @@ async def _forward_event_to_runner(
     factory_live: bool | None = None,
     actor_factory_live: bool | None = None,
     runs_genie: bool = False,
+    agent: Agent | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -11022,6 +11023,7 @@ async def _forward_event_to_runner(
         ``None`` reads as unknown, which counts as backed.
     :param agent_revision: The agent's effective bundle and selection revision; the
         runner rebuilds the session's spec when it changes.
+    :param agent: The bound agent row when the caller already read it.
     :returns: The store-assigned id of the persisted item.
     """
     import uuid
@@ -11095,7 +11097,7 @@ async def _forward_event_to_runner(
             # Claude SDK checkpoints a block without its bytes; other harnesses, on
             # any runner version, may send the reference on to a strict schema.
             keep_upload_reference = is_claude_sdk_harness_name(
-                await asyncio.to_thread(_resolve_harness, conv)
+                await asyncio.to_thread(_resolve_harness, conv, agent=agent)
             )
             try:
                 # Store and artifact reads are synchronous; keep them off the event loop.
@@ -11520,7 +11522,9 @@ async def _forward_event_to_runner(
             else None
         )
         if sender_context or role_backlog is not None:
-            context_harness = _effective_harness or await asyncio.to_thread(_resolve_harness, conv)
+            context_harness = _effective_harness or await asyncio.to_thread(
+                _resolve_harness, conv, agent=agent
+            )
             if sender_context:
                 from omnigent.server.message_sender import runner_message_content
 
@@ -12006,6 +12010,7 @@ async def _dispatch_session_event_to_runner_impl(
     factory_project: Project | None = None,
     runs_genie: bool = False,
     connection_delivery: dict[str, str] | None = None,
+    agent: Agent | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -12086,6 +12091,7 @@ async def _dispatch_session_event_to_runner_impl(
     :param native_terminal: The caller's per-request native-terminal check, so
         a message whose session it already resolved is not resolved again.
         ``None`` resolves it here.
+    :param agent: The bound agent row when the caller already read it.
     :returns: A :class:`_SessionEventDispatchResult` carrying the
         persisted item id (non-native) or the pending-input id
         (claude-native message bypass).
@@ -12583,6 +12589,7 @@ async def _dispatch_session_event_to_runner_impl(
         factory=factory,
         factory_live=factory_live,
         actor_factory_live=actor_factory_live,
+        agent=agent,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 

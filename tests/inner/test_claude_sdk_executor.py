@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,7 +30,7 @@ from omnigent.inner.executor import (
     TurnCancelled,
     TurnComplete,
 )
-from omnigent.inner.native_attachments import framework_notice_block
+from omnigent.inner.native_attachments import framework_notice_block, framework_text_notice_block
 from tests._helpers.live_server import terminate_process
 from tests._helpers.managed_mcp import expand_entry_value
 from tests._helpers.stdio_jsonrpc import read_json_line, write_json_line
@@ -506,8 +507,9 @@ class TestPromptExtraction(unittest.TestCase):
 
         prompt = executor._build_prompt(messages, resume_session=False, history_token_budget=200)
 
-        if "release notes body" in prompt:
-            self.assertIn("read_file", prompt)
+        self.assertIn("[Earlier messages omitted to fit the model's context window: 3.]", prompt)
+        self.assertNotIn("release notes body", prompt)
+        self.assertIn("assistant: Found them.", prompt)
 
     def test_budgeted_replay_counts_an_image_by_estimate_not_encoded_size(self):
         executor = self._make_executor()
@@ -9370,10 +9372,36 @@ async def test_restored_history_over_budget_is_summarized_before_the_first_turn(
 
 
 class _StoredSessionServer:
-    """Session items a runner reads back, storing posted compactions the way the server does."""
+    """A session's items in a real conversation store, read and written as the server does."""
 
-    def __init__(self, items: list[dict]) -> None:
-        self.items = items
+    def __init__(self, db_uri: str) -> None:
+        from omnigent.stores.conversation_store.sqlalchemy_store import (
+            SqlAlchemyConversationStore,
+        )
+
+        self.store = SqlAlchemyConversationStore(db_uri)
+        self.session_id = self.store.create_conversation().id
+        self.before_write: Callable[[], None] | None = None
+        self.posts: list[dict] = []
+
+    def add(self, role: str, text: str) -> str:
+        from omnigent.entities import MessageData, NewConversationItem
+
+        kind = "input_text" if role == "user" else "output_text"
+        message = MessageData(
+            role=role,
+            content=[{"type": kind, "text": text}],
+            agent=None if role == "user" else "worker",
+        )
+        [item] = self.store.append(
+            self.session_id,
+            [NewConversationItem(type="message", response_id=f"resp_{text[:8]}", data=message)],
+        )
+        return item.id
+
+    @property
+    def items(self) -> list[dict]:
+        return [item.to_api_dict() for item in self.store.list_items(self.session_id).data]
 
     async def get(self, url: str, **kwargs):
         import httpx
@@ -9392,37 +9420,54 @@ class _StoredSessionServer:
     async def post(self, url: str, **kwargs):
         import httpx
 
+        from omnigent.entities import NewConversationItem
         from omnigent.entities.conversation import parse_item_data
 
         body = kwargs["json"]
         assert body["type"] == "compaction"
-        stored = parse_item_data("compaction", body["data"]).model_dump()
-        self.items.append({"id": f"cmp_{len(self.items)}", "type": "compaction", **stored})
-        return httpx.Response(200, json={}, request=httpx.Request("POST", url))
+        self.posts.append(body)
+        if self.before_write is not None:
+            self.before_write()
+        item = NewConversationItem(
+            type="compaction",
+            response_id="compact_1",
+            data=parse_item_data("compaction", body["data"]),
+        )
+        stored = self.store.append(
+            self.session_id, [item], after_item_id=body.get("after_item_id")
+        )
+        return httpx.Response(202 if stored else 409, json={}, request=httpx.Request("POST", url))
+
+
+def _item_text(item: dict) -> str:
+    content = item["content"]
+    if isinstance(content, str):
+        return content
+    return "".join(block.get("text", "") for block in content)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("follow_up", [True, False], ids=["follow-up-mid-summary", "no-follow-up"])
+@pytest.mark.parametrize(
+    "scenario", ["no-follow-up", "follow-up-mid-summary", "follow-up-at-write", "older-server"]
+)
 async def test_message_sent_while_restored_history_is_summarized_survives_reload(
-    follow_up: bool,
+    scenario: str, db_uri: str
 ) -> None:
-    """A follow-up stored mid-summary replays once on a cold reload, by any runner version."""
+    """A follow-up stored before the checkpoint is written replays once on a cold reload."""
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
     from omnigent.inner.executor import CompactionStarted
     from omnigent.runner.session_history import build_session_history
     from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
     from omnigent.server.schemas import CompactionCompletedEvent
 
-    def stored(item_id: str, role: str, text: str) -> dict:
-        return {"id": item_id, "type": "message", "role": role, "content": text}
-
-    server = _StoredSessionServer(
-        [
-            stored(f"msg_{index}", message["role"], message["content"])
-            for index, message in enumerate(_long_prior_messages())
-        ]
-        + [stored("msg_ask", "user", "What is the project code name?")]
-    )
+    follow_up = "Also, who owns it?"
+    server = _StoredSessionServer(db_uri)
+    for message in _long_prior_messages():
+        server.add(message["role"], message["content"])
+    ask_id = server.add("user", "What is the project code name?")
+    if scenario == "follow-up-at-write":
+        server.before_write = lambda: server.add("user", follow_up)
+    session_id = server.session_id
     history = build_session_history(
         _background_tasks=set(),
         _last_server_item_id={},
@@ -9430,21 +9475,22 @@ async def test_message_sent_while_restored_history_is_summarized_survives_reload
         _session_histories={},
         _session_spec_cache={},
         server_client=server,  # type: ignore[arg-type]
+        server_stores_checkpoints=lambda: scenario != "older-server",
     )
     summary_paused = asyncio.Event()
     fake_sdk = _make_recovery_fake_sdk([summary_paused])
     executor = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=4_200)
     messages = _translate_input_to_messages(
-        await history.load_history_as_input("conv_1"), include_tool_history=True
+        await history.load_history_as_input(session_id), include_tool_history=True
     )
     events = []
     with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
         async for event in executor.run_turn(messages, [], ""):
             events.append(event)
             if isinstance(event, CompactionStarted):
-                if follow_up:
+                if scenario == "follow-up-mid-summary":
                     # The server stores a follow-up while the runner holds it for the next turn.
-                    server.items.append(stored("msg_follow", "user", "Also, who owns it?"))
+                    server.add("user", follow_up)
                 summary_paused.set()
     assert isinstance(events[-1], TurnComplete)
     [completed] = [
@@ -9452,29 +9498,35 @@ async def test_message_sent_while_restored_history_is_summarized_survives_reload
         for event in _translated(executor, events)
         if isinstance(event, CompactionCompletedEvent)
     ]
-    assert completed.covered_item_id == "msg_ask"
-    assert await history.handle_harness_compaction("conv_1", completed.model_dump())
-    server.items.append(stored("msg_answer", "assistant", "It is BLUEHERON."))
+    assert completed.covered_item_id == ask_id
+    assert await history.handle_harness_compaction(session_id, completed.model_dump())
+    server.add("assistant", "It is BLUEHERON.")
 
     # Every runner version replays a compaction row's messages, then only later items,
     # so a row stored after the follow-up would hide it.
     rows = [item for item in server.items if item["type"] == "compaction"]
-    if follow_up:
+    sent_follow_up = scenario.startswith("follow-up")
+    if scenario == "older-server":
+        assert server.posts == [] and rows == []
+    elif sent_follow_up:
+        assert [post["after_item_id"] for post in server.posts] == [ask_id]
         assert rows == []
     else:
         [row] = rows
-        assert row["last_item_id"] == "msg_ask" and row.get("covered_item_id") is None
-        assert server.items[-2] is row
+        assert row["last_item_id"] == ask_id and row.get("covered_item_id") is None
+        assert server.items[-2]["id"] == row["id"]
 
-    reloaded = await history.load_history_as_input("conv_1")
-    texts = [item["content"] for item in reloaded]
+    reloaded = await history.load_history_as_input(session_id)
+    texts = [_item_text(item) for item in reloaded]
     expected_tail = ["What is the project code name?", "It is BLUEHERON."]
-    if follow_up:
-        expected_tail.insert(1, "Also, who owns it?")
+    if sent_follow_up:
+        expected_tail.insert(1, follow_up)
     assert texts[-len(expected_tail) :] == expected_tail
-    assert texts.count("Also, who owns it?") == int(follow_up)
-    if not follow_up:
-        assert texts[:-1] == [item["content"] for item in completed.compacted_messages]
+    assert texts.count(follow_up) == int(sent_follow_up)
+    if scenario == "no-follow-up":
+        assert texts[:-1] == [_item_text(item) for item in completed.compacted_messages]
+        return
+    if not sent_follow_up:
         return
 
     # A cold claude-sdk client sends the follow-up from the reloaded history exactly once.
@@ -9487,7 +9539,7 @@ async def test_message_sent_while_restored_history_is_summarized_survives_reload
     with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=cold_sdk):
         [event async for event in cold.run_turn(cold_history, [], "")]
     [[cold_prompt]] = [client.prompts for client in cold_sdk.turn_clients]
-    assert (await _sent_text(cold_prompt)).count("Also, who owns it?") == 1
+    assert (await _sent_text(cold_prompt)).count(follow_up) == 1
 
 
 async def _sent_text(prompt) -> str:
@@ -10201,6 +10253,7 @@ def test_checkpoint_keeps_tool_history_as_assistant_text() -> None:
 _QUOTED_DATA_URI = "url(data:font/woff2;base64," + "A" * 400 + ")"
 _INLINE_IMAGE = {"type": "input_image", "image_url": "data:image/png;base64," + "A" * 400}
 _RESIZE_NOTICE = framework_notice_block({"width": 9, "height": 9})
+_SENDER_NOTICE = framework_text_notice_block('Message sender: "alice@example.com"')
 
 
 @pytest.mark.parametrize(
@@ -10225,7 +10278,14 @@ _RESIZE_NOTICE = framework_notice_block({"width": 9, "height": 9})
                 "role": "user",
                 "content": [{"type": "input_text", "text": "hi"}, _RESIZE_NOTICE],
             },
-            False,
+            True,
+        ),
+        (
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}, _SENDER_NOTICE],
+            },
+            True,
         ),
     ],
 )
@@ -10234,6 +10294,35 @@ def test_checkpoint_survives_storage_only_with_its_attachments(message, survives
     from omnigent.inner.claude_sdk_executor import _checkpoint_survives_storage
 
     assert _checkpoint_survives_storage([message]) is survives
+
+
+@pytest.mark.asyncio
+async def test_sender_notice_on_the_latest_message_is_left_out_of_the_checkpoint() -> None:
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import CompactionComplete
+    from omnigent.server.message_sender import runner_message_content
+
+    fake_sdk = _make_recovery_fake_sdk([{"result": "Code name BLUEHERON."}] * 5)
+    executor = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=4_200)
+    question = [{"type": "input_text", "text": "What is the project code name?"}]
+    delivered = runner_message_content(question, "alice@example.com", "claude-sdk")
+    messages = [
+        {"role": "user", "content": "The project code name is BLUEHERON."},
+        *_long_prior_messages(),
+        {"role": "user", "content": delivered, "session_id": "s1"},
+    ]
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+        events = [event async for event in executor.run_turn(messages, [], "")]
+
+    assert isinstance(events[-1], TurnComplete)
+    assert fake_sdk.summarizers
+    [completed] = [event for event in events if isinstance(event, CompactionComplete)]
+    assert completed.compacted_messages[-1] == {
+        "type": "message",
+        "role": "user",
+        "content": question,
+    }
+    assert messages[-1]["content"] == delivered
 
 
 @pytest.mark.asyncio

@@ -1007,15 +1007,13 @@ def _checkpoint_item(message: Message) -> _JsonObject:
 
 
 def _checkpoint_content(content: list[object]) -> list[object]:
-    """Store each resolved upload as its ``file_id``, which a reload resolves again. The
-    resize notice after a swapped upload is dropped too; resolving restores it.
+    """Store each resolved upload as its ``file_id``, which a reload resolves again. Framework
+    notices are one-turn context a replay never sends, so none is stored.
     """
     stored: list[object] = []
-    swapped = False
     for block in content:
         if isinstance(block, dict):
-            if swapped and block.get("type") == FRAMEWORK_NOTICE_BLOCK_TYPE:
-                swapped = False
+            if block.get("type") == FRAMEWORK_NOTICE_BLOCK_TYPE:
                 continue
             reference = block.get(UPLOAD_REFERENCE_KEY)
             if isinstance(reference, str) and reference and _get_inline_data_uri_info(block):
@@ -1023,9 +1021,7 @@ def _checkpoint_content(content: list[object]) -> list[object]:
                 stored.append(
                     {**{k: v for k, v in block.items() if k not in drop}, "file_id": reference}
                 )
-                swapped = True
                 continue
-        swapped = False
         stored.append(block)
     return stored
 
