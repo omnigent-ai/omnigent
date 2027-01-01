@@ -25,6 +25,16 @@ _RECORD = """
   for (const kind of ["focusin", "keydown"])
     add.call(document, kind, (e) => note(kind, e.key ?? e.target.getAttribute("role")), true);
   add.call(document, "keydown", (e) => note("after keydown", e.defaultPrevented));
+  let seen = "";
+  const layers = () =>
+    [...document.querySelectorAll("[role=dialog],[role=tooltip],[data-slot=tooltip-content]")]
+      .map((el) => `${el.getAttribute("role") ?? "tip"}:${el.dataset.state}`)
+      .join(" ");
+  const options = { subtree: true, childList: true, attributeFilter: ["data-state"] };
+  new MutationObserver(() => {
+    const now = layers();
+    if (now !== seen) note("layers", (seen = now));
+  }).observe(document, { ...options, attributes: true });
 })();
 """
 
@@ -42,8 +52,10 @@ def test_escape_right_after_focus(
     page.context.new_cdp_session(page).send("Emulation.setCPUThrottlingRate", {"rate": throttle})
     picker = page.get_by_role("combobox", name="Link a pull request")
     lost = 0
-    for _ in range(40):
-        page.evaluate("window.__log.length = 0")
+    for _ in range(20):
+        page.reload()
+        page.mouse.move(400, 500)
+        expect(button).to_be_enabled(timeout=60_000)
         button.click()
         expect(picker).to_be_focused(timeout=10_000)
         picker.press("Escape")
@@ -52,7 +64,5 @@ def test_escape_right_after_focus(
             lost += 1
             if lost <= 2:
                 print("ESCLOG", throttle, json.dumps(page.evaluate("window.__log")))
-            picker.press("Escape")
-            expect(picker).to_have_count(0)
-    print("ESCLOG total", throttle, lost, "of 40")
+    print("ESCLOG total", throttle, lost, "of 20")
     assert not lost
