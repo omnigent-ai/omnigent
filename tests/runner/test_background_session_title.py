@@ -641,6 +641,46 @@ async def test_claude_native_title_uses_tool_free_print_mode(
 
 
 @pytest.mark.asyncio
+async def test_claude_native_title_skips_gateway_route_without_a_model(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """
+    A connected workspace that serves no Claude model skips the title.
+
+    Its gateway route rejects the CLI's own default model, and Claude Code's native
+    login would send the prompt through another account.
+    """
+    from omnigent.harnesses.claude_native import main as claude_native
+    from omnigent.models.databricks_model_discovery import DatabricksClaudeCatalog
+    from tests.harnesses.claude_native.test_claude_native import _connect_broker_host
+
+    _connect_broker_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        claude_native,
+        "_broker_live_claude_catalog",
+        lambda host: DatabricksClaudeCatalog(families={}, model_ids=()),
+    )
+
+    async def _unreached_subprocess_exec(command: str, *args: str, **kwargs: Any) -> object:
+        raise AssertionError("must not spawn claude without a servable model")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _unreached_subprocess_exec)
+
+    title = await claude_native_titles.generate_background_title(
+        BackgroundTitleContext(
+            prompt="please investigate the authentication timeout",
+            harness="claude-native",
+            spawn_env={},
+            process_manager=None,
+            cwd=tmp_path,
+        )
+    )
+
+    assert title is None
+
+
+@pytest.mark.asyncio
 async def test_claude_native_title_skips_under_windows_native_claude_on_wsl(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,

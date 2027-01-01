@@ -6089,6 +6089,37 @@ async def test_model_catalog_prewarm_requires_both_catalogs(
     assert await _REAL_PREWARM_MODEL_OPTIONS(host) is expected
 
 
+async def test_handle_model_options_lists_an_empty_served_claude_catalog(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A connected workspace that serves no Claude model lists an empty inventory."""
+    from omnigent.harnesses.claude_native import main as claude_native
+    from omnigent.models.databricks_model_discovery import DatabricksClaudeCatalog
+    from tests.harnesses.claude_native.test_claude_native import _connect_broker_host
+
+    _connect_broker_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        claude_native,
+        "_broker_live_claude_catalog",
+        lambda host: DatabricksClaudeCatalog(families={}, model_ids=()),
+    )
+
+    async def _empty_probe(_config: object) -> claude_native.ClaudeModelProbe:
+        return claude_native.ClaudeModelProbe(alias_rows=[], default_model=None)
+
+    monkeypatch.setattr(claude_native, "probe_claude_model_options", _empty_probe)
+    host = _make_host_process()
+
+    result = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="req_1", harness="claude-native"),
+    )
+
+    assert result == HostModelOptionsResultFrame(
+        request_id="req_1", status="ok", models=[], routable_models=[]
+    )
+    _cleanup_host(host)
+
+
 async def test_model_catalog_prewarm_failure_does_not_block_host(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

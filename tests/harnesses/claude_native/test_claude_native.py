@@ -15239,8 +15239,8 @@ def test_connect_broker_defaults_to_live_served_model(
 ) -> None:
     """Without a cached model, discover the served models with the broker bearer.
 
-    A gateway that serves no Claude model fails resolution, and an unreachable one
-    leaves the launch without a model, so it fails clearly instead of guessing an id.
+    A gateway that serves no Claude model, or an unreachable one, leaves the launch
+    without a model, so it fails clearly instead of guessing an id.
     """
     workspace_url = _connect_broker_host(tmp_path, monkeypatch)
 
@@ -15265,11 +15265,6 @@ def test_connect_broker_defaults_to_live_served_model(
         "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog", discover
     )
 
-    if outcome == "none-served":
-        with pytest.raises(click.ClickException, match="exposes no Claude model services"):
-            claude_native.resolve_native_claude_config(spec=None, refresh_models=True)
-        assert seen == [(workspace_url, "bearer")]
-        return
     config = claude_native.resolve_native_claude_config(spec=None, refresh_models=True)
 
     assert config is not None
@@ -15316,18 +15311,63 @@ def test_live_served_default_honors_fable_opt_in(
     )
     defaults = claude_native._BrokerConnectDefaults(workspace_url, {}, fable_enabled, False)
 
-    if not fable_enabled:
-        with pytest.raises(click.ClickException, match="exposes no Claude model services"):
-            claude_native._live_served_claude_default(defaults)
-        return
     live = claude_native._live_served_claude_default(defaults)
 
     assert live is not None
     env, model, served, stale = live
-    assert model == "system.ai.claude-fable-5"
-    assert env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
-    assert served == ("system.ai.claude-fable-5",)
     assert not stale
+    if fable_enabled:
+        assert model == "system.ai.claude-fable-5"
+        assert env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
+        assert served == ("system.ai.claude-fable-5",)
+    else:
+        assert model is None
+        assert env == {}
+        assert served == ()
+
+
+@pytest.mark.parametrize("custom_served", [False, True])
+def test_live_served_default_replaces_adopted_family_pins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, custom_served: bool
+) -> None:
+    """A refresh pins the live family inventory: families it no longer serves are dropped."""
+    workspace_url = _connect_broker_host(tmp_path, monkeypatch)
+    model_ids = ("system.ai.claude-opus-5-6", "system.ai.claude-sonnet-5-6")
+    if custom_served:
+        model_ids += ("system.ai.claude-sonnet-5",)
+    monkeypatch.setattr(
+        claude_native,
+        "_broker_live_claude_catalog",
+        lambda host: DatabricksClaudeCatalog(
+            families={
+                "opus": "system.ai.claude-opus-5-6",
+                "sonnet": "system.ai.claude-sonnet-5-6",
+            },
+            model_ids=model_ids,
+        ),
+    )
+    adopted = {
+        "ANTHROPIC_BASE_URL": f"{workspace_url}/ai-gateway/anthropic",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-retired",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "system.ai.claude-haiku-retired",
+        "ANTHROPIC_CUSTOM_MODEL_OPTION": "databricks-claude-sonnet-5",
+        "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME": "Sonnet 5",
+    }
+    defaults = claude_native._BrokerConnectDefaults(workspace_url, adopted, False, False)
+
+    live = claude_native._live_served_claude_default(defaults)
+
+    assert live is not None
+    env, model, _, _ = live
+    assert model == "system.ai.claude-opus-5-6"
+    assert env["ANTHROPIC_BASE_URL"] == adopted["ANTHROPIC_BASE_URL"]
+    assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "system.ai.claude-opus-5-6"
+    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "system.ai.claude-sonnet-5-6"
+    assert "ANTHROPIC_DEFAULT_HAIKU_MODEL" not in env
+    assert (env.get("ANTHROPIC_CUSTOM_MODEL_OPTION") == "databricks-claude-sonnet-5") is (
+        custom_served
+    )
+    assert ("ANTHROPIC_CUSTOM_MODEL_OPTION_NAME" in env) is custom_served
 
 
 def _connect_with_cached_families(

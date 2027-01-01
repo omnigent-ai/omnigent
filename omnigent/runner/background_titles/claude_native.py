@@ -51,6 +51,13 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
         or context.model_override
         or (claude_config.model if claude_config is not None else None)
     )
+    if claude_config is not None and claude_config.require_model and not effective_model:
+        # This route rejects the CLI's own default model, so the title could only fail.
+        _logger.info(
+            "background Claude Code title skipped: the gateway route has no served model",
+            extra={"session_id": runner_primary_session_id()},
+        )
+        return None
     args = [
         "--safe-mode",
         "--system-prompt",

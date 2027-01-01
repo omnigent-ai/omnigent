@@ -4192,16 +4192,21 @@ def _broker_live_claude_catalog(workspace_host: str) -> DatabricksClaudeCatalog 
 
 def _live_served_claude_default(
     defaults: _BrokerConnectDefaults,
-) -> tuple[dict[str, str], str, tuple[str, ...], bool] | None:
+) -> tuple[dict[str, str], str | None, tuple[str, ...], bool] | None:
     """
     Pin the connected workspace's served Claude families for a broker launch.
 
+    The catalog is the family inventory: pins for families it no longer serves are
+    dropped. A workspace that serves none yields no model, which a launch refuses.
+
     :param defaults: The broker connect's workspace, pre-pin env and Fable opt-in.
-    :returns: The pinned env, the default served model, every servable Claude id,
-        and whether the catalog is a stale one kept after a failed refresh; or
-        ``None`` when discovery is unavailable and none succeeded before.
-    :raises click.ClickException: When the workspace serves no Claude model.
+    :returns: The pinned env, the default served model (``None`` when none is
+        served), every servable Claude id, and whether the catalog is a stale one
+        kept after a failed refresh; or ``None`` when discovery is unavailable and
+        none succeeded before.
     """
+    from omnigent.models.claude_model_vocabulary import normalized_model_id
+
     catalog = _broker_live_claude_catalog(defaults.workspace_host)
     stale = catalog is None
     if catalog is None:
@@ -4217,13 +4222,14 @@ def _live_served_claude_default(
         for model_id in catalog.model_ids
         if defaults.fable_enabled or "fable" not in model_id.lower()
     )
-    env = dict(defaults.env)
+    family_pin_envs = {env_var for _, env_var in _CLAUDE_FAMILY_PIN_ENVS}
+    env = {key: value for key, value in defaults.env.items() if key not in family_pin_envs}
+    served_normalized = {normalized_model_id(model_id) for model_id in served}
+    custom_model_id = env.get(_ANTHROPIC_CUSTOM_MODEL_OPTION_ENV)
+    if custom_model_id and normalized_model_id(custom_model_id) not in served_normalized:
+        env.pop(_ANTHROPIC_CUSTOM_MODEL_OPTION_ENV)
+        env.pop(_ANTHROPIC_CUSTOM_MODEL_OPTION_NAME_ENV, None)
     model = _pin_served_claude_families(env, families, fable_enabled=defaults.fable_enabled)
-    if model is None:
-        raise click.ClickException(
-            f"The connected Databricks workspace {defaults.workspace_host} exposes no Claude "
-            "model services. Ask a workspace admin to grant access."
-        )
     return env, model, served, stale
 
 
@@ -4479,8 +4485,8 @@ def resolve_native_claude_config(
             and (broker_config.model is None or defaults.cached_default)
         ):
             # Without a configured default, launch on a model the gateway serves. A
-            # failed refresh keeps earlier families, marked stale; with none, the
-            # launch still fails for want of a model.
+            # failed refresh keeps earlier families, marked stale; when none are
+            # served or known, the launch still fails for want of a model.
             live = _live_served_claude_default(defaults)
             if live is not None:
                 env, model, served, stale = live
