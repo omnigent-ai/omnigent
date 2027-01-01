@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlConversationMetadata
 from omnigent.db.utils import get_or_create_engine
-from omnigent.factory.access import _INHERITED_LABELS
+from omnigent.factory.access import _INHERITED_LABELS, LineageRows
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, MCP_SELECTION_HEADER
 from omnigent.server.auth import (
@@ -410,3 +410,16 @@ async def test_a_side_chat_never_reaches_its_source_s_board(
     )
     assert response.status_code == 200, response.text
     assert FACTORY_MCP_SELECTION not in json.loads(response.headers[MCP_SELECTION_HEADER])
+
+
+def test_an_access_check_keeps_only_the_rows_a_board_walk_can_use() -> None:
+    """A deep family's rows past the walk's limit aren't held, and none are with a zero limit."""
+    rows = LineageRows(3)
+    for index in range(50):
+        rows[f"conv_{index}"] = None
+    assert list(rows) == ["conv_0", "conv_1", "conv_2"]
+    rows["conv_1"] = None
+    assert len(rows) == 3
+    off = LineageRows(0)
+    off["conv_0"] = None
+    assert not off

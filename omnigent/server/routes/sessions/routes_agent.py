@@ -379,8 +379,14 @@ def register_agent_routes(
             not found.
         """
 
-        # Full rows the access check reads, reused by the Factory discovery below.
-        ancestry: dict[str, Conversation | None] = {}
+        from omnigent.factory.access import MAX_INHERITED_LINEAGE, LineageRows
+
+        # Rows the access check reads, reused by the Factory discovery below. Only as many
+        # as that walk can use are kept, and none when Factory can't be on anywhere.
+        factory = getattr(request.app.state, "factory", None)
+        ancestry = LineageRows(
+            0 if factory is None or not factory.may_be_enabled() else MAX_INHERITED_LINEAGE + 1
+        )
 
         def _read_for_user(user_id: str | None) -> tuple[Conversation, bool, Agent | None]:
             # One worker hop and one pool checkout: the access check, the edit

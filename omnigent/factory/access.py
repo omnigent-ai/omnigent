@@ -192,6 +192,24 @@ def agent_caller(
 
 #: The most execution parents followed to find the project a child works in.
 MAX_INHERITED_LINEAGE = 32
+
+
+class LineageRows(dict[str, Conversation | None]):
+    """Rows an access check reads, kept only as far as a child's board walk can use them.
+
+    The access check follows every ancestor, so a plain dict would hold the whole chain.
+    Rows past *limit* aren't kept; the walk reads those itself.
+    """
+
+    def __init__(self, limit: int = MAX_INHERITED_LINEAGE + 1) -> None:
+        super().__init__()
+        self._limit = limit
+
+    def __setitem__(self, key: str, value: Conversation | None) -> None:
+        if key in self or len(self) < self._limit:
+            super().__setitem__(key, value)
+
+
 #: The only labels the walk reads from each parent.
 _INHERITED_LABELS = (
     TURN_LEVEL_CAP_LABEL,
