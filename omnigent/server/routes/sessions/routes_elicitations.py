@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.responses import JSONResponse
 
 from omnigent.entities import Conversation
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter
 from omnigent.runtime import (
     pending_elicitations,
@@ -106,9 +106,6 @@ PENDING_FEED_FIELD_MAX_CHARS = 100
 PENDING_FEED_PAGE_MAX_CHARS = 256 * 1024
 PENDING_FEED_QUESTIONS_MAX = 4
 PENDING_FEED_OPTIONS_MAX = 8
-# Prompt ids are opaque and never shortened; a prompt with a longer one is left
-# out of the feed (it is still answered on its own session), so every item and
-# every cursor the feed hands out stays small.
 
 AnswerOutcome = Literal["answered", "already_answered", "resolved", "not_pending"]
 
@@ -150,14 +147,55 @@ async def answer_pending_elicitation(
         no such pending prompt.
     :raises OmnigentError: When the caller lacks access or the session is missing.
     """
+    return await _answer_pending_elicitation(
+        session_id,
+        elicitation_id,
+        answer,
+        user_id=user_id,
+        conversation_store=conversation_store,
+        agent_store=agent_store,
+        runner_router=runner_router,
+        permission_store=permission_store,
+        require_pending=require_pending,
+        rows=None,
+    )
+
+
+async def _answer_pending_elicitation(
+    session_id: str,
+    elicitation_id: str,
+    answer: ElicitationResult,
+    *,
+    user_id: str | None,
+    conversation_store: ConversationStore,
+    agent_store: AgentStore,
+    runner_router: RunnerRouter | None,
+    permission_store: PermissionStore | None,
+    require_pending: bool,
+    rows: dict[str, Conversation | None] | None,
+) -> AnswerOutcome:
+    """
+    :func:`answer_pending_elicitation`, reusing rows a bulk request already read.
+
+    :param rows: Full-label conversation rows read by this request, reused and
+        extended. Access grants are still read for every verdict.
+    """
     access = await _require_access_and_level(
-        user_id, session_id, ELICITATION_RESOLVE_LEVEL, permission_store, conversation_store
+        user_id,
+        session_id,
+        ELICITATION_RESOLVE_LEVEL,
+        permission_store,
+        conversation_store,
+        loaded=rows.get(session_id) if rows is not None else None,
+        ancestry=rows,
     )
     conv = access.conversation
     if conv is None:
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        if rows is not None:
+            rows[session_id] = conv
     # identity_for copies nothing, and the index lock is taken off the event loop.
     if require_pending and (
         await asyncio.to_thread(pending_elicitations.identity_for, session_id, elicitation_id)
@@ -180,6 +218,9 @@ async def answer_pending_elicitation(
     # Apply any policy writes deferred by the relay tool-call ASK gate
     # (e.g. a cost-budget checkpoint) now that the verdict is in.
     await _apply_pending_policy_ask_writes(session_id, conv, conversation_store, agent_store, data)
+    if rows is not None:
+        # The verdict may have written this session's labels; a later verdict rereads it.
+        rows.pop(session_id, None)
     return "answered"
 
 
@@ -395,6 +436,7 @@ class BulkAnswerResult(BaseModel):
     error_code: str | None = None
     message: str | None = None
     retryable: bool | None = None
+    host_id: str | None = None
 
 
 class BulkAnswerResponse(BaseModel):
@@ -628,6 +670,7 @@ def register_elicitations_routes(
 
     async def _answerable_session(request: Request, session_id: str) -> Conversation:
         user_id = _get_user_id(request, auth_provider)
+        ancestry: dict[str, Conversation | None] = {}
         access = await _require_access_and_level(
             user_id,
             session_id,
@@ -635,6 +678,7 @@ def register_elicitations_routes(
             permission_store,
             conversation_store,
             label_keys=ROUTING_LABEL_KEYS,
+            ancestry=ancestry,
         )
         conv = access.conversation
         if conv is None:
@@ -644,9 +688,14 @@ def register_elicitations_routes(
             if conv is None:
                 raise _session_not_found()
         # This server's index is only authoritative where the session's runner
-        # tunnels in, so send the caller to that replica before reading it.
+        # tunnels in, so send the caller to that replica before reading it. The
+        # routing walk reuses the ancestors the access walk read.
         await _raise_if_runner_on_another_replica(
-            conv, request.app.state, conversation_store, label_keys=ROUTING_LABEL_KEYS
+            conv,
+            request.app.state,
+            conversation_store,
+            label_keys=ROUTING_LABEL_KEYS,
+            ancestry=ancestry,
         )
         return conv
 
@@ -758,6 +807,9 @@ def register_elicitations_routes(
                     max_levels=PENDING_FEED_MAX_LEVELS,
                 )
             )
+        # Full-label rows (policy writes need every label) shared by this
+        # request's verdicts, so repeated verdicts on a session read it once.
+        rows: dict[str, Conversation | None] = {}
         results = []
         for item in body.answers:
             if item.session_id not in (session_id, conv.id) and item.session_id not in in_tree:
@@ -775,7 +827,7 @@ def register_elicitations_routes(
                 item.model_dump(include={"action", "content", "meta"}, by_alias=True)
             )
             try:
-                outcome = await answer_pending_elicitation(
+                outcome = await _answer_pending_elicitation(
                     item.session_id,
                     item.elicitation_id,
                     answer,
@@ -785,6 +837,7 @@ def register_elicitations_routes(
                     runner_router=runner_router,
                     permission_store=permission_store,
                     require_pending=True,
+                    rows=rows,
                 )
             except OmnigentError as exc:
                 results.append(
@@ -799,6 +852,7 @@ def register_elicitations_routes(
                             if isinstance(exc.fields.get("retryable"), bool)
                             else (True if exc.code == ErrorCode.WRONG_REPLICA else None)
                         ),
+                        host_id=exc.host_id if isinstance(exc, WrongReplicaError) else None,
                     )
                 )
                 continue

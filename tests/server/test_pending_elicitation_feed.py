@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Mapping
+from collections import Counter
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 import httpx
@@ -170,6 +172,80 @@ async def test_an_unexpected_failure_is_reported_on_its_own_verdict(
         ("answered", None),
     ]
     assert "runner" not in results[0]["message"]
+
+
+@contextmanager
+def _conversation_reads(store: Any) -> Iterator[Counter[tuple[str, bool]]]:
+    """Count each conversation row the store reads, by id and whether labels were projected."""
+    reads: Counter[tuple[str, bool]] = Counter()
+    get_one, get_many = store.get_conversation, store.get_conversations
+
+    def get_conversation(conversation_id: str, *args: Any, **kwargs: Any) -> Any:
+        reads[(conversation_id, "label_keys" in kwargs)] += 1
+        return get_one(conversation_id, *args, **kwargs)
+
+    def get_conversations(conversation_ids: Any, *args: Any, **kwargs: Any) -> Any:
+        for conversation_id in conversation_ids:
+            reads[(conversation_id, "label_keys" in kwargs)] += 1
+        return get_many(conversation_ids, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(store, "get_conversation", get_conversation)
+        patch.setattr(store, "get_conversations", get_conversations)
+        yield reads
+
+
+async def test_a_members_requests_read_each_conversation_once(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    _set_tree_feed(auth_app, on=True)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(ALICE)
+    store = session_live_state.conversation_store()
+    assert store is not None, "the app fixture configures the live-state store"
+    root = store.create_conversation().id
+    child = store.create_conversation(parent_conversation_id=root, kind="sub_agent").id
+    grandchild = store.create_conversation(parent_conversation_id=child, kind="sub_agent").id
+    permissions.grant(ALICE, root, LEVEL_OWNER)
+    # A live routing check walks the same ancestors the access check walks.
+    auth_app.state.host_store = HostStore(db_uri)
+    auth_app.state.host_registry = FakeHostRegistry(set())
+    for eid in ("elicit_one", "elicit_two", "elicit_three"):
+        _park_in_tree(grandchild, eid)
+    as_alice = {"X-Forwarded-Email": ALICE}
+
+    async def answer(*eids: str) -> Counter[tuple[str, bool]]:
+        with _conversation_reads(store) as reads:
+            response = await auth_client.post(
+                f"/v1/sessions/{root}/pending-elicitations/answers",
+                json={
+                    "answers": [
+                        {"session_id": grandchild, "elicitation_id": eid, "action": "accept"}
+                        for eid in eids
+                    ]
+                },
+                headers=as_alice,
+            )
+        assert response.status_code == 200, response.text
+        assert [r["status"] for r in response.json()["results"]] == ["answered"] * len(eids)
+        return reads
+
+    with _conversation_reads(store) as feed_reads:
+        listed = await auth_client.get(
+            f"/v1/sessions/{grandchild}/pending-elicitations", headers=as_alice
+        )
+    one = await answer("elicit_one")
+    two = await answer("elicit_two", "elicit_three")
+
+    assert len(_items(listed)) == 3
+    # Authorization and routing share the ancestors they walk.
+    assert all(count == 1 for count in feed_reads.values()), feed_reads
+    assert {conversation_id for conversation_id, _ in feed_reads} == {grandchild, child, root}
+    # A second verdict reuses the ancestors the first verdict's access check read;
+    # only the resolver's own per-verdict reads repeat.
+    for ancestor in (child, root):
+        full = (ancestor, False)
+        assert two[full] - one[full] == one[full] - 1, (one, two)
 
 
 async def test_a_bulk_answer_never_reaches_a_prompt_the_caller_could_not_answer(

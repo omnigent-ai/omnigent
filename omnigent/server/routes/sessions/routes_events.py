@@ -648,6 +648,7 @@ async def _raise_if_runner_on_another_replica(
     conversation_store: ConversationStore,
     *,
     label_keys: tuple[str, ...] | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> Host | None:
     """
     Re-address a routing miss instead of treating the runner as gone.
@@ -664,6 +665,7 @@ async def _raise_if_runner_on_another_replica(
         the host store.
     :param conversation_store: Store used to resolve a sub-agent's ancestors.
     :param label_keys: Label projection for the ancestor reads; ``None`` loads all.
+    :param ancestry: Rows this request already read with *label_keys*, reused and extended.
     :returns: The routing host's row when it was read, because it has no tunnel here.
     :raises WrongReplicaError: When the routing host is live on another
         replica.
@@ -673,7 +675,7 @@ async def _raise_if_runner_on_another_replica(
     if host_registry is None or host_store is None:
         return None
     host_id = await asyncio.to_thread(
-        routing_host_id, conv, conversation_store, label_keys=label_keys
+        routing_host_id, conv, conversation_store, label_keys=label_keys, ancestry=ancestry
     )
     if host_id is None or host_registry.get(host_id) is not None:
         return None
