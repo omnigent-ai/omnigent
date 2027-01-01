@@ -32,7 +32,7 @@ import { authenticatedFetch } from "@/lib/identity";
 import { rateLimitRefusalCount, registerRateLimitRecovery } from "@/lib/throttleWindow";
 import { formatPreview } from "@/lib/previewFormat";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
-import { ApiError, getSessionSlim } from "@/lib/sessionsApi";
+import { ApiError, EXPIRED_ANSWER_HEADERS, getSessionSlim } from "@/lib/sessionsApi";
 import { fileEditRequestFromWire } from "@/lib/toolEditDiff";
 
 interface ElicitationData {
@@ -228,7 +228,7 @@ export function ApprovePage() {
             method: "POST",
             // Waits out a rate limit and sends it again, like the in-chat card's approve().
             retryRateLimited: true,
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", ...EXPIRED_ANSWER_HEADERS },
             body: JSON.stringify({
               action,
               ...(content ? { content } : {}),

@@ -2882,10 +2882,9 @@ class _SessionsChatReplAdapter:
                 )
                 return
             except OmnigentError as exc:
-                if exc.code in ("not_found", "elicitation_expired"):
+                if exc.code == "not_found":
                     # Another client may have resolved it while the terminal
-                    # prompt was open, the first POST reached the server, or
-                    # the prompt expired (its stream already says so).
+                    # prompt was open, or the first POST reached the server.
                     return
                 raise
             except Exception as exc:
