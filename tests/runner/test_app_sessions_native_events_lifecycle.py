@@ -6793,13 +6793,17 @@ async def test_events_rotated_codex_side_chat_uses_the_launch_directory(
             "publish-failure",
             "The host could not save the side chat request (Permission denied); try again.",
         ),
+        ("bridge-lookup-failure", None),
     ],
-    ids=["disk-full", "unwritable", "publish-failure"],
+    ids=["disk-full", "unwritable", "publish-failure", "bridge-lookup-failure"],
 )
 async def test_events_codex_side_command_save_failure_is_structured(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str, detail: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str, detail: str | None
 ) -> None:
-    """A /side question the host cannot save is refused with a readable reason."""
+    """A /side question the host cannot save is refused with a readable reason.
+
+    A failed bridge-directory lookup is not a save failure, so it is not reported as one.
+    """
     import errno
 
     conv_id = "acbeddbbce38421b921a7abbe82f7176"
@@ -6824,6 +6828,13 @@ async def test_events_codex_side_command_save_failure_is_structured(
             return replace(self, target)
         raise OSError(errno.EACCES, os.strerror(errno.EACCES), str(self))
 
+    get = NullServerClient.get
+
+    async def drop_label_lookup(self: NullServerClient, url: str, **kwargs: Any) -> Any:
+        if not url.endswith("/labels"):
+            return await get(self, url, **kwargs)
+        raise ConnectionResetError(errno.ECONNRESET, os.strerror(errno.ECONNRESET))
+
     app, pm = await _build_app_for_spec(_harness_spec("codex-native"))
     async with _runner_client(app) as client:
         created = await client.post(
@@ -6836,17 +6847,29 @@ async def test_events_codex_side_command_save_failure_is_structured(
                 patch.setattr(Path, "write_text", fill_disk)
             elif failure == "publish-failure":
                 patch.setattr(Path, "replace", fail_publish)
+            elif failure == "bridge-lookup-failure":
+                patch.setattr(NullServerClient, "get", drop_label_lookup)
             else:
                 request_dir.parent.mkdir(parents=True, exist_ok=True)
                 request_dir.write_text("not a directory", encoding="utf-8")
-            response = await client.post(
+            send = client.post(
                 f"/v1/sessions/{conv_id}/events",
                 json={"type": "message", "content": [{"type": "input_text", "text": "/side q"}]},
             )
+            if detail is None:
+                with pytest.raises(ConnectionResetError):
+                    await send
+            else:
+                response = await send
+                assert response.status_code == 503, response.text
+                assert response.json() == {
+                    "error": "codex_side_chat_unavailable",
+                    "detail": detail,
+                }
 
-    assert response.status_code == 503, response.text
-    assert response.json() == {"error": "codex_side_chat_unavailable", "detail": detail}
-    if failure != "unwritable":
+    if failure == "bridge-lookup-failure":
+        assert not request_dir.exists()
+    elif failure != "unwritable":
         assert list(request_dir.iterdir()) == []
     assert pm.get_client_calls == spawns_before
 

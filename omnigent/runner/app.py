@@ -10203,11 +10203,9 @@ def create_runner_app(
                 else None
             )
             if _side_question is not None:
+                bridge_dir = await _codex_native_bridge_dir_for_session(conversation_id)
                 try:
-                    _side_chat.request_side_chat(
-                        await _codex_native_bridge_dir_for_session(conversation_id),
-                        _side_question,
-                    )
+                    _side_chat.request_side_chat(bridge_dir, _side_question)
                 except OSError as exc:
                     _logger.warning(
                         "Codex /side request could not be saved: conv=%s",
