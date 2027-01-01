@@ -142,6 +142,7 @@ from omnigent.stores.scheduled_task_store.dispatch import (
     DispatchCursor,
     TaskCursor,
 )
+from omnigent.util.uuid import uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
@@ -2362,15 +2363,22 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             raise ValueError("limit must be between 1 and 100")
         if bounded_store_reads_p2_enabled():
             workspace_id = current_workspace_id()
-            excluded = set(exclude_agent_ids)
+            excluded = {uuid_to_bytes(aid).hex() for aid in exclude_agent_ids}
             deleted_code = encode_scheduled_task_state("deleted")
             failed_code = encode_scheduled_task_run_status("failed")
             page_cap = 500
+            max_examined = 10_000
+            examined = 0
             release_shared_read_session(self._engine)
             collected: builtins.list[Any] = []
             scan_cursor = after
-            while len(collected) < limit + 1:
-                batch_limit = min(page_cap, max(limit + 1 - len(collected), 100))
+            budget_exhausted_cursor: tuple[int, str] | None = None
+            while len(collected) < limit + 1 and examined < max_examined:
+                batch_limit = min(
+                    page_cap,
+                    max(limit + 1 - len(collected), 100),
+                    max_examined - examined,
+                )
                 stmt = (
                     select(
                         SqlScheduledTask.id,
@@ -2404,17 +2412,26 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     )
                 with self._unshared_session("list_inbox_failures") as session:
                     raw_page = list(session.execute(stmt).all())
+                examined += len(raw_page)
                 for task in raw_page:
                     if task.agent_id in excluded:
                         continue
                     collected.append(task)
                     if len(collected) >= limit + 1:
                         break
+                if len(collected) >= limit + 1:
+                    break
                 if len(raw_page) < batch_limit:
                     break
                 scan_cursor = (raw_page[-1].created_at, raw_page[-1].id)
+                if examined >= max_examined:
+                    budget_exhausted_cursor = scan_cursor
+                    break
             page = collected[:limit]
-            cursor = (page[-1].created_at, page[-1].id) if len(collected) > limit else None
+            if len(collected) > limit:
+                cursor: tuple[int, str] | None = (page[-1].created_at, page[-1].id)
+            else:
+                cursor = budget_exhausted_cursor
             page = [
                 task
                 for task in page
