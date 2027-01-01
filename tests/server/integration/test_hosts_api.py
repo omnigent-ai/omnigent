@@ -1385,8 +1385,10 @@ def multi_user_app(
     return app, registry, host_store, conv_store
 
 
+@pytest.mark.parametrize("scoped", [False, True])
 async def test_list_hosts_filters_by_owner(
     multi_user_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    scoped: bool,
 ) -> None:
     """
     Verify that GET /v1/hosts only returns hosts owned by the
@@ -1396,6 +1398,12 @@ async def test_list_hosts_filters_by_owner(
     host enumeration is possible across users.
     """
     _app, _reg, host_store, _cs = multi_user_app
+    if scoped:
+
+        async def scope(request: Request, user_id: str) -> None:
+            return None
+
+        _app.state.host_list_scope = scope
     host_store.upsert_on_connect(
         "f54bb9272002938a3a934bfcb6bb228a", "alice-laptop", "alice@test.com"
     )

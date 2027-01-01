@@ -3003,8 +3003,10 @@ async def test_board_action_filters_page_and_count_the_same_asks(
             payload={"reason": reason, "responders": responders, "question": "Rerouted ask"},
         )
         for viewer in (ALICE, BOB):
+            # The owner holds Manager access, as the runtime reports it.
+            level = LEVEL_MANAGE if viewer == ALICE else LEVEL_READ
             listed = tickets.list_tickets(
-                board.factory, FactoryCaller(viewer, project, LEVEL_READ), needs="you"
+                board.factory, FactoryCaller(viewer, project, level), needs="you"
             )
             assert (asked["id"] in {row["id"] for row in listed["data"]}) == (viewer == ALICE)
             user = AS_ALICE if viewer == ALICE else AS_BOB
