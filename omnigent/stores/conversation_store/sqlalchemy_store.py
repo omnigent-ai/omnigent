@@ -8355,8 +8355,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             {str(row.id): row.session_usage for row in members} if joined else {}
         )
         if members and not joined:
+            batch_size = _USAGE_METADATA_BATCH_SIZE
+            if self._engine.dialect.name == "cloudflare_d1" and bounded_store_reads_enabled():
+                batch_size = min(
+                    batch_size, _bulk_insert_max_rows(self._engine.dialect.name, 1) - 1
+                )
             with self._session("list_spawn_tree_usage_page") as session:
-                for member_ids in batched([row.id for row in members], _USAGE_METADATA_BATCH_SIZE):
+                for member_ids in batched([row.id for row in members], batch_size):
                     for row in session.execute(
                         select(
                             SqlConversationMetadata.id, SqlConversationMetadata.session_usage
@@ -8405,17 +8410,29 @@ class SqlAlchemyConversationStore(ConversationStore):
         usage_by_id: dict[str, str | None] = {}
         if members:
             with self._session("list_spawn_tree_usage") as session:
-                usage_by_id = {
-                    str(row.id): row.session_usage
-                    for row in session.execute(
-                        select(
-                            SqlConversationMetadata.id, SqlConversationMetadata.session_usage
-                        ).where(
-                            SqlConversationMetadata.workspace_id == current_workspace_id(),
-                            SqlConversationMetadata.id.in_([row.id for row in members]),
-                        )
-                    ).all()
-                }
+                stmt = select(
+                    SqlConversationMetadata.id, SqlConversationMetadata.session_usage
+                ).where(SqlConversationMetadata.workspace_id == current_workspace_id())
+                if (
+                    self._engine.dialect.name == "cloudflare_d1"
+                    and bounded_store_reads_enabled()
+                    and len(members) > _D1_MAX_BOUND_PARAMETERS - 1
+                ):
+                    for member_ids in batched(
+                        [row.id for row in members],
+                        _bulk_insert_max_rows(self._engine.dialect.name, 1) - 1,
+                    ):
+                        for row in session.execute(
+                            stmt.where(SqlConversationMetadata.id.in_(member_ids))
+                        ).all():
+                            usage_by_id[str(row.id)] = row.session_usage
+                else:
+                    usage_by_id = {
+                        str(row.id): row.session_usage
+                        for row in session.execute(
+                            stmt.where(SqlConversationMetadata.id.in_([row.id for row in members]))
+                        ).all()
+                    }
         rows = [
             SpawnTreeUsage(
                 id=self._public_conversation_id(str(row.id)),
