@@ -41,11 +41,12 @@ from __future__ import annotations
 
 import contextvars
 import copy
+import logging
 import math
 import secrets
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -55,6 +56,8 @@ from cachetools import LRUCache
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import ErrorCode, OmnigentError
+
+_logger = logging.getLogger(__name__)
 
 # Per-conversation mapping of outstanding elicitation_id → original
 # event payload. Storing the full event (not just the id) lets
@@ -165,6 +168,58 @@ def _notify_count_hook(conversation_id: str, count: int, revision: int) -> None:
             hook(conversation_id, count)
         finally:
             _count_notification_revision.reset(token)
+
+
+# Optional per-prompt change sink, fired once when a session's own prompt opens
+# and once when it resolves. Ancestor mirror copies are skipped, so each prompt
+# is reported against the session that owns it. Must be cheap + non-blocking.
+PromptChangeHook = Callable[[str, str, bool, Mapping[str, Any] | None], None]
+_prompt_change_hook: PromptChangeHook | None = None
+
+
+def set_prompt_change_hook(hook: PromptChangeHook | None) -> PromptChangeHook | None:
+    """
+    Register (or clear) the per-prompt change hook.
+
+    Unlike :func:`set_count_persist_hook`, which reports only how many prompts a
+    session has, this reports which prompt changed, so a consumer can keep its
+    own durable record of open prompts.
+
+    :param hook: Callback invoked as ``hook(session_id, prompt_id, pending,
+        payload)``: ``pending=True`` with a copy of the request event when a
+        prompt opens or is re-published, ``pending=False`` with ``None`` when it
+        resolves. Exceptions are logged and swallowed. Pass ``None`` to clear.
+    :returns: The previously registered hook, for scoped restoration.
+    """
+    global _prompt_change_hook
+    previous = _prompt_change_hook
+    _prompt_change_hook = hook
+    return previous
+
+
+def _is_owned_by(conversation_id: str, event: Mapping[str, Any] | None) -> bool:
+    """Whether *event* is the session's own prompt rather than a descendant's mirror."""
+    if event is None:
+        return False
+    params = event.get("params")
+    target = params.get("target_session_id") if isinstance(params, Mapping) else None
+    return target in (None, conversation_id)
+
+
+def _notify_prompt_hook(
+    conversation_id: str,
+    elicitation_id: str,
+    pending: bool,
+    event: Mapping[str, Any] | None,
+) -> None:
+    """Fire the prompt change hook outside the index lock, never failing the publish."""
+    hook = _prompt_change_hook
+    if hook is None:
+        return
+    try:
+        hook(conversation_id, elicitation_id, pending, copy.deepcopy(event) if pending else None)
+    except Exception:
+        _logger.exception("pending prompt change hook failed for %s", conversation_id)
 
 
 def _same_bounded_params(left: Any, right: Any) -> bool:
@@ -283,6 +338,8 @@ def record_publish(
             revision = _bump_revision_locked(conversation_id)
             count = len(ids)
         _notify_count_hook(conversation_id, count, revision)
+        if _is_owned_by(conversation_id, event):
+            _notify_prompt_hook(conversation_id, elicitation_id, True, event)
         _notify_observer(conversation_id, event, revision)
         return True
     if event_type == "response.elicitation_resolved":
@@ -305,6 +362,8 @@ def record_publish(
             count, revision, removed = _resolve_locked(conversation_id, elicitation_id)
         if removed:
             _notify_count_hook(conversation_id, count, revision)
+            if _is_owned_by(conversation_id, current):
+                _notify_prompt_hook(conversation_id, elicitation_id, False, None)
         _notify_observer(conversation_id, event, revision)
     return True
 
@@ -372,9 +431,12 @@ def resolve(conversation_id: str, elicitation_id: str) -> None:
         approval payload, e.g. ``"elicit_abc123"``.
     """
     with _lock:
+        current = _pending.get(conversation_id, {}).get(elicitation_id)
         count, revision, removed = _resolve_locked(conversation_id, elicitation_id)
     if removed:
         _notify_count_hook(conversation_id, count, revision)
+        if _is_owned_by(conversation_id, current):
+            _notify_prompt_hook(conversation_id, elicitation_id, False, None)
         _notify_observer(
             conversation_id,
             {"type": "response.elicitation_resolved", "elicitation_id": elicitation_id},
@@ -861,6 +923,7 @@ def reset_for_tests() -> None:
         _answer_claims.clear()
         _answer_attempts.clear()
     _observer = None
+    set_prompt_change_hook(None)
     from omnigent.runner import pending_approvals
 
     pending_approvals.reset_for_tests()

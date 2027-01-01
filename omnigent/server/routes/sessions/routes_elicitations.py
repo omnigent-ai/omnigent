@@ -1,18 +1,20 @@
-"""Elicitation routes: resolve and get elicitations."""
+"""Elicitation routes: resolve, get, list and bulk-answer elicitations."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import (
     APIRouter,
     HTTPException,
     Request,
 )
+from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 
+from omnigent.errors import OmnigentError
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
     pending_elicitations,
@@ -48,6 +50,7 @@ from omnigent.server.routes._sessions.common import (
 )
 from omnigent.server.routes._sessions.helpers import (
     _apply_pending_policy_ask_writes,
+    _pending_elicitation_snapshot_for_session,
 )
 from omnigent.server.routes._sessions.orchestration import (
     _resolve_elicitation,
@@ -67,6 +70,121 @@ from omnigent.stores.permission_store import PermissionStore
 # decision that needs a "waiting for the owner" UI state first.
 ELICITATION_RESOLVE_LEVEL: int = LEVEL_EDIT
 CHILD_QUESTION_ANSWER_MAX_BYTES = 32 * 1024
+
+
+# Upper bound on one bulk answer, so a single request cannot hold a worker
+# for an unbounded number of sequential verdict deliveries.
+BULK_ANSWER_MAX_ITEMS = 100
+
+AnswerOutcome = Literal["answered", "already_answered", "resolved"]
+
+
+async def answer_pending_elicitation(
+    session_id: str,
+    elicitation_id: str,
+    answer: ElicitationResult,
+    *,
+    user_id: str | None,
+    conversation_store: ConversationStore,
+    agent_store: AgentStore,
+    runner_router: RunnerRouter | None,
+    permission_store: PermissionStore | None,
+    require_pending: bool = False,
+) -> AnswerOutcome:
+    """
+    Answer one pending elicitation on behalf of *user_id*.
+
+    Shared by the single-answer route, the bulk-answer route and in-process
+    callers, so every path applies the same access level, ownership check and
+    deferred policy writes.
+
+    :param session_id: Session that owns the prompt, e.g. ``"conv_abc123"``.
+    :param elicitation_id: The prompt's id, e.g. ``"elicit_abc123"``.
+    :param answer: The MCP-shaped verdict.
+    :param user_id: The answering user, checked for
+        :data:`ELICITATION_RESOLVE_LEVEL` on *session_id*.
+    :param require_pending: Deliver only when this server's pending index still
+        holds the prompt for *session_id*, so the outcome is known. The
+        single-answer route leaves it off to keep forwarding verdicts for
+        prompts parked elsewhere.
+    :returns: ``"answered"`` when the verdict was delivered,
+        ``"already_answered"`` when another answer is in flight, and
+        ``"resolved"`` when the prompt is no longer pending.
+    :raises OmnigentError: When the caller lacks access or the session is missing.
+    """
+    access = await _require_access_and_level(
+        user_id, session_id, ELICITATION_RESOLVE_LEVEL, permission_store, conversation_store
+    )
+    conv = access.conversation
+    if conv is None:
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is None:
+            raise _session_not_found()
+    if (
+        require_pending
+        and pending_elicitations.lookup(elicitation_id, conversation_id=session_id) is None
+    ):
+        return "resolved"
+    data = {"elicitation_id": elicitation_id, **answer.model_dump(exclude_none=True)}
+    resolution = await _resolve_elicitation(
+        session_id,
+        data,
+        runner_router,
+        conversation_store,
+        resolved_by=_attribution_user(user_id),
+    )
+    if resolution == "in_flight":
+        return "already_answered"
+    if resolution in ("stale", "expired"):
+        return "resolved"
+    await settle_pending_count_writes()
+    # Apply any policy writes deferred by the relay tool-call ASK gate
+    # (e.g. a cost-budget checkpoint) now that the verdict is in.
+    await _apply_pending_policy_ask_writes(session_id, conv, conversation_store, agent_store, data)
+    return "answered"
+
+
+class PendingElicitationItem(BaseModel):
+    """One pending prompt, reported against the session that owns it."""
+
+    session_id: str
+    elicitation_id: str
+    payload: dict[str, Any]
+
+
+class PendingElicitationList(BaseModel):
+    """Pending prompts for a session and, optionally, its sub-agent descendants."""
+
+    data: list[PendingElicitationItem]
+
+
+class BulkAnswerItem(ElicitationResult):
+    """One verdict in a bulk answer, addressed to the prompt's own session."""
+
+    session_id: str
+    elicitation_id: str
+
+
+class BulkAnswerRequest(BaseModel):
+    """Verdicts to deliver, each authorized on its own session."""
+
+    answers: list[BulkAnswerItem] = Field(min_length=1, max_length=BULK_ANSWER_MAX_ITEMS)
+
+
+class BulkAnswerResult(BaseModel):
+    """What happened to one verdict in a bulk answer."""
+
+    session_id: str
+    elicitation_id: str
+    status: Literal["answered", "already_answered", "resolved", "error"]
+    error_code: str | None = None
+    message: str | None = None
+
+
+class BulkAnswerResponse(BaseModel):
+    """Per-verdict results, in request order."""
+
+    results: list[BulkAnswerResult]
 
 
 def register_elicitations_routes(
@@ -131,33 +249,18 @@ def register_elicitations_routes(
             and persists no conversation item.
         :raises OmnigentError: 404 if no session exists.
         """
-        user_id = _get_user_id(request, auth_provider)
-        access = await _require_access_and_level(
-            user_id, session_id, ELICITATION_RESOLVE_LEVEL, permission_store, conversation_store
-        )
-        conv = access.conversation
-        if conv is None:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-            if conv is None:
-                raise _session_not_found()
-        _resolve_data = {"elicitation_id": elicitation_id, **body.model_dump(exclude_none=True)}
-        resolution = await _resolve_elicitation(
+        outcome = await answer_pending_elicitation(
             session_id,
-            _resolve_data,
-            runner_router,
-            conversation_store,
-            resolved_by=_attribution_user(user_id),
+            elicitation_id,
+            body,
+            user_id=_get_user_id(request, auth_provider),
+            conversation_store=conversation_store,
+            agent_store=agent_store,
+            runner_router=runner_router,
+            permission_store=permission_store,
         )
-        if resolution == "in_flight":
+        if outcome == "already_answered":
             return {"queued": False, "already_answered": True}
-        if resolution in ("stale", "expired"):
-            return {"queued": False}
-        await settle_pending_count_writes()
-        # Apply any policy writes deferred by the relay tool-call ASK gate
-        # (e.g. a cost-budget checkpoint) now that the verdict is in.
-        await _apply_pending_policy_ask_writes(
-            session_id, conv, conversation_store, agent_store, _resolve_data
-        )
         return {"queued": False}
 
     @router.post("/sessions/{session_id}/child-question-answer", include_in_schema=False)
@@ -303,3 +406,112 @@ def register_elicitations_routes(
                 if key in params
             },
         }
+
+    @router.get(
+        "/sessions/{session_id}/pending-elicitations",
+        include_in_schema=False,
+        response_model=PendingElicitationList,
+    )
+    async def list_pending_elicitations(
+        request: Request,
+        session_id: str,
+        descendants: bool = False,
+    ) -> PendingElicitationList:
+        """
+        List a session's pending prompts without reading the whole session.
+
+        :param session_id: Session to list, e.g. ``"conv_abc123"``.
+        :param descendants: Also include prompts parked in the session's
+            sub-agent descendants, as the session snapshot's
+            ``pending_elicitations`` does.
+        :returns: One item per prompt, with ``session_id`` naming the session
+            that owns it (the one to answer it on).
+        :raises OmnigentError: 404 if the session does not exist.
+        """
+        user_id = _get_user_id(request, auth_provider)
+        access = await _require_access_and_level(
+            user_id, session_id, ELICITATION_RESOLVE_LEVEL, permission_store, conversation_store
+        )
+        conv = access.conversation
+        if conv is None:
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if conv is None:
+                raise _session_not_found()
+        if descendants:
+            events = await asyncio.to_thread(
+                _pending_elicitation_snapshot_for_session, conversation_store, conv
+            )
+        else:
+            events = pending_elicitations.snapshot_for(session_id)
+        items = []
+        for event in events:
+            elicitation_id = event.get("elicitation_id")
+            params = event.get("params")
+            target = params.get("target_session_id") if isinstance(params, dict) else None
+            owner = target if isinstance(target, str) and target else session_id
+            if not isinstance(elicitation_id, str) or (not descendants and owner != session_id):
+                continue
+            items.append(
+                PendingElicitationItem(
+                    session_id=owner, elicitation_id=elicitation_id, payload=event
+                )
+            )
+        return PendingElicitationList(data=items)
+
+    @router.post(
+        "/elicitations/answers",
+        include_in_schema=False,
+        response_model=BulkAnswerResponse,
+    )
+    async def answer_pending_elicitations(
+        request: Request, body: BulkAnswerRequest
+    ) -> BulkAnswerResponse:
+        """
+        Answer several pending prompts, each as if answered on its own.
+
+        Every verdict is authorized on the session that owns its prompt at
+        :data:`ELICITATION_RESOLVE_LEVEL`, so a bulk answer can never reach a
+        prompt the caller could not answer one at a time. Only prompts still in
+        the pending feed are answered; others report ``"resolved"``. A refused
+        or failed verdict is reported in its result and does not stop the others.
+
+        :param body: The verdicts, at most :data:`BULK_ANSWER_MAX_ITEMS`.
+        :returns: One result per verdict, in request order.
+        """
+        user_id = _get_user_id(request, auth_provider)
+        results = []
+        for item in body.answers:
+            answer = ElicitationResult.model_validate(
+                item.model_dump(include={"action", "content", "meta"}, by_alias=True)
+            )
+            try:
+                outcome = await answer_pending_elicitation(
+                    item.session_id,
+                    item.elicitation_id,
+                    answer,
+                    user_id=user_id,
+                    conversation_store=conversation_store,
+                    agent_store=agent_store,
+                    runner_router=runner_router,
+                    permission_store=permission_store,
+                    require_pending=True,
+                )
+            except OmnigentError as exc:
+                results.append(
+                    BulkAnswerResult(
+                        session_id=item.session_id,
+                        elicitation_id=item.elicitation_id,
+                        status="error",
+                        error_code=exc.code,
+                        message=exc.message,
+                    )
+                )
+                continue
+            results.append(
+                BulkAnswerResult(
+                    session_id=item.session_id,
+                    elicitation_id=item.elicitation_id,
+                    status=outcome,
+                )
+            )
+        return BulkAnswerResponse(results=results)
