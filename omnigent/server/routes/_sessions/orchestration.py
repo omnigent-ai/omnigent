@@ -16849,6 +16849,18 @@ async def _create_session_from_existing_agent(
         if body.parent_session_id is not None
         else None
     )
+    if body.parent_session_id is not None:
+        from omnigent.server.factory_turn_cap import enabled
+
+        if enabled(request.app, user_id):
+            parent_cap = await asyncio.to_thread(
+                request.app.state.agent_session_scope.inherited_level_cap,
+                body.parent_session_id,
+                loaded=_parent_for_routing,
+            )
+            if parent_cap is not None:
+                level_cap = min(level_cap, parent_cap) if level_cap is not None else parent_cap
+                refuse_capped_identity_session(project_identity_id)
     parent_runner_id = (
         await _inheritable_parent_runner_id(
             _parent_for_routing,

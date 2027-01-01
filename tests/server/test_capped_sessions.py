@@ -500,6 +500,132 @@ async def test_unresolved_parent_caps_allow_only_viewer_access(
     )
 
 
+async def _older_child(client, db_uri, project_id, cap):
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    parent = await _created_session(client, db_uri, project_id, cap)
+    store = client._transport.app.state.factory.conversation_store
+    child = store.create_conversation(
+        agent_id=IDENTITY_AGENT_ID,
+        parent_conversation_id=parent[ORCHESTRATION_SOURCE_HEADER],
+        project_id=project_id,
+        kind="sub_agent",
+        sub_agent_name="helper",
+    )
+    return {
+        **HEADERS,
+        **_bind_runner(db_uri, child.id),
+        ORCHESTRATION_SOURCE_HEADER: child.id,
+    }
+
+
+async def test_parent_access_precedes_cap_ancestry_reads(client_for: Any, db_uri: str):  # noqa: F811
+    from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
+
+    client = client_for("factory,factory_forwarded_turn_caps")
+    await _project_with_identity(client, db_uri, factory_on=True)
+    store = client._transport.app.state.factory.conversation_store
+    ancestor = store.create_conversation(agent_id=IDENTITY_AGENT_ID)
+    parent = store.create_conversation(
+        agent_id=IDENTITY_AGENT_ID, labels={SIDE_CHAT_SOURCE_LABEL_KEY: ancestor.id}
+    )
+    permissions = client._transport.app.state.permission_store
+    permissions.grant("other@example.test", parent.id, LEVEL_OWNER)
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        refused = await client.post(
+            "/v1/sessions",
+            headers=HEADERS,
+            json={"agent_id": IDENTITY_AGENT_ID, "parent_session_id": parent.id},
+        )
+    assert refused.status_code == 404, refused.text
+    reads = [sql for sql in statements if "FROM conversations" in sql]
+    assert len(reads) == 2, reads
+
+
+@pytest.mark.parametrize("flag_on", [False, True], ids=["off", "on"])
+async def test_orchestration_create_keeps_an_older_childs_cap(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    flag_on: bool,
+):
+    import asyncio
+    from contextlib import suppress
+    from uuid import uuid4
+
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+    from tests.server.integration.test_session_orchestration import _answer_workspace_and_launch
+    from tests.server.integration.test_sessions_permissions import _register_online_host
+
+    client = client_for("factory,factory_forwarded_turn_caps" if flag_on else "factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    source = await _older_child(client, db_uri, project_id, LEVEL_READ)
+    app = client._transport.app
+    host_id = uuid4().hex
+    _register_online_host(app, host_id, ALICE)
+    store = app.state.factory.conversation_store
+    store.set_host_id(source[ORCHESTRATION_SOURCE_HEADER], host_id, workspace="/work/helper")
+    connection = app.state.host_registry.get(host_id)
+    launches = []
+
+    async def answer_host_frames():
+        while True:
+            frame = await connection.outbound_queue.get()
+            decoded = json.loads(frame.data)
+            if "binding_token" in decoded:
+                launches.append(decoded)
+            _answer_workspace_and_launch(connection, frame.data)
+
+    host = asyncio.create_task(answer_host_frames())
+    try:
+        created = await client.post(
+            "/v1/sessions", headers=source, json={"agent_id": IDENTITY_AGENT_ID}
+        )
+    finally:
+        host.cancel()
+        with suppress(asyncio.CancelledError):
+            await host
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    store = client._transport.app.state.factory.conversation_store
+    assert store.get_conversation(session_id).labels.get(TURN_LEVEL_CAP_LABEL) == (
+        str(LEVEL_READ) if flag_on else None
+    )
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+
+    [launch] = launches
+    headers = {
+        **HEADERS,
+        RUNNER_TUNNEL_TOKEN_HEADER: launch["binding_token"],
+        ORCHESTRATION_SOURCE_HEADER: session_id,
+    }
+    refused = await client.post(
+        f"/v1/projects/{project_id}/identities", headers=headers, json={"name": "Worker"}
+    )
+    if flag_on:
+        assert refused.status_code == 403 and "needs Manager access" in refused.text, refused.text
+    else:
+        assert refused.status_code in (200, 201), refused.text
+
+
+@pytest.mark.parametrize("flag_on", [False, True], ids=["off", "on"])
+@pytest.mark.parametrize("child", [False, True], ids=["root", "child"])
+async def test_project_cap_statement_budget(client_for: Any, db_uri: str, flag_on, child):  # noqa: F811
+    client = client_for("factory,factory_forwarded_turn_caps" if flag_on else "factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    headers = await (
+        _older_child(client, db_uri, project_id, LEVEL_EDIT)
+        if child
+        else _created_session(client, db_uri, project_id, LEVEL_EDIT)
+    )
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        listed = await client.get(f"/v1/projects/{project_id}/identities", headers=headers)
+    assert listed.status_code == 200, listed.text
+    expected = (35 if flag_on else 30) if child else 25
+    assert len(statements) == expected, (len(statements), statements)
+
+
 class _OwnerFreeSwitch(FeatureFlags):
     """Flags that answer the forwarded cap switch only when it's read with no user."""
 

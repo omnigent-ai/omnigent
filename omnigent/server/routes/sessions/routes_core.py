@@ -2879,12 +2879,15 @@ def register_core_routes(
         factory = getattr(request.app.state, "factory", None)
         if source is not None and factory is not None and factory.enabled_for(user_id):
             from omnigent.server.factory_turn_cap import effective_level_cap, enabled
-            from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 
-            forwarded = FORWARDED_INPUT_CAP_LABEL in source.labels and enabled(
-                request.app, user_id
-            )
-            source_level_cap = effective_level_cap(source.labels, forwarded=forwarded)
+            if enabled(request.app, user_id):
+                source_level_cap = await asyncio.to_thread(
+                    request.app.state.agent_session_scope.inherited_level_cap,
+                    source.id,
+                    loaded=source,
+                )
+            else:
+                source_level_cap = effective_level_cap(source.labels, forwarded=False)
         create = _create_validated_session(
             request,
             user_id,
@@ -2968,16 +2971,6 @@ def register_core_routes(
         :param activity: Gets the session once it stands, until a failure undoes it.
         """
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
-        if body.parent_session_id is not None:
-            from omnigent.server.factory_turn_cap import enabled
-
-            if enabled(request.app, user_id):
-                parent_cap = await asyncio.to_thread(
-                    request.app.state.agent_session_scope.inherited_level_cap,
-                    body.parent_session_id,
-                )
-                if parent_cap is not None:
-                    level_cap = min(level_cap, parent_cap) if level_cap is not None else parent_cap
         user_authored = (
             role_session is None
             and source is None
@@ -3516,7 +3509,7 @@ def register_core_routes(
                     reuse_authorized_parent=factory is not None and factory.may_be_enabled(),
                 )
 
-            from omnigent.server.factory_turn_cap import enabled
+            from omnigent.server.factory_turn_cap import effective_level_cap, enabled
             from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 
             if enabled(request.app, user_id):
@@ -3526,7 +3519,10 @@ def register_core_routes(
                     loaded=parent_conv,
                 )
                 if parent_cap is not None:
-                    parsed_metadata.labels[TURN_LEVEL_CAP_LABEL] = str(parent_cap)
+                    local_cap = effective_level_cap(parsed_metadata.labels, forwarded=True)
+                    parsed_metadata.labels[TURN_LEVEL_CAP_LABEL] = str(
+                        min(local_cap, parent_cap) if local_cap is not None else parent_cap
+                    )
 
         sandbox_profile = await prepare_profile(
             request,
