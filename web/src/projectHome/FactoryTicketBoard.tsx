@@ -434,9 +434,12 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
   });
   const projectRecord = useProjectConfigRecord(!owner && creatorControls ? projectId : null);
   // Keep inline controls on servers that don't return shared config to Managers yet.
+  // A failed refetch keeps the loaded record, so an open settings dialog stays open.
   const projectSettingsEditable =
     owner ||
-    (creatorControls && projectRecord.isSuccess && !isFilteredProjectConfig(projectRecord.data));
+    (creatorControls &&
+      projectRecord.data !== undefined &&
+      !isFilteredProjectConfig(projectRecord.data));
   // Settings say which owners this viewer may filter by, so they only count for the
   // viewer they arrived for; a switched viewer refetches before anything is pruned.
   const [eligibilityViewerId, setEligibilityViewerId] = useState(viewerId);
