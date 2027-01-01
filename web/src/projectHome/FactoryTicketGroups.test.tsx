@@ -11,8 +11,10 @@ import {
   ticketGroupings,
   type FactorySettings,
   type TicketGroup,
+  type Ticket,
 } from "@/lib/factoryApi";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
+import { FactoryTicketBoard } from "./FactoryTicketBoard";
 import { serveFactoryHttp } from "@/test/factoryHttp";
 
 const PROJECT = "0123456789abcdef0123456789abcdef";
@@ -81,6 +83,102 @@ function mount(currentSettings: FactorySettings, kind?: string) {
 }
 
 afterEach(() => vi.unstubAllGlobals());
+
+it("keeps a grouped card list out of unrelated layout commits", async () => {
+  const requests: string[] = [];
+  const rendered = vi.fn();
+  const groupedTicket: Ticket = {
+    get id() {
+      rendered();
+      return "one";
+    },
+    title: "Synthetic grouped ticket",
+    description: "",
+    stage_id: "open",
+    latest_update: null,
+    requested_by: "owner@example.com",
+    last_position: 0,
+    labels: [],
+    related_ids: [],
+    comment_count: 0,
+    updated_at: 0,
+  };
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    requests.push(url.pathname + url.search);
+    if (url.pathname.endsWith("/summary"))
+      return Response.json({ stages: [{ id: "open", count: 1, more: false }] });
+    if (url.pathname.endsWith("/lanes"))
+      return Response.json({
+        group: "owner",
+        lanes: [{ value: "owner@example.com" }],
+        next_cursor: null,
+        has_more: false,
+      });
+    if (url.pathname.endsWith("/counts"))
+      return Response.json({
+        group: "owner",
+        lanes: [{ value: "owner@example.com", stages: [{ id: "open", count: 1, more: false }] }],
+      });
+    const response = Response.json({ data: [groupedTicket], next_cursor: null });
+    // Keep the id getter so mapping the real list records renders before card memoization.
+    response.json = async () => ({ data: [groupedTicket], next_cursor: null });
+    return response;
+  });
+  function Layout() {
+    const [clearance, setClearance] = useState(false);
+    return (
+      <>
+        <button type="button" onClick={() => setClearance(!clearance)}>
+          Change clearance
+        </button>
+        <FactoryTicketBoard
+          projectId={PROJECT}
+          projectName="Synthetic"
+          stages={stages}
+          initialStageId="open"
+          canEdit={false}
+          groupings={["owner"]}
+          groupingsReported
+          betaViews={null}
+          viewNavigation={null}
+          rulesOpen={false}
+          rulesView={null}
+          searchQuery=""
+          selectedTicketId={null}
+          scrollPaused={false}
+          overlayClearance={clearance ? "1rem" : undefined}
+        />
+      </>
+    );
+  }
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const view = render(
+    <QueryClientProvider client={client}>
+      <TooltipProvider>
+        <MemoryRouter>
+          <Layout />
+        </MemoryRouter>
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+  fireEvent.keyDown(screen.getByRole("button", { name: "Group tickets into lanes" }), {
+    key: "ArrowDown",
+  });
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: "Owner" }));
+  await within(await screen.findByTestId("factory-ticket-groups")).findByRole("link", {
+    name: "Synthetic grouped ticket",
+  });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(rendered).toHaveBeenCalled();
+  rendered.mockClear();
+  const reads = requests.length;
+  fireEvent.click(screen.getByRole("button", { name: "Change clearance" }));
+  expect(rendered).not.toHaveBeenCalled();
+  expect(requests).toHaveLength(reads);
+  view.unmount();
+  client.clear();
+});
 
 it.each(["supported", "unmarked", "wrong-group", "wrong-value", "lanes422", "counts422"])(
   "switches groups, refreshes caches and refuses unsupported Kind responses: %s",

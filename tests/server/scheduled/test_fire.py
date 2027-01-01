@@ -93,6 +93,7 @@ from omnigent.stores.conversation_store import (
     muted_label_key,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.policy_store import SessionPolicyNameConflict
@@ -622,6 +623,18 @@ class FakeHostStore:
     def get_host(self, host_id: str) -> _FakeHost | None:
         self.reads += 1
         return self.hosts.get(host_id)
+
+    def owner_may_have_online_host(
+        self, owner_id: str, *, user_hosts_only: bool = False, ttl_s: int | None = None
+    ) -> bool:
+        self.reads += 1
+        return any(
+            (host.user_id or RESERVED_USER_LOCAL) == owner_id
+            and not (user_hosts_only and host.sandbox_provider is not None)
+            and host_is_live(host, ttl_s=ttl_s)
+            for host in self.hosts.values()
+            if host is not None
+        )
 
     def list_hosts(self, owner: str) -> list[_FakeHost]:
         # Mirrors the real store: most-recently-active first. Insertion order in
@@ -1590,6 +1603,8 @@ async def test_fresh_factory_run_permission_mode(
         enabled_for=lambda owner: kind != "off",
         project_active=Mock(return_value=True),
         project=Mock(return_value=project),
+        beta_ready=lambda: True,
+        beta=SimpleNamespace(get_doc_after_gate=lambda *args: None),
         slack_manager_preflight=lambda *args, **kwargs: None,
         slack_manager_clear_checkpoint=None,
         slack_manager_first_start=None,
@@ -2142,11 +2157,11 @@ async def test_failed_legacy_fire_stops_counting_its_session_as_the_run(
 
     if failure == "unexpected":
 
-        async def _budget_fails(*args: Any, **kwargs: Any) -> None:
+        def _announce_fails(user_id: Any, session_id: str) -> None:
             noted.append(harness_settings._UNRECORDED_LEGACY_RUN_SESSIONS.keys())
-            raise RuntimeError("budget store down")
+            raise RuntimeError("announce exploded")
 
-        monkeypatch.setattr(fire_mod, "_attach_cost_budget", _budget_fails)
+        monkeypatch.setattr(fire_mod, "_announce_session_added", _announce_fails)
 
     on_fire = build_on_fire(_deps(store), launch_dispatch=_dispatch)
     await on_fire(0, "task_1")
@@ -2261,38 +2276,70 @@ async def test_unset_host_resolves_owner_online_host_and_runs() -> None:
     assert store._rows["task_1"].host_id is None
 
 
+# A repeating task's scheduled run is skipped while its host is offline; a one-time
+# task's, or a Run now request's, has no later slot and still fails.
+_OFFLINE_HOST_OUTCOMES = pytest.mark.parametrize(
+    ("rrule", "run_now", "status"),
+    [
+        ("FREQ=HOURLY", False, "skipped"),
+        ("FREQ=HOURLY;COUNT=1", False, "failed"),
+        ("FREQ=HOURLY", True, "failed"),
+    ],
+    ids=["repeating", "one_time", "run_now"],
+)
+
+
+async def _fire_legacy(deps: FireDeps, *, run_now: bool, launch_dispatch: Any = None) -> None:
+    """Fire task_1 once on the legacy path, as its schedule or a Run now request would."""
+    if run_now:
+        await build_run_now(deps, launch_dispatch=launch_dispatch)(0, "task_1")
+    else:
+        await build_on_fire(deps, launch_dispatch=launch_dispatch)(0, "task_1")
+    await _drain()
+
+
 @pytest.mark.asyncio
-async def test_unset_host_no_online_host_records_failed() -> None:
-    """An unset host_id with no live host is an honest failure, not a no-op: it
-    records a failed run with the no_online_host code and creates no session."""
+@_OFFLINE_HOST_OUTCOMES
+async def test_unset_host_with_no_online_host_records_no_session(
+    rrule: str, run_now: bool, status: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An unset host_id with no live host records the no_online_host run, not a no-op,
+    and creates no session."""
     conv_store = FakeConversationStore()
     store = FakeScheduledTaskStore(
-        rows={"task_1": _task(user_id="alice@example.com", host_id=None, workspace=None)}
+        rows={
+            "task_1": _task(user_id="alice@example.com", host_id=None, workspace=None, rrule=rrule)
+        }
     )
     launched: list[Any] = []
 
     async def _launch(conv: Any, task: Any) -> None:
         launched.append(conv)
 
-    on_fire = build_on_fire(
-        _deps(
-            store,
-            conversation_store=conv_store,
-            # Owner has a host, but it is offline (not in the registry).
-            host_store=FakeHostStore({"host_9": _FakeHost("host_9", "alice@example.com")}),
-            host_registry=FakeHostRegistry(online=set()),
-        ),
-        launch_dispatch=_launch,
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        # Owner has a host, but it is offline (not in the registry).
+        host_store=FakeHostStore({"host_9": _FakeHost("host_9", "alice@example.com")}),
+        host_registry=FakeHostRegistry(online=set()),
     )
-    await on_fire(0, "task_1")
-    await _drain()
+    with caplog.at_level(logging.INFO, logger=fire_mod._logger.name):
+        await _fire_legacy(deps, run_now=run_now, launch_dispatch=_launch)
 
     assert launched == []
     assert conv_store.created == []
-    assert len(store.runs) == 1
-    assert store.runs[0]["status"] == "failed"
-    assert store.runs[0]["error_code"] == "no_online_host"
+    assert [(run["status"], run["error_code"]) for run in store.runs] == [
+        (status, "no_online_host")
+    ]
     assert store.runs[0]["conversation_id"] is None
+    if status == "skipped":
+        assert store.runs[0]["error"] == "No host was online, so this run was skipped."
+        # One INFO line and no warning: nothing is wrong with the automation.
+        assert all(
+            record.levelno == logging.INFO
+            for record in caplog.records
+            if record.name == fire_mod._logger.name
+        )
 
 
 @pytest.mark.asyncio
@@ -2603,25 +2650,63 @@ async def test_no_host_registry_records_failed_without_session() -> None:
 
 
 @pytest.mark.asyncio
-async def test_offline_connected_host_records_failed_without_session() -> None:
-    conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(user_id="alice@example.com")})
-
-    on_fire = build_on_fire(
-        _deps(
-            store,
-            conversation_store=conv_store,
-            host_store=FakeHostStore({"host_1": _FakeHost("host_1", "alice@example.com")}),
-            host_registry=FakeHostRegistry(online=set()),
-        )
+@pytest.mark.parametrize(
+    ("refusal", "status"),
+    [
+        ("host_not_found", "failed"),
+        ("host_not_owned", "failed"),
+        # An existing sandbox is never used, so it counts as no host at all.
+        ("existing_sandbox", "skipped"),
+    ],
+)
+async def test_unset_host_is_called_offline_only_when_no_usable_host_is_connected(
+    refusal: str, status: str
+) -> None:
+    """A connected host the owner can't use is a fault to show, not an offline host."""
+    owner = "alice@example.com" if refusal == "host_not_owned" else None
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(user_id=owner, host_id=None, workspace=None)}
     )
-    await on_fire(0, "task_1")
-    await _drain()
+    registry = FakeHostRegistry(online={"host_x"})
+    rows = {
+        "host_not_found": {},
+        "host_not_owned": {"host_x": _FakeHost("host_x", "bob@example.com")},
+        "existing_sandbox": {"host_x": _FakeHost("host_x", None, sandbox_provider="modal")},
+    }[refusal]
+    deps = _deps(store, host_store=FakeHostStore(rows), host_registry=registry)
+    if owner is not None:
+        # The connection says it's the owner's host; its row says otherwise.
+        registry.hosts = {"host_x": _FakeHost("host_x", owner)}
+
+    await _fire_legacy(deps, run_now=False)
+
+    assert [(run["status"], run["error_code"]) for run in store.runs] == [
+        (status, "no_online_host")
+    ]
+
+
+@pytest.mark.asyncio
+@_OFFLINE_HOST_OUTCOMES
+# Without a workspace, resolving the host's home finds it offline; with one, the preflight.
+@pytest.mark.parametrize("workspace", ["/repo", None], ids=["workspace", "home_workspace"])
+async def test_offline_connected_host_records_no_session(
+    rrule: str, run_now: bool, status: str, workspace: str | None
+) -> None:
+    conv_store = FakeConversationStore()
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(user_id="alice@example.com", rrule=rrule, workspace=workspace)}
+    )
+
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        host_store=FakeHostStore({"host_1": _FakeHost("host_1", "alice@example.com")}),
+        host_registry=FakeHostRegistry(online=set()),
+    )
+    await _fire_legacy(deps, run_now=run_now)
 
     assert conv_store.created == []
-    assert len(store.runs) == 1
-    assert store.runs[0]["status"] == "failed"
-    assert store.runs[0]["error_code"] == "host_offline"
+    assert [(run["status"], run["error_code"]) for run in store.runs] == [(status, "host_offline")]
     assert store.runs[0]["conversation_id"] is None
 
 
@@ -3313,12 +3398,26 @@ async def test_an_automation_that_dropped_its_policies_runs_while_the_feature_is
 
 
 @pytest.mark.asyncio
-async def test_max_cost_usd_attaches_cost_budget_policy() -> None:
-    """When a task has max_cost_usd set, a cost_budget policy is attached to the
-    spawned session."""
+@pytest.mark.parametrize("session_mode", ["new", "continue"])
+async def test_max_cost_usd_attaches_cost_budget_policy(
+    monkeypatch: pytest.MonkeyPatch, session_mode: str
+) -> None:
+    """The session has its budget before it can be bound for later runs."""
     policy_store = FakePolicyStore()
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(max_cost_usd=5.0)})
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(max_cost_usd=5.0, session_mode=session_mode)}
+    )
+    keep_first_session = fire_mod._keep_first_session
+    caps_before_binding: list[list[str]] = []
+
+    async def _keep_with_budget(
+        deps: FireDeps, task: ScheduledTask, session_id: str, *, host_id: str | None
+    ) -> bool:
+        caps_before_binding.append([p.id for p in policy_store._live(session_id)])
+        return await keep_first_session(deps, task, session_id, host_id=host_id)
+
+    monkeypatch.setattr(fire_mod, "_keep_first_session", _keep_with_budget)
 
     async def _launch(conv: Any, task: Any) -> None:
         return None
@@ -3337,6 +3436,8 @@ async def test_max_cost_usd_attaches_cost_budget_policy() -> None:
     assert pol["handler"] == "omnigent.policies.builtins.cost.cost_budget"
     assert pol["factory_params"] == {"max_cost_usd": 5.0}
     assert pol["enabled"] is True
+    assert caps_before_binding == [[pol["policy_id"]]]
+    assert store.adopted == ([("task_1", "conv_1")] if session_mode == "continue" else [])
     assert store.runs[0]["status"] == "running"
 
 
@@ -3363,46 +3464,66 @@ async def test_no_max_cost_usd_skips_policy_attachment() -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_policy_store_skips_attachment() -> None:
-    """When policy_store is None, cost budget attachment is silently skipped."""
+@pytest.mark.parametrize("session_mode", ["new", "continue"])
+async def test_no_policy_store_fails_the_capped_fire_closed(session_mode: str) -> None:
+    """A capped fire with no policy store fails closed; it never runs uncapped."""
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(max_cost_usd=5.0)})
-
-    async def _launch(conv: Any, task: Any) -> None:
-        return None
-
-    on_fire = build_on_fire(
-        _deps(store, conversation_store=conv_store, policy_store=None),
-        launch_dispatch=_launch,
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(max_cost_usd=5.0, session_mode=session_mode)}
     )
-    await on_fire(0, "task_1")
-    await _drain()
+
+    launched = await _fire_once(_deps(store, conversation_store=conv_store, policy_store=None))
 
     assert len(conv_store.created) == 1
-    assert store.runs[0]["status"] == "running"
+    assert launched == []
+    assert conv_store.deleted == ["conv_1"]
+    assert store.adopted == []
+    stored = store.get("task_1")
+    assert stored is not None and stored.session_id is None
+    [run] = store.runs
+    assert (run["status"], run["error_code"]) == ("failed", "cost_budget_failed")
+    assert run["conversation_id"] is None
 
 
 @pytest.mark.asyncio
-async def test_policy_create_failure_does_not_fail_fire() -> None:
-    """A policy store failure is non-fatal: the session proceeds without a cap."""
+@pytest.mark.parametrize("session_mode", ["new", "continue"])
+async def test_policy_create_failure_fails_the_capped_fire_closed(session_mode: str) -> None:
+    """A capped fire whose budget write fails closes; it never runs uncapped."""
     policy_store = FakePolicyStore(fail_create=True)
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(max_cost_usd=5.0)})
-    launched: list[Any] = []
-
-    async def _launch(conv: Any, task: Any) -> None:
-        launched.append(conv)
-
-    on_fire = build_on_fire(
-        _deps(store, conversation_store=conv_store, policy_store=policy_store),
-        launch_dispatch=_launch,
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(max_cost_usd=5.0, session_mode=session_mode)}
     )
-    await on_fire(0, "task_1")
-    await _drain()
+
+    launched = await _fire_once(
+        _deps(store, conversation_store=conv_store, policy_store=policy_store)
+    )
 
     assert len(conv_store.created) == 1
-    assert len(launched) == 1
-    assert store.runs[0]["status"] == "running"
+    assert launched == []
+    assert conv_store.deleted == ["conv_1"]
+    assert store.adopted == []
+    stored = store.get("task_1")
+    assert stored is not None and stored.session_id is None
+    [run] = store.runs
+    assert (run["status"], run["error_code"]) == ("failed", "cost_budget_failed")
+    assert run["conversation_id"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace_budget", [False, True])
+@pytest.mark.parametrize("max_cost_usd", [None, 5.0])
+async def test_attach_cost_budget_without_a_policy_store(
+    replace_budget: bool, max_cost_usd: float | None
+) -> None:
+    deps = _deps(FakeScheduledTaskStore(), policy_store=None)
+    task = _task(max_cost_usd=max_cost_usd)
+
+    if max_cost_usd is not None:
+        with pytest.raises(fire_mod._BudgetNotSet, match="policy store is unavailable"):
+            await fire_mod._attach_cost_budget(deps, task, "conv_1", replace=replace_budget)
+    else:
+        await fire_mod._attach_cost_budget(deps, task, "conv_1", replace=replace_budget)
 
 
 class _DefaultPublicState:
@@ -4843,6 +4964,21 @@ async def test_continue_fails_when_its_cost_cap_cannot_be_set() -> None:
 
 
 @pytest.mark.asyncio
+async def test_continue_without_a_policy_store_fails_the_capped_fire_closed() -> None:
+    conv_store = _ExistingConversationStore(_continued_session())
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(max_cost_usd=2.0)})
+
+    launched = await _fire_once(_deps(store, conversation_store=conv_store, policy_store=None))
+
+    assert launched == []
+    [run] = store.runs
+    assert (run["status"], run["error_code"]) == ("failed", "continued_session_budget_failed")
+    assert run["conversation_id"] == "conv_prev"
+    assert conv_store.created == []
+    assert conv_store.deleted == []
+
+
+@pytest.mark.asyncio
 async def test_continue_runs_when_another_run_just_set_the_cap() -> None:
     conv_store = _ExistingConversationStore(_continued_session())
     policy_store = _RacingPolicyStore()
@@ -5929,6 +6065,43 @@ def test_unattended_run_note_opens_with_the_run_time_in_utc(scheduled: bool, lab
     )
 
 
+def test_trigger_note_is_the_note_the_web_hides() -> None:
+    """The chat hides the trigger check's note only by this exact text."""
+    web_note = Path(__file__).resolve().parents[3] / "web/src/lib/systemMessage.ts"
+    if not web_note.exists():
+        pytest.skip("web/src is not in this checkout")
+    source = web_note.read_text()
+    earlier = re.search(
+        r"EARLIER_AUTOMATION_CONTEXT_NOTES: readonly string\[\] = \[\n  \"(.*)\",\n\];",
+        source,
+    ).group(1)
+    earlier = earlier.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
+    assert earlier == fire_mod.TRIGGER_UNATTENDED_RUN_NOTE
+
+    current = re.search(r"export const AUTOMATION_CONTEXT_NOTE =\n  \"(.*)\";\n", source).group(1)
+    current = current.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
+    assert current == fire_mod.UNATTENDED_RUN_NOTE
+
+
+@pytest.mark.parametrize("trigger", [False, True])
+def test_task_event_note_by_automation_kind(
+    monkeypatch: pytest.MonkeyPatch, trigger: bool
+) -> None:
+    """A trigger check's message carries the note without the journal steps."""
+    monkeypatch.setattr(fire_mod.time, "time", lambda: 1_794_895_414.9)
+    trigger_body = "This automation watches Jira and starts one Omnigent session"
+    task = _task(
+        prompt=(TRIGGER_HEADER + trigger_body) if trigger else "do the thing",
+        session_mode="continue",
+    )
+
+    [block] = fire_mod._task_event(task).data["content"]
+
+    expected_note = fire_mod.unattended_run_note(1_794_895_414, trigger_check=trigger)
+    assert block["text"] == f"{trigger_body if trigger else 'do the thing'}\n\n{expected_note}"
+    assert ("sys_journal_read" in block["text"]) is not trigger
+
+
 def test_new_session_run_titles_carry_the_fire_time_in_the_task_timezone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5952,15 +6125,17 @@ def test_new_session_run_titles_carry_the_fire_time_in_the_task_timezone(
 
 
 def test_a_factory_slack_manager_run_sends_the_sender_note_with_its_saved_prompt() -> None:
-    """Sender facts reach a Slack manager at run time, so its saved prompt never changes."""
+    """Sender facts and the forward rules reach a Slack manager at run time, so its saved
+    prompt never changes."""
     from omnigent.factory.beta.slack_manager import manager_configuration
-    from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE
+    from omnigent.factory.slack_trigger import MANAGER_FORWARD_NOTE, MANAGER_SENDER_FACTS_NOTE
 
     saved = manager_configuration("1" * 32, "2" * 32, "C0FORWARD")["prompt"]
     text = fire_mod._task_event(_task(prompt=saved)).data["content"][0]["text"]
     assert "omnigent-trigger" not in text
     assert text.startswith("This automation watches Slack")
     assert text.index(MANAGER_SENDER_FACTS_NOTE) < text.index("<omnigent-automation-context>")
+    assert text.index(MANAGER_FORWARD_NOTE) < text.index("<omnigent-automation-context>")
 
 
 def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() -> None:
@@ -7332,6 +7507,29 @@ async def test_sandbox_continuation_binding_checks_the_host_owner(owner_matches:
     )
     problem = fire_mod.continued_session_placement_problem(task, conv, host_store=hosts)
     assert (problem[1] if problem else None) == (None if owner_matches else "host_not_owned")
+
+
+@pytest.mark.parametrize(
+    ("owner_team", "host_user", "problem"),
+    [
+        ("team-a", "principal", None),
+        ("team-a", "owner", "continued_session_incompatible"),
+        (None, "owner", "continued_session_incompatible"),
+    ],
+    ids=["team_box", "team_task_owners_sandbox", "personal_task_sandbox"],
+)
+def test_a_team_task_continues_on_its_sandbox_marked_team_host(
+    owner_team: str | None, host_user: str, problem: str | None
+) -> None:
+    """A team's box may be marked as a sandbox, but it's the team task's lasting host. The
+    owner's own sandbox is never a connected-host task's, team or not."""
+    task = _task(user_id="owner", account_generation="generation", owner_team=owner_team)
+    generation = "generation" if host_user == "owner" else None
+    host = _FakeHost("host_1", host_user, account_generation=generation, sandbox_provider="box")
+    found = fire_mod.continued_session_placement_problem(
+        task, _continued_session(), host_store=FakeHostStore({"host_1": host})
+    )
+    assert (found[1] if found else None) == problem
 
 
 @pytest.mark.asyncio

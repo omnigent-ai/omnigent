@@ -15,6 +15,14 @@
   syntax: "*";
   inherits: false;
 }
+@property --app-sidebar-width {
+  syntax: "*";
+  inherits: false;
+}
+@property --omnigent-sidebar-width {
+  syntax: "*";
+  inherits: false;
+}
 
 /* Streamdown ships utility classes pre-compiled in its dist; this @source
  * pragma tells Tailwind v4 to scan those files so the classes survive the
@@ -1311,12 +1319,6 @@ html:not(.dark) .conversations-sidebar:not(.is-peek) {
   }
 }
 
-/* Snap target for the "Worked for" fold row (scrollIntoView block:"start").
- * Keep it below the overlaid glass header after programmatic navigation. */
-.turn-fold-row {
-  scroll-margin-top: 88px;
-}
-
 /* Turn rail's edges dissolve so it's clear the ticks scroll past both ends.
  * Short symmetric ramps since the ticks are small and evenly spaced. The ramp
  * width comes from --turn-rail-fade, set inline from TurnRail's FADE constant
@@ -1459,6 +1461,13 @@ aside[aria-label="Workspace"][data-maximized] {
   }
 }
 
+/* Radix animates only the content, leaving the sibling glass visible on its own. */
+[data-radix-popper-content-wrapper] > .mobile-menu-glass[data-state] {
+  @variant max-md {
+    animation: none;
+  }
+}
+
 .mobile-menu-glass [data-slot="command"] {
   @variant max-md {
     background: transparent;
@@ -1578,6 +1587,7 @@ html[data-electron-mac] .electron-sidebar-header-actions {
 /* Keep Collapse beside the traffic lights while the sidebar is open, and dock
  * the Back/Forward pair at its right edge. */
 html[data-electron-mac] .app-shell[data-sidebar-open] .electron-sidebar-header-actions {
+  --app-sidebar-width: inherit;
   right: calc(100% - var(--app-sidebar-width) + 0.75rem);
 }
 html[data-electron-mac]
@@ -1823,10 +1833,6 @@ html[data-electron-mac] .breadcrumb-folder {
       black calc(100% - 32px),
       transparent 100%
     );
-  }
-
-  [data-ios-native] .turn-fold-row {
-    scroll-margin-top: calc(88px + var(--omnigent-inset-top));
   }
 
   /* Android: the floating server-switcher pill sits at the top. Start the
@@ -2162,7 +2168,8 @@ body {
 /* The virtualized transcript holds its own read position across history
  * prepends, row re-measures and changes above the list (Transcript.tsx), so
  * native anchoring would double-count each of them. */
-[data-virtualized-transcript] {
+[data-virtualized-transcript],
+[data-expanding-trace] {
   overflow-anchor: none;
 }
 
@@ -2192,9 +2199,39 @@ body {
   font-size: 1em;
 }
 
-/* Keep Streamdown's actions aligned with our header overlays; sticky controls
- * otherwise drift into the block body when the transcript scrolls. */
-.chat-code-block > [data-streamdown="code-block"] > .sticky,
+/* The header and code share one frame. The body's top border divides them. */
+.chat-code-block > [data-streamdown="code-block"] {
+  @apply gap-1 overflow-clip px-0 pt-1 pb-0;
+}
+
+.chat-code-block > [data-streamdown="code-block"] > [data-streamdown="code-block-header"] {
+  @apply mx-2;
+}
+
+.chat-code-block > [data-streamdown="code-block"] > [data-streamdown="code-block-body"] {
+  @apply rounded-none border-x-0 border-b-0 px-0;
+}
+
+/* Streamdown puts each line number in ::before. Table layout sizes one shared
+ * column to the widest number and wraps the syntax tokens in the next cell. */
+.chat-code-block [data-streamdown="code-block-body"] pre > code {
+  display: table;
+  width: 100%;
+}
+
+.chat-code-block [data-streamdown="code-block-body"] pre > code > span {
+  display: table-row;
+}
+
+.chat-code-block [data-streamdown="code-block-body"] pre > code > span::before {
+  display: table-cell;
+  width: 0;
+  padding-inline: 0.5rem 1rem;
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+/* Keep Streamdown's diagram actions aligned with the fullscreen control. */
 .chat-mermaid > [data-streamdown="mermaid-block"] > .sticky {
   position: static;
 }
@@ -2210,14 +2247,6 @@ body {
 .chat-code-wrap > [data-streamdown="code-block"] > [data-streamdown="code-block-body"] code {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-/* Hang-indent wrapped continuation lines past the line-number gutter so they
- * align with the code, not under the numbers. Gutter = before:w-6 (1.5rem) +
- * before:mr-4 (1rem) = 2.5rem; the negative text-indent pulls the first line
- * (and its ::before number) back to the left edge. */
-.chat-code-wrap > [data-streamdown="code-block"] > [data-streamdown="code-block-body"] code > span {
-  padding-left: 2.5rem;
-  text-indent: -2.5rem;
 }
 
 /* Reserve the 1.5rem fullscreen button plus Streamdown's 0.5rem action gap.
@@ -2353,6 +2382,13 @@ body {
       --chat-prose-width: 120ch;
     }
   }
+}
+
+/* Open export menus toward the table so a chat fold cannot clip them below the footer. */
+.chat-table-actions button + .absolute {
+  top: auto;
+  bottom: 100%;
+  margin-block: 0 0.25rem;
 }
 
 /* Wide tables break out of the reading column, Pageless-style: a table grows
@@ -3299,13 +3335,6 @@ body {
 .turn-fold-content[data-state="open"] {
   animation: turn-fold-expand 200ms cubic-bezier(0.4, 0, 0.2, 1);
 }
-/* User-click expands open at full height in one frame: the animation
-   starts at height 0, so the snap-to-top that accompanies a user expand
-   would clamp against a scroller that has no room yet, then lose the
-   200ms growth to the stick-to-bottom pin / scroll anchoring. */
-.turn-fold-content-instant[data-state="open"] {
-  animation: none;
-}
 .turn-fold-content[data-state="closed"] {
   animation: turn-fold-collapse 200ms cubic-bezier(0.4, 0, 0.2, 1);
 }
@@ -3313,6 +3342,15 @@ body {
   .turn-fold-content[data-state="open"],
   .turn-fold-content[data-state="closed"] {
     animation: none;
+  }
+}
+
+/* A newly delivered final answer reserves its space while the worked heading settles. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-answer-waiting],
+  [data-role="assistant"]:has([data-answer-waiting], [data-answer-streaming])
+    [data-assistant-actions] {
+    visibility: hidden;
   }
 }
 

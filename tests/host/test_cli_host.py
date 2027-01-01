@@ -1632,6 +1632,7 @@ def _stub_host_status_by_url(
         (60, _HOST_REJECTED, _HOST_REJECTED, None),
         (60, _HOST_UNREACHABLE, _HOST_UNREACHABLE, None),
         # A 200 or 404 that isn't the server's host answer proves nothing either.
+        (60, _HOST_UNKNOWN_STATE, _HOST_REJECTED, None),
         (60, _HOST_PROXY_NOT_FOUND, _HOST_UNREACHABLE, None),
         (60, _ROUTE_NOT_FOUND, _HOST_UNREACHABLE, None),
         # Just started and still connecting: no verdict yet.
