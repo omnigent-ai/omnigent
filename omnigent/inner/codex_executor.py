@@ -62,6 +62,7 @@ from omnigent.harnesses.codex_egress import (
     is_connection_failure_text,
     is_connection_retry,
 )
+from omnigent.harnesses.rate_limits import RateLimitWindow, codex_rate_limits
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.models import model_catalog
@@ -3507,6 +3508,7 @@ class _CodexAppServerSession:
         # plus a ``context_tokens`` window-fill snapshot from ``last``.
         # Consumed (and cleared) on the next ``turn/completed``.
         self._last_turn_usage: dict[str, object] | None = None
+        self._rate_limits: list[RateLimitWindow] = []
         # Raw cumulative ``tokenUsage.total`` counters: the newest observed
         # values, and the snapshot consumed at the last turn boundary.
         self._thread_usage_total_raw: dict[str, int] | None = None
@@ -4259,6 +4261,13 @@ class _CodexAppServerSession:
                 os.close(fd)
 
     def _record_event(self, message: CodexMessage) -> None:
+        if message.get("method") == "account/rateLimits/updated":
+            params = message.get("params")
+            if isinstance(params, dict):
+                self._rate_limits = (
+                    codex_rate_limits(params.get("rateLimits")) or self._rate_limits
+                )
+            return
         self._recent_events.append(message)
         if len(self._recent_events) > 20:
             self._recent_events.pop(0)
@@ -4267,6 +4276,9 @@ class _CodexAppServerSession:
         """Return the finished turn's usage and advance the thread baseline
         so the next turn's delta excludes everything reported so far."""
         usage = self._last_turn_usage
+        if self._rate_limits:
+            usage = {**(usage or {}), "rate_limits": self._rate_limits}
+            self._rate_limits = []
         self._last_turn_usage = None
         if self._thread_usage_total_raw is not None:
             self._thread_usage_baseline_raw = self._thread_usage_total_raw
@@ -4580,7 +4592,10 @@ class _CodexAppServerSession:
                     queued_turn_id = raw_queued_turn_id
             if queued_turn_id is not None and queued_turn_id == active_turn_id:
                 retaining_current_turn = True
-            if retaining_current_turn:
+            if (
+                retaining_current_turn
+                or queued_message.get("method") == "account/rateLimits/updated"
+            ):
                 retained_events.append(queued_message)
         for queued_message in retained_events:
             self._events.put_nowait(queued_message)
@@ -4993,7 +5008,11 @@ class _CodexAppServerSession:
                     # (e.g. tool exit code, transient provider issue) —
                     # mark retryable so the workflow's retry policy
                     # reissues instead of surfacing as permanent.
-                    yield ExecutorError(message=error_text, retryable=True)
+                    yield ExecutorError(
+                        message=error_text,
+                        retryable=True,
+                        usage={"rate_limits": self._rate_limits} if self._rate_limits else None,
+                    )
                     return
 
                 if method == "error":
@@ -5027,7 +5046,11 @@ class _CodexAppServerSession:
                     # method==error from the app server is a runtime
                     # failure (often a tool-execution or provider issue,
                     # e.g. a bash printf failure); treat as retryable.
-                    yield ExecutorError(message=detail, retryable=True)
+                    yield ExecutorError(
+                        message=detail,
+                        retryable=True,
+                        usage={"rate_limits": self._rate_limits} if self._rate_limits else None,
+                    )
                     return
         finally:
             if self.active_turn_id == active_turn_id:

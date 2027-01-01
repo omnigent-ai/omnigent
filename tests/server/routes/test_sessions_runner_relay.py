@@ -520,6 +520,7 @@ async def test_relay_counts_the_usage_of_every_turn_end(db_uri: str, outcome: st
         "context_tokens": 45678,
         "model": "claude-sonnet-5",
         "cost_usd": 0.25,
+        "rate_limits": [{"used_percent": 42}],
     }
     events = [
         {"type": "response.in_progress", "response": {"id": "turn", "model": "test"}},
@@ -529,11 +530,28 @@ async def test_relay_counts_the_usage_of_every_turn_end(db_uri: str, outcome: st
         },
         {"type": "session.status", "status": "failed" if outcome == "failed" else "idle"},
     ]
+    if outcome == "failed":
+        # The next call can be rejected before consuming any tokens.
+        events.extend(
+            [
+                {"type": "response.in_progress", "response": {"id": "retry"}},
+                {
+                    "type": "response.failed",
+                    "response": {
+                        "id": "retry",
+                        "status": "failed",
+                        "usage": {"rate_limits": [{"used_percent": 100}]},
+                    },
+                },
+            ]
+        )
 
-    async def next_usage_event(collector: SessionStreamCollector) -> dict[str, Any] | None:
+    async def next_event(
+        collector: SessionStreamCollector, event_type: str = "session.usage"
+    ) -> dict[str, Any] | None:
         for _ in range(50):
             event = await collector.next_event()
-            if event["type"] == "session.usage":
+            if event["type"] == event_type:
                 return event
         return None
 
@@ -545,8 +563,16 @@ async def test_relay_counts_the_usage_of_every_turn_end(db_uri: str, outcome: st
             _ScriptedRunnerClient(release, events),
             store,  # type: ignore[arg-type]
         )
-        usage_event = await next_usage_event(collector)
-        parent_usage_event = await next_usage_event(parent_collector)
+        usage_event = await next_event(collector)
+        parent_usage_event = await next_event(parent_collector)
+        # Every viewer receives this terminal event, including collaborators.
+        terminal = await next_event(collector, f"response.{outcome}")
+        assert terminal and terminal["response"]["usage"]["total_tokens"] == 340
+        assert "rate_limits" not in terminal["response"]["usage"]
+        if outcome == "failed":
+            rejected = await next_event(collector)
+            assert rejected and rejected["rate_limits"] == [{"used_percent": 100}]
+            assert "total_cost_usd" not in rejected
     finally:
         await collector.stop()
         await parent_collector.stop()
@@ -559,6 +585,11 @@ async def test_relay_counts_the_usage_of_every_turn_end(db_uri: str, outcome: st
     assert refreshed.session_usage.get("output_tokens") == 40
     assert usage_event is not None, "the turn end published no session.usage event"
     assert usage_event["total_cost_usd"] == 0.25
+    assert (
+        usage_event["rate_limits"]
+        == refreshed.session_usage["rate_limits"]
+        == [{"used_percent": 42}]
+    )
     assert usage_event["usage_by_model"]["claude-sonnet-5"]["input_tokens"] == 300
     completed = outcome == "completed"
     assert refreshed.labels.get("omnigent.last_context_tokens") == (
@@ -570,6 +601,7 @@ async def test_relay_counts_the_usage_of_every_turn_end(db_uri: str, outcome: st
     assert parent_row.session_usage.get("input_tokens") is None
     assert parent_usage_event is not None, "the parent's subtree badge was not updated"
     assert parent_usage_event["total_cost_usd"] == 0.25
+    assert "rate_limits" not in parent_usage_event
 
 
 @pytest.mark.parametrize(

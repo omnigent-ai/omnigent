@@ -42,6 +42,7 @@ from omnigent.harness_availability import (
     HarnessAvailability,
     is_harness_availability,
 )
+from omnigent.harnesses.rate_limits import RateLimitWindow, rate_limit_windows
 from omnigent.host.harness_startup import HarnessStartup
 from omnigent.inner.native_attachments import (
     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
@@ -95,6 +96,7 @@ CAP_MCP_TOOLS = "mcp_tools"
 CAP_MCP_SERVER_ENABLED = "mcp_server_enabled"
 CAP_REFRESH_HARNESSES = "refresh_harnesses"
 CAP_HARNESS_ACCOUNTS = "harness_accounts"
+CAP_IDLE_USAGE = "idle_usage"
 CAP_HARNESS_LOGIN = "harness_login"
 CAP_MCP_REGISTRY = "mcp_registry"
 CAP_TCP_EGRESS = "tcp_egress"
@@ -162,6 +164,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_REFRESH_HARNESSES,
     CAP_WORKTREE_CREATE_BUDGET,
     CAP_HARNESS_ACCOUNTS,
+    CAP_IDLE_USAGE,
     CAP_HARNESS_LOGIN,
     CAP_CLONE_REPOSITORY,
     CAP_LONG_SESSION_MESSAGES,
@@ -320,6 +323,8 @@ class HostFrameKind(str, Enum):
     INSTALL_HARNESS_RESULT = "host.install_harness_result"
     REFRESH_HARNESSES = "host.refresh_harnesses"
     REFRESH_HARNESSES_RESULT = "host.refresh_harnesses_result"
+    PROBE_USAGE = "host.probe_usage"
+    PROBE_USAGE_RESULT = "host.probe_usage_result"
     PROBE_HARNESS_ACCOUNTS = "host.probe_harness_accounts"
     PROBE_HARNESS_ACCOUNTS_RESULT = "host.probe_harness_accounts_result"
     HARNESS_LOGIN = "host.harness_login"
@@ -1177,6 +1182,19 @@ class HostRefreshHarnessesResultFrame:
     harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
     error: str | None = None
+
+
+@dataclass
+class HostProbeUsageFrame:
+    request_id: str
+    provider: str
+
+
+@dataclass
+class HostProbeUsageResultFrame:
+    request_id: str
+    windows: list[RateLimitWindow]
+    observed_at: int | None
 
 
 @dataclass
@@ -2205,6 +2223,8 @@ HostFrame = (
     | HostInstallHarnessResultFrame
     | HostRefreshHarnessesFrame
     | HostRefreshHarnessesResultFrame
+    | HostProbeUsageFrame
+    | HostProbeUsageResultFrame
     | HostProbeAccountsFrame
     | HostProbeAccountsResultFrame
     | HostHarnessLoginFrame
@@ -2682,6 +2702,23 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
                 "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostProbeUsageFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.PROBE_USAGE.value,
+                "request_id": frame.request_id,
+                "provider": frame.provider,
+            }
+        )
+    if isinstance(frame, HostProbeUsageResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.PROBE_USAGE_RESULT.value,
+                "request_id": frame.request_id,
+                "windows": rate_limit_windows(frame.windows),
+                "observed_at": frame.observed_at,
             }
         )
     if isinstance(frame, HostProbeAccountsFrame):
@@ -3656,6 +3693,17 @@ def _decode_known_host_frame(
             return HostRefreshHarnessesFrame(request_id=_required_str(msg, "request_id"))
         case HostFrameKind.REFRESH_HARNESSES_RESULT:
             return _decode_refresh_harnesses_result(msg)
+        case HostFrameKind.PROBE_USAGE:
+            return HostProbeUsageFrame(
+                request_id=_required_str(msg, "request_id"),
+                provider=_required_str(msg, "provider"),
+            )
+        case HostFrameKind.PROBE_USAGE_RESULT:
+            return HostProbeUsageResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                windows=rate_limit_windows(msg.get("windows")),
+                observed_at=_optional_nullable_int(msg, "observed_at"),
+            )
         case HostFrameKind.PROBE_HARNESS_ACCOUNTS:
             return HostProbeAccountsFrame(
                 request_id=_required_str(msg, "request_id"),

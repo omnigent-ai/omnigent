@@ -79,6 +79,7 @@ from omnigent.harnesses.codex_native.elicitation import (
 from omnigent.harnesses.codex_native.elicitation import (
     is_codex_request_id as _is_codex_request_id,
 )
+from omnigent.harnesses.rate_limits import RateLimitWindow, codex_rate_limits
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.native._native_forwarder_health import (
     note_post_success as note_native_post_success,
@@ -2377,6 +2378,7 @@ class _SessionUsageCoalescer:
         self._session_id = session_id
         self._pending: dict[str, int] = {}
         self._last_posted: dict[str, int] = {}
+        self.rate_limits: list[RateLimitWindow] = []
         self._model: str | None = model
         self._baseline = baseline
 
@@ -2421,7 +2423,8 @@ class _SessionUsageCoalescer:
         if not data:
             self._pending.clear()
             return
-        if data.keys() & _CUMULATIVE_TOKEN_KEYS:
+        has_token_update = bool(data.keys() & _CUMULATIVE_TOKEN_KEYS)
+        if has_token_update:
             # Re-attach every cumulative count so the post stays self-contained:
             # the latest pending value, else the last posted one when this frame
             # omitted the field (older servers read an omitted count as zero).
@@ -2435,6 +2438,8 @@ class _SessionUsageCoalescer:
         # counts changed) — the server reprices cumulative tokens into
         # ``total_cost_usd`` per turn and needs the model each time.
         payload: _JsonObject = dict(data)
+        if self.rate_limits and has_token_update:
+            payload["rate_limits"] = self.rate_limits
         if self._model:
             payload["model"] = self._model
         response = await _post_session_event(
@@ -2445,6 +2450,8 @@ class _SessionUsageCoalescer:
         )
         _log_failed_session_event_post("external_session_usage", response)
         if response is not None and response.status_code < 400:
+            if payload.get("rate_limits") is self.rate_limits:
+                self.rate_limits = []
             self._last_posted.update(data)
             self._pending.clear()
 
@@ -4240,6 +4247,10 @@ async def _handle_event(
     method = event.get("method")
     params = event.get("params")
     if not isinstance(method, str) or not isinstance(params, dict):
+        return
+    if method == "account/rateLimits/updated":
+        if limits := codex_rate_limits(params.get("rateLimits")):
+            usage_coalescer.rate_limits = limits
         return
     if forwarder_state is not None and _thread_started_is_subagent(event):
         child_thread_id = _thread_id_from_started_event(event)

@@ -222,7 +222,7 @@ def _run_json_command(
 
 
 def _claude_account(
-    *, deadline: float, cancel_event: threading.Event | None
+    *, deadline: float, cancel_event: threading.Event | None, local_usage: bool = False
 ) -> HarnessAccount | None:
     claude = shutil.which("claude")
     if claude is None:
@@ -241,6 +241,8 @@ def _claude_account(
     nested = payload.get("account")
     source = nested if isinstance(nested, dict) else payload
     auth_method = payload.get("authMethod")
+    if local_usage and auth_method != "claudeai":
+        return None
     account: HarnessAccount = {
         "kind": "api_key" if auth_method == "api_key" else "subscription",
     }
@@ -252,6 +254,9 @@ def _claude_account(
         value = next((source.get(key) for key in candidates if source.get(key)), None)
         if isinstance(value, str):
             account[target] = value
+    if local_usage:
+        # A Keychain login can switch organizations without changing email.
+        account["local_org_id"] = source.get("orgId")
     return account
 
 
@@ -304,6 +309,7 @@ def probe_harness_account(
     harness: str,
     *,
     refresh_codex: bool = False,
+    local_usage: bool = False,
     timeout_s: float = _PROBE_TIMEOUT_S,
     cancel_event: threading.Event | None = None,
 ) -> HarnessAccount | None:
@@ -316,6 +322,7 @@ def probe_harness_account(
             cancel_event=cancel_event,
         ),
         "claude": lambda: _claude_account(
+            local_usage=local_usage,
             deadline=deadline,
             cancel_event=cancel_event,
         ),

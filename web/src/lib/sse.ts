@@ -86,6 +86,7 @@ import type {
   CodexPersistMode,
   ErrorInfo,
   ModelUsage,
+  RateLimitWindow,
   RememberScope,
   Response,
 } from "./types";
@@ -299,6 +300,26 @@ export function* parseEventLines(lines: Iterable<string>): Iterable<StreamEvent>
     const event = parseEvent(parsed.event, parsed.data);
     if (event !== null) yield event;
   }
+}
+
+/** A missing or malformed quota must not discard a valid cost or context update. */
+export function parseRateLimits(raw: unknown): RateLimitWindow[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const windows: RateLimitWindow[] = [];
+  for (const entry of raw.slice(0, 4)) {
+    if (!entry || typeof entry !== "object") continue;
+    const { model, used_percent, resets_at, window_minutes } = entry;
+    const window: RateLimitWindow = {};
+    if (model === "Opus" || model === "Sonnet") window.model = model;
+    if (Number.isFinite(used_percent) && used_percent >= 0 && used_percent <= 100)
+      window.usedPercent = used_percent;
+    if (Number.isInteger(resets_at) && resets_at > 0 && resets_at < 1e11)
+      window.resetsAt = resets_at;
+    if (Number.isInteger(window_minutes) && window_minutes > 0)
+      window.windowMinutes = window_minutes;
+    if (window.usedPercent !== undefined || window.resetsAt !== undefined) windows.push(window);
+  }
+  return windows.length ? windows : undefined;
 }
 
 /** Token/cost bucket keys on a `ModelUsage`, mapping wire (snake) to camel. */
@@ -651,6 +672,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     // merged map when it changes, so a present value replaces the cached map
     // wholesale. Absent → undefined (keep cached); a malformed entry/bucket
     // invalidates the whole event.
+    const rateLimits = parseRateLimits(raw.rate_limits);
     const usageByModel = parseUsageByModel(raw.usage_by_model);
     if (usageByModel === null) {
       return null;
@@ -659,6 +681,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       contextTokens === undefined &&
       contextWindow === undefined &&
       totalCostUsd === undefined &&
+      rateLimits === undefined &&
       !costHidden &&
       usageByModel === undefined
     ) {
@@ -670,6 +693,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       ...(contextTokens !== undefined ? { contextTokens } : {}),
       ...(contextWindow !== undefined ? { contextWindow } : {}),
       ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
+      ...(rateLimits !== undefined ? { rateLimits } : {}),
       ...(costHidden ? { costHidden } : {}),
       ...(usageByModel !== undefined ? { usageByModel } : {}),
     } satisfies SessionUsageEvent;

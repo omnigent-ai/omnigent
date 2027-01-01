@@ -47,6 +47,7 @@ from omnigent.host.frames import (
     CAP_CLONE_REPOSITORY,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
+    CAP_IDLE_USAGE,
     CAP_LONG_SESSION_MESSAGES,
     CAP_REFRESH_HARNESSES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
@@ -60,6 +61,7 @@ from omnigent.host.frames import (
     HostInstallHarnessFrame,
     HostLaunchRunnerFrame,
     HostListDirFrame,
+    HostProbeUsageFrame,
     HostRefreshHarnessesFrame,
     HostStoreSecretFrame,
     classify_launch_refusal,
@@ -75,7 +77,7 @@ from omnigent.onboarding.harness_install import (
 from omnigent.runner.identity import token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_session_scope import require_session_scope
-from omnigent.server.auth import AuthProvider
+from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
@@ -1010,6 +1012,16 @@ def create_hosts_router(
     )
     router = APIRouter(dependencies=[Depends(HostAccessCheck(auth_provider))])
 
+    def idle_usage_connection(host: Host, conn: HostConnection | None) -> str | None:
+        if (
+            conn is None
+            or host.sandbox_provider
+            or (conn.owner, conn.account_generation) != (host.user_id, host.account_generation)
+            or CAP_IDLE_USAGE not in conn.hello.capabilities
+        ):
+            return None
+        return str(conn.connected_at)
+
     def require_harness_install() -> None:
         if not harness_install_enabled(harness_install_gate):
             raise HTTPException(status_code=404, detail="not found")
@@ -1102,6 +1114,7 @@ def create_hosts_router(
             getattr(request.app.state, "host_liveness_ttl_s", None)
         )
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
+        idle_usage = flags.enabled(Feature.IDLE_USAGE)
         result: list[dict[str, Any]] = []
         for host in hosts:
             # Status comes from the DB, not host_registry. The registry
@@ -1153,6 +1166,8 @@ def create_hosts_router(
                 item["harness_login_supported"] = bool(
                     conn is not None and CAP_HARNESS_LOGIN in conn.hello.capabilities
                 )
+            if idle_usage:
+                item["idle_usage_connection"] = idle_usage_connection(host, conn)
             result.append(item)
         return {"hosts": result}
 
@@ -1224,6 +1239,8 @@ def create_hosts_router(
             result["harness_login_supported"] = bool(
                 conn is not None and CAP_HARNESS_LOGIN in conn.hello.capabilities
             )
+        if flags.enabled(Feature.IDLE_USAGE) and host.user_id == (user_id or RESERVED_USER_LOCAL):
+            result["idle_usage_connection"] = idle_usage_connection(host, conn)
         catalog = getattr(request.app.state, "sandbox_profiles", None)
         if include == "sandbox_profile" and catalog is not None:
             try:
@@ -2160,6 +2177,48 @@ def create_hosts_router(
             "harness_accounts": refreshed_accounts,
             "gateway_inference": refreshed_gateway,
         }
+
+    @router.post("/hosts/{host_id}/harnesses/{provider}/usage/refresh")
+    async def refresh_idle_usage(
+        request: Request, host_id: str, provider: Literal["claude", "codex"], connection: str
+    ) -> dict[str, Any]:
+        """Refresh one subscription on the owner's selected, connected host."""
+        if not flags.enabled(Feature.IDLE_USAGE):
+            raise HTTPException(status_code=404, detail="not found")
+
+        async def selected_connection() -> HostConnection:
+            host, conn = await _connected_owned_host(
+                request=request,
+                host_id=host_id,
+                auth_provider=auth_provider,
+                host_registry=host_registry,
+                host_store=host_store,
+            )
+            if auth_provider is None and host.user_id != RESERVED_USER_LOCAL:
+                raise HTTPException(status_code=403, detail="not your host")
+            if (
+                idle_usage_connection(host, conn) != connection
+                or not flags.enabled(Feature.IDLE_USAGE)
+                or not host_is_live(host)
+            ):
+                raise HTTPException(status_code=409, detail="usage unavailable")
+            return conn
+
+        conn = await selected_connection()
+        accounts = conn.hello.harness_accounts
+        request_id = secrets.token_hex(8)
+        result = await proxy_host_rpc(
+            host_registry=host_registry,
+            host_conn=conn,
+            pending=conn.pending_usage_probes,
+            request_id=request_id,
+            frame=HostProbeUsageFrame(request_id, provider),
+            timeout_s=50.0,
+            action="refresh usage",
+        )
+        if await selected_connection() is not conn or conn.hello.harness_accounts is not accounts:
+            raise HTTPException(status_code=409, detail="usage unavailable")
+        return result
 
     @router.post("/hosts/{host_id}/harnesses/accounts/refresh")
     async def refresh_host_harness_accounts(

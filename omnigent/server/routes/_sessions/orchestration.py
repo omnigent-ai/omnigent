@@ -79,6 +79,7 @@ from omnigent.harness_availability import (
     HARNESS_VERSION_TOO_LOW,
 )
 from omnigent.harnesses.claude_native import PEER_MESSAGE_WAKE_KIND, PEER_MESSAGE_WAKE_TEXT
+from omnigent.harnesses.rate_limits import rate_limit_windows
 from omnigent.host.frames import (
     HARNESS_NOT_CONFIGURED_ERROR_CODE as _HARNESS_NOT_CONFIGURED_ERROR_CODE,
 )
@@ -1941,20 +1942,24 @@ def _publish_ancestor_subtree_costs(
 
 
 def _publish_subtree_cost(
-    tree: Sequence[Conversation | SpawnTreeUsage], conversation_id: str
+    tree: Sequence[Conversation | SpawnTreeUsage],
+    conversation_id: str,
+    own_usage: dict[str, Any] | None = None,
 ) -> None:
     """
     Publish one conversation's subtree cost from an already-loaded spawn tree.
 
     :param tree: The spawn tree *conversation_id* belongs to.
     :param conversation_id: The conversation whose badge to update.
+    :param own_usage: This session's own report when flushing a deferred update.
     :returns: None. Publishes nothing while the subtree has no priced cost or
         token usage, leaving its badge at "—"/its snapshot rather than $0.00.
     """
     subtree_usage = _sum_subtree_usage(tree, conversation_id)
     subtree_cost = _priced_cost_for_display(subtree_usage)
     usage_by_model = _usage_by_model_for_display(subtree_usage)
-    if subtree_cost is None and usage_by_model is None:
+    limits = rate_limit_windows(own_usage.get("rate_limits")) if own_usage else None
+    if subtree_cost is None and usage_by_model is None and not limits:
         return
     payload: dict[str, Any] = {
         "type": "session.usage",
@@ -1966,6 +1971,8 @@ def _publish_subtree_cost(
         payload["cost_hidden"] = True
     if usage_by_model is not None:
         payload["usage_by_model"] = usage_by_model
+    if limits:
+        payload["rate_limits"] = limits
     event = SessionUsageEvent(**payload)
     session_stream.publish(conversation_id, event.model_dump(exclude_none=True))
 
@@ -2621,6 +2628,8 @@ def _accumulate_session_usage(
             model_delta["total_cost_usd"] = cost_delta
         delta["by_model"] = {llm_model: model_delta}
 
+    if limits := rate_limit_windows(usage_obj.get("rate_limits")):
+        delta["rate_limits"] = limits
     new_current = conversation_store.increment_session_usage(session_id, delta)
     # Per-user daily rollup (policy-gated; this is the per-turn delta).
     _record_daily_cost(conv, cost_delta, conversation_store)
@@ -2785,6 +2794,8 @@ def _persist_native_cumulative_usage(
     # overwrite a concurrent report's growth with stale state.
     conv = conversation_store.get_conversation(session_id)
     current: dict[str, Any] = dict(conv.session_usage) if conv and conv.session_usage else {}
+    if limits := rate_limit_windows(data.get("rate_limits")):
+        current["rate_limits"] = limits
     # Native usage is cumulative (SET semantics), so the per-turn delta
     # for the daily rollup is new_total - old_total. Capture the old
     # cumulative + enforcement costs before the fields below overwrite them.
@@ -3105,6 +3116,8 @@ async def _persist_external_session_usage(
             event_payload["context_tokens"] = raw_tokens
         if raw_window is not None and "context_window" not in superseded:
             event_payload["context_window"] = raw_window
+        if limits := rate_limit_windows(body.data.get("rate_limits")):
+            event_payload["rate_limits"] = limits
         if subtree_cost is not None:
             event_payload["total_cost_usd"] = subtree_cost
         if cost_display_hidden():
@@ -3236,17 +3249,19 @@ def _publish_subtree_costs_for_sessions(
     _, first = load_session_usage_and_tree_usage(
         session_ids[0], conversation_store, root_conversation_id=root_conversation_id
     )
-    loaded = [({row.id for row in first}, first)]
+    loaded = [({row.id: row for row in first}, first)]
     published: set[str] = set()
     for session_id in session_ids:
-        rows = next((tree for ids, tree in loaded if session_id in ids), None)
-        if rows is None:
+        batch = next((pair for pair in loaded if session_id in pair[0]), None)
+        if batch is None:
             _, rows = load_session_usage_and_tree_usage(session_id, conversation_store)
-            loaded.append(({row.id for row in rows}, rows))
+            batch = ({row.id: row for row in rows}, rows)
+            loaded.append(batch)
+        members, rows = batch
         for target_id in (session_id, *ancestor_ids_from_tree(rows, session_id)):
-            if target_id not in published:
+            if target_id in members and target_id not in published:
                 published.add(target_id)
-                _publish_subtree_cost(rows, target_id)
+                _publish_subtree_cost(rows, target_id, members[target_id].session_usage)
 
 
 def _context_labels_from_turn_usage(
@@ -14250,6 +14265,8 @@ async def _relay_runner_stream_once(
                         _resp_usage = (
                             _response.get("usage") or {} if isinstance(_response, dict) else {}
                         )
+                        # Only the owner-filtered session.usage event carries account data.
+                        _limits = rate_limit_windows(_resp_usage.pop("rate_limits", None))
                         _turn_in = _resp_usage.get("input_tokens")
                         _turn_out = _resp_usage.get("output_tokens")
                         _turn_cost = _resp_usage.get("cost_usd")
@@ -14303,7 +14320,21 @@ async def _relay_runner_stream_once(
                                     session_id,
                                     _context_labels,
                                 )
-                        if evt_type == "response.completed" or _resp_usage:
+                        if (
+                            _limits
+                            and evt_type != "response.completed"
+                            and not (_turn_in or _turn_out or _resp_usage.get("total_tokens"))
+                        ):
+                            # A rejected call can report only a reset. No cost tree to reload.
+                            session_stream.publish(
+                                session_id,
+                                SessionUsageEvent(
+                                    type="session.usage",
+                                    conversation_id=session_id,
+                                    rate_limits=_limits,
+                                ).model_dump(exclude_none=True),
+                            )
+                        elif evt_type == "response.completed" or _resp_usage:
                             # Push the server-computed cost AND token breakdown
                             # to the web client's session indicator, rolled up
                             # over the spawn subtree. The session's own event
@@ -14338,6 +14369,7 @@ async def _relay_runner_stream_once(
                                 _subtree_cost is not None
                                 or _usage_by_model is not None
                                 or _context_labels
+                                or _limits
                             ):
                                 _usage_payload: dict[str, Any] = {
                                     "type": "session.usage",
@@ -14359,6 +14391,8 @@ async def _relay_runner_stream_once(
                                     _usage_payload["cost_hidden"] = True
                                 if _usage_by_model is not None:
                                     _usage_payload["usage_by_model"] = _usage_by_model
+                                if _limits:
+                                    _usage_payload["rate_limits"] = _limits
                                 session_stream.publish(
                                     session_id,
                                     SessionUsageEvent(**_usage_payload).model_dump(

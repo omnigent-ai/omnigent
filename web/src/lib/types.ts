@@ -20,6 +20,13 @@ export interface ConversationRef {
   id: string;
 }
 
+export interface RateLimitWindow {
+  model?: "Opus" | "Sonnet";
+  usedPercent?: number;
+  resetsAt?: number;
+  windowMinutes?: number;
+}
+
 /**
  * Scope of a claude-native "don't ask again" persistent allow rule,
  * stamped by the PermissionRequest endpoint for non-edit eligible
@@ -451,6 +458,7 @@ export interface Session {
   lastTotalTokens?: number | null;
   /** False when subtree usage was skipped and must be fetched separately. */
   usageIncluded?: boolean;
+  rateLimits?: RateLimitWindow[];
   /**
    * Cumulative session spend in USD, server-computed (the cost-budget
    * total). ``null``/absent when usage was skipped or the session is

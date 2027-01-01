@@ -4468,11 +4468,14 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
           conversationId: "conv_bg",
           contextTokens: 99_999,
           totalCostUsd: 42,
+          rateLimits: [{ usedPercent: 87 }],
         },
         "conv_bg",
       );
       expect(bg.get().tokensUsed).toBe(99_999);
       expect(bg.get().sessionCostUsd).toBe(42);
+      expect(bg.get().sessionRateLimits).toEqual([{ usedPercent: 87 }]);
+      expect(useChatStore.getState().sessionRateLimits).toBeNull();
       expect(useChatStore.getState().tokensUsed).toBe(100);
       expect(useChatStore.getState().sessionCostUsd).toBe(1);
     });

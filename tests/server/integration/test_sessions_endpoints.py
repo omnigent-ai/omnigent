@@ -9320,12 +9320,17 @@ async def test_external_session_usage_event_carries_priced_cost(
         f"/v1/sessions/{session['id']}/events",
         json={
             "type": "external_session_usage",
-            "data": {"context_tokens": 100, "cumulative_cost_usd": 0.42},
+            "data": {
+                "context_tokens": 100,
+                "cumulative_cost_usd": 0.42,
+                "rate_limits": [{"used_percent": 33, "extra": "ignored"}, {"used_percent": -1}],
+            },
         },
     )
     assert resp.status_code == 202, resp.text
     assert [event["type"] for _, event in published] == ["session.usage"]
     assert published[0][1]["total_cost_usd"] == 0.42
+    assert published[0][1]["rate_limits"] == [{"used_percent": 33}]
 
 
 @pytest.mark.parametrize("hide_cost", [False, True])
