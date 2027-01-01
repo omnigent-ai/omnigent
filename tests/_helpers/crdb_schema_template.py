@@ -25,6 +25,7 @@ from omnigent.db.utils import (
 TEMPLATE_DATABASE = "omnigent_schema_template"
 _READY_TIMEOUT_SECONDS = 180.0
 _LOCK_PATH = Path(tempfile.gettempdir()) / "omnigent-crdb-schema-template.lock"
+_READY_PATH = Path(tempfile.gettempdir()) / "omnigent-crdb-schema-template.ready"
 _bootstrap_thread: threading.Thread | None = None
 _bootstrap_error: Exception | None = None
 _bootstrap_lock = threading.Lock()
@@ -88,6 +89,46 @@ def bootstrap_schema_template(base_uri: str) -> None:
         raise RuntimeError("CockroachDB schema template bootstrap did not reach head.")
 
 
+def _template_run_is_ready() -> bool:
+    return _READY_PATH.exists()
+
+
+def _clear_template_run() -> None:
+    _READY_PATH.unlink(missing_ok=True)
+
+
+def _mark_template_run_ready() -> None:
+    _READY_PATH.write_text("ready\n", encoding="utf-8")
+
+
+def _bootstrap_template_under_schema_lock(base_uri: str) -> None:
+    """Bootstrap while holding the cluster DDL lock used by migration tests."""
+    from tests.db.conftest import _crdb_schema_lock
+
+    with _crdb_schema_lock():
+        bootstrap_schema_template(base_uri)
+    if not schema_template_is_ready(base_uri):
+        raise RuntimeError("CockroachDB schema template bootstrap did not reach head.")
+    _mark_template_run_ready()
+
+
+def _ensure_template_locked(base_uri: str) -> None:
+    if _bootstrap_error is not None:
+        raise RuntimeError("CockroachDB schema template bootstrap failed.") from _bootstrap_error
+    if _template_run_is_ready():
+        return
+    _bootstrap_template_under_schema_lock(base_uri)
+
+
+def template_bootstrap_is_active() -> bool:
+    """Whether this pytest run started, or must wait for, template bootstrap."""
+    return (
+        _bootstrap_thread is not None
+        or bool(os.environ.get("PYTEST_XDIST_WORKER"))
+        or _template_run_is_ready()
+    )
+
+
 def start_schema_template_bootstrap(base_uri: str) -> None:
     """Begin template bootstrap in the background so it can overlap collection."""
     global _bootstrap_thread
@@ -96,13 +137,15 @@ def start_schema_template_bootstrap(base_uri: str) -> None:
     with _bootstrap_lock:
         if _bootstrap_thread is not None:
             return
+        # A previous local run may have left a ready marker and template behind.
+        with FileLock(str(_LOCK_PATH)):
+            _clear_template_run()
 
         def run() -> None:
             global _bootstrap_error
             try:
                 with FileLock(str(_LOCK_PATH)):
-                    if not schema_template_is_ready(base_uri):
-                        bootstrap_schema_template(base_uri)
+                    _ensure_template_locked(base_uri)
             except Exception as exc:
                 _bootstrap_error = exc
 
@@ -111,10 +154,10 @@ def start_schema_template_bootstrap(base_uri: str) -> None:
 
 
 def wait_for_schema_template(base_uri: str) -> None:
-    """Block until the template schema is ready, bootstrapping it if needed."""
+    """Block until this run's template schema is ready, bootstrapping it if needed."""
     if _bootstrap_error is not None:
         raise RuntimeError("CockroachDB schema template bootstrap failed.") from _bootstrap_error
-    if schema_template_is_ready(base_uri):
+    if _template_run_is_ready():
         return
     lock = FileLock(str(_LOCK_PATH))
     try:
@@ -124,16 +167,9 @@ def wait_for_schema_template(base_uri: str) -> None:
             f"CockroachDB schema template was not ready within {_READY_TIMEOUT_SECONDS:.0f}s."
         ) from exc
     try:
-        if _bootstrap_error is not None:
-            raise RuntimeError(
-                "CockroachDB schema template bootstrap failed."
-            ) from _bootstrap_error
-        if not schema_template_is_ready(base_uri):
-            bootstrap_schema_template(base_uri)
+        _ensure_template_locked(base_uri)
     finally:
         lock.release()
-    if not schema_template_is_ready(base_uri):
-        raise RuntimeError("CockroachDB schema template bootstrap did not reach head.")
 
 
 _CREATE_TABLE_NAME = re.compile(r"CREATE TABLE (?:public\.)?(\S+)")

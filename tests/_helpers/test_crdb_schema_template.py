@@ -64,6 +64,30 @@ def test_split_create_table_unique_indexes_emits_separate_creates() -> None:
     ]
 
 
+def test_start_rebuilds_when_a_previous_run_left_a_ready_marker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """A leftover ready marker must not skip this run's bootstrap."""
+    ready = tmp_path / "template.ready"
+    ready.write_text("ready\n", encoding="utf-8")
+    monkeypatch.setattr(template, "_READY_PATH", ready)
+    monkeypatch.setattr(template, "_LOCK_PATH", tmp_path / "template.lock")
+    monkeypatch.setattr(template, "_bootstrap_thread", None)
+    monkeypatch.setattr(template, "_bootstrap_error", None)
+    rebuilt: list[str] = []
+
+    def fake_bootstrap(base_uri: str) -> None:
+        rebuilt.append(base_uri)
+        template._mark_template_run_ready()
+
+    monkeypatch.setattr(template, "_bootstrap_template_under_schema_lock", fake_bootstrap)
+    uri = "cockroachdb+psycopg://root@localhost:26325/defaultdb?sslmode=disable"
+    template.start_schema_template_bootstrap(uri)
+    template.wait_for_schema_template(uri)
+    assert rebuilt == [uri]
+    assert ready.exists()
+
+
 def test_is_cockroach_test_uri() -> None:
     assert template.is_cockroach_test_uri(
         "cockroachdb+psycopg://root@localhost:26325/defaultdb?sslmode=disable"
