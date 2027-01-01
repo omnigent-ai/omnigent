@@ -48,7 +48,7 @@ import {
 } from "@/lib/factoryRuntimeConfig";
 import { factoryKeys } from "@/lib/factoryApi";
 import { grantCovers, LEVEL_MANAGE } from "@/lib/permissionsApi";
-import type { ProjectConfig } from "@/lib/projectsApi";
+import { isFilteredProjectConfig, type ProjectConfig } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import {
   isSandboxRepoInCatalog,
@@ -117,7 +117,7 @@ export function ProjectSettingsDialog({
     isError,
   } = useProjectConfigRecord(open ? projectId : null);
   const stored = projectRecord?.config;
-  const readOnly = projectRecord?.shared === true && Object.keys(stored ?? {}).length === 0;
+  const readOnly = isFilteredProjectConfig(projectRecord);
   // A failed read must not turn a config replacement into an accidental reset.
   const loadFailed = isError;
   // The project's last start fills the fields, as it does the composer, until

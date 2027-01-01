@@ -102,6 +102,11 @@ export interface Project {
   owner_id?: string | null;
 }
 
+/** Shared project reads omit protected settings on servers without creator config access. */
+export function isFilteredProjectConfig(project: Project | undefined): boolean {
+  return project?.shared === true && Object.keys(project.config ?? {}).length === 0;
+}
+
 interface ProjectListResponse {
   object: "list";
   data: Project[];

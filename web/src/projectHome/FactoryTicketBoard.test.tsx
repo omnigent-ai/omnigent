@@ -15297,6 +15297,7 @@ describe("Config contents", () => {
     { level: LEVEL_MANAGE, owner: false, sharesDenial: true },
     ...[401, 403, 404].map((denial) => ({ level: LEVEL_MANAGE, owner: false, denial })),
     { level: LEVEL_MANAGE, owner: false, creatorControls: true },
+    { level: LEVEL_MANAGE, owner: false, creatorControls: true, sharedConfig: false },
     { level: LEVEL_MANAGE, owner: false, creatorControls: false },
   ];
 
@@ -15306,6 +15307,8 @@ describe("Config contents", () => {
   ) {
     // Permission, paging and refusal transitions can fail across query observers and open dialogs.
     const creatorControls = "creatorControls" in row ? row.creatorControls : owner;
+    const sharedConfig = !("sharedConfig" in row && row.sharedConfig === false);
+    const projectSettingsEditable = owner || (creatorControls && sharedConfig);
     const legacy = "legacy" in row;
     const manager = level === LEVEL_MANAGE && !owner && Object.keys(row).length === 0;
     const editingDraft = scenario === "mandate" || scenario === "access";
@@ -15315,6 +15318,7 @@ describe("Config contents", () => {
       sharesRefused = false,
       rolesUnavailable = false,
       sharesUnavailable = false;
+    let factoryEnabled = true;
     let defaults = { model: "initial-model", effort: "medium" };
     let mandate =
       scenario === "refusal" ? "Updated synthetic mandate" : "Synthetic project mandate";
@@ -15324,6 +15328,7 @@ describe("Config contents", () => {
       betaAvailable: true,
       extraSettings: () => ({
         mandate,
+        enabled: factoryEnabled,
         ...("creatorControls" in row ? { creator_controls: row.creatorControls } : {}),
         review_stage: "open",
         ...("invalidRules" in row
@@ -15347,6 +15352,10 @@ describe("Config contents", () => {
         ...(creatorControls ? { board_readers: ["reader-project"] } : {}),
       }),
       override: (method, path, body, url) => {
+        if (path === `${project}/factory` && method === "PUT") {
+          factoryEnabled = (body as { enabled: boolean }).enabled;
+          return [200, { enabled: factoryEnabled, creator_controls: creatorControls }];
+        }
         if (path === `${project}/factory/session-defaults`) {
           if (method === "PATCH") {
             const change = body as { model: string; effort: string };
@@ -15379,7 +15388,7 @@ describe("Config contents", () => {
                   name: "Payments",
                   shared: true,
                   permission_level: level,
-                  config: { factory: { enabled: true } },
+                  config: sharedConfig ? { factory: { enabled: true } } : {},
                 },
               ]
             : [404, {}];
@@ -15508,8 +15517,10 @@ describe("Config contents", () => {
             ? ["Edit stages"]
             : [],
       );
-      expect(within(rules).queryByRole("button", { name: "Session defaults" }) !== null).toBe(
-        owner || creatorControls,
+      await waitFor(() =>
+        expect(within(rules).queryByRole("button", { name: "Session defaults" }) !== null).toBe(
+          projectSettingsEditable,
+        ),
       );
       // Managers and the owner edit the helper limit; anyone else sees the value only.
       expect(
@@ -15590,9 +15601,9 @@ describe("Config contents", () => {
       else fireEvent.keyDown(dialog, { key: "Escape" });
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       select("Advanced");
-      if (owner || creatorControls) {
+      if (projectSettingsEditable) {
         expect(within(rules).queryByRole("combobox", { name: "Default effort" })).toBeNull();
-        fireEvent.click(within(rules).getByRole("button", { name: "Session defaults" }));
+        fireEvent.click(await within(rules).findByRole("button", { name: "Session defaults" }));
         const settings = await screen.findByRole("dialog", { name: "Project settings" });
         expect(within(settings).getByTestId("project-settings-host")).toBeVisible();
         if (!owner) {
@@ -15619,6 +15630,43 @@ describe("Config contents", () => {
         }
         fireEvent.keyDown(settings, { key: "Escape" });
         await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      } else if (creatorControls) {
+        expect(within(rules).queryByRole("button", { name: "Session defaults" })).toBeNull();
+        expect(screen.queryByRole("dialog", { name: "Project settings" })).toBeNull();
+        for (const name of ["Host", "Agent", "Base branch", "Default permission mode"])
+          expect(screen.queryByRole("combobox", { name })).toBeNull();
+        expect(screen.queryByRole("textbox", { name: "Working directory" })).toBeNull();
+        expect(screen.queryByRole("textbox", { name: "Repository URL" })).toBeNull();
+        const effort = await within(rules).findByRole("combobox", { name: "Default effort" });
+        const factory = await within(rules).findByRole("switch", { name: "Factory" });
+        expect(factory).toBeChecked();
+        fireEvent.pointerDown(effort, { button: 0, pointerType: "mouse" });
+        fireEvent.click(await screen.findByRole("option", { name: "High" }));
+        fireEvent.click(within(rules).getByRole("button", { name: "Save session defaults" }));
+        await waitFor(() =>
+          expect(recorded).toContainEqual(
+            expect.objectContaining({
+              method: "PATCH",
+              path: `${project}/factory/session-defaults`,
+              body: {
+                model: "initial-model",
+                effort: "high",
+                expected: { model: "initial-model", effort: "medium" },
+              },
+            }),
+          ),
+        );
+        expect(recorded.filter(({ method, path }) => method !== "GET" && path === project)).toEqual(
+          [],
+        );
+        fireEvent.click(factory);
+        await waitFor(() =>
+          expect(recorded).toContainEqual({
+            method: "PUT",
+            path: `${project}/factory`,
+            body: { enabled: false },
+          }),
+        );
       }
     }
     if (scenario === "paging") {
