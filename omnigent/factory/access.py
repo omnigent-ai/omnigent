@@ -219,7 +219,6 @@ def inherited_board(
         project or the lineage can't be followed; ``FORBIDDEN`` for an unreadable cap,
         a changed credential owner or an edit-shared family.
     """
-    from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC
     from omnigent.server.factory_turn_cap import effective_level_cap
 
     if child.project_id is not None or child.parent_conversation_id is None:
@@ -234,8 +233,7 @@ def inherited_board(
             code=ErrorCode.FORBIDDEN,
         )
     if any(
-        grant.user_id not in (credential_owner, RESERVED_USER_PUBLIC)
-        and LEVEL_EDIT <= grant.level < LEVEL_OWNER
+        grant.user_id != credential_owner and grant.level >= LEVEL_EDIT
         for grant in bounded.grants or ()
     ):
         raise OmnigentError(

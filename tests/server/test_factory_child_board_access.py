@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -101,7 +101,14 @@ async def test_a_child_s_own_filing_wins_over_its_parents(
 
 @pytest.mark.parametrize(
     "setup",
-    ["read-capped-parent", "edit-shared-family", "archived-parent", "unreadable-parent-cap"],
+    [
+        "read-capped-parent",
+        "edit-shared-family",
+        "public-edit-family",
+        "co-owned-family",
+        "archived-parent",
+        "unreadable-parent-cap",
+    ],
 )
 async def test_a_child_never_works_above_what_its_parents_could(
     client_for: Any,  # noqa: F811
@@ -123,6 +130,12 @@ async def test_a_child_never_works_above_what_its_parents_could(
         permissions = SqlAlchemyPermissionStore(db_uri)
         permissions.ensure_user(BOB)
         permissions.grant(BOB, parent_id, LEVEL_EDIT)
+    elif setup == "public-edit-family":
+        SqlAlchemyPermissionStore(db_uri).grant(RESERVED_USER_PUBLIC, parent_id, LEVEL_EDIT)
+    elif setup == "co-owned-family":
+        permissions = SqlAlchemyPermissionStore(db_uri)
+        permissions.ensure_user(BOB)
+        permissions.grant(BOB, parent_id, LEVEL_OWNER)
     elif setup == "archived-parent":
         SqlAlchemyConversationStore(db_uri).update_conversation(parent_id, archived=True)
     else:
