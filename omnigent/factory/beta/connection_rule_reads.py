@@ -265,7 +265,7 @@ def _new_rule(caller: BetaCaller, body: RuleBody, now: int) -> ConnectionRule:
         )
     settings = {"allow_lead_reply": body.allow_lead_reply, "ask_ticket_link": body.ask_ticket_link}
     # The owner disclosure checks the rule's principal against.
-    owner = connection_owner(caller.project)
+    owner = connection_owner(caller.project).id
     if owner is None:
         # An ownerless project on a multi-user server, which the owner gate already refuses.
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)

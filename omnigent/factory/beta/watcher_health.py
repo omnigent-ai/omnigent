@@ -128,6 +128,9 @@ def watcher_session_usable(
     """
     from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 
+    # A team's watcher runs as no person, so no person's session continues it.
+    if task.owner_team is not None:
+        return False
     if not manager_session_matches(task, session, target=target) or problem() is not None:
         return False
     observed = grants()
