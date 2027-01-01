@@ -11614,6 +11614,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                     if current_next_pos is not None:
                         expected_next_pos = current_next_pos
+                    # Expire cached ORM item instances so the retry reloads replaced rows.
+                    session.expire_all()
                 source_items: Sequence[SqlConversationItem] = source_items_list
             else:
                 items_query = (
