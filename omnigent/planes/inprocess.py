@@ -423,6 +423,9 @@ async def withdraw_link_forwards(
 class InProcessTurnDelivery:
     """Resolve and deliver a turn on the session side of the interface."""
 
+    #: A turn's level cap is saved as a forwarded input's, kept until the turn ends.
+    keeps_level_cap = True
+
     def __init__(self, app: Any, inputs: ManagedStartupInputs | None) -> None:
         self._app = app
         self._inputs = inputs
@@ -521,6 +524,8 @@ class InProcessTurnDelivery:
                 label_keys=label_keys,
                 delivery_claim=request.delivery_claim,
                 factory_delivery=True,
+                factory_connection_delivery=request.connection_delivery,
+                factory_level_cap=request.level_cap,
             )
         except FactoryDeliveryCollision:
             return True
