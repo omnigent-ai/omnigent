@@ -170,7 +170,7 @@ class ClaudeOAuthRefreshRejectingProxy:
             with self._lock:
                 self._connections.append(worker)
                 self._live.add(conn)
-            worker.start()
+                worker.start()  # under the lock, so close() never joins an unstarted worker
 
     def _record(self, entry: dict[str, str]) -> None:
         with self._lock:
