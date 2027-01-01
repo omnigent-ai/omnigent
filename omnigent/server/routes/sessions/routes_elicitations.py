@@ -90,9 +90,13 @@ PENDING_FEED_MAX_CANDIDATES = 500
 # Deepest sub-agent path one request walks, so a request makes at most this
 # many ancestry reads; a deeper descendant is left out.
 PENDING_FEED_MAX_LEVELS = 32
-# Bounds on each prompt's summary, so a page's size follows its item count.
-PENDING_FEED_PROMPT_MAX_CHARS = 2000
-PENDING_FEED_FIELDS_MAX = 32
+# Bounds on each prompt's summary, and on a page's total encoded summaries, so
+# the response the event loop serializes stays small; a full page continues by
+# cursor.
+PENDING_FEED_PROMPT_MAX_CHARS = 1000
+PENDING_FEED_FIELDS_MAX = 16
+PENDING_FEED_FIELD_MAX_CHARS = 100
+PENDING_FEED_PAGE_MAX_CHARS = 256 * 1024
 
 AnswerOutcome = Literal["answered", "already_answered", "resolved", "not_pending"]
 
@@ -195,7 +199,7 @@ def _prompt_summary(event: dict[str, Any]) -> dict[str, Any]:
     summary["prompt"] = prompt[:PENDING_FEED_PROMPT_MAX_CHARS] if isinstance(prompt, str) else None
     if "fields" in summary:
         summary["fields"] = [
-            str(name)[:PENDING_FEED_PROMPT_MAX_CHARS]
+            str(name)[:PENDING_FEED_FIELD_MAX_CHARS]
             for name in summary["fields"][:PENDING_FEED_FIELDS_MAX]
         ]
     return summary
@@ -234,10 +238,12 @@ def _collect_pending_prompts(
     Collect one page of pending prompts; blocking, so run it in a worker thread.
 
     The session's own prompts come first, then its descendants' in session id
-    order. Each request reads at most *limit* prompts, tests at most
-    :data:`PENDING_FEED_MAX_CANDIDATES` sessions of the tree for descent, and
-    makes at most :data:`PENDING_FEED_MAX_LEVELS` ancestry reads, so its work
-    never grows with the tree's or the replica's size.
+    order. Each request reads at most *limit* prompts, returns at most
+    :data:`PENDING_FEED_PAGE_MAX_CHARS` of encoded summaries (always at least
+    one), tests at most :data:`PENDING_FEED_MAX_CANDIDATES` sessions of the
+    tree for descent, and makes at most :data:`PENDING_FEED_MAX_LEVELS`
+    ancestry reads, so its work never grows with the tree's or the replica's
+    size.
 
     :param cursor: Where the previous page stopped: ``(session_id, prompt_id)``
         to resume inside that session, ``(session_id, None)`` to resume after
@@ -247,27 +253,38 @@ def _collect_pending_prompts(
         ``None`` when nothing was left out.
     """
     items: list[PendingElicitationItem] = []
+    used_chars = 0
 
     def take(session_id: str, after: str | None) -> bool:
         """Add *session_id*'s prompts after *after*; whether the page filled first."""
+        nonlocal used_chars
         events, more = pending_elicitations.owned_prompt_page(
             session_id, after=after, limit=limit - len(items)
         )
-        items.extend(
-            PendingElicitationItem(
-                session_id=session_id,
-                elicitation_id=event["elicitation_id"],
-                summary=_prompt_summary(event),
+        for event in events:
+            summary = _prompt_summary(event)
+            size = len(json.dumps(summary, default=str))
+            if items and used_chars + size > PENDING_FEED_PAGE_MAX_CHARS:
+                return True
+            used_chars += size
+            items.append(
+                PendingElicitationItem(
+                    session_id=session_id,
+                    elicitation_id=event["elicitation_id"],
+                    summary=summary,
+                )
             )
-            for event in events
-        )
         return more
+
+    def resume_after_last() -> tuple[str, str | None]:
+        # Resuming inside the last item's session also reaches the sessions after it.
+        return items[-1].session_id, items[-1].elicitation_id
 
     resume_session: str | None
     resume_session, resume_prompt = cursor if cursor is not None else (None, None)
     if resume_session is None or (resume_session == conv.id and resume_prompt is not None):
         if take(conv.id, resume_prompt):
-            return items, (conv.id, items[-1].elicitation_id)
+            return items, resume_after_last()
         resume_session, resume_prompt = None, None
     elif resume_session == "":
         resume_session = None
@@ -293,7 +310,7 @@ def _collect_pending_prompts(
             continue
         after = resume_prompt if session_id == resume_session else None
         if take(session_id, after):
-            return items, (session_id, items[-1].elicitation_id)
+            return items, resume_after_last()
         if len(items) >= limit:
             return items, (session_id, None)
     if more_sessions and page:
@@ -323,6 +340,7 @@ class BulkAnswerResult(BaseModel):
     status: Literal["answered", "already_answered", "resolved", "not_pending", "error"]
     error_code: str | None = None
     message: str | None = None
+    retryable: bool | None = None
 
 
 class BulkAnswerResponse(BaseModel):
@@ -581,6 +599,11 @@ def register_elicitations_routes(
         """
         List a session's pending prompts without reading the whole session.
 
+        The feed reads this server's pending-prompt index, so a descendant
+        whose prompts are held by another server is answered through its own
+        session, and descendants more than :data:`PENDING_FEED_MAX_LEVELS`
+        levels below are left out.
+
         :param session_id: Session to list, e.g. ``"conv_abc123"``.
         :param descendants: Also include prompts parked in the session's
             sub-agent descendants. Needs the ``pending_prompt_tree_feed``
@@ -689,6 +712,11 @@ def register_elicitations_routes(
                         status="error",
                         error_code=exc.code,
                         message=exc.message,
+                        retryable=(
+                            exc.fields["retryable"]
+                            if isinstance(exc.fields.get("retryable"), bool)
+                            else None
+                        ),
                     )
                 )
                 continue

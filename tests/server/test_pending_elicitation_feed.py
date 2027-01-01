@@ -276,6 +276,34 @@ async def test_the_feed_pages_through_every_prompt_by_cursor(
     assert forged.status_code == 400
 
 
+async def test_a_page_of_long_prompts_stops_at_its_size_budget_and_continues(
+    client: httpx.AsyncClient, tree: tuple[str, str, str]
+) -> None:
+    root, _child, _grandchild = tree
+    long_prompt = "x" * 5000
+    for index in range(300):
+        event = _request(f"elicit_{index:03d}")
+        event["params"]["message"] = long_prompt
+        pending_elicitations.record_publish(root, event)
+    pages: list[httpx.Response] = []
+    cursor: str | None = None
+
+    while len(pages) < 10:
+        query = "limit=500" + (f"&cursor={cursor}" if cursor else "")
+        pages.append(await client.get(f"/v1/sessions/{root}/pending-elicitations?{query}"))
+        _page, cursor = _pages(pages[-1])
+        if cursor is None:
+            break
+
+    seen = [item for page in pages for item in _items(page)]
+    assert cursor is None
+    assert len(pages) > 1
+    assert seen == [(root, f"elicit_{index:03d}") for index in range(300)]
+    assert all(len(page.content) < 300 * 1024 for page in pages)
+    first = pages[0].json()["data"][0]["summary"]
+    assert first["prompt"] == "x" * routes_elicitations.PENDING_FEED_PROMPT_MAX_CHARS
+
+
 async def test_sessions_outside_the_view_never_stall_the_feed(
     client: httpx.AsyncClient,
     tree: tuple[str, str, str],
