@@ -450,6 +450,35 @@ def test_a_team_projects_manager_in_person_sets_keeps_and_clears_owner_only_over
     )
 
 
+def test_a_managers_update_checked_before_the_owners_change_changes_nothing(
+    store: SqlAlchemyProjectIdentityStore, managed_project: str
+) -> None:
+    """A Manager's write checked against overrides the owner has since changed is a
+    conflict that saves nothing; checked against the current ones, it saves."""
+    project = managed_project
+    role = store.create_identity(
+        project, actor_user_id=OWNER, name="Runner", session_overrides={"harness": "claude-native"}
+    )
+    checked = store.get_identity(project, role.id).session_overrides
+    owners = {"harness": "codex-native", "permission_mode": "read-only"}
+    changed = store.update_identity(
+        project, role.id, actor_user_id=OWNER, session_overrides=owners
+    )
+    assert changed is not None and changed.session_overrides == owners
+    manager = partial(
+        store.update_identity,
+        project,
+        role.id,
+        actor_user_id=MANAGER,
+        creator_controls=True,
+        session_overrides={"permission_mode": "plan"},
+    )
+    _refused(ErrorCode.CONFLICT, manager, validated_overrides=checked)
+    assert store.get_identity(project, role.id) == changed
+    saved = manager(validated_overrides=changed.session_overrides)
+    assert saved is not None and saved.session_overrides == {**owners, "permission_mode": "plan"}
+
+
 @pytest.mark.parametrize(
     ("before", "after", "changed"),
     [

@@ -994,6 +994,7 @@ def update_identity(
         if own_copy is not None:
             agent_id = own_copy
     agents = _RoleAgents(factory, caller.project, launch_request)
+    validated_overrides: dict[str, Any] | None = None
     if creator and (
         agent_id is not UNCHANGED_AGENT
         or "permission_mode" in (session_overrides or {})
@@ -1002,12 +1003,12 @@ def update_identity(
         current = current or factory.identities.get_identity(caller.project.id, identity_id)
         if current is None:
             raise _identity_not_found()
-        # Check the overlay the store saves, with the owner-only keys a Manager omits.
-        saved = (
-            session_overrides
-            if caller.is_owner or session_overrides is None
-            else kept_overrides(current.session_overrides, session_overrides)
-        )
+        # Check the overlay the store saves, with the owner-only keys a Manager omits;
+        # the store refuses the write if those stored keys have changed by then.
+        saved = session_overrides
+        if not caller.is_owner and session_overrides is not None:
+            validated_overrides = current.session_overrides
+            saved = kept_overrides(validated_overrides, session_overrides)
         agents.validate(current.name, agent_id, saved, current, personal=caller.is_owner)
         if isinstance(agent_id, str):
             _refuse_automatic_copy(factory, caller.project, agent_id, current.agent_id, current.id)
@@ -1046,6 +1047,7 @@ def update_identity(
         session_overrides=session_overrides,
         on_updated=record_update,
         creator_controls=creator,
+        validated_overrides=validated_overrides,
     )
     if identity is None:
         raise _identity_not_found()

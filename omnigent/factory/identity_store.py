@@ -1130,6 +1130,7 @@ class SqlAlchemyProjectIdentityStore:
         agent_id_if_unset: str | None = None,
         on_updated: Callable[[ProjectIdentity, ProjectIdentity], None] | None = None,
         creator_controls: bool = False,
+        validated_overrides: Mapping[str, Any] | None = None,
     ) -> ProjectIdentity | None:
         """Change the given fields; replace the editable session override overlay.
 
@@ -1148,6 +1149,8 @@ class SqlAlchemyProjectIdentityStore:
 
         :returns: The identity, or ``None`` when it doesn't exist.
         :param on_updated: Receives the before and after snapshots after commit.
+        :param validated_overrides: The stored overrides the caller checked the write
+            against; if the stored ones differ by now, nothing changes and it's a conflict.
         """
         key = self._key(project_id, identity_id)
         if key is None:
@@ -1176,6 +1179,13 @@ class SqlAlchemyProjectIdentityStore:
             row = get_envelope_row(session, SqlProjectIdentity, key)
             if row is None:
                 return None
+            if validated_overrides is not None and _stored_overrides(
+                row.session_overrides
+            ) != dict(validated_overrides):
+                raise OmnigentError(
+                    "This role's settings changed while you were editing it; reload and try again",
+                    code=ErrorCode.CONFLICT,
+                )
             previous = _identity(row, self._session_ids)
             settings = _settings(project)
             protected = protected_identities(settings)
