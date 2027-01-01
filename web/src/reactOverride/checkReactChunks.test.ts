@@ -161,8 +161,10 @@ describe("React bundle check", { timeout: 30_000 }, () => {
     );
     writeFileSync(
       path.join(fixture, "vite.config.ts"),
-      `import { withReactOverride } from ${JSON.stringify(path.join(web, "vite.reactOverride.ts"))};
-      export default withReactOverride({ root: ${JSON.stringify(fixture)}, base: "./", logLevel: "silent" }, { command: "build", mode: "production" }, ${JSON.stringify(fixture)});`,
+      // The app's chunk groups too, so the build fails if they pull React 19 into an app chunk.
+      `import { appChunkGroups } from ${JSON.stringify(path.join(web, "vite.chunks.ts"))};
+      import { withReactOverride } from ${JSON.stringify(path.join(web, "vite.reactOverride.ts"))};
+      export default withReactOverride({ root: ${JSON.stringify(fixture)}, base: "./", logLevel: "silent", build: { rollupOptions: { output: { codeSplitting: { groups: appChunkGroups } } } } }, { command: "build", mode: "production" }, ${JSON.stringify(fixture)});`,
     );
     const env = { ...process.env };
     delete env.VITEST;

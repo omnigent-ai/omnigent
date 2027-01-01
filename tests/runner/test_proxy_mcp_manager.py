@@ -1583,3 +1583,118 @@ async def test_a_fifth_watch_resent_after_a_reconnect_is_not_asked_again(
     assert reviews == [("4", "ALLOW"), ("4", "ALLOW")]
     assert registrations == ["watch_fifth"]
     assert "conv_test" not in watch._pending_watch_admissions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service,transport_kind",
+    [
+        (FACTORY_MCP_SERVICE, "registry"),
+        (FACTORY_MCP_SERVICE, "http"),
+        ("external", "registry"),
+    ],
+)
+async def test_ticket_link_completion_only_for_factory(service: str, transport_kind: str) -> None:
+    """Only the reserved Factory service completes explicit link calls, after server success."""
+    coordinates = {
+        "ticket_url": None,
+        "workspace_id": 123,
+        "project_id": "project/id",
+        "number": 7,
+    }
+    text = json.dumps(coordinates)
+    success = {"result": {"content": [{"type": "text", "text": text}]}}
+    transport = _StubTransport(
+        [_json_resp(success) for _ in range(3)]
+        + [
+            _json_resp(
+                {
+                    "result": {
+                        "content": [{"type": "text", "text": "access revoked"}],
+                        "isError": True,
+                    }
+                }
+            )
+        ]
+    )
+    config = MCPServerConfig(
+        name=service,
+        transport=transport_kind,
+        **({"url": "https://external.example.test"} if transport_kind == "http" else {}),
+    )
+    spec = AgentSpec(spec_version=1, name="links", mcp_servers=[config])
+    async with httpx.AsyncClient(
+        transport=transport, base_url="https://accounts.cloud.databricks.com/api/2.0/omnigent"
+    ) as client:
+        for _ in range(2):
+            manager = ProxyMcpManager("session", client)
+            result = json.loads(await manager.call_tool(spec, f"{service}__ticket_get_url", {}))
+            if service == FACTORY_MCP_SERVICE and transport_kind == "registry":
+                assert result == {
+                    "ticket_url": "https://accounts.cloud.databricks.com/omnigent/projects/project%2Fid/T-7?o=123"
+                }
+            else:
+                assert result == coordinates
+        # Ordinary reads never resolve links, even from Factory.
+        assert (
+            json.loads(await manager.call_tool(spec, f"{service}__ticket_get", {})) == coordinates
+        )
+        assert json.loads(await manager.call_tool(spec, f"{service}__ticket_get_url", {})) == {
+            "error": "access revoked"
+        }
+    assert len(transport.calls) == 4  # Every invocation still reaches the authorization boundary.
+    if service == FACTORY_MCP_SERVICE and transport_kind == "registry":
+        assert all("/api/2.0/omnigent/v1/factory/mcp" in call.url for call in transport.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "coordinates",
+    [
+        {},
+        {"workspace_id": 123, "project_id": "project", "number": None},
+    ],
+)
+async def test_ticket_link_unavailable(coordinates: dict) -> None:
+    """Older response shapes and tickets without stable numbers return no link."""
+    from omnigent.runner.factory_ticket_links import complete_ticket_url
+
+    async with httpx.AsyncClient(
+        base_url="https://accounts.cloud.databricks.com/api/2.0/omnigent"
+    ) as client:
+        result = complete_ticket_url(client, "session", json.dumps(coordinates), generation=0)
+    assert json.loads(result) == {"ticket_url": None}
+
+
+@pytest.mark.asyncio
+async def test_ticket_browser_cache_is_connection_session_and_workspace_bound() -> None:
+    """Only browser bases are reused, never coordinates, authority, or another session's base."""
+    from omnigent.runner.factory_ticket_links import _BROWSER_BASES, complete_ticket_url
+
+    def complete(client, session="session", workspace=123, number=1, generation=0):
+        return json.loads(
+            complete_ticket_url(
+                client,
+                session,
+                json.dumps({"workspace_id": workspace, "project_id": "project", "number": number}),
+                generation=generation,
+            )
+        )["ticket_url"]
+
+    client = httpx.AsyncClient(base_url="https://accounts.cloud.databricks.com/api/2.0/omnigent")
+    other = httpx.AsyncClient(base_url=client.base_url)
+    assert complete(client).endswith("/T-1?o=123")
+    assert complete(client, number=2).endswith("/T-2?o=123")
+    assert len(_BROWSER_BASES[client]) == 1
+    assert complete(client, workspace=456).endswith("?o=456")
+    assert complete(client, session="another").endswith("?o=123")
+    assert complete(client, generation=1).endswith("?o=123")
+    assert len(_BROWSER_BASES[client]) == 4
+    complete(other)
+    assert len(_BROWSER_BASES[other]) == 1
+    client.headers["X-Databricks-Org-Id"] = "456"
+    assert complete(client) is None
+    client.base_url = "http://service.internal/api/2.0/omnigent"
+    assert complete(client, workspace=456) is None
+    await client.aclose()
+    await other.aclose()

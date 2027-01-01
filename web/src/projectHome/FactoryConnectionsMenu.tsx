@@ -55,6 +55,7 @@ interface ConnectionsProps {
   projectName: string;
   initialStage?: { id: string; name: string };
   owner: boolean;
+  creatorControls: boolean;
   slackAvailable?: boolean;
   compact?: boolean;
   panel?: {
@@ -114,6 +115,8 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   };
   const pageAvailable = (candidate: ConnectionPage) =>
     factoryOn && (candidate === "slack" ? props.slackAvailable : !props.owner || sourcesAvailable);
+  const pageReadOnly = (candidate: ConnectionPage) =>
+    candidate === "slack" ? !props.creatorControls : !props.owner;
   const openPage = (nextPage: ConnectionPage) => {
     setOpen(false);
     setPage(nextPage);
@@ -186,7 +189,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
               pending={connections.isPending}
               error={connections.isError}
               retry={() => void connections.refetch()}
-              owner={props.owner}
+              readOnly={CONNECTION_PAGES.filter(pageAvailable).every(pageReadOnly)}
               pageAvailable={pageAvailable}
               onOpenPage={openPage}
             />
@@ -212,13 +215,14 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             <DialogHeader>
               <DialogTitle>{`Connections · ${triggerServiceName(page)}`}</DialogTitle>
             </DialogHeader>
-            {!props.owner && (
+            {pageReadOnly(page) && (
               <p className="text-sm text-muted-foreground">{CONNECTIONS_READ_ONLY}</p>
             )}
             {page === "slack" ? (
               <FactorySlackLinksSettings
                 projectId={props.projectId}
-                canManage={props.owner}
+                owner={props.owner}
+                canManage={props.creatorControls}
                 selectedId={selectedId}
               />
             ) : (
@@ -278,7 +282,7 @@ function ConnectionsList({
   pending,
   error,
   retry,
-  owner,
+  readOnly,
   pageAvailable,
   onOpenPage,
 }: {
@@ -286,7 +290,7 @@ function ConnectionsList({
   pending: boolean;
   error: boolean;
   retry: () => void;
-  owner: boolean;
+  readOnly: boolean;
   pageAvailable: (page: ConnectionPage) => boolean | undefined;
   onOpenPage: (page: ConnectionPage) => void;
 }) {
@@ -320,7 +324,7 @@ function ConnectionsList({
       {connections && !connections.source_scan_complete && (
         <p className="text-xs text-muted-foreground">More source connections may exist.</p>
       )}
-      {!owner && (
+      {readOnly && (
         <p className="border-t pt-2 text-xs text-muted-foreground">{CONNECTIONS_READ_ONLY}</p>
       )}
     </div>
