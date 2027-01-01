@@ -49,6 +49,9 @@ def _client(handler) -> httpx.AsyncClient:
         ({"session_id": SOURCE, "pinned": "yes"}, "pinned must be true or false"),
         ({"session_id": SOURCE, "archived": 1}, "archived must be true or false"),
         ({"session_id": SOURCE, "archived": True, "pinned": True}, "cannot be pinned"),
+        ({"session_id": PARENT, "nested_order": FAMILY_MEMBER}, "must be a list"),
+        ({"session_id": PARENT, "nested_order": [SOURCE] * 101}, "must be a list"),
+        ({"session_id": PARENT, "nested_order": [], "pinned": True}, "on its own"),
     ],
 )
 async def test_update_rejects_invalid_arguments_before_any_request(args, message):
@@ -226,8 +229,9 @@ async def test_list_pages_projects_and_sessions_until_the_last_page():
                 "id": FAMILY_MEMBER,
                 "status": "idle",
                 "labels": {"omni_project": "Legacy folder"},
-                "family": {"id": SOURCE, "representative_id": SOURCE},
+                "family": {"id": SOURCE, "representative_id": SOURCE, "position": 1},
             },
+            {"id": SUB_AGENT, "family": {"id": SOURCE, "representative_id": SOURCE}},
         ]
         return httpx.Response(200, json={"data": rows, "has_more": True, "last_id": FAMILY_MEMBER})
 
@@ -259,6 +263,9 @@ async def test_list_pages_projects_and_sessions_until_the_last_page():
     }
     assert first["sessions"][1]["project"] is None
     assert first["sessions"][1]["moves_with"] == SOURCE
+    assert first["sessions"][1]["nested_position"] == 1
+    assert first["sessions"][2]["moves_with"] == SOURCE
+    assert "nested_position" not in first["sessions"][2]
     assert first["next_cursor"] == FAMILY_MEMBER and first["projects_next_cursor"] == "1" * 32
     assert seen["sessions"][1]["after"] == FAMILY_MEMBER
     assert seen["projects"][1]["after"] == "1" * 32
@@ -273,24 +280,40 @@ ORGANIZE_INFO = {
 }
 
 
+UNCHECKED = "cannot check the calling session's runner binding and ownership"
+NEST_ORDER = {"session_id": PARENT, "nested_order": [SOURCE]}
+
+
 @pytest.mark.parametrize(
-    ("execute", "args"),
+    ("execute", "args", "info", "error"),
     [
-        (execute_session_update, {"session_id": PARENT, "title": "New"}),
-        (execute_project_update, {"project": "Q3", "name": "New"}),
+        (execute_session_update, {"session_id": PARENT, "title": "New"}, CHECKED_INFO, UNCHECKED),
+        (execute_project_update, {"project": "Q3", "name": "New"}, CHECKED_INFO, UNCHECKED),
+        (
+            execute_session_update,
+            NEST_ORDER,
+            {**CHECKED_INFO, "session_family_order": True},
+            UNCHECKED,
+        ),
+        (
+            execute_session_update,
+            NEST_ORDER,
+            ORGANIZE_INFO,
+            "cannot save a nested session order",
+        ),
     ],
-    ids=["session-title", "project-rename"],
+    ids=["session-title", "project-rename", "nest-order", "nest-order-unsupported"],
 )
-async def test_organizing_writes_need_the_organize_source_check(execute, args):
+async def test_organizing_writes_need_the_server_checks(execute, args, info, error):
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(200, json=CHECKED_INFO)
+        return httpx.Response(200, json=info)
 
     async with _client(handler) as client:
         result = json.loads(await execute(args, client, SOURCE))
-    assert "cannot check the calling session's runner binding and ownership" in result["error"]
+    assert error in result["error"]
     assert [(r.method, r.url.path) for r in requests] == [("GET", "/v1/info")]
 
 
@@ -893,3 +916,32 @@ async def test_update_only_archives_another_sub_agent(session_id, args, error):
         )
     assert error in result["error"], result
     assert not [r for r in requests if r.method != "GET"]
+
+
+async def test_nested_order_puts_canonical_ids_with_the_source_header():
+    requests: list[httpx.Request] = []
+    dashed = "-".join(
+        (SUB_AGENT[:8], SUB_AGENT[8:12], SUB_AGENT[12:16], SUB_AGENT[16:20], SUB_AGENT[20:])
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={**ORGANIZE_INFO, "session_family_order": True})
+        return httpx.Response(200, json=json.loads(request.content))
+
+    async with _client(handler) as client:
+        result = json.loads(
+            await execute_session_update(
+                {"session_id": PARENT, "nested_order": [dashed, FAMILY_MEMBER]}, client, SOURCE
+            )
+        )
+    assert result == {
+        "session_id": PARENT,
+        "status": "updated",
+        "nested_order": [SUB_AGENT, FAMILY_MEMBER],
+    }
+    put = requests[-1]
+    assert (put.method, put.url.path) == ("PUT", f"/v1/sessions/{PARENT}/family/order")
+    assert put.headers[ORCHESTRATION_SOURCE_HEADER] == SOURCE
+    assert json.loads(put.content) == {"session_ids": [SUB_AGENT, FAMILY_MEMBER]}

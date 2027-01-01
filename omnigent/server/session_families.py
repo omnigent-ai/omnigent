@@ -25,6 +25,7 @@ from omnigent.stores.conversation_store import (
     family_pinned_label_key,
     family_representative,
     is_agent_created,
+    saved_family_position,
 )
 from omnigent.stores.permission_store import PermissionStore
 
@@ -131,6 +132,46 @@ async def complete_sibling_creation(
         raise
 
 
+def _owned_ids(
+    permissions: PermissionStore | None, user_id: str | None, session_ids: list[str]
+) -> set[str]:
+    if permissions is None:
+        return set(session_ids)
+    return {
+        grant.conversation_id
+        for batch in batched(session_ids, _FAMILY_GRANT_BATCH_SIZE)
+        for grants in permissions.list_for_sessions(list(batch), user_id=user_id).values()
+        for grant in grants
+        if grant.level == LEVEL_OWNER and grant.user_id == user_id
+    }
+
+
+def order_session_family(
+    conversations: ConversationStore,
+    permissions: PermissionStore | None,
+    session_id: str,
+    ordered_ids: list[str],
+    *,
+    user_id: str | None,
+) -> list[str]:
+    """Put the listed sessions nested with ``session_id`` in the caller's order.
+
+    Every listed session must be one the caller owns in that nest. Only the
+    caller's own nested sessions are placed or moved; the route has already
+    checked that the caller owns ``session_id``.
+    """
+    if permissions is not None and user_id is None:
+        raise OmnigentError("Sign in to order nested sessions", code=ErrorCode.FORBIDDEN)
+    owned = _owned_ids(permissions, user_id, conversations.get_session_family_ids(session_id))
+    outside = [member_id for member_id in ordered_ids if member_id not in owned]
+    if outside:
+        raise OmnigentError(
+            "Not nested with this session: " + ", ".join(outside),
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return conversations.set_family_order(session_id, ordered_ids, member_ids=owned)
+
+
 def _role_created(representative: Conversation, members: list[Conversation]) -> bool:
     """Whether a role session in *members* started *representative* in its own project."""
     labels = representative.labels or {}
@@ -159,15 +200,7 @@ def project_families(
         return sessions, {}
 
     def owned_ids(session_ids: list[str]) -> set[str]:
-        if permissions is None:
-            return set(session_ids)
-        return {
-            grant.conversation_id
-            for batch in batched(session_ids, _FAMILY_GRANT_BATCH_SIZE)
-            for grants in permissions.list_for_sessions(list(batch), user_id=user_id).values()
-            for grant in grants
-            if grant.level == LEVEL_OWNER and grant.user_id == user_id
-        }
+        return _owned_ids(permissions, user_id, session_ids)
 
     candidate_owners = owned_ids([item.id for item in candidates])
     family_ids = list(
@@ -203,7 +236,10 @@ def project_families(
             pinned_at=item.labels.get(pin_key),
         )
         for member in owned:
-            families[member.id] = info
+            position = saved_family_position(member.labels)
+            families[member.id] = (
+                info if position is None else info.model_copy(update={"position": position})
+            )
             if expand and (
                 member.archived if archived_only else (include_archived or not member.archived)
             ):

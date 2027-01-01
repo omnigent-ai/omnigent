@@ -60,11 +60,18 @@ export function orderSessionFamilies(
   const families = sessionFamilyGroups(rows);
   const position = new Map(memberOrder.map((row, index) => [row.id, index]));
   const rank = (row: Conversation) => position.get(row.id) ?? position.size;
+  // Members without a saved place list first, in the list's order; the rest follow it.
+  const compare = (a: Conversation, b: Conversation) => {
+    const placeA = savedNestPlace(a);
+    const placeB = savedNestPlace(b);
+    if ((placeA === null) !== (placeB === null)) return placeA === null ? -1 : 1;
+    return (placeA ?? 0) - (placeB ?? 0) || rank(a) - rank(b);
+  };
   for (const members of families.values()) {
     const nested = members.splice(1);
     members.push(
       ...nested.filter(isLocalDraft),
-      ...nested.filter((row) => !isLocalDraft(row)).sort((a, b) => rank(a) - rank(b)),
+      ...nested.filter((row) => !isLocalDraft(row)).sort(compare),
     );
   }
   const emitted = new Set<string>();
@@ -103,6 +110,39 @@ export function heldFolderRows(
   return collapsedFamilies === EVERY_SESSION_FAMILY_COLLAPSED
     ? orderSessionFamilies(members, collapsedFamilies)
     : [open];
+}
+
+/** A nested member's saved place under its parent, or `null` when it has none. */
+export function savedNestPlace(row: Conversation): number | null {
+  const place = row.family?.position;
+  return typeof place === "number" ? place : null;
+}
+
+/**
+ * Each nested member's place after putting `order` in that order, as the server
+ * saves it: listed members fill the places they hold, unplaced ones ahead of every
+ * placed member, so unlisted members keep their order. An empty order clears all.
+ */
+export function mergeNestOrder(
+  places: ReadonlyMap<string, number | null>,
+  order: readonly string[],
+): Map<string, number | null> {
+  const merged = new Map<string, number | null>([...places.keys()].map((id) => [id, null]));
+  if (order.length === 0) return merged;
+  const listed = new Set(order);
+  const placed = [...places]
+    .filter((entry): entry is [string, number] => entry[1] !== null)
+    .sort(([leftId, left], [rightId, right]) =>
+      left !== right ? left - right : leftId < rightId ? -1 : leftId > rightId ? 1 : 0,
+    )
+    .map(([id]) => id);
+  const leading = order.filter((id) => (places.get(id) ?? null) === null).length;
+  let next = 0;
+  const slots: (string | null)[] = [...Array<null>(leading).fill(null), ...placed];
+  slots.forEach((slot, index) => {
+    merged.set(slot === null || listed.has(slot) ? order[next++] : slot, index);
+  });
+  return merged;
 }
 
 export function isIndentedSibling(row: Conversation): boolean {

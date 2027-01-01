@@ -243,6 +243,7 @@ import {
   useProjectSessions,
   useMoveToProject,
   useMoveToNest,
+  useReorderSessionFamily,
   useSessionSearch,
   useCreateProject,
   useDeleteProject,
@@ -647,8 +648,18 @@ const NestMoveContext = createContext<{
   canJoin: boolean;
   saving: boolean;
 } | null>(null);
-// Moves a session into another row's slot in the Custom order (row menu Move up/down).
-const SessionReorderContext = createContext<(fromId: string, toId: string) => void>(() => {});
+/** A family's nested sessions in the order a section lists them. */
+interface FamilyOrder {
+  familyId: string;
+  parentId: string;
+  ids: readonly string[];
+}
+// Moves a session into another row's slot: in the Custom order, or within its nest.
+const SessionReorderContext = createContext<
+  (fromId: string, toId: string, familyOrder?: FamilyOrder) => void
+>(() => {});
+// Each family's nested order in the enclosing section, set when nested sessions reorder.
+const FamilyOrderContext = createContext<ReadonlyMap<string, FamilyOrder>>(new Map());
 
 // Stable callback identity that always runs the latest `fn` — keeps the row
 // handlers from changing on every Sidebar render and defeating the row memo.
@@ -682,7 +693,7 @@ function SidebarRowDataProvider({
   resolvedViewerId: string | null;
   serverInfo: ReturnType<typeof useServerInfo>;
   onActivate: ContextType<typeof RowActivationContext>;
-  onReorder: (fromId: string, toId: string) => void;
+  onReorder: ContextType<typeof SessionReorderContext>;
   nestMoves: ContextType<typeof NestMoveContext>;
   rowsScroller: RefObject<HTMLElement | null> | null;
   children: ReactNode;
@@ -3583,14 +3594,25 @@ function ConversationList({
   const orderingRows = () =>
     dedupeConversationsById([...allConversations, ...loadedRows]).filter((row) => !row.provisional);
   // A move from Created/Updated starts Custom from the order on screen.
-  const reorderSessions = useStableCallback((fromId: string, toId: string) => {
-    const rows = orderingRows();
-    const order =
-      (view.ordering === "custom" && view.custom) ||
-      startCustomOrder(sidebarBaseOrdering(view), rows, activeOverride, frozenKeys);
-    const custom = moveCustomOrder(order, rows, fromId, toId, activeOverride, frozenKeys);
-    if (custom) saveView({ ordering: "custom", custom });
-  });
+  const reorderFamily = useReorderSessionFamily();
+  const reorderSessions = useStableCallback(
+    (fromId: string, toId: string, family?: FamilyOrder) => {
+      if (family) {
+        const from = family.ids.indexOf(fromId);
+        const to = family.ids.indexOf(toId);
+        if (from < 0 || to < 0 || from === to) return;
+        const order = arrayMove([...family.ids], from, to);
+        reorderFamily.mutate({ familyId: family.familyId, parentId: family.parentId, order });
+        return;
+      }
+      const rows = orderingRows();
+      const order =
+        (view.ordering === "custom" && view.custom) ||
+        startCustomOrder(sidebarBaseOrdering(view), rows, activeOverride, frozenKeys);
+      const custom = moveCustomOrder(order, rows, fromId, toId, activeOverride, frozenKeys);
+      if (custom) saveView({ ordering: "custom", custom });
+    },
+  );
   const reorderable = groupingUi && !selectionMode;
   // Other users' automation runs join the default automation folder. My sessions
   // takes them from the shared rows already loaded, so none show when those aren't.
@@ -4249,7 +4271,7 @@ function ConversationList({
       const over = event.over?.data.current;
       if (over?.type === "session-order") {
         if (over.group === event.active.data.current?.reorderGroup)
-          reorderSessions(dragged.id, over.id as string);
+          reorderSessions(dragged.id, over.id as string, event.active.data.current?.familyOrder);
         return;
       }
       if (event.active.data.current?.canManage === false) return;
@@ -4903,6 +4925,13 @@ function ConversationList({
             });
             const detach = collisions.find((hit) => hit.id === "detach-nest");
             if (detach) return [detach];
+            // Over a sibling in its own nest, a nested session takes that sibling's place.
+            const sibling = String(source?.reorderGroup ?? "").startsWith("family:")
+              ? collisions.find(
+                  (hit) => hit.data?.droppableContainer.data.current?.type === "session-order",
+                )
+              : undefined;
+            if (sibling) return [sibling];
             const nest = collisions.find((hit) => {
               const container = hit.data?.droppableContainer;
               if (container?.data.current?.type !== "session-nest" || !args.pointerCoordinates)
@@ -6144,6 +6173,29 @@ function SectionGroup({
   );
 }
 
+const NO_FAMILY_ORDERS: ReadonlyMap<string, FamilyOrder> = new Map();
+
+/** Families listing two or more saved nested sessions, each in the order shown. */
+function nestedFamilyOrders(
+  rows: readonly Conversation[],
+  families: ReadonlyMap<string, Conversation[]>,
+): ReadonlyMap<string, FamilyOrder> {
+  const orders = new Map<string, FamilyOrder & { ids: string[] }>();
+  for (const row of rows) {
+    const head = row.family ? families.get(row.family.id)?.[0] : undefined;
+    if (!head || head.id === row.id || row.provisional || row.nested_draft_source_id) continue;
+    const order = orders.get(row.family!.id) ?? {
+      familyId: row.family!.id,
+      parentId: head.id,
+      ids: [],
+    };
+    order.ids.push(row.id);
+    orders.set(order.familyId, order);
+  }
+  for (const [familyId, order] of orders) if (order.ids.length < 2) orders.delete(familyId);
+  return orders;
+}
+
 function ConversationSection({
   headerDrag,
   title,
@@ -6319,17 +6371,43 @@ function ConversationSection({
   // A provisional row has no server id yet, so it can't be a Move up/down target.
   const reorderNeighbour = (row: Conversation | undefined) =>
     row?.provisional ? undefined : row?.id;
-  const reorderByRow = new Map(
+  const reorderByRow = new Map<
+    Conversation,
+    { reorderGroup: string; reorderIndex: number; previousId?: string; nextId?: string }
+  >(
     reorderRows.map((row, index) => [
       row,
       {
-        reorderGroup,
+        reorderGroup: reorderGroup!,
         reorderIndex: index,
         previousId: reorderNeighbour(reorderRows[index - 1]),
         nextId: reorderNeighbour(reorderRows[index + 1]),
       },
     ]),
   );
+  const serverInfo = useContext(ServerInfoContext);
+  const nestedReorder =
+    !selectionMode && serverInfo !== "loading" && serverInfo.session_family_order === true;
+  const familyOrders = useMemo(
+    () =>
+      nestedReorder
+        ? nestedFamilyOrders(visibleFamilyRows, sessionFamilyGroups(rows))
+        : NO_FAMILY_ORDERS,
+    [nestedReorder, visibleFamilyRows, rows],
+  );
+  const rowsById = familyOrders.size
+    ? new Map(visibleFamilyRows.map((row) => [row.id, row]))
+    : undefined;
+  for (const order of familyOrders.values()) {
+    order.ids.forEach((id, index) => {
+      reorderByRow.set(rowsById!.get(id)!, {
+        reorderGroup: `family:${order.familyId}`,
+        reorderIndex: index,
+        previousId: order.ids[index - 1],
+        nextId: order.ids[index + 1],
+      });
+    });
+  }
   const windowScroller = useContext(WindowedRowsScrollerContext);
   // The Show more slide animates each appended row, so it needs them all mounted.
   const rowsScroller = listRef === undefined ? windowScroller : null;
@@ -6339,7 +6417,7 @@ function ConversationSection({
     row.project_draft_name !== undefined ||
     (row.id === activeFamilyHeadId && !row.provisional && row.nested_draft_source_id === undefined);
 
-  const groupingEmptyState = isFeatureEnabled(useContext(ServerInfoContext), "sidebar_grouping_ui");
+  const groupingEmptyState = isFeatureEnabled(serverInfo, "sidebar_grouping_ui");
   const grids = useGridSessions();
   const gridMembers = new Set(grids?.activeGrid ? gridSessionIds(grids.activeGrid.layout) : []);
   const renderRow = (conv: Conversation, placement?: VirtualRowPlacement) => (
@@ -6373,128 +6451,130 @@ function ConversationSection({
   // absolutely-positioned controls, so both need the same click-through gate.
   const protectsTrailingBadge = (isCollapsed && marker != null) || muted;
   return (
-    <section className="group/section relative">
-      {title && headerEditor}
-      {title && !headerEditor && (
-        // Header + its hover-revealed kebab share a `group/header` scope so the
-        // kebab keys off hovering the header alone — NOT the whole section,
-        // which would also reveal it when hovering a child row.
-        <div
-          className={cn(
-            "group/header relative mobile-app:grid mobile-app:grid-cols-[minmax(0,1fr)_auto] mobile-app:items-center mobile-app:gap-1",
-            headerStatus && "flex items-center gap-1",
-          )}
-        >
-          <SectionHeader
-            title={title}
-            status={headerStatus}
-            icon={icon}
-            marker={marker}
-            muted={muted}
-            active={active}
-            hasAction={headerAction != null}
-            hasPersistentAction={persistentHeaderAction != null}
-            collapsed={isCollapsed}
-            onToggleCollapsed={onToggleCollapsed}
-            onActivate={selectionMode ? undefined : onActivate}
-            onRename={selectionMode ? undefined : onRenameHeader}
-            headerDrag={headerDrag}
-            contextMenu={headerContextMenu}
-            contextMenuDisabled={selectionMode}
-          />
-          {(headerAction || persistentHeaderAction) && (
-            // The pointer-events gate lives on this OUTER positioned box: CSS
-            // hit-testing on a pointer-events-none child falls through to its
-            // nearest interactive ancestor, so gating only the inner wrapper
-            // would leave this box swallowing clicks aimed at the badges
-            // beneath it. The always-visible control re-enables hit-testing
-            // for itself; the inner wrapper carries the opacity reveal only.
-            // The focus reveal is scoped to focus WITHIN this control cluster
-            // (not the whole header): keyboard focus on the header button must
-            // not paint hit-testable controls over the still-visible badges —
-            // the same scoping the badge fades use, keeping fade and reveal
-            // symmetric.
-            <div
-              data-header-controls
-              className={cn(
-                headerStatus
-                  ? "ml-auto flex shrink-0 items-center gap-0.5 pr-1"
-                  : "mobile-app:static mobile-app:translate-y-0 mobile-app:pr-1 mobile-app:pointer-events-auto -translate-y-1/2 absolute top-1/2 right-1 flex items-center gap-0.5",
-                protectsTrailingBadge &&
-                  "md:pointer-events-none md:group-has-[[data-header-controls]:focus-within]/header:pointer-events-auto md:group-hover/header:pointer-events-auto md:group-has-[[data-state=open]]/header:pointer-events-auto md:group-has-[[data-testid=session-filter][aria-expanded=true]]/header:pointer-events-auto md:has-[[aria-expanded=true]]:pointer-events-auto",
-              )}
-            >
-              {headerAction && (
-                // Reveal keys off focus WITHIN the controls cluster (not the
-                // whole header): clicking the toggle to expand/collapse focuses
-                // the toggle inside SectionHeader — not this cluster — so it no
-                // longer pins the actions visible, and keyboard-focusing the
-                // control itself still reveals it.
-                <div
-                  className={cn(
-                    "flex items-center rounded transition-opacity",
-                    "md:opacity-0 md:group-has-[[data-header-controls]:focus-within]/header:opacity-100 md:group-hover/header:opacity-100 md:group-has-[[data-state=open]]/header:opacity-100 md:group-has-[[data-testid=session-filter][aria-expanded=true]]/header:opacity-100 md:has-[[aria-expanded=true]]:opacity-100",
-                  )}
-                >
-                  {headerAction}
+    <FamilyOrderContext.Provider value={familyOrders}>
+      <section className="group/section relative">
+        {title && headerEditor}
+        {title && !headerEditor && (
+          // Header + its hover-revealed kebab share a `group/header` scope so the
+          // kebab keys off hovering the header alone — NOT the whole section,
+          // which would also reveal it when hovering a child row.
+          <div
+            className={cn(
+              "group/header relative mobile-app:grid mobile-app:grid-cols-[minmax(0,1fr)_auto] mobile-app:items-center mobile-app:gap-1",
+              headerStatus && "flex items-center gap-1",
+            )}
+          >
+            <SectionHeader
+              title={title}
+              status={headerStatus}
+              icon={icon}
+              marker={marker}
+              muted={muted}
+              active={active}
+              hasAction={headerAction != null}
+              hasPersistentAction={persistentHeaderAction != null}
+              collapsed={isCollapsed}
+              onToggleCollapsed={onToggleCollapsed}
+              onActivate={selectionMode ? undefined : onActivate}
+              onRename={selectionMode ? undefined : onRenameHeader}
+              headerDrag={headerDrag}
+              contextMenu={headerContextMenu}
+              contextMenuDisabled={selectionMode}
+            />
+            {(headerAction || persistentHeaderAction) && (
+              // The pointer-events gate lives on this OUTER positioned box: CSS
+              // hit-testing on a pointer-events-none child falls through to its
+              // nearest interactive ancestor, so gating only the inner wrapper
+              // would leave this box swallowing clicks aimed at the badges
+              // beneath it. The always-visible control re-enables hit-testing
+              // for itself; the inner wrapper carries the opacity reveal only.
+              // The focus reveal is scoped to focus WITHIN this control cluster
+              // (not the whole header): keyboard focus on the header button must
+              // not paint hit-testable controls over the still-visible badges —
+              // the same scoping the badge fades use, keeping fade and reveal
+              // symmetric.
+              <div
+                data-header-controls
+                className={cn(
+                  headerStatus
+                    ? "ml-auto flex shrink-0 items-center gap-0.5 pr-1"
+                    : "mobile-app:static mobile-app:translate-y-0 mobile-app:pr-1 mobile-app:pointer-events-auto -translate-y-1/2 absolute top-1/2 right-1 flex items-center gap-0.5",
+                  protectsTrailingBadge &&
+                    "md:pointer-events-none md:group-has-[[data-header-controls]:focus-within]/header:pointer-events-auto md:group-hover/header:pointer-events-auto md:group-has-[[data-state=open]]/header:pointer-events-auto md:group-has-[[data-testid=session-filter][aria-expanded=true]]/header:pointer-events-auto md:has-[[aria-expanded=true]]:pointer-events-auto",
+                )}
+              >
+                {headerAction && (
+                  // Reveal keys off focus WITHIN the controls cluster (not the
+                  // whole header): clicking the toggle to expand/collapse focuses
+                  // the toggle inside SectionHeader — not this cluster — so it no
+                  // longer pins the actions visible, and keyboard-focusing the
+                  // control itself still reveals it.
+                  <div
+                    className={cn(
+                      "flex items-center rounded transition-opacity",
+                      "md:opacity-0 md:group-has-[[data-header-controls]:focus-within]/header:opacity-100 md:group-hover/header:opacity-100 md:group-has-[[data-state=open]]/header:opacity-100 md:group-has-[[data-testid=session-filter][aria-expanded=true]]/header:opacity-100 md:has-[[aria-expanded=true]]:opacity-100",
+                    )}
+                  >
+                    {headerAction}
+                  </div>
+                )}
+                {persistentHeaderAction && (
+                  <div className="pointer-events-auto flex items-center">
+                    {persistentHeaderAction}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        {afterHeader}
+        {(!isCollapsed || rows.length > 0) && (
+          <div className="pt-1">
+            {rows.length === 0 && emptyMessage ? (
+              // Expanded but empty — a project with no loaded chats (indented, in a
+              // dashed well) or a top-level list whose filter matched nothing.
+              indentRows ? (
+                <div className="pl-6">
+                  <div
+                    className={cn(
+                      SIDEBAR_ROW,
+                      "relative flex w-full flex-col justify-center text-left text-muted-foreground",
+                      groupingEmptyState && "items-center text-center",
+                    )}
+                  >
+                    {groupingEmptyState && (
+                      <span
+                        aria-hidden
+                        className="pointer-events-none absolute inset-0 rounded-[var(--radius-otto-button)] border border-dashed border-border"
+                      />
+                    )}
+                    <p>{emptyMessage}</p>
+                  </div>
                 </div>
-              )}
-              {persistentHeaderAction && (
-                <div className="pointer-events-auto flex items-center">
-                  {persistentHeaderAction}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-      {afterHeader}
-      {(!isCollapsed || rows.length > 0) && (
-        <div className="pt-1">
-          {rows.length === 0 && emptyMessage ? (
-            // Expanded but empty — a project with no loaded chats (indented, in a
-            // dashed well) or a top-level list whose filter matched nothing.
-            indentRows ? (
-              <div className="pl-6">
-                <div
-                  className={cn(
-                    SIDEBAR_ROW,
-                    "relative flex w-full flex-col justify-center text-left text-muted-foreground",
-                    groupingEmptyState && "items-center text-center",
-                  )}
-                >
-                  {groupingEmptyState && (
-                    <span
-                      aria-hidden
-                      className="pointer-events-none absolute inset-0 rounded-[var(--radius-otto-button)] border border-dashed border-border"
-                    />
-                  )}
-                  <p>{emptyMessage}</p>
-                </div>
+              ) : (
+                <p className="px-2 py-1 text-ui text-muted-foreground">{emptyMessage}</p>
+              )
+            ) : rowsScroller ? (
+              // Padding, not the list's own, since windowed rows are absolutely placed.
+              <div className={cn(indentRows && "pl-6")}>
+                <VirtualSessionRows
+                  items={visibleFamilyRows}
+                  scrollElementRef={rowsScroller}
+                  revealId={visibleFamilyRows.find(isRowActive)?.id ?? null}
+                  renderRow={renderRow}
+                />
               </div>
             ) : (
-              <p className="px-2 py-1 text-ui text-muted-foreground">{emptyMessage}</p>
-            )
-          ) : rowsScroller ? (
-            // Padding, not the list's own, since windowed rows are absolutely placed.
-            <div className={cn(indentRows && "pl-6")}>
-              <VirtualSessionRows
-                items={visibleFamilyRows}
-                scrollElementRef={rowsScroller}
-                revealId={visibleFamilyRows.find(isRowActive)?.id ?? null}
-                renderRow={renderRow}
-              />
-            </div>
-          ) : (
-            // Indent project chats a step under the project-folder name above.
-            <ul ref={listRef} className={cn("flex flex-col gap-px", indentRows && "pl-6")}>
-              {visibleFamilyRows.map((conv) => renderRow(conv))}
-            </ul>
-          )}
-          {!isCollapsed && footer}
-        </div>
-      )}
-    </section>
+              // Indent project chats a step under the project-folder name above.
+              <ul ref={listRef} className={cn("flex flex-col gap-px", indentRows && "pl-6")}>
+                {visibleFamilyRows.map((conv) => renderRow(conv))}
+              </ul>
+            )}
+            {!isCollapsed && footer}
+          </div>
+        )}
+      </section>
+    </FamilyOrderContext.Provider>
   );
 }
 
@@ -6630,8 +6710,8 @@ export function ConversationMenuItems({
   // (uncontrolled) context menu, which Radix closes on select automatically.
   setMenuOpen: (open: boolean) => void;
   runArchive: () => void;
-  /** The neighbours Move up/down swap with in the Custom order. */
-  reorder?: { previousId?: string; nextId?: string };
+  /** The neighbours Move up/down swap with in the Custom order, or within the nest. */
+  reorder?: { previousId?: string; nextId?: string; familyOrder?: FamilyOrder };
 }) {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const roleActionsHidden = useFactoryRoleSessionActionsHidden(conversation);
@@ -6989,7 +7069,8 @@ export function ConversationMenuItems({
               data-testid={`move-session-${direction}`}
               disabled={targetId === undefined}
               onSelect={() => {
-                if (targetId !== undefined) moveSession(conversation.id, targetId);
+                if (targetId !== undefined)
+                  moveSession(conversation.id, targetId, reorder.familyOrder);
                 setMenuOpen(false);
               }}
             >
@@ -8081,6 +8162,10 @@ function ConversationRowImpl({
 
   // Owners' live rows reorder; any row in the same list is a target.
   const canReorder = reorderGroup !== undefined && isOwner && !isArchived;
+  const familyOrders = useContext(FamilyOrderContext);
+  const familyOrder = reorderGroup?.startsWith("family:")
+    ? familyOrders.get(reorderGroup.slice("family:".length))
+    : undefined;
   const nestMoves = useContext(NestMoveContext);
   const canMoveNest =
     !!nestMoves &&
@@ -8118,9 +8203,13 @@ function ConversationRowImpl({
       familyId: conversation.family?.id,
       reorderGroup: canReorder ? reorderGroup : undefined,
       reorderIndex,
+      familyOrder,
     },
     disabled:
-      ((familyIndented || isIndentedSibling(conversation)) && !gridsEnabled && !canMoveNest) ||
+      ((familyIndented || isIndentedSibling(conversation)) &&
+        !gridsEnabled &&
+        !canMoveNest &&
+        !canReorder) ||
       nestMoves?.saving ||
       (!isOwner && !gridsEnabled) ||
       selectionMode ||
@@ -8245,7 +8334,7 @@ function ConversationRowImpl({
     setDeleteOpen,
     setLeaveOpen,
     runArchive,
-    reorder: canReorder && !isProvisionalRow ? { previousId, nextId } : undefined,
+    reorder: canReorder && !isProvisionalRow ? { previousId, nextId, familyOrder } : undefined,
   };
 
   const familyDetail =

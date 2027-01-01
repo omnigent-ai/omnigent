@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.session_families import project_families
+from omnigent.server.session_families import order_session_family, project_families
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -84,8 +84,9 @@ def test_a_worker_left_heading_an_archived_role_family_is_marked_role_created(
     assert families[worker.id].role_created is role_created
 
 
-def test_nesting_a_session_reads_only_fixed_label_keys(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("action", ["nest", "order"])
+def test_family_writes_read_only_fixed_label_keys(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, action: str
 ) -> None:
     from omnigent.stores.conversation_store import sqlalchemy_store
 
@@ -93,16 +94,36 @@ def test_nesting_a_session_reads_only_fixed_label_keys(
     notes = {f"note.{index}": "x" for index in range(30)}
     source = store.create_conversation(project_id=_PROJECT_ID, labels=notes)
     joining = store.create_conversation(project_id=_PROJECT_ID, labels=notes)
+    if action == "order":
+        store.add_new_sibling(source.id, joining.id, user_id=None)
     reads: list[tuple[str, ...] | None] = []
-    original = sqlalchemy_store._fetch_labels
+    for name in ("_fetch_labels", "_fetch_labels_bulk"):
+        original = getattr(sqlalchemy_store, name)
 
-    def recording(*args: Any, **kwargs: Any) -> Any:
-        reads.append(kwargs.get("keys"))
-        return original(*args, **kwargs)
+        def recording(*args: Any, _original: Any = original, **kwargs: Any) -> Any:
+            reads.append(kwargs.get("keys"))
+            return _original(*args, **kwargs)
 
-    monkeypatch.setattr(sqlalchemy_store, "_fetch_labels", recording)
+        monkeypatch.setattr(sqlalchemy_store, name, recording)
 
-    store.set_session_nest(joining.id, source.id, user_id=None)
+    if action == "nest":
+        store.set_session_nest(joining.id, source.id, user_id=None)
+    else:
+        order_session_family(store, None, source.id, [joining.id], user_id=None)
 
     assert reads and None not in reads
     assert store.get_conversation(joining.id).family_id == source.id
+
+
+def test_each_member_carries_its_saved_place_in_the_nest(db_uri: str) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    head, first, second, unordered = (store.create_conversation() for _ in range(4))
+    for member in (first, second, unordered):
+        store.add_new_sibling(head.id, member.id, user_id=None)
+    store.set_family_order(head.id, [second.id, first.id])
+    rows = [store.get_conversation(item.id) for item in (head, first, second, unordered)]
+
+    _, families = project_families(store, None, rows, None)
+
+    assert [families[row.id].position for row in rows] == [None, 1, 0, None]
+    assert {families[row.id].representative_id for row in rows} == {head.id}

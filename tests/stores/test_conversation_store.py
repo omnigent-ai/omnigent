@@ -14652,6 +14652,8 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     from omnigent.errors import OmnigentError
     from omnigent.stores.conversation_store import (
         FAMILY_PIN_LABEL_PREFIX,
+        FAMILY_POSITION_LABEL_KEY,
+        SESSION_FAMILY_LABEL_PREFIXES,
         family_pinned_label_key,
         pinned_label_key,
     )
@@ -14740,6 +14742,12 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     assert fork.family_id is None
     assert [member.id for member in store.get_session_family(fork.id)] == [fork.id]
     assert not any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in fork.labels)
+    # Nor does a fork of a placed member take its place in the nest.
+    store.set_family_order(source.id, [first.id])
+    assert FAMILY_POSITION_LABEL_KEY in store.get_conversation(first.id).labels
+    member_fork = store.fork_conversation(first.id)
+    assert not any(key.startswith(SESSION_FAMILY_LABEL_PREFIXES) for key in member_fork.labels)
+    store.set_family_order(source.id, [])
     for parent in (source, fork):
         with pytest.raises(OmnigentError, match="no longer available"):
             store.add_new_sibling(parent.id, first.id, user_id=user_id)
@@ -15228,10 +15236,62 @@ def test_failed_family_membership_preserves_source_pin(
     assert not store.list_conversations(pinned=True, pinned_owner="alice").data
 
 
+@pytest.mark.parametrize(
+    ("positions", "order", "expected"),
+    [
+        ({"a": 0, "b": 1, "c": 2}, ["c", "a", "b"], {"c": 0, "a": 1, "b": 2}),
+        ({"a": 0, "b": 1, "c": 2}, ["b", "a"], {"b": 0, "a": 1, "c": 2}),
+        ({"d": None, "a": 0, "b": 1, "c": 2}, ["b", "d", "a"], {"b": 0, "d": 1, "a": 2, "c": 3}),
+        ({"h": None, "a": 0, "b": 1}, ["b", "a"], {"h": None, "b": 0, "a": 1}),
+        ({"a": 0, "b": 1}, [], {"a": None, "b": None}),
+    ],
+    ids=["all", "unlisted-keeps-place", "unplaced-listed-lead", "unplaced-unlisted-stay", "clear"],
+)
+def test_merge_family_order_moves_only_the_listed_members(positions, order, expected) -> None:
+    from omnigent.stores.conversation_store import merge_family_order
+
+    assert merge_family_order(positions, order) == expected
+
+
+@pytest.mark.parametrize("store_name", ["conversation_store", "split_db_conversation_store"])
+def test_ordering_a_nest_keeps_unlisted_and_out_of_scope_places(request, store_name) -> None:
+    from omnigent.errors import OmnigentError
+    from omnigent.stores.conversation_store import FAMILY_POSITION_LABEL_KEY
+
+    store = request.getfixturevalue(store_name)
+    head = store.create_conversation()
+    first, second, third = (store.create_conversation() for _ in range(3))
+    for member in (first, second, third):
+        store.add_new_sibling(head.id, member.id, user_id="owner")
+
+    def places() -> list[str | None]:
+        return [
+            store.get_conversation(member.id).labels.get(FAMILY_POSITION_LABEL_KEY)
+            for member in (first, second, third)
+        ]
+
+    store.set_family_order(head.id, [first.id, second.id, third.id])
+    # A sidebar that shows only the first two moves them without dropping the third.
+    store.set_family_order(head.id, [second.id, first.id])
+    assert places() == ["1", "0", "2"]
+    # Only member_ids are renumbered: another user's member keeps its saved value,
+    # since each viewer's nest shows only the members they own.
+    store.set_family_order(head.id, [third.id, second.id], member_ids={second.id, third.id})
+    assert places() == ["1", "1", "0"]
+    with pytest.raises(OmnigentError, match="Not nested with this session"):
+        store.set_family_order(head.id, [first.id], member_ids={second.id})
+    store.set_family_order(head.id, [])
+    assert places() == [None, None, None]
+
+
 @pytest.mark.parametrize("store_name", ["conversation_store", "split_db_conversation_store"])
 def test_move_one_session_between_nests(request, store_name, monkeypatch):
     from omnigent.errors import OmnigentError
-    from omnigent.stores.conversation_store import family_pinned_label_key, pinned_label_key
+    from omnigent.stores.conversation_store import (
+        FAMILY_POSITION_LABEL_KEY,
+        family_pinned_label_key,
+        pinned_label_key,
+    )
 
     store = request.getfixturevalue(store_name)
     projects = SqlAlchemyProjectStore(store.storage_location)
@@ -15262,10 +15322,19 @@ def test_move_one_session_between_nests(request, store_name, monkeypatch):
     store.set_conversation_project(head.id, "d" * 32)
     assert store.get_conversation(moved.id).project_id == "d" * 32
     assert store.get_conversation(moved.id).labels[family_pinned_label_key("owner")] == "234"
+    assert store.set_family_order(head.id, [moved.id, peer.id]) == [moved.id, peer.id]
+    assert store.get_conversation(moved.id).labels[FAMILY_POSITION_LABEL_KEY] == "0"
     other = store.create_conversation()
     store.set_session_nest(moved.id, other.id, user_id="owner")
     assert {row.id for row in store.get_session_family(head.id)} == {head.id, peer.id}
     assert family_pinned_label_key("owner") not in store.get_conversation(moved.id).labels
+    # A session joins its new nest unordered; the old nest keeps the others' places.
+    assert FAMILY_POSITION_LABEL_KEY not in store.get_conversation(moved.id).labels
+    assert store.get_conversation(peer.id).labels[FAMILY_POSITION_LABEL_KEY] == "1"
+    with pytest.raises(OmnigentError, match="Not nested with this session"):
+        store.set_family_order(head.id, [moved.id])
+    with pytest.raises(OmnigentError, match="only once"):
+        store.set_family_order(head.id, [peer.id, peer.id])
     store.set_session_nest(other.id, None, user_id="owner")
     assert store.get_conversation(other.id).family_id is None
     store.set_labels(other.id, {pinned_label_key("owner"): "345"})
@@ -15332,12 +15401,12 @@ def test_family_project_move_preserves_ordinary_labels(tmp_path, split_database)
         assert store.get_conversation(sibling.id).labels["note"] == "Sibling note"
 
 
-def test_generic_label_writes_cannot_change_family_pins(conversation_store) -> None:
+@pytest.mark.parametrize("key", ["omnigent.family_pinned.alice", "omnigent.family_position"])
+def test_generic_label_writes_cannot_change_family_labels(conversation_store, key) -> None:
     from omnigent.errors import OmnigentError
 
     store = conversation_store
     source = store.create_conversation()
-    key = "omnigent.family_pinned.alice"
     for operation in (
         lambda: store.create_conversation(labels={key: source.id}),
         lambda: store.set_labels(source.id, {key: source.id}),

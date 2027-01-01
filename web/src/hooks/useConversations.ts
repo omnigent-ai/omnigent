@@ -96,6 +96,7 @@ import {
   renameProject as apiRenameProject,
   updateProjectConfig as apiUpdateProjectConfig,
 } from "@/lib/projectsApi";
+import { mergeNestOrder, savedNestPlace } from "@/lib/sessionFamilies";
 import { releaseConversation, useChatStore } from "@/store/chatStore";
 import type { Session, SessionFamily } from "@/lib/types";
 import type { SessionPullRequestSummary } from "@/hooks/useSessionPullRequests";
@@ -3074,6 +3075,154 @@ export function useMoveToNest() {
         ].map((queryKey) => queryClient.invalidateQueries({ queryKey })),
       );
       if (previous) unmarkSessionMoving(id, previous.move);
+    },
+  });
+}
+
+/** Whether `row` is a nested member of family `familyId`, not its parent. */
+function isNestedIn(row: Conversation, familyId: string): boolean {
+  return row.family?.id === familyId && row.family.representative_id !== row.id;
+}
+
+function withFamilyOrder(
+  row: Conversation,
+  familyId: string,
+  places: ReadonlyMap<string, number | null>,
+): Conversation {
+  if (!isNestedIn(row, familyId) || !row.family || !places.has(row.id)) return row;
+  const position = places.get(row.id) ?? null;
+  return (row.family.position ?? null) === position
+    ? row
+    : { ...row, family: { ...row.family, position } };
+}
+
+/** The reorders of one nest not yet settled, sent one at a time. */
+interface PendingNestOrder {
+  latest: symbol;
+  count: number;
+  /** The places the server holds once the settled reorders are saved; null until read. */
+  baseline: Map<string, number | null> | null;
+  /** The last reorder sent or waiting to be sent. */
+  sending: Promise<unknown>;
+}
+
+/**
+ * Save the order of a family's nested sessions and show it at once. Reorders
+ * of one nest are sent in turn, so the newest one is saved last. A failure
+ * puts back the nest's saved places unless a newer reorder of it followed.
+ */
+export function useReorderSessionFamily() {
+  const queryClient = useQueryClient();
+  const pending = useRef(new Map<string, PendingNestOrder>());
+
+  const showFamilyOrder = (familyId: string, places: ReadonlyMap<string, number | null>) => {
+    for (const queryKey of [["conversations"], ["project-sessions"]]) {
+      for (const [key, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
+        queryKey,
+      })) {
+        if (!data) continue;
+        queryClient.setQueryData<ConversationsInfiniteData>(key, {
+          ...data,
+          pages: data.pages.map((page) => ({
+            ...page,
+            data: page.data.map((row) => withFamilyOrder(row, familyId, places)),
+          })),
+        });
+      }
+    }
+    const pins = queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY);
+    if (pins)
+      queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, {
+        ...pins,
+        conversations: pins.conversations.map((row) => withFamilyOrder(row, familyId, places)),
+      });
+  };
+
+  return useMutation({
+    mutationFn: async ({
+      familyId,
+      parentId,
+      order,
+    }: {
+      familyId: string;
+      parentId: string;
+      order: string[];
+    }) => {
+      const nest = pending.current.get(familyId);
+      const save = async () => {
+        await nest?.sending.catch(() => undefined);
+        const response = await authenticatedFetch(
+          `/v1/sessions/${encodeURIComponent(parentId)}/family/order`,
+          {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ session_ids: order }),
+            retryRateLimited: true,
+            replaces: `session-family:${familyId}:order`,
+          },
+        );
+        if (!response.ok) throw await apiErrorFromResponse(response);
+        return (await response.json()) as { session_ids: string[] };
+      };
+      const saving = save();
+      if (nest) nest.sending = saving;
+      return saving;
+    },
+    onMutate: async ({ familyId, order }) => {
+      // Count the reorder as pending before waiting, so an older one settling meanwhile
+      // doesn't refetch over it.
+      const reorder = Symbol(familyId);
+      const nest = pending.current.get(familyId) ?? {
+        latest: reorder,
+        count: 0,
+        baseline: null,
+        sending: Promise.resolve(),
+      };
+      nest.latest = reorder;
+      nest.count += 1;
+      pending.current.set(familyId, nest);
+      await Promise.all(
+        [["conversations"], ["project-sessions"], PINNED_CONVERSATIONS_KEY].map((queryKey) =>
+          queryClient.cancelQueries({ queryKey }),
+        ),
+      );
+      const known = new Map<string, number | null>();
+      const rows = [
+        ...["conversations", "project-sessions"].flatMap((key) =>
+          queryClient
+            .getQueriesData<ConversationsInfiniteData>({ queryKey: [key] })
+            .flatMap(([, data]) => data?.pages.flatMap((page) => page.data) ?? []),
+        ),
+        ...(queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY)
+          ?.conversations ?? []),
+      ];
+      for (const row of rows) if (isNestedIn(row, familyId)) known.set(row.id, savedNestPlace(row));
+      nest.baseline ??= known;
+      showFamilyOrder(familyId, mergeNestOrder(known, order));
+      return { reorder };
+    },
+    onSuccess: (_data, { familyId, order }, saved) => {
+      const nest = pending.current.get(familyId);
+      if (!nest?.baseline) return;
+      // The server merged this order into the places it held, not the shown ones.
+      nest.baseline = mergeNestOrder(nest.baseline, order);
+      if (saved && nest.latest === saved.reorder) showFamilyOrder(familyId, nest.baseline);
+    },
+    onError: (error, { familyId }, previous) => {
+      // Another sidebar's newer reorder of this nest replaced this one and owns the shown order.
+      if (isSupersededWrite(error)) return;
+      showToast(error.message);
+      const nest = pending.current.get(familyId);
+      if (previous && nest?.baseline && nest.latest === previous.reorder)
+        showFamilyOrder(familyId, nest.baseline);
+    },
+    onSettled: (_data, _error, { familyId }) => {
+      const nest = pending.current.get(familyId);
+      if (nest) nest.count -= 1;
+      // A refetch while a newer reorder is unsaved would show the older order.
+      if (nest && nest.count > 0) return;
+      pending.current.delete(familyId);
+      invalidateFamilyLists(queryClient);
     },
   });
 }

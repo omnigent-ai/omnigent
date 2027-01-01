@@ -7,7 +7,9 @@ import {
   heldFolderRows,
   isIndentedSibling,
   isSessionPinned,
+  mergeNestOrder,
   orderSessionFamilies,
+  savedNestPlace,
 } from "./sessionFamilies";
 
 const member = (id: string, created_at: number, representative_id = "a") =>
@@ -77,6 +79,29 @@ describe("session families", () => {
     expect(isSessionPinned(b, new Set(["a"]))).toBe(true);
   });
 
+  it("lists unplaced nested sessions first, then the saved order under the parent", () => {
+    const placed = (id: string, created_at: number, position: number | null) => {
+      const row = member(id, created_at);
+      return { ...row, family: { ...row.family!, position } } as Conversation;
+    };
+    const [a, b, c, d] = [
+      member("a", 1),
+      placed("b", 2, 1),
+      placed("c", 3, 0),
+      placed("d", 4, null),
+    ];
+    const draft = { ...member("draft", 5), nested_draft_source_id: "a" } as Conversation;
+    expect(orderSessionFamilies([d, c, b, a, draft]).map((row) => row.id)).toEqual([
+      "a",
+      "draft",
+      "d",
+      "c",
+      "b",
+    ]);
+    expect(savedNestPlace(b)).toBe(1);
+    expect(savedNestPlace(d)).toBeNull();
+  });
+
   it("holds the open session's family under a collapsed folder", () => {
     const [a, b, c] = [member("a", 1), member("b", 2), member("c", 3)];
     const standalone = { id: "x", created_at: 4 } as Conversation;
@@ -114,5 +139,24 @@ describe("session families", () => {
       "temp:creating",
       "temp:draft",
     ]);
+  });
+});
+
+// The same cases as the server's merge_family_order, so both save one order.
+describe("mergeNestOrder", () => {
+  it.each([
+    ["all", { a: 0, b: 1, c: 2 }, ["c", "a", "b"], { c: 0, a: 1, b: 2 }],
+    ["unlisted keeps place", { a: 0, b: 1, c: 2 }, ["b", "a"], { b: 0, a: 1, c: 2 }],
+    [
+      "unplaced listed lead",
+      { d: null, a: 0, b: 1, c: 2 },
+      ["b", "d", "a"],
+      { b: 0, d: 1, a: 2, c: 3 },
+    ],
+    ["unplaced unlisted stay", { h: null, a: 0, b: 1 }, ["b", "a"], { h: null, b: 0, a: 1 }],
+    ["clear", { a: 0, b: 1 }, [], { a: null, b: null }],
+  ] as const)("%s", (_name, places, order, expected) => {
+    const merged = mergeNestOrder(new Map(Object.entries(places)), order);
+    expect(Object.fromEntries(merged)).toEqual(expected);
   });
 });

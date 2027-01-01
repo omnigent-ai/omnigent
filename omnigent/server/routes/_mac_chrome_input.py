@@ -341,10 +341,11 @@ _SESSION_WRITE_METHODS: Final[frozenset[str]] = frozenset({"POST", "PUT", "PATCH
 _SESSION_PATH: Final[re.Pattern[str]] = re.compile(
     r"^/v1/sessions/(?P<session_id>[^/]+)(?P<rest>/.*)?$"
 )
-# Writes that reach neither the agent nor its history: marking a session read, the
-# owner-only desktop binding, and claiming a browser action (its result is a write).
+# Writes that reach neither the agent nor its history: marking a session read, ordering
+# its nest, the owner-only desktop binding, and claiming a browser action (its result
+# is a write).
 _NOT_INPUT_ROUTES: Final[frozenset[str]] = frozenset(
-    {"/read-state", "/resources/chrome_browser/desktop"}
+    {"/read-state", "/family/order", "/resources/chrome_browser/desktop"}
 )
 _NOT_INPUT_ROUTE_PREFIXES: Final[tuple[str, ...]] = ("/browser/action_claim/",)
 

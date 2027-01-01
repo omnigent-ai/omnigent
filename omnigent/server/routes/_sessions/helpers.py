@@ -12847,7 +12847,6 @@ def _reject_server_reserved_label_seed(
     from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
     from omnigent.stores.conversation_store import (
         CREATED_BY_SESSION_LABEL_KEY,
-        FAMILY_PIN_LABEL_PREFIX,
         LOOP_TIMER_LABEL_PREFIX,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -12859,13 +12858,14 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_RUN_LABEL_KEY,
         SCHEDULED_TASK_SOURCE_LABEL_KEY,
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
+        SESSION_FAMILY_LABEL_PREFIXES,
         SIDE_CHAT_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
         TIMER_WAKE_FAILURE_LABEL_PREFIX,
     )
 
-    if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
-        raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
+    if any(key.startswith(SESSION_FAMILY_LABEL_PREFIXES) for key in labels):
+        raise OmnigentError("Session family labels are server-owned", code=ErrorCode.INVALID_INPUT)
     from omnigent.stores.conversation_store import (
         AUTO_COMPACT_WINDOW_LABEL_KEY,
         FACTORY_STARTED_BY_LABEL_KEY,

@@ -517,6 +517,8 @@ class ServerInfoResponse(BaseModel):
     # Owner-private families and reuse of the source session's sandbox.
     sibling_sessions: bool = False
     session_nest_moves: bool = False
+    # PUT /v1/sessions/{id}/family/order saves the order of a nest's members.
+    session_family_order: bool = False
     # Uploaded-agent sessions accept repository lists and worktree options.
     session_bundle_workspaces: bool = True
     # A managed create or fork accepts ``host_id`` naming its new sandbox host;
@@ -5834,6 +5836,7 @@ def create_app(
                 "scripted_sessions": app.state.feature_flags.enabled(Feature.SCRIPTED_SESSIONS),
                 "sibling_sessions": frontend_features[Feature.SIBLING_SESSIONS.value],
                 "session_nest_moves": True,
+                "session_family_order": True,
                 "request_managed_sandbox_host_id": True,
                 "session_fork_workspaces": True,
                 "session_bundle_model_override": True,

@@ -9649,6 +9649,11 @@
             "title": "Session Event Types",
             "type": "array"
           },
+          "session_family_order": {
+            "default": false,
+            "title": "Session Family Order",
+            "type": "boolean"
+          },
           "session_fork_continuation": {
             "default": false,
             "title": "Session Fork Continuation",
@@ -11539,6 +11544,18 @@
             ],
             "title": "Pinned At"
           },
+          "position": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Position"
+          },
           "representative_id": {
             "anyOf": [
               {
@@ -11572,6 +11589,44 @@
           "representative_id"
         ],
         "title": "SessionFamily",
+        "type": "object"
+      },
+      "SessionFamilyOrderRequest": {
+        "description": "Request body for `PUT /v1/sessions/{session_id}/family/order`.",
+        "properties": {
+          "session_ids": {
+            "description": "Nested sessions in the order to show them, e.g. `[\"conv_b\", \"conv_a\"]`. They take the places they hold, in this order; members left out keep theirs. An empty list clears the order.",
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "title": "Session Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "session_ids"
+        ],
+        "title": "SessionFamilyOrderRequest",
+        "type": "object"
+      },
+      "SessionFamilyOrderResponse": {
+        "description": "The nested sessions that now have a saved order, first to last.",
+        "properties": {
+          "session_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Session Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "session_ids"
+        ],
+        "title": "SessionFamilyOrderResponse",
         "type": "object"
       },
       "SessionForkRequest": {
@@ -27006,6 +27061,60 @@
           }
         },
         "summary": "Get Session Context Breakdown",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/family/order": {
+      "put": {
+        "description": "Save the order of the sessions nested with `session_id`.\n\nThe owner's sidebar and agents use this to arrange a nest. Each listed\nsession must be an owned member of the same nest, listed once. Listed\nsessions take the places they hold, in this order; others keep theirs.\n\n**Parameters**\n\n- `body` \u2014 The validated `SessionFamilyOrderRequest`.\n\n**Returns:** The ordered session ids, first to last.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 without access, 403 unless the caller owns the session, 400 when a listed id is not an owned member of the nest.",
+        "operationId": "put_session_family_order_v1_sessions__session_id__family_order_put",
+        "parameters": [
+          {
+            "description": "Any member of the nest, usually its parent.",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionFamilyOrderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionFamilyOrderResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Session Family Order",
         "tags": [
           "sessions"
         ]

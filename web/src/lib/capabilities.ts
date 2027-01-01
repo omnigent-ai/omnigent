@@ -139,6 +139,8 @@ export interface ServerInfo {
   admin_view?: boolean;
   sibling_sessions?: boolean;
   session_nest_moves?: boolean;
+  /** `PUT /v1/sessions/{id}/family/order` saves the order of a nest's members. */
+  session_family_order?: boolean;
   session_bundle_workspaces?: boolean;
   sibling_session_destinations?: SiblingSessionDestinations;
   accounts_enabled: boolean;
@@ -957,6 +959,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         factory_available: data.factory_available === true,
         sibling_sessions: data.sibling_sessions === true,
         session_nest_moves: data.session_nest_moves === true,
+        session_family_order: data.session_family_order === true,
         sibling_session_destinations: parseSiblingSessionDestinations(
           data.sibling_session_destinations,
         ),

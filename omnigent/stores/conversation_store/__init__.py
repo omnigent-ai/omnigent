@@ -471,7 +471,45 @@ PROJECT_IDENTITY_LABEL_KEYS = frozenset(
 # Server-owned: the token count a Factory role session auto-compacts at, e.g. "250000".
 AUTO_COMPACT_WINDOW_LABEL_KEY = "omnigent.auto_compact_window"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
+# Server-owned: a nested member's saved place under its parent, e.g. "0".
+FAMILY_POSITION_LABEL_KEY = "omnigent.family_position"
+# Labels only the session-family store paths write.
+SESSION_FAMILY_LABEL_PREFIXES = (FAMILY_PIN_LABEL_PREFIX, FAMILY_POSITION_LABEL_KEY)
 MAX_SESSION_FAMILY_MEMBERS = 100
+
+
+def saved_family_position(labels: Mapping[str, str] | None) -> int | None:
+    """A nested member's saved place under its parent, or ``None`` when it has none."""
+    value = (labels or {}).get(FAMILY_POSITION_LABEL_KEY)
+    return int(value) if value is not None and value.isdecimal() else None
+
+
+def merge_family_order(
+    positions: Mapping[str, int | None], ordered_ids: Sequence[str]
+) -> dict[str, int | None]:
+    """Return each member's place after putting ``ordered_ids`` in that order.
+
+    Listed members fill the places they hold, unplaced ones ahead of every
+    placed member, so unlisted members keep their order and unplaced ones stay
+    unplaced. An empty list clears every place. Every listed id is a key of
+    ``positions``.
+    """
+    if not ordered_ids:
+        return dict.fromkeys(positions)
+    listed = set(ordered_ids)
+    placed = sorted(
+        (member for member, place in positions.items() if place is not None),
+        key=lambda member: (positions[member], member),
+    )
+    leading = sum(1 for member in ordered_ids if positions[member] is None)
+    remaining = iter(ordered_ids)
+    sequence = [
+        next(remaining) if slot is None or slot in listed else slot
+        for slot in [None] * leading + placed
+    ]
+    merged: dict[str, int | None] = dict.fromkeys(positions)
+    merged.update((member, index) for index, member in enumerate(sequence))
+    return merged
 
 
 def family_pinned_label_key(user_id: str | None) -> str:
@@ -2530,8 +2568,27 @@ class ConversationStore(ABC):
         """Batch-load bounded families in stable creation order, including archived members."""
         raise NotImplementedError
 
+    def get_session_family_ids(self, session_id: str) -> list[str]:
+        """Return the ids of a session's family members, reading none of their labels."""
+        return [member.id for member in self.get_session_family(session_id)]
+
     def set_family_pin(self, session_id: str, value: str, *, user_id: str | None) -> None:
         """Pin a representative's family without changing individual session pins."""
+        raise NotImplementedError
+
+    def set_family_order(
+        self,
+        session_id: str,
+        ordered_ids: list[str],
+        *,
+        member_ids: Collection[str] | None = None,
+    ) -> list[str]:
+        """Put a family's listed nested members in order, as ``merge_family_order`` does.
+
+        ``session_id`` names any member. Only members in ``member_ids`` (every
+        member when ``None``) are placed or moved; each listed id must be one of
+        them. Returns the stored ids that were ordered.
+        """
         raise NotImplementedError
 
     @abstractmethod

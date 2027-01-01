@@ -349,6 +349,8 @@ from omnigent.server.schemas import (
     SessionCreateRequest,
     SessionEventInput,
     SessionFamily,
+    SessionFamilyOrderRequest,
+    SessionFamilyOrderResponse,
     SessionForkRequest,
     SessionLabelsResponse,
     SessionList,
@@ -4061,6 +4063,57 @@ def register_core_routes(
                 "Access-Control-Expose-Headers": "X-Omnigent-Read-State-Revision",
             },
         )
+
+    # ── PUT /sessions/{session_id}/family/order ──────────────────
+
+    @router.put(
+        "/sessions/{session_id}/family/order",
+        response_model=SessionFamilyOrderResponse,
+    )
+    async def put_session_family_order(
+        request: Request,
+        session_id: str,
+        body: SessionFamilyOrderRequest,
+    ) -> SessionFamilyOrderResponse:
+        """
+        Save the order of the sessions nested with ``session_id``.
+
+        The owner's sidebar and agents use this to arrange a nest. Each listed
+        session must be an owned member of the same nest, listed once. Listed
+        sessions take the places they hold, in this order; others keep theirs.
+
+        :param request: The incoming FastAPI request (for auth).
+        :param session_id: Any member of the nest, usually its parent.
+        :param body: The validated :class:`SessionFamilyOrderRequest`.
+        :returns: The ordered session ids, first to last.
+        :raises OmnigentError: 404 without access, 403 unless the caller owns the
+            session, 400 when a listed id is not an owned member of the nest.
+        """
+        from omnigent.server.session_families import order_session_family
+
+        user_id = _require_user(request, auth_provider)
+        await _require_access(
+            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+        )
+        # An agent orders a nest only from a calling session it owns, on its bound runner.
+        await asyncio.to_thread(
+            require_named_source_private,
+            request,
+            user_id,
+            conversation_store,
+            permission_store,
+        )
+        for member_id in body.session_ids:
+            await require_session_scope(request, member_id)
+        ordered = await asyncio.to_thread(
+            order_session_family,
+            conversation_store,
+            permission_store,
+            session_id,
+            body.session_ids,
+            user_id=user_id,
+        )
+        return SessionFamilyOrderResponse(session_ids=ordered)
 
     # ── GET /sessions/{session_id} ───────────────────────────────
 
