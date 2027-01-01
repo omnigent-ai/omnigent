@@ -8,7 +8,7 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, cast
 
 from omnigent.util.json_types import JsonObject
 
@@ -26,14 +26,26 @@ class SubmitBoundary:
     byte_offset: int
     prefix_sha256: str
     file_id: tuple[int, int] | None
+    # A sandboxed session's transcript root; reads of ``path`` stay under it.
+    transcript_root: Path | None = None
 
 
-def capture_submit_boundary(path: Path, native_session_id: str) -> SubmitBoundary | None:
+def _open(path: Path, transcript_root: Path | None) -> BinaryIO:
+    if transcript_root is None:
+        return path.open("rb")
+    from omnigent.harnesses.claude_native.bridge import open_transcript
+
+    return open_transcript(path, transcript_root)
+
+
+def capture_submit_boundary(
+    path: Path, native_session_id: str, transcript_root: Path | None = None
+) -> SubmitBoundary | None:
     """Capture a complete append boundary; unreadable or partial files stay unknown."""
     try:
         path = path.resolve()
         try:
-            with path.open("rb") as handle:
+            with _open(path, transcript_root) as handle:
                 identity = os.fstat(handle.fileno())
                 file_id = (identity.st_dev, identity.st_ino)
                 handle.seek(0, 2)
@@ -50,6 +62,7 @@ def capture_submit_boundary(path: Path, native_session_id: str) -> SubmitBoundar
             byte_offset=offset,
             prefix_sha256=hashlib.sha256(prefix).hexdigest(),
             file_id=file_id,
+            transcript_root=transcript_root,
         )
     except (OSError, ValueError, RuntimeError):
         return None
@@ -58,7 +71,7 @@ def capture_submit_boundary(path: Path, native_session_id: str) -> SubmitBoundar
 def read_fresh_submit_records(boundary: SubmitBoundary) -> list[JsonObject]:
     """Return complete appended records while the captured file still matches."""
     try:
-        with boundary.path.open("rb") as handle:
+        with _open(boundary.path, boundary.transcript_root) as handle:
             identity = os.fstat(handle.fileno())
             if boundary.file_id is not None and boundary.file_id != (
                 identity.st_dev,

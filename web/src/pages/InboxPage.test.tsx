@@ -2790,6 +2790,28 @@ describe("the Inbox in ⌘K", () => {
     expect(localStorage.getItem("omnigent:inbox-filter")).toBe("awaiting");
   });
 
+  it("shows the reason an agent gave when it reported its run blocked", async () => {
+    vi.mocked(automationInboxHook.useAutomationInbox).mockReturnValue(
+      automationInboxStub({
+        items: [
+          {
+            taskId: "task",
+            taskName: "Daily report",
+            runId: "run",
+            scheduledAt: 1_700_000_000,
+            finishedAt: 1_700_000_010,
+            errorCode: "agent_reported_blocked",
+            reason: "No read access to the tracker",
+          },
+        ],
+      }),
+    );
+    renderPage();
+    expect(await screen.findByTestId("inbox-automation-item")).toHaveTextContent(
+      "Blocked · No read access to the tracker",
+    );
+  });
+
   it("offers no commands for an unread session, which the Inbox doesn't list", async () => {
     vi.mocked(conversationsHook.useConversations).mockReturnValue(
       conversationsStub([unreadConversation()]),

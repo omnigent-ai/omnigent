@@ -40,7 +40,12 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { spaceSharingAvailable } from "@/lib/permissionsApi";
 import { useNavigate } from "@/lib/routing";
 import { cn } from "@/lib/utils";
-import { type SharedSpace, type Space, getSpace } from "@/spaces/api/spaceApi";
+import {
+  MAX_SPACE_NAME_LENGTH,
+  type SharedSpace,
+  type Space,
+  getSpace,
+} from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt } from "@/spaces/host/spaceBuild";
 import { spaceBoardNewSessionUrl } from "@/spaces/host/spacePages";
 import { markSpaceSessionPending } from "@/spaces/host/spaceSession";
@@ -48,7 +53,6 @@ import { DeleteSpaceDialog } from "./DeleteSpaceDialog";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { SPACE_INTRO, SpaceStartDialog } from "./SpaceStart";
 import { onSpaceOpenStart, supersedeSpaceOpens, useOpenSpaceInPlace } from "./useOpenSpaceInPlace";
-import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
 import { appPathFromUrl, spaceErrorMessage } from "./spaceNavigation";
 import {
   invalidateSpaces,
@@ -143,8 +147,7 @@ function SpaceRow({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const pin = usePinSpace();
-  const { open, openingId } = useOpenSpaceInPlace();
-  const opening = openingId === space.id;
+  const { open } = useOpenSpaceInPlace();
   const hasMenu = onDelete !== undefined || onRename !== undefined || pinned !== undefined;
   const draft = space.draft !== undefined && space.draft !== null;
   return (
@@ -163,20 +166,12 @@ function SpaceRow({
         type="button"
         data-row-open
         aria-label={draft ? `Resume building ${space.name}` : `Open ${space.name}`}
-        aria-busy={opening || undefined}
         onClick={() => (draft ? void resumeDraft(space, navigate, queryClient) : open(space))}
         className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left outline-none after:absolute after:inset-0 after:content-['']"
       >
         <span className="flex min-w-0 items-center gap-2">
           <span className="truncate text-[15px] font-semibold">{space.name}</span>
           {space.share_mode === "template" && <Badge variant="secondary">Template</Badge>}
-          {opening && (
-            <Loader2Icon
-              aria-hidden
-              data-testid="space-row-opening"
-              className="size-3.5 shrink-0 animate-spin text-muted-foreground"
-            />
-          )}
         </span>
         <span className="truncate text-ui text-muted-foreground">{subtitle}</span>
       </button>

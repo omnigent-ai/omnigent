@@ -26,7 +26,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from omnigent.factory.access import FactoryCaller
+from omnigent.factory.access import FactoryCaller, manager_in_person
 from omnigent.factory.mentions import mentioned_people
 from omnigent.factory.signoffs import (
     APPROVED_LABEL,
@@ -192,15 +192,17 @@ def route_ask(
     return Ask(reason, tuple(responders[:ASK_RESPONDERS_MAX]), text, asker=asker)
 
 
-def answers(caller: FactoryCaller, ask: Ask) -> bool:
-    """Whether *caller*'s comment or sign-off answers *ask*."""
+def answers(caller: FactoryCaller, ask: Ask, *, creator: bool) -> bool:
+    """Whether *caller*'s comment or sign-off answers *ask*. *creator* is whether the caller
+    has the creator's controls in person, read before the write's transaction."""
     if caller.source_session_id is not None:
         return False
     if ask.asker is not None and caller.user_id == ask.asker:
         return False
+    # The owner in person holds Manager access and the creator's controls.
     if ask.reason == APPROVED_LABEL:
-        return caller.is_owner
-    if caller.is_owner or caller.user_id in ask.responders:
+        return manager_in_person(caller)
+    if caller.is_owner or creator or caller.user_id in ask.responders:
         return True
     sign_off = ask.reason in (RISK_OK_LABEL, PRODUCT_OK_LABEL)
     return sign_off and caller.level >= LEVEL_MANAGE
