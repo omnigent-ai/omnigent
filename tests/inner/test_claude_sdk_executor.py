@@ -8907,16 +8907,8 @@ _SUMMARIZER_DOWN = RuntimeError("summarizer unavailable")
 
 
 def _make_recovery_fake_sdk(summaries=()):
-    """Fake SDK whose clients record construction and queried prompts.
-
-    :param summaries: Reply scripts for restored-history summarizer clients, in
-        creation order: a result text, result fields to override (a ``model``
-        field instead precedes the result with an assistant message from that
-        model), an exception the response stream raises, an
-        :class:`asyncio.Event` the stream waits on, or a list of messages to
-        stream, where an exception is raised, an event is waited on and a
-        string is a result text.
-        Other clients, and summarizers past the script, reply ``"recovered"``.
+    """Fake SDK whose clients record construction and prompts. Summarizer clients play
+    *summaries* in order (see ``receive_response``); the rest reply ``"recovered"``.
     """
     from claude_agent_sdk.types import AssistantMessage as SDKAssistantMessage
     from claude_agent_sdk.types import (

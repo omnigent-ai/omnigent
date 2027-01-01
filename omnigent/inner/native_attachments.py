@@ -696,14 +696,8 @@ def attachment_reference_line(block: Mapping[str, object], bridge_dir: Path) -> 
 
 
 def without_upload_references(content: list[Any]) -> list[Any]:
-    """
-    Drop :data:`UPLOAD_REFERENCE_KEY` from content blocks.
-
-    Used where blocks leave for a provider's strict schema, and where a
-    reference cannot have come from a resolver, so a client cannot author one.
-
-    :param content: Message content blocks.
-    :returns: *content* itself when no block carries the key, else a new list.
+    """Drop :data:`UPLOAD_REFERENCE_KEY` where blocks meet a provider's strict schema, or
+    where the reference cannot have come from a resolver, so a client cannot author one.
     """
     if not any(isinstance(block, dict) and UPLOAD_REFERENCE_KEY in block for block in content):
         return content

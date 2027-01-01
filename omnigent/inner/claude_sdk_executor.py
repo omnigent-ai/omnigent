@@ -821,13 +821,7 @@ def _estimated_replay_tokens(blocks: list[_JsonObject]) -> int:
 
 
 def _replay_omitted_count(prior: list[Message], budget: int | None) -> int:
-    """
-    Count the oldest prior messages a replay leaves out to fit *budget*.
-
-    :param prior: Prior messages in transcript order.
-    :param budget: Estimated replay tokens allowed, or ``None`` for no limit.
-    :returns: How many messages from the start of *prior* do not fit.
-    """
+    """Count the oldest *prior* messages a replay omits to fit *budget* (``None``: no limit)."""
     if budget is None:
         return 0
     remaining_tokens = budget
@@ -839,13 +833,7 @@ def _replay_omitted_count(prior: list[Message], budget: int | None) -> int:
 
 
 def _cut_past_omitted_tool_calls(prior: list[Message], cut: int) -> int:
-    """
-    Move a replay cut past every tool result whose call it would omit.
-
-    :param prior: Prior messages in transcript order.
-    :param cut: How many of the oldest messages the budget omits.
-    :returns: The cut, raised so no kept tool result lacks its call.
-    """
+    """Raise a replay *cut* until no kept tool result lacks its call."""
     while True:
         omitted_calls = {
             recorded_call_id(message)
@@ -869,14 +857,7 @@ def _cut_past_omitted_tool_calls(prior: list[Message], cut: int) -> int:
 def _split_replayed_history(
     messages: list[Message], budget: int | None
 ) -> tuple[list[Message], list[Message]]:
-    """
-    Split a fresh client's history into the messages a replay omits and the rest.
-
-    :param messages: Conversation history ending at the turn's user message.
-    :param budget: Estimated replay tokens allowed, or ``None`` for no limit.
-    :returns: ``(omitted, retained)``, both in transcript order; *retained*
-        keeps the latest user message.
-    """
+    """Split a fresh client's history into the ``(omitted, retained)`` parts of its replay."""
     if not _has_replayable_history(messages):
         return [], list(messages)
     latest_index = max(i for i, msg in enumerate(messages) if msg.get("role") == "user")
@@ -890,13 +871,8 @@ def _split_replayed_history(
 
 
 def _replay_summary_parts(message: Message) -> list[str | _JsonObject]:
-    """
-    Render one message for the replay summarizer.
-
-    :param message: A prior inner :class:`Message`.
-    :returns: Role-labelled text, including a text document's decoded contents,
-        with each image or PDF as its own Anthropic block in order, e.g.
-        ``["user: Here", {"type": "image", ...}]``.
+    """Render a message for the summarizer as role-labelled text, text documents decoded,
+    with each image or PDF as its own Anthropic block, e.g. ``["user: Here", {...}]``.
     """
     parts: list[str | _JsonObject] = []
     lines: list[str] = []
@@ -917,13 +893,7 @@ def _replay_summary_parts(message: Message) -> list[str | _JsonObject]:
 
 
 def _split_utf8(text: str, max_bytes: int) -> list[str]:
-    """
-    Split *text* into pieces of at most *max_bytes* UTF-8 bytes, losing nothing.
-
-    :param text: Text to split.
-    :param max_bytes: Largest piece size in bytes, at least ``4``.
-    :returns: The pieces in order.
-    """
+    """Split *text* into pieces of at most *max_bytes* (4 or more) UTF-8 bytes."""
     # Lone surrogates from JSON input cannot be encoded; they are not readable text anyway.
     encoded = text.encode("utf-8", errors="replace")
     pieces: list[str] = []
@@ -942,15 +912,8 @@ _REPLAY_SUMMARY_SEPARATOR = "\n\n"
 
 
 def _replay_summary_chunks(messages: list[Message], chunk_tokens: int) -> list[list[_JsonObject]]:
-    """
-    Group messages into transcripts that each fit one summarizer call.
-
-    :param messages: Messages to summarize, in transcript order.
-    :param chunk_tokens: Estimated tokens one transcript may use, e.g. ``40000``.
-    :returns: Transcripts in order, each as Anthropic blocks: text pieces joined
-        by blank lines, with images and PDFs between them. Text larger than one
-        transcript is split across consecutive ones.
-    :raises RuntimeError: If one image or PDF alone exceeds a transcript.
+    """Group messages into block transcripts that each fit one summarizer call. Long text
+    spans consecutive transcripts; an attachment too large for one raises RuntimeError.
     """
     max_bytes = max(chunk_tokens * _REPLAYED_HISTORY_BYTES_PER_TOKEN, 4)
     chunks: list[list[str | _JsonObject]] = []
@@ -981,12 +944,7 @@ def _replay_summary_chunks(messages: list[Message], chunk_tokens: int) -> list[l
 
 
 def _joined_summary_blocks(parts: Sequence[str | _JsonObject]) -> list[_JsonObject]:
-    """
-    Join summarizer parts into Anthropic blocks, merging adjacent text.
-
-    :param parts: Text pieces and attachment blocks, in order.
-    :returns: Blocks whose consecutive text pieces are joined by blank lines.
-    """
+    """Join summarizer parts into Anthropic blocks, merging adjacent text with blank lines."""
     blocks: list[_JsonObject] = []
     texts: list[str] = []
     for part in parts:
@@ -1005,15 +963,7 @@ def _joined_summary_blocks(parts: Sequence[str | _JsonObject]) -> list[_JsonObje
 def _replay_summary_request(
     transcript: list[_JsonObject], previous_summary: str, summary_tokens: int
 ) -> str | list[_JsonObject]:
-    """
-    Build one summarizer prompt for a slice of the omitted history.
-
-    :param transcript: The slice, from :func:`_replay_summary_chunks`.
-    :param previous_summary: Summary of the history before the slice, or ``""``.
-    :param summary_tokens: Token budget for the summary, e.g. ``8000``.
-    :returns: The prompt text, or Anthropic blocks when the slice holds an
-        image or PDF.
-    """
+    """Build the summarizer prompt for one slice: text, or blocks if it has an attachment."""
     # Ask for half the allowance: the replay estimate counts words generously.
     words = max(summary_tokens // 2, 50)
     opening = ""
@@ -1040,15 +990,8 @@ def _input_item_id(message: Message) -> str | None:
 
 
 def _checkpoint_item(message: Message) -> _JsonObject:
-    """
-    Convert an inner message to the session item a compaction checkpoint stores.
-
-    Tool history becomes assistant text, as the replay renders it, because a
-    checkpoint holds only conversation messages.
-
-    :param message: An inner :class:`Message`.
-    :returns: A ``message`` item, e.g.
-        ``{"type": "message", "role": "user", "content": "hi"}``.
+    """Convert an inner message to a checkpoint's ``message`` item. A checkpoint holds only
+    messages, so tool history becomes assistant text, as the replay renders it.
     """
     role = str(message.get("role", "user"))
     content = message.get("content")
@@ -1064,14 +1007,8 @@ def _checkpoint_item(message: Message) -> _JsonObject:
 
 
 def _checkpoint_content(content: list[object]) -> list[object]:
-    """
-    Store each resolved upload as its reference, which a reload resolves again.
-
-    The resize notice after a swapped upload is dropped too; resolving restores it.
-
-    :param content: A message's content blocks, attachments inlined.
-    :returns: The blocks with each referenced upload's bytes replaced by its
-        ``file_id``, e.g. ``{"type": "input_image", "file_id": "file_1"}``.
+    """Store each resolved upload as its ``file_id``, which a reload resolves again. The
+    resize notice after a swapped upload is dropped too; resolving restores it.
     """
     stored: list[object] = []
     swapped = False
@@ -1098,15 +1035,8 @@ _CHECKPOINT_TEXT_BLOCK_TYPES = frozenset({"text", "input_text", "output_text"})
 
 
 def _checkpoint_survives_storage(messages: list[Message]) -> bool:
-    """
-    Whether storing a checkpoint of *messages* keeps every attachment in it.
-
-    Storage strips inline payloads, and a resolved attachment no longer carries
-    the upload reference a reload would fetch it back through. Text is not
-    checked: a data URI quoted in text is shortened the same way in any history.
-
-    :param messages: Inner messages the checkpoint would replay.
-    :returns: ``False`` when storage would drop an attachment or reject the checkpoint.
+    """Whether storage, which strips inline payloads, keeps every attachment a checkpoint
+    of *messages* replays. Text is not checked: any history shortens quoted data URIs.
     """
     from omnigent.entities.conversation import CompactionData
 
@@ -1133,14 +1063,10 @@ def _checkpoint_attachments(items: list[_JsonObject]) -> list[object]:
 
 @dataclass
 class _ReplayCompaction:
-    """A restored history compacted to fit a fresh client's replay budget.
+    """A restored history compacted to fit a fresh client's replay budget."""
 
-    :param summary: Summary of the messages the replay would have omitted.
-    :param messages: Summary message followed by the retained history.
-    """
-
-    summary: str
-    messages: list[Message]
+    summary: str  # of the messages the replay would have omitted
+    messages: list[Message]  # the summary message, then the retained history
 
 
 # Billing buckets a summarizer call adds to its turn; window fill is measured separately.
@@ -1154,22 +1080,13 @@ _SUMMARY_BILLING_KEYS = (
 
 @dataclass
 class _SummaryBilling:
-    """Usage of the restored-history summarizer calls one turn made.
+    """Usage of the restored-history summarizer calls one turn made."""
 
-    :param usage: Summed billing buckets, e.g. ``{"input_tokens": 900}``.
-    :param model: Model the summarizer ran on, for pricing.
-    """
-
-    usage: dict[str, int] = field(default_factory=dict)
-    model: str | None = None
+    usage: dict[str, int] = field(default_factory=dict)  # summed billing buckets
+    model: str | None = None  # the summarizer's model, for pricing
 
     def add(self, usage: object, model: str | None) -> None:
-        """
-        Add one summarizer call's ``ResultMessage.usage``.
-
-        :param usage: The call's usage dict as the SDK reported it.
-        :param model: The model the call ran on.
-        """
+        """Add one summarizer call's ``ResultMessage.usage`` and the model it ran on."""
         if not isinstance(usage, dict):
             return
         for key in _SUMMARY_BILLING_KEYS:
@@ -1182,12 +1099,8 @@ class _SummaryBilling:
         self,
         turn_usage: dict[str, Any] | None,  # type: ignore[explicit-any]
     ) -> dict[str, Any] | None:  # type: ignore[explicit-any]
-        """
-        Add the summarizer's billing to a terminal event's usage.
-
-        :param turn_usage: The turn's own usage, or ``None``.
-        :returns: Usage whose billing buckets and ``total_tokens`` include the
-            summarizer's calls; ``context_tokens`` is left as the turn measured it.
+        """Add the summarizer's billing to a terminal event's usage and ``total_tokens``,
+        leaving ``context_tokens`` as the turn measured it.
         """
         if not self.usage:
             return turn_usage
@@ -1208,15 +1121,7 @@ def _llm_request_policy_data(
     tools_count: int,
     system_prompt: str | None,
 ) -> _JsonObject:
-    """
-    Build the ``PHASE_LLM_REQUEST`` payload for one model round trip.
-
-    :param model: The request's model, e.g. ``"claude-sonnet-4-5"``.
-    :param prompt: The prompt sent, as text or Anthropic content blocks.
-    :param tools_count: How many tools the request advertises.
-    :param system_prompt: The request's system prompt, if any.
-    :returns: The payload the policy evaluator receives.
-    """
+    """Build the ``PHASE_LLM_REQUEST`` policy payload for one model round trip."""
     last_user_message = ""
     if isinstance(prompt, str):
         last_user_message = prompt[:500]
@@ -1237,12 +1142,7 @@ def _llm_request_policy_data(
 
 
 def _replay_summary_message(summary: str) -> Message:
-    """
-    Wrap a restored history's summary as the message that replaces it.
-
-    :param summary: Summary text from the summarizer.
-    :returns: A user message, the shape Claude Code gives its own summaries.
-    """
+    """Wrap a restored history's summary as a user message, as Claude Code does its own."""
     return {"role": "user", "content": f"{_REPLAY_SUMMARY_HEADING}\n\n{summary}"}
 
 
@@ -1256,19 +1156,8 @@ def _replay_summary_system_prompt() -> str:
 def _replay_summary_options(
     sdk: _ClaudeSDK, options: SdkOptions, *, strict_mcp_config: bool
 ) -> SdkOptions:
-    """
-    Derive launch options for a CLI that only summarizes and can run no tool.
-
-    The copy keeps the turn's model, credentials, gateway and sandbox settings.
-
-    :param sdk: The SDK module, for its hook matcher.
-    :param options: The turn's launch options; left unchanged.
-    :param strict_mcp_config: Whether to skip the user's MCP servers; off where
-        a managed MCP config makes Claude Code refuse the flag.
-    :returns: Options without tools, MCP servers, skills, plugins or hooks,
-        reading the same settings files as the turn; every MCP tool is denied
-        by rule, and any other tool call that remains reachable is denied.
-    :raises ValueError: If the turn's settings are not a JSON object.
+    """Copy the turn's options, keeping its model, credentials and sandbox, for a summarizer
+    CLI without tools, MCP servers, skills, plugins or hooks that denies every tool call.
     """
     settings = json.loads(getattr(options, "settings", None) or "{}")
     if not isinstance(settings, dict):
@@ -1288,6 +1177,7 @@ def _replay_summary_options(
     summary_options.tools = []
     summary_options.allowed_tools = []
     summary_options.mcp_servers = {}
+    # Off under a managed MCP config, where Claude Code refuses the flag.
     summary_options.strict_mcp_config = strict_mcp_config
     # Managed MCP servers still load; a pre-tool hook denies them in every mode.
     summary_options.permission_mode = "default"
@@ -1313,11 +1203,7 @@ def _replay_summary_options(
 
 
 def _managed_mcp_server_deny_rules() -> list[str]:
-    """
-    Deny rules naming each server in Claude Code's enterprise MCP config.
-
-    :returns: Rules such as ``["mcp__corp_search"]``, for CLIs that predate ``mcp__*``.
-    """
+    """Deny rules naming each managed MCP server, for CLIs that predate ``mcp__*``."""
     from omnigent.host.mcp_inventory import managed_claude_mcp_config
 
     _present, servers = managed_claude_mcp_config()
@@ -4052,13 +3938,7 @@ class ClaudeSDKExecutor(Executor):
         prepare_cli: bool,
         relay_tools: list[ToolSpec] | None,
     ) -> _ClaudeClientState:
-        """
-        Return the session's client, launching a new CLI with its managed resources.
-
-        :param prepare_cli: Whether a new CLI needs a managed relay entry or launcher.
-        :param relay_tools: Tools the managed relay serves, or ``None`` for none.
-        :returns: The connected client's state.
-        """
+        """Return the session's client, launching a new CLI with its managed resources."""
         mcp_relay = None
         cli_launcher = None
         # Freeze the full turn environment before a new contained CLI starts.
@@ -4096,21 +3976,8 @@ class ClaudeSDKExecutor(Executor):
         prepare_cli: bool,
         billing: _SummaryBilling,
     ) -> _ReplayCompaction | None:
-        """
-        Summarize the restored history a fresh client's replay cannot fit.
-
-        A summary that still leaves the replay over budget is summarized again
-        with the oldest retained messages.
-
-        :param messages: Conversation history ending at the turn's user message.
-        :param budget: Estimated replay tokens allowed, e.g. ``100000``.
-        :param compact_all: Summarize every message before the latest user
-            message, for a ``/compact`` command, which is itself dropped.
-        :param managed_mcp: Whether an enterprise MCP config is present.
-        :param billing: Collects every summarizer call's usage, failed ones included.
-        :returns: The compacted history, or ``None`` when summarizing failed, a
-            policy rejected a summary request or response, or
-            the result still does not fit, so the caller trims as before.
+        """Summarize the restored history a fresh client's replay cannot fit (all of it, minus
+        the ``/compact`` command, for *compact_all*); ``None`` means the caller trims instead.
         """
         summary_limit = _REPLAY_SUMMARY_MAX_TOKENS
         env = getattr(options, "env", None) or {}
@@ -4163,12 +4030,7 @@ class ClaudeSDKExecutor(Executor):
         prepare_cli: bool,
         billing: _SummaryBilling,
     ) -> _ReplayCompaction | None:
-        """
-        Summarize in rounds until the summary and retained history fit *budget*.
-
-        :returns: The compacted history, or ``None`` when it still does not fit.
-        :raises Exception: Whatever a summarizer call raised.
-        """
+        """Summarize in rounds until the summary and retained history fit *budget*."""
         if compact_all:
             latest_index = max(i for i, msg in enumerate(messages) if msg.get("role") == "user")
             omitted, retained = messages[:latest_index] + messages[latest_index + 1 :], []
@@ -4247,21 +4109,8 @@ class ClaudeSDKExecutor(Executor):
         prepare_cli: bool,
         billing: _SummaryBilling,
     ) -> str:
-        """
-        Run one summarizer request on its own short-lived CLI.
-
-        The turn's LLM policies apply to each request and response, as to any
-        round trip; a request they do not allow is never sent.
-
-        :param request: Prompt from :func:`_replay_summary_request`.
-        :param session_key: The session whose history is summarized.
-        :param options: Options from :func:`_replay_summary_options`.
-        :param billing: Receives the call's usage, even when the summary is rejected
-            or the call fails before its result.
-        :returns: The summary text.
-        :raises RuntimeError: If a policy rejects the request or response, or the
-            CLI reports an error, truncates the reply, ends without a result or
-            returns no text.
+        """Run one summarizer request on its own short-lived CLI, billing it even on failure.
+        LLM policies apply to each request and response; a disallowed request is never sent.
         """
         if self._closed:
             raise RuntimeError("Claude SDK executor closed before summarizing")
@@ -4356,18 +4205,8 @@ class ClaudeSDKExecutor(Executor):
         return summary
 
     async def _check_replay_summary_policy(self, phase: str, data: _JsonObject) -> None:
-        """
-        Apply the turn's LLM policy to one summarizer round trip.
-
-        The server resolves an approval verdict into allow or deny before
-        answering; any verdict still not allowing the call rejects the summary,
-        and the turn trims instead. Policies see the first 500 characters of a
-        request, as for the turn's own request; the summarized messages already
-        passed policy when they were first sent.
-
-        :param phase: ``"PHASE_LLM_REQUEST"`` or ``"PHASE_LLM_RESPONSE"``.
-        :param data: The phase's payload.
-        :raises RuntimeError: If the verdict is anything but allow.
+        """Reject the summary, so the turn trims, unless LLM policy allows this round trip.
+        As for a turn, policies see a request's first 500 chars; its messages already passed.
         """
         policy_eval = getattr(self, "_policy_evaluator", None)
         if policy_eval is None:

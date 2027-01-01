@@ -75,15 +75,24 @@ def build_session_history(
     The keyword arguments are the runner app's shared session state and helpers.
     """
 
-    async def _fetch_newest_item_id(session_id: str) -> str | None:
+    async def _seed_last_server_item_id(session_id: str) -> None:
         """
-        Return the ID of the session's newest stored item.
+        Record the newest server item ID without loading history.
+
+        Native-harness sessions never call ``_load_history_as_input``
+        (their transcripts are mirrored from the underlying runtime), but
+        harness compaction persistence still needs the latest server item
+        ID as its anchor — fetch just that ID.
 
         :param session_id: Session/conversation identifier,
             e.g. ``"conv_abc123"``.
-        :returns: The item ID, e.g. ``"msg_abc123"``, or ``None`` when the
-            session has no items or the server cannot be read.
         """
+        last_id = await _fetch_newest_item_id(session_id)
+        if last_id:
+            _last_server_item_id[session_id] = last_id
+
+    async def _fetch_newest_item_id(session_id: str) -> str | None:
+        """Return the ID of the session's newest stored item, or ``None`` if there is none."""
         try:
             resp = await server_client.get(
                 f"/v1/sessions/{session_id}/items",
@@ -109,22 +118,6 @@ def build_session_history(
             return None
         last_id = page_items[0].get("id") if page_items else None
         return last_id or None
-
-    async def _seed_last_server_item_id(session_id: str) -> None:
-        """
-        Record the newest server item ID without loading history.
-
-        Native-harness sessions never call ``_load_history_as_input``
-        (their transcripts are mirrored from the underlying runtime), but
-        harness compaction persistence still needs the latest server item
-        ID as its anchor — fetch just that ID.
-
-        :param session_id: Session/conversation identifier,
-            e.g. ``"conv_abc123"``.
-        """
-        last_id = await _fetch_newest_item_id(session_id)
-        if last_id:
-            _last_server_item_id[session_id] = last_id
 
     async def _load_history_as_input(
         session_id: str,

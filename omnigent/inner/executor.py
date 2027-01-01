@@ -82,12 +82,7 @@ _unterminated_turn_usage_sink: contextvars.ContextVar[Callable[[ExecutorUsage], 
 
 @contextlib.contextmanager
 def collect_unterminated_turn_usage(sink: Callable[[ExecutorUsage], None]) -> Iterator[None]:
-    """
-    Route reporters from :func:`unterminated_turn_usage_reporter` here to *sink*.
-
-    :param sink: Called with the usage of model calls a turn made before it
-        ended without a terminal event, e.g. ``{"input_tokens": 120}``.
-    """
+    """Send usage a turn reports before ending without a terminal event to *sink*."""
     token = _unterminated_turn_usage_sink.set(sink)
     try:
         yield
@@ -96,14 +91,8 @@ def collect_unterminated_turn_usage(sink: Callable[[ExecutorUsage], None]) -> It
 
 
 def unterminated_turn_usage_reporter() -> Callable[[ExecutorUsage], None]:
-    """
-    Return where this turn reports usage if it ends without a terminal event.
-
-    Call it when the turn starts: a generator closed later may run in another
-    turn's context. Outside :func:`collect_unterminated_turn_usage` the
-    reporter discards the usage.
-
-    :returns: A callable taking usage shaped like :attr:`TurnComplete.usage`.
+    """Return where this turn reports usage if it ends without a terminal event. Call it
+    when the turn starts: a generator closed later may run in another turn's context.
     """
     return _unterminated_turn_usage_sink.get() or (lambda _usage: None)
 
@@ -330,10 +319,7 @@ class CompactionStarted(ExecutorEvent):
 
 @dataclass
 class CompactionFailed(ExecutorEvent):
-    """A compaction announced by :class:`CompactionStarted` produced nothing.
-
-    The history is unchanged; clients dismiss the progress indicator.
-    """
+    """A compaction announced by :class:`CompactionStarted` left the history unchanged."""
 
 
 @dataclass

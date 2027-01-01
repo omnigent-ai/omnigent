@@ -139,87 +139,84 @@ async def _evaluate_policy_via_omnigent(
         else None
     )
 
-    if data.get("replay_summary") is True and not server_accepts_replay_summary:
-        verdict_action = "POLICY_ACTION_DENY"
-        verdict_reason = "This Omnigent server cannot evaluate restored-history summaries."
-        _logger.info(
-            "Server has not advertised restored-history summary evaluations; denying %s",
-            evaluation_id,
-            extra={"session_id": conversation_id},
+    event: dict[str, Any] = {"type": phase, "data": data}
+    if phase == "PHASE_TOOL_RESULT" and isinstance(data.get("request_data"), dict):
+        # The result phase names its tool on the event, beside the output.
+        event["request_data"] = data["request_data"]
+        event["data"] = {key: value for key, value in data.items() if key != "request_data"}
+
+    def _send() -> Awaitable[httpx.Response]:
+        # Omit headers when unset so clients without that keyword keep working.
+        header_kwargs: dict[str, Any] = {} if headers is None else {"headers": headers}
+        return server_client.post(
+            f"/v1/sessions/{conversation_id}/policies/evaluate",
+            json={"event": event},
+            **header_kwargs,
+            # A TOOL_CALL/LLM_REQUEST/REQUEST ASK parks server-side in
+            # ``_hold_native_ask_gate`` until a human resolves it (up to the
+            # deciding policy's ``ask_timeout``, default one day). A 30s read
+            # budget here severed that long-poll after 30s — the server saw an
+            # UPSTREAM DISCONNECT and failed the gate closed (DENY), so the
+            # main (claude-sdk) agent's approval card auto-resolved while
+            # native sub-agents (whose hooks already wait the full day) parked
+            # correctly. Hold the read budget at one day to match the native
+            # hooks' ``_EVALUATE_POLICY_TIMEOUT_S``; the server's ``ask_timeout``
+            # remains the single real cap. Fast connect so an unreachable
+            # server still fails out promptly into the fail-open path below.
+            timeout=_ASK_GATE_DELIVERY_TIMEOUT,
         )
-    else:
-        event: dict[str, Any] = {"type": phase, "data": data}
-        if phase == "PHASE_TOOL_RESULT" and isinstance(data.get("request_data"), dict):
-            # The result phase names its tool on the event, beside the output.
-            event["request_data"] = data["request_data"]
-            event["data"] = {key: value for key, value in data.items() if key != "request_data"}
 
-        def _send() -> Awaitable[httpx.Response]:
-            # Omit headers when unset so clients without that keyword keep working.
-            header_kwargs: dict[str, Any] = {} if headers is None else {"headers": headers}
-            return server_client.post(
-                f"/v1/sessions/{conversation_id}/policies/evaluate",
-                json={"event": event},
-                **header_kwargs,
-                # A TOOL_CALL/LLM_REQUEST/REQUEST ASK parks server-side in
-                # ``_hold_native_ask_gate`` until a human resolves it (up to the
-                # deciding policy's ``ask_timeout``, default one day). A 30s read
-                # budget here severed that long-poll after 30s — the server saw an
-                # UPSTREAM DISCONNECT and failed the gate closed (DENY), so the
-                # main (claude-sdk) agent's approval card auto-resolved while
-                # native sub-agents (whose hooks already wait the full day) parked
-                # correctly. Hold the read budget at one day to match the native
-                # hooks' ``_EVALUATE_POLICY_TIMEOUT_S``; the server's ``ask_timeout``
-                # remains the single real cap. Fast connect so an unreachable
-                # server still fails out promptly into the fail-open path below.
-                timeout=_ASK_GATE_DELIVERY_TIMEOUT,
-            )
-
-        try:
-            ap_resp = await wait_out_rate_limits(_send, budget_s=_RATE_LIMIT_BUDGET_S)
-            if ap_resp.status_code == 429:
-                # Still rate limited when the budget ran out: the server never evaluated
-                # the request, so report a rate limit rather than an evaluation failure.
-                if _fail_closed:
-                    verdict_reason = (
-                        f"Omnigent policy evaluation was rate limited; failing closed for {phase}."
-                    )
-                _logger.warning(
-                    "AP policy evaluate for %s still rate limited within its %.0fs budget; "
-                    "defaulting to %s",
-                    evaluation_id,
-                    _RATE_LIMIT_BUDGET_S,
-                    _default_action,
-                    extra={
-                        "session_id": conversation_id,
-                        "policy_fallback_reason": "rate_limited",
-                    },
-                )
-            elif ap_resp.status_code == 200:
-                result = ap_resp.json()
-                # A well-formed 200 carries "result"; a malformed body that
-                # omits it falls back to _default_action — i.e. DENY on a
-                # tool-call phase. That's deliberate: a 200 we can't read is
-                # an unevaluable verdict, which fails closed like any other.
-                verdict_action = result.get("result", _default_action)
-                verdict_reason = result.get("reason")
-                verdict_data = result.get("data")
-            else:
-                _logger.warning(
-                    "AP policy evaluate returned %d for %s; defaulting to %s",
-                    ap_resp.status_code,
-                    evaluation_id,
-                    _default_action,
-                    extra={"session_id": conversation_id},
-                )
-        except Exception:  # fail-open (LLM phases) / fail-closed (tool phases)
-            _logger.warning(
-                "AP policy evaluate failed for %s; defaulting to %s",
+    try:
+        if data.get("replay_summary") is True and not server_accepts_replay_summary:
+            verdict_action = "POLICY_ACTION_DENY"
+            verdict_reason = "This Omnigent server cannot evaluate restored-history summaries."
+            _logger.info(
+                "Server has not advertised restored-history summary evaluations; denying %s",
                 evaluation_id,
-                _default_action,
-                exc_info=True,
                 extra={"session_id": conversation_id},
             )
+        elif (
+            ap_resp := await wait_out_rate_limits(_send, budget_s=_RATE_LIMIT_BUDGET_S)
+        ).status_code == 429:
+            # Still rate limited when the budget ran out: the server never evaluated
+            # the request, so report a rate limit rather than an evaluation failure.
+            if _fail_closed:
+                verdict_reason = (
+                    f"Omnigent policy evaluation was rate limited; failing closed for {phase}."
+                )
+            _logger.warning(
+                "AP policy evaluate for %s still rate limited within its %.0fs budget; "
+                "defaulting to %s",
+                evaluation_id,
+                _RATE_LIMIT_BUDGET_S,
+                _default_action,
+                extra={"session_id": conversation_id, "policy_fallback_reason": "rate_limited"},
+            )
+        elif ap_resp.status_code == 200:
+            result = ap_resp.json()
+            # A well-formed 200 carries "result"; a malformed body that
+            # omits it falls back to _default_action — i.e. DENY on a
+            # tool-call phase. That's deliberate: a 200 we can't read is
+            # an unevaluable verdict, which fails closed like any other.
+            verdict_action = result.get("result", _default_action)
+            verdict_reason = result.get("reason")
+            verdict_data = result.get("data")
+        else:
+            _logger.warning(
+                "AP policy evaluate returned %d for %s; defaulting to %s",
+                ap_resp.status_code,
+                evaluation_id,
+                _default_action,
+                extra={"session_id": conversation_id},
+            )
+    except Exception:  # fail-open (LLM phases) / fail-closed (tool phases)
+        _logger.warning(
+            "AP policy evaluate failed for %s; defaulting to %s",
+            evaluation_id,
+            _default_action,
+            exc_info=True,
+            extra={"session_id": conversation_id},
+        )
 
     # Post the verdict back to the harness as a policy_verdict event.
     verdict_body: dict[str, Any] = {
