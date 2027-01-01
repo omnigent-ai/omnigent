@@ -37,7 +37,7 @@ from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files, identities, tickets
-from omnigent.factory.access import FactoryCaller, agent_caller, not_found
+from omnigent.factory.access import FactoryCaller, agent_caller, inherited_board, not_found
 from omnigent.factory.board_reads import BoardRead, read_board
 from omnigent.factory.file_routes import LinkCreate, LinkEdit
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
@@ -1457,9 +1457,18 @@ class FactoryTools:
         """
         turn = tool_turn((actor or {}).get("run_as") or None, actor)
         factory = self._factory
+        level_cap = turn.level_cap
         if not conversation.project_id:
-            raise not_found()
-        project = factory.project(conversation.project_id)
+            inherited = inherited_board(factory, conversation, credential_owner)
+            project = inherited.project
+            if inherited.level_cap is not None:
+                level_cap = (
+                    inherited.level_cap
+                    if level_cap is None
+                    else min(level_cap, inherited.level_cap)
+                )
+        else:
+            project = factory.project(conversation.project_id)
         if project is None or not factory.project_active(project):
             raise not_found()
         return agent_caller(
@@ -1467,7 +1476,7 @@ class FactoryTools:
             project,
             conversation.id,
             turn.user_id,
-            turn.level_cap,
+            level_cap,
             conversation=conversation,
             credential_owner=credential_owner,
         )

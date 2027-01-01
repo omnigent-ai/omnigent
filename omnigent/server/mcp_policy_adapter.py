@@ -218,7 +218,19 @@ class McpPolicyAdapter:
                         code=ErrorCode.FORBIDDEN,
                     )
                 owner = bounded_owner.user_id
-            project = await asyncio.to_thread(factory.session_events_project, conv.project_id)
+            lineage_cap = None
+            if conv.project_id is None and conv.parent_conversation_id is not None:
+                from omnigent.factory.access import inherited_board
+
+                try:
+                    inherited = await asyncio.to_thread(inherited_board, factory, conv, owner)
+                except OmnigentError as exc:
+                    if exc.code != ErrorCode.FORBIDDEN:
+                        raise HTTPException(403, "Factory isn't on for this session") from None
+                    raise
+                project, lineage_cap = inherited.project, inherited.level_cap
+            else:
+                project = await asyncio.to_thread(factory.session_events_project, conv.project_id)
             if project is None:
                 raise HTTPException(403, "Factory isn't on for this session")
             request.state.factory_credential_owner = owner
@@ -234,6 +246,13 @@ class McpPolicyAdapter:
                     forwarded_cap = bool(conv.labels.get(FORWARDED_INPUT_CAP_LABEL))
                 except OmnigentError as exc:
                     tool_error = exc.message
+            if lineage_cap is not None and tool_error is None:
+                # A child never works above the lowest cap along its parents.
+                from omnigent.factory.notifications import read_level_cap
+
+                own = (actor or {}).get(LEVEL_CAP_ACTOR_KEY)
+                cap = lineage_cap if own is None else min(read_level_cap(own), lineage_cap)
+                actor = {**(actor or {}), LEVEL_CAP_ACTOR_KEY: str(cap)}
 
         return McpPolicyContext(
             conv,

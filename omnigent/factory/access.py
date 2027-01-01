@@ -144,6 +144,12 @@ def agent_caller(
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
     identity_id = source.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+    if require_current_role and source.project_id is None and source.parent_conversation_id:
+        # An unfiled execution child works on its parents' board without their roles.
+        raise OmnigentError(
+            "Only the role's own session can do this, not a session it started",
+            code=ErrorCode.FORBIDDEN,
+        )
     if identity_id and require_current_role:
         # The role is bound in the session's own project, which an edit of another board
         # isn't; that board's grants still come from *project* below.
@@ -179,6 +185,95 @@ def agent_caller(
         FactoryAuthority(principal),
         source_identity_id=identity_id,
     )
+
+
+#: The most execution parents followed to find the project a child works in.
+MAX_INHERITED_LINEAGE = 32
+
+
+@dataclass(frozen=True)
+class InheritedBoard:
+    """The project an unfiled execution child works in through its parents.
+
+    :param project: The nearest ancestor's active project.
+    :param level_cap: The lowest level cap any ancestor carries, or ``None``.
+    """
+
+    project: Project
+    level_cap: int | None
+
+
+def inherited_board(
+    factory: FactoryRuntime, child: Conversation, credential_owner: str | None
+) -> InheritedBoard:
+    """Resolve the board an unfiled execution child reaches through its parents.
+
+    Execution children are deliberately left unfiled so they follow their parent's
+    filing. They get only ordinary board work, never more than any ancestor could do:
+    every hop must be a live execution parent in the same session family, under the
+    same credential owner, with a readable cap, and the family must not be shared for
+    editing with anyone else. A child never inherits its parents' role bindings; see
+    :func:`agent_caller`.
+
+    :raises OmnigentError: ``NOT_FOUND`` when no live ancestor is filed in an active
+        project or the lineage can't be followed; ``FORBIDDEN`` for an unreadable cap,
+        a changed credential owner or an edit-shared family.
+    """
+    from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC
+    from omnigent.server.factory_turn_cap import effective_level_cap
+
+    if child.project_id is not None or child.parent_conversation_id is None:
+        raise not_found()
+    store = factory.conversation_store
+    if store is None or credential_owner is None:
+        raise not_found()
+    bounded = store.get_session_owner_bounded(child.root_conversation_id, include_grants=True)
+    if not bounded.complete or bounded.user_id != credential_owner:
+        raise OmnigentError(
+            "The session owner cannot be resolved for this session's parents",
+            code=ErrorCode.FORBIDDEN,
+        )
+    if any(
+        grant.user_id not in (credential_owner, RESERVED_USER_PUBLIC)
+        and LEVEL_EDIT <= grant.level < LEVEL_OWNER
+        for grant in bounded.grants or ()
+    ):
+        raise OmnigentError(
+            "A session shared for editing can't work on its parents' project",
+            code=ErrorCode.FORBIDDEN,
+        )
+    caps: list[int] = []
+    seen = {child.id}
+    current = child
+    for _ in range(MAX_INHERITED_LINEAGE):
+        parent_id = current.parent_conversation_id
+        if parent_id is None or parent_id in seen:
+            break
+        seen.add(parent_id)
+        parent = factory.session_conversation(parent_id)
+        if (
+            parent is None
+            or parent.archived
+            or parent.root_conversation_id != child.root_conversation_id
+            or factory.owner_of_session(parent) != credential_owner
+        ):
+            raise not_found()
+        try:
+            cap = effective_level_cap(parent.labels, forwarded=True)
+        except OmnigentError as exc:
+            raise OmnigentError(
+                f"A parent session's level cap can't be read. {exc.message}",
+                code=ErrorCode.FORBIDDEN,
+            ) from exc
+        if cap is not None:
+            caps.append(cap)
+        if parent.project_id is not None:
+            project = factory.session_events_project(parent.project_id)
+            if project is None:
+                raise not_found()
+            return InheritedBoard(project, min(caps) if caps else None)
+        current = parent
+    raise not_found()
 
 
 @dataclass(frozen=True)
