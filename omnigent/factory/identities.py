@@ -58,6 +58,7 @@ from omnigent.factory.identity_store import (
     effective_router,
     identity_agent_input,
     identity_key,
+    kept_overrides,
     named_overrides,
     retired_identities,
     reviewer_identities,
@@ -874,8 +875,8 @@ def create_identity(
     identity_id = uuid.uuid4().hex
     if not isinstance(agent_id, str):
         # The role's agent bundle is copied next; refuse the create first, by
-        # every check the store makes, so no bundle is copied for a role the
-        # store is sure to refuse. The store re-runs those under its lock.
+        # the checks the store makes for this role, so no bundle is copied for a
+        # role the store is sure to refuse. The store re-runs them under its lock.
         factory.identities.check_identity_creation(
             caller.project.id,
             actor_user_id=caller.principal_id,
@@ -1001,9 +1002,13 @@ def update_identity(
         current = current or factory.identities.get_identity(caller.project.id, identity_id)
         if current is None:
             raise _identity_not_found()
-        agents.validate(
-            current.name, agent_id, session_overrides, current, personal=caller.is_owner
+        # Check the overlay the store saves, with the owner-only keys a Manager omits.
+        saved = (
+            session_overrides
+            if caller.is_owner or session_overrides is None
+            else kept_overrides(current.session_overrides, session_overrides)
         )
+        agents.validate(current.name, agent_id, saved, current, personal=caller.is_owner)
         if isinstance(agent_id, str):
             _refuse_automatic_copy(factory, caller.project, agent_id, current.agent_id, current.id)
 

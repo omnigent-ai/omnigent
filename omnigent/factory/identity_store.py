@@ -281,6 +281,17 @@ def named_overrides(overrides: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def kept_overrides(previous: Mapping[str, Any], submitted: Mapping[str, Any]) -> dict[str, Any]:
+    """The overlay *submitted* saves over *previous* for anyone but the owner in person:
+    *previous*'s owner-only keys that *submitted* doesn't name, even as null, stay."""
+    kept = {
+        key: value
+        for key, value in previous.items()
+        if key in OWNER_ONLY_OVERRIDE_KEYS and key not in submitted
+    }
+    return {**kept, **named_overrides(submitted)}
+
+
 def _owner_only_changes(before: str | None, after: str | None) -> list[str]:
     old, new = _stored_overrides(before), _stored_overrides(after)
     return sorted(
@@ -1225,13 +1236,9 @@ class SqlAlchemyProjectIdentityStore:
             if session_overrides is not None:
                 next_overrides = stored_overrides
                 if by_agent or project.user_id != actor_user_id:
-                    # A key the request names, even as null, isn't kept.
-                    kept = {
-                        key: value
-                        for key, value in _stored_overrides(row.session_overrides).items()
-                        if key in OWNER_ONLY_OVERRIDE_KEYS and key not in session_overrides
-                    }
-                    next_overrides = _serialized_overrides({**kept, **named})
+                    next_overrides = _serialized_overrides(
+                        kept_overrides(_stored_overrides(row.session_overrides), session_overrides)
+                    )
                 _require_owner_in_person(
                     project,
                     actor_user_id,

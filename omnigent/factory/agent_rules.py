@@ -96,7 +96,7 @@ def usable_by_identities(agent: Agent, project: Project, *, personal: bool = Tru
     """Whether *project*'s identities may run *agent*: a server agent, or one of the
     owner's own agents that belongs to *project* or, when *personal*, is personal.
 
-    Someone other than the owner choosing an agent passes ``personal=False``, so the
+    A team project's Manager choosing an agent passes ``personal=False``, so there the
     owner's personal agents stay the owner's to choose.
     """
     if agent.operator_authored:

@@ -1984,7 +1984,8 @@ async def test_a_team_projects_manager_in_person_sets_and_clears_a_launch_overri
 ) -> None:
     """A team project's Manager in person sets, changes and clears a launch override and
     the agent, reading the team once for each write that names one, and never for an edit
-    that doesn't. Their agent is refused, and a team that can't be read refuses the write."""
+    that doesn't. Their mode is checked against the owner's harness, which their write keeps.
+    Their agent is refused, and a team that can't be read refuses the write."""
     client, app, project_id = board
     _share(db_uri, project_id, LEVEL_MANAGE)
     calls = team_hook(app.state.factory, TEAM)
@@ -2019,7 +2020,17 @@ async def test_a_team_projects_manager_in_person_sets_and_clears_a_launch_overri
     }
     agent = await patch("agent", {"session_overrides": {key: value}}, _from_agent(db_uri, BOB))
     assert agent.status_code == 403, agent.text
-    cleared = await patch("clear", {"agent_id": None, "session_overrides": {key: None}})
+    # The agent runs Claude; the owner's Codex harness stays through a mode-only write.
+    codex = {key: other, "harness": "codex-native"}
+    owner = await client.patch(url, json={"session_overrides": codex}, headers=AS_ALICE)
+    assert owner.status_code == 200, owner.text
+    codex["permission_mode"] = "read-only"
+    mode = await patch("mode", {"session_overrides": {"permission_mode": "read-only"}})
+    assert mode.status_code == 200 and mode.json()["session_overrides"] == codex, mode.text
+    plan = await patch("plan", {"session_overrides": {"permission_mode": "plan"}})
+    assert plan.status_code == 400 and "'codex-native'" in plan.text, plan.text
+    assert stored(project_id, created.json()["id"]).session_overrides == codex
+    cleared = await patch("clear", {"agent_id": None, "session_overrides": dict.fromkeys(codex)})
     assert cleared.status_code == 200, cleared.text
     assert (cleared.json()["agent_id"], cleared.json()["owner_set"]) == (None, [])
     calls = team_hook(app.state.factory, None, error=RuntimeError("teams unavailable"))
@@ -2027,7 +2038,16 @@ async def test_a_team_projects_manager_in_person_sets_and_clears_a_launch_overri
     assert unread.status_code == 503, unread.text
     assert stored(project_id, created.json()["id"]).session_overrides == {}
     # The store's test runs every owner-only key; the routes need only one.
-    assert reads == {"create": 1, "change": 1, "tune": 0, "agent": 0, "clear": 1, "unreadable": 1}
+    assert reads == {
+        "create": 1,
+        "change": 1,
+        "tune": 0,
+        "agent": 0,
+        "mode": 1,
+        "plan": 1,
+        "clear": 1,
+        "unreadable": 1,
+    }
 
 
 async def test_a_team_projects_manager_chooses_a_project_or_server_agent_not_the_owners_own(
