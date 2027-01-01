@@ -27,6 +27,14 @@ def test_candidate_execution_waits_for_security_gate() -> None:
         assert "gate" in ([dependencies] if isinstance(dependencies, str) else dependencies)
 
 
+def test_baseline_worktree_is_created_after_uv_cache_restore() -> None:
+    names = [step.get("name") for step in _WORKFLOW["jobs"]["benchmark"]["steps"]]
+    assert names.index("Set up uv") < names.index("Check out base of test merge")
+    assert names.index("Install benchmark dependencies") < names.index(
+        "Check out base of test merge"
+    )
+
+
 @pytest.mark.skipif(not shutil.which("jq"), reason="Needs jq")
 @pytest.mark.parametrize(
     ("files", "api_failure", "expected"),

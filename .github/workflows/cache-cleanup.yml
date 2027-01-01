@@ -1,0 +1,37 @@
+name: Cleanup closed PR caches
+
+on:
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Delete caches for closed pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          declare -A pr_state=()
+          while IFS=$'\t' read -r cache_id ref; do
+            pr_number="${ref#refs/pull/}"
+            pr_number="${pr_number%/merge}"
+            if [ -z "${pr_state[$pr_number]+x}" ]; then
+              pr_state[$pr_number]="$(gh pr view "$pr_number" --json state --jq .state || echo CLOSED)"
+            fi
+            if [ "${pr_state[$pr_number]}" != "OPEN" ]; then
+              gh cache delete "$cache_id"
+            fi
+          done < <(
+            gh cache list --limit 1000 --json id,ref \
+              --jq '.[] | select(.ref | startswith("refs/pull/")) | [.id, .ref] | @tsv'
+          )

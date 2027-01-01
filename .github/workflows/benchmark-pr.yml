@@ -89,9 +89,8 @@ jobs:
           uv pip install pexpect
 
       # Use the same corpus size as the nightly so baseline numbers are
-      # directly comparable. Cache the seeded DB on the schema head + seed
-      # script hash to avoid re-seeding on every push (same contract as
-      # benchmark.yml).
+      # directly comparable. Restore the seeded DB saved by benchmark.yml on
+      # main; PR runs do not write a cache that other pull requests cannot read.
       - name: Resolve seed cache key
         id: seedkey
         run: |
@@ -101,7 +100,7 @@ jobs:
 
       - name: Restore seeded SQLite corpus
         id: seedcache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: bench.db
           key: ${{ steps.seedkey.outputs.key }}
