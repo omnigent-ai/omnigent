@@ -157,8 +157,9 @@ When a rule lists `approvers`, ask one of those people to use the ticket approva
 Only people can give these approvals. Labels and agent comments never count for them.
 For rules without configured approvers, use the existing sign-off labels.
 Agents never add `product-ok`, `risk-ok`, `push-ok` or `owner-ok`. A person with Manager
-access gives the first three and the owner gives `owner-ok`. Only the owner or the
-project's Reviewer sets `approved`, naming the exact commit reviewed. When a ticket needs
+access gives the first three. `owner-ok` comes from the owner in person, or on a team
+project a Manager in person. Only a Manager in person or the project's current Reviewer
+sets `approved`, naming the exact commit reviewed. When a ticket needs
 a sign-off, ask for it with `needs-human`.
 
 Automatic follow-ups use the source ticket's owner as requester and owner. A deliberate
@@ -468,7 +469,7 @@ approval matches at that destination review stage, using the ticket's other curr
 The worker moves the ticket to that
 stage with a comment giving the branch, the full commit SHA, the base and the tests it
 ran. If approvers are configured, ask one of them to approve that commit in the ticket.
-Otherwise only the owner in person or the project's current Reviewer sets
+Otherwise only a Manager in person or the project's current Reviewer sets
 `approved`, naming that SHA, and a newer commit
 needs a new review. If the worker and the Reviewer still disagree after a few rounds,
 decide or ask the owner.
