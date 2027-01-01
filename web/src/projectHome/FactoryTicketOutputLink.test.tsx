@@ -1,3 +1,4 @@
+// Guards ticket output destinations, file previews, and pull request status rendering.
 // Generic ticket links must open their destination without claiming pull-request status.
 import { act, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";

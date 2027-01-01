@@ -1550,6 +1550,7 @@ def _make_info(
     *,
     extras: tuple[str, ...] = (),
     vcs_url: str | None = None,
+    uv_exact_pin: str | None = None,
 ) -> _InstalledWheelInfo:
     return _InstalledWheelInfo(
         install_time_epoch=0.0,
@@ -1560,6 +1561,7 @@ def _make_info(
         package_version="0.1.0",
         detected_installer=installer,
         extras=extras,
+        uv_exact_pin=uv_exact_pin,
     )
 
 
@@ -1678,6 +1680,29 @@ def test_build_upgrade_suggestion_requires_a_newer_release() -> None:
     assert not floor.contains("0.1.0+local")
 
 
+def test_build_upgrade_suggestion_explains_an_exact_uv_pin() -> None:
+    """``uv tool upgrade`` keeps a receipt's ``==`` pin, which the floor then conflicts with."""
+    pinned = _make_info("uv", uv_exact_pin="0.1.0")
+
+    hint = _build_upgrade_suggestion(pinned, newer_than="0.1.0").failure_hint
+
+    assert "pinned to v0.1.0" in hint
+    assert "`uv tool install omnigent@latest`" in hint
+    # ``uv tool install`` replaces the pinned requirement, and the nag has no floor.
+    assert (
+        _build_upgrade_suggestion(
+            _make_info("uv", extras=("all",), uv_exact_pin="0.1.0"), newer_than="0.1.0"
+        ).failure_hint
+        == ""
+    )
+    assert (
+        _build_upgrade_suggestion(pinned, target_version="0.2.0", newer_than="0.1.0").failure_hint
+        == ""
+    )
+    assert _build_upgrade_suggestion(pinned).failure_hint == ""
+    assert _build_upgrade_suggestion(_make_info("uv"), newer_than="0.1.0").failure_hint == ""
+
+
 def test_build_upgrade_suggestion_pip_still_forms_command() -> None:
     """pip commands are still generated; ``omni upgrade`` refuses to run them."""
     assert (
@@ -1763,6 +1788,38 @@ def test_read_installed_wheel_info_uses_uv_tool_receipt(
     info = _read_installed_wheel_info()
     assert info is not None
     assert info.extras == ("all",)
+
+
+@pytest.mark.parametrize(
+    ("requirements", "expected_pin"),
+    [
+        ('[{ name = "omnigent", specifier = "==0.2.0" }]', "0.2.0"),
+        ('[{ name = "omnigent", extras = ["all"], specifier = "==0.2.0" }]', "0.2.0"),
+        ('[{ name = "omnigent", specifier = "==0.2.*" }]', None),
+        ('[{ name = "omnigent", specifier = "~=0.2.0" }]', None),
+        ('[{ name = "omnigent", specifier = "!=0.2.0,>=0.2.0" }]', None),
+        ('[{ name = "omnigent" }, { name = "black", specifier = "==24.1.0" }]', None),
+    ],
+)
+def test_read_installed_wheel_info_records_an_exact_uv_pin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requirements: str,
+    expected_pin: str | None,
+) -> None:
+    """Only a single ``==`` clause on omnigent counts as the exact pin uv reports."""
+    dist = _write_fake_dist_info(tmp_path, installer="uv")
+    monkeypatch.setattr("omnigent.update_check._get_distribution", lambda: dist)
+    tool_dir = tmp_path / "omnigent"
+    bin_dir = tool_dir / "bin"
+    bin_dir.mkdir(parents=True)
+    (tool_dir / "uv-receipt.toml").write_text(f"[tool]\nrequirements = {requirements}\n")
+    monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
+
+    info = _read_installed_wheel_info()
+
+    assert info is not None
+    assert info.uv_exact_pin == expected_pin
 
 
 def test_read_installed_wheel_info_uv_pip_no_receipt_no_extras(
@@ -2502,22 +2559,77 @@ def _make_wheel_info(**kwargs: object) -> _InstalledWheelInfo:
     return _InstalledWheelInfo(**defaults)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    ("is_windows", "executable", "pip"),
+    [
+        (False, "/opt/omnigent/bin/python", "/opt/omnigent/bin/python -m pip"),
+        (True, r"C:\Users\me\venv\Scripts\python.exe", "pip"),
+    ],
+    ids=["posix-venv-interpreter", "windows-bare-pip"],
+)
 def test_cli_upgrade_refuses_pip_and_prints_manual_command(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, is_windows: bool, executable: str, pip: str
 ) -> None:
-    """pip installs are refused because extras cannot be recovered."""
+    """pip installs are refused because extras cannot be recovered.
+
+    On POSIX the manual command targets the interpreter running ``omni``; Windows
+    shells can't paste a POSIX-quoted path, so they keep a bare ``pip``."""
     monkeypatch.setattr(
         "omnigent.update_check._read_installed_wheel_info",
         lambda: _make_wheel_info(installer="pip", detected_installer="pip"),
     )
     monkeypatch.setattr("omnigent.update_check._find_repo_root", lambda: None)
     monkeypatch.setattr("omnigent.update_check._uv_tool_receipt_path", lambda: None)
+    monkeypatch.setattr("omnigent._platform.IS_WINDOWS", is_windows)
+    monkeypatch.setattr(sys, "executable", executable)
 
     runner = CliRunner()
     result = runner.invoke(cli, ["upgrade"])
     assert result.exit_code == 0
     assert "pip does not record which extras" in result.output
-    assert "pip install -U omnigent" in result.output
+    assert f"\n    {pip} install -U omnigent\n" in result.output
+    assert f"\n    {pip} install -U 'omnigent[" in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "exit_code", "expected_output"),
+    [
+        (["--nightly"], 0, "    brew upgrade --fetch-HEAD omnigent-ai/tap/omnigent\n"),
+        (["--dry-run"], 0, "    brew upgrade omnigent-ai/tap/omnigent\n"),
+        (["--check"], 1, "A new release is available: v0.1.0 → v0.2.0."),
+        (["--check", "--nightly"], 1, "Newest nightly: v0.2.0.dev20260804 (currently v0.1.0)."),
+    ],
+    ids=[
+        "nightly-defers-to-brew",
+        "dry-run-defers-to-brew",
+        "check-only-reports",
+        "nightly-check-only-reports",
+    ],
+)
+def test_cli_upgrade_never_runs_an_installer_in_a_homebrew_keg(
+    monkeypatch: pytest.MonkeyPatch, args: list[str], exit_code: int, expected_output: str
+) -> None:
+    """``--nightly`` defers to brew like a release upgrade, and ``--check`` only reports."""
+    monkeypatch.setattr(
+        "omnigent.update_check._read_installed_wheel_info",
+        lambda: _make_wheel_info(installer="brew", detected_installer="brew"),
+    )
+    monkeypatch.setattr("omnigent.update_check._find_repo_root", lambda: None)
+    monkeypatch.setattr(importlib.metadata, "version", lambda _name: "0.1.0")
+    monkeypatch.setattr("omnigent.update_check.fetch_latest_version", lambda **_: "0.2.0")
+    monkeypatch.setattr(
+        "omnigent.update_check._latest_nightly_version", lambda: "0.2.0.dev20260804"
+    )
+
+    def _unexpected_run(command: str, _console: object) -> int:
+        raise AssertionError(f"ran an installer inside a Homebrew keg: {command}")
+
+    monkeypatch.setattr("omnigent.update_check._run_upgrade_command", _unexpected_run)
+
+    result = CliRunner().invoke(cli, ["upgrade", *args])
+
+    assert result.exit_code == exit_code, result.output
+    assert expected_output in result.output
 
 
 def test_cli_upgrade_refuses_uv_pip_and_prints_manual_command(

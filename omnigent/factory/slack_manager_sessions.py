@@ -135,10 +135,12 @@ async def check_private_manager_host(
 ) -> ManagerPlacement | None:
     """Keep a valid pin or place a manager beside its Lead, using point reads only.
 
-    A project's verified *team*, as its caller read it, lets its team host place the
-    manager as well as the owner's own.
+    A project's verified *team*, as its caller read it, places the manager only on its team
+    host, never on a host of the owner's own; any other project uses the owner's own.
     """
     from omnigent.db.account_authority import account_generation
+    from omnigent.factory.beta.connection_rules import connection_owner
+    from omnigent.factory.team import is_team_host
     from omnigent.server.routes._host_launch import _deployment_is_sharded
     from omnigent.server.scheduled import fire as _fire
     from omnigent.stores.host_store import host_is_live
@@ -147,9 +149,9 @@ async def check_private_manager_host(
     if factory is None or project_id is None:
         raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
     project = await asyncio.to_thread(factory.project, project_id, refresh_gate=False)
-    if project is None or scheduled_task_owner_id(project.user_id) != scheduled_task_owner_id(
-        owner
-    ):
+    if project is None or scheduled_task_owner_id(
+        connection_owner(project).id
+    ) != scheduled_task_owner_id(owner):
         raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
     lead = await asyncio.to_thread(factory.live_router_session, project)
     lead_host = (
@@ -159,7 +161,17 @@ async def check_private_manager_host(
     )
     # Check the Lead even when keeping a valid pin: preparation cannot safely
     # attach a sandbox continuation, and must not disturb the working manager.
-    if lead_host is not None and lead_host.sandbox_provider is not None:
+    if (
+        lead_host is not None
+        and lead_host.sandbox_provider is not None
+        # A team's verified host is its project's lasting host, placed like any other.
+        and not (team is not None and is_team_host(team, lead_host.host_id, lead_host.user_id))
+    ):
+        if team is not None:
+            # A sandbox runs as the owner, and a team project's manager never does.
+            raise OmnigentError(
+                "The Lead runs on a host other than the team's", code=ErrorCode.CONFLICT
+            )
         # The marked watcher's first fire provisions a sandbox for this Lead.
         return ManagerPlacement(
             execution_target="managed_sandbox", configured_harnesses=lead_host.configured_harnesses
@@ -191,9 +203,8 @@ async def check_private_manager_host(
             # the same authorization, rather than discovering other hosts.
             return await check_private_manager_host(deps, owner, project_id=project_id, team=team)
         if from_lead and error.error_code == "host_not_owned":
-            raise OmnigentError(
-                "The Lead runs on a host you don't own", code=ErrorCode.CONFLICT
-            ) from error
+            where = "a host you don't own" if team is None else "a host other than the team's"
+            raise OmnigentError(f"The Lead runs on {where}", code=ErrorCode.CONFLICT) from error
         raise OmnigentError(str(error), code=ErrorCode.CONFLICT) from error
     if deps.host_registry is not None and deps.host_registry.get(host_id) is not None:
         return ManagerPlacement(host_id=host_id, configured_harnesses=host.configured_harnesses)
@@ -218,9 +229,13 @@ async def prepare_private_manager_session(
     if task.execution_target == "connected_host" and task.host_id is None:
         raise OmnigentError("Start the Lead, then Repair the manager", code=ErrorCode.CONFLICT)
     try:
-        task = await _fire._resolve_effective_task(deps, task)
+        pinned = None
+        if task.execution_target == "connected_host" and task.host_id is not None:
+            # One authorization serves the whole preparation.
+            pinned = await _fire._authorize_task_host(deps, task, task.host_id)
+        task = await _fire._resolve_effective_task(deps, task, pinned)
         agent = await _fire._validate_fire_session_inputs(
-            deps, task, validate_workspace=task.execution_target == "connected_host"
+            deps, task, validate_workspace=task.execution_target == "connected_host", pinned=pinned
         )
         if isinstance(agent, tuple):
             raise OmnigentError(agent[0], code=agent[1])

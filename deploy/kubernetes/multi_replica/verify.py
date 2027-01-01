@@ -281,7 +281,7 @@ async def verify(args) -> None:
             + f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}/attach"
             + f"?omnigent_slice_key={host_id}"
         )
-        ws = await connect(ws_url, origin=args.url)
+        ws = await connect(ws_url, origin=args.url, proxy=None)
         await ws.send(
             (
                 f"export PROTOTYPE_MARKER={marker}; "
@@ -412,7 +412,7 @@ async def verify(args) -> None:
         async def reattach_terminal():
             nonlocal ws
             await ws.close()
-            ws = await connect(ws_url, origin=args.url)
+            ws = await connect(ws_url, origin=args.url, proxy=None)
             report["final_upstream"] = ws.response.headers.get("x-omnigent-upstream")
             await ws.send(b'printf \'after:%s:%s\\n\' "$$" "$PROTOTYPE_MARKER"\n')
             return await terminal_reply(ws, rf"after:(\d+):{marker}")
