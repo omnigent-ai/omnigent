@@ -17,10 +17,7 @@ from omnigent.factory.managed_tasks import (
     watcher_target,
 )
 from omnigent.factory.project_settings import factory_enabled
-from omnigent.server.routes.scheduled_task_permissions import (
-    owns_scheduled_task,
-    scheduled_task_owner_id,
-)
+from omnigent.server.routes.scheduled_task_permissions import owns_scheduled_task
 
 if TYPE_CHECKING:
     from omnigent.entities import Project, ScheduledTask
@@ -112,7 +109,7 @@ async def manager_fire_preflight(
         or not factory.enabled_for(project.user_id)
     ):
         return None, refusal
-    project_owned = owns_scheduled_task(task, scheduled_task_owner_id(connection_owner(project)))
+    project_owned = owns_scheduled_task(task, connection_owner(project))
     preflight = factory.slack_manager_preflight
     if preflight is None:
         return None, (

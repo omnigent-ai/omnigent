@@ -12,7 +12,11 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
-from omnigent.server.agent_session_scope import _MAX_LINEAGE, AgentSessionScope
+from omnigent.server.agent_session_scope import (
+    _MAX_LINEAGE,
+    SESSION_SCOPE_LABEL_KEYS,
+    AgentSessionScope,
+)
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
 from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
@@ -61,7 +65,7 @@ def policy():
 
     def get(value, *, label_keys):
         assert label_keys in (
-            (CREATED_BY_SESSION_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY, _TURN_LEVEL_CAP_LABEL),
+            SESSION_SCOPE_LABEL_KEYS,
             (_TURN_LEVEL_CAP_LABEL,),
             (),
             (CLOSED_LABEL_KEY, SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY),

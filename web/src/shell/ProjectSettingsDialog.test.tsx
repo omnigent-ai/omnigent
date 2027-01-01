@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
+import { factoryKeys } from "@/lib/factoryApi";
 import type * as FactoryOptInModule from "@/projectHome/FactoryOptInField";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
@@ -2697,4 +2698,106 @@ describe("ProjectSettingsDialog", () => {
     expect(projectPatch).not.toHaveBeenCalled();
     expect(readProjectLaunchDefaults("p_1", {})).toEqual(launch);
   });
+});
+
+it.each([
+  { owner: false, creator_controls: true },
+  { owner: false, creator_controls: false },
+  { owner: true, creator_controls: false },
+])(
+  "uses shared creator controls for Factory settings (owner $owner, server $creator_controls)",
+  async ({ owner, creator_controls }) => {
+    factoryEnabledMock.real = true;
+    factoryEnabledMock.value = null;
+    const fallback = globalThis.fetch;
+    let enabled = true;
+    const writes: unknown[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/v1/sessions/projects")
+        return Response.json(owner ? [{ id: "p_1", name: "Work" }] : []);
+      if (path === "/v1/projects/p_1/factory") {
+        if (init?.method === "PUT") {
+          const body = JSON.parse(String(init.body));
+          if (body.enabled && !owner) return Response.json({}, { status: 404 });
+          writes.push(body);
+          enabled = body.enabled;
+          return Response.json({ enabled, creator_controls });
+        }
+        return enabled
+          ? Response.json({ enabled, creator_controls })
+          : Response.json({}, { status: 404 });
+      }
+      return fallback(input, init);
+    });
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { host_id: "h1", workspace: "/repo" },
+    });
+    renderDialog();
+    await screen.findByTestId("project-settings-save");
+    if (!owner && !creator_controls) {
+      await waitFor(() => expect(factoryEnabledMock.report).not.toBeNull());
+      expect(screen.queryByRole("switch", { name: "Factory" })).toBeNull();
+      return;
+    }
+    const toggle = await screen.findByRole("switch", { name: "Factory" });
+    if (owner) {
+      expect(toggle).toBeChecked();
+      return;
+    }
+    expect(
+      await screen.findByText("Only the project owner can turn Factory back on."),
+    ).toBeVisible();
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+    await waitFor(() => expect(writes).toEqual([{ enabled: false }]));
+    await waitFor(() => expect(screen.queryByRole("switch", { name: "Factory" })).toBeNull());
+  },
+);
+
+it("keeps a non-owner creator's off switch disabled while settings are rechecked", async () => {
+  const { FactoryOptInField } = await vi.importActual<typeof FactoryOptInModule>(
+    "@/projectHome/FactoryOptInField",
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // The cached off confirmation lasts until the non-owner's settings read returns 404.
+  client.setQueryData(factoryKeys.optIn("p_1"), { enabled: false, creator_controls: true });
+  let release!: () => void;
+  const recheck = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const puts: unknown[] = [];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "PUT") {
+      puts.push(JSON.parse(String(init.body)));
+      return Response.json({}, { status: 404 });
+    }
+    if (String(input) === "/v1/sessions/projects") return Response.json([]);
+    if (String(input) === "/v1/projects/p_1/factory") {
+      await recheck;
+      return Response.json({}, { status: 404 });
+    }
+    return Response.json({}, { status: 404 });
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <FactoryOptInField projectId="p_1" />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  try {
+    const toggle = await screen.findByRole("switch", { name: "Factory" });
+    expect(
+      await screen.findByText("Only the project owner can turn Factory back on."),
+    ).toBeVisible();
+    expect(toggle).not.toBeChecked();
+    expect(toggle).toBeDisabled();
+    fireEvent.click(toggle);
+    expect(puts).toEqual([]);
+  } finally {
+    await act(async () => release());
+  }
 });

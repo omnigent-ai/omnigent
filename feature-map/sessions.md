@@ -320,6 +320,7 @@ the header menu), and each place is a separate entry point.
   Rule reads do not poll or refetch on focus/reconnect; stale reopening can refresh.
   Owners with source capabilities get **Set up automation** and available
   **Account settings** on source pages. A project without stages cannot start setup.
+  On a team project, Managers can change existing rules but not set up automations.
   Other project roles see **Connection settings are read-only for your project role.**
   **Manage in Connections** on a verified watcher's detail page or row menu opens
   its provider page and highlights the row; readers can use the same direct URL.
@@ -409,8 +410,9 @@ the header menu), and each place is a separate entry point.
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
   When Factory and beta storage are available, **Connections → Slack → Open**
-  shows channel links to project readers. Only the owner gets **Link channel**
-  and immediate **Disconnect**; readers see no management actions.
+  shows channel links to project readers. The owner, or a Manager on a team project, gets
+  **Link channel** and immediate **Disconnect** via the server’s `creator_controls`;
+  `slack_connection_available` hides only new linking. Other readers see no management actions.
   Paste a Slack channel link or enter its ID; client links also fill the workspace
   ID, while Copy-link URLs need no workspace ID.
   A client link replaces the workspace ID, including a manually entered value;

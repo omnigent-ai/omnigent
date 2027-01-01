@@ -316,7 +316,8 @@ export function FactoryProjectGate({
   composer?: ReactNode;
   overlayClearance?: string;
 }) {
-  const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
+  const { projectId, owner, creatorControls, pending, error, retry } =
+    useFactoryProject(projectName);
   useFactoryUpdatesProject(projectId);
   const [searchParams] = useSearchParams();
   const location = useLocation();
@@ -389,6 +390,7 @@ export function FactoryProjectGate({
     <FactoryProjectHome
       key={projectId}
       owner={owner}
+      creatorControls={creatorControls}
       projectId={projectId}
       projectName={projectName}
       searchQuery={searchQuery}
@@ -405,6 +407,7 @@ function FactoryProjectHome(props: ComponentProps<typeof FactoryProjectHomeConte
 
 const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
   owner,
+  creatorControls,
   projectId,
   projectName,
   searchQuery,
@@ -412,6 +415,7 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
   overlayClearance,
 }: {
   owner: boolean;
+  creatorControls: boolean;
   projectId: string;
   projectName: string;
   searchQuery: string;
@@ -1370,6 +1374,7 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
                     viewActive={rulesOpen}
                     settings={settings.data}
                     owner={owner}
+                    creatorControls={creatorControls}
                     onMandate={() => setRulesDialog("mandate")}
                     onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
@@ -1527,7 +1532,7 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
       {rulesDialog === "stages" && settings.data.beta_available === true && canEditBoard(level) && (
         <FactoryStagesDialog
           projectId={projectId}
-          owner={owner}
+          creatorControls={creatorControls}
           onClose={() => setRulesDialog(null)}
         />
       )}

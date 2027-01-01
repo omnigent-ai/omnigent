@@ -89,10 +89,10 @@ def repository_scan_clock(monkeypatch: pytest.MonkeyPatch) -> _RepositoryScanClo
     registry_class = filesystem_registry_mod.MultiRepositoryFilesystemRegistry
     find_repositories = registry_class._repository_roots
 
-    def scan_with_held_clock(self: Any) -> dict[str, Path]:
+    def scan_with_held_clock(*args: Any, **kwargs: Any) -> Any:
         clock.scan.started = clock.monotonic()
         try:
-            return find_repositories(self)
+            return find_repositories(*args, **kwargs)
         finally:
             clock.scan.started = None
 
