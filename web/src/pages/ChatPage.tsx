@@ -91,6 +91,7 @@ import {
 import { hasPendingOwnElicitation, isPendingBlockingElicitation } from "@/lib/blocks";
 import { openFactoryQuestionOf, useFactoryQuestionComposer } from "@/lib/factoryQuestionAnswer";
 import { cn } from "@/lib/utils";
+import { isBehindOpenLayer } from "@/lib/automaticFocus";
 import { isInlineRenameFocused } from "@/lib/inlineRename";
 import { QueuedMessagesStrip } from "@/pages/QueuedMessagesStrip";
 import { DesignOutboxStrip } from "@/components/BrowserPane/designTools/LazyDesignOutboxStrip";
@@ -3323,9 +3324,17 @@ function ComposerImpl(
     // this to settle rather than mistaking that for "the user is typing".
     setSettledConversationId(conversationId ?? null);
     draftConversationIdRef.current = conversationId ?? null;
-    // The store binds a clicked session a moment later; keep focus in a rename started meanwhile.
-    if (!isMobileRef.current && !isInlineRenameFocused() && !focusDeferredRef.current) {
-      textareaRef.current?.focus();
+    // The store binds a clicked session a moment later; keep focus in a rename started, or a
+    // panel opened, meanwhile.
+    const textarea = textareaRef.current;
+    if (
+      textarea &&
+      !isMobileRef.current &&
+      !isInlineRenameFocused() &&
+      !focusDeferredRef.current &&
+      !isBehindOpenLayer(composerTargetElement(textarea))
+    ) {
+      textarea.focus();
     }
 
     return () => {

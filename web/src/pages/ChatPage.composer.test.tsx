@@ -1029,6 +1029,22 @@ describe("Composer session drafts", () => {
     }
   });
 
+  it("leaves focus in an open panel when the composer appears", () => {
+    const panel = document.createElement("div");
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("data-state", "open");
+    const panelButton = document.createElement("button");
+    panel.append(panelButton);
+    document.body.append(panel);
+    try {
+      panelButton.focus();
+      render(<Composer {...composerProps()} />);
+      expect(panelButton).toHaveFocus();
+    } finally {
+      panel.remove();
+    }
+  });
+
   it("restores attached files when switching back to a conversation", async () => {
     render(<Composer {...composerProps()} />);
     fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
