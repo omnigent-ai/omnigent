@@ -1782,6 +1782,25 @@ def _build_mcp_tools(
                     ):
                         return _mark_mcp_error(response)
                     return response
+                except asyncio.CancelledError:
+                    # An interrupt cancels the result this call waits for, not this
+                    # task. Letting it out would end the MCP server's task group, and
+                    # the session would have no Omnigent tools left.
+                    task = asyncio.current_task()
+                    if task is not None and task.cancelling():
+                        raise
+                    return _mark_mcp_error(
+                        {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": json_dumps_transport_safe(
+                                        {"error": "Tool call interrupted"}
+                                    ),
+                                }
+                            ],
+                        }
+                    )
                 except Exception as exc:  # noqa: BLE001 — tool handler converts any error to MCP error response
                     return _mark_mcp_error(
                         {
