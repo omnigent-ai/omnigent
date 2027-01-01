@@ -16025,7 +16025,10 @@ def test_touch_runner_liveness_warmed_pool_and_mysql_hint_parity(
         scans = [sql for sql in compiled if "LIMIT" in sql]
         locks = [sql for sql in compiled if "FOR UPDATE" in sql]
         writes = [sql for sql in compiled if sql.startswith("UPDATE")]
-        assert len(scans) == len(locks) == len(writes) == 3
+        # 20 runners in batch 1 cap each write at 500 // 20 = 25 IDs (8 writes for first
+        # 200 IDs + 1 tail write + 1 write for runner 21 = 10 writes, all <=500 index probes).
+        assert len(scans) == 3
+        assert len(locks) == len(writes) == 10
         for sql in scans:
             assert sql.count("FORCE INDEX (ix_conversation_metadata_runner_id)") == 1 + sql.count(
                 "UNION ALL"

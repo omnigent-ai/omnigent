@@ -9385,6 +9385,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             if self._engine.dialect.name == "cloudflare_d1"
             else _RUNNER_LIVENESS_PAGE_SIZE
         )
+        # Keep runner_ids x id_chunk <= 500 index-key probes on engines (e.g. SQLite)
+        # that satisfy the UPDATE via ix_conversation_metadata_runner_id (ws, runner_id, id).
+        max_ids = min(max_ids, max(1, 500 // max(1, len(runner_ids))))
         for start in range(0, len(sorted_ids), max_ids):
             id_chunk = sorted_ids[start : start + max_ids]
 
