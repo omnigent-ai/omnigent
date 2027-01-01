@@ -807,9 +807,11 @@ def test_get_names_cloudflare_d1_bind_budget(monkeypatch: pytest.MonkeyPatch) ->
         respx.mock() as api,
     ):
         # D1's REST dialect sends binary UUIDs as base64 text.
-        backing.execute("CREATE TABLE agents (workspace_id INTEGER, id TEXT, name TEXT)")
+        backing.execute(
+            "CREATE TABLE agents (workspace_id INTEGER, id TEXT, name TEXT, updated_at INTEGER)"
+        )
         backing.executemany(
-            "INSERT INTO agents VALUES (?, ?, ?)",
+            "INSERT INTO agents VALUES (?, ?, ?, NULL)",
             [
                 (ws, base64.b64encode(bytes.fromhex(aid)).decode(), name)
                 for aid, name in expected.items()

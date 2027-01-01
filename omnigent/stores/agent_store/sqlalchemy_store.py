@@ -498,8 +498,10 @@ class SqlAlchemyAgentStore(AgentStore):
             result: dict[str, str] = {}
             for start in range(0, len(query_ids), chunk_size):
                 chunk = query_ids[start : start + chunk_size]
+                # Selecting ``updated_at`` prevents SQLite without ANALYZE from preferring
+                # covering index ``ix_agents_name (workspace_id=?)`` over primary-key IN seeks.
                 stmt = (
-                    select(SqlAgent.id, SqlAgent.name)
+                    select(SqlAgent.id, SqlAgent.name, SqlAgent.updated_at)
                     .with_hint(SqlAgent, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
                     .where(
                         SqlAgent.workspace_id == workspace_id,
