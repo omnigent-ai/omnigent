@@ -393,8 +393,10 @@ async def test_a_github_rule_forwards_its_pull_requests_issues_and_each_review_r
     env, rule = watcher.env, watcher.rule
     prompt = env.tasks.get(watcher.task_id).prompt
     issues = f"repositories/{rule.source_scope['repository_id']}/issues"
-    # One read lists the issues feed for both opened events, beside the review requests' own.
+    # One read lists the issues feed for both opened events, beside the review requests' own,
+    # and forwards its pull requests as pull requests rather than leaving them out.
     assert prompt.count(issues) == 2 and f"{issues}/events" in prompt
+    assert "with a pull_request field is a pull request: forward it as pr_opened" in prompt
     assert prompt.count("look it up by that id") == 1 and "review_requested <id> <url>" in prompt
     forwards = [
         watcher.message(12, event="pr_opened"),
