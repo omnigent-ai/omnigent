@@ -2251,6 +2251,9 @@ def _resolve_gateway_env(
     }
     if not generic_provider:
         gateway_env[_ANTHROPIC_CUSTOM_HEADERS_ENV] = _DATABRICKS_CODING_AGENT_HEADER
+    else:
+        # Inherited custom headers authenticate the ambient endpoint, not this provider.
+        gateway_env[_ANTHROPIC_CUSTOM_HEADERS_ENV] = ""
     # DATABRICKS-PATCH(claude-sdk-gateway-betas)
     # Blanket-disabling betas makes Claude Code strip `interleaved-thinking`,
     # after which the Databricks gateway rejects the malformed thinking blocks
