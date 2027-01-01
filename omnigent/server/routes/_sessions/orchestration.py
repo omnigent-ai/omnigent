@@ -3506,10 +3506,12 @@ async def _reject_expired_harness_elicitation(
     Reject an accept for a harness prompt whose wait ended unanswered and
     was not re-asked within the re-park grace.
 
-    No hook can receive the verdict any more, so accepting it would report
-    a delivery that never happens. A verdict already saved for a re-park
-    still stands, so a repeated answer is not rejected. Clears the card too
-    when its deferred clear did not run, so no surface keeps offering it.
+    The hook stopped waiting past the grace, so accepting the answer would
+    report a delivery that has not happened. The rejected answer is not
+    saved; a hook that asks again takes a new one. A verdict already saved
+    for a re-park still stands, so a repeated answer is not rejected. Clears
+    the card too when its deferred clear did not run, so no surface keeps
+    offering it.
 
     :param session_id: Session answering the prompt, e.g. ``"conv_abc123"``.
     :param elicitation_id: Prompt being answered, e.g.

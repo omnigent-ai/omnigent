@@ -13762,7 +13762,7 @@ describe("chatStore — elicitations across stream drops and re-publishes", () =
   }
 
   /** Hold every elicitation resolve POST until the returned release runs. */
-  function holdElicitationResolves(): () => void {
+  function holdElicitationResolves(reply?: () => Response): () => void {
     const route = fetchMock.getMockImplementation()!;
     let release!: () => void;
     const held = new Promise<void>((resolve) => {
@@ -13770,7 +13770,10 @@ describe("chatStore — elicitations across stream drops and re-publishes", () =
     });
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (/\/elicitations\/[^/]+\/resolve$/.test(url)) await held;
+      if (/\/elicitations\/[^/]+\/resolve$/.test(url)) {
+        await held;
+        if (reply) return reply();
+      }
       return route(input, init);
     });
     return release;
@@ -14165,6 +14168,37 @@ describe("chatStore — elicitations across stream drops and re-publishes", () =
 
     // The POST returns and a fresh snapshot still lists the prompt, so the
     // verdict never reached the hook; no further re-publish arrives.
+    releaseResolves();
+    await submitted;
+    await drainAsync();
+
+    const cards = elicitationCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.status).toBe("pending");
+    expect(cards[0]!.response).toBeNull();
+
+    await abortLoop(sinks, controller, loop);
+  });
+
+  it("reopens a card re-asked while its expired answer's POST was in flight", async () => {
+    seedSession("conv_expired_reask", []);
+    seedPendingElicitations("conv_expired_reask", [
+      pendingElicitationRaw("elic_reask", "Pick an option?"),
+    ]);
+    const { sinks, controller, loop } = await openLoop("conv_expired_reask");
+    sinks[0]!.push(elicitationReqFrame("elic_reask", "Pick an option?"));
+    await drainAsync();
+
+    const releaseResolves = holdElicitationResolves(() =>
+      mockResponse({ error: { code: "elicitation_expired" } }, { ok: false, status: 409 }),
+    );
+    const submitted = useChatStore.getState().submitApproval("elic_reask", "accept");
+    await drainAsync();
+    // The server rejected the answer, then the hook asked again before the 409 arrived.
+    sinks[0]!.push(elicitationReqFrame("elic_reask", "Pick an option?"));
+    await drainAsync();
+    expect(elicitationCards()[0]!.status).toBe("responded");
+
     releaseResolves();
     await submitted;
     await drainAsync();

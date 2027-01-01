@@ -278,7 +278,7 @@ describe("useApprovalVerdicts — send failures belong to their request", () => 
       network.mockImplementation(async (_input, init) => {
         if (init?.method === "POST") {
           posts++;
-          // Without it the server acknowledges the answer as sent.
+          // Without the outcomes header the server acknowledges an expired answer as sent.
           outcomesShown = new Headers(init.headers).get("X-Omnigent-Elicitation-Outcomes");
           return new Response(JSON.stringify({ error: { code: "elicitation_expired" } }), {
             status: 409,
@@ -333,7 +333,7 @@ describe("useApprovalVerdicts — send failures belong to their request", () => 
       expect(input).toHaveValue("");
       fireEvent.change(input, { target: { value: "us-east" } });
       fireEvent.click(screen.getByRole("button", { name: "Submit" }));
-      expect(posts()).toBe(2);
+      await waitFor(() => expect(posts()).toBe(2));
       queryClient.clear();
     });
   });

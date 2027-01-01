@@ -4806,6 +4806,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               : b,
           ),
         }));
+        // The hook can ask again after the server rejected this answer, before the 409 arrives.
+        if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
+          void recheckAnsweredElicitation(sessionId, elicitationId);
+        }
         return;
       }
       cancelLocalElicitationResolution(elicitationId, holdToken);
