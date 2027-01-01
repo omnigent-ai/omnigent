@@ -90,11 +90,14 @@ def _build_app(
     sharing_mode: SharingMode | object | None = None,
     public_sharing: bool | object | None = None,
     public_sharing_max_level: str | None = None,
+    default_public_sessions: str | None = None,
     permission_store: SqlAlchemyPermissionStore | None = None,
     auth_provider: AuthProvider | None = None,
     comment_sharing: bool | Callable[[], bool] | None = None,
     feature_flags: FeatureFlags | None = None,
     session_leave: bool | Callable[[], bool] = True,
+    peer_session_messaging: bool | Callable[[], bool] | None = None,
+    sibling_session_destinations: str | Callable[[], str] | None = None,
 ) -> FastAPI:
     """Build a real ``create_app`` wired to per-test SQLite stores."""
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
@@ -109,9 +112,12 @@ def _build_app(
         sharing_mode=sharing_mode,
         public_sharing=public_sharing,
         public_sharing_max_level=public_sharing_max_level,
+        default_public_sessions=default_public_sessions,
         comment_sharing=comment_sharing,
         feature_flags=feature_flags,
         session_leave=session_leave,
+        peer_session_messaging=peer_session_messaging,
+        sibling_session_destinations=sibling_session_destinations,
     )
 
 
@@ -339,6 +345,10 @@ def _admin_app(
     *,
     sharing_mode: SharingMode | object | None = None,
     public_sharing: bool | object | None = None,
+    public_sharing_max_level: str | None = None,
+    default_public_sessions: str | None = None,
+    peer_session_messaging: bool | Callable[[], bool] | None = None,
+    sibling_session_destinations: str | Callable[[], str] | None = None,
 ) -> FastAPI:
     """Build an app with a seeded admin identity for the sharing routes.
 
@@ -352,8 +362,12 @@ def _admin_app(
         tmp_path,
         sharing_mode=sharing_mode,
         public_sharing=public_sharing,
+        public_sharing_max_level=public_sharing_max_level,
+        default_public_sessions=default_public_sessions,
         permission_store=permission_store,
         auth_provider=UnifiedAuthProvider(source="header"),
+        peer_session_messaging=peer_session_messaging,
+        sibling_session_destinations=sibling_session_destinations,
     )
 
 
@@ -844,6 +858,60 @@ async def test_peer_messaging_setting_persists_across_apps(db_uri: str, tmp_path
             assert state["peer_session_messaging_enabled"] is enabled
 
 
+_LOCKED = "managed by this deployment"
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_pinned_peer_messaging_ignores_file_and_rejects_updates(
+    db_uri: str, tmp_path: Path, pinned: bool
+) -> None:
+    sharing_settings.write_peer_session_messaging_override(not pinned)
+    app = _admin_app(db_uri, tmp_path, peer_session_messaging=pinned)
+    assert app.state.peer_session_messaging() is pinned
+    async with _client(app, _ADMIN) as admin:
+        state = (await admin.get("/v1/sharing")).json()
+        assert state["peer_session_messaging_enabled"] is pinned
+        assert state["peer_session_messaging_editable"] is False
+        response = await admin.put(
+            "/v1/sharing", json={"sharing_mode": "off", "peer_session_messaging": pinned}
+        )
+        assert response.status_code == 403, response.text
+        assert _LOCKED in response.json()["error"]["message"]
+    assert read_sharing_mode_override() is None
+    saved = (sharing_settings.resolve_data_dir() / "peer_session_messaging").read_text()
+    assert saved == ("off\n" if pinned else "on\n")
+
+
+async def test_peer_messaging_callable_pin_is_read_per_request(
+    db_uri: str, tmp_path: Path
+) -> None:
+    current = {"enabled": True}
+    app = _admin_app(db_uri, tmp_path, peer_session_messaging=lambda: current["enabled"])
+    async with _client(app, _ADMIN) as admin:
+        for enabled in (True, False, True):
+            current["enabled"] = enabled
+            state = (await admin.get("/v1/sharing")).json()
+            assert state["peer_session_messaging_enabled"] is enabled
+            assert state["peer_session_messaging_editable"] is False
+
+
+@pytest.mark.parametrize("feature", ["peer_session_messaging", "session_orchestration"])
+async def test_pinned_peer_messaging_keeps_deployment_limits(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, feature: str
+) -> None:
+    monkeypatch.setenv("OMNIGENT_FEATURES", f"-{feature}")
+    app = _admin_app(db_uri, tmp_path, peer_session_messaging=True)
+    assert app.state.peer_session_messaging() is False
+    async with _client(app, _ADMIN) as admin:
+        state = (await admin.get("/v1/sharing")).json()
+        assert state["peer_session_messaging_enabled"] is False
+        assert state["peer_session_messaging_editable"] is False
+        response = await admin.put("/v1/sharing", json={"peer_session_messaging": True})
+        assert response.status_code == 403, response.text
+        message = response.json()["error"]["message"]
+        assert message == "Messaging other sessions is disabled by this deployment."
+
+
 @pytest.mark.parametrize("feature", ["peer_session_messaging", "session_orchestration"])
 async def test_deployment_disabled_peer_messaging_rejects_mixed_update(
     db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, feature: str
@@ -968,6 +1036,7 @@ async def test_admin_updates_sibling_destinations_and_info_live(
     async with _client(app, _ADMIN) as client:
         state = (await client.get("/v1/sharing")).json()
         assert state["sibling_session_destinations"] == "any_host"
+        assert state["sibling_session_destinations_editable"] is True
         assert state["sibling_session_destinations_options"] == [
             "current_host",
             "current_host_or_new_sandbox",
@@ -995,6 +1064,119 @@ async def test_admin_updates_sibling_destinations_and_info_live(
         assert app.state.sibling_session_destinations() is (
             SiblingSessionDestinations.CURRENT_HOST_OR_NEW_SANDBOX
         )
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+async def test_pinned_sibling_destinations_ignore_file_and_reject_updates(
+    db_uri: str, tmp_path: Path, dynamic: bool
+) -> None:
+    write_sibling_session_destinations_override(SiblingSessionDestinations.ANY_HOST)
+    current = {"value": "current_host_or_new_sandbox"}
+    pinned = (lambda: current["value"]) if dynamic else "current_host_or_new_sandbox"
+    app = _admin_app(db_uri, tmp_path, sibling_session_destinations=pinned)
+    async with _client(app, _ADMIN) as admin:
+        state = (await admin.get("/v1/sharing")).json()
+        assert state["sibling_session_destinations"] == "current_host_or_new_sandbox"
+        assert state["sibling_session_destinations_editable"] is False
+        info = (await admin.get("/v1/info")).json()
+        assert info["sibling_session_destinations"] == "current_host_or_new_sandbox"
+        for value in ("any_host", "other_sandbox"):
+            response = await admin.put(
+                "/v1/sharing",
+                json={"sharing_mode": "off", "sibling_session_destinations": value},
+            )
+            assert response.status_code == 403, response.text
+            assert _LOCKED in response.json()["error"]["message"]
+        if dynamic:
+            current["value"] = "current_host"
+            state = (await admin.get("/v1/sharing")).json()
+            assert state["sibling_session_destinations"] == "current_host"
+    assert read_sharing_mode_override() is None
+    assert read_sibling_session_destinations_override() is SiblingSessionDestinations.ANY_HOST
+
+
+@pytest.mark.parametrize("pinned", ["typo", lambda: "typo"], ids=["static", "callable"])
+def test_pinned_sibling_destination_coerces_unknown_to_current_host(
+    db_uri: str, tmp_path: Path, pinned: object
+) -> None:
+    app = _build_app(db_uri, tmp_path, sibling_session_destinations=pinned)  # type: ignore[arg-type]
+    assert app.state.sibling_session_destinations() is SiblingSessionDestinations.CURRENT_HOST
+
+
+# ── Whether the Sharing page can change anything (GET /v1/info) ──────
+
+# Each setting the Sharing page shows: its create_app parameter, and its GET /v1/sharing flag.
+_SHARING_PAGE_EDITABLE = {
+    "sharing_mode": "editable",
+    "public_sharing": "public_sharing_editable",
+    "public_sharing_max_level": "public_sharing_max_level_editable",
+    "default_public_sessions": "default_public_sessions_editable",
+    "peer_session_messaging": "peer_session_messaging_editable",
+}
+
+
+def _sharing_page_pinned_app(
+    db_uri: str, tmp_path: Path, *, unpinned: str | None = None
+) -> FastAPI:
+    """An admin app whose deployment sets every Sharing page setting but ``unpinned``."""
+    return _admin_app(
+        db_uri,
+        tmp_path,
+        sharing_mode=None if unpinned == "sharing_mode" else SharingMode.ON,
+        public_sharing=None if unpinned == "public_sharing" else True,
+        public_sharing_max_level=None if unpinned == "public_sharing_max_level" else "read",
+        default_public_sessions=None if unpinned == "default_public_sessions" else "off",
+        peer_session_messaging=None if unpinned == "peer_session_messaging" else True,
+    )
+
+
+async def test_info_reports_sharing_settings_editable_by_default(
+    db_uri: str, tmp_path: Path
+) -> None:
+    app = _admin_app(db_uri, tmp_path)
+    async with _client(app, _ADMIN) as admin:
+        info = (await admin.get("/v1/info")).json()
+        state = (await admin.get("/v1/sharing")).json()
+    assert info["sharing_settings_editable"] is True
+    assert all(state[flag] for flag in _SHARING_PAGE_EDITABLE.values())
+
+
+@pytest.mark.parametrize("unpinned", [None, *_SHARING_PAGE_EDITABLE])
+async def test_info_reports_sharing_settings_editable_while_one_setting_is(
+    db_uri: str, tmp_path: Path, unpinned: str | None
+) -> None:
+    app = _sharing_page_pinned_app(db_uri, tmp_path, unpinned=unpinned)
+    async with _client(app, _ADMIN) as admin:
+        info = (await admin.get("/v1/info")).json()
+        state = (await admin.get("/v1/sharing")).json()
+    editable = [name for name, flag in _SHARING_PAGE_EDITABLE.items() if state[flag]]
+    assert editable == ([] if unpinned is None else [unpinned])
+    assert info["sharing_settings_editable"] is (unpinned is not None)
+
+
+async def test_sharing_settings_editable_leaves_out_nested_agent_destinations(
+    db_uri: str, tmp_path: Path
+) -> None:
+    # Admin > General edits nested agent destinations, not the Sharing page.
+    app = _sharing_page_pinned_app(db_uri, tmp_path)
+    async with _client(app, _ADMIN) as admin:
+        info = (await admin.get("/v1/info")).json()
+        state = (await admin.get("/v1/sharing")).json()
+    assert state["sibling_session_destinations_editable"] is True
+    assert info["sharing_settings_editable"] is False
+
+
+@pytest.mark.parametrize("feature", ["peer_session_messaging", "session_orchestration"])
+async def test_sharing_settings_editable_skips_peer_messaging_the_deployment_turns_off(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, feature: str
+) -> None:
+    monkeypatch.setenv("OMNIGENT_FEATURES", f"-{feature}")
+    app = _sharing_page_pinned_app(db_uri, tmp_path, unpinned="peer_session_messaging")
+    async with _client(app, _ADMIN) as admin:
+        info = (await admin.get("/v1/info")).json()
+        state = (await admin.get("/v1/sharing")).json()
+    assert state["peer_session_messaging_editable"] is False
+    assert info["sharing_settings_editable"] is False
 
 
 # ── Public-access switch (OMNIGENT_PUBLIC_SHARING) ───────────────────

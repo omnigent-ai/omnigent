@@ -172,7 +172,7 @@ def test_a_plans_description_follows_the_workflow_description_rules(
 
 
 def test_plan_raw_size_is_capped() -> None:
-    steps = [_step(f"s{index}", goal="g" * 300, name="n" * 80) for index in range(PLAN_MAX_STEPS)]
+    steps = [_step(f"s{index}", goal="g" * 600, name="n" * 80) for index in range(PLAN_MAX_STEPS)]
     with pytest.raises(
         JournalEntryTooLargeError, match=f"over the {PLAN_MAX_RAW_BYTES}-byte limit"
     ):

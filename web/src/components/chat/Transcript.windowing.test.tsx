@@ -270,6 +270,27 @@ it("mounts the bottom when a scroll element attaches after an empty initial rend
   expect(keys.every((key) => Number(key.split("-").at(-1)) > 85)).toBe(true);
 });
 
+it("keeps the last row mounted as tall rows replace estimates before the first scroll", async () => {
+  const height = 4000;
+  stubRowRects(height);
+  const scrollEl = makeScroller(height);
+  const items = bubbles("tall").slice(0, 24);
+  useChatStore.setState({ conversationId: "tall" });
+  const view = render(transcript(scrollEl, "tall", []), { container: scrollEl });
+  const mounts = recordMounts(scrollEl);
+  view.rerender(transcript(scrollEl, "tall", items));
+  await act(async () => {});
+  act(() => fireEvent.scroll(scrollEl));
+  await act(async () => {});
+
+  const mounted = mounts();
+  expect(mounted).not.toContain("user:tall-17");
+  expect(mounted).not.toContain("user:tall-18");
+  expect(mounted.filter((key) => key === "user:tall-23")).toHaveLength(1);
+  expect(scrollEl.querySelector('[data-bubble-key="user:tall-23"]')).not.toBeNull();
+  expect(scrollEl.scrollHeight - scrollEl.clientHeight - scrollEl.scrollTop).toBeLessThanOrEqual(2);
+});
+
 it("waits for rows before restoring an initially empty conversation", async () => {
   vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
   stubRowRects();
