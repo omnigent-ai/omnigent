@@ -98,7 +98,7 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           WORKFLOW: ci.yml
-        run: bash .github/scripts/ci/author-lane.sh
+        run: bash .github/scripts/ci/pusher-lane.sh
 
   pytest:
     name: Pytest (${{ matrix.group }}${{ matrix.shard_suffix }})

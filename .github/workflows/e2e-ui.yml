@@ -120,7 +120,7 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           WORKFLOW: e2e-ui.yml
-        run: bash .github/scripts/ci/author-lane.sh
+        run: bash .github/scripts/ci/pusher-lane.sh
 
   # Build the Codex-parity sidecar ONCE and publish the binary. The
   # mocked_native_codex_goal_session fixture needs it, but compiling it pulls

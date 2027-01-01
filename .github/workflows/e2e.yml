@@ -130,7 +130,7 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           WORKFLOW: e2e.yml
-        run: bash .github/scripts/ci/author-lane.sh
+        run: bash .github/scripts/ci/pusher-lane.sh
 
   e2e:
     # Sharded matrix: each shard runs ~1/N of the set, under the wallclock
