@@ -18,7 +18,12 @@ from omnigent.server.mcp_identity import mcp_policy_actor, runner_authorized
 from omnigent.server.mcp_registry import McpRegistry, McpService
 from omnigent.server.mcp_validation import validate_rpc_header, validate_tool_call
 from omnigent.server.permissions import check_session_access
-from omnigent.server.registry_gateway import execute_registry_tool, registry_user
+from omnigent.server.registry_gateway import (
+    NO_PERSONAL_SERVICES,
+    execute_registry_tool,
+    registry_user,
+    team_session,
+)
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._sessions.common import (
     _session_active_response_cache,
@@ -53,6 +58,8 @@ class McpPolicyContext:
     ancestry: dict[str, Conversation | None] = field(default_factory=dict)
     #: Project loaded while authorizing this Factory request.
     factory_project: Project | None = None
+    #: Authorize found the session isn't a team project's, so its call needn't ask again.
+    team_checked: bool = False
 
 
 class McpPolicyAdapter:
@@ -156,6 +163,8 @@ class McpPolicyAdapter:
         )
         if config is None:
             raise HTTPException(403, "MCP service is not selected for this session")
+        if await team_session(request, conv, ancestry):
+            raise HTTPException(403, NO_PERSONAL_SERVICES)
         registry: McpRegistry | None = getattr(request.app.state, "mcp_registry", None)
         if registry is None:
             raise HTTPException(404, "MCP gateway is not configured")
@@ -172,6 +181,7 @@ class McpPolicyAdapter:
             mcp_policy_actor(request, conv, caller),
             authorized_caller=caller,
             ancestry=ancestry,
+            team_checked=True,
         )
 
     async def _authorize_factory(
@@ -411,6 +421,7 @@ class McpPolicyAdapter:
                 name,
                 arguments,
                 context.credential_user,
+                team_checked=context.team_checked,
             )
 
         return await _handle_mcp_tools_call(

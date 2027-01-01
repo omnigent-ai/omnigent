@@ -195,7 +195,10 @@ def watcher_lock(
         raise OmnigentError(unread_message, code=ErrorCode.CONFLICT) from error
 
     def guard(current: ScheduledTask) -> None:
-        if watcher_target(current.prompt) != target or current.user_id != task.user_id:
+        if watcher_target(current.prompt) != target or (current.user_id, current.owner_team) != (
+            task.user_id,
+            task.owner_team,
+        ):
             raise OmnigentError("The automation changed; retry", code=ErrorCode.CONFLICT)
         if not factory.may_be_enabled() or not factory.enabled_for(current.user_id):
             return

@@ -12,8 +12,8 @@ export interface WatcherPending {
 }
 
 /**
- * The owner's buttons for a {@link ConnectionRow}'s actions slot. Pass them only to the
- * owner: the row wraps whatever it's given.
+ * The buttons for a caller who may manage the watcher. Pass them only to such a caller:
+ * the row wraps whatever it's given.
  */
 export function WatcherActions({
   label,
@@ -77,7 +77,7 @@ export function WatcherActions({
   );
 }
 
-/** The owner's notes in a row's details: why the watcher is in its state, then its task. */
+/** Notes for a caller who may manage the watcher: why the watcher is in its state, then its task. */
 export function WatcherDetails({
   canManage,
   reason,
@@ -106,7 +106,7 @@ export function WatcherDetails({
 
 const WRITES: readonly (keyof WatcherPending)[] = ["desiredState", "repair", "remove"];
 
-/** The owner's refused watcher writes, one alert each, in the buttons' order. */
+/** Refused watcher writes for an authorized caller, one alert each, in the buttons' order. */
 export function WatcherActionErrors({
   canManage,
   writes,
