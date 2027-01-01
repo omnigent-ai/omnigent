@@ -373,6 +373,7 @@ describe("MessageResponse", () => {
     expect(card.textContent).toContain("Mermaid couldn't parse line 3");
     expect(card.querySelector("code")?.textContent).toBe("Note over A,B: once; twice");
     expect(card.textContent).toContain("#59;");
+    expect(screen.queryByRole("button", { name: "View fullscreen" })).toBeNull();
   }, 15_000);
 
   it("gives prose a break opportunity for an unbroken run (OMNI-2900)", () => {
@@ -434,6 +435,7 @@ describe.each([true, false])("Mermaid fullscreen (embedded=%s)", (embedded) => {
       setEmbedRoot(embedded ? root : null);
       try {
         const { container } = render(content(), { container: root });
+        expect(screen.queryByTitle("View fullscreen")).toBeNull();
         await waitFor(
           () => {
             expect(container.querySelector('svg[id^="mermaid-"]')).not.toBeNull();
