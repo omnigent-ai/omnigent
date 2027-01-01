@@ -270,6 +270,13 @@ class SpaceAccess(ABC):
         del viewer_id, template_id, owner_id, owner_registration
         return False
 
+    def same_user(self, left: str, right: str) -> bool:
+        """Whether usernames *left* and *right* name one user, for the service's checks of
+        whether the viewer is the owner a space's settings name (a template's owner, and the
+        repair of settings that name someone else). The default compares them exactly; a
+        deployment whose usernames ignore case says so here."""
+        return left == right
+
     @property
     def lists_shared(self) -> bool:
         """Whether :meth:`shared_with` can list the spaces shared with a viewer.

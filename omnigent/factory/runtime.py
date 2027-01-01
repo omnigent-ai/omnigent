@@ -589,6 +589,9 @@ class FactoryRuntime:
         # It may make bounded blocking reads, so a caller on the event loop runs it in a
         # worker thread. ``None`` makes every project personal; a raise never reads as one.
         self.factory_team: Callable[[Project], FactoryTeam | None] | None = None
+        # Whether the deployment's Slack bot is in a channel, or None when it can't tell;
+        # read only through require_bot_in_channel(), in a worker thread.
+        self.slack_bot_in_channel: Callable[[Project, str], bool | None] | None = None
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.scheduled_task_store = scheduled_task_store

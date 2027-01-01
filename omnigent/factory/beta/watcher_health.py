@@ -15,6 +15,7 @@ from omnigent.factory.managed_tasks import (
     start_failed_reason,
     watcher_target,
 )
+from omnigent.factory.team import TEAM_EXECUTION_UNAVAILABLE
 from omnigent.server.scheduled.schedule import next_scheduled_time
 from omnigent.stores.conversation_store import (
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
@@ -289,7 +290,9 @@ def watcher_health(
             return WatcherHealth("paused")
         if not lead_started():
             return WatcherHealth("lead_not_started", "delivery_recovery")
-        return WatcherHealth("healthy")
+        # A team's watcher is ready, but this server refuses every run of it.
+        reason = TEAM_EXECUTION_UNAVAILABLE if task.owner_team else None
+        return WatcherHealth("healthy", reason=reason)
 
     health = WatcherHealth("needs_repair", "reconnect_account") if grant == "revoked" else decide()
     return health if can_manage else replace(health, action=None)

@@ -126,7 +126,7 @@ function renderMarkdown(
 }
 
 describe("assistant workspace markdown images", () => {
-  it("keys project images but leaves Markdown links unkeyed", async () => {
+  it("keys project images and sends Markdown links to the viewer page", async () => {
     window.__OMNIGENT_BASE_PATH__ = "/ui";
     window.__OMNIGENT_API_BASE_PATH__ = "/api";
     const content = "/v1/projects/project/files/file/content";
@@ -146,12 +146,11 @@ describe("assistant workspace markdown images", () => {
     );
     expect(screen.getByRole("img", { name: "Unprefixed" })).toHaveAttribute("src", `/ui${keyed}`);
     expect(screen.getByRole("img", { name: "UI-prefixed" })).toHaveAttribute("src", `/ui${keyed}`);
-    expect(screen.getByRole("link", { name: "Download" })).toHaveAttribute("href", `/ui${content}`);
-    expect(screen.getByRole("link", { name: "Old link" })).toHaveAttribute("href", `/ui${content}`);
-    expect(screen.getByRole("link", { name: "Other key" })).toHaveAttribute(
-      "href",
-      `/ui${content}?name=a%20b#section`,
-    );
+    for (const name of ["Download", "Old link", "Other key"])
+      expect(screen.getByRole("link", { name })).toHaveAttribute(
+        "href",
+        `${window.location.origin}/ui/projects/project?projectId=project&artifact=file`,
+      );
   });
 
   it.each([false, true])(

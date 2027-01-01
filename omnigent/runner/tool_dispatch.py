@@ -6590,12 +6590,18 @@ async def _execute_scheduled_task_tool(
                         "from sys_scheduled_task_list"
                     }
                 )
-            resp = await server_client.get(task_url, timeout=30.0)
+            resp = await server_client.get(task_url, headers=mutation_headers, timeout=30.0)
         elif tool_name == "sys_scheduled_task_list":
             # Includes reminders, which the list leaves out by default, so an agent
             # can find one to cancel.
             resp = await server_client.get(
-                "/v1/scheduled-tasks", params={"kind": "all"}, timeout=30.0
+                "/v1/scheduled-tasks",
+                params={
+                    "kind": "all",
+                    **({"after": cast(str, args["cursor"])} if args.get("cursor") else {}),
+                },
+                headers=mutation_headers,
+                timeout=30.0,
             )
         elif tool_name == "sys_scheduled_task_create":
             payload = {k: args[k] for k in _SCHEDULED_TASK_CREATE_FIELDS if k in args}
@@ -6712,7 +6718,9 @@ async def _execute_scheduled_task_tool(
                 resp = None
                 if project_name is not None:
                     # Confirm the task first so a bad id doesn't leave a new project behind.
-                    existing = await server_client.get(task_url, timeout=30.0)
+                    existing = await server_client.get(
+                        task_url, headers=mutation_headers, timeout=30.0
+                    )
                     if existing.status_code >= 400:
                         resp = existing
                     else:
@@ -8633,6 +8641,16 @@ async def _session_list_via_rest(
     filtered = created_by_this_session or needs_user
     sub_agents = [] if filtered else await _collect_sub_agents(conversation_id, server_client)
     failed_since = time.time() - _NEEDS_USER_FAILURE_MAX_AGE_S
+    scope_locally = (
+        cursor_state["sessions"][0] != _DISCOVERY_END
+        and include_archived
+        and visibility != "all"
+        and not await _server_scopes_archives(server_client)
+    )
+    viewer_id: str | None = None
+    viewer_resolved = True
+    if scope_locally:
+        viewer_resolved, viewer_id = await _session_list_viewer(server_client)
 
     def _keep(row: _JsonObject) -> bool:
         if created_by_this_session and row.get("created_by_session_id") != conversation_id:
@@ -8645,6 +8663,8 @@ async def _session_list_via_rest(
         page_limit = source_limit or limit or _SESSION_LIST_DEFAULT_LIMIT
         if cursor_state["sessions"][0] == _DISCOVERY_END:
             sessions_page = _DiscoveryPage([], False)
+        elif not viewer_resolved:
+            sessions_page = _DiscoveryPage([], False, failed=True)
         elif filtered:
             sessions_page = await _collect_filtered_sessions(
                 conversation_id,
@@ -8653,6 +8673,8 @@ async def _session_list_via_rest(
                 keep=_keep,
                 include_archived=include_archived,
                 visibility=visibility,
+                scope_locally=scope_locally,
+                viewer_id=viewer_id,
                 project=project,
                 after=cursor_state["sessions"][1],
                 limit=page_limit,
@@ -8666,6 +8688,8 @@ async def _session_list_via_rest(
                 conversation_id=conversation_id,
                 include_archived=include_archived,
                 visibility=visibility,
+                scope_locally=scope_locally,
+                viewer_id=viewer_id,
                 project=project,
                 after=cursor_state["sessions"][1],
                 limit=page_limit,
@@ -8736,6 +8760,8 @@ async def _collect_filtered_sessions(
     keep: Callable[[_JsonObject], bool],
     include_archived: bool,
     visibility: str,
+    scope_locally: bool,
+    viewer_id: str | None,
     project: str | None,
     after: str | None,
     limit: int,
@@ -8754,6 +8780,8 @@ async def _collect_filtered_sessions(
     :param keep: Whether a projected row belongs in the result.
     :param include_archived: Also list archived sessions.
     :param visibility: The server's ownership filter, e.g. ``"mine"``.
+    :param scope_locally: Apply the legacy archive ownership filter with *viewer_id*.
+    :param viewer_id: Resolved caller identity; ``None`` on an unauthenticated server.
     :param project: Optional project-name filter.
     :param after: Position from a previous call (:func:`_created_scan_position`), if any.
     :param limit: Rows the caller asked for; one extra match proves more remain.
@@ -8776,6 +8804,8 @@ async def _collect_filtered_sessions(
             conversation_id=conversation_id,
             include_archived=include_archived,
             visibility=visibility,
+            scope_locally=scope_locally,
+            viewer_id=viewer_id,
             project=project,
             after=server_after,
             limit=_AGENT_LIST_PAGE_LIMIT,
@@ -9156,6 +9186,8 @@ async def _collect_global_sessions(
     conversation_id: str | None = None,
     include_archived: bool = False,
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
+    scope_locally: bool,
+    viewer_id: str | None,
     project: str | None = None,
     after: str | None,
     limit: int,
@@ -9175,7 +9207,8 @@ async def _collect_global_sessions(
     An archive-inclusive ``mine``/``shared`` listing against a server that does
     not advertise ``session_list_scoped_archives`` lists ``all`` and keeps the
     rows whose ``owner`` matches the scope (see :func:`_session_row_in_scope`).
-    It fails closed when the caller's identity cannot be read.
+    The caller resolves capabilities and identity once before paging, failing
+    closed when the identity cannot be read.
 
     :param server_client: HTTP client pointed at the Omnigent server.
     :param agent_name: Optional agent-name filter; applied only when a
@@ -9186,26 +9219,18 @@ async def _collect_global_sessions(
     :param visibility: The server's ownership filter. ``"mine"`` (the
         sidebar's default) keeps other users' sessions out of an agent's
         view; ``"shared"`` / ``"all"`` rows also carry ``owner``.
+    :param scope_locally: Apply the legacy archive ownership filter with *viewer_id*.
+    :param viewer_id: Resolved caller identity; ``None`` on an unauthenticated server.
     :param after: Server cursor from the previous page, if any.
     :param limit: Maximum number of source rows to fetch.
     :returns: Projected global session entries and continuation metadata.
     """
     server_visibility = visibility
-    scope_locally = False
-    viewer_id: str | None = None
-    if (
-        include_archived
-        and visibility != "all"
-        and not await _server_scopes_archives(server_client)
-    ):
+    if scope_locally:
         # An older server drops archived rows under mine/shared, which would
         # hide a trigger manager's archived workers. List every accessible
         # session as before and apply the scope here, as the sidebar does.
-        resolved, viewer_id = await _session_list_viewer(server_client)
-        if not resolved:
-            return _DiscoveryPage([], False, failed=True)
         server_visibility = "all"
-        scope_locally = True
         limit = _AGENT_LIST_PAGE_LIMIT
     params: dict[str, str | int] = {
         "limit": limit,
