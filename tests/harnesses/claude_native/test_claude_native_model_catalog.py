@@ -19,7 +19,7 @@ import pytest
 from omnigent.harnesses.claude_native import main as claude_native
 from omnigent.inner import _proc
 from omnigent.models import model_catalog, model_catalog_store
-from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, GATEWAY_KIND
+from omnigent.onboarding.provider_config import load_providers
 from tests._helpers.polling import poll_until_async
 from tests._helpers.providers import isolate_provider_resolution
 
@@ -595,6 +595,15 @@ async def test_catalog_keeps_enabled_fable_and_future_picker_models(
     ]
 
 
+def _gateway_config(base_url: str) -> Any:
+    family = {"base_url": base_url, "api_key": "test-key"}
+    provider = {"kind": "gateway", "anthropic": family}
+    entry = load_providers({"providers": {"gateway": provider}})["gateway"]
+    config = claude_native._provider_config_for_native_claude(entry)
+    assert config is not None
+    return config
+
+
 async def test_catalog_keeps_canonical_rows_for_bare_id_gateway(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -636,17 +645,7 @@ async def test_catalog_keeps_canonical_rows_for_bare_id_gateway(
     monkeypatch.setattr(claude_native, "probe_claude_model_options", _fake_probe)
 
     # Create a gateway provider config with a mock transport.
-    config = claude_native.ClaudeNativeUcodeConfig(
-        env={},
-        model=None,
-        listing_provider=model_catalog.ResolvedModelProvider(
-            kind=GATEWAY_KIND,
-            family=ANTHROPIC_FAMILY,
-            base_url="https://gateway.example.com",
-            api_key="test-key",
-            detail="test gateway",
-        ),
-    )
+    config = _gateway_config("https://gateway.example.com")
 
     # Mock the listing fetch with the gateway handler.
     original_fetch = model_catalog._fetch_openai_compatible_listing
@@ -706,17 +705,11 @@ async def test_catalog_drops_bare_rows_when_configured_databricks_listing_is_und
         return original_fetch(provider, **kwargs)
 
     monkeypatch.setattr(model_catalog, "_fetch_openai_compatible_listing", _not_found_fetch)
-    config = claude_native.ClaudeNativeUcodeConfig(
-        env={},
-        model=None,
-        listing_provider=model_catalog.ResolvedModelProvider(
-            kind=GATEWAY_KIND,
-            family=ANTHROPIC_FAMILY,
-            base_url="https://example.cloud.databricks.com/ai-gateway/anthropic",
-            api_key="test-key",
-            detail="databricks gateway",
-        ),
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.is_databricks_ai_gateway_url",
+        lambda url: url == "https://gateway.example/ai-gateway/anthropic",
     )
+    config = _gateway_config("https://gateway.example/ai-gateway/anthropic")
 
     catalog = await claude_native.claude_model_catalog(config)
 

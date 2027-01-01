@@ -23,7 +23,7 @@ import sys
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
@@ -14025,9 +14025,8 @@ def _anthropic_gateway_listing_provider(base_url: str = "https://litellm.example
 def _listing_gateway_config(base_url: str = "https://litellm.example") -> Any:
     # Mirror _provider_config_for_native_claude: the listing provider's base_url
     # is the same value written to ANTHROPIC_BASE_URL.
-    return claude_native.ClaudeNativeUcodeConfig(
-        env={"ANTHROPIC_BASE_URL": base_url},
-        api_key_helper="printf token",
+    return replace(
+        _gateway_probe_config(ANTHROPIC_BASE_URL=base_url),
         listing_provider=_anthropic_gateway_listing_provider(base_url),
     )
 
@@ -14240,13 +14239,9 @@ def test_catalog_fingerprint_includes_listing_endpoint(
     """A config carrying a listing endpoint fingerprints distinctly from one without."""
     _point_claude_at(monkeypatch, tmp_path / "claude")
     (tmp_path / "claude").write_text("binary")
-    base_env = {"ANTHROPIC_BASE_URL": "https://gw.example/anthropic"}
-    cfg_plain = claude_native.ClaudeNativeUcodeConfig(
-        env=dict(base_env), api_key_helper="printf t"
-    )
-    cfg_listing = claude_native.ClaudeNativeUcodeConfig(
-        env=dict(base_env),
-        api_key_helper="printf t",
+    cfg_plain = _gateway_probe_config()
+    cfg_listing = replace(
+        cfg_plain,
         listing_provider=_anthropic_gateway_listing_provider("https://gw.example"),
     )
     assert claude_native.claude_catalog_fingerprint(
@@ -15232,8 +15227,6 @@ async def test_resolve_native_claude_config_connect_broker_fallback(
     fields = identity_create_fields({"model": role_model} if role_model else {}, explicit=())
     bridge_dir = _test_bridge_dir(tmp_path, monkeypatch)
     if stale_catalog:
-        from dataclasses import replace
-
         from omnigent.runner.native.orchestration import (
             _auto_create_claude_terminal,
             _cancel_auto_forwarder_task,
