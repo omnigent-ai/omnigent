@@ -12012,6 +12012,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             page_size = 500
             max_examined = 10_000
             examined = 0
+            try:
+                decoded_excl = uuid_to_bytes(exclude_conversation_id)
+                excluded_conv_id = (
+                    decoded_excl.hex() if len(decoded_excl) == 16 else exclude_conversation_id
+                )
+            except ValueError:
+                excluded_conv_id = exclude_conversation_id
             release_shared_read_session(self._engine)
             matched_ids: list[str] = []
             scanned_candidates = 0
@@ -12045,7 +12052,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     page = list(meta_sess.execute(meta_stmt).all())
                 examined += len(page)
                 for cand_id, cand_ws, ws_matches in page:
-                    if cand_id == exclude_conversation_id or cand_ws is None:
+                    if cand_id == excluded_conv_id or cand_ws is None:
                         continue
                     if include_subdirectories and windows_workspace:
                         # Preserve legacy Windows ceiling: count every non-null host
