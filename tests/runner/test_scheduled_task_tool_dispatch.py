@@ -80,7 +80,12 @@ class _RecordingClient:
         )
 
     async def get(
-        self, url: str, *, params: dict[str, str] | None = None, timeout: object = None
+        self,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: object = None,
     ) -> _Resp:
         self.calls.append(("GET", url, params))
         if url == "/v1/projects":
@@ -753,10 +758,15 @@ class _ProjectsClient(_RecordingClient):
         self.list_failure = list_failure
 
     async def get(
-        self, url: str, *, params: dict[str, str] | None = None, timeout: object = None
+        self,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: object = None,
     ) -> _Resp:
         if url != "/v1/projects":
-            return await super().get(url, params=params, timeout=timeout)
+            return await super().get(url, params=params, headers=headers, timeout=timeout)
         self.calls.append(("GET", url, params))
         if isinstance(self.list_failure, httpx.HTTPError):
             raise self.list_failure
@@ -1000,12 +1010,17 @@ def test_create_schema_accepts_a_null_project_id() -> None:
 async def test_update_by_name_on_an_unknown_task_creates_no_project() -> None:
     class _MissingTaskClient(_ProjectsClient):
         async def get(
-            self, url: str, *, params: dict[str, str] | None = None, timeout: object = None
+            self,
+            url: str,
+            *,
+            params: dict[str, str] | None = None,
+            headers: dict[str, str] | None = None,
+            timeout: object = None,
         ) -> _Resp:
             if url.startswith("/v1/scheduled-tasks/"):
                 self.calls.append(("GET", url, None))
                 return _Resp(status_code=404, body={"detail": "Scheduled task not found"})
-            return await super().get(url, params=params, timeout=timeout)
+            return await super().get(url, params=params, headers=headers, timeout=timeout)
 
     client = _MissingTaskClient([])
     out = await _execute_scheduled_task_tool(
@@ -1374,7 +1389,12 @@ class _ReminderClient(_RecordingClient):
         self.get_params: list[dict[str, str] | None] = []
 
     async def get(
-        self, url: str, *, params: dict[str, str] | None = None, timeout: object = None
+        self,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: object = None,
     ) -> _Resp:
         self.calls.append(("GET", url, None))
         self.get_params.append(params)
