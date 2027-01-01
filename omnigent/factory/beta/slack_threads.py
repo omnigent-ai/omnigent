@@ -19,7 +19,12 @@ from omnigent.factory.beta.reply_settings import (
 )
 from omnigent.factory.beta.slack_forwarding import project_router
 from omnigent.factory.beta.slack_link import BINDING_KIND, CLAIM_KIND
-from omnigent.factory.beta.slack_reply import record_reply_outcome, reserve_reply
+from omnigent.factory.beta.slack_reply import (
+    record_reply_outcome,
+    replies_per_hour,
+    replies_per_thread_per_hour,
+    reserve_reply,
+)
 from omnigent.factory.beta.store import CLAIM_HOLDER_KEY, WORKSPACE_SCOPE, BetaStoreError
 from omnigent.factory.managed_tasks import SLACK
 from omnigent.factory.signoffs import label_values
@@ -181,7 +186,8 @@ def slot_tool(call: BetaToolCall) -> str:
         raise BetaStoreError("Factory is off; do not post")
     if result.status == "rate_limited":
         raise BetaStoreError(
-            "Slack reply limit reached (10 per thread and 20 per project each hour); "
+            f"Slack reply limit reached ({replies_per_thread_per_hour()} per thread and "
+            f"{replies_per_hour()} per project each hour); "
             f"do not post; try again after {result.retry_after}s"
         )
     if result.status == "refused_before_send":

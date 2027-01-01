@@ -2511,12 +2511,13 @@ def _saved_task(store: SqlAlchemyScheduledTaskStore, **kwargs: Any) -> Scheduled
     if kwargs.get("execution_target") != "managed_sandbox":
         kwargs.setdefault("workspace", "/repo")
         kwargs.setdefault("host_id", _HOST_ID)
+    user_id = kwargs.pop("user_id", None)
     task = store.create(
         uuid.uuid4().hex,
         "nightly",
         "do the thing",
         "FREQ=HOURLY",
-        None,
+        user_id,
         _AGENT_ID,
         "UTC",
         **kwargs,
@@ -2580,6 +2581,100 @@ async def test_recovery_decides_a_connected_host_run_from_its_session(
     executor = ClaimedRunExecutor(_deps(store, conversation_store=conversations))
 
     assert await executor.recover(_expired_run(task)) == expected
+
+
+@pytest.mark.parametrize("start", ["due", "run_now", "event"])
+@pytest.mark.parametrize("session_mode", ["new", "continue"])
+async def test_a_team_task_is_claimed_and_its_run_refused_before_any_launch(
+    store, monkeypatch, session_mode, start
+) -> None:
+    """Claim team runs normally, then refuse before owner/session/host work; recovery must
+    not retry them."""
+    from omnigent.server.scheduled import session_triggers
+    from omnigent.server.scheduled.schedule import event_trigger_key
+
+    creator = "creator@example.test"
+    if start == "event":
+        task = store.create(
+            uuid.uuid4().hex,
+            "watcher",
+            "Review the finished session.",
+            session_triggers.EVENT_TRIGGER_RULE,
+            creator,
+            _AGENT_ID,
+            "UTC",
+            workspace="/repo",
+            host_id=_HOST_ID,
+            trigger_config={"provider": "omnigent", "events": ["turn.completed"]},
+            owner_team="team-a",
+            session_mode=session_mode,
+        )
+        key = event_trigger_key("omnigent", "s1:turn.completed:resp_1")
+        recorded = store.record_event_run(
+            task, now=1_000, trigger_key=key, host_id=_HOST_ID, max_runs_per_minute=10
+        )
+        assert recorded == "recorded"
+        clock = FakeClock(1_001)
+    else:
+        task = _saved_task(store, user_id=creator, owner_team="team-a", session_mode=session_mode)
+        # Run now starts before the task's next occurrence is due.
+        clock = FakeClock(task.next_run_at - (60 if start == "run_now" else 0))
+    conversations = _ConversationStore()
+    hosts = FakeHostStore()
+    dispatch = AsyncMock()
+    entered: list[str] = []
+
+    @contextlib.asynccontextmanager
+    async def owner_identity(fired: ScheduledTask) -> AsyncIterator[None]:
+        entered.append(fired.id)
+        yield
+
+    rendered: list[Any] = []
+    monkeypatch.setattr(
+        session_triggers, "render_events_prompt", lambda *args, **kwargs: rendered.append(args)
+    )
+
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            host_store=hosts,
+            # The creator is gone, so even an owner check would disable the task.
+            permission_store=FakePermissionStore(users=set()),
+        ),
+        fire_identity=owner_identity,
+        launch_dispatch=dispatch,
+    )
+    scheduler = PersistentTaskScheduler(store, executor.fire, executor.recover, now=clock.now)
+    session_triggers.configure(store, conversations, None, is_enabled=lambda: True)
+    try:
+        if start == "run_now":
+            assert await scheduler.run_now(task) is not None
+        await scheduler.poll_once()
+        await _drain(scheduler)
+    finally:
+        session_triggers.configure(None)
+
+    assert getattr(store.get(task.id), "state", None) == "active"
+    [run] = _runs(store, task)
+    assert (run.status, run.error_code, run.error, run.conversation_id) == (
+        "failed",
+        "team_execution_unavailable",
+        "Team execution is not available yet.",
+        None,
+    )
+    assert (entered, rendered) == ([], [])
+    assert (conversations.ids, hosts.reads) == ([], 0)
+    dispatch.assert_not_awaited()
+    # A personal task's interrupted startup that never sent its prompt is retried.
+    recovering = _RecoveryConversationStore(
+        _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID),
+        live_status="idle",
+        items=[_RUNNER_STARTED],
+    )
+    recovery = ClaimedRunExecutor(_deps(store, conversation_store=recovering))
+    assert await recovery.recover(_expired_run(_saved_task(store))) == "unsent"
+    assert await recovery.recover(_expired_run(task)) == "failed"
 
 
 def test_a_continue_tasks_runs_share_one_sandbox_identity() -> None:

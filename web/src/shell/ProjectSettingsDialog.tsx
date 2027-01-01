@@ -910,6 +910,7 @@ export function ProjectSettingsDialog({
 
           {projectId !== null && (
             <FactoryOptInField
+              projectName={projectName}
               projectId={projectId}
               onOpenLead={closeForLead}
               onEnabledChange={reportFactoryEnabled}

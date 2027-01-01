@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { FactoryIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -14,6 +14,7 @@ import {
 } from "@/lib/factoryApi";
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
 import { useNavigate } from "@/lib/routing";
+import { creatorControlsFor } from "./useFactoryProject";
 import { projectNeedsSetup } from "./FactorySetupProject";
 import { projectLeadLandingPath } from "./projectHomeNavigation";
 import { useStartFactoryLead } from "./useFactoryLead";
@@ -33,21 +34,21 @@ const ENABLE_RUNTIME_GUIDANCE: Record<FactoryRuntimeConfigIssue["code"], string>
     "Choose and save an absolute working directory in project settings before turning on Factory.",
 };
 
-/** The shared owner-only control; creation saves the choice after the project exists. */
+/** The shared creator-controls control; creation saves the choice after the project exists. */
 export function FactoryOptInControl({
-  owner,
+  creatorControls,
   checked,
   disabled,
   onCheckedChange,
   saveImmediately = true,
 }: {
-  owner: boolean;
+  creatorControls: boolean;
   checked: boolean;
   disabled?: boolean;
   onCheckedChange: (enabled: boolean) => void;
   saveImmediately?: boolean;
 }) {
-  if (!owner) return null;
+  if (!creatorControls) return null;
   return (
     <div className="flex flex-col gap-1 text-sm">
       <div className="flex items-center justify-between gap-3">
@@ -71,9 +72,10 @@ export function FactoryOptInControl({
   );
 }
 
-/** Mount the Factory request only for the owner while their personal rollout is enabled. */
+/** Read the server capability before offering the Factory switch. */
 export function FactoryOptInField({
   projectId,
+  projectName,
   onEnabledChange,
   onPendingChange,
   onOpenLead,
@@ -81,6 +83,7 @@ export function FactoryOptInField({
   disabled = false,
 }: {
   projectId: string;
+  projectName?: string;
   onEnabledChange?: (enabled: boolean) => void;
   onOpenLead?: () => boolean;
   onPendingChange?: (pending: boolean) => void;
@@ -90,10 +93,19 @@ export function FactoryOptInField({
   const featureOn = isFeatureEnabled(useServerInfo(), "factory");
   const projects = useProjects({ enabled: featureOn });
   const own = projects.data?.find((project) => project.id === projectId);
-  return featureOn && own ? (
-    <OwnerFactorySwitch
+  const settings = useQuery({
+    queryKey: factoryKeys.optIn(projectId),
+    queryFn: () => getFactoryOptInSettings(projectId),
+    enabled: featureOn,
+    retry: false,
+  });
+  const creatorControls = creatorControlsFor(settings.data, own !== undefined);
+  return featureOn && creatorControls ? (
+    <ProjectFactorySwitch
+      settings={settings}
       key={projectId}
-      projectName={own.name}
+      projectName={projectName ?? own?.name ?? ""}
+      owner={own !== undefined}
       onOpenLead={onOpenLead}
       projectId={projectId}
       onEnabledChange={onEnabledChange}
@@ -104,7 +116,9 @@ export function FactoryOptInField({
   ) : null;
 }
 
-function OwnerFactorySwitch({
+function ProjectFactorySwitch({
+  settings,
+  owner,
   projectName,
   projectId,
   onEnabledChange,
@@ -120,18 +134,16 @@ function OwnerFactorySwitch({
   prepareEnable?: () => Promise<ProjectConfig | undefined>;
   disabled: boolean;
   projectName: string;
+  owner: boolean;
+  settings: UseQueryResult<FactorySettings | null, Error>;
 }) {
   const navigate = useNavigate();
   const projectKanban = useProjectKanbanEnabled();
   const startLead = useStartFactoryLead();
   const queryClient = useQueryClient();
-  const projectConfig = useProjectConfig(projectId);
+  const projectConfig = useProjectConfig(owner ? projectId : null);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
-  const settings = useQuery({
-    queryKey: factoryKeys.optIn(projectId),
-    queryFn: () => getFactoryOptInSettings(projectId),
-    retry: false,
-  });
+
   const toggle = useMutation({
     mutationFn: async (enabled: boolean) => {
       if (enabled && prepareEnable) {
@@ -166,6 +178,7 @@ function OwnerFactorySwitch({
     [onEnabledChange, onPendingChange],
   );
   const changeEnabled = (next: boolean) => {
+    if (next && !owner) return;
     setRuntimeError(null);
     if (next && !prepareEnable) {
       if (projectConfig.isPending) {
@@ -206,12 +219,21 @@ function OwnerFactorySwitch({
   return (
     <div className="flex flex-col gap-1 text-sm">
       <FactoryOptInControl
-        owner
+        creatorControls
         checked={enabled}
-        disabled={disabled || settings.isPending || settings.isError || toggle.isPending}
+        disabled={
+          disabled ||
+          settings.isPending ||
+          settings.isError ||
+          toggle.isPending ||
+          (!enabled && !owner)
+        }
         onCheckedChange={changeEnabled}
         saveImmediately={!prepareEnable}
       />
+      {!owner && (
+        <p className="text-muted-foreground">Only the project owner can turn Factory back on.</p>
+      )}
       {prepareEnable && (
         <p className="text-muted-foreground">
           Factory turns on or off right away; turning it on also saves the settings above.

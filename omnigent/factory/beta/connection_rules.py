@@ -27,10 +27,15 @@ from omnigent.factory.connectors.types import (
 )
 from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS
 from omnigent.server.auth import canonical_owner
+from omnigent.server.routes.scheduled_task_permissions import (
+    ConnectionOwner,
+    scheduled_task_owner_id,
+)
 from omnigent.util.uuid import parse_uuid
 
 if TYPE_CHECKING:
-    from omnigent.entities import Project
+    from omnigent.entities import Project, ScheduledTask
+    from omnigent.factory.team import FactoryTeam
 
 _logger = logging.getLogger(__name__)
 
@@ -92,10 +97,21 @@ class ConnectionRule:
         return rule
 
 
-def connection_owner(project: Project | None) -> str | None:
-    """The user *project*'s connection rules belong to: its owner, or the local user on a
-    single-user server, as each rule's ``account_ref.principal_user_id`` records it."""
-    return canonical_owner(project.user_id) if project is not None else None
+def connection_owner(project: Project, team: FactoryTeam | None = None) -> ConnectionOwner:
+    """Who *project*'s connections belong to: its verified *team*, or else its owner, or the
+    local user on a single-user server, as each rule's ``account_ref.principal_user_id``
+    records it."""
+    if team is not None:
+        return ConnectionOwner("team", team.owner_team)
+    return ConnectionOwner("user", canonical_owner(project.user_id))
+
+
+def stored_connection_owner(principal: str | None, task: ScheduledTask | None) -> ConnectionOwner:
+    """Who a connection whose account names *principal* belongs to, once its project is gone:
+    its stored watcher *task*'s owner if *principal* created it, and otherwise *principal*."""
+    if task is not None and task.user_id == scheduled_task_owner_id(principal):
+        return ConnectionOwner.of(task)
+    return ConnectionOwner("user", principal)
 
 
 #: The ``source_scope`` field holding each provider's stable source id.

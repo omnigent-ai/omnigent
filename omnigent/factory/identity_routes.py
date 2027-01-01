@@ -19,6 +19,7 @@ from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation
 from omnigent.factory import identities
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
+from omnigent.factory.access import manager_in_person as is_manager_in_person
 from omnigent.factory.identity_sessions import start_identity_session, unbound_sandbox_start
 from omnigent.factory.identity_store import (
     IDENTITY_INSTRUCTIONS_MAX_BYTES,
@@ -377,7 +378,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             launch_request=request,
             **body.model_dump(exclude_unset=True),
         )
-        if caller.source_session_id is None and caller.level_cap is None:
+        if is_manager_in_person(caller):
             try:
                 started = await start_identity_session(
                     request,
