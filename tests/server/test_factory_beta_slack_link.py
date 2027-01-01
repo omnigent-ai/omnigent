@@ -41,6 +41,7 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.factory_team import team_hook
 from tests._helpers.home_space import share_project
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
@@ -141,11 +142,6 @@ def _connect_manager_host(
 
 
 TEAM_HOOK_ERROR = "team directory unavailable"
-
-
-def _unreadable_team(_project: Any) -> None:
-    """A team hook that can't read the deployment's teams."""
-    raise RuntimeError(TEAM_HOOK_ERROR)
 
 
 def _links(project: str) -> str:
@@ -777,7 +773,7 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(
     assert (await _link(client, project)).status_code == 403
 
     # Settings read an unreadable team as unavailable; a new link fails without a claim.
-    app.state.factory.factory_team = _unreadable_team
+    team_hook(app.state.factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
     assert await available() is False
     assert (await _link(client, project)).status_code == 503
     assert _claim(app) is None
@@ -803,7 +799,7 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(
 
     # A retry for the linked channel fails the same way and leaves the link and claim alone.
     before = _stored(app, project)
-    app.state.factory.factory_team = _unreadable_team
+    team_hook(app.state.factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
     assert (await _link(client, project)).status_code == 503
     assert _stored(app, project) == before
 
@@ -853,8 +849,10 @@ async def test_slack_controls_refuse_callers_without_the_creators_controls(
     linked = (await _link(client, project)).json()
     if level is not None:
         share_project(db_uri, project, BOB, level)
-    if team != "team":
-        app.state.factory.factory_team = None if team == "personal" else _unreadable_team
+    if team == "personal":
+        app.state.factory.factory_team = None
+    elif team != "team":
+        team_hook(app.state.factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
     headers = _from_agent(db_uri, BOB) if who == "managers_session" else BOB_HEADERS
     link, before = f"{_links(project)}/{linked['id']}", _stored(app, project)
     settings = {"allow_lead_reply": False, "ask_ticket_link": False, "post_as_bot": True}
@@ -940,7 +938,7 @@ async def test_a_team_managers_link_needs_the_bot_in_its_channel(
     assert ("linked", BOB) in {(event["action"], event["actor"]) for event in audit}
     factory.factory_team = None
     assert [await creator_controls(), await creator_controls(BOB_HEADERS)] == [True, False]
-    factory.factory_team = _unreadable_team
+    team_hook(factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
     assert await creator_controls() is False
 
 
@@ -2355,7 +2353,7 @@ async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
             return doc.payload, app.state.scheduled_task_store.get(task_id)
 
         before = saved()
-        app.state.factory.factory_team = _unreadable_team
+        team_hook(app.state.factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
         try:
             assert (await client.post(f"{path}/{action}")).status_code == 503
         finally:
@@ -2827,7 +2825,7 @@ async def test_a_failing_team_hook_fails_link_reads_rather_than_read_as_personal
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     assert (await _link(client, project)).is_success
 
-    app.state.factory.factory_team = _unreadable_team
+    team_hook(app.state.factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
     assert (await client.get(_links(project))).status_code == 503
     # The summary counts links by state, and no rule provider posts as the bot, so neither
     # reads the team.
@@ -2843,7 +2841,7 @@ async def test_a_failing_team_hook_fails_link_writes_before_they_write(
     app, client, project, binding, _ = await _manager(make)
     fresh = await _project(client, db_uri)
 
-    app.state.factory.factory_team = _unreadable_team
+    team_hook(app.state.factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
     with recorded_statements(engines=[sa.Engine], own_work_only=True) as statements:
         assert (await _link(client, fresh, "C0SECOND")).status_code == 503
         assert (await client.post(f"{_links(project)}/{binding['id']}/pause")).status_code == 503

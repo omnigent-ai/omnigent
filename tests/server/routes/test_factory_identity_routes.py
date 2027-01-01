@@ -1952,7 +1952,9 @@ async def test_a_team_projects_manager_in_person_reads_owner_only_settings_for_o
         error=RuntimeError("teams unavailable") if who == "unreadable" else None,
     )
     single = await client.get(_url(project_id, f"/{roles[0]}"), headers=headers)
+    got = len(calls)
     listed = await client.get(_url(project_id), headers=headers)
+    reads = (got, len(calls) - got)
     assert single.status_code == listed.status_code == 200, (single.text, listed.text)
     shown = who in ("owner", "owner_agent", "manager")
     views = [single.json(), *(row for row in listed.json()["data"] if row["id"] in roles)]
@@ -1960,33 +1962,33 @@ async def test_a_team_projects_manager_in_person_reads_owner_only_settings_for_o
     for view in views:
         assert view["session_overrides"] == (overrides if shown else {"model": "m1"})
         assert view.get("agent_id") == (agent_id if shown else None)
-    # On main a personal project's Manager learns it is personal from the hook as well.
+    # Team reads by the get, then by the list. A personal project's Manager reads the team
+    # too, to learn that the project is personal.
     assert (
-        len(calls)
+        reads
         == {
-            "owner": 0,
-            "owner_agent": 0,
-            "manager": 2,
-            "manager_agent": 0,
-            "capped": 0,
-            "editor": 0,
-            "personal_manager": 2,
-            "unreadable": 2,
+            "owner": (0, 0),
+            "owner_agent": (0, 0),
+            "manager": (1, 1),
+            "manager_agent": (0, 0),
+            "capped": (0, 0),
+            "editor": (0, 0),
+            "personal_manager": (1, 1),
+            "unreadable": (1, 1),
         }[who]
     )
 
 
-@pytest.mark.parametrize("key", list(LAUNCH_OVERRIDES))
-async def test_a_team_projects_manager_in_person_sets_and_clears_each_launch_override(
-    board: Any, db_uri: str, tmp_path: Path, key: str
+async def test_a_team_projects_manager_in_person_sets_and_clears_a_launch_override(
+    board: Any, db_uri: str, tmp_path: Path
 ) -> None:
-    """A team project's Manager in person sets, changes and clears each launch override and
+    """A team project's Manager in person sets, changes and clears a launch override and
     the agent, reading the team once for each write that names one, and never for an edit
     that doesn't. Their agent is refused, and a team that can't be read refuses the write."""
     client, app, project_id = board
     _share(db_uri, project_id, LEVEL_MANAGE)
     calls = team_hook(app.state.factory, TEAM)
-    value, other = LAUNCH_OVERRIDES[key]
+    key, (value, other) = "host_id", LAUNCH_OVERRIDES["host_id"]
     agent_id = _server_agent(db_uri, tmp_path)
     created = await client.post(
         _url(project_id),
@@ -1998,40 +2000,45 @@ async def test_a_team_projects_manager_in_person_sets_and_clears_each_launch_ove
         agent_id,
         {key: value},
     )
-    url = _url(project_id, f"/{created.json()['id']}")
+    reads, url = {"create": len(calls)}, _url(project_id, f"/{created.json()['id']}")
     stored = app.state.factory.identities.get_identity
-    calls.clear()
-    changed = await client.patch(url, json={"session_overrides": {key: other}}, headers=AS_BOB)
+
+    async def patch(step: str, body: dict[str, Any], headers: dict[str, str] = AS_BOB) -> Any:
+        calls.clear()
+        response = await client.patch(url, json=body, headers=headers)
+        reads[step] = len(calls)
+        return response
+
+    changed = await patch("change", {"session_overrides": {key: other}})
     assert changed.status_code == 200 and changed.json()["session_overrides"] == {key: other}
-    tuned = await client.patch(url, json={"session_overrides": MANAGER_OVERRIDES}, headers=AS_BOB)
-    assert tuned.status_code == 200 and len(calls) == 1, tuned.text
+    tuned = await patch("tune", {"session_overrides": MANAGER_OVERRIDES})
+    assert tuned.status_code == 200, tuned.text
     assert stored(project_id, created.json()["id"]).session_overrides == {
         key: other,
         **MANAGER_OVERRIDES,
     }
-    agent = await client.patch(
-        url, json={"session_overrides": {key: value}}, headers=_from_agent(db_uri, BOB)
-    )
+    agent = await patch("agent", {"session_overrides": {key: value}}, _from_agent(db_uri, BOB))
     assert agent.status_code == 403, agent.text
-    cleared = await client.patch(
-        url, json={"agent_id": None, "session_overrides": {key: None}}, headers=AS_BOB
-    )
+    cleared = await patch("clear", {"agent_id": None, "session_overrides": {key: None}})
     assert cleared.status_code == 200, cleared.text
     assert (cleared.json()["agent_id"], cleared.json()["owner_set"]) == (None, [])
-    team_hook(app.state.factory, None, error=RuntimeError("teams unavailable"))
-    unread = await client.patch(url, json={"session_overrides": {key: value}}, headers=AS_BOB)
+    calls = team_hook(app.state.factory, None, error=RuntimeError("teams unavailable"))
+    unread = await patch("unreadable", {"session_overrides": {key: value}})
     assert unread.status_code == 503, unread.text
     assert stored(project_id, created.json()["id"]).session_overrides == {}
+    # The store's test runs every owner-only key; the routes need only one.
+    assert reads == {"create": 1, "change": 1, "tune": 0, "agent": 0, "clear": 1, "unreadable": 1}
 
 
 async def test_a_team_projects_manager_chooses_a_project_or_server_agent_not_the_owners_own(
     board: Any, db_uri: str, tmp_path: Path
 ) -> None:
     """Only the owner gives a role one of the owner's personal agents, whether a Manager
-    names it or copies it from another role. An echo of the owner's choice still saves."""
+    names it or copies it from another role. An echo of the owner's choice still saves, and
+    a Manager's copy reads the team once where the owner's reads none."""
     client, app, project_id = board
     _share(db_uri, project_id, LEVEL_MANAGE)
-    team_hook(app.state.factory, TEAM)
+    calls = team_hook(app.state.factory, TEAM)
     executor = {
         "type": "omnigent",
         "config": {"harness": "claude-native", "permission_mode": "default"},
@@ -2054,17 +2061,23 @@ async def test_a_team_projects_manager_chooses_a_project_or_server_agent_not_the
         _url(project_id, f"/{plain}"), json={"agent_id": server}, headers=AS_BOB
     )
     assert served.status_code == 200, served.text
-    copied = await client.put(
-        f"/v1/projects/{project_id}/factory/identities/{plain}/placement",
-        json={
-            "agent": {"from": "identity", "identity_id": chosen},
-            "expected": dict.fromkeys(("host_id", "workspace", "use_worktree", "base_branch"))
-            | {"agent_id": server},
-        },
-        headers=AS_BOB,
-    )
+    placement = f"/v1/projects/{project_id}/factory/identities/{plain}/placement"
+    copy = {
+        "agent": {"from": "identity", "identity_id": chosen},
+        "expected": dict.fromkeys(("host_id", "workspace", "use_worktree", "base_branch"))
+        | {"agent_id": server},
+    }
+    calls.clear()
+    copied = await client.put(placement, json=copy, headers=AS_BOB)
+    reads = {"manager": len(calls)}
     assert copied.status_code == 422 and PROJECT_OR_SERVER_AGENT in copied.text
     assert app.state.factory.identities.get_identity(project_id, plain).agent_id == server
+    calls.clear()
+    owned = await client.put(placement, json=copy, headers=AS_ALICE)
+    reads["owner"] = len(calls)
+    assert owned.status_code == 200, owned.text
+    assert app.state.factory.identities.get_identity(project_id, plain).agent_id == personal
+    assert reads == {"manager": 1, "owner": 0}
 
 
 async def test_a_manager_still_sets_model_effort_cost_control_and_subagent_routing(

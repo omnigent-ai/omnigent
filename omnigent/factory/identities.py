@@ -875,7 +875,7 @@ def create_identity(
     if not isinstance(agent_id, str):
         # The role's agent bundle is copied next; refuse the create first, by
         # every check the store makes, so no bundle is copied for a role the
-        # store is sure to refuse. The store re-runs each check under its lock.
+        # store is sure to refuse. The store re-runs those under its lock.
         factory.identities.check_identity_creation(
             caller.project.id,
             actor_user_id=caller.principal_id,
@@ -885,8 +885,8 @@ def create_identity(
             created_by_session_id=caller.source_session_id,
             agent_id=agent_id,
             # The caller already holds this project; the precheck re-reads
-            # nothing it can take from the snapshot. The create re-runs every
-            # check under the project's lock.
+            # nothing it can take from the snapshot. The create re-runs the
+            # store's checks under the project's lock, but not the agent check.
             project=caller.project,
             creator_controls=creator,
         )

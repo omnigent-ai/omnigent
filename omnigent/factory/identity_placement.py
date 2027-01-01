@@ -563,8 +563,9 @@ def create_identity_placement_router(access: FactoryAccess) -> APIRouter:
             raise _unlisted() from exc
         if body.placement is None and body.agent is None:
             raise _unlisted()
-        # A team project's Manager reads the team before the write, where a team that
-        # can't be read refuses it; only the owner chooses their personal agents.
+        # A non-owner Manager who names an agent reads the team first; a team that can't be
+        # read refuses the write. On a team project that Manager copies only project or
+        # server agents; on a personal project, any agent the owner chose.
         personal = caller.is_owner or not await asyncio.to_thread(
             creator_controls, factory, caller, needed=body.agent is not None
         )

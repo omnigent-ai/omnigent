@@ -1155,8 +1155,8 @@ class SqlAlchemyProjectIdentityStore:
                     scan_text(stored_instructions, "identity.instructions", found)
                 )
         agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
-        named = named_overrides(session_overrides) if session_overrides is not None else None
-        stored_overrides = _overrides(named) if named is not None else None
+        named = named_overrides(session_overrides or {})
+        stored_overrides = _overrides(named) if session_overrides is not None else None
 
         def write(session: Session) -> tuple[ProjectIdentity, ProjectIdentity] | None:
             require_active_account(session, actor_user_id)
@@ -1222,7 +1222,7 @@ class SqlAlchemyProjectIdentityStore:
                 row.agent_id = _agent_reference(agent_id)
             elif stored_claim is not None and row.agent_id is None:
                 row.agent_id = stored_claim
-            if session_overrides is not None and named is not None:
+            if session_overrides is not None:
                 next_overrides = stored_overrides
                 if by_agent or project.user_id != actor_user_id:
                     # A key the request names, even as null, isn't kept.
