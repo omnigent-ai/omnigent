@@ -39,6 +39,7 @@ off unique sentinel strings — no dependence on model output.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import httpx
 from playwright.sync_api import Page, expect
@@ -55,6 +56,7 @@ _QUEUE_MSG_A = "sentinel-queue-a-4d1e first of two"
 _QUEUE_MSG_B = "sentinel-queue-b-8c6f second of two"
 _RELOAD_MSG_A = "sentinel-reload-a-2b7c hold this turn open"
 _RELOAD_MSG_B = "sentinel-reload-b-6e0d queued behind it"
+_RELOAD_IMAGE = Path(__file__).resolve().parents[2] / "resources" / "test_image.png"
 
 # Equal-length tokens: the mock routes a request to the rightmost match, so B's
 # turn (whose history also carries A) gets B's queue.
@@ -271,7 +273,7 @@ def test_queued_message_returns_to_the_composer_after_a_reload(
     seeded_session: tuple[str, str],
     mock_llm_server_url: str,
 ) -> None:
-    """A message queued behind a running turn is back in the composer after a reload."""
+    """A queued message and its image are back in the composer after a reload."""
     base_url, session_id = seeded_session
     # Title generation sends the same text and can take a gate of its own.
     configure_mock_llm(
@@ -288,13 +290,19 @@ def test_queued_message_returns_to_the_composer_after_a_reload(
         poll_until(
             lambda: httpx.get(f"{mock_llm_server_url}/gate/pending", timeout=5.0).json()["pending"]
         )
-        _send(page, _RELOAD_MSG_B)
+        page.get_by_label("Message the agent").fill(_RELOAD_MSG_B)
+        page.locator('input[type="file"][accept*="image/"]').set_input_files(str(_RELOAD_IMAGE))
+        image_chip = page.get_by_role("button", name=f"Remove {_RELOAD_IMAGE.name}")
+        expect(image_chip).to_be_visible(timeout=10_000)
+        page.get_by_role("button", name="Send", exact=True).click()
         expect(page.get_by_test_id("composer-queued-strip")).to_contain_text(_RELOAD_MSG_B)
+        expect(image_chip).to_be_hidden()
 
         page.reload()
 
         composer = page.get_by_label("Message the agent")
         expect(composer).to_have_value(_RELOAD_MSG_B, timeout=30_000)
+        expect(image_chip).to_be_visible(timeout=10_000)
     finally:
         for _ in range(4):
             httpx.post(f"{mock_llm_server_url}/gate/release", timeout=5.0)

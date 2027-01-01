@@ -42,6 +42,15 @@ describe("unsent-send records", () => {
 
     expect(peekUnsentSends("conv_1").map((r) => r.text)).toEqual(["one, edited"]);
   });
+
+  it("keeps which queued messages have files", () => {
+    rememberQueuedSends("conv_1", [
+      { stableId: "s1", text: "with a file", authorId: "user_a", hasAttachments: true },
+      { stableId: "s2", text: "text only", authorId: "user_a" },
+    ]);
+
+    expect(peekQueuedSends("conv_1").map((r) => r.hasAttachments)).toEqual([true, undefined]);
+  });
 });
 
 describe("unsent-send records in the phone apps", () => {

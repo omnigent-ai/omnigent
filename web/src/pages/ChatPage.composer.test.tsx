@@ -8601,6 +8601,27 @@ describe("Composer reply quotes", () => {
     },
   );
 
+  it("adds a queued message's files recovered on load after the draft the reload kept", () => {
+    setSessionDraft("conv_test", { text: "also check the docs", files: [] });
+    render(<Composer {...composerProps()} />);
+
+    act(() =>
+      useChatStore.setState({
+        failedSendDraft: {
+          conversationId: "conv_test",
+          text: "look at this",
+          files: [new File(["png bytes"], "shot.png", { type: "image/png" })],
+          stableId: "stable_queued",
+          serverRefused: false,
+          recovered: true,
+        },
+      }),
+    );
+
+    expect(textarea()).toHaveValue("also check the docs\n\nlook at this");
+    expect(screen.getByRole("button", { name: "Remove shot.png" })).toBeTruthy();
+  });
+
   it("drops a failed-send draft whose message already committed under its stable id", () => {
     const stableId = "e".repeat(32);
     render(<Composer {...composerProps()} />);

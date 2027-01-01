@@ -635,6 +635,65 @@ def test_only_forwarded_uncancelled_shells_survive_pending_ttl(
         assert shell is not None and shell.pending_id == pid
 
 
+@pytest.mark.parametrize(
+    "stage,interrupted,retained",
+    [
+        ("native_turn_completed", False, True),
+        ("native_turn_accepted", False, True),
+        ("native_turn_started", False, False),
+        ("native_turn_completed", True, False),
+    ],
+)
+def test_a_prompt_the_agent_took_keeps_its_image_for_a_mirror_after_its_lease(
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    interrupted: bool,
+    retained: bool,
+) -> None:
+    """A long native turn can mirror a steered prompt after its lease, keeping its image."""
+    now = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    image = {"type": "input_image", "file_id": "file_shot", "filename": "shot.png"}
+    pid = pending_inputs.record("conv_a", [image, _text_block("look at this")], stable_id="a" * 32)
+    pending_inputs.mark_lifecycle("conv_a", "a" * 32, stage=stage)  # type: ignore[arg-type]
+    if interrupted:
+        pending_inputs.mark_interrupted("conv_a", [pid])
+    now[0] += pending_inputs._TTL_S + 1
+    assert not pending_inputs.has_pending("conv_a")
+    assert pending_inputs.snapshot_for("conv_a") == []
+    assert pending_inputs.resolve_oldest("conv_a") is None
+    later = pending_inputs.record("conv_a", [_text_block("next prompt")])
+    jumped = pending_inputs.resolve_matching_text("conv_a", "next prompt")
+    assert jumped.matched is not None and jumped.matched.pending_id == later
+    assert jumped.skipped == [] and jumped.uncertain == []
+
+    mirrored = pending_inputs.resolve_matching_text(
+        "conv_a", "[Attached: /tmp/shot.png]\n\nlook at this", hold=True
+    )
+
+    if retained:
+        assert mirrored.matched is not None and mirrored.matched.pending_id == pid
+        assert mirrored.matched.content[0] == image
+        assert mirrored.skipped == [] and mirrored.uncertain == []
+    else:
+        assert mirrored.matched is None
+        assert pending_inputs.pending_id_for_stable_id("conv_a", "a" * 32) is None
+
+
+def test_a_taken_prompt_is_retained_only_for_the_handoff_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    pid = pending_inputs.record("conv_a", [_text_block("steered")], stable_id="a" * 32)
+    pending_inputs.mark_lifecycle("conv_a", "a" * 32, stage="native_turn_completed")
+    now[0] += pending_inputs._HANDED_OFF_RETENTION_S
+    assert pending_inputs.pending_id_for_stable_id("conv_a", "a" * 32) == pid
+    now[0] += 1
+    assert pending_inputs.pending_id_for_stable_id("conv_a", "a" * 32) is None
+    assert pending_inputs.resolve_matching_text("conv_a", "steered").matched is None
+
+
 @pytest.mark.parametrize("hold", [False, True])
 def test_shell_failure_and_rollback_do_not_reactivate_retained_correlation(
     monkeypatch: pytest.MonkeyPatch,

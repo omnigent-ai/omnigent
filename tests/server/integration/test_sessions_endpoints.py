@@ -3658,8 +3658,11 @@ async def test_external_meta_assistant_message_persists_without_live_event(
     assert published == []
 
 
+@pytest.mark.parametrize("lease_expired", [False, True])
 async def test_external_user_message_folds_pending_image_into_durable_item(
     client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    lease_expired: bool,
 ) -> None:
     """
     Regression: a native web message's image survives in durable history.
@@ -3676,6 +3679,8 @@ async def test_external_user_message_folds_pending_image_into_durable_item(
     native web POST), then post the text-only transcript mirror and
     assert the persisted item carries BOTH the image block and the text.
     Without the fold, the stored item is text-only and the image is gone.
+    ``lease_expired`` covers a steered message Claude Code records only
+    after its queue lease ran out, e.g. behind a long turn the person stops.
     """
     from omnigent.runtime import pending_inputs
 
@@ -3695,7 +3700,12 @@ async def test_external_user_message_folds_pending_image_into_durable_item(
             },
             {"type": "input_text", "text": "explain this diagram"},
         ],
+        stable_id="a" * 32,
     )
+    if lease_expired:
+        pending_inputs.mark_lifecycle(session["id"], "a" * 32, stage="native_turn_completed")
+        expired_at = pending_inputs._now() + pending_inputs._TTL_S + 1
+        monkeypatch.setattr(pending_inputs, "_now", lambda: expired_at)
     try:
         # The transcript forwarder mirrors the message back TEXT-ONLY.
         resp = await client.post(

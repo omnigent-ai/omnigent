@@ -12,6 +12,8 @@ export interface UnsentSend {
   replyDraft?: StoredReplyDraft;
   /** The sender (`getCurrentUserId`), so another account in this tab can't recover it. */
   authorId: string;
+  /** A queued message whose files `queuedAttachments` keeps under its id. */
+  hasAttachments?: true;
 }
 
 const UNSENT_SENDS_KEY = "omnigent.unsentSends";
@@ -20,10 +22,14 @@ const QUEUED_SENDS_KEY = "omnigent.queuedSends";
 function parseSend(entry: unknown): UnsentSend | null {
   const draft = readComposerDraft(entry);
   if (!draft?.text || typeof entry !== "object" || entry === null) return null;
-  const { stableId, authorId } = entry as { stableId?: unknown; authorId?: unknown };
+  const { stableId, authorId, hasAttachments } = entry as {
+    stableId?: unknown;
+    authorId?: unknown;
+    hasAttachments?: unknown;
+  };
   // A record with no sender can't be matched to the viewer.
   if (typeof stableId !== "string" || typeof authorId !== "string") return null;
-  return { ...draft, stableId, authorId };
+  return { ...draft, stableId, authorId, ...(hasAttachments === true ? { hasAttachments } : {}) };
 }
 
 /**

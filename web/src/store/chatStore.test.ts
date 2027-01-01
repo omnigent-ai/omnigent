@@ -52,6 +52,11 @@ import {
   observeSessionPendingCounts,
 } from "@/lib/localElicitationResolutions";
 import { PRESENCE_IDLE_AFTER_MS } from "@/lib/presenceIdle";
+import {
+  loadQueuedAttachments,
+  resetQueuedAttachmentsForTests,
+  saveQueuedAttachments,
+} from "@/lib/queuedAttachments";
 import { RECONNECT_BASE_MS } from "@/lib/reconnectBackoff";
 import { buildBubbles } from "@/lib/renderItems";
 import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
@@ -80,6 +85,7 @@ import {
   rememberQueuedSends,
   rememberUnsentSend,
 } from "@/lib/unsentSends";
+import { IDBFactory, IDBKeyRange as FakeIDBKeyRange } from "fake-indexeddb";
 import { QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { act, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
@@ -18804,6 +18810,64 @@ describe("a send cut off by a reload", () => {
       recovered: true,
     });
     expect(peekQueuedSends("conv_reload")).toEqual([]);
+  });
+
+  describe("with files", () => {
+    beforeEach(() => {
+      vi.stubGlobal("indexedDB", new IDBFactory());
+      vi.stubGlobal("IDBKeyRange", FakeIDBKeyRange);
+    });
+    afterEach(async () => {
+      await resetQueuedAttachmentsForTests();
+      vi.unstubAllGlobals();
+    });
+
+    const screenshot = () => new File(["png bytes"], "shot.png", { type: "image/png" });
+
+    it("keeps a queued message's files for the next load until it leaves the queue", async () => {
+      seedSession("conv_queue", []);
+      await useChatStore.getState().switchTo("conv_queue");
+      useChatStore.setState({ sessionStatus: "running" });
+
+      useChatStore.getState().enqueueMessage("look at this", [screenshot()]);
+
+      const [queued] = useChatStore.getState().queuedMessages;
+      expect(peekQueuedSends("conv_queue")).toEqual([
+        {
+          stableId: queued!.stableId,
+          text: "look at this",
+          authorId: "user_a",
+          hasAttachments: true,
+        },
+      ]);
+      const kept = await loadQueuedAttachments([queued!.stableId]);
+      expect(kept.get(queued!.stableId)?.map((file) => file.name)).toEqual(["shot.png"]);
+
+      useChatStore.getState().dequeueMessage(queued!.queueId);
+      expect((await loadQueuedAttachments([queued!.stableId])).size).toBe(0);
+    });
+
+    it("hands a queued message's files back with its text on the next load", async () => {
+      seedSession("conv_reload", []);
+      await saveQueuedAttachments("stable_queued", [screenshot()]);
+      rememberQueuedSends("conv_reload", [
+        {
+          stableId: "stable_queued",
+          text: "look at this",
+          authorId: "user_a",
+          hasAttachments: true,
+        },
+      ]);
+
+      await useChatStore.getState().switchTo("conv_reload");
+
+      const draft = useChatStore.getState().failedSendDraft;
+      expect(draft).toMatchObject({ text: "look at this", stableId: "stable_queued" });
+      expect(draft?.files.map((file) => [file.name, file.type])).toEqual([
+        ["shot.png", "image/png"],
+      ]);
+      expect(await draft?.files[0]?.text()).toBe("png bytes");
+    });
   });
 
   it("restores only the queued messages the snapshot doesn't hold", async () => {

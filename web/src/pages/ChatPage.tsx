@@ -3294,8 +3294,8 @@ function ComposerImpl(
   // The restore effects below key off conversation state and reach the
   // attachment actions through a ref rather than widening their dependency
   // lists.
-  const attachmentsRef = useRef({ restoreFiles, replaceFiles });
-  attachmentsRef.current = { restoreFiles, replaceFiles };
+  const attachmentsRef = useRef({ addFiles, restoreFiles, replaceFiles });
+  attachmentsRef.current = { addFiles, restoreFiles, replaceFiles };
   // Opening a session focuses the composer once its agent resolves (below), so a
   // panel the user opens while the session loads keeps focus.
   const focusDeferred = disabled || isReadOnly || composerLockedByBtw;
@@ -3825,6 +3825,7 @@ function ComposerImpl(
       replaceText(serializeReplyDraft(joined), snapshotReplyDraft(joined));
       restoreTaggedMentionsRef.current(merged.mentions);
       dirtyRef.current = true;
+      if (failed.files.length > 0) attachmentsRef.current.addFiles(failed.files);
       return;
     }
     pendingFailedSendRestore.current = failed.stableId

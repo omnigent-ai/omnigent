@@ -128,6 +128,10 @@ from omnigent.native.input_diagnostics import input_attributes, log_input_event
 # survives that lease under the per-conversation cap for delayed mirrors.
 _TTL_S: float = 600.0
 
+# How long a prompt the native agent took stays matchable after its lease, for a
+# mirror recorded late behind a long turn. Still bounded by the per-conversation cap.
+_HANDED_OFF_RETENTION_S: float = 24 * 60 * 60.0
+
 # Hard cap on unheld queued entries per conversation, enforced by
 # :func:`record`: the oldest unheld entries are evicted when a new one would
 # exceed it (never the new one itself). Bounds the snapshot replay and the
@@ -396,6 +400,16 @@ def _awaits_shell_mirror(entry: _Entry) -> bool:
     )
 
 
+def _awaits_prompt_mirror(entry: _Entry, now: float) -> bool:
+    """The agent took this prompt, so its transcript record can still arrive."""
+    return (
+        not entry.interrupted
+        and not _shell_command_text(entry.content)
+        and entry.last_delivery_stage in _HANDED_OFF_STAGES
+        and now - entry.created_at <= _HANDED_OFF_RETENTION_S
+    )
+
+
 def _active_entries(entries: dict[str, _Entry], now: float) -> Iterable[tuple[str, _Entry]]:
     """Exclude correlation-only records from every active-pending reader."""
     return (
@@ -407,7 +421,7 @@ def _active_entries(entries: dict[str, _Entry], now: float) -> Iterable[tuple[st
 
 def _evict_stale_locked(conversation_id: str, now: float) -> None:
     """
-    Drop expired entries, except forwarded shells still awaiting their mirror.
+    Drop expired entries, except forwarded inputs still awaiting their mirror.
 
     Caller must hold :data:`_lock`. Pops the conversation key entirely
     once its last entry is evicted so :func:`snapshot_for` returns an
@@ -423,7 +437,9 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
     stale = [
         pid
         for pid, entry in entries.items()
-        if now - entry.created_at > _TTL_S and not _awaits_shell_mirror(entry)
+        if now - entry.created_at > _TTL_S
+        and not _awaits_shell_mirror(entry)
+        and not _awaits_prompt_mirror(entry, now)
     ]
     for pid in stale:
         entries.pop(pid, None)
@@ -580,7 +596,7 @@ def dropped_count(conversation_id: str) -> int:
 
 def pending_id_for_stable_id(conversation_id: str, stable_id: str) -> str | None:
     """
-    Return a recorded pending id, including retained shell correlation.
+    Return a recorded pending id, including correlation retained past its lease.
 
     Called by the native message route before it records a send. A stable id
     that is already queued is a client retry of a message the runner already
@@ -1154,7 +1170,8 @@ def resolve_matching_text(
     when no other live input intervenes. Otherwise, a delayed pre-Stop echo
     could incorrectly declare the intervening message lost.
     Shells prefer non-retired matches, including ones held for persistence;
-    retired correlation is a fallback only when no such match exists.
+    retired correlation is a fallback only when no such match exists. A prompt
+    the agent took stays matchable past its lease the same way, as a fallback.
 
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
     :param text: User-message text mirrored from the native transcript.
@@ -1194,34 +1211,18 @@ def resolve_matching_text(
             # Held matches still own their mirrors while persistence is in progress.
             candidates = [(pid, entry) for pid, entry in candidates if not entry.retired]
         ordered = [(pid, entry) for pid, entry in candidates if not entry.held]
-        texts = [
-            _shell_command_text(entry.content)
-            if shell_command
-            else _collapse_whitespace(_content_text(entry.content))
-            for _pid, entry in ordered
-        ]
-        # Two passes. An exact (whitespace-collapsed) match first, so two
-        # messages that differ only in a marker-like phrase the person typed
-        # at the front stay distinct. Then, for entries carrying attachments:
-        # the executor pastes one generated marker line per file block ahead
-        # of the text, so drop exactly that many from the mirror and compare
-        # with the entry's own text — typed marker-like text still counts.
-        interrupted = [entry.interrupted for _pid, entry in ordered]
-        match_index = _first_match(texts, exact_needle, interrupted)
-        match_method = "normalized_text"
-        if match_index is None:
-            match_method = "attachment_normalized_text"
-            marker_matches: list[int] = []
-            for index, (_pid, entry) in enumerate(ordered):
-                attachments = 0 if shell_command else _attachment_count(entry.content)
-                if attachments == 0 or not texts[index]:
-                    continue
-                if (
-                    _collapse_whitespace(_strip_generated_markers(text, attachments))
-                    == texts[index]
-                ):
-                    marker_matches.append(index)
-            match_index = _prefer_live(marker_matches, interrupted)
+        match_index, match_method = _match_position(ordered, text, shell_command=shell_command)
+        lapsed = False
+        if match_index is None and not shell_command:
+            # A prompt the agent took past its lease matches last and never marks others lost.
+            candidates = [
+                (pid, entry)
+                for pid, entry in entries.items()
+                if now - entry.created_at > _TTL_S and _awaits_prompt_mirror(entry, now)
+            ]
+            ordered = [(pid, entry) for pid, entry in candidates if not entry.held]
+            match_index, match_method = _match_position(ordered, text, shell_command=False)
+            lapsed = True
         if match_index is None:
             return MatchedDrain(matched=None, skipped=[])
         if report_ambiguity:
@@ -1242,7 +1243,9 @@ def resolve_matching_text(
         # a queue that overflowed after a rolled-back append never yields an
         # unbounded append downstream. The matched entry itself always drains.
         skipped_entries = (
-            [] if shell_command else ordered[:match_index][:_MAX_ENTRIES_PER_CONVERSATION]
+            []
+            if shell_command or lapsed
+            else ordered[:match_index][:_MAX_ENTRIES_PER_CONVERSATION]
         )
         matched_id, matched_entry = ordered[match_index]
         for pending_id, entry in [*skipped_entries, (matched_id, matched_entry)]:
@@ -1421,6 +1424,45 @@ def _content_text(content: list[dict[str, Any]]) -> str:
             if isinstance(text, str):
                 parts.append(text)
     return "\n".join(parts)
+
+
+def _match_position(
+    ordered: list[tuple[str, _Entry]], text: str, *, shell_command: bool
+) -> tuple[int | None, str]:
+    """
+    Find the queued entry a mirrored text belongs to, and how it matched.
+
+    Two passes. An exact (whitespace-collapsed) match first, so two messages
+    that differ only in a marker-like phrase the person typed at the front stay
+    distinct. Then, for entries carrying attachments: the executor pastes one
+    generated marker line per file block ahead of the text, so drop exactly that
+    many from the mirror and compare with the entry's own text — typed
+    marker-like text still counts.
+
+    :param ordered: Unheld candidate entries, oldest first.
+    :param text: User-message text mirrored from the native transcript.
+    :param shell_command: Compare shell commands without their ``!`` prefix.
+    :returns: The matching position in ``ordered`` (``None`` when nothing
+        matches) and the match method, e.g. ``"normalized_text"``.
+    """
+    texts = [
+        _shell_command_text(entry.content)
+        if shell_command
+        else _collapse_whitespace(_content_text(entry.content))
+        for _pid, entry in ordered
+    ]
+    interrupted = [entry.interrupted for _pid, entry in ordered]
+    match_index = _first_match(texts, _collapse_whitespace(text), interrupted)
+    if match_index is not None:
+        return match_index, "normalized_text"
+    marker_matches: list[int] = []
+    for index, (_pid, entry) in enumerate(ordered):
+        attachments = 0 if shell_command else _attachment_count(entry.content)
+        if attachments == 0 or not texts[index]:
+            continue
+        if _collapse_whitespace(_strip_generated_markers(text, attachments)) == texts[index]:
+            marker_matches.append(index)
+    return _prefer_live(marker_matches, interrupted), "attachment_normalized_text"
 
 
 def _first_match(texts: list[str], needle: str, interrupted: list[bool]) -> int | None:

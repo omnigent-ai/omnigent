@@ -175,6 +175,12 @@ import {
   setSessionDraft,
   type SessionDraft,
 } from "@/lib/sessionDrafts";
+import { isPageHiding } from "@/lib/pageLifecycle";
+import {
+  forgetQueuedAttachments,
+  loadQueuedAttachments,
+  saveQueuedAttachments,
+} from "@/lib/queuedAttachments";
 import {
   forgetUnsentSend,
   peekQueuedSends,
@@ -6353,8 +6359,11 @@ useChatStore.subscribe((state, previous) => {
   if (state.queuedMessages === previous.queuedMessages) return;
   for (const id of entryDrainedQueues) scheduleEntryFlush(id);
 });
+// The files this page has saved for each queued message, by its stable id.
+const savedQueuedFiles = new Map<string, readonly File[]>();
 // The queue lives only in memory; keep each session's queued messages for a reload (see
-// `unsentSendToRestore`). Attachments stay behind, as for an unanswered send.
+// `unsentSendToRestore`), with their files in `queuedAttachments`. An unanswered send's files
+// still stay behind.
 useChatStore.subscribe((state, previous) => {
   if (state.queuedMessages === previous.queuedMessages) return;
   const authorId = getCurrentUserId();
@@ -6363,17 +6372,40 @@ useChatStore.subscribe((state, previous) => {
   for (const id of new Set(touched.map((m) => m.conversationId))) {
     // A record this page never queued is an earlier page's, kept for its session's next load.
     const earlier = peekQueuedSends(id).filter((send) => !queuedHere.has(send.stableId));
-    const kept = state.queuedMessages.flatMap((m) =>
-      authorId === null ||
-      m.conversationId !== id ||
-      m.stableId === undefined ||
-      m.command !== undefined ||
-      m.offScreen ||
-      !m.text.trim()
-        ? []
-        : [{ stableId: m.stableId, text: m.text, authorId, replyDraft: m.replyDraft }],
-    );
+    const kept = state.queuedMessages.flatMap((m) => {
+      if (
+        authorId === null ||
+        m.conversationId !== id ||
+        m.stableId === undefined ||
+        m.command !== undefined ||
+        m.offScreen ||
+        !m.text.trim()
+      )
+        return [];
+      const files = m.files ?? [];
+      if (files.length > 0 && savedQueuedFiles.get(m.stableId) !== files) {
+        savedQueuedFiles.set(m.stableId, files);
+        void saveQueuedAttachments(m.stableId, files);
+      }
+      return [
+        {
+          stableId: m.stableId,
+          text: m.text,
+          authorId,
+          replyDraft: m.replyDraft,
+          ...(files.length > 0 ? { hasAttachments: true as const } : {}),
+        },
+      ];
+    });
     rememberQueuedSends(id, [...earlier, ...kept]);
+  }
+  // A page going away keeps the files for the next one, as it keeps the records.
+  if (isPageHiding()) return;
+  const stillQueued = new Set(state.queuedMessages.map((m) => m.stableId));
+  for (const stableId of [...savedQueuedFiles.keys()]) {
+    if (stillQueued.has(stableId)) continue;
+    savedQueuedFiles.delete(stableId);
+    void forgetQueuedAttachments(stableId);
   }
 });
 // Without a live entry there's no status to watch; the queue waits until the side chat reopens.
@@ -7090,6 +7122,12 @@ async function bindStream(
   const stateBeforeFetch = get();
   const turnEdgesBeforeFetch = streamTurnEdgeRevisions.get(id) ?? 0;
   const launchBeforeFetch = mcpStartupBeforeSnapshot(id, stateBeforeFetch);
+  // Read alongside the snapshot, so a queued message an earlier page left comes back with its files.
+  const queuedWithFiles = hydratePending
+    ? peekQueuedSends(id).flatMap((send) => (send.hasAttachments ? [send.stableId] : []))
+    : [];
+  const loadingQueuedFiles =
+    queuedWithFiles.length > 0 ? loadQueuedAttachments(queuedWithFiles) : null;
   try {
     // One larger page, so opening a session is a single round trip that then
     // stays still — rather than a small page followed by background growth
@@ -7098,6 +7136,7 @@ async function bindStream(
       withRetries: (read) => withSnapshotRetries(id, read),
       withDeadline: (read, attempt) => withReadTimeout(read, snapshotLoadDeadlineMs(attempt)),
     });
+    const queuedFiles = loadingQueuedFiles === null ? undefined : await loadingQueuedFiles;
     if (isConversationDisposed(id)) return;
     const items = page.items;
     const snapshotNativeMessageIds = nativeCompletedMessageIds(items);
@@ -7118,7 +7157,7 @@ async function bindStream(
     // before this chat was opened wouldn't render otherwise.
     const pendingElicitationBlocks = pendingElicitationBlocksFromSnapshot(session);
     const oldestItemId = items[0]?.id ?? null;
-    const unsentDraft = hydratePending ? unsentSendToRestore(id, items) : null;
+    const unsentDraft = hydratePending ? unsentSendToRestore(id, items, queuedFiles) : null;
     set((state) => {
       // A live status edge during the fetch is newer than this snapshot, even
       // when a whole turn ran inside the fetch and left the status unchanged.
@@ -10277,15 +10316,18 @@ async function boundedSendVerdict(
  * gets the text back, and only if the snapshot holds no item under its stable
  * id or a terminal input's submission identity. Matching text is no proof:
  * another message can say the same thing. Messages the
- * page still held in its queue come back the same way, joined after any such send.
+ * page still held in its queue come back the same way, joined after any such send,
+ * with the files kept for them.
  *
  * @param conversationId - The session being bound.
  * @param items - The snapshot's committed items.
+ * @param queuedFiles - Files kept for queued messages, by stable id (see `queuedAttachments`).
  * @returns The draft to restore, or `null`.
  */
 function unsentSendToRestore(
   conversationId: string,
   items: readonly ConversationItem[],
+  queuedFiles: ReadonlyMap<string, File[]> = new Map(),
 ): ConversationState["failedSendDraft"] {
   // A send still open in this tab, or a message parked on its bubble, owns its own record.
   const current = conversationRegistry.peek(conversationId)?.getState();
@@ -10303,7 +10345,7 @@ function unsentSendToRestore(
   const viewerId = getCurrentUserId();
   // The viewer can't be checked before identity resolves; try again once it does.
   if (viewerId === null) {
-    restoreUnsentSendOnceIdentified(conversationId, items);
+    restoreUnsentSendOnceIdentified(conversationId, items, queuedFiles);
     return null;
   }
   for (const record of unsent) forgetUnsentSend(conversationId, record.stableId);
@@ -10345,7 +10387,7 @@ function unsentSendToRestore(
   return {
     conversationId,
     text: serializeReplyDraft(joined),
-    files: [],
+    files: sends.flatMap((send) => queuedFiles.get(send.stableId) ?? []),
     // A resend of one message reuses its id, which the server dedupes; joined text is a new message.
     ...(sends.length === 1 ? { stableId: first.stableId } : {}),
     ...(replyDraft ? { replyDraft } : {}),
@@ -10361,17 +10403,19 @@ function unsentSendToRestore(
  *
  * @param conversationId - The session whose bind put the restore off.
  * @param items - That bind's snapshot items.
+ * @param queuedFiles - The files that bind loaded for queued messages.
  */
 function restoreUnsentSendOnceIdentified(
   conversationId: string,
   items: readonly ConversationItem[],
+  queuedFiles: ReadonlyMap<string, File[]>,
 ): void {
   const unsubscribe = subscribeIdentity(() => {
     if (getCurrentUserId() === null) return;
     unsubscribe();
     // An evicted session keeps the record for its next bind.
     if (isConversationDisposed(conversationId)) return;
-    const draft = unsentSendToRestore(conversationId, items);
+    const draft = unsentSendToRestore(conversationId, items, queuedFiles);
     if (draft === null) return;
     setterFor(conversationId)((state) =>
       state.failedSendDraft === null ? { failedSendDraft: draft } : {},
