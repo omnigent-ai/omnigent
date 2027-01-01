@@ -2849,11 +2849,34 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     session_maker = self._unshared_session
                     multi_stmt = True
                 for tid in full_tasks:
-                    # Page NULL trigger_kind first, then non-NULL trigger_kind by keyset.
-                    seen_ids = {row.id for row in batch_rows if row.scheduled_task_id == tid}
-                    for null_kind in (True, False):
-                        cursor_null: tuple[int, str] | None = None
+                    # Seed continuation cursors from the initial branch so we never reread
+                    # rows 1..branch_page_size on hot request paths.
+                    task_rows = [row for row in batch_rows if row.scheduled_task_id == tid]
+                    seen_ids = {row.id for row in task_rows}
+                    null_rows = [row for row in task_rows if row.trigger_kind is None]
+                    non_null_rows = [row for row in task_rows if row.trigger_kind is not None]
+                    # On MySQL/SQLite/D1 NULLs sort first, so seeing any non-NULL row means
+                    # the NULL partition is already exhausted. On PostgreSQL/CRDB NULLs sort
+                    # last, so seeing any NULL row means the non-NULL partition is exhausted.
+                    nulls_first = dialect_name in {"mysql", "sqlite", "cloudflare_d1"}
+                    partitions: builtins.list[bool] = []
+                    if not (nulls_first and non_null_rows):
+                        partitions.append(True)
+                    if not ((not nulls_first) and null_rows):
+                        partitions.append(False)
+                    for null_kind in partitions:
+                        cursor_null: tuple[int, str] | None = (
+                            (null_rows[-1].scheduled_at, null_rows[-1].id) if null_rows else None
+                        )
                         cursor_non_null: tuple[int, int, str] | None = None
+                        if non_null_rows:
+                            last_nn = non_null_rows[-1]
+                            assert last_nn.trigger_kind is not None
+                            cursor_non_null = (
+                                last_nn.trigger_kind,
+                                last_nn.scheduled_at,
+                                last_nn.id,
+                            )
                         while len(stale_entities) < _RUNNING_RUN_PAGE_SIZE:
                             cont = _seek_task_status(
                                 select(SqlScheduledTaskRun).where(
