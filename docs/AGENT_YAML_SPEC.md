@@ -1439,7 +1439,7 @@ tool_groups:
   agent_discovery: false  # sys_agent_get / sys_agent_download / sys_agent_list
   journal: false          # sys_journal_read / _write_plan / _write_status / _write_note, sys_workflow_request_input / _save / _load / _list
   projects: false         # sys_project_* / sys_session_update
-  user_inbox: false       # sys_user_inbox_post / sys_user_inbox_list
+  user_inbox: false       # sys_user_inbox_post / sys_user_inbox_list / sys_user_inbox_withdraw
   memory: false           # memory_search / _get / _list / _write / _delete
   files: true             # sys_files_upload / sys_files_list / sys_files_download (off by default)
   spaces: false          # sys_space_* (spaces: describe, create, records, actions, comments, revisions)
@@ -1453,8 +1453,8 @@ rather than silently leaving the group registered. The `journal` group also
 requires the server's `workflows` feature flag, which defaults on. To disable
 workflows for all agents, append `-workflows` to the server's
 `OMNIGENT_FEATURES`. The `user_inbox` group, which
-posts to and reads the session owner's Inbox, requires the server's `user_inbox`
-feature flag, which defaults on; turn it off with `OMNIGENT_FEATURES=-user_inbox`.
+lists the owner's Inbox and can post or withdraw the session's own items, requires
+the server's `user_inbox` flag. It defaults on; turn it off with `OMNIGENT_FEATURES=-user_inbox`.
 The `spaces` group requires the server's `spaces` feature flag, which
 defaults off; enable it with `OMNIGENT_FEATURES=spaces` on the server.
 Disabling `browser` also

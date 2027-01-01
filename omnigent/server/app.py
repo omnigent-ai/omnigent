@@ -176,6 +176,7 @@ from omnigent.server.openapi_request_bodies import (
     register_component_models,
 )
 from omnigent.server.openapi_stream_events import install_stream_event_schemas
+from omnigent.server.owner_system_prompt import OwnerSystemPromptProvider
 from omnigent.server.performance_metrics import (
     ServerMetricsOtelPublisher,
     ServerPerformanceMetrics,
@@ -1349,11 +1350,12 @@ class _HttpMetricsMiddleware:
         # session-scoped request inherit the session id (ambient, from the route
         # ``{session_id}`` param — set to None for non-session routes so no stale
         # value leaks and no non-session route is mis-attributed).
-        operation, audit_route, audit_session_id = _resolve_audit_route(request)
+        operation, audit_route, audit_session_id, audit_project_id = _resolve_audit_route(request)
         set_current_session_id(audit_session_id)
         reset_request_audit_attrs()
         client_audit = request_client_audit_attributes(request.headers)
         add_audit_attrs(**client_audit)
+        add_audit_attrs(project_id=audit_project_id)
         if operation == "create_session":
             _logger.info(
                 "Session creation requested",
@@ -1654,8 +1656,8 @@ def _bump_route_views_epoch(app: FastAPI) -> None:
     app.state._route_views_epoch = getattr(app.state, "_route_views_epoch", 0) + 1
 
 
-def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
-    """Resolve ``(operation, route_template, session_id)`` before routing.
+def _resolve_audit_route(request: Request) -> tuple[str, str, str | None, str | None]:
+    """Resolve ``(operation, route_template, session_id, project_id)`` before routing.
 
     ``request.scope["route"]`` is only populated *after* routing (inside
     ``call_next``), so to name the pre-call ``start`` audit event and bind the
@@ -1663,8 +1665,9 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
     operation is the matched route's name (its handler function name, e.g.
     ``create_session``); the session id comes from the matched route's
     ``{session_id}`` path param — never the loose path regex — so a non-session
-    route (or ``/v1/sessions`` list) resolves to a null session id. Returns
-    ``("unmatched", "<unmatched>", None)`` when nothing matches.
+    route (or ``/v1/sessions`` list) resolves to a null session id. The project
+    id likewise comes from the matched route's ``{project_id}`` path param.
+    Returns ``("unmatched", "<unmatched>", None, None)`` when nothing matches.
     """
     route_path = get_route_path(request.scope)
     standard_route_types = (Route, APIRoute)
@@ -1685,9 +1688,9 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
         if match is Match.FULL:
             name = getattr(route, "name", None) or "unmatched"
             template = getattr(route, "path", _UNMATCHED_ROUTE_TEMPLATE)
-            session_id = child_scope.get("path_params", {}).get("session_id")
-            return name, template, session_id
-    return "unmatched", _UNMATCHED_ROUTE_TEMPLATE, None
+            path_params = child_scope.get("path_params", {})
+            return name, template, path_params.get("session_id"), path_params.get("project_id")
+    return "unmatched", _UNMATCHED_ROUTE_TEMPLATE, None, None
 
 
 def _emit_audit_event(
@@ -3846,6 +3849,20 @@ def create_app(
         unregister_fork_environment_instructions = register_session_instructions_provider(
             ForkEnvironmentInstructionsProvider(conversation_store)
         )
+        # Saved prompts exist only where user settings do; the flag is read per session.
+        unregister_owner_system_prompt = (
+            register_session_instructions_provider(
+                OwnerSystemPromptProvider(
+                    user_settings_store,
+                    conversation_store,
+                    project_store,
+                    single_user=auth_provider is None,
+                    feature_flags=lambda: app_inst.state.feature_flags,
+                )
+            )
+            if user_settings_store is not None
+            else None
+        )
         # Gated per project inside the provider; it reads nothing with the flag off.
         unregister_factory_instructions = (
             register_session_instructions_provider(
@@ -3912,6 +3929,8 @@ def create_app(
             if unregister_factory_instructions is not None:
                 unregister_factory_instructions()
             unregister_fork_environment_instructions()
+            if unregister_owner_system_prompt is not None:
+                unregister_owner_system_prompt()
             if unregister_factory_tools is not None:
                 unregister_factory_tools()
             install_background_title_coordinator(None)
@@ -4017,7 +4036,7 @@ def create_app(
     app.state.host_sharded = host_sharded
     app.state.user_settings_store = user_settings_store
     from omnigent.db.db_models import current_workspace_id
-    from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
+    from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest, delivery_keeps_level_cap
     from omnigent.planes.inprocess import InProcessSessionEvents, InProcessTurnDelivery
     from omnigent.server.startup_inputs import ManagedStartupInputs
 
@@ -4054,15 +4073,16 @@ def create_app(
         actor: TurnActor,
         stable_id: str,
         automatic: str | None,
+        connection_delivery: dict[str, str] | None = None,
     ) -> bool | None:
-        """Save a Factory turn that acts as *actor*; the tools read their level at each call."""
+        """Save a Factory turn that acts as *actor*, kept at the actor's cap until it ends."""
         if factory_inputs is None or session.project_id is None:
             return False
-        if actor.level_cap is not None:
-            # A saved turn records only its user, whose own level the tools then use.
+        delivery: TurnDelivery = app.state.turn_delivery
+        if actor.level_cap is not None and not delivery_keeps_level_cap(delivery):
+            # A delivery that can't keep the cap would run the turn at its user's own level.
             _logger.warning("Not delivering a capped Factory turn to session %s", session.id)
             return False
-        delivery: TurnDelivery = app.state.turn_delivery
         return await delivery.deliver(
             session.id,
             TurnDeliveryRequest(
@@ -4072,8 +4092,13 @@ def create_app(
                 stable_id=stable_id,
                 automatic=automatic,
                 project_id=session.project_id,
+                connection_delivery=connection_delivery,
+                level_cap=actor.level_cap,
             ),
         )
+
+    # A connection's receipts reach its router through the same turn path.
+    app.state.deliver_factory_turn = deliver_factory_turn
 
     def default_factory_owner_scope(owner_id: str | None) -> AbstractContextManager[object]:
         """A project owner's account scope, at their account's current generation."""

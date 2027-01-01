@@ -15,6 +15,7 @@ import { selectableSessionAgents } from "@/lib/agentGrouping";
 import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
 import { isNativeCodingAgent, nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
 import { normalizeEffortLabel } from "@/lib/composerModelLabel";
+import { cn } from "@/lib/utils";
 import { ProjectModelPicker } from "./ProjectModelPicker";
 import { AgentHarnessPicker } from "./NewChatDialog";
 
@@ -30,20 +31,28 @@ export function ProjectSettingsField({
   label,
   hint,
   htmlFor,
+  stacked = false,
   children,
 }: {
   label: string;
   hint?: string;
   htmlFor?: string;
+  /** Put the control under the label at full width, for long text. */
+  stacked?: boolean;
   children: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-col gap-1.5 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+    <div
+      className={cn(
+        "flex flex-col gap-1.5",
+        !stacked && "sm:flex-row sm:items-start sm:justify-between sm:gap-4",
+      )}
+    >
       <label htmlFor={htmlFor} className="flex flex-col pt-1.5">
         <span className="font-medium text-ui">{label}</span>
         {hint && <span className="text-muted-foreground text-sm">{hint}</span>}
       </label>
-      <div className="sm:w-64">{children}</div>
+      <div className={cn(!stacked && "sm:w-64")}>{children}</div>
     </div>
   );
 }
