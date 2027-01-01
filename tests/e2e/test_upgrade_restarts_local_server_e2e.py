@@ -70,10 +70,8 @@ _SIMPLE_INDEX_PAGE = """<!DOCTYPE html><html><body>
 </body></html>
 """
 
-# Stand-in for the real installer:
-# `uv tool upgrade --reinstall --link-mode copy 'omnigent>=V,!=V'` advances the fabricated
-# install's recorded version (what the CLI re-probes) and the runtime's VERSION constant
-# (what the restarted processes import and serve).
+# Stand-in for `uv tool upgrade ... 'omnigent>=V,!=V'`: advances the recorded version (what
+# the CLI re-probes) and the runtime's VERSION (what the restarted processes serve).
 _FAKE_UV = """#!/bin/sh
 set -e
 if [ "$*" != "tool upgrade --reinstall --link-mode copy omnigent>={old},!={old}" ]; then
