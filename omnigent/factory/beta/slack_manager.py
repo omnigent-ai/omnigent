@@ -163,7 +163,7 @@ def watcher_configuration(
             or not events
             or not isinstance(filters, dict)
             or provider.rule_refusal(events, filters) is not None
-            # A save checks only names; this server must also read each event and filter.
+            # A save checks only event names; this server must also read each event.
             or not all(provider.events[event].poll for event in events)
             or not filters.keys() <= provider.filters.keys()
         ):

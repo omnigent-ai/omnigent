@@ -1,7 +1,10 @@
-"""The ids that name each watched event's item and occurrence, which never change.
+"""The ids that name each watched event's item and occurrence, which never change, and the
+Jira link built from an issue's key.
 
 A rule watcher's first line carries them, and the providers' page parsers take them by the
-same rules. This module imports neither, so both can import it.
+same rules; a GitHub user id filter takes its value by ``NUMBER`` too. The parsers and the
+providers' table both build Jira links with ``browse_url``. This module imports neither, so
+both can import it.
 """
 
 from __future__ import annotations

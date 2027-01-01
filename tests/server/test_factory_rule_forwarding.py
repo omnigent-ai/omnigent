@@ -40,7 +40,7 @@ from omnigent.factory.beta.slack_forwarding import (
 )
 from omnigent.factory.beta.slack_manager import ensure_manager
 from omnigent.factory.connection_deliveries import CAP_CONNECTION_DELIVERY_NOTICE
-from omnigent.factory.connectors.jira import browse_url
+from omnigent.factory.connection_ids import browse_url
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget, first_line_text
 from omnigent.factory.session_messaging import FORWARDING_UNAVAILABLE, MANAGER_TARGET_LABEL

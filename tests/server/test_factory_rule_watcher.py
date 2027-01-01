@@ -31,7 +31,7 @@ from omnigent.factory.beta.connection_rules import (
 )
 from omnigent.factory.beta.rule_watcher import rule_id, rule_payload, rule_target, save_rule
 from omnigent.factory.beta.slack_manager import watcher_configuration
-from omnigent.factory.connectors.jira import browse_url
+from omnigent.factory.connection_ids import browse_url
 from omnigent.factory.managed_tasks import (
     PROVIDERS,
     RULE_PROVIDERS,
@@ -370,7 +370,19 @@ _NARROWED = {
         {"status": "Done"},
         "Jira assignee_changed events can't be narrowed by status",
     ),
-    "its_filter": ("jira", ["assignee_changed"], ASSIGNEE, None),
+    # Jira's watcher reads no assignee filter yet, so no stored value can reach its prompt.
+    **{
+        name: (
+            "jira",
+            ["assignee_changed"],
+            {"assignee_id": value},
+            "This server can't narrow Jira rules by assignee_id",
+        )
+        for name, value in {
+            "its_filter": ASSIGNEE["assignee_id"],
+            "its_filter_newline": "x\ny",
+        }.items()
+    },
     "an_event_without_it": (
         "jira",
         ["issue_created", "assignee_changed"],
@@ -408,8 +420,8 @@ _NARROWED = {
 
 @pytest.mark.parametrize("case", list(_NARROWED))
 def test_a_rule_takes_only_filters_that_narrow_each_of_its_events_by_an_id(case: str) -> None:
-    """Each filter must narrow every event, by one account's id, as the watcher can't tell
-    whose "me" a save meant. A refusal names what the rule can't take."""
+    """Each filter must narrow every event and be one its watcher reads, by one account's whole
+    id, as the watcher can't tell whose "me" a save meant. A refusal names what it can't take."""
     provider, events, filters, refusal = _NARROWED[case]
     body = json.dumps({**_source_body(provider), "events": events, "filters": filters})
     if refusal is None:

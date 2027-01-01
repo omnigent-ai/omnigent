@@ -123,11 +123,11 @@ class ConnectionProvider:
                 return f"{self.name} {unsupported[0]} events can't be narrowed by {name}"
             if isinstance(value, str) and value.casefold() in _ACCOUNT_RELATIVE:
                 return f"Give the {name} filter an account's stable id, not {value}"
+            # Only a filter its watcher reads is kept, and only by a value that is all id.
             read = self.filters.get(name)
-            if not isinstance(value, str) or (
-                # A filter its watcher doesn't read can't be saved, so no pattern is needed.
-                read is not None and not re.fullmatch(read.value, value)
-            ):
+            if read is None:
+                return f"This server can't narrow {self.name} rules by {name}"
+            if not isinstance(value, str) or not re.fullmatch(read.value, value):
                 return f"Give the {name} filter an account's stable id"
         return None
 
