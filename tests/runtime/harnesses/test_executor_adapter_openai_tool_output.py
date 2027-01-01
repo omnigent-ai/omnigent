@@ -334,7 +334,8 @@ async def test_real_sdk_dispatches_only_policy_allowed_sandboxed_file_tools(
             function=FunctionRef(
                 path="omnigent.policies.builtins.cel.cel_policy",
                 arguments={
-                    "expression": 'event.data.name in ["sys_os_read", "sys_os_write"] '
+                    "expression": 'event.type != "tool_call" || '
+                    'event.data.name in ["sys_os_read", "sys_os_write"] '
                     '? {"result": "ALLOW"} : {"result": "DENY"}',
                     "reason": "Only read and write file tools are permitted.",
                 },
@@ -409,6 +410,8 @@ async def test_real_sdk_dispatches_only_policy_allowed_sandboxed_file_tools(
                         ),
                     )
                     if verdict.action == PolicyAction.DENY:
+                        # Script this denial envelope; live server formatting
+                        # is outside this SDK classification scenario.
                         output = json.dumps({"blocked": True, "reason": verdict.reason})
                     else:
                         assert verdict.action == PolicyAction.ALLOW
@@ -455,11 +458,15 @@ async def test_real_sdk_dispatches_only_policy_allowed_sandboxed_file_tools(
                 finally:
                     await asyncio.wait_for(client.close(), 5)
         assert all(process.poll() is not None for process in spawned)
+
+        def descendant_has_exited(child: psutil.Process) -> bool:
+            try:
+                return not child.is_running() or child.status() == psutil.STATUS_ZOMBIE
+            except psutil.NoSuchProcess:
+                return True
+
         await poll_until_async(
-            lambda: all(
-                not child.is_running() or child.status() == psutil.STATUS_ZOMBIE
-                for child in descendants
-            ),
+            lambda: all(descendant_has_exited(child) for child in descendants),
             timeout_s=3,
         )
         assert not ctx._pending_tool_calls
