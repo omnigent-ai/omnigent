@@ -12280,34 +12280,37 @@ class SqlAlchemyConversationStore(ConversationStore):
             rows = self._execute_delete_probe(
                 "delete_conversation_policies", branches, is_sqlite_family=is_sqlite_family
             )
-            branch_counts: dict[int, int] = {}
-            policy_ids: set[str] = set()
+            by_branch: dict[int, list[str]] = {}
             for policy_id, branch_idx in rows:
-                branch_counts[branch_idx] = branch_counts.get(branch_idx, 0) + 1
-                policy_ids.add(policy_id)
-            if policy_ids:
-                sorted_ids = sorted(policy_ids)
-                for start in range(0, len(sorted_ids), delete_chunk):
-                    chunk = sorted_ids[start : start + delete_chunk]
-
-                    def write(session: Session, ids: list[str] = chunk) -> None:
-                        session.execute(
-                            delete(SqlPolicy)
-                            .prefix_with("/*+ INDEX(policies PRIMARY) */", dialect="mysql")
-                            .where(
-                                SqlPolicy.workspace_id == workspace_id,
-                                SqlPolicy.scope == session_scope,
-                                SqlPolicy.id.in_(ids),
-                            )
+                by_branch.setdefault(branch_idx, []).append(policy_id)
+            if by_branch:
+                # Include session_id so SQLite binds every column of ix_policies_scope_session
+                # instead of scanning unrelated workspace policies; D1 needs <=97 IDs (3 fixed).
+                policy_delete_chunk = (
+                    min(delete_chunk, _D1_MAX_BOUND_PARAMETERS - 3)
+                    if self._engine.dialect.name == "cloudflare_d1"
+                    else delete_chunk
+                )
+                by_conv = {probe_ids[branch_idx]: ids for branch_idx, ids in by_branch.items()}
+                self._delete_grouped_child_keys(
+                    "delete_conversation_policies",
+                    by_conv,
+                    policy_delete_chunk,
+                    lambda sess, cid, ids: sess.execute(
+                        delete(SqlPolicy)
+                        .prefix_with("/*+ INDEX(policies PRIMARY) */", dialect="mysql")
+                        .where(
+                            SqlPolicy.workspace_id == workspace_id,
+                            SqlPolicy.scope == session_scope,
+                            SqlPolicy.session_id == cid,
+                            SqlPolicy.id.in_(ids),
                         )
-
-                    run_write_transaction(
-                        self._session_immediate, "delete_conversation_policies", write
-                    )
+                    ),
+                )
             full_ids = [
                 conv_id
                 for branch_idx, conv_id in enumerate(probe_ids)
-                if branch_counts.get(branch_idx, 0) >= page_size
+                if len(by_branch.get(branch_idx, ())) >= page_size
             ]
             active_ids = full_ids + remaining_ids
 
