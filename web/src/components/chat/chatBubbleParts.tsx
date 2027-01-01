@@ -85,7 +85,11 @@ import {
 } from "@/components/composer/composerHighlight";
 import { readableSentText, replaceSentMentions } from "@/lib/composerMentions";
 import { mentionPillMarkdown } from "@/lib/mentionPills";
-import { splitSessionMessageOrigin, type SessionMessageOrigin } from "@/lib/sessionMessageOrigin";
+import {
+  sessionMessageOrigin,
+  splitSessionMessageOrigin,
+  type SessionMessageOrigin,
+} from "@/lib/sessionMessageOrigin";
 import type { AnyBlock, ImageContentBlock, MessageContentBlock } from "@/lib/blocks";
 import {
   answeredElicitationItemId,
@@ -172,8 +176,13 @@ function userMessageBody(content: MessageContentBlock[]): string {
 }
 
 /** The sending session of a user message another session sent, or null. */
-export function userMessageOrigin(content: MessageContentBlock[]): SessionMessageOrigin | null {
-  return splitSessionMessageOrigin(stripAutomationContext(joinTextBlocks(content)));
+export function userMessageOrigin(
+  bubble: Pick<Extract<Bubble, { kind: "user" }>, "content" | "origin">,
+): SessionMessageOrigin | null {
+  return sessionMessageOrigin(
+    stripAutomationContext(joinTextBlocks(bubble.content)),
+    bubble.origin,
+  );
 }
 
 /** A user message's text for reading and copying: mention markers become ``@name``. */
@@ -342,6 +351,7 @@ export function buildPendingBubbles(
       // Saved on the server and not yet taken: replayed from a reload, or still pending past a turn end.
       ...(p.replayed === true || p.outlivedTurn === true ? { waiting: true } : {}),
       content: p.content,
+      ...(p.origin !== undefined ? { origin: p.origin } : {}),
       ...(author !== null ? { createdBy: author } : {}),
       // Stamped once at send time; absent for snapshot-replayed entries,
       // which show no timestamp rather than a re-stamped render time.
@@ -1404,7 +1414,7 @@ function UserBubble({
       published?.nativeShell != null &&
       rawText !== null &&
       splitNativeShellCommand(rawText, published.nativeShell) !== null);
-  const origin = isShellCommand ? null : userMessageOrigin(bubble.content);
+  const origin = isShellCommand ? null : userMessageOrigin(bubble);
   const collapsesOrigin = usePeerSessionMessageDisplay() === "collapse" && origin !== null;
   const [originExpanded, setOriginExpanded] = useState(false);
   const images = bubble.content.filter((c): c is ImageContentBlock => c.type === "input_image");

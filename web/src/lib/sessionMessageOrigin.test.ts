@@ -2,7 +2,11 @@
 import { describe, expect, it } from "vitest";
 
 import type { RenderItem, ToolState } from "./renderItems";
-import { outboundSessionMessage, splitSessionMessageOrigin } from "./sessionMessageOrigin";
+import {
+  outboundSessionMessage,
+  sessionMessageOrigin,
+  splitSessionMessageOrigin,
+} from "./sessionMessageOrigin";
 
 describe("splitSessionMessageOrigin", () => {
   it("splits the sender id off a sys_session_message delivery", () => {
@@ -27,6 +31,30 @@ describe("splitSessionMessageOrigin", () => {
     expect(splitSessionMessageOrigin("hi [Message from session abc]\nthere")).toBeNull();
     expect(splitSessionMessageOrigin("[Message from session abc] hi")).toBeNull();
     expect(splitSessionMessageOrigin("plain text")).toBeNull();
+  });
+});
+
+describe("sessionMessageOrigin", () => {
+  it("names the parent from a sub-agent task's origin and keeps its text whole", () => {
+    expect(sessionMessageOrigin("List three colors", "session:9b8b26c8")).toEqual({
+      sourceId: "9b8b26c8",
+      body: "List three colors",
+    });
+  });
+
+  it("prefers the sys_session_message prefix over the origin", () => {
+    expect(sessionMessageOrigin("[Message from session peer]\nhi", "session:parent")).toEqual({
+      sourceId: "peer",
+      body: "hi",
+    });
+  });
+
+  it("ignores other origins and a session origin without an id", () => {
+    expect(sessionMessageOrigin("hi", "loop")).toBeNull();
+    expect(sessionMessageOrigin("hi", "runtime")).toBeNull();
+    expect(sessionMessageOrigin("hi", "session:")).toBeNull();
+    expect(sessionMessageOrigin("hi", "session:a b")).toBeNull();
+    expect(sessionMessageOrigin("hi")).toBeNull();
   });
 });
 

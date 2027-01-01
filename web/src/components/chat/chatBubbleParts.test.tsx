@@ -914,7 +914,7 @@ describe("UserBubble inline mentions", () => {
 });
 
 describe("UserBubble messages from another session", () => {
-  function renderOriginBubble(client: QueryClient, text: string) {
+  function renderOriginBubble(client: QueryClient, text: string, origin?: string) {
     render(
       <QueryClientProvider client={client}>
         <ConversationScopeContext.Provider value="s_here">
@@ -923,6 +923,7 @@ describe("UserBubble messages from another session", () => {
               kind: "user",
               itemId: "user_origin",
               content: [{ type: "input_text", text }],
+              ...(origin !== undefined ? { origin } : {}),
             }}
             isLastAssistant={false}
           />
@@ -1068,6 +1069,15 @@ describe("UserBubble messages from another session", () => {
 
     fireEvent.click(screen.getByTestId("collapse-session-message"));
     expect(screen.getByTestId("collapsed-session-message")).toBeInTheDocument();
+  });
+
+  it("names the parent that sent a sub-agent its task", () => {
+    const client = new QueryClient();
+    client.setQueryData(["session", "s_parent"], { title: "Planner", parentSessionId: null });
+    renderOriginBubble(client, "List three warm colors", "session:s_parent");
+    expect(screen.getByTestId("collapsed-session-message")).toBeInTheDocument();
+    expect(screen.getByTestId("message-origin").textContent).toBe("From@Planner");
+    expect(screen.getByTestId("expand-session-message").textContent).toBe("List three warm colors");
   });
 
   it("shows a message from another session in full when the reader chose to", () => {

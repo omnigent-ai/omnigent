@@ -142,7 +142,7 @@ function bubbleHasMarker(bubble: Bubble, markerId: string): boolean {
 }
 
 function isSessionMessageBubble(bubble: Bubble): boolean {
-  return bubble.kind === "user" && userMessageOrigin(bubble.content) !== null;
+  return bubble.kind === "user" && userMessageOrigin(bubble) !== null;
 }
 
 function isUserTurnBubble(
