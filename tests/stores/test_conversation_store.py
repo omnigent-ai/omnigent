@@ -4874,8 +4874,10 @@ async def test_bounded_delete_conversation_pages_children_and_tears_down_host(
                 assert "/*+ INDEX(comments PRIMARY) */" in stmt
         for stmt, params in policy_dels:
             assert "policies.scope =" in stmt
+            assert "policies.session_id =" in stmt
             assert "policies.id IN (" in stmt
-            assert len(params) <= 202
+            # workspace_id + scope + session_id + <=200 policy IDs = <=203 binds.
+            assert len(params) <= 203
             if dialect_name == "mysql":
                 assert "/*+ INDEX(policies PRIMARY) */" in stmt
         for stmt, params in perm_dels:
