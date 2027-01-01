@@ -15729,11 +15729,17 @@ def test_sessions_with_pending_inputs_keyset_overflow_and_mysql_index(
 
     assert off == on == [cid]
     pages = [(sql, params) for sql, params in captured if "FROM conversation_items" in sql]
-    assert [_extract_sql_limits(sql, params) for sql, params in pages] == [[500] * len(ids), [500]]
-    assert re.search(r"conversation_items\.id\)?\s*>", pages[1][0])
-    assert len(mysql_reads) == 2
-    for sql, size in zip(mysql_reads, [len(ids), 1], strict=True):
-        assert sql.count("FORCE INDEX (ix_conversation_items_response_id)") == size
+    assert [_extract_sql_limits(sql, params) for sql, params in pages] == [
+        [500] * len(ids),
+        [200],
+        [500],
+    ]
+    assert re.search(r"conversation_items\.id\)?\s*>", pages[2][0])
+    assert len(mysql_reads) == 3
+    assert mysql_reads[0].count("FORCE INDEX (ix_conversation_items_response_id)") == len(ids)
+    assert "FORCE INDEX (PRIMARY)" in mysql_reads[1]
+    assert mysql_reads[2].count("FORCE INDEX (ix_conversation_items_response_id)") == 1
+    for sql in mysql_reads:
         assert "ix_conversation_items_pending_status_position" not in sql
         assert "DISTINCT" not in sql.upper()
 

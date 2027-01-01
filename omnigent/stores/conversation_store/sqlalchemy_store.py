@@ -5978,7 +5978,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     last_id_by_session[cid] = item_id
                     if status in pending_statuses:
                         found.add(cid)
-                # Continue any session that filled its 500-row slice without finding a match yet.
+                # Continue any session that filled its 500-row slice without finding a match yet,
+                # draining repeated-ID boundary ties via PRIMARY and capping total examined rows.
                 overflow_ids = [
                     cid for cid, count in counts.items() if count >= page_size and cid not in found
                 ]
@@ -5986,9 +5987,62 @@ class SqlAlchemyConversationStore(ConversationStore):
                     release_shared_read_session(self._conv_engine)
                     conv_maker = self._conv_unshared_session
                     multi_stmt = True
+                max_examined = 10_000
                 for cid in overflow_ids:
+                    examined = counts[cid]
                     after_id: str = last_id_by_session[cid]
                     while cid not in found:
+                        # Check any sibling rows sharing ``after_id`` at different ``created_at``
+                        # timestamps via PRIMARY before advancing strictly past ``after_id``.
+                        tie_after_ts: int | None = None
+                        while cid not in found:
+                            tie_stmt = (
+                                select(
+                                    SqlConversationItem.created_at,
+                                    SqlConversationItem.response_id,
+                                    SqlConversationItem.status,
+                                )
+                                .with_hint(
+                                    SqlConversationItem,
+                                    "FORCE INDEX (PRIMARY)",
+                                    dialect_name="mysql",
+                                )
+                                .where(
+                                    SqlConversationItem.workspace_id == workspace_id,
+                                    SqlConversationItem.conversation_id == cid,
+                                    SqlConversationItem.id == after_id,
+                                )
+                                .order_by(SqlConversationItem.created_at.asc())
+                                .limit(200)
+                            )
+                            if tie_after_ts is not None:
+                                tie_stmt = tie_stmt.where(
+                                    keyset_after(
+                                        conv_dialect,
+                                        (SqlConversationItem.created_at,),
+                                        (tie_after_ts,),
+                                    )
+                                )
+                            with conv_maker("sessions_with_pending_inputs") as session:
+                                tie_rows = list(session.execute(tie_stmt).all())
+                            for _ts, resp_id, status in tie_rows:
+                                if (
+                                    resp_id == PENDING_INPUT_RESPONSE_ID
+                                    and status in pending_statuses
+                                ):
+                                    found.add(cid)
+                                    break
+                            if len(tie_rows) < 200:
+                                break
+                            tie_after_ts = tie_rows[-1][0]
+                        if cid in found:
+                            break
+                        if examined >= max_examined:
+                            raise OmnigentError(
+                                "Too many pending input rows to inspect",
+                                code=ErrorCode.CONFLICT,
+                            )
+                        cont_limit = min(page_size, max_examined - examined + 1)
                         cont_stmt = (
                             select(SqlConversationItem.id, SqlConversationItem.status)
                             .with_hint(
@@ -6003,7 +6057,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                                 keyset_after(conv_dialect, (SqlConversationItem.id,), (after_id,)),
                             )
                             .order_by(SqlConversationItem.id.asc())
-                            .limit(page_size)
+                            .limit(cont_limit)
                         )
                         with conv_maker("sessions_with_pending_inputs") as session:
                             cont_rows = list(session.execute(cont_stmt).all())
@@ -6011,7 +6065,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                             if status in pending_statuses:
                                 found.add(cid)
                                 break
-                        if len(cont_rows) < page_size:
+                        if cid in found:
+                            break
+                        examined += len(cont_rows)
+                        if examined > max_examined:
+                            raise OmnigentError(
+                                "Too many pending input rows to inspect",
+                                code=ErrorCode.CONFLICT,
+                            )
+                        if len(cont_rows) < cont_limit:
                             break
                         after_id = cont_rows[-1][0]
             return sorted(found)
