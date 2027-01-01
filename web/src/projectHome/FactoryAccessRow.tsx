@@ -5,23 +5,28 @@ import { FactoryAvatar } from "./FactoryAvatar";
 export function FactoryAccessRow({
   id,
   name,
+  showIdTitle = true,
   description,
   trailing,
 }: {
   id: string;
   name?: string;
+  showIdTitle?: boolean;
   description?: ReactNode;
   trailing?: ReactNode;
 }) {
   return (
     <div className="flex min-w-0 items-center gap-2 text-sm">
       <FactoryAvatar name={name || id} colorKey={id} />
-      <span className="flex min-w-0 flex-1 flex-col">
-        <span className="truncate" title={id}>
+      <div className="flex min-w-0 flex-1 flex-col">
+        <span
+          className={showIdTitle ? "truncate" : "break-words whitespace-normal"}
+          title={showIdTitle ? id : undefined}
+        >
           {name || id}
         </span>
-        {description && <span className="text-xs text-muted-foreground">{description}</span>}
-      </span>
+        {description && <div className="text-xs text-muted-foreground">{description}</div>}
+      </div>
       {trailing}
     </div>
   );

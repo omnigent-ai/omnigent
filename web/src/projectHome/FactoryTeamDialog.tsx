@@ -150,6 +150,7 @@ export function FactoryTeamDialog({
   reviewStageName,
   projectName,
   access,
+  creatorControls,
   initialSelection = LEAD_IDENTITY_ID,
   onClose,
 }: {
@@ -157,6 +158,7 @@ export function FactoryTeamDialog({
   reviewStageName?: string | null;
   projectName: string;
   access: TeamAccess;
+  creatorControls: boolean;
   /** The member the dialog opens on, or `TEAM_ROUTING`; the Lead unless one was chosen. */
   initialSelection?: string;
   onClose: () => void;
@@ -188,6 +190,7 @@ export function FactoryTeamDialog({
           reviewStageName={reviewStageName}
           projectId={projectId}
           access={access}
+          creatorControls={creatorControls}
           focusOnEntry={initialSelection === TEAM_ROUTING}
           initialSelection={initialSelection}
         />
@@ -201,6 +204,7 @@ export function FactoryTeamEditor({
   projectId,
   reviewStageName,
   access,
+  creatorControls,
   active = true,
   focusOnEntry = false,
   initialSelection = LEAD_IDENTITY_ID,
@@ -210,6 +214,7 @@ export function FactoryTeamEditor({
   projectId: string;
   reviewStageName?: string | null;
   access: TeamAccess;
+  creatorControls: boolean;
   /** Keeps the page shell mounted without running its editor or reads while it is hidden. */
   active?: boolean;
   /** Moves focus only when an action has just entered this editor. */
@@ -442,6 +447,7 @@ export function FactoryTeamEditor({
                   projectId={projectId}
                   identity={current}
                   access={access}
+                  creatorControls={creatorControls}
                   leadSessionControls={identities.data.lead_session_controls === true}
                   onDeleted={() => selectAfterWrite(LEAD_IDENTITY_ID, current.id)}
                 />
@@ -1021,12 +1027,14 @@ function IdentityPane({
   projectId,
   identity,
   access,
+  creatorControls,
   leadSessionControls,
   onDeleted,
 }: {
   projectId: string;
   identity: ProjectIdentity;
   access: TeamAccess;
+  creatorControls: boolean;
   leadSessionControls: boolean;
   onDeleted: () => void;
 }) {
@@ -1183,6 +1191,7 @@ function IdentityPane({
         <IdentitySessionAction
           projectId={projectId}
           identity={identity}
+          creatorControls={creatorControls}
           owner={access.owner}
           manager={access.canManage}
           leadSessionControls={leadSessionControls}
@@ -1265,10 +1274,11 @@ function IdentityPane({
   );
 }
 
-/** Owners and, for the Lead, Managers start or stop through the identity routes. */
+/** Creator controls permit Start; Stop retains the Lead session permission. */
 function IdentitySessionAction({
   projectId,
   identity,
+  creatorControls,
   owner,
   manager,
   leadSessionControls,
@@ -1277,6 +1287,7 @@ function IdentitySessionAction({
 }: {
   projectId: string;
   identity: ProjectIdentity;
+  creatorControls: boolean;
   owner: boolean;
   manager: boolean;
   leadSessionControls: boolean;
@@ -1293,7 +1304,8 @@ function IdentitySessionAction({
     },
   });
   const live = identity.active_session_id;
-  const canStart = owner || (leadSessionControls && manager && identity.is_lead);
+  const canStart = creatorControls || (leadSessionControls && manager && identity.is_lead);
+  const canStop = owner || (leadSessionControls && manager && identity.is_lead);
   const stop = useMutation({
     mutationFn: () => stopIdentitySession(projectId, identity.id),
     onSuccess: () => {
@@ -1307,7 +1319,9 @@ function IdentitySessionAction({
   if (identity.retired) {
     return (
       <p className="text-sm text-muted-foreground">
-        {owner ? "Restore this role to start its sessions." : "A retired role starts no sessions."}
+        {creatorControls
+          ? "Restore this role to start its sessions."
+          : "A retired role starts no sessions."}
       </p>
     );
   }
@@ -1322,7 +1336,7 @@ function IdentitySessionAction({
       <p className="text-sm text-muted-foreground">
         {identity.is_lead && leadSessionControls
           ? "Only the project owner or a Manager starts the Lead’s sessions."
-          : `Only the project owner starts ${identity.name}’s sessions.`}
+          : `Only the project owner or a team project Manager starts ${identity.name}’s sessions.`}
       </p>
     );
   }
@@ -1338,7 +1352,7 @@ function IdentitySessionAction({
         >
           {live ? "Open session" : "Start session"}
         </Button>
-        {live && identity.is_lead && leadSessionControls && (
+        {live && canStop && identity.is_lead && leadSessionControls && (
           <Button
             type="button"
             size="sm"

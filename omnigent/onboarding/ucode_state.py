@@ -158,7 +158,7 @@ def read_ucode_state(workspace_url: str) -> UcodeWorkspaceState | None:
         return None
     try:
         raw = json.loads(_STATE_PATH.read_text())
-    except (json.JSONDecodeError, OSError) as exc:
+    except (ValueError, OSError) as exc:
         _logger.debug("Could not read %s: %s", _STATE_PATH, exc)
         return None
 
@@ -229,7 +229,7 @@ def read_current_ucode_state() -> UcodeWorkspaceState | None:
         return None
     try:
         raw = json.loads(_STATE_PATH.read_text())
-    except (json.JSONDecodeError, OSError) as exc:
+    except (ValueError, OSError) as exc:
         _logger.debug("Could not read %s: %s", _STATE_PATH, exc)
         return None
     if not isinstance(raw, dict):

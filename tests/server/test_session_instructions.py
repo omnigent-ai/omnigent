@@ -88,6 +88,64 @@ def test_registry_joins_providers_in_order_and_skips_failures(
     assert current_session_instructions(_conversation()) == "First."
 
 
+@pytest.mark.parametrize("paired_first", [True, False], ids=["paired-first", "plain-first"])
+async def test_paired_and_plain_providers_keep_both_texts_on_failure(
+    register: _Register, monkeypatch: pytest.MonkeyPatch, paired_first: bool
+) -> None:
+    """Both texts follow provider order, and a partial failure preserves both saved texts."""
+    from omnigent.runner import session_instructions as runner_instructions
+
+    class PairedProvider(_Provider):
+        update_text = "Shared index."
+
+        def current_instruction_texts(
+            self, conversation: Conversation
+        ) -> tuple[str | None, str | None]:
+            return self.current_instructions(conversation), self.update_text
+
+    paired = PairedProvider(lambda: "Checkpoint.\n\nShared index.")
+    if paired_first:
+        register_session_instructions_provider(paired)
+    plain = register(lambda: "Plain guidance.")
+    if not paired_first:
+        register_session_instructions_provider(paired)
+    for state in ("_latest", "_latest_update"):
+        monkeypatch.setattr(runner_instructions, state, {})
+    session = _conversation()
+    payload = build_runner_session_init_payload(session, server_version="1.0")
+
+    sent = await with_session_instructions(payload, session)
+    envelope = parse_runner_session_init_envelope(sent)
+    assert envelope is not None
+    launches = ["Checkpoint.\n\nShared index.", "Plain guidance."]
+    updates = ["Shared index.", "Plain guidance."]
+    if not paired_first:
+        launches.reverse()
+        updates.reverse()
+    launch_text, update_text = "\n\n".join(launches), "\n\n".join(updates)
+    assert envelope.session_instructions == launch_text
+    assert envelope.session_update_instructions == update_text
+    runner_instructions.remember_session_instructions(
+        session.id, envelope.session_instructions, envelope.session_update_instructions
+    )
+
+    plain.answer = _raise
+    paired.answer = lambda: "New checkpoint.\n\nNew index."
+    paired.update_text = "New index."
+    failed = await with_session_instructions(payload, session)
+    fields = failed[SESSION_INIT_PAYLOAD_KEY]
+    assert isinstance(fields, dict)
+    assert "session_instructions" not in fields
+    assert "session_update_instructions" not in fields
+    envelope = parse_runner_session_init_envelope(failed)
+    assert envelope is not None
+    runner_instructions.remember_session_instructions(
+        session.id, envelope.session_instructions, envelope.session_update_instructions
+    )
+    assert runner_instructions.latest_session_instructions(session.id) == launch_text
+    assert runner_instructions.latest_session_update_instructions(session.id) == update_text
+
+
 async def test_without_a_provider_the_init_message_is_unchanged(register: _Register) -> None:
     """With no provider registered, with_session_instructions returns the message as it was.
 
@@ -100,6 +158,7 @@ async def test_without_a_provider_the_init_message_is_unchanged(register: _Regis
     # and the revision this caller did not pass.
     assert set(envelope) == set(RunnerSessionInitEnvelope.model_fields) - {
         "session_instructions",
+        "session_update_instructions",
         "sdk_session_instructions",
         "session_skills",
         "execution_source",
@@ -142,6 +201,7 @@ async def test_reconnect_init_clears_only_on_a_successful_read(
     from omnigent.runner import session_instructions as runner_instructions
 
     monkeypatch.setattr(runner_instructions, "_latest", {"conv_instr": "Earlier text."})
+    monkeypatch.setattr(runner_instructions, "_latest_update", {"conv_instr": "Earlier text."})
     earlier_skills = frozenset({"setup-project"})
     monkeypatch.setattr(runner_instructions, "_latest_skills", {"conv_instr": earlier_skills})
     for answer in answers:
@@ -158,6 +218,8 @@ async def test_reconnect_init_clears_only_on_a_successful_read(
     runner_instructions.remember_session_skills("conv_instr", envelope.session_skills)
     kept = runner_instructions.latest_session_instructions("conv_instr")
     assert kept == ("Earlier text." if sent is None else None)
+    kept_update = runner_instructions.latest_session_update_instructions("conv_instr")
+    assert kept_update == ("Earlier text." if sent is None else None)
     kept_skills = runner_instructions.latest_session_skills("conv_instr")
     assert kept_skills == (earlier_skills if sent is None else frozenset())
 
@@ -189,18 +251,28 @@ async def test_a_failed_skills_read_keeps_the_text_and_only_the_runner_s_skills(
 def test_old_and_new_runners_parse_either_envelope() -> None:
     payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
     envelope: Any = payload[SESSION_INIT_PAYLOAD_KEY]
-    with_text = {**payload, SESSION_INIT_PAYLOAD_KEY: {**envelope, "session_instructions": "T."}}
+    with_text = {
+        **payload,
+        SESSION_INIT_PAYLOAD_KEY: {
+            **envelope,
+            "session_instructions": "T.",
+            "session_update_instructions": "U.",
+        },
+    }
     old_runner_envelope = create_model(
         "OldEnvelope",
         __config__=RunnerSessionInitEnvelope.model_config,
         **{
             name: (field.annotation, field)
             for name, field in RunnerSessionInitEnvelope.model_fields.items()
-            if name != "session_instructions"
+            if name not in {"session_instructions", "session_update_instructions"}
         },
     )
 
-    assert old_runner_envelope.model_validate(with_text[SESSION_INIT_PAYLOAD_KEY]).session_id
+    old = old_runner_envelope.model_validate(with_text[SESSION_INIT_PAYLOAD_KEY])
+    assert old.session_id
+    assert "session_update_instructions" not in old.model_dump()
+    assert parse_runner_session_init_envelope(with_text).session_update_instructions == "U."  # type: ignore[union-attr]
     assert parse_runner_session_init_envelope(with_text).session_instructions == "T."  # type: ignore[union-attr]
     assert parse_runner_session_init_envelope(payload).session_instructions is None  # type: ignore[union-attr]
 
@@ -462,6 +534,7 @@ async def test_transient_store_read_grid(register, monkeypatch, tmp_path, persis
     monkeypatch.setattr(session_instructions, "_clock", lambda: state.now, raising=False)
     monkeypatch.setattr(session_instructions, "_pause", pause, raising=False)
     monkeypatch.setattr(runner_instructions, "_latest", {"conv_instr": "Cached instructions."})
+    monkeypatch.setattr(runner_instructions, "_latest_update", {})
     register(read)
     try:
         payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
@@ -512,6 +585,7 @@ async def test_slow_uncached_read_keeps_its_slot_until_complete(register, monkey
         return "Slow instructions."
 
     monkeypatch.setattr(runner_instructions, "_latest", {})
+    monkeypatch.setattr(runner_instructions, "_latest_update", {})
     register(read)
     slots = asyncio.Semaphore(1)
     payload = build_runner_session_init_payload(_conversation(), server_version="1.0")

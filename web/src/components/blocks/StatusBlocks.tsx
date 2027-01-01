@@ -102,6 +102,8 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
   codex_thread_not_started: "Codex stopped before it could start, so this turn never ran.",
   host_process_limit:
     "The agent stopped because the host ran out of processes, so this turn never ran.",
+  gateway_cli_version_check_failed:
+    "The gateway launcher couldn't read the Databricks CLI version, so the agent never started.",
   native_turn_error: "The agent ran into an error during this turn.",
   claude_prompt_pending:
     "Message not sent: Claude Code is waiting for you to answer a prompt in its terminal.",
@@ -148,6 +150,8 @@ const RETRYABLE_ERROR_CODES = new Set([
   "required_terminal_exited",
   // A terminal the host's process limit killed: Retry relaunches it, as the remediation says.
   "host_process_limit",
+  // The launcher's version check timed out on a busy host: Retry relaunches it.
+  "gateway_cli_version_check_failed",
   "terminal_launch_failed",
   "runner_disconnected",
   "runner_failed_to_start",
