@@ -1055,3 +1055,38 @@ def test_a_failing_prompt_change_hook_never_breaks_publication() -> None:
         assert pending_elicitations.count_for("conv_solo") == 0
     finally:
         pending_elicitations.set_prompt_change_hook(previous)
+
+
+def test_tree_and_owned_pages_track_publication_and_resolution() -> None:
+    mirrored = _elicit_event("elicit_child")
+    mirrored["params"] = {**mirrored.get("params", {}), "target_session_id": "conv_child"}
+    pending_elicitations.record_publish("conv_child", _elicit_event("elicit_child"))
+    pending_elicitations.record_publish("conv_child", _elicit_event("elicit_child_2"))
+    pending_elicitations.record_publish("conv_root", mirrored)
+    pending_elicitations.record_root("conv_child", "conv_root")
+    pending_elicitations.record_root("conv_root", "conv_root")
+    # A session without prompts is never listed under its root.
+    pending_elicitations.record_root("conv_idle", "conv_root")
+
+    first, more = pending_elicitations.owned_prompt_page("conv_child", after=None, limit=1)
+    rest, rest_more = pending_elicitations.owned_prompt_page(
+        "conv_child", after="elicit_child", limit=5
+    )
+    mirrors_only, _ = pending_elicitations.owned_prompt_page("conv_root", after=None, limit=5)
+    assert ([e["elicitation_id"] for e in first], more) == (["elicit_child"], True)
+    assert ([e["elicitation_id"] for e in rest], rest_more) == (["elicit_child_2"], False)
+    assert mirrors_only == []
+    assert pending_elicitations.tree_session_page(
+        "conv_root", start=None, inclusive=False, limit=5
+    ) == (["conv_child", "conv_root"], False)
+    assert pending_elicitations.tree_session_page(
+        "conv_root", start="conv_child", inclusive=False, limit=5
+    ) == (["conv_root"], False)
+
+    pending_elicitations.resolve("conv_child", "elicit_child")
+    pending_elicitations.resolve("conv_child", "elicit_child_2")
+
+    assert pending_elicitations.owned_prompt_page("conv_child", after=None, limit=5) == ([], False)
+    assert pending_elicitations.tree_session_page(
+        "conv_root", start=None, inclusive=True, limit=5
+    ) == (["conv_root"], False)

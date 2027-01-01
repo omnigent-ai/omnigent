@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from typing import Any
 
 import httpx
@@ -13,6 +13,7 @@ from omnigent.runtime import pending_elicitations
 from omnigent.server import session_live_state
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.routes._sessions.helpers import _publish_elicitation_request_to_ancestors
 from omnigent.server.routes.sessions import routes_elicitations
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -32,19 +33,23 @@ def _request(elicitation_id: str, *, target: str | None = None) -> dict[str, Any
     }
 
 
-def _park(session_id: str, elicitation_id: str, *ancestors: str) -> None:
-    """Park a prompt on *session_id* and mirror it into its ancestors, as live relays do."""
+def _park(session_id: str, elicitation_id: str) -> None:
+    """Park a prompt on *session_id* only."""
     pending_elicitations.record_publish(session_id, _request(elicitation_id))
-    for ancestor_id in ancestors:
-        pending_elicitations.record_publish(
-            ancestor_id, _request(elicitation_id, target=session_id)
-        )
 
 
-@pytest.fixture(autouse=True)
-def _clean_index() -> Iterator[None]:
-    yield
-    pending_elicitations.reset_for_tests()
+def _park_in_tree(session_id: str, elicitation_id: str) -> None:
+    """Park a prompt and run the live ancestor mirror, which also records the tree's root."""
+    _park(session_id, elicitation_id)
+    store = session_live_state.conversation_store()
+    assert store is not None, "the app fixture configures the live-state store"
+    _publish_elicitation_request_to_ancestors(store, session_id, _request(elicitation_id))
+
+
+def _pages(response: httpx.Response) -> tuple[list[tuple[str, str]], str | None]:
+    body = response.json()
+    assert body["has_more"] is (body["next_cursor"] is not None)
+    return _items(response), body["next_cursor"]
 
 
 def _set_tree_feed(app: FastAPI, on: bool) -> None:
@@ -76,7 +81,7 @@ async def test_the_feed_reports_each_descendant_prompt_against_its_owner(
 ) -> None:
     root, child, grandchild = tree
     _park(root, "elicit_root")
-    _park(grandchild, "elicit_grandchild", child, root)
+    _park_in_tree(grandchild, "elicit_grandchild")
 
     everything = await client.get(f"/v1/sessions/{root}/pending-elicitations?descendants=true")
     own = await client.get(f"/v1/sessions/{root}/pending-elicitations")
@@ -86,16 +91,16 @@ async def test_the_feed_reports_each_descendant_prompt_against_its_owner(
     assert _items(everything) == [(root, "elicit_root"), (grandchild, "elicit_grandchild")]
     assert _items(own) == [(root, "elicit_root")]
     assert _items(middle) == [(grandchild, "elicit_grandchild")]
-    payload = everything.json()["data"][0]["payload"]
-    assert payload["params"]["message"] == "Allow?"
+    summary = everything.json()["data"][0]["summary"]
+    assert (summary["type"], summary["prompt"]) == ("pending_elicitation", "Allow?")
 
 
 async def test_a_bulk_answer_answers_each_prompt_and_reports_each_result(
     client: httpx.AsyncClient, tree: tuple[str, str, str]
 ) -> None:
     root, child, grandchild = tree
-    _park(child, "elicit_child", root)
-    _park(grandchild, "elicit_grandchild", child, root)
+    _park_in_tree(child, "elicit_child")
+    _park_in_tree(grandchild, "elicit_grandchild")
 
     response = await client.post(
         f"/v1/sessions/{root}/pending-elicitations/answers",
@@ -129,8 +134,8 @@ async def test_an_unexpected_failure_is_reported_on_its_own_verdict(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root, child, grandchild = tree
-    _park(child, "elicit_child", root)
-    _park(grandchild, "elicit_grandchild", child, root)
+    _park_in_tree(child, "elicit_child")
+    _park_in_tree(grandchild, "elicit_grandchild")
     real_resolve = routes_elicitations._resolve_elicitation
 
     # A runner fault can't be provoked through the test app, so the resolver
@@ -220,7 +225,7 @@ async def test_the_change_hook_reports_each_prompt_once_on_its_owner(
             (session_id, prompt_id, pending, payload)
         )
     )
-    _park(child, "elicit_child", root)
+    _park_in_tree(child, "elicit_child")
 
     response = await client.post(
         f"/v1/sessions/{root}/pending-elicitations/answers",
@@ -241,23 +246,67 @@ async def test_the_change_hook_reports_each_prompt_once_on_its_owner(
     assert resolved is None
 
 
-async def test_the_feed_pages_and_says_when_prompts_were_left_out(
+async def test_the_feed_pages_through_every_prompt_by_cursor(
     client: httpx.AsyncClient, tree: tuple[str, str, str]
 ) -> None:
     root, child, grandchild = tree
-    _park(root, "elicit_root")
-    _park(child, "elicit_child", root)
-    _park(grandchild, "elicit_grandchild", child, root)
+    _park(root, "elicit_root_a")
+    _park(root, "elicit_root_b")
+    _park_in_tree(child, "elicit_child")
+    _park_in_tree(grandchild, "elicit_grandchild")
+    seen: list[tuple[str, str]] = []
+    cursor: str | None = None
 
-    page = await client.get(f"/v1/sessions/{root}/pending-elicitations?descendants=true&limit=2")
-    whole = await client.get(f"/v1/sessions/{root}/pending-elicitations?descendants=true")
+    for _ in range(10):
+        query = "descendants=true&limit=1" + (f"&cursor={cursor}" if cursor else "")
+        page, cursor = _pages(
+            await client.get(f"/v1/sessions/{root}/pending-elicitations?{query}")
+        )
+        assert len(page) <= 1
+        seen.extend(page)
+        if cursor is None:
+            break
     too_big = await client.get(f"/v1/sessions/{root}/pending-elicitations?limit=501")
+    forged = await client.get(f"/v1/sessions/{root}/pending-elicitations?cursor=not-a-cursor")
 
-    assert len(_items(page)) == 2
-    assert page.json()["has_more"] is True
-    assert len(_items(whole)) == 3
-    assert whole.json()["has_more"] is False
+    assert cursor is None
+    assert seen[:2] == [(root, "elicit_root_a"), (root, "elicit_root_b")]
+    assert sorted(seen[2:]) == sorted([(child, "elicit_child"), (grandchild, "elicit_grandchild")])
     assert too_big.status_code == 422
+    assert forged.status_code == 400
+
+
+async def test_sessions_outside_the_view_never_stall_the_feed(
+    client: httpx.AsyncClient,
+    tree: tuple[str, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, child, grandchild = tree
+    store = session_live_state.conversation_store()
+    assert store is not None
+    for index in range(3):
+        sibling = store.create_conversation(parent_conversation_id=root, kind="sub_agent").id
+        _park_in_tree(sibling, f"elicit_sibling_{index}")
+    _park_in_tree(grandchild, "elicit_grandchild")
+    # Each request tests one session, so the siblings fill whole windows.
+    monkeypatch.setattr(routes_elicitations, "PENDING_FEED_MAX_CANDIDATES", 1)
+    seen: list[tuple[str, str]] = []
+    cursor: str | None = None
+    requests = 0
+
+    while requests < 10:
+        requests += 1
+        query = "descendants=true" + (f"&cursor={cursor}" if cursor else "")
+        page, cursor = _pages(
+            await client.get(f"/v1/sessions/{child}/pending-elicitations?{query}")
+        )
+        seen.extend(page)
+        if cursor is None:
+            break
+
+    assert seen == [(grandchild, "elicit_grandchild")]
+    assert cursor is None
+    assert requests > 1
 
 
 async def test_descendant_prompts_stay_out_of_reach_while_the_tree_feed_is_off(
@@ -265,7 +314,7 @@ async def test_descendant_prompts_stay_out_of_reach_while_the_tree_feed_is_off(
 ) -> None:
     root, child, _grandchild = tree
     _park(root, "elicit_root")
-    _park(child, "elicit_child", root)
+    _park_in_tree(child, "elicit_child")
     _set_tree_feed(app, on=False)
 
     descendants = await client.get(f"/v1/sessions/{root}/pending-elicitations?descendants=true")

@@ -39,6 +39,7 @@ Limitations:
 
 from __future__ import annotations
 
+import bisect
 import contextvars
 import copy
 import logging
@@ -85,6 +86,12 @@ _answer_attempts: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCa
 # snapshot can skip other trees' sessions unread. Dropped with the session's
 # ``_pending`` entry.
 _roots: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+# The pending sessions recorded under each root, sorted, so a tree's feed pages
+# through its own sessions without scanning the replica's. Kept with ``_roots``.
+_root_members: WorkspaceScopedCache[str, list[str]] = WorkspaceScopedCache()
+# Each session's own prompt ids, sorted, so its feed pages past the copies
+# mirrored in from descendants without reading them. Kept with ``_pending``.
+_owned_ids: WorkspaceScopedCache[str, list[str]] = WorkspaceScopedCache()
 # Absence from the pending index is not proof of confirmation. Keep recent
 # resolution evidence for polling clients, bounded across all workspaces.
 _native_resolutions: WorkspaceScopedCache[tuple[str, str], Literal["unanswered", "confirmed"]] = (
@@ -189,6 +196,9 @@ def set_prompt_change_hook(hook: PromptChangeHook | None) -> PromptChangeHook | 
         payload)``: ``pending=True`` with a copy of the request event when a
         prompt opens or is re-published, ``pending=False`` with ``None`` when it
         resolves. Exceptions are logged and swallowed. Pass ``None`` to clear.
+        Calls run after the index lock is released and carry no revision, so
+        concurrent changes to one prompt can arrive out of order; a consumer
+        that needs the current state rechecks :func:`identity_for`.
     :returns: The previously registered hook, for scoped restoration.
     """
     global _prompt_change_hook
@@ -334,6 +344,9 @@ def record_publish(
                 _answer_attempts.pop((conversation_id, elicitation_id), None)
             ids = _pending.setdefault(conversation_id, {})
             ids[elicitation_id] = event
+            _track_owned_locked(
+                conversation_id, elicitation_id, owned=_is_owned_by(conversation_id, event)
+            )
             _native_resolutions.pop((conversation_id, elicitation_id), None)
             revision = _bump_revision_locked(conversation_id)
             count = len(ids)
@@ -394,16 +407,46 @@ def _resolve_locked(conversation_id: str, elicitation_id: str) -> tuple[int, int
     """Remove one request while the registry lock is held."""
     ids = _pending.get(conversation_id)
     removed = ids is not None and ids.pop(elicitation_id, None) is not None
+    _track_owned_locked(conversation_id, elicitation_id, owned=False)
     _answer_generations.pop((conversation_id, elicitation_id), None)
     _answer_attempts.pop((conversation_id, elicitation_id), None)
     count = len(ids) if ids is not None else 0
     if ids is not None and not ids:
         _pending.pop(conversation_id, None)
-        _roots.pop(conversation_id, None)
+        _set_root_locked(conversation_id, None)
     revision = (
         _bump_revision_locked(conversation_id) if removed else _revisions.get(conversation_id, 0)
     )
     return count, revision, removed
+
+
+def _track_owned_locked(conversation_id: str, elicitation_id: str, *, owned: bool) -> None:
+    """Add or drop one of a session's own prompt ids. Call with ``_lock`` held."""
+    ids = _owned_ids.get(conversation_id)
+    index = bisect.bisect_left(ids, elicitation_id) if ids is not None else 0
+    present = ids is not None and index < len(ids) and ids[index] == elicitation_id
+    if owned and not present:
+        _owned_ids.setdefault(conversation_id, []).insert(index, elicitation_id)
+    elif not owned and present and ids is not None:
+        del ids[index]
+        if not ids:
+            _owned_ids.pop(conversation_id, None)
+
+
+def _set_root_locked(conversation_id: str, root_conversation_id: str | None) -> None:
+    """Record, move or drop a pending session's root. Call with ``_lock`` held."""
+    previous = _roots.pop(conversation_id, None)
+    if previous is not None:
+        members = _root_members.get(previous)
+        if members is not None:
+            index = bisect.bisect_left(members, conversation_id)
+            if index < len(members) and members[index] == conversation_id:
+                del members[index]
+            if not members:
+                _root_members.pop(previous, None)
+    if root_conversation_id is not None:
+        _roots[conversation_id] = root_conversation_id
+        bisect.insort(_root_members.setdefault(root_conversation_id, []), conversation_id)
 
 
 def resolve(conversation_id: str, elicitation_id: str) -> None:
@@ -573,8 +616,8 @@ def record_root(conversation_id: str, root_conversation_id: str) -> None:
         e.g. ``"conv_root123"``.
     """
     with _lock:
-        if conversation_id in _pending:
-            _roots[conversation_id] = root_conversation_id
+        if conversation_id in _pending and _roots.get(conversation_id) != root_conversation_id:
+            _set_root_locked(conversation_id, root_conversation_id)
 
 
 def roots_for(conversation_ids: list[str]) -> dict[str, str]:
@@ -588,6 +631,54 @@ def roots_for(conversation_ids: list[str]) -> dict[str, str]:
     """
     with _lock:
         return {conv_id: _roots[conv_id] for conv_id in conversation_ids if conv_id in _roots}
+
+
+def tree_session_page(
+    root_conversation_id: str, *, start: str | None, inclusive: bool, limit: int
+) -> tuple[list[str], bool]:
+    """
+    Return one page of the pending sessions recorded under a root, in id order.
+
+    A session joins its root's list when the ancestor mirror records the root,
+    so work is bounded by *limit*, not by the tree's or the replica's size.
+
+    :param root_conversation_id: The tree's root, e.g. ``"conv_root123"``.
+    :param start: Session id to resume from, or ``None`` for the first page.
+    :param inclusive: Whether the page may begin with *start* itself.
+    :param limit: Most session ids to return.
+    :returns: The ids, and whether later ones were left out.
+    """
+    with _lock:
+        members = _root_members.get(root_conversation_id) or []
+        if start is None:
+            begin = 0
+        elif inclusive:
+            begin = bisect.bisect_left(members, start)
+        else:
+            begin = bisect.bisect_right(members, start)
+        return members[begin : begin + limit], begin + limit < len(members)
+
+
+def owned_prompt_page(
+    conversation_id: str, *, after: str | None, limit: int
+) -> tuple[list[dict[str, Any]], bool]:
+    """
+    Return one page of a session's own prompts, in prompt id order.
+
+    Copies mirrored in from descendants are never read. The events are the
+    stored ones, not copies, so callers must never mutate them.
+
+    :param conversation_id: Session to read, e.g. ``"conv_abc123"``.
+    :param after: Prompt id to resume after, or ``None`` for the first page.
+    :param limit: Most prompts to return.
+    :returns: The request events, and whether later ones were left out.
+    """
+    with _lock:
+        ids = _owned_ids.get(conversation_id) or []
+        pending = _pending.get(conversation_id) or {}
+        begin = bisect.bisect_right(ids, after) if after is not None else 0
+        page = [pending[eid] for eid in ids[begin : begin + limit] if eid in pending]
+        return page, begin + limit < len(ids)
 
 
 def snapshot_for(
@@ -917,6 +1008,8 @@ def reset_for_tests() -> None:
     with _lock:
         _pending.clear()
         _roots.clear()
+        _root_members.clear()
+        _owned_ids.clear()
         _native_resolutions.clear()
         _revisions.clear()
         _answer_generations.clear()

@@ -2425,6 +2425,8 @@ def _pending_descendant_session_ids(
     conv_store: ConversationStore,
     conv: Conversation,
     candidate_ids: list[str],
+    *,
+    max_levels: int | None = None,
 ) -> list[str]:
     """
     Return the candidates that are visible sub-agent descendants of ``conv``.
@@ -2440,6 +2442,8 @@ def _pending_descendant_session_ids(
     :param conv: Session whose descendants are wanted.
     :param candidate_ids: Sessions to test, e.g. those with a pending
         prompt. Returned in this order.
+    :param max_levels: Most batch reads to make, or ``None`` for no limit. A
+        candidate whose path to ``conv`` is deeper is treated as not below it.
     :returns: The ``candidate_ids`` below ``conv``.
     """
 
@@ -2452,8 +2456,11 @@ def _pending_descendant_session_ids(
 
     known: dict[str, Conversation | None] = {}
     frontier = list(dict.fromkeys(candidate_ids))
-    while frontier:
-        fetched = conv_store.get_conversations(frontier)
+    levels = 0
+    while frontier and (max_levels is None or levels < max_levels):
+        levels += 1
+        # Only columns decide the path, so the label queries are skipped.
+        fetched = conv_store.get_conversations(frontier, label_keys=())
         known.update({session_id: fetched.get(session_id) for session_id in frontier})
         next_ids: list[str] = []
         for session_id in frontier:

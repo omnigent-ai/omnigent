@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 from typing import Any, Literal
 
@@ -83,8 +85,14 @@ PENDING_FEED_DEFAULT_LIMIT = 100
 PENDING_FEED_MAX_LIMIT = 500
 # Most other pending sessions one feed request tests for descent, so the
 # ancestry reads stay bounded (and each batch's key list within 500) however
-# many sessions on the replica have prompts.
+# many sessions in the tree have prompts. Later ones are reached by cursor.
 PENDING_FEED_MAX_CANDIDATES = 500
+# Deepest sub-agent path one request walks, so a request makes at most this
+# many ancestry reads; a deeper descendant is left out.
+PENDING_FEED_MAX_LEVELS = 32
+# Bounds on each prompt's summary, so a page's size follows its item count.
+PENDING_FEED_PROMPT_MAX_CHARS = 2000
+PENDING_FEED_FIELDS_MAX = 32
 
 AnswerOutcome = Literal["answered", "already_answered", "resolved", "not_pending"]
 
@@ -160,35 +168,58 @@ async def answer_pending_elicitation(
 
 
 class PendingElicitationItem(BaseModel):
-    """One pending prompt, reported against the session that owns it."""
+    """
+    One pending prompt, reported against the session that owns it.
+
+    ``summary`` is bounded; the full prompt is in the owning session's
+    ``GET /v1/sessions/{session_id}`` snapshot.
+    """
 
     session_id: str
     elicitation_id: str
-    payload: dict[str, Any]
+    summary: dict[str, Any]
 
 
 class PendingElicitationList(BaseModel):
-    """Pending prompts for a session and, optionally, its sub-agent descendants."""
+    """One page of pending prompts for a session and, optionally, its sub-agent descendants."""
 
     data: list[PendingElicitationItem]
     has_more: bool = False
+    next_cursor: str | None = None
 
 
-def _owned_prompt_items(session_id: str) -> list[PendingElicitationItem]:
-    """Return *session_id*'s own pending prompts, skipping copies mirrored from descendants."""
-    items = []
-    for event in pending_elicitations.snapshot_for(session_id):
-        elicitation_id = event.get("elicitation_id")
-        params = event.get("params")
-        target = params.get("target_session_id") if isinstance(params, dict) else None
-        if not isinstance(elicitation_id, str) or (target and target != session_id):
-            continue
-        items.append(
-            PendingElicitationItem(
-                session_id=session_id, elicitation_id=elicitation_id, payload=event
-            )
-        )
-    return items
+def _prompt_summary(event: dict[str, Any]) -> dict[str, Any]:
+    """A bounded summary of one stored prompt event."""
+    summary = pending_elicitations.project_for_peek(event)
+    prompt = summary.get("prompt")
+    summary["prompt"] = prompt[:PENDING_FEED_PROMPT_MAX_CHARS] if isinstance(prompt, str) else None
+    if "fields" in summary:
+        summary["fields"] = [
+            str(name)[:PENDING_FEED_PROMPT_MAX_CHARS]
+            for name in summary["fields"][:PENDING_FEED_FIELDS_MAX]
+        ]
+    return summary
+
+
+def _encode_feed_cursor(session_id: str, elicitation_id: str | None) -> str:
+    raw = json.dumps([session_id, elicitation_id], separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _decode_feed_cursor(cursor: str) -> tuple[str, str | None]:
+    """Decode a feed cursor; raises a 400 for anything the feed didn't hand out."""
+    try:
+        decoded = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+    except (binascii.Error, ValueError) as exc:
+        raise OmnigentError("Invalid cursor", code=ErrorCode.INVALID_INPUT) from exc
+    if (
+        not isinstance(decoded, list)
+        or len(decoded) != 2
+        or not isinstance(decoded[0], str)
+        or not (decoded[1] is None or isinstance(decoded[1], str))
+    ):
+        raise OmnigentError("Invalid cursor", code=ErrorCode.INVALID_INPUT)
+    return decoded[0], decoded[1]
 
 
 def _collect_pending_prompts(
@@ -197,40 +228,78 @@ def _collect_pending_prompts(
     *,
     descendants: bool,
     limit: int,
-) -> tuple[list[PendingElicitationItem], bool]:
+    cursor: tuple[str, str | None] | None,
+) -> tuple[list[PendingElicitationItem], tuple[str, str | None] | None]:
     """
     Collect one page of pending prompts; blocking, so run it in a worker thread.
 
-    Descent is tested for at most :data:`PENDING_FEED_MAX_CANDIDATES` other
-    pending sessions, and collection stops once the page is full, so neither
-    the ancestry reads nor the payload copies grow with the replica's load.
+    The session's own prompts come first, then its descendants' in session id
+    order. Each request reads at most *limit* prompts, tests at most
+    :data:`PENDING_FEED_MAX_CANDIDATES` sessions of the tree for descent, and
+    makes at most :data:`PENDING_FEED_MAX_LEVELS` ancestry reads, so its work
+    never grows with the tree's or the replica's size.
 
-    :returns: Up to *limit* items, and whether more were left out.
+    :param cursor: Where the previous page stopped: ``(session_id, prompt_id)``
+        to resume inside that session, ``(session_id, None)`` to resume after
+        it in the tree, ``("", None)`` to start the descendants, or ``None``
+        to start.
+    :returns: Up to *limit* items, and the cursor for the next page, or
+        ``None`` when nothing was left out.
     """
-    items = _owned_prompt_items(conv.id)
-    has_more = False
-    if descendants and len(items) <= limit:
-        others = [
-            session_id
-            for session_id in pending_elicitations.pending_session_ids()
-            if session_id != conv.id
-        ]
-        roots = pending_elicitations.roots_for(others)
-        others = sorted(
-            session_id
-            for session_id in others
-            if roots.get(session_id, conv.root_conversation_id) == conv.root_conversation_id
+    items: list[PendingElicitationItem] = []
+
+    def take(session_id: str, after: str | None) -> bool:
+        """Add *session_id*'s prompts after *after*; whether the page filled first."""
+        events, more = pending_elicitations.owned_prompt_page(
+            session_id, after=after, limit=limit - len(items)
         )
-        if len(others) > PENDING_FEED_MAX_CANDIDATES:
-            others = others[:PENDING_FEED_MAX_CANDIDATES]
-            has_more = True
-        for child_id in _pending_descendant_session_ids(conversation_store, conv, others):
-            items.extend(_owned_prompt_items(child_id))
-            if len(items) > limit:
-                break
-    if len(items) > limit:
-        return items[:limit], True
-    return items, has_more
+        items.extend(
+            PendingElicitationItem(
+                session_id=session_id,
+                elicitation_id=event["elicitation_id"],
+                summary=_prompt_summary(event),
+            )
+            for event in events
+        )
+        return more
+
+    resume_session: str | None
+    resume_session, resume_prompt = cursor if cursor is not None else (None, None)
+    if resume_session is None or (resume_session == conv.id and resume_prompt is not None):
+        if take(conv.id, resume_prompt):
+            return items, (conv.id, items[-1].elicitation_id)
+        resume_session, resume_prompt = None, None
+    elif resume_session == "":
+        resume_session = None
+    if not descendants:
+        return items, None
+    if len(items) >= limit:
+        return items, ("", None)
+
+    page, more_sessions = pending_elicitations.tree_session_page(
+        conv.root_conversation_id,
+        start=resume_session,
+        inclusive=resume_prompt is not None,
+        limit=PENDING_FEED_MAX_CANDIDATES,
+    )
+    candidates = [session_id for session_id in page if session_id != conv.id]
+    below = set(
+        _pending_descendant_session_ids(
+            conversation_store, conv, candidates, max_levels=PENDING_FEED_MAX_LEVELS
+        )
+    )
+    for session_id in candidates:
+        if session_id not in below:
+            continue
+        after = resume_prompt if session_id == resume_session else None
+        if take(session_id, after):
+            return items, (session_id, items[-1].elicitation_id)
+        if len(items) >= limit:
+            return items, (session_id, None)
+    if more_sessions and page:
+        # Rejected sessions are passed over too, so no window can stall the feed.
+        return items, (page[-1], None)
+    return items, None
 
 
 class BulkAnswerItem(ElicitationResult):
@@ -507,6 +576,7 @@ def register_elicitations_routes(
         session_id: str,
         descendants: bool = False,
         limit: int = Query(PENDING_FEED_DEFAULT_LIMIT, ge=1, le=PENDING_FEED_MAX_LIMIT),
+        cursor: str | None = Query(None, max_length=2048),
     ) -> PendingElicitationList:
         """
         List a session's pending prompts without reading the whole session.
@@ -515,26 +585,34 @@ def register_elicitations_routes(
         :param descendants: Also include prompts parked in the session's
             sub-agent descendants. Needs the ``pending_prompt_tree_feed``
             feature.
-        :param limit: Most prompts to return; ``has_more`` says whether any
-            were left out.
-        :returns: One item per prompt, with ``session_id`` naming the session
-            that owns it (the one to answer it on).
+        :param limit: Most prompts to return.
+        :param cursor: ``next_cursor`` from the previous page, to continue it.
+            A page can be short, even empty, while ``has_more`` is true.
+        :returns: One bounded item per prompt, with ``session_id`` naming the
+            session that owns it (the one to answer it on).
         :raises OmnigentError: 404 if the session does not exist or
-            *descendants* is asked for while the feature is off.
+            *descendants* is asked for while the feature is off; 400 for a
+            cursor the feed didn't hand out.
         """
         if descendants and not _tree_feed_enabled(request):
             raise OmnigentError(
                 "The descendant prompt feed isn't enabled", code=ErrorCode.NOT_FOUND
             )
+        position = _decode_feed_cursor(cursor) if cursor is not None else None
         conv = await _answerable_session(request, session_id)
-        items, has_more = await asyncio.to_thread(
+        items, next_position = await asyncio.to_thread(
             _collect_pending_prompts,
             conversation_store,
             conv,
             descendants=descendants,
             limit=limit,
+            cursor=position,
         )
-        return PendingElicitationList(data=items, has_more=has_more)
+        return PendingElicitationList(
+            data=items,
+            has_more=next_position is not None,
+            next_cursor=_encode_feed_cursor(*next_position) if next_position else None,
+        )
 
     @router.post(
         "/sessions/{session_id}/pending-elicitations/answers",
@@ -568,7 +646,11 @@ def register_elicitations_routes(
         if others and _tree_feed_enabled(request):
             in_tree = set(
                 await asyncio.to_thread(
-                    _pending_descendant_session_ids, conversation_store, conv, others
+                    _pending_descendant_session_ids,
+                    conversation_store,
+                    conv,
+                    others,
+                    max_levels=PENDING_FEED_MAX_LEVELS,
                 )
             )
         results = []
