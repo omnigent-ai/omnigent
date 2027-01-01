@@ -281,7 +281,7 @@ def test_reauthentication_ignores_the_identity_cached_at_the_handshake() -> None
     scope = {
         "type": "websocket",
         "headers": [(b"x-forwarded-email", b"other@example.com")],
-        auth._CONNECTION_IDENTITY_KEY: auth._ConnectionIdentity(
+        auth.CONNECTION_IDENTITY_KEY: auth.ConnectionIdentity(
             provider, current_workspace_id(), "owner@example.com", None
         ),
     }
@@ -289,4 +289,4 @@ def test_reauthentication_ignores_the_identity_cached_at_the_handshake() -> None
 
     assert provider.get_user_id(connection) == "owner@example.com"
     assert auth.reauthenticate_user_id(provider, connection) == "other@example.com"
-    assert auth._CONNECTION_IDENTITY_KEY in scope
+    assert auth.CONNECTION_IDENTITY_KEY in scope

@@ -530,7 +530,7 @@ def reauthenticate_user_id(provider: AuthProvider, connection: HTTPConnection) -
     Long-lived sockets use this to notice a sign-in revoked after they opened.
     """
     scope = dict(connection.scope)
-    scope.pop(_CONNECTION_IDENTITY_KEY, None)
+    scope.pop(CONNECTION_IDENTITY_KEY, None)
     return provider.get_user_id(HTTPConnection(scope))
 
 
