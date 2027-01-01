@@ -259,7 +259,12 @@ import {
   type ProjectPrefillConfig,
   type ProjectPrefillState,
 } from "./projectPrefill";
-import { getCliServerUrl, getOmnigentHostConfig, getOmnigentServerIdentity } from "@/lib/host";
+import {
+  getCliServerUrl,
+  getOmnigentConnectHostCommand,
+  getOmnigentHostConfig,
+  getOmnigentServerIdentity,
+} from "@/lib/host";
 import { quoteShellArgument } from "@/lib/shell";
 import { readLastAgentId, writeLastAgentId } from "@/lib/agentPreferences";
 import {
@@ -339,6 +344,7 @@ import { cn } from "@/lib/utils";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { isCurrentServerLocal } from "@/lib/serverOrigin";
 import {
+  isNamedAgentOnNativeHarness,
   isNativeCodingAgent,
   nativeAgentHasCapability,
   nativeAgentHasModelSettings,
@@ -726,6 +732,9 @@ export function ConnectHostInstructions({
   // Lakebox option never flashes in.
   const databricksFeatures = info !== "loading" && info.databricks_features;
   const quotedServerUrl = quoteShellArgument(serverUrl);
+  // A host-configured connect command is the whole command, shown as is.
+  const hostCommand =
+    getOmnigentConnectHostCommand()?.trim() || `omni host --server ${quotedServerUrl}`;
   const sshConnectAvailable = useSshConnectAvailable();
   return (
     <div className="flex flex-col gap-4 rounded-lg border border-dashed border-border p-4">
@@ -741,10 +750,7 @@ export function ConnectHostInstructions({
             </TabsTrigger>
           </TabsList>
           <TabsContent value="local">
-            <CliCommandBlock
-              command={`omni host --server ${quotedServerUrl}`}
-              testIdPrefix="connect-host"
-            />
+            <CliCommandBlock command={hostCommand} testIdPrefix="connect-host" />
           </TabsContent>
           <TabsContent value="lakebox" className="flex flex-col gap-1.5">
             <CliCommandBlock
@@ -758,10 +764,7 @@ export function ConnectHostInstructions({
           </TabsContent>
         </Tabs>
       ) : (
-        <CliCommandBlock
-          command={`omni host --server ${quotedServerUrl}`}
-          testIdPrefix="connect-host"
-        />
+        <CliCommandBlock command={hostCommand} testIdPrefix="connect-host" />
       )}
       {sshConnectAvailable && <SshConnectForm onConnected={onSshConnected} />}
     </div>
@@ -1565,10 +1568,20 @@ export function AgentHarnessPicker({
   const triggerSecondaryText = triggerSdk
     ? compactModelTriggerLabel(triggerSdk.value)
     : visibleEffortText;
+  // An agent on a harness would otherwise read as the bare harness (its glyph
+  // plus the model), so name the agent ahead of the model.
+  const selectedIsAgent =
+    !autoHarnessActive &&
+    (agentEntries.some((agent) => agent.id === effectiveAgentId) ||
+      isNamedAgentOnNativeHarness(selectedEntry) ||
+      (pendingAgent != null && effectiveAgentId === pendingAgentId));
+  const triggerAgentText =
+    selectedIsAgent && hasAgents && triggerText !== agentLabel ? agentLabel : undefined;
   const previewOnly = loading && !interactiveWhileLoading;
   const cachedPreview = previewOnly ? readNewChatPickerCache(cacheKey) : null;
   const visibleCachedPreview =
     selectedUnavailable || modelCatalogUnavailable ? null : cachedPreview;
+  const visibleAgentText = visibleCachedPreview ? visibleCachedPreview.agentName : triggerAgentText;
   const resolvedPreview = useMemo<NewChatPickerPreview | null>(
     () =>
       selectedEntry &&
@@ -1579,6 +1592,7 @@ export function AgentHarnessPicker({
         ? {
             agent: { name: selectedEntry.name, harness: selectedEntry.harness },
             label: triggerAccessibleName,
+            agentName: triggerAgentText,
             model: triggerText,
             effort: triggerSecondaryText,
             smartRouting: autoHarnessActive,
@@ -1590,6 +1604,7 @@ export function AgentHarnessPicker({
       selectedUnavailable,
       modelCatalogAvailability,
       triggerAccessibleName,
+      triggerAgentText,
       triggerText,
       triggerSecondaryText,
       autoHarnessActive,
@@ -1955,6 +1970,7 @@ export function AgentHarnessPicker({
           disabled || disabledLabel !== undefined || previewOnly || (!hasAgents && !curated),
         "aria-busy": loading || undefined,
         label: disabledLabel ?? visibleCachedPreview?.label ?? triggerAccessibleName,
+        agent: disabledLabel === undefined ? visibleAgentText : undefined,
         model: disabledLabel ?? visibleCachedPreview?.model ?? triggerText,
         effort:
           disabledLabel === undefined
@@ -3853,6 +3869,7 @@ function NewChatLandingContent({
       if (!floating) return;
     }
 
+    if (info === "loading") return;
     if (managedSandboxesEnabled) {
       setSandboxSelected(true);
       setSandboxProvider(defaultSandboxProvider());
@@ -5073,6 +5090,7 @@ function NewChatLandingContent({
       ? {
           testId: "new-chat-landing-agent-efforts",
           header: selectedNativeHarness === "pi-native" ? "Thinking level" : "Effort",
+          unselectedLabel: routingOn ? SMART_ROUTING_LABEL : undefined,
           choices: [
             {
               key: "__default__",
@@ -5104,7 +5122,7 @@ function NewChatLandingContent({
       : undefined;
   const { preview, dismissPreview } = useComposerConfigCycleHotkeys(
     modelSection?.choices,
-    effortSection?.choices ?? fusionSections?.[1]?.choices.filter(({ key }) => key !== "__fast__"),
+    effortSection?.choices ?? fusionSections?.[1]?.choices,
     !!selectedAgent &&
       isEntryConfigurable(selectedAgent) &&
       !noExecutionTargetSelected &&
@@ -6649,6 +6667,11 @@ function NewChatLandingContent({
     }
     if (floating && panel.pending)
       return { field: "other", message: "Finding where this can run…" };
+    // The previous host stays selected until this machine connects and is
+    // selected, so sending now would start the session on the host the user left.
+    if (connectingThisMachine) {
+      return { field: "other", message: "Connecting to this machine…" };
+    }
     if (sandboxSelected) {
       if (sandboxRepoOverCap) {
         return {
@@ -6846,12 +6869,26 @@ function NewChatLandingContent({
       : configuredAgentUnavailable
         ? "Agent unavailable"
         : "Select agent";
-  // Rows for the trigger's hover tooltip: the pick itself plus its model /
-  // effort / connection summary — the same union the session composer's pill
-  // tooltip shows. Rows only render for native-harness picks (a Model/Effort
-  // detail exists), where the agent label names the harness.
+  // Tooltip rows, as in the session composer's pill: the pick, the harness a
+  // named agent runs on, then model/effort/connection (native-harness picks only).
+  const selectedAgentHarnessName =
+    !smartRoutingHarnessSelected &&
+    selectedAgent != null &&
+    (agentEntries.some((agent) => agent.id === selectedAgent.id) ||
+      isNamedAgentOnNativeHarness(selectedAgent))
+      ? nativeCodingAgentForAvailableAgent(selectedAgent)?.displayName
+      : undefined;
   const harnessTriggerTooltipRows = [
-    { label: selectedAgentHasAdvancedSettings ? "Agent" : "Harness", value: agentLabel },
+    {
+      label:
+        selectedAgentHasAdvancedSettings || selectedAgentHarnessName !== undefined
+          ? "Agent"
+          : "Harness",
+      value: agentLabel,
+    },
+    ...(selectedAgentHarnessName === undefined
+      ? []
+      : [{ label: "Harness", value: selectedAgentHarnessName }]),
     ...harnessTriggerDetails,
     ...configSummary.filter((detail) => detail.label === "Connection"),
   ];

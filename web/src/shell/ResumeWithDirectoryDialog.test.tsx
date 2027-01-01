@@ -18,6 +18,7 @@ import {
 } from "@/lib/sessionsApi";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import { setOmnigentHostConfig } from "@/lib/host";
 import { useChatStore } from "@/store/chatStore";
 import type { Session } from "@/lib/types";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
@@ -255,6 +256,35 @@ describe("ResumeWithDirectoryDialog", () => {
     expect(await screen.findByTestId("resume-dir-cli-fallback")).toBeTruthy();
     expect(screen.queryByTestId("resume-dir-host-select")).toBeNull();
     expect(launchRunnerMock).not.toHaveBeenCalled();
+  });
+
+  describe("with a host-configured connect command", () => {
+    beforeEach(() => setOmnigentHostConfig({ connectHostCommand: "mycli omni" }));
+    afterEach(() => setOmnigentHostConfig({}));
+
+    it("shows that command as is when the source host is offline", async () => {
+      useHostsMock.mockReturnValue({
+        data: [{ host_id: "host_src", name: "laptop", owner: "me", status: "offline" }],
+      } as unknown as ReturnType<typeof useHosts>);
+      getSessionMock.mockResolvedValue(sourceSession({}));
+
+      renderDialog();
+
+      expect(await screen.findByTestId("resume-dir-cli-fallback")).toBeTruthy();
+      expect(screen.getByTestId("resume-dir-command")).toHaveTextContent(/^mycli omni$/);
+    });
+
+    it("keeps the resume form when the source has no host binding", async () => {
+      useHostsMock.mockReturnValue({ data: [] } as unknown as ReturnType<typeof useHosts>);
+      getSessionMock.mockResolvedValue(sourceSession({ hostId: null }));
+
+      renderDialog();
+
+      expect(await screen.findByTestId("resume-dir-cli-fallback")).toBeTruthy();
+      const command = screen.getByTestId("resume-dir-command");
+      expect(command).toHaveTextContent("--resume conv_clone");
+      expect(command).not.toHaveTextContent("mycli omni");
+    });
   });
 
   it("warns when the chosen directory differs from the source's", async () => {

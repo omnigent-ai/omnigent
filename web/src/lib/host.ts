@@ -228,15 +228,24 @@ export interface OmnigentHostConfig {
    */
   cliServerUrlSuffix?: string;
   /**
-   * Optional embed-only command prefix for the "connect a host" snippet (e.g.
-   * `"mycli omni"`). Some deployments hand users a wrapper CLI that already
-   * targets their server and runs first-use login itself, so the generic
-   * `omnigent host --server <url>` snippet would point them at an entry point
-   * they don't have. The UI appends `--server <url>` to this prefix. When
-   * omitted (standalone/OSS, or a workspace with no wrapper), the UI builds
+   * Optional embed-only "connect a host" command (e.g. `"mycli omni"`). Some
+   * deployments hand users a wrapper CLI that already targets their server and
+   * runs first-use login itself, so the generic `omnigent host --server <url>`
+   * snippet would point them at an entry point they don't have. The UI shows
+   * this whole command as is and appends nothing, not even `--server`, so the
+   * command itself must connect the machine to this deployment. When omitted
+   * (standalone/OSS, or a workspace with no wrapper), the UI builds
    * `omnigent host --server <url>` from {@link getCliServerUrl} itself.
    */
   connectHostCommand?: string;
+  /**
+   * Optional embed-only command that replaces the leading `omnigent` in the
+   * resume command for a session with no host, e.g. `"mycli omni"` gives
+   * `mycli omni claude --resume <id> --server <url>`. Separate from
+   * {@link connectHostCommand}, which is a whole command and may already have a
+   * subcommand and options. The wrapper must pass what follows on to Omnigent.
+   */
+  resumeCommandPrefix?: string;
   /**
    * Optional URL to the host's appearance settings, linked beside the browser
    * embed's automatic theme option. Omitted standalone and hidden in Electron.
@@ -391,6 +400,11 @@ export function getOmnigentPollIntervals(): OmnigentHostConfig["pollIntervals"] 
  */
 export function getOmnigentConnectHostCommand(): OmnigentHostConfig["connectHostCommand"] {
   return hostConfig.connectHostCommand;
+}
+
+/** What a suggested resume command starts with: the host-provided wrapper, else `omnigent`. */
+export function getOmnigentResumeCommandPrefix(): string {
+  return hostConfig.resumeCommandPrefix?.trim() || "omnigent";
 }
 
 /**

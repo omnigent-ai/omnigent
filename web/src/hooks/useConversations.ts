@@ -2839,6 +2839,9 @@ export interface ProjectSummary {
   icon?: string | null;
   /** Whether the viewer muted every session in the project (`config.muted`). */
   muted?: boolean;
+  /** True while the project's Share alone gives its sessions' access, so they refuse their
+      own shares; absent otherwise and from older servers. */
+  sessions_follow_project_acl?: boolean;
 }
 
 /** Fetch the caller's first-class projects, including empty folders. */
@@ -3228,6 +3231,10 @@ export function useMoveToProject() {
       if (previous !== undefined) {
         previous.move.projectId = confirmedId ?? null;
       }
+      // The open session's snapshot, which its Share reads, takes the confirmed project too.
+      queryClient.setQueryData<Session>(["session", id], (session) =>
+        session ? { ...session, projectId: confirmedId ?? null } : session,
+      );
       void Promise.all([
         queryClient.invalidateQueries({ queryKey: ["conversations"] }),
         // Moving into/out of a project changes both folders' paginated lists.

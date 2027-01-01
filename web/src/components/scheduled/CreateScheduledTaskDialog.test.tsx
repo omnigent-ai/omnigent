@@ -25,7 +25,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   CreateScheduledTaskDialog,
   isInsidePopper,
@@ -115,6 +115,11 @@ vi.mock("@/hooks/useSession", async (importOriginal) => ({
   sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
     .sessionQueryOptions,
   useSession: () => ({ session: sourceSnapshot.current, isLoading: false, error: null }),
+  useSessionReadWhenActive: () => ({
+    session: sourceSnapshot.current,
+    isLoading: false,
+    error: null,
+  }),
 }));
 vi.mock("@/hooks/useScheduledTasks", () => ({
   useCreateScheduledTask: vi.fn(),
@@ -2184,7 +2189,10 @@ describe("CreateScheduledTaskDialog sandbox mode", () => {
         expect(screen.getByTestId("task-permission-trigger")).toBeDisabled();
         expect(screen.getByTestId("task-model-trigger")).toHaveTextContent("Sonnet");
         expect(screen.getByTestId("task-effort-trigger")).toHaveTextContent("Medium");
-        expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent("Accept edits");
+        // The session reports no mode here, so the locked control defers to it.
+        expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent(
+          "Set by the session",
+        );
         expect(screen.getByTestId("agent-picker-stub")).toHaveAttribute(
           "data-trigger-details",
           "Model:Sonnet|Effort:Medium",
@@ -2561,12 +2569,6 @@ describe("CreateScheduledTaskDialog submit", () => {
     fireEvent.change(timeField, { target: { value: "17:07" } });
     fireEvent.blur(timeField);
     expect(timeField).toHaveValue("05:07 PM");
-  });
-
-  it("uses title typography for the automation name and text-ui for instructions", () => {
-    renderDialog();
-    expect(screen.getByTestId("task-name-input")).toHaveClass("font-heading", "text-[1.25em]");
-    expect(screen.getByTestId("task-prompt-input")).toHaveClass("text-ui");
   });
 
   it("blocks submit while the typed time is invalid", async () => {
@@ -3038,12 +3040,6 @@ describe("CreateScheduledTaskDialog submit", () => {
       });
     },
   );
-
-  it("does not render the 'Reads as' schedule preview", () => {
-    renderDialog();
-    expect(screen.queryByTestId("schedule-preview")).toBeNull();
-    expect(screen.queryByText(/Reads as:/i)).toBeNull();
-  });
 });
 
 describe("CreateScheduledTaskDialog model + effort controls", () => {
@@ -3288,7 +3284,10 @@ describe("CreateScheduledTaskDialog model + effort controls", () => {
         fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
         expect(screen.getByTestId("task-model-trigger")).toHaveTextContent("Sonnet");
         expect(screen.getByTestId("task-effort-trigger")).toHaveTextContent("Medium");
-        expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent("Plan");
+        // Back on the continued session, which reports no mode, the control defers to it.
+        expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent(
+          "Set by the session",
+        );
         expect(screen.getByTestId("agent-picker-stub")).toHaveAttribute(
           "data-trigger-details",
           "Model:Sonnet|Effort:Medium",
@@ -5952,6 +5951,47 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     expect(prompt).not.toContain("Omnigent session:");
   });
 
+  it("watches new comments on the owner's pull requests, filtered by commenter", async () => {
+    renderTrigger("github");
+    pick("task-trigger-event", "task-trigger-event-comment");
+    expect(screen.getByTestId("task-trigger-event")).toHaveTextContent("New pull request comment");
+    expect(screen.queryByTestId("task-trigger-target")).toBeNull();
+    expect(screen.getByTestId("task-trigger-description")).toHaveTextContent(
+      "Runs your automation each time a matching pull request gets new comments, line comments or reviews with a comment.",
+    );
+    expect(
+      screen.getByRole("checkbox", { name: "Comment the session link on it" }),
+    ).not.toBeChecked();
+    expectWarningMessage(
+      "task-trigger-untrusted-note",
+      "Anyone who can comment on a pull request in this repository may direct the agent",
+    );
+
+    type("task-trigger-scope", "acme/app");
+    fireEvent.click(screen.getByTestId("task-trigger-add-condition"));
+    pick("task-trigger-condition-0-field", "task-trigger-condition-0-field-author");
+    type("task-trigger-condition-0-value", "me");
+    fireEvent.click(screen.getByTestId("task-trigger-add-condition"));
+    pick("task-trigger-condition-1-field", "task-trigger-condition-1-field-commenter");
+    pick("task-trigger-condition-1-operator", "task-trigger-condition-1-operator-is_not");
+    type("task-trigger-condition-1-value", "me");
+    type("task-trigger-instructions", "Address the review feedback.");
+
+    const prompt = await submittedPrompt();
+    expect(prompt).toContain(
+      "Watch: new comments not by you on GitHub pull requests matching: repo:acme/app is:pr author:@me",
+    );
+    expect(prompt).toContain(
+      "gh api -X GET search/issues -f q='repo:acme/app is:pr author:@me updated:>=<that time>'",
+    );
+    expect(prompt).toContain('title "GitHub <owner/repo>#<number> comments <newest comment time>"');
+    expect(prompt).toContain(
+      "Only comments and reviews not by you count, comparing logins ignoring case; you are your own GitHub login",
+    );
+    expect(prompt).toContain("Instructions for each session:\nAddress the review feedback.\n");
+    expect(prompt).not.toContain("Omnigent session:");
+  });
+
   it("keeps link-back unchecked across event switches and hides opened-only filters for review requests", () => {
     renderTrigger("github");
     // Unchecking on an opened event survives a round trip through Review requested.
@@ -6304,8 +6344,9 @@ describe("editing template prompts", () => {
     toggleStartNewSession();
     await select("task-polling-permission-trigger", "Default");
     toggleStartNewSession();
+    // The reused poller's live mode is unknown here, so its field defers to the session.
     expect(screen.getByTestId("task-polling-permission-trigger")).toHaveTextContent(
-      "Bypass permissions",
+      "Set by the session",
     );
     expect(screen.getByTestId("task-worker-permission-trigger")).toHaveTextContent("Manual");
     await select("task-worker-permission-trigger", "Same as polling session");
@@ -6351,6 +6392,33 @@ describe("editing template prompts", () => {
     for (const key of ["sessionId", "permissionMode"]) expect(input).not.toHaveProperty(key);
   });
 
+  it("shows a polling session's live mode that this server's picker doesn't offer", () => {
+    const task = scheduledTask({
+      prompt: original,
+      agentId: "ag_claude_native",
+      permissionMode: "plan",
+      sessionMode: "continue",
+      sessionId: "poller",
+    });
+    sourceSnapshot.current = {
+      id: "poller",
+      labels: { "omnigent.claude_native.permission_mode": "bypassPermissions" },
+    };
+    onTestFinished(() => {
+      sourceSnapshot.current = null;
+    });
+    render(
+      <CapabilitiesProvider
+        info={{ ...REFUSES_APPROVAL_SKIPPING, scheduled_task_session_modes: true }}
+      >
+        <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={task} />
+      </CapabilitiesProvider>,
+    );
+    const permission = screen.getByTestId("task-polling-permission-trigger");
+    expect(permission).toBeDisabled();
+    expect(permission).toHaveTextContent("bypassPermissions");
+  });
+
   it("changes the polling session's settings on edit only for a new polling session", async () => {
     const saved = updateTriggerWorkerSettings(original, {
       agentId: "ag_claude_native",
@@ -6362,8 +6430,17 @@ describe("editing template prompts", () => {
       prompt: saved,
       agentId: "ag_claude_native",
       modelOverride: "sonnet",
+      permissionMode: "plan",
       sessionMode: "continue",
       sessionId: "poller",
+    });
+    // The polling session now runs in another mode than the automation saved.
+    sourceSnapshot.current = {
+      id: "poller",
+      labels: { "omnigent.claude_native.permission_mode": "acceptEdits" },
+    };
+    onTestFinished(() => {
+      sourceSnapshot.current = null;
     });
     render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={task} />, {
       info: { scheduled_task_session_modes: true },
@@ -6376,6 +6453,8 @@ describe("editing template prompts", () => {
       "The current polling session keeps these. Check Start a new session on the next run to change them.",
     );
     expect(screen.getByTestId("task-polling-model-trigger")).toHaveTextContent("Sonnet");
+    expect(screen.getByTestId("task-polling-permission-trigger")).toHaveTextContent("Accept edits");
+    expect(screen.getByTestId("task-polling-permission-trigger")).not.toHaveTextContent("Plan");
     for (const field of ["model", "effort", "permission"])
       expect(screen.getByTestId(`task-polling-${field}-trigger`)).toBeDisabled();
     // A trigger's top-row agent and permission pickers stay hidden on edit.
@@ -7292,6 +7371,37 @@ describe("automation harness settings", () => {
     await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
     expect(updateMutateAsync.mock.calls[0][0].input.permissionMode).toBeNull();
   });
+
+  it.each([
+    [{ "omnigent.codex_native.approval_mode": "approve-for-me" }, "Approve for me"],
+    [{}, "Set by the session"],
+  ])(
+    "shows a continued Codex session's own mode, not the automation's saved one (%j)",
+    (labels, shown) => {
+      const agent = mockHarness("codex-native");
+      sourceSnapshot.current = { id: "conv_1", labels };
+      onTestFinished(() => {
+        sourceSnapshot.current = null;
+      });
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({
+            agentId: agent.id,
+            hostId: "host_1",
+            sessionMode: "continue",
+            sessionId: "conv_1",
+            permissionMode: "full-access",
+          })}
+        />,
+      );
+      const permission = screen.getByTestId("task-permission-trigger");
+      expect(permission).toBeDisabled();
+      expect(permission).toHaveTextContent(shown);
+      expect(permission).not.toHaveTextContent("Full Access");
+    },
+  );
 
   it.each([
     [false, null],

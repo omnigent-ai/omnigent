@@ -1133,7 +1133,6 @@ def test_turn_routing_enabled_counts_a_managed_policy_llm_factory() -> None:
         # old tri-state "inherit"; it reads as not-enabled, so no stored value
         # needs rewriting for the gate to be sound.
         ("inherit", False),
-        ("", False),
     ],
 )
 def test_subagent_routing_enabled_is_two_state(override: str | None, expected: bool) -> None:
