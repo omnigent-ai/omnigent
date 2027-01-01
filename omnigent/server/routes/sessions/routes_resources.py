@@ -2756,8 +2756,6 @@ def register_resources_routes(
         user_id = _get_user_id(request, auth_provider)
         # Sub-agents inherit their parent's host; check the host the terminal runs on.
         source_host_id = await asyncio.to_thread(routing_host_id, conv, conversation_store)
-        if source_host_id is not None:
-            await check_request_host(request, user_id, source_host_id)
         if source_host_id is not None and user_id is not None:
             host_store = getattr(request.app.state, "host_store", None)
             if host_store is None:
@@ -2771,6 +2769,8 @@ def register_resources_routes(
                 host_id=source_host_id,
                 host_store=host_store,
             )
+        if source_host_id is not None:
+            await check_request_host(request, user_id, source_host_id)
 
         path = f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}/transfer"
         status, payload = await _proxy_post_to_runner(

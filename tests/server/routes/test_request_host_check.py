@@ -289,6 +289,8 @@ ROWS = [
     "task-update-reminder",
     "task-update-pause",
     "task-clone",
+    "task-clone-no-body",
+    "task-clone-null-host",
     "task-guarded-create",
     "task-guarded-update",
     "transfer",
@@ -541,13 +543,20 @@ async def test_request_host_grid(
                 host_id=HOST,
             )
             method, url, payload = "PATCH", f"{url}/{task.id}", {"host_id": HOST}
-        elif row in {"task-update", "task-clone", "task-guarded-update", "task-update-pause"}:
+        elif row in {
+            "task-update",
+            "task-clone",
+            "task-clone-no-body",
+            "task-clone-null-host",
+            "task-guarded-update",
+            "task-update-pause",
+        }:
             created = await client.post(url, json=payload)
             assert created.status_code == 200, created.text
             url += f"/{created.json()['id']}"
-            if row == "task-clone":
+            if row.startswith("task-clone"):
                 url += "/clone"
-                payload = {"host_id": HOST}
+                payload = {"host_id": None if row == "task-clone-null-host" else HOST}
             else:
                 method, payload = "PATCH", {"host_id": HOST, "workspace": "/work"}
                 if row == "task-update-pause":
@@ -614,7 +623,13 @@ async def test_request_host_grid(
                 )
             else:
                 response = await asyncio.wait_for(
-                    client.request(method, url, json=payload, headers=headers), timeout=budget(20)
+                    client.request(
+                        method,
+                        url,
+                        json=None if row == "task-clone-no-body" else payload,
+                        headers=headers,
+                    ),
+                    timeout=budget(20),
                 )
             expected_host = (
                 FUTURE_HOST
@@ -982,7 +997,13 @@ async def test_session_placement_refusals(client_for: Any, db_uri: str, tmp_path
     target = conversations.create_conversation(agent_id=identities.PROJECT_AGENT_ID)
     for conversation in (source, target):
         permissions.grant(OWNER, conversation.id, LEVEL_OWNER)
-    app.state.request_host_check = _refuse
+    observed: list[tuple[str | None, str]] = []
+
+    async def refuse(request: Request, user_id: str | None, host_id: str) -> None:
+        observed.append((user_id, host_id))
+        await _refuse(request, user_id, host_id)
+
+    app.state.request_host_check = refuse
     attempts = [
         (
             "POST",
@@ -995,7 +1016,7 @@ async def test_session_placement_refusals(client_for: Any, db_uri: str, tmp_path
             "POST",
             f"/v1/sessions/{source.id}/resources/terminals/terminal-main/transfer",
             {"target_session_id": target.id},
-            418,
+            403,
         ),
         *[
             (
@@ -1023,9 +1044,12 @@ async def test_session_placement_refusals(client_for: Any, db_uri: str, tmp_path
         before = _snapshot(db_uri)
         artifacts = _artifacts(tmp_path / "artifacts")
         for method, url, payload, expected in attempts:
+            observed.clear()
             with recorded_statements(db_uri) as statements:
                 response = await client.request(method, url, json=payload)
             assert response.status_code == expected, response.text
+            if expected == 403:
+                assert observed == []
             if expected == 418:
                 assert response.json() == {"detail": DETAIL}
                 assert response.headers["X-Host-Choice"] == "unavailable"

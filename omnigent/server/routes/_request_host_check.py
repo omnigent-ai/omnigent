@@ -20,6 +20,8 @@ async def check_request_host(request: Request, user_id: str | None, host_id: str
     It may raise ``HTTPException``; status, detail and headers propagate. The hook
     receives UUIDs as bare lowercase hex; the route retains the original value.
     Terminal transfer passes the source session's stored effective host, not a body id.
+    Clone is the one case where a copied saved host is checked, since it creates a new task.
+    A non-owner's unchanged resend of the stored placement never reaches the hook.
     No hook is installed by default. Existing ownership and launch checks still apply.
     """
     check = getattr(request.app.state, "request_host_check", None)

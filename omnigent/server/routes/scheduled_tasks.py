@@ -2497,6 +2497,7 @@ def create_scheduled_tasks_router(
                 project = automation_project
             else:
                 project = await _launch_project(owner, body.project_id)
+        # Clone is the one case where a copied saved host is checked, since it creates a new task.
         agent, workspace, model_override, reasoning_effort = await _validate_launch_inputs(
             request,
             owner=owner,
