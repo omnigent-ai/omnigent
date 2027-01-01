@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from itertools import batched
 from typing import Any, Literal
 
+from sqlalchemy.engine import make_url
 from starlette.requests import HTTPConnection, Request
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
@@ -42,7 +43,12 @@ from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+)
+from omnigent.stores.conversation_store.sqlalchemy_store import (
+    _D1_MAX_BOUND_PARAMETERS,
+    _LABEL_KEY_BATCH_SIZE,
 )
 from omnigent.stores.project_store import factory_config_enabled
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
@@ -54,11 +60,12 @@ SESSION_SCOPE_LABEL_KEYS = (
     CREATED_BY_SESSION_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     _TURN_LEVEL_CAP_LABEL,
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
 )
 AUTOMATION_SOURCE_LABEL_KEYS = (
     FORWARDED_INPUT_CAP_LABEL,
     *SESSION_SCOPE_LABEL_KEYS,
-    PROJECT_IDENTITY_LABEL_KEY,
     *SCHEDULED_PERMISSION_LABEL_KEYS,
     WRAPPER_LABEL_KEY,
 )
@@ -66,6 +73,7 @@ SessionOperation = Literal["read", "peer_message", "change", "fork", "own"]
 # Where a request keeps its verified origin, and the projects resolved for it.
 _ORIGIN_SCOPE_KEY = "omnigent.agent_scope_origin"
 _SOURCE_SCOPE_KEY = "omnigent.agent_scope_source"
+_SOURCE_ROWS_SCOPE_KEY = "omnigent.agent_scope_source_rows"
 _EVENT_ANCESTRY_KEY = "omnigent.agent_event_ancestry"
 _FORK_ANCESTRY_KEY = "omnigent.agent_fork_ancestry"
 
@@ -82,6 +90,15 @@ def agent_scope_enabled(connection: HTTPConnection) -> bool:
     """Whether this call needs agent scope, without querying session storage."""
     return is_agent_connection(connection) and factory_may_be_enabled(
         connection.app.state.feature_flags
+    )
+
+
+def lineage_parent_id(conversation: Any) -> str | None:
+    """The session *conversation* was started from: its parent, or a side chat's source."""
+    return (
+        conversation.parent_conversation_id
+        or getattr(conversation, "side_chat_parent_id", None)
+        or (conversation.labels or {}).get(SIDE_CHAT_SOURCE_LABEL_KEY)
     )
 
 
@@ -119,11 +136,7 @@ class AgentSessionScope:
     def _lineage(self, conversation: Any, cache: dict[str, Any]) -> list[Any] | None:
         """Return at most 32 ancestors, or None if the root cannot be reached."""
         chain = [conversation]
-        while parent_id := (
-            chain[-1].parent_conversation_id
-            or getattr(chain[-1], "side_chat_parent_id", None)
-            or (chain[-1].labels or {}).get(SIDE_CHAT_SOURCE_LABEL_KEY)
-        ):
+        while parent_id := lineage_parent_id(chain[-1]):
             if len(chain) >= _MAX_LINEAGE:
                 return None
             parent = self._get(parent_id, cache)
@@ -132,17 +145,66 @@ class AgentSessionScope:
             chain.append(parent)
         return chain
 
-    def filed_project(self, session_id: str, *, loaded: Any = None) -> tuple[bool, str | None]:
+    def filed_project(
+        self, session_id: str, *, loaded: Any = None, cache: dict[str, Any] | None = None
+    ) -> tuple[bool, str | None]:
         """Return whether *session_id*'s parents resolve, and the nearest project filing it.
 
-        *loaded* is the session already read with its lineage labels, to skip a reread.
+        *loaded* and *cache* reuse rows already read with the lineage labels.
         """
-        cache: dict[str, Any] = {}
+        cache = {} if cache is None else cache
         session = loaded if loaded is not None else self._get(session_id, cache)
         lineage = self._lineage(session, cache) if session is not None else None
         if lineage is None:
             return False, None
         return True, next((item.project_id for item in lineage if item.project_id), None)
+
+    def filed_projects(
+        self, session_ids: set[str], *, cache: dict[str, Any]
+    ) -> dict[str, tuple[bool, str | None]]:
+        """Resolve a candidate page's filings in at most 32 bounded ancestry levels."""
+        batch_size = _LABEL_KEY_BATCH_SIZE // len(SESSION_SCOPE_LABEL_KEYS)
+        locations = (
+            self._conversations.storage_location,
+            self._conversations.conversation_storage_location,
+        )
+        if any(
+            location and make_url(location).get_backend_name() == "cloudflare_d1"
+            for location in locations
+        ):
+            # Label reads also bind the workspace and each requested label key.
+            batch_size = min(
+                batch_size, _D1_MAX_BOUND_PARAMETERS - 1 - len(SESSION_SCOPE_LABEL_KEYS)
+            )
+        normalized = {session_id: normalize_uuid(session_id) for session_id in session_ids}
+        frontier = {session_id for session_id in normalized.values() if session_id is not None}
+        for _ in range(_MAX_LINEAGE):
+            if not frontier:
+                break
+            for chunk in batched(sorted(frontier - cache.keys()), batch_size):
+                missing = [session_id for session_id in chunk if session_id not in cache]
+                if not missing:
+                    continue
+                loaded = self._conversations.get_conversations(
+                    missing, label_keys=SESSION_SCOPE_LABEL_KEYS
+                )
+                cache.update((session_id, loaded.get(session_id)) for session_id in missing)
+            frontier = {
+                parent
+                for session_id in frontier
+                if (session := cache.get(session_id)) is not None
+                if (
+                    parent := (
+                        session.parent_conversation_id
+                        or getattr(session, "side_chat_parent_id", None)
+                        or (session.labels or {}).get(SIDE_CHAT_SOURCE_LABEL_KEY)
+                    )
+                )
+            }
+        return {
+            session_id: self.filed_project(key, cache=cache) if key else (False, None)
+            for session_id, key in normalized.items()
+        }
 
     def _calling_sessions(
         self, connection: HTTPConnection, cache: dict[str, Any], *, fresh: bool = False
@@ -188,16 +250,24 @@ class AgentSessionScope:
         HTTP handlers reuse origins, including unfiled ones. Stream events request fresh
         origins, as WebSockets do, since filing can change while a connection is open.
         Set include_unfiled to retain verified origins that have no project.
+        A supplied cache receives the resolved origin rows, including on a cached call.
         """
         if not agent_scope_enabled(connection):
             return None
         keep = connection.scope.get("type") == "http" and not fresh
         if keep and _SOURCE_SCOPE_KEY in connection.scope:
             result = connection.scope[_SOURCE_SCOPE_KEY]
+            if cache is not None:
+                for session_id, session in connection.scope[_SOURCE_ROWS_SCOPE_KEY].items():
+                    cache.setdefault(session_id, session)
         else:
-            result = self._source(connection, {} if cache is None else cache, fresh=fresh)
+            cache = {} if cache is None else cache
+            result = self._source(connection, cache, fresh=fresh)
             if keep:
                 connection.scope[_SOURCE_SCOPE_KEY] = result
+                connection.scope[_SOURCE_ROWS_SCOPE_KEY] = {
+                    session_id: cache[session_id] for session_id, _ in result.sessions
+                }
         if (
             not include_unfiled
             and result.sessions
@@ -212,6 +282,7 @@ class AgentSessionScope:
         sessions = self._calling_sessions(connection, cache, fresh=fresh)
         filed: list[tuple[str, str | None]] = []
         for session in sessions:
+            cache.setdefault(session.id, session)
             lineage = self._lineage(session, cache)
             if lineage is None:
                 return AgentSource((), unresolved=True)

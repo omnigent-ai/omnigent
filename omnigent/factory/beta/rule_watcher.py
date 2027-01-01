@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from omnigent.entities import Project
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.factory.slack_trigger import ManagerPlacement
+    from omnigent.factory.team import FactoryTeam
 
 #: A rule's id comes from its project and source alone, so one source holds one rule.
 _RULE_ID_NAMESPACE = uuid.UUID("8f3b6a52-0c4e-4d7a-9b1e-5d2c7e9a4f61")
@@ -57,8 +58,11 @@ def save_rule(
     rule: ConnectionRule,
     agent: tuple[str, tuple[str, ...]] | None,
     placement: ManagerPlacement | None,
+    team: FactoryTeam | None,
+    actor: str | None,
 ) -> None:
-    """Insert *rule* once per source and start its watcher, as Slack's link save does.
+    """Insert *rule* once per source and start its watcher, as Slack's link save does. The
+    rule and its watcher are its owner's; *actor* asked.
 
     With no *placement*, :func:`saved_watcher` found the stored rule's task, so a retry reads
     it and writes nothing. A retry whose earlier start left no task starts the watcher again.
@@ -72,7 +76,7 @@ def save_rule(
         factory.queue_usage(
             "connection.added",
             project_id=rule.project_id,
-            user_id=rule.created_by,
+            user_id=actor,
             author="person",
             props={"provider": rule.provider},
         )
@@ -94,11 +98,19 @@ def save_rule(
         rule_target(rule),
         agent_id,
         placement=placement,
+        team=team,
+        actor=actor,
         mcp_services=mcp_services,
     )
 
 
-def retire_rule(factory: FactoryRuntime, rule: ConnectionRule, *, actor: str | None) -> str | None:
+def retire_rule(
+    factory: FactoryRuntime,
+    rule: ConnectionRule,
+    *,
+    team: FactoryTeam | None,
+    actor: str | None,
+) -> str | None:
     """Retire the rule's watcher, then delete the rule; returns the deleted task's id."""
 
     def delete(expected: dict[str, Any]) -> bool:
@@ -114,4 +126,6 @@ def retire_rule(factory: FactoryRuntime, rule: ConnectionRule, *, actor: str | N
             raise _changed() from None
         return removed is not None
 
-    return retire_and_delete(factory, rule_target(rule), delete, actor=actor, retry="Delete")
+    return retire_and_delete(
+        factory, rule_target(rule), delete, team=team, actor=actor, retry="Delete"
+    )
