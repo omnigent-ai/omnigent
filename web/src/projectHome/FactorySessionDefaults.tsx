@@ -162,11 +162,11 @@ function DefaultsForm({
   return (
     <div className="space-y-3">
       <p>
-        Managers can change the model and effort for new sessions. Sessions still run as the project
-        owner; existing sessions do not change.
+        Managers can change the model and effort for new sessions. Team projects use team
+        credentials; personal projects use the owner’s. Existing sessions do not change.
       </p>
       <p className="text-muted-foreground">
-        Only the owner can change where and what runs as them.
+        The owner or a team project Manager can change launch settings.
       </p>
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
         <dt>Host</dt>
@@ -225,8 +225,8 @@ function DefaultsForm({
         </Select>
         {choices.modelOptions.length === 0 && (
           <p className="text-muted-foreground text-sm">
-            No model list is available for this agent here. Ask the owner to choose a model in the
-            project's settings.
+            No model list is available for this agent here. Ask the owner or a team project Manager
+            to choose a model in the project's settings.
           </p>
         )}
       </div>

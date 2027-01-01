@@ -523,7 +523,7 @@ async def test_first_pass_starts_at_last_pages_and_the_cursor_resumes_them(
     asks = {}
     for page, page_ask, count in ((first, ask, 2), (other, other_ask, 1)):
         rule = _rule(project, _task(SqlAlchemyScheduledTaskStore(db_uri)), "github", "current")
-        assert ConnectionRuleStore(store).put(rule, expected_revision=None)
+        assert ConnectionRuleStore(store).put(rule)
         assert store.accept_page(rule, rule.manager_task_id, page).accepted == count
         asks[rule.id] = page_ask
     seen.clear()

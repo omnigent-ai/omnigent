@@ -34,8 +34,9 @@ def grants(clock: FakeClock) -> SandboxNetworkGrants:
     )
 
 
-def test_explicit_grant_and_exact_bound_policy(grants: SandboxNetworkGrants) -> None:
-    allows = grants.allows
+@pytest.mark.parametrize("read", ["allows", "allows_without_waiting"])
+def test_explicit_grant_and_exact_bound_policy(grants: SandboxNetworkGrants, read: str) -> None:
+    allows = getattr(grants, read)
     initial = grants.inspect("api.example.test", 443)
     assert allows.__self__ is grants
     assert initial.version == 0
@@ -409,7 +410,8 @@ def test_close_is_terminal_and_idempotent(grants: SandboxNetworkGrants) -> None:
 
 
 @pytest.mark.parametrize("failure", ["exception", 99, float("nan"), float("inf"), True, "101"])
-def test_clock_failure_permanently_closes(failure: object) -> None:
+@pytest.mark.parametrize("read", ["allows", "allows_without_waiting"])
+def test_clock_failure_permanently_closes(failure: object, read: str) -> None:
     reading = [100]
 
     def clock() -> float:
@@ -427,10 +429,10 @@ def test_clock_failure_permanently_closes(failure: object) -> None:
         expires_at=120,
     )
     reading[0] = failure
-    assert not instance.allows("api.example.test", 443)
+    assert not getattr(instance, read)("api.example.test", 443)
     reading[0] = 105
     assert instance.inspect("api.example.test", 443).closed
-    assert not instance.allows("api.example.test", 443)
+    assert not getattr(instance, read)("api.example.test", 443)
 
 
 def test_concurrent_grants_accept_only_one_command(grants: SandboxNetworkGrants) -> None:

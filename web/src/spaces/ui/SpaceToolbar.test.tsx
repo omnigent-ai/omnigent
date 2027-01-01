@@ -1,8 +1,10 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
+import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import { copySpace, getSpaceShelf, pinSpace, renameSpace } from "@/spaces/api/spaceApi";
 import { copyText } from "@/lib/clipboard";
 import {
@@ -11,8 +13,19 @@ import {
   rememberSpaceConsent,
 } from "@/spaces/host/spaceConsentStore";
 import { SpaceActions, SpaceName, SpacePinButton } from "./SpaceToolbar";
+import { spaceKey, updateCachedSpace } from "./spaceQueries";
 import { SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
+import type * as IdentityModule from "@/lib/identity";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
+
+const transport = vi.hoisted(() => ({
+  fetch: vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(),
+}));
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof IdentityModule>()),
+  authenticatedFetch: (input: RequestInfo | URL, init?: RequestInit) =>
+    transport.fetch(input, init),
+}));
 
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
@@ -66,7 +79,11 @@ const VIEW_ONLY = spaceFixture({
 beforeEach(() => {
   vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: [], hasOwned: true });
 });
-afterEach(() => vi.clearAllMocks());
+afterEach(() => {
+  vi.clearAllMocks();
+  // Clearing keeps an implementation; a test's server answer must not reach the next test.
+  transport.fetch.mockReset();
+});
 
 describe("the space's name", () => {
   it("renames in place: Enter saves, Escape cancels", async () => {
@@ -134,6 +151,98 @@ describe("Share and the ⋯ menu", () => {
       button: 0,
     });
   }
+
+  it("shows where a space was made from, reading it only when its lister left it out", async () => {
+    // The server's answer for one space; the session panel's list carries no origin at all.
+    const listed = spaceFixture({ id: "made", name: "My course" });
+    transport.fetch.mockImplementation(async () =>
+      Response.json({
+        ...listed,
+        origin: {
+          template_id: "t1",
+          revision_id: "r1",
+          template_name: "Course planner",
+          publisher_name: "Ada",
+        },
+      }),
+    );
+    const { unmount } = renderWithSpaces(
+      <SpaceActions space={listed} onDeleted={vi.fn()} shareInMenu={false} />,
+    );
+    expect(transport.fetch).not.toHaveBeenCalled();
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
+    let details = await screen.findByRole("dialog", { name: "Space details" });
+    expect(await within(details).findByText("Made from")).toBeInTheDocument();
+    expect(within(details).getByText("Course planner, published by Ada")).toBeInTheDocument();
+    unmount();
+
+    // A space made before the template's name was recorded has only its IDs, which aren't shown.
+    const old = spaceFixture({ id: "old", name: "Old course" });
+    transport.fetch.mockImplementation(async () =>
+      Response.json({ ...old, origin: { template_id: "t1", revision_id: "r1" } }),
+    );
+    const legacy = renderWithSpaces(
+      <SpaceActions space={old} onDeleted={vi.fn()} shareInMenu={false} />,
+    );
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
+    details = await screen.findByRole("dialog", { name: "Space details" });
+    expect(await within(details).findByText("A template")).toBeInTheDocument();
+    expect(details).not.toHaveTextContent("t1");
+    legacy.unmount();
+
+    // A space already read, and made from nothing, asks for nothing more and has no row.
+    transport.fetch.mockClear();
+    const plain = spaceFixture({ id: "plain", name: "Board", origin: null });
+    renderWithSpaces(<SpaceActions space={plain} onDeleted={vi.fn()} shareInMenu={false} />);
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
+    details = await screen.findByRole("dialog", { name: "Space details" });
+    expect(within(details).queryByText("Made from")).toBeNull();
+    expect(transport.fetch).not.toHaveBeenCalled();
+  });
+
+  it("still shows where a space was made from after it is renamed", async () => {
+    const origin = {
+      template_id: "t1",
+      revision_id: "r1",
+      template_name: "Course planner",
+      publisher_name: "Ada",
+    };
+    const appQueries = () =>
+      new QueryClient({ defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } } });
+    // A rename's answer, like a list's, has no origin; cached fresh, it is still read again.
+    const renamed = spaceFixture({ id: "made", name: "Renamed course" });
+    transport.fetch.mockImplementation(async () => Response.json({ ...renamed, origin }));
+    let queryClient = appQueries();
+    updateCachedSpace(queryClient, renamed);
+    const first = renderWithSpaces(
+      <SpaceActions space={renamed} onDeleted={vi.fn()} shareInMenu={false} />,
+      { queryClient },
+    );
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
+    let details = await screen.findByRole("dialog", { name: "Space details" });
+    expect(await within(details).findByText("Course planner, published by Ada")).toBeVisible();
+    expect(transport.fetch).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    // An origin already read survives the rename's answer, so nothing more is asked.
+    transport.fetch.mockClear();
+    queryClient = appQueries();
+    queryClient.setQueryData(spaceKey("made"), { ...renamed, name: "My course", origin });
+    updateCachedSpace(queryClient, renamed);
+    expect(queryClient.getQueryData(spaceKey("made"))).toEqual({ ...renamed, origin });
+    renderWithSpaces(<SpaceActions space={renamed} onDeleted={vi.fn()} shareInMenu={false} />, {
+      queryClient,
+    });
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
+    details = await screen.findByRole("dialog", { name: "Space details" });
+    expect(within(details).getByText("Course planner, published by Ada")).toBeVisible();
+    expect(transport.fetch).not.toHaveBeenCalled();
+  });
 
   it("offers Share, details and Delete to managers", async () => {
     renderWithSpaces(<SpaceActions space={BOARD} onDeleted={vi.fn()} shareInMenu={false} />);
@@ -262,6 +371,7 @@ describe("Ask again in Space details", () => {
       projectId: "project-1",
       revisionId: "rev-1",
       ownsSpace: false,
+      capabilities: READS_CONTENT.capabilities,
     });
     const capabilities = await openDetails();
 
@@ -282,6 +392,7 @@ describe("Ask again in Space details", () => {
       spaceId: BOARD.id,
       revisionId: "rev-1",
       ownsSpace: false,
+      capabilities: READS_CONTENT.capabilities,
     });
     const capabilities = await openDetails();
     const blocked = [
@@ -308,6 +419,7 @@ describe("Ask again in Space details", () => {
         spaceId: BOARD.id,
         revisionId: "rev-1",
         ownsSpace: false,
+        capabilities: READS_CONTENT.capabilities,
       }),
     ).toBe(false);
   });
@@ -319,6 +431,7 @@ describe("Ask again in Space details", () => {
       spaceId: BOARD.id,
       revisionId: "rev-1",
       ownsSpace: false,
+      capabilities: READS_CONTENT.capabilities,
     });
     const capabilities = await openDetails();
 
@@ -334,6 +447,7 @@ describe("Ask again in Space details", () => {
       spaceId: BOARD.id,
       revisionId: "rev-1",
       ownsSpace: false,
+      capabilities: READS_CONTENT.capabilities,
     });
     const capabilities = await openDetails();
     expect(within(capabilities).queryByRole("button", { name: "Ask again" })).toBeNull();

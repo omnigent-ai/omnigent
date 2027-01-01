@@ -173,9 +173,12 @@ def _status_post(data: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """
     Return the recorded post for one ``external_session_status`` edge.
 
-    :param data: Expected status data, e.g. ``{"status": "idle"}``.
+    :param data: Expected status data, e.g. ``{"status": "idle"}``. A terminal edge
+        with a response id also names its report by that id.
     :returns: ``(url, json)`` as recorded by :class:`_RecordingClient`.
     """
+    if data["status"] in ("idle", "failed") and "response_id" in data:
+        data = {**data, "report_id": data["response_id"]}
     return ("/v1/sessions/conv_x/events", {"type": "external_session_status", "data": data})
 
 

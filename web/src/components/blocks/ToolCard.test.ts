@@ -1251,15 +1251,24 @@ describe("ToolCard shell terminal theme", () => {
 });
 
 describe("ToolGroupSummary", () => {
-  function toolItem(callId: string, name: string): RenderItem {
+  function toolItem(callId: string, name: string): Extract<RenderItem, { kind: "tool" }> {
     return {
       kind: "tool",
-      execution: { callId, name, argsSummary: "", arguments: {} },
+      itemId: callId,
+      execution: {
+        callId,
+        name,
+        argsSummary: "",
+        arguments: {},
+        agentName: "agent",
+        executedBy: "server",
+        output: "ok",
+      },
       output: "ok",
       state: "output-available",
       startedAt: null,
       duration: 1,
-    } as unknown as RenderItem;
+    };
   }
 
   it("labels unrecognized hidden tools generically and renders children when expanded", () => {
@@ -1278,6 +1287,26 @@ describe("ToolGroupSummary", () => {
     fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
     expect(screen.getByText("Alpha tool")).toBeInTheDocument();
     expect(screen.getByText("Beta tool")).toBeInTheDocument();
+  });
+
+  it("keeps the completed count until another call finishes", () => {
+    const first = toolItem("t1", "Bash");
+    const second = toolItem("t2", "Bash");
+    const pending = (item: typeof first): RenderItem => ({
+      ...item,
+      state: "input-available",
+      output: null,
+      duration: undefined,
+    });
+    const summary = (tools: RenderItem[]) => createElement(ToolGroupSummary, { tools, live: true });
+    const { rerender } = render(summary([pending(first)]));
+    const heading = screen.getByRole("button", { name: "Running 1 command" });
+    rerender(summary([first]));
+    expect(heading).toHaveAccessibleName("Ran 1 shell command");
+    rerender(summary([first, pending(second)]));
+    expect(heading).toHaveAccessibleName("Ran 1 shell command");
+    rerender(summary([first, second]));
+    expect(heading).toHaveAccessibleName("Ran 2 shell commands");
   });
 
   it("labels cancelled commands without counting them as executed", () => {
