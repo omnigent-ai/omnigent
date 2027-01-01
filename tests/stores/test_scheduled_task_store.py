@@ -5811,7 +5811,10 @@ def test_pending_runs_empty_and_invalid_limits(store: SqlAlchemyScheduledTaskSto
             for limit in (-1, 0):
                 with pytest.raises(ValueError, match="at least 1"):
                     store.list_pending_runs(limit=limit)
+                with pytest.raises(ValueError, match="at least 1"):
+                    store.list_pending_runs_page(limit=limit)
             assert store.list_pending_runs(limit=1) == []
+            assert store.list_pending_runs_page(limit=1) == ([], None)
 
 
 @pytest.mark.parametrize(
@@ -5899,7 +5902,7 @@ def test_pending_runs_page_past_null_triggers(
             pages.clear()
             mysql_sql.clear()
             active.add(Feature.BOUNDED_STORE_READS_P1)
-            bounded = store.list_pending_runs(after=after, limit=limit)
+            bounded, _raw_cursor = store.list_pending_runs_page(after=after, limit=limit)
     finally:
         sa.event.remove(store._engine, "before_cursor_execute", capture)
 
@@ -5962,7 +5965,10 @@ def test_pending_runs_release_warmed_single_connection(
             assert [run.id for run in legacy] == [f"{101:032x}"]
             assert engine.pool.checkedout() == 1
             active.add(Feature.BOUNDED_STORE_READS_P1)
-            assert store.list_pending_runs(limit=1) == legacy
+            runs_page, next_cursor = store.list_pending_runs_page(limit=1, max_examined=50)
+            assert runs_page == [] and next_cursor == (0, f"{50:032x}")
+            resumed, _ = store.list_pending_runs_page(after=next_cursor, limit=1, max_examined=100)
+            assert resumed == legacy
             assert engine.pool.checkedout() == 0
             active.clear()
             assert store.list_pending_runs(limit=1) == legacy
@@ -6042,9 +6048,11 @@ def test_pending_runs_cloudflare_d1_parity_and_bind_budget(
                 assert len(tail) == 10
                 active.add(Feature.BOUNDED_STORE_READS_P1)
                 before = len(bind_counts)
-                assert store.list_pending_runs(limit=110) == legacy
+                d1_runs, d1_cursor = store.list_pending_runs_page(limit=110)
+                assert d1_runs == legacy and d1_cursor == after
                 assert len(bind_counts) - before >= 2
-                assert store.list_pending_runs(after=after, limit=110) == tail
+                d1_tail, d1_tail_cursor = store.list_pending_runs_page(after=after, limit=110)
+                assert d1_tail == tail and d1_tail_cursor is None
             assert max(bind_counts) <= 100
         finally:
             engine.dispose()

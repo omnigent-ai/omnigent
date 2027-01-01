@@ -191,6 +191,16 @@ class ScheduledTaskDispatchStore(Protocol):
         """Pending runs across workspaces, keyset-paged by ``(workspace_id, id)``."""
         ...
 
+    def list_pending_runs_page(
+        self,
+        *,
+        after: TaskCursor | None = None,
+        limit: int = 100,
+        max_examined: int = 10_000,
+    ) -> tuple[list[ScheduledTaskRun], TaskCursor | None]:
+        """Bounded pending-run discovery returning ``(runs, next_raw_cursor)``."""
+        ...
+
     def claim_pending_run(
         self,
         run: ScheduledTaskRun,

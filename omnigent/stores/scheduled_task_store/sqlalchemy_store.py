@@ -86,7 +86,6 @@ from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import AGENT_REPORTED_ERROR_CODES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
-from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
 from omnigent.server.scheduled.rrule import RRuleSearchError
 from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_ERROR_CODE,
@@ -3743,10 +3742,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         """Seek the expired-claims index: pending runs have status ``scheduled`` and no lease."""
         if limit < 1:
             raise ValueError("The page size (limit) for fetching pending runs must be at least 1.")
-        if bounded_store_reads_p1_enabled():
-            runs, _ = self.list_pending_runs_page(after=after, limit=limit)
-            return runs
-
         with self._session("discover_pending_runs") as session:
             columns = (SqlScheduledTaskRun.workspace_id, SqlScheduledTaskRun.id)
             stmt = (
