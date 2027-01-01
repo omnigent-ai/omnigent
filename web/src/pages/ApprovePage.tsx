@@ -127,9 +127,11 @@ export function ApprovePage() {
     let nativeDeliverySeen = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stopRecovery: (() => void) | null = null;
-    // No later read can deliver an answer that arrived after its prompt expired.
+    // Expiry drops earlier reads by revision; a later read replaces it only with a re-ask.
     const showRead = (next: PageState) =>
-      setState((current) => (current.kind === "expired" ? current : next));
+      setState((current) =>
+        current.kind === "expired" && next.kind !== "pending" ? current : next,
+      );
     const load = async () => {
       const revision = submission.current.revision;
       try {
@@ -254,6 +256,7 @@ export function ApprovePage() {
             setAnswerInFlight(true);
             setRefreshAttempt((attempt) => attempt + 1);
           } else if (res.status === 409 && reply?.error?.code === "elicitation_expired") {
+            submission.current = { revision: submitted.revision + 1, pending: false };
             setState({
               kind: "expired",
               message:

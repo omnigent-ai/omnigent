@@ -429,51 +429,89 @@ describe("ApprovePage submission", () => {
     expect(screen.queryByText("Resolve failed: 409")).not.toBeInTheDocument();
   });
 
-  it("keeps an expired answer shown when a refresh started before it lists the prompt", async () => {
-    vi.useFakeTimers();
-    const waiting = { status: "pending", message: "Approve pwd" };
-    let finishRefresh: (response: Response) => void = () => {};
-    let posts = 0;
-    let reads = 0;
-    promptFetch.mockImplementation(async (_url, init) => {
-      if (init?.method === "POST") {
-        posts++;
-        const code = posts === 1 ? "parent_answer_in_flight" : "elicitation_expired";
-        return jsonResponse({ error: { code } }, { ok: false, status: 409 });
-      }
-      reads++;
-      // The refresh the competing answer starts is still in flight when the next answer expires.
-      if (reads === 2) {
-        return new Promise<Response>((resolve) => {
-          finishRefresh = resolve;
+  it.each([
+    {
+      afterExpiry: "a re-ask",
+      read: { status: "pending", message: "Approve pwd" },
+      shown: "Approval required",
+      hidden: "Prompt expired",
+    },
+    {
+      afterExpiry: "the cleared prompt",
+      read: { status: "resolved" },
+      shown: "Prompt expired",
+      hidden: "Elicitation resolved",
+    },
+  ])(
+    "ignores reads started before an expired answer, then handles $afterExpiry read after it",
+    async ({ read, shown, hidden }) => {
+      vi.useFakeTimers();
+      const waiting = { status: "pending", message: "Approve pwd" };
+      const held: ((response: Response) => void)[] = [];
+      const hold = () =>
+        new Promise<Response>((resolve) => {
+          held.push(resolve);
         });
+      let posts = 0;
+      let reads = 0;
+      promptFetch.mockImplementation(async (_url, init) => {
+        if (init?.method === "POST") {
+          posts++;
+          if (posts === 1) {
+            return jsonResponse(
+              { error: { code: "parent_answer_in_flight" } },
+              { ok: false, status: 409 },
+            );
+          }
+          return hold();
+        }
+        reads++;
+        if (reads === 1) return jsonResponse(waiting);
+        // The competing answer's refresh, then a poll started while the expiring answer is sent.
+        if (reads <= 3) return hold();
+        return jsonResponse(read);
+      });
+      const release = async (response: Response) => {
+        await act(async () => {
+          held.shift()!(response);
+        });
+      };
+      try {
+        await act(async () => {
+          renderPage();
+        });
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+        });
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+        });
+        expect(reads).toBe(2);
+        await release(jsonResponse(waiting));
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1000);
+        });
+        expect(reads).toBe(3);
+        await release(
+          jsonResponse({ error: { code: "elicitation_expired" } }, { ok: false, status: 409 }),
+        );
+        expect(screen.getByText("Prompt expired")).toBeInTheDocument();
+        await release(jsonResponse(waiting));
+        expect(screen.getByText("Prompt expired")).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1000);
+        });
+        expect(reads).toBe(4);
+        expect(screen.getByText(shown)).toBeInTheDocument();
+        expect(screen.queryByText(hidden)).not.toBeInTheDocument();
+      } finally {
+        cleanup();
+        vi.useRealTimers();
       }
-      return jsonResponse(waiting);
-    });
-    try {
-      await act(async () => {
-        renderPage();
-      });
-      await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: "Approve" }));
-      });
-      expect(reads).toBe(2);
-      await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: "Approve" }));
-      });
-      expect(screen.getByText("Prompt expired")).toBeInTheDocument();
-      await act(async () => {
-        finishRefresh(jsonResponse(waiting));
-        await vi.advanceTimersByTimeAsync(1000);
-      });
-      expect(reads).toBe(3);
-      expect(screen.getByText("Prompt expired")).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
-    } finally {
-      cleanup();
-      vi.useRealTimers();
-    }
-  });
+    },
+  );
 
   it("shows a network error when the resolve POST throws", async () => {
     // WHY: a thrown resolve POST routes to the `error` branch (network error).
