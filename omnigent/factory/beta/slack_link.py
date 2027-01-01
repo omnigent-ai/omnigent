@@ -22,7 +22,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
@@ -46,6 +46,7 @@ from omnigent.factory.beta.reply_settings import (
 from omnigent.factory.beta.routes import (
     BetaCaller,
     BetaGate,
+    creator_write,
     owner_scope,
     require_creator_controls,
 )
@@ -576,8 +577,10 @@ async def check_manager_host(
     task_id = binding.get("manager_task_id") if binding else None
     tasks = factory.slack_manager_tasks()
     task = await asyncio.to_thread(tasks.get, task_id) if task_id and tasks else None
-    owner = scheduled_task_owner_id(connection_owner(caller.project))
-    if task is not None and not owns_scheduled_task(task, owner, include_deleted=True):
+    owner = scheduled_task_owner_id(connection_owner(caller.project).id)
+    if task is not None and not owns_scheduled_task(
+        task, connection_owner(caller.project, team), include_deleted=True
+    ):
         raise OmnigentError("The watcher changed; retry", code=ErrorCode.CONFLICT)
     host_id = task.host_id if task is not None else None
     placement = await check(
@@ -779,22 +782,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     def beta(request: Request) -> SqlAlchemyBetaFactoryStore:
         return request.app.state.factory.beta
 
-    async def creator_write(
-        request: Request,
-        caller: BetaCaller,
-        action: Callable[..., Awaitable[dict[str, Any]]],
-        *args: Any,
-    ) -> dict[str, Any]:
-        """Run *action*, a change only the creator's controls allow, with the team read once.
-        A Manager's change acts on watchers that run as the owner, so all of it runs in the
-        owner's account scope."""
-        team = await asyncio.to_thread(
-            require_factory_team, request.app.state.factory, caller.project
-        )
-        require_creator_controls(caller, team)
-        with await owner_scope(request, caller, True):
-            return await action(request, caller, team, *args)
-
     async def add_manager_states(
         request: Request,
         caller: BetaCaller,
@@ -943,7 +930,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             channel_id,
             team_id=team_id,
             channel_name=channel_name,
-            owner=connection_owner(caller.project),
+            owner=connection_owner(caller.project).id,
             actor=caller.user_id,
             factory=request.app.state.factory,
             team=team,
@@ -965,6 +952,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     WatcherTarget(caller.project.id, found["id"], BINDING_KIND),
                     manager_agent_resolver(request, caller, placement, SLACK),
                     placement=placement,
+                    team=team,
                     actor=caller.user_id,
                 )
                 found = _link_json(found["id"], started, request.app.state.factory, team)
@@ -996,7 +984,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         return await creator_write(request, caller, unlink_channel, binding_id)
 
     async def unlink_channel(
-        request: Request, caller: BetaCaller, _team: FactoryTeam | None, binding_id: str
+        request: Request, caller: BetaCaller, team: FactoryTeam | None, binding_id: str
     ) -> dict[str, Any]:
         from omnigent.factory.beta.slack_forwarding import drop_queued_forwards
         from omnigent.factory.beta.slack_manager import retire_and_delete
@@ -1020,6 +1008,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 lambda expected: unlink(
                     store, caller.project.id, key, actor=caller.user_id, expected_metadata=expected
                 ),
+                team=team,
                 actor=caller.user_id,
                 retry="Unlink",
             )
@@ -1116,6 +1105,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             WatcherTarget(caller.project.id, key, BINDING_KIND),
             manager_agent_resolver(request, caller, placement, SLACK),
             placement=placement,
+            team=team,
             actor=caller.user_id,
         )
         residual = started.get("manager_residual")
@@ -1148,7 +1138,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         factory = request.app.state.factory
         target = WatcherTarget(caller.project.id, key, BINDING_KIND)
         changed = await asyncio.to_thread(
-            set_desired_state, factory, target, desired_state, actor=caller.user_id
+            set_desired_state, factory, target, desired_state, team=team, actor=caller.user_id
         )
         found = _link_json(key, changed, factory, team)
         if found.get("manager_task_id"):

@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.team import FactoryTeam
+from omnigent.factory.team import FactoryTeam, require_factory_team
 from omnigent.factory.ticket_store import EventActor
 from omnigent.planes.roles import is_lead_identity
 from omnigent.server.auth import (
@@ -59,6 +59,28 @@ class FactoryAuthority:
 def has_creator_controls(is_owner: bool, level: int, team: FactoryTeam | None) -> bool:
     """Owner on any project, or Manager and above on a verified team's project."""
     return is_owner or (team is not None and level >= LEVEL_MANAGE)
+
+
+def manager_in_person(caller: FactoryCaller) -> bool:
+    """Whether *caller* is a person, not an agent or a capped session, with Manager access,
+    which the owner holds too."""
+    return (
+        caller.source_session_id is None
+        and caller.level_cap is None
+        and caller.level >= LEVEL_MANAGE
+    )
+
+
+def creator_controls(runtime: FactoryRuntime, caller: FactoryCaller, *, needed: bool) -> bool:
+    """Whether *caller* has the creator's controls in person: never an agent or a capped
+    session; the owner, or a Manager on a verified team's project. Only that Manager reads the
+    team, and only when the request *needed* the answer. Call it before any transaction or
+    lock: an unreadable team is a 503, never a no."""
+    if not manager_in_person(caller):
+        return False
+    if caller.is_owner:
+        return True
+    return needed and caller.has_creator_controls(require_factory_team(runtime, caller.project))
 
 
 @dataclass(frozen=True)

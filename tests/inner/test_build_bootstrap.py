@@ -428,6 +428,10 @@ def test_relay_bounds_active_connections(tmp_path: Path, monkeypatch: pytest.Mon
         connection, _ = upstream.accept()
         with connection:
             served.set()
+            # Closing before the request is read would break the relay's write.
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += connection.recv(4096)
             connection.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
 
     threading.Thread(target=answer, daemon=True).start()

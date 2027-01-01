@@ -409,8 +409,9 @@ the header menu), and each place is a separate entry point.
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
   When Factory and beta storage are available, **Connections → Slack → Open**
-  shows channel links to project readers. Only the owner gets **Link channel**
-  and immediate **Disconnect**; readers see no management actions.
+  shows channel links to project readers. The owner, or a Manager on a team project, gets
+  **Link channel** and immediate **Disconnect** via the server’s `creator_controls`;
+  `slack_connection_available` hides only new linking. Other readers see no management actions.
   Paste a Slack channel link or enter its ID; client links also fill the workspace
   ID, while Copy-link URLs need no workspace ID.
   A client link replaces the workspace ID, including a manually entered value;

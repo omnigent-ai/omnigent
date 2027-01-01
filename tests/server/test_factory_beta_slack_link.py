@@ -728,6 +728,10 @@ async def test_a_team_projects_link_offers_no_sender_and_keeps_posting_as_omni(
     assert [link["post_as_bot_available"] for link in listed] == [False, False]
     summary = await client.get(f"/v1/projects/{project}/factory/connections")
     assert summary.json()["slack_count"] == 2
+    link = f"{_links(project)}/{linked['id']}"
+    for sent in (client.post(f"{link}/pause"), client.post(f"{link}/resume"), client.delete(link)):
+        changed = await once(sent)
+        assert changed.status_code == 200, changed.text
 
 
 @pytest.mark.asyncio
@@ -793,7 +797,8 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(
     watcher = app.state.scheduled_task_store.get(doc.payload["manager_task_id"])
     assert (watcher.owner_team, watcher.user_id) == ("team-a", ALICE)
     # Preparing the session checks the team host as fire does, so the watcher runs there.
-    assert linked.json()["manager_state"] == "active"
+    # Until it runs as its team, it reads as needing repair.
+    assert linked.json()["manager_state"] == "needs_repair"
     assert watcher.host_id == team_host
 
     # A retry for the linked channel fails the same way and leaves the link and claim alone.
@@ -914,7 +919,7 @@ async def test_a_team_managers_link_needs_the_bot_in_its_channel(
     assert checked == [(project, CHANNEL)]
     # A Manager's list shows the owner's full watcher row; an Editor's stays reduced.
     [full] = (await client.get(_links(project))).json()["data"]
-    assert full["manager_state"] == "active"
+    assert full["manager_state"] == "needs_repair"
     assert {"manager_task_id", "desired_state"} <= full.keys()
     assert (await client.get(_links(project), headers=BOB_HEADERS)).json()["data"] == [full]
     carol = {"X-Forwarded-Email": CAROL}
@@ -1394,8 +1399,8 @@ async def test_a_team_managers_watcher_changes_act_as_its_owner_with_accounts(
 ) -> None:
     """A Manager's request carries their own account, so their changes to the owner's watcher
     run in the owner's account scope and are recorded as theirs, and a watcher that isn't the
-    owner's is refused first. Their new watcher is the owner's, prepared on the team's host,
-    where this server refuses to fire it."""
+    team's is refused first. Their new watcher is the owner's, prepared on the team's host,
+    where this server leaves it paused."""
     from omnigent.db.db_models import SqlScheduledTask
 
     auth, accounts, headers = _accounts(db_uri)
@@ -1412,25 +1417,26 @@ async def test_a_team_managers_watcher_changes_act_as_its_owner_with_accounts(
     tasks, task_id = app.state.scheduled_task_store, doc.payload["manager_task_id"]
     share_project(db_uri, project, BOB, LEVEL_MANAGE)
     link, bob = f"{_links(project)}/{binding['id']}", headers(BOB)
+    # Resume keeps a team's watcher paused until it runs as its team.
     for action, state in (("pause", "paused"), ("resume", "active")):
         changed = await client.post(f"{link}/{action}", headers=bob)
         assert changed.status_code == 200, changed.text
-        assert (changed.json()["desired_state"], tasks.get(task_id).state) == (state, state)
+        assert (changed.json()["desired_state"], tasks.get(task_id).state) == (state, "paused")
 
-    def generation(value: str | None) -> None:
+    def team(value: str) -> None:
         with tasks._engine.begin() as connection:
             connection.execute(
                 sa.update(SqlScheduledTask)
                 .where(SqlScheduledTask.id == task_id)
-                .values(account_generation=value)
+                .values(owner_team=value)
             )
 
-    # A watcher from an earlier registration isn't the owner's, so Pause changes nothing.
-    current, before = tasks.get(task_id).account_generation, _stored(app, project)
-    generation("an-earlier-registration")
+    # Another team's watcher isn't this team's, so Pause changes nothing.
+    before = _stored(app, project)
+    team("team-b")
     assert (await client.post(f"{link}/pause", headers=bob)).status_code == 409
     assert _stored(app, project) == before
-    generation(current)
+    team("team-a")
     # A Manager's Repair replaces the owner's watcher. A failed one leaves its watcher to
     # retire, which the next one does first.
     rebuilt = await client.post(f"{link}/repair", headers=bob)
@@ -1450,8 +1456,8 @@ async def test_a_team_managers_watcher_changes_act_as_its_owner_with_accounts(
     relinked = await client.post(_links(project), json={"channel_id": CHANNEL}, headers=bob)
     assert relinked.status_code == 200, relinked.text
     found = relinked.json()
-    assert (found["linked_by"], found["manager_state"]) == (BOB, "active")
-    assert found["manager_reason"] == "Team execution is not available yet."
+    assert (found["linked_by"], found["manager_state"]) == (BOB, "needs_repair")
+    assert found.get("manager_reason") is None, found
     # The Manager's watcher is the owner's, prepared on the team's host the principal owns.
     team = app.state.factory.factory_team(None)
     watcher = tasks.get(found["manager_task_id"])
@@ -1470,10 +1476,8 @@ async def test_a_team_managers_watcher_changes_act_as_its_owner_with_accounts(
         ("created", watcher.id),
     ]
     assert [actors[(f"manager_{change}", task)] for change, task in changes] == [BOB] * 6
-    # This server prepares a team's watcher but doesn't run it; the deployment does.
-    delivered, run = await _fire(app, watcher)
-    assert delivered == [] and run.error_code == "team_execution_unavailable"
-    assert run.error == "Team execution is not available yet."
+    # This server prepares a team's watcher but leaves it paused; the deployment runs it.
+    assert watcher.state == "paused" and tasks.list_runs(watcher.id) == ([], None)
 
 
 @pytest.mark.asyncio
@@ -2154,7 +2158,9 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
     sandbox = ManagerPlacement(execution_target="managed_sandbox")
     interrupted: list[str] = []
     github = _saved_rule(factory, project, owner, "github", "example/widgets")
-    first = ensure_manager(factory, record, github, agent, placement=sandbox, actor=owner)
+    first = ensure_manager(
+        factory, record, github, agent, placement=sandbox, team=None, actor=owner
+    )
     # Its run ended with a reply in the rule's format, which has no Slack threads.
     session = factory.conversation_store.create_conversation()
     tasks.update(first["manager_task_id"], session_id=session.id)
@@ -2174,6 +2180,7 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
         github,
         agent,
         placement=sandbox,
+        team=None,
         actor=owner,
         interrupt=interrupted.append,
     )
@@ -2197,7 +2204,9 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
         assert saved() == before
 
     def start() -> None:
-        ensure_manager(factory, record, jira, agent, placement=ManagerPlacement(), actor=owner)
+        ensure_manager(
+            factory, record, jira, agent, placement=ManagerPlacement(), team=None, actor=owner
+        )
 
     refused(start)
     header = {
@@ -2216,6 +2225,7 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
             jira,
             agent,
             placement=sandbox,
+            team=None,
             actor=owner,
             interrupt=interrupted.append,
         )
@@ -2223,7 +2233,7 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
     task = tasks.update(task.id, state="paused")
     assert factory.beta.update_claim_metadata(*key, {"desired_state": "paused"}, claim_kind=None)
     refused(start)
-    resumed = set_desired_state(factory, jira, "active", actor=owner)
+    resumed = set_desired_state(factory, jira, "active", team=None, actor=owner)
     assert resumed["desired_state"] == "active" and tasks.get(task.id).state == "paused"
     assert interrupted == []
 
@@ -2249,12 +2259,13 @@ async def test_a_rules_sandbox_repair_retires_only_a_watcher_its_operation_holds
             github,
             task.agent_id,
             placement=placement,
+            team=None,
             actor=record.user_id,
             interrupt=lambda _: None,
         )
 
     first = ensure_manager(
-        factory, record, github, task.agent_id, placement=sandbox, actor=record.user_id
+        factory, record, github, task.agent_id, placement=sandbox, team=None, actor=record.user_id
     )
     tasks.delete(first["manager_task_id"])
     rebuilt = await asyncio.to_thread(repair, sandbox)
@@ -2672,6 +2683,7 @@ async def test_a_delete_whose_hold_expires_while_it_retires_keeps_the_connection
             github,
             task.agent_id,
             placement=placement,
+            team=None,
             actor=record.user_id,
         )
         key = (project, "connection_rule", github.connection_id)

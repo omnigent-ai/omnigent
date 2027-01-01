@@ -45,7 +45,7 @@ from omnigent.db.envelope_rows import record_unreadable_row
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import redaction
-from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
+from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, creator_controls, manager_in_person
 from omnigent.factory.asks import (
     ASK_EVENT,
     ASK_MEMBERS_MAX,
@@ -88,6 +88,7 @@ from omnigent.factory.signoffs import (
     GATE_LABELS,
     KIND_LABEL,
     NEEDS_HUMAN_LABEL,
+    OWNER_OK_LABEL,
     RISK_LABEL,
     SIGN_OFFS,
     given_sign_offs,
@@ -736,6 +737,8 @@ class _Reads:
     role_names: tuple[str, ...] = ()
     from_reviewer: bool = False
     from_router: bool = False
+    #: Whether the caller has the creator's controls in person, read before the transaction.
+    creator: bool = field(kw_only=True)
 
 
 def _reads(
@@ -744,9 +747,12 @@ def _reads(
     labels: Sequence[Mapping[str, Any]],
     removed: Collection[str] = (),
     *,
+    creator: bool,
     session: Session | None = None,
 ) -> _Reads:
     keys = {label["key"] for label in labels} | set(removed)
+    # *creator* was read before the transaction; recheck only who is acting, as it stands now.
+    creator = creator and manager_in_person(caller)
     members: Mapping[str, int] = {}
     role_names: tuple[str, ...] = ()
     if NEEDS_HUMAN_LABEL in keys:
@@ -761,7 +767,7 @@ def _reads(
             lock=session is not None and APPROVED_LABEL in keys,
         )
     if acting_as is None:
-        return _Reads(members, role_names)
+        return _Reads(members, role_names, creator=creator)
     settings = factory_settings(caller.project.config)
     from_router = False
     if KIND_LABEL in keys:
@@ -774,6 +780,7 @@ def _reads(
         role_names,
         from_reviewer=acting_as in reviewer_identities(settings),
         from_router=from_router,
+        creator=creator,
     )
 
 
@@ -784,6 +791,8 @@ def _approval_context(
     session: Session,
     labels: Sequence[Mapping[str, Any]],
     removed: Collection[str] = (),
+    *,
+    creator: bool,
 ) -> tuple[FactoryCaller, _Reads]:
     """Recheck approval authority under the project's lock, retaining the turn cap."""
     if not factory.project_active(project):
@@ -805,7 +814,7 @@ def _approval_context(
             level = min(level, caller.level_cap)
         current = replace(caller, project=project, level=level)
     require_level(current, LEVEL_EDIT)
-    return current, _reads(factory, current, labels, removed, session=session)
+    return current, _reads(factory, current, labels, removed, creator=creator, session=session)
 
 
 @dataclass(frozen=True)
@@ -853,6 +862,7 @@ def _settle(
         from_reviewer=reads.from_reviewer,
         from_router=reads.from_router,
         filing=filing,
+        creator=reads.creator,
     )
     settings = factory_settings(caller.project.config)
     current = open_ask(
@@ -899,7 +909,7 @@ def _settle(
                 "with an @mention of the person who decides."
             )
         return _Settled(after, raised=ask, previous=current)
-    acted = current is not None and answers(caller, current)
+    acted = current is not None and answers(caller, current, creator=reads.creator)
     if explicit or not acted:
         return _Settled(after, previous=current, acted=acted)
     signed = [
@@ -1056,15 +1066,21 @@ def create_ticket(
         )
         return [*_ask_events(settled), *linked]
 
+    # Read before the transaction, and only for a ticket filed with owner-ok.
+    creator = creator_controls(
+        factory, caller, needed=OWNER_OK_LABEL in {label["key"] for label in stored}
+    )
     events = (
-        settle_creation(caller.user_id, _reads(factory, caller, stored))
+        settle_creation(caller.user_id, _reads(factory, caller, stored, creator=creator))
         if source_id is None
         else []
     )
 
     def check_project(session: Session, project: Project) -> None:
         nonlocal current, current_reads
-        current, current_reads = _approval_context(factory, caller, project, session, stored)
+        current, current_reads = _approval_context(
+            factory, caller, project, session, stored, creator=creator
+        )
         given_sign_offs(
             current,
             (),
@@ -1072,6 +1088,7 @@ def create_ticket(
             from_reviewer=current_reads.from_reviewer,
             from_router=current_reads.from_router,
             filing=True,
+            creator=current_reads.creator,
         )
 
     def choose_requester(
@@ -1236,14 +1253,21 @@ def update_ticket(
     )
     if no_changes and expected_last_position is None:
         return get_ticket(factory, caller, ticket_key)
-    reads = _reads(factory, caller, added, removed)
+    # Read before the transaction, and only for a write that gives a gate sign-off or comments,
+    # since either may answer an open ask as the creator. `approved` never needs the answer.
+    creator = creator_controls(
+        factory,
+        caller,
+        needed=comment is not None or any(label["key"] in GATE_LABELS for label in added),
+    )
+    reads = _reads(factory, caller, added, removed, creator=creator)
     current, current_reads = caller, reads
     approving = any(label["key"] in SIGN_OFFS for label in added)
 
     def check_project(session: Session, project: Project) -> None:
         nonlocal current, current_reads
         current, current_reads = _approval_context(
-            factory, caller, project, session, added, removed
+            factory, caller, project, session, added, removed, creator=creator
         )
 
     explicit = NEEDS_HUMAN_LABEL in removed | {label["key"] for label in added}
@@ -1429,6 +1453,8 @@ def comment_on_ticket(
     default = _agent_default(factory, caller, audience, final=final, answering=answering)
     text = _text(text, "comment", COMMENT_MAX_CHARS)
     posted = _comment(caller, text, audience or default, final)
+    # A comment may answer an open ask; read before the edit's transaction.
+    creator = creator_controls(factory, caller, needed=True)
 
     def edit(project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
         _check_position(ticket, expected_last_position)
@@ -1436,7 +1462,7 @@ def comment_on_ticket(
             _require_complete(_stages(project).get(ticket.stage_id))
         settled = _settle(
             caller,
-            _Reads(),
+            _Reads(creator=creator),
             before=ticket.labels,
             after=[dict(label) for label in ticket.labels],
             requested_by=ticket.requested_by,
@@ -2029,7 +2055,8 @@ def _board_hit(
         if ask is None:
             return None
         if selected.needs == "you" and (
-            not answers(caller, ask)
+            # An approved ask needs no creator answer.
+            not answers(caller, ask, creator=False)
             if ask.reason == APPROVED_LABEL
             else caller.user_id not in ask.responders or caller.user_id == ask.asker
         ):
