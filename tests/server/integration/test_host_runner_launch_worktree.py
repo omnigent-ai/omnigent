@@ -160,7 +160,7 @@ async def register_host(
         launch_status: str = "launched",
         remove_status: str = "ok",
         workspace: str | None = None,
-        capabilities: list[str] | None = None,
+        capabilities: tuple[str, ...] = (),
     ) -> _HostCapture:
         HostStore(db_uri).upsert_on_connect(_HOST_ID, "wt-host", RESERVED_USER_LOCAL)
         conn = app.state.host_registry.register(
@@ -170,9 +170,7 @@ async def register_host(
                 version="0.1.0-test",
                 frame_protocol_version=1,
                 name="wt-host",
-                capabilities=(
-                    [CAP_WORKTREE_REMOVE_IF_UNUSED] if capabilities is None else capabilities
-                ),
+                capabilities=list(capabilities),
             ),
             owner=RESERVED_USER_LOCAL,
         )
@@ -696,144 +694,6 @@ async def test_session_create_removes_its_worktree_when_the_runner_launch_fails(
     ]
 
 
-async def _create_git_session(
-    client: httpx.AsyncClient,
-    name: str,
-    git: dict[str, object],
-    *,
-    bundled: bool = False,
-) -> str:
-    """Create a session on the fake host through the JSON or bundled create.
-
-    :param client: The test HTTP client.
-    :param name: Agent name, e.g. ``"wt-agent"``.
-    :param git: The ``git`` block, e.g. ``{"branch_name": "feature/leak"}``.
-    :param bundled: Use the multipart bundle upload instead of a registered agent.
-    :returns: The new session id.
-    """
-    metadata = {"host_id": _HOST_ID, "workspace": _SOURCE_REPO, "git": git}
-    if bundled:
-        resp = await client.post(
-            "/v1/sessions",
-            data={"metadata": json.dumps(metadata)},
-            files={"bundle": ("agent.tar.gz", build_agent_bundle(name), "application/gzip")},
-        )
-        assert resp.status_code == 201, resp.text
-        return resp.json()["session_id"]
-    agent = await create_test_agent(client, name=name)
-    resp = await client.post("/v1/sessions", json={"agent_id": agent["id"], **metadata})
-    assert resp.status_code == 201, resp.text
-    return resp.json()["id"]
-
-
-@pytest.mark.parametrize(
-    ("bundled", "existing_branch", "subdirectory"),
-    [
-        pytest.param(False, False, False, id="json"),
-        pytest.param(False, True, False, id="existing-branch"),
-        pytest.param(False, False, True, id="subdirectory"),
-        pytest.param(True, False, False, id="bundled"),
-        pytest.param(True, True, True, id="bundled-existing-branch-subdirectory"),
-    ],
-)
-async def test_refused_launch_removes_worktree_and_unbinds_session(
-    register_host: RegisterHost,
-    client: httpx.AsyncClient,
-    db_uri: str,
-    bundled: bool,
-    existing_branch: bool,
-    subdirectory: bool,
-) -> None:
-    """A create whose runner the host refused removes its worktree and leaves an unbound row."""
-    root = f"{_SOURCE_REPO}-worktrees/feature-leak"
-    cap = register_host(launch_status="failed", workspace=f"{root}/pkg" if subdirectory else None)
-
-    session_id = await _create_git_session(
-        client,
-        "wt-refused-launch-agent",
-        {"branch_name": "feature/leak", "existing_branch": existing_branch},
-        bundled=bundled,
-    )
-
-    assert [(f.worktree_path, f.delete_branch, f.if_unused) for f in cap.remove] == [
-        (root, not existing_branch, True)
-    ]
-    conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
-    assert conv is not None
-    assert (conv.host_id, conv.runner_id, conv.workspace, conv.git_branch) == (
-        None,
-        None,
-        None,
-        None,
-    )
-    assert WORKTREE_ROOT_LABEL_KEY not in conv.labels
-
-
-async def test_refused_launch_response_describes_the_unbound_session(
-    register_host: RegisterHost,
-    client: httpx.AsyncClient,
-) -> None:
-    register_host(launch_status="failed")
-    agent = await create_test_agent(client, name="wt-refused-response-agent")
-
-    resp = await client.post(
-        "/v1/sessions",
-        json={
-            "agent_id": agent["id"],
-            "host_id": _HOST_ID,
-            "workspace": _SOURCE_REPO,
-            "git": {"branch_name": "feature/leak"},
-        },
-    )
-
-    assert resp.status_code == 201, resp.text
-    body = resp.json()
-    assert (body["host_id"], body["runner_id"], body["workspace"], body["git_branch"]) == (
-        None,
-        None,
-        None,
-        None,
-    )
-    assert WORKTREE_ROOT_LABEL_KEY not in body["labels"]
-
-
-@pytest.mark.parametrize(
-    ("host_options", "git", "expected_removals"),
-    [
-        pytest.param({"capabilities": []}, {}, 0, id="host-without-if-unused"),
-        pytest.param({"launch_status": "unanswered"}, {}, 0, id="launch-unanswered"),
-        pytest.param({"remove_status": "failed"}, {}, 1, id="host-kept-worktree"),
-        pytest.param({}, {"existing_worktree": True}, 0, id="existing-worktree"),
-    ],
-)
-async def test_launch_failure_keeps_worktree_it_cannot_safely_remove(
-    register_host: RegisterHost,
-    client: httpx.AsyncClient,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    host_options: dict[str, Any],
-    git: dict[str, object],
-    expected_removals: int,
-) -> None:
-    """A worktree the host may still use stays bound, so delete or archive can clean it up."""
-    monkeypatch.setattr(
-        "omnigent.server.routes._host_launch.resolve_launch_timeout_s", lambda: 0.05
-    )
-    cap = register_host(**{"launch_status": "failed", **host_options})
-
-    session_id = await _create_git_session(
-        client, "wt-kept-worktree-agent", {"branch_name": "feature/leak", **git}
-    )
-
-    assert len(cap.remove) == expected_removals
-    conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
-    assert conv is not None
-    assert conv.host_id == _HOST_ID
-    assert conv.runner_id is not None
-    assert conv.git_branch == "feature/leak"
-    assert conv.workspace is not None
-
-
 async def test_launch_runner_retry_succeeds_after_failed_launch(
     register_host: RegisterHost,
     client: httpx.AsyncClient,
@@ -990,3 +850,151 @@ async def test_bind_existing_subdirectory_preserves_inherited_cleanup_root(
         assert conv.labels[WORKTREE_ROOT_LABEL_KEY] == expected
     assert conv.workspace == (workspace if launch_status == "launched" else None)
     assert cap.create == []
+
+
+async def _create_git_session(
+    client: httpx.AsyncClient,
+    name: str,
+    git: dict[str, object],
+    *,
+    bundled: bool = False,
+) -> str:
+    """Create a session on the fake host through the JSON or bundled create.
+
+    :param client: The test HTTP client.
+    :param name: Agent name, e.g. ``"wt-agent"``.
+    :param git: The ``git`` block, e.g. ``{"branch_name": "feature/leak"}``.
+    :param bundled: Use the multipart bundle upload instead of a registered agent.
+    :returns: The new session id.
+    """
+    metadata = {"host_id": _HOST_ID, "workspace": _SOURCE_REPO, "git": git}
+    if bundled:
+        resp = await client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps(metadata)},
+            files={"bundle": ("agent.tar.gz", build_agent_bundle(name), "application/gzip")},
+        )
+        assert resp.status_code == 201, resp.text
+        return resp.json()["session_id"]
+    agent = await create_test_agent(client, name=name)
+    resp = await client.post("/v1/sessions", json={"agent_id": agent["id"], **metadata})
+    assert resp.status_code == 201, resp.text
+    return resp.json()["id"]
+
+
+@pytest.mark.parametrize(
+    ("bundled", "existing_branch", "subdirectory", "if_unused"),
+    [
+        pytest.param(False, False, False, True, id="json"),
+        pytest.param(False, True, False, True, id="existing-branch"),
+        pytest.param(False, False, True, True, id="subdirectory"),
+        pytest.param(True, False, False, True, id="bundled"),
+        pytest.param(True, True, True, True, id="bundled-existing-branch-subdirectory"),
+        pytest.param(False, False, False, False, id="host-without-if-unused"),
+    ],
+)
+async def test_refused_launch_removes_worktree_and_unbinds_session(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    bundled: bool,
+    existing_branch: bool,
+    subdirectory: bool,
+    if_unused: bool,
+) -> None:
+    """A create whose runner the host refused removes its worktree and leaves an unbound row."""
+    root = f"{_SOURCE_REPO}-worktrees/feature-leak"
+    cap = register_host(
+        launch_status="failed",
+        workspace=f"{root}/pkg" if subdirectory else None,
+        capabilities=(CAP_WORKTREE_REMOVE_IF_UNUSED,) if if_unused else (),
+    )
+
+    session_id = await _create_git_session(
+        client,
+        "wt-refused-launch-agent",
+        {"branch_name": "feature/leak", "existing_branch": existing_branch},
+        bundled=bundled,
+    )
+
+    assert [(f.worktree_path, f.delete_branch, f.if_unused) for f in cap.remove] == [
+        (root, not existing_branch, if_unused)
+    ]
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert conv is not None
+    assert (conv.host_id, conv.runner_id, conv.workspace, conv.git_branch) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    assert WORKTREE_ROOT_LABEL_KEY not in conv.labels
+
+
+async def test_refused_launch_response_describes_the_unbound_session(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+) -> None:
+    register_host(launch_status="failed")
+    agent = await create_test_agent(client, name="wt-refused-response-agent")
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "feature/leak"},
+        },
+    )
+
+    assert resp.status_code == 201, resp.text
+    body = resp.json()
+    assert (body["host_id"], body["runner_id"], body["workspace"], body["git_branch"]) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    assert WORKTREE_ROOT_LABEL_KEY not in body["labels"]
+
+
+@pytest.mark.parametrize(
+    ("host_options", "git", "expected_removals"),
+    [
+        pytest.param({"launch_status": "unanswered"}, {}, 0, id="launch-unanswered"),
+        pytest.param(
+            {"remove_status": "failed", "capabilities": (CAP_WORKTREE_REMOVE_IF_UNUSED,)},
+            {},
+            1,
+            id="host-kept-worktree",
+        ),
+        pytest.param({}, {"existing_worktree": True}, 0, id="existing-worktree"),
+    ],
+)
+async def test_launch_failure_keeps_worktree_it_cannot_safely_remove(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    host_options: dict[str, Any],
+    git: dict[str, object],
+    expected_removals: int,
+) -> None:
+    """A worktree the host may still use stays bound, so delete or archive can clean it up."""
+    monkeypatch.setattr(
+        "omnigent.server.routes._host_launch.resolve_launch_timeout_s", lambda: 0.05
+    )
+    cap = register_host(**{"launch_status": "failed", **host_options})
+
+    session_id = await _create_git_session(
+        client, "wt-kept-worktree-agent", {"branch_name": "feature/leak", **git}
+    )
+
+    assert len(cap.remove) == expected_removals
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert conv is not None
+    assert conv.host_id == _HOST_ID
+    assert conv.runner_id is not None
+    assert conv.git_branch == "feature/leak"
+    assert conv.workspace is not None

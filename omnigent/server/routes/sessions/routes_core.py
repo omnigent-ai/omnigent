@@ -2524,9 +2524,10 @@ def register_core_routes(
         """
         Remove the worktree a create made once its host refused to start the runner.
 
-        The host keeps a worktree another runner uses or that has uncommitted work,
-        and a branch with commits of its own. The session is unbound only after the
-        directory is removed, so delete or archive can still clean up a kept one.
+        A host advertising ``CAP_WORKTREE_REMOVE_IF_UNUSED`` keeps a worktree a runner
+        uses or that has uncommitted work, and a branch with commits of its own; older
+        hosts get the forced removal create rollback sends. The session is unbound only
+        after the directory is removed, so delete or archive can still clean up a kept one.
 
         :param request: The create request (for ``app.state`` lookups).
         :param session_id: The just-created session.
@@ -2538,6 +2539,7 @@ def register_core_routes(
         :param delete_branch: Whether the create made the branch too.
         :returns: Whether the worktree was removed and the session unbound.
         """
+        from omnigent.host.frames import CAP_WORKTREE_REMOVE_IF_UNUSED
         from omnigent.server.routes._host_worktree import (
             WORKTREE_ROOT_LABEL_KEY,
             WorktreeProxyError,
@@ -2565,7 +2567,7 @@ def register_core_routes(
                 worktree_path=worktree_path,
                 branch=branch,
                 delete_branch=delete_branch,
-                if_unused=True,
+                if_unused=CAP_WORKTREE_REMOVE_IF_UNUSED in host_conn.hello.capabilities,
             )
         except WorktreeProxyError as exc:
             _logger.warning(
