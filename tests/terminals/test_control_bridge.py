@@ -352,6 +352,7 @@ async def test_control_bridge_scans_fragmented_lines_once(
     monkeypatch.setattr(f"{module}.tmux_answered_queries", AsyncMock(return_value=None))
     monkeypatch.setattr(f"{module}._run_tmux_capture", AsyncMock(return_value=None))
     monkeypatch.setattr(f"{module}._check_pane_dead_definitive", AsyncMock(return_value=False))
+    monkeypatch.setattr(f"{module}._client_sizes_window", AsyncMock(return_value=False))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
     ws = _FakeWebSocket(inbound=[])
 
