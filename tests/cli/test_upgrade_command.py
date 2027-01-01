@@ -508,6 +508,8 @@ def _stop_path(monkeypatch: pytest.MonkeyPatch, *, outcome: object) -> None:
         "omnigent.cli._find_daemon_record",
         lambda _target: SimpleNamespace(pid=4242, target="local"),
     )
+    # The made-up pid can belong to a real process on this machine.
+    monkeypatch.setattr("omnigent.cli._pid_is_recorded_daemon", lambda _record: False)
 
     def _terminate(_record: object, *, force: bool) -> str:
         if isinstance(outcome, Exception):

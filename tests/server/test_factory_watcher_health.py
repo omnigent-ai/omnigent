@@ -96,13 +96,20 @@ def _health(
     )
 
 
-@pytest.mark.parametrize("provider", ["jira", "linear", "github", "pagerduty"])
-def test_healthy_is_pure_and_ignores_unknown_grant(watcher: Any) -> None:
+@pytest.mark.parametrize(
+    "provider,owner_team",
+    [("jira", None), ("linear", None), ("github", None), ("pagerduty", None), ("github", "team")],
+)
+def test_healthy_is_pure_and_ignores_unknown_grant(watcher: Any, owner_team: str | None) -> None:
     rule, task, session = watcher
-    before = [asdict(value) for value in watcher]
-    assert _health(rule, task, session) == WatcherHealth("healthy")
-    assert _health(rule, task, session, grant="unknown") == WatcherHealth("healthy")
-    assert [asdict(value) for value in watcher] == before
+    task = replace(task, owner_team=owner_team)
+    before = [asdict(value) for value in (rule, task, session)]
+    repair = WatcherHealth("needs_repair", "repair_watcher")
+    # A team's watcher isn't its connection's until the connection records the team.
+    expected = repair if owner_team else WatcherHealth("healthy")
+    assert _health(rule, task, session) == expected
+    assert _health(rule, task, session, grant="unknown") == expected
+    assert [asdict(value) for value in (rule, task, session)] == before
 
 
 @pytest.mark.parametrize("lead_started", [False, True])
@@ -122,6 +129,8 @@ def test_missing_task_needs_repair(watcher: Any, lead_started: bool) -> None:
         {"state": "completed"},
         {"session_id": None},
         {"project_id": "example-project"},
+        # A team task's problem wins over why this server refuses its runs.
+        {"owner_team": "team", "prompt": "edited"},
     ],
 )
 def test_invalid_task_needs_repair(watcher: Any, changes: dict[str, Any]) -> None:

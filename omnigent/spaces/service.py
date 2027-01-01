@@ -150,7 +150,9 @@ SHARE_MODES = ("space", "template")
 # Spaces one listing reads at once: enough to flatten a page, few enough for a store's limits.
 _LIST_CONCURRENCY = 8
 MAX_PINNED_SPACES = 50
-# Pins kept in all, with those withheld from the viewer for now, which don't count above.
+# Pins kept in all, with those withheld from the viewer for now, which don't count above. A
+# storage bound, not a limit a request meets: past it the oldest withheld pins make room, and no
+# pin is refused because of it.
 MAX_STORED_PINS = 2 * MAX_PINNED_SPACES
 # Other people's spaces the viewer opened, newest first: "Shared with you" where the store
 # can't list shares. Reopening one within the interval doesn't rewrite the list.
@@ -2371,18 +2373,27 @@ class SpaceService:
     def shelf(self, limit: Any = MAX_PINNED_SPACES, cursor: Any = None) -> dict:
         """One page of the viewer's pinned spaces, and whether they own any, for the sidebar.
 
-        :returns: ``{"pinned", "has_owned", "next_cursor"}``; only the page's spaces are
-            looked up. A page can be short (pins the viewer can no longer read are left
-            out) and still continue.
+        :returns: ``{"pinned", "has_owned", "next_cursor"}``. Pins the viewer can't read now
+            are left out, and the page reads on past them, up to ``MAX_PINNED_SPACES`` pins at a
+            time whatever its size, until it is full or the pins run out; only the spaces it reads
+            are looked up.
         """
         _, pins = self._pins()
-        start = _position_cursor(cursor)
-        page = pins[start : start + _page_limit(limit, MAX_PINNED_SPACES)]
-        readable = self._readable_pins(page)
-        ids = [pin["id"] for pin in page if pin.get("id") in readable]
-        following = start + len(page)
+        size = _page_limit(limit, MAX_PINNED_SPACES)
+        following = _position_cursor(cursor)
+        pinned: list[dict] = []
+        # Withheld pins are kept but not shown, so they don't take up the page.
+        while len(pinned) < size and following < len(pins):
+            chunk = pins[following : following + MAX_PINNED_SPACES]
+            readable = self._readable_pins(chunk)
+            for pin in chunk:
+                following += 1
+                if pin.get("id") in readable:
+                    pinned.append({"id": pin["id"], "name": readable[pin["id"]].name})
+                    if len(pinned) == size:
+                        break
         return {
-            "pinned": [{"id": app_id, "name": readable[app_id].name} for app_id in ids],
+            "pinned": pinned,
             "has_owned": self._owns_any(),
             "next_cursor": _encode_position(following) if following < len(pins) else None,
         }
