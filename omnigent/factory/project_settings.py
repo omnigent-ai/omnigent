@@ -219,14 +219,18 @@ def project_config_view(
     """*config* for a response. With *open_settings* false, a sealed Factory part shows
     only its plain flags, so no key call is made for an owner whose Factory is off."""
     settings = config.get(FACTORY_CONFIG_KEY)
+    if isinstance(settings, dict) and (open_settings or SEALED_SETTINGS_KEY not in settings):
+        return {**config, FACTORY_CONFIG_KEY: factory_settings(config)}
+    return flags_only_view(config)
+
+
+def flags_only_view(config: Mapping[str, Any]) -> dict[str, Any]:
+    """*config* with its Factory part, sealed or not, reduced to the plain flags."""
+    settings = config.get(FACTORY_CONFIG_KEY)
     if not isinstance(settings, dict):
         return dict(config)
-    if open_settings or SEALED_SETTINGS_KEY not in settings:
-        return {**config, FACTORY_CONFIG_KEY: factory_settings(config)}
-    return {
-        **config,
-        FACTORY_CONFIG_KEY: {k: settings[k] for k in PLAIN_SETTINGS_KEYS if k in settings},
-    }
+    plain = {k: settings[k] for k in PLAIN_SETTINGS_KEYS if k in settings}
+    return {**config, FACTORY_CONFIG_KEY: plain}
 
 
 def _changed(before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
