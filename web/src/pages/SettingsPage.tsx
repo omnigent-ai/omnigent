@@ -35,14 +35,17 @@ import {
   lazy,
   type CSSProperties,
   type ReactNode,
+  type SelectHTMLAttributes,
   Suspense,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
+import { useTabsSidebar } from "@/shell/useTabsSidebar";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
@@ -50,6 +53,7 @@ import {
   ArchiveRestoreIcon,
   AlertTriangleIcon,
   BotIcon,
+  ChevronDownIcon,
   DownloadIcon,
   FileDiffIcon,
   FilesIcon,
@@ -102,12 +106,12 @@ import {
   ARCHIVED_SESSIONS_ENTRY,
 } from "@/pages/settings/search/catalog/archived";
 import {
+  SETTINGS_NO_TOOLTIP,
   SettingsDataRegion,
   SettingsOwner,
   useSettingsOwnership,
   settingsOverlayProps,
   settingsRowOverlayProps,
-  settingsRuntimeChoiceProps,
 } from "@/pages/settings/search/settingsOwnership";
 import {
   ADMIN_VIEW_ENTRY,
@@ -132,6 +136,7 @@ import {
   CODE_FONT_SIZE_ENTRY,
   CODE_FONT_WEIGHT_ENTRY,
   COLOR_THEME_ENTRY,
+  FULL_WIDTH_CHAT_ENTRY,
   HIDE_UNCONFIGURED_HARNESSES_ENTRY,
   PEER_SESSION_MESSAGES_ENTRY,
   SHOW_FINAL_ANSWER_ENTRY,
@@ -161,7 +166,10 @@ import {
   DATABRICKS_CONNECTION_ENTRY,
   GITHUB_CONNECTION_ENTRY,
 } from "@/pages/settings/search/catalog/integrations";
-import { SessionTitleInstructionsControl } from "@/components/SessionTitleInstructionsControl";
+import {
+  DefaultSystemPromptControl,
+  SessionTitleInstructionsControl,
+} from "@/components/SessionTitleInstructionsControl";
 import { McpRegistryConnections } from "@/components/McpRegistry";
 import { ThemeColorPicker } from "@/components/theme/ThemeColorPicker";
 import { CardRadioGroup } from "@/components/theme/CardRadioGroup";
@@ -228,7 +236,8 @@ import {
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { absoluteTime } from "@/lib/relativeTime";
 import { useLocation, useNavigate } from "@/lib/routing";
-import { useSettingsRoute } from "@/shell/settingsNav";
+import { settingsSectionTitle, useSettingsRoute } from "@/shell/settingsNav";
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { ImportSessionsPanel } from "@/shell/ImportSessionsPanel";
 import { isThemeMode, normalizeThemeMode, type ThemeMode } from "@/components/theme/themeMode";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
@@ -337,6 +346,8 @@ import {
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
   readDefaultWorkspaceTab,
   readPinnedWorkspaceTabs,
+  resetPinnedWorkspaceTabs,
+  subscribeWorkspaceTabPreferences,
   writeDefaultWorkspaceTab,
   writePinnedWorkspaceTabs,
   type DefaultWorkspaceTab,
@@ -386,6 +397,13 @@ import {
   HIDDEN_PICKER_AGENTS_STORAGE_KEY,
   notifyHiddenPickerAgentsChanged,
 } from "@/lib/pickerEntryVisibility";
+import {
+  applyFullWidthChat,
+  DEFAULT_FULL_WIDTH_CHAT,
+  FULL_WIDTH_CHAT_STORAGE_KEY,
+  readFullWidthChat,
+  writeFullWidthChat,
+} from "@/lib/fullWidthChatPreferences";
 import {
   DEFAULT_PALETTE,
   isThemeSelection,
@@ -477,6 +495,84 @@ const AdminGeneralPage = lazy(() =>
   import("@/pages/AdminGeneralPage").then((m) => ({ default: m.AdminGeneralPage })),
 );
 
+/** A choice of a Settings select; a runtime choice is one named from data, such as a project. */
+interface SettingsSelectOption {
+  value: string;
+  label: string;
+  testId?: string;
+  runtimeChoice?: boolean;
+}
+
+interface SettingsSelectProps extends Omit<
+  SelectHTMLAttributes<HTMLSelectElement>,
+  "children" | "onChange"
+> {
+  componentId?: string;
+  leadingContent?: ReactNode;
+  onValueChange: (value: string) => void;
+  options: readonly SettingsSelectOption[];
+  valueHasNoPii?: boolean;
+}
+
+/**
+ * Native select used by Settings so browser controls own their update lifecycle. Its choices are
+ * `options`, not children: the source guard owns a choice only when it renders in the owned select.
+ */
+function SettingsSelect({
+  className,
+  componentId,
+  leadingContent,
+  onValueChange,
+  options,
+  valueHasNoPii,
+  ...props
+}: SettingsSelectProps) {
+  const { trackValueChange } = useOmnigentAnalytics();
+  // Under a Settings owner the select is that row's control, named by it. A runtime choice is
+  // marked with the select's control id, as settingsRuntimeChoiceProps marks an overlay's options.
+  const owned = useSettingsOwnership();
+  const { "data-settings-control": controlId } = owned.control();
+
+  return (
+    <div className={cn("relative", className)}>
+      <select
+        {...props}
+        {...owned.control({ ...SETTINGS_NO_TOOLTIP })}
+        className={cn(
+          "h-8 w-full appearance-none rounded-lg border border-input bg-transparent py-1 pr-8 text-ui outline-none transition-colors focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30",
+          leadingContent ? "pl-9" : "pl-2.5",
+        )}
+        onChange={(event) => {
+          if (componentId) {
+            trackValueChange(componentId, "select", event.target.value, { valueHasNoPii });
+          }
+          onValueChange(event.target.value);
+        }}
+      >
+        {options.map((option) => (
+          <option
+            key={option.value}
+            value={option.value}
+            data-testid={option.testId}
+            data-settings-runtime-choice={option.runtimeChoice ? controlId : undefined}
+          >
+            {option.label}
+          </option>
+        ))}
+      </select>
+      {leadingContent && (
+        <span className="pointer-events-none absolute inset-y-0 left-2.5 z-10 flex items-center">
+          {leadingContent}
+        </span>
+      )}
+      <ChevronDownIcon
+        aria-hidden="true"
+        className="pointer-events-none absolute top-1/2 right-2 size-4 -translate-y-1/2 text-muted-foreground"
+      />
+    </div>
+  );
+}
+
 /**
  * Settings content panel. The section nav lives in the sidebar card
  * (SettingsSidebarBody); this renders only the selected section into the
@@ -494,6 +590,7 @@ export function SettingsPage() {
   // hook re-keys on pathname, so switching sections re-fires under the new id.
   // `section` is a closed SettingsSectionId union (no PII / unbounded values).
   useOmnigentPageView(`settings.${section}`);
+  useDocumentTitle(settingsSectionTitle(section));
 
   // Members / Policies are admin-only management surfaces that own their full
   // layout (their own PageScroll + admin gating), so they render directly —
@@ -823,7 +920,12 @@ function WorkspacePanelDefaultControl() {
 /** Pinned pages and the first tab for sessions without a remembered selection. */
 function WorkspaceTabsControl() {
   const [value, setValue] = useState(() => readDefaultWorkspaceTab());
-  const [pinned, setPinned] = useState(() => readPinnedWorkspaceTabs());
+  // The tabs sidebar starts with nothing pinned, so Settings shows that layout's default.
+  const layout = useTabsSidebar() ? "tabs" : "classic";
+  const pinnedKey = useSyncExternalStore(subscribeWorkspaceTabPreferences, () =>
+    readPinnedWorkspaceTabs(layout).join(","),
+  );
+  const pinned = defaultWorkspaceTabs.filter((tab) => pinnedKey.split(",").includes(tab));
   const labelId = settingsLabelId(DEFAULT_WORKSPACE_TAB_ENTRY);
   const pinnedLabelId = settingsLabelId(WORKSPACE_TABS_ENTRY);
   const pinnedCards = workspaceTabCards.filter((card) => pinned.includes(card.value));
@@ -839,8 +941,7 @@ function WorkspaceTabsControl() {
     const next = defaultWorkspaceTabs.filter((item) =>
       item === tab ? checked : pinned.includes(item),
     );
-    setPinned(next);
-    writePinnedWorkspaceTabs(next);
+    writePinnedWorkspaceTabs(next, layout);
   };
   return (
     <div className="flex flex-col gap-4">
@@ -1019,41 +1120,27 @@ function ColorThemeControl() {
                 descriptionClassName="truncate"
               />
             </div>
-            <Select
-              value={selection}
-              onValueChange={(next) => {
-                if (isThemeSelection(next)) choose(next);
-              }}
-              componentId="settings.appearance.color_theme"
-              valueHasNoPii
-            >
-              <SelectTrigger
-                {...settingsControlProps(COLOR_THEME_ENTRY)}
+            <SettingsOwner entry={COLOR_THEME_ENTRY}>
+              <SettingsSelect
+                value={selection}
+                onValueChange={(next) => {
+                  if (isThemeSelection(next)) choose(next);
+                }}
+                componentId="settings.appearance.color_theme"
+                valueHasNoPii
+                options={[
+                  ...PALETTES.map((palette) => ({
+                    value: palette.id,
+                    label: palette.label,
+                    testId: `palette-${palette.id}`,
+                  })),
+                  { value: "custom", label: "Custom", testId: "palette-custom" },
+                ]}
                 data-testid="color-theme-select"
-                className="w-full gap-2 sm:w-48"
-              >
-                <SelectValue>
-                  <PaletteChip swatch={isDark ? selected.dark : selected.light} />
-                  <span>{selected.label}</span>
-                </SelectValue>
-              </SelectTrigger>
-              <SelectContent {...settingsOverlayProps(COLOR_THEME_ENTRY)}>
-                {PALETTES.map((palette) => (
-                  <SelectItem
-                    key={palette.id}
-                    value={palette.id}
-                    data-testid={`palette-${palette.id}`}
-                  >
-                    <PaletteChip swatch={isDark ? palette.dark : palette.light} />
-                    <span>{palette.label}</span>
-                  </SelectItem>
-                ))}
-                <SelectItem value="custom" data-testid="palette-custom">
-                  <PaletteChip swatch={isDark ? customSwatches.dark : customSwatches.light} />
-                  <span>Custom</span>
-                </SelectItem>
-              </SelectContent>
-            </Select>
+                className="w-full sm:w-48"
+                leadingContent={<PaletteChip swatch={isDark ? selected.dark : selected.light} />}
+              />
+            </SettingsOwner>
           </div>
 
           <div className="px-4">
@@ -1325,8 +1412,32 @@ function NestedAgentsPlacementControl() {
   );
 }
 
+/** Let the chat column and assistant prose span the full pane width. */
+function FullWidthChatControl() {
+  const [value, setValue] = useState(() => readFullWidthChat());
+  const toggle = useCallback((next: boolean) => {
+    setValue(next);
+    writeFullWidthChat(next);
+    applyFullWidthChat(next);
+  }, []);
+  return (
+    <SettingsItem entry={FULL_WIDTH_CHAT_ENTRY} className="flex items-start justify-between gap-6">
+      <SettingsEntryLabel entry={FULL_WIDTH_CHAT_ENTRY} />
+      <Switch
+        {...settingsControlProps(FULL_WIDTH_CHAT_ENTRY)}
+        checked={value}
+        onCheckedChange={toggle}
+        data-testid="full-width-chat-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.appearance.full_width_chat"
+      />
+    </SettingsItem>
+  );
+}
+
 function AppearanceSection() {
   const { setTheme } = useTheme();
+  const workspaceTabsLayout = useTabsSidebar() ? "tabs" : "classic";
   const [resetKey, setResetKey] = useState(0);
   const [isResetDialogOpen, setIsResetDialogOpen] = useState(false);
   const [isImportDialogOpen, setIsImportDialogOpen] = useState(false);
@@ -1348,7 +1459,7 @@ function AppearanceSection() {
     writeWorkspacePanelDefault(WORKSPACE_PANEL_DEFAULT);
 
     writeDefaultWorkspaceTab(DEFAULT_WORKSPACE_TAB);
-    writePinnedWorkspaceTabs(defaultWorkspaceTabs);
+    resetPinnedWorkspaceTabs(workspaceTabsLayout);
 
     writeHideUnconfiguredHarnesses(DEFAULT_HIDE_UNCONFIGURED_HARNESSES);
     writeFoldAssistantNarration(DEFAULT_FOLD_ASSISTANT_NARRATION);
@@ -1357,6 +1468,9 @@ function AppearanceSection() {
     writeProjectFolderPageSize(PROJECT_FOLDER_PAGE_SIZE);
     writeSessionRowQuickActions(DEFAULT_SESSION_ROW_QUICK_ACTIONS);
     writeNestedAgentsPlacement(DEFAULT_NESTED_AGENTS_PLACEMENT);
+
+    writeFullWidthChat(DEFAULT_FULL_WIDTH_CHAT);
+    applyFullWidthChat(DEFAULT_FULL_WIDTH_CHAT);
 
     applyUiFontFamily(UI_FONT_FAMILY_DEFAULT);
 
@@ -1392,6 +1506,7 @@ function AppearanceSection() {
           SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY,
           NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
           HIDDEN_PICKER_AGENTS_STORAGE_KEY,
+          FULL_WIDTH_CHAT_STORAGE_KEY,
         ]) {
           window.localStorage.removeItem(key);
         }
@@ -1422,7 +1537,7 @@ function AppearanceSection() {
     setImportError(null);
     try {
       const imported = await readSettingsFile(file);
-      applyImportedSettings(imported);
+      applyImportedSettings(imported, workspaceTabsLayout);
 
       // Apply DOM side-effects so imported settings take effect immediately.
       // Note: web-theme is stored as plain string by next-themes, not JSON.
@@ -1432,6 +1547,7 @@ function AppearanceSection() {
       applyUiFontFamily(readUiFontFamily());
       reloadThemePalette();
       applyCustomTheme(readCustomTheme());
+      applyFullWidthChat(readFullWidthChat());
 
       setIsImportDialogOpen(false);
       setResetKey((k) => k + 1);
@@ -1467,6 +1583,9 @@ function AppearanceSection() {
             </div>
             <div className="mt-4 border-t border-border pt-4">
               <PeerSessionMessageDisplayControl />
+            </div>
+            <div className="mt-4 border-t border-border pt-4">
+              <FullWidthChatControl />
             </div>
           </SettingsGroup>
 
@@ -2427,26 +2546,22 @@ function TerminalClipboardControl() {
           </span>
         )}
       </div>
-      <Select
-        value={preference}
-        disabled={!canRemember}
-        onValueChange={update}
-        componentId="settings.general.terminal_clipboard"
-        valueHasNoPii
-      >
-        <SelectTrigger
-          {...settingsControlProps(TERMINAL_CLIPBOARD_ENTRY)}
+      <SettingsOwner entry={TERMINAL_CLIPBOARD_ENTRY}>
+        <SettingsSelect
+          value={preference}
+          disabled={!canRemember}
+          onValueChange={update}
+          componentId="settings.general.terminal_clipboard"
+          valueHasNoPii
+          options={[
+            { value: "ask", label: "Ask before copying" },
+            { value: "allow", label: "Allow copying" },
+            { value: "block", label: "Block copying" },
+          ]}
           data-testid="terminal-clipboard-preference-select"
           className="w-48 shrink-0"
-        >
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent {...settingsOverlayProps(TERMINAL_CLIPBOARD_ENTRY)}>
-          <SelectItem value="ask">Ask before copying</SelectItem>
-          <SelectItem value="allow">Allow copying</SelectItem>
-          <SelectItem value="block">Block copying</SelectItem>
-        </SelectContent>
-      </Select>
+        />
+      </SettingsOwner>
     </SettingsItem>
   );
 }
@@ -2516,6 +2631,11 @@ function GeneralSection() {
           {titleInstructions && (
             <div className="mt-4 border-t border-border pt-4">
               <SessionTitleInstructionsControl />
+            </div>
+          )}
+          {isFeatureEnabled(info, "default_system_prompt") && (
+            <div className="mt-4 border-t border-border pt-4">
+              <DefaultSystemPromptControl />
             </div>
           )}
           <div className="mt-4 border-t border-border pt-4">
@@ -3236,28 +3356,21 @@ function UpdatesSection() {
                   >
                     {UPDATE_MODE_ENTRY.label}
                   </span>
-                  <Select
-                    value={config.mode}
-                    onValueChange={(value) => void persistConfig({ mode: value as UpdateMode })}
-                    disabled={saving}
-                    componentId="settings.updates.mode"
-                    valueHasNoPii
-                  >
-                    <SelectTrigger
-                      {...settingsControlProps(UPDATE_MODE_ENTRY)}
-                      className="w-full max-w-md"
+                  <SettingsOwner entry={UPDATE_MODE_ENTRY}>
+                    <SettingsSelect
+                      value={config.mode}
+                      onValueChange={(value) => void persistConfig({ mode: value as UpdateMode })}
+                      disabled={saving}
+                      componentId="settings.updates.mode"
+                      valueHasNoPii
+                      options={(Object.keys(UPDATE_MODE_LABELS) as UpdateMode[]).map((mode) => ({
+                        value: mode,
+                        label: UPDATE_MODE_LABELS[mode],
+                      }))}
                       data-testid="update-mode-select"
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent {...settingsOverlayProps(UPDATE_MODE_ENTRY)}>
-                      {(Object.keys(UPDATE_MODE_LABELS) as UpdateMode[]).map((mode) => (
-                        <SelectItem key={mode} value={mode}>
-                          {UPDATE_MODE_LABELS[mode]}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                      className="w-full max-w-md"
+                    />
+                  </SettingsOwner>
                 </label>
                 <span
                   id={settingsDescriptionId(UPDATE_MODE_ENTRY)}
@@ -3844,70 +3957,44 @@ function ArchivedSection() {
             <label htmlFor="archived-retention" className="text-ui text-muted-foreground">
               Mark as expired after
             </label>
-            <Select
-              value={retentionDaysToSelectValue(retentionDays)}
-              onValueChange={(value) => {
-                const days = selectValueToRetentionDays(value);
-                setRetentionDays(days);
-                writeRetentionDays(days);
-              }}
-            >
-              <SelectTrigger
-                {...settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "retention")}
+            <SettingsOwner entry={ARCHIVED_SESSIONS_ENTRY} part="retention">
+              <SettingsSelect
+                value={retentionDaysToSelectValue(retentionDays)}
+                onValueChange={(value) => {
+                  const days = selectValueToRetentionDays(value);
+                  setRetentionDays(days);
+                  writeRetentionDays(days);
+                }}
+                options={ARCHIVED_RETENTION_OPTIONS}
                 id="archived-retention"
                 data-testid="archived-retention"
                 className="w-40"
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent
-                {...settingsOverlayProps(ARCHIVED_SESSIONS_ENTRY, "retention")}
-                position="popper"
-                align="start"
-              >
-                {ARCHIVED_RETENTION_OPTIONS.map((opt) => (
-                  <SelectItem key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+              />
+            </SettingsOwner>
           </div>
           {items.length > 0 && (
             <div className="flex items-center gap-2">
               <label htmlFor="archived-project-filter" className="text-ui text-muted-foreground">
                 Project
               </label>
-              <Select
-                value={projectToSelectValue(project)}
-                onValueChange={(value) => setProject(selectValueToProject(value))}
-              >
-                <SelectTrigger
-                  {...settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "projectFilter")}
+              <SettingsOwner entry={ARCHIVED_SESSIONS_ENTRY} part="projectFilter">
+                <SettingsSelect
+                  value={projectToSelectValue(project)}
+                  onValueChange={(value) => setProject(selectValueToProject(value))}
+                  options={[
+                    { value: ALL_PROJECTS_VALUE, label: "All projects" },
+                    ...items.map((name) => ({
+                      value: projectToSelectValue(name),
+                      label: name,
+                      testId: `archived-project-option-${name}`,
+                      runtimeChoice: true,
+                    })),
+                  ]}
                   id="archived-project-filter"
                   data-testid="archived-project-filter"
                   className="w-56"
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent
-                  {...settingsOverlayProps(ARCHIVED_SESSIONS_ENTRY, "projectFilter")}
-                  position="popper"
-                  align="start"
-                >
-                  <SelectItem value={ALL_PROJECTS_VALUE}>All projects</SelectItem>
-                  {items.map((name) => (
-                    <SelectItem
-                      {...settingsRuntimeChoiceProps(ARCHIVED_SESSIONS_ENTRY, "projectFilter")}
-                      key={name}
-                      value={projectToSelectValue(name)}
-                      data-testid={`archived-project-option-${name}`}
-                    >
-                      {name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                />
+              </SettingsOwner>
             </div>
           )}
           {!selectionMode && archived.length > 0 && (

@@ -489,3 +489,13 @@ def test_an_acp_write_is_gated_with_the_session_cwd_and_a_read_without(harness: 
     assert seen[0]["cwd"] == _CWD
     asyncio.run(executor._fs_call_policy_denies("read_text_file", {"path": "a.txt"}))
     assert "cwd" not in seen[-1]
+
+
+def test_worktree_guard_checks_every_normalized_acp_target() -> None:
+    # The executor puts every filesystem target of an ACP edit into ``paths``;
+    # one escaping target denies the whole call.
+    guard = worktree_guard()
+    call = _call("sys_os_edit", {"path": "src/a.py", "paths": ["src/a.py", "/etc/hosts"]})
+    assert _result(guard(call, {})) == "DENY"
+    in_tree = _call("sys_os_edit", {"path": "src/a.py", "paths": ["src/a.py", "src/b.py"]})
+    assert _result(guard(in_tree, {})) == "ALLOW"

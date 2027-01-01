@@ -57,6 +57,40 @@ const _ROUTE_TURN_TIMEOUT_MS = 8_000;
 const _FAIL_CLOSED_REASON =
   "blocked: Omnigent policy server unreachable — failing closed (PHASE_TOOL_CALL)";
 
+// Omnigent launches Pi with --omnigent-approval=ask to have the server ask a person
+// before Pi's own tools that can change things. Keep PI_NO_ASK_TOOLS aligned with
+// PI_NATIVE_NO_ASK_TOOLS in omnigent/policies/builtins/safety.py.
+const _APPROVAL_FLAG = "omnigent-approval";
+const PI_NO_ASK_TOOLS = new Set(["read", "grep", "find", "ls", "manage_todo_list"]);
+// Bridged tools that Pi's bridged guard or the scheduled-task review asks before in
+// ask mode, and sys_call_async, whose inner call the tool hook's Pi guard checks.
+// They go through the runner relay to the server's ask-only path, which an older
+// server lacks, so they never run unasked. Keep aligned with
+// PI_NATIVE_ASK_ONLY_PATH_TOOLS in safety.py.
+const PI_ASK_ONLY_TOOLS = new Set([
+  "_omnigent_factory__project_ticket_file",
+  "sys_terminal_launch",
+  "sys_terminal_send",
+  "sys_session_create",
+  "sys_scheduled_task_create",
+  "sys_scheduled_task_update",
+  "sys_reminder_set",
+  "sys_watch_set",
+  "sys_call_async",
+]);
+const _UNCONFIRMED_ASK_REASON =
+  "blocked: the Omnigent server didn't confirm it asked before this tool, " +
+  "which this session's ask mode needs; update the Omnigent server";
+const _UNLINKED_ASK_REASON =
+  "blocked: this session's ask mode needs the Omnigent server to ask before this tool, " +
+  "and the session isn't linked to one";
+
+// Any value asks, so a mode this extension doesn't know never runs a change unasked.
+function launchedInAskMode(pi) {
+  const value = typeof pi.getFlag === "function" ? pi.getFlag(_APPROVAL_FLAG) : undefined;
+  return value !== undefined && value !== false;
+}
+
 function failClosedVerdict() {
   return { block: true, reason: _FAIL_CLOSED_REASON };
 }
@@ -385,7 +419,9 @@ async function evalNativePolicyHttp(config, toolName, args) {
     if (json.result === "POLICY_ACTION_DENY") {
       return { block: true, reason: json.reason || "blocked by Omnigent policy" };
     }
-    if (json.result === "POLICY_ACTION_ALLOW") return { block: false, reason: "" };
+    if (json.result === "POLICY_ACTION_ALLOW") {
+      return { block: false, reason: "", permissionMode: json.permission_mode };
+    }
     if (json.result !== "POLICY_ACTION_ASK") return failClosedVerdict();
     if (round + 1 < _MAX_RAW_ASK_ROUNDS) await sleep(_TRANSIENT_RETRY_INITIAL_BACKOFF_MS);
   }
@@ -609,25 +645,29 @@ function relayToolError(text) {
 }
 
 /**
- * Run one tool through the runner's tool relay (``POST {relayUrl}/tool``), the
- * route Claude's and Codex's Omnigent MCP calls take. The runner sends it to the
- * service's own MCP path, where the server checks TOOL_CALL / TOOL_RESULT policy;
- * an ASK shows one approval card and waits on the runner. The relay answers at
- * once and writes heartbeat newlines until the one result line.
+ * Send a registered tool through the authenticated runner relay (``POST {relayUrl}/tool``).
+ * Ask-only calls use ``/tool/pi-ask`` instead, which an older relay answers with 404, so
+ * they fail closed if the relay or server can't enforce approval.
  */
-async function callRelayTool(toolName, args, signal) {
+async function callRelayTool(toolName, args, signal, { askOnly = false } = {}) {
   const relay = relayCredentials();
   if (!relay || typeof fetch !== "function") {
     return relayToolError("Omnigent tool relay is not available, so this tool can't run");
   }
   let text;
   try {
-    const resp = await fetch(`${relay.url}/tool`, {
+    const resp = await fetch(`${relay.url}${askOnly ? "/tool/pi-ask" : "/tool"}`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${relay.token}` },
       body: JSON.stringify({ name: toolName, arguments: args || {} }),
       ...(signal ? { signal } : {}),
     });
+    if (askOnly && resp.status === 404) {
+      return relayToolError(
+        `Tool '${toolName}' wasn't run: this Omnigent runner can't ask before it in ` +
+          "Pi's ask mode. Update Omnigent.",
+      );
+    }
     if (!resp.ok) return relayToolError(`Omnigent tool relay call failed: HTTP ${resp.status}`);
     text = await resp.text();
   } catch (err) {
@@ -1743,6 +1783,12 @@ function startInboxPoller(
 module.exports = function (pi) {
   process.env.OMNIGENT_PI_NATIVE_PID = String(process.pid);
   const config = readConfig();
+  if (typeof pi.registerFlag === "function") {
+    pi.registerFlag(_APPROVAL_FLAG, {
+      description: "Omnigent approval mode; ask: ask before Pi's own tools that change things",
+      type: "string",
+    });
+  }
   const appendInstructionsPath = process.env.OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS;
   if (appendInstructionsPath) {
     const instructions = fs.readFileSync(appendInstructionsPath, "utf8");
@@ -1891,6 +1937,9 @@ module.exports = function (pi) {
           promptSnippet: description ? description.slice(0, 120) : name,
           parameters,
           async execute(_toolCallId, params, signal) {
+            if (launchedInAskMode(pi) && PI_ASK_ONLY_TOOLS.has(name)) {
+              return callRelayTool(name, params || {}, signal, { askOnly: true });
+            }
             return callOmnigentTool(config, name, params || {}, signal);
           },
         });
@@ -2753,16 +2802,21 @@ module.exports = function (pi) {
     // happens immediately for pi-native — just enqueue + TurnComplete), so
     // the verdict is always evaluated against live session policies regardless
     // of whether an Omnigent turn is currently in flight.
-    const verdict = await evalNativePolicyHttp(
-      config,
-      (event && event.toolName) || "",
-      (event && event.input) || {},
-    );
+    const toolName = (event && event.toolName) || "";
+    const verdict = await evalNativePolicyHttp(config, toolName, (event && event.input) || {});
     if (verdict && verdict.block) {
       return {
         block: true,
         reason: verdict.reason || "blocked by Omnigent policy",
       };
+    }
+    // In ask mode an ALLOW counts only from a server that says it asked: an older
+    // one would allow the change without asking.
+    if (launchedInAskMode(pi) && !PI_NO_ASK_TOOLS.has(toolName)) {
+      if (!verdict) return { block: true, reason: _UNLINKED_ASK_REASON };
+      if (verdict.permissionMode !== "ask") {
+        return { block: true, reason: _UNCONFIRMED_ASK_REASON };
+      }
     }
   });
 

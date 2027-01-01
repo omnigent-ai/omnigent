@@ -76,6 +76,7 @@ from omnigent.spaces.documents import (
     ImmutableDocumentStore,
     InvalidInput,
     NotFound,
+    OperationLookup,
     StoreLimits,
 )
 from omnigent.stores.space_store import SpaceFiles
@@ -503,7 +504,8 @@ class ConstraintGuard:
             # A retry the store already answered (even for a record deleted since) or a write
             # that can't land changes no record, so it must not reach the derived state; the
             # store answers it without writing.
-            answered = self._answer(primary)
+            lookup = OperationLookup()
+            answered = self._answer(primary, lookup)
             if answered is not None:
                 return answered
             try:
@@ -549,7 +551,9 @@ class ConstraintGuard:
                 lost += 1
                 _back_off(lost)
                 continue
-            return self._run(epoch, started)
+            # The store's answer searched the record's history; its write skips searching it
+            # again while the record is unchanged.
+            return self._run(epoch, started, lookup)
         raise Conflict(
             "Other changes to this space kept it busy; try again in a moment", reason="busy"
         )
@@ -854,7 +858,7 @@ class ConstraintGuard:
 
     # -- applying ---------------------------------------------------------------
 
-    def _answer(self, primary: dict) -> dict | None:
+    def _answer(self, primary: dict, lookup: OperationLookup) -> dict | None:
         """The store's answer to *primary* when it changes nothing; ``None`` when it would."""
         result = self.data.answer(
             primary["kind"],
@@ -864,10 +868,11 @@ class ConstraintGuard:
             primary.get("if_version"),
             primary["operation_id"],
             primary["actor"],
+            lookup=lookup,
         )
         return None if result is None else result.to_dict()
 
-    def _apply(self, operation: dict) -> dict:
+    def _apply(self, operation: dict, lookup: OperationLookup | None = None) -> dict:
         if operation["kind"] == "ref_add":
             if "directory" in operation:
                 self._index_add(operation["directory"], operation["id"])
@@ -888,7 +893,7 @@ class ConstraintGuard:
         actor, operation_id = operation["actor"], operation["operation_id"]
         if kind == "create":
             return self.data.create(
-                collection, record_id, operation["value"], operation_id, actor
+                collection, record_id, operation["value"], operation_id, actor, lookup=lookup
             ).to_dict()
         if kind == "replace":
             return self.data.replace(
@@ -898,6 +903,7 @@ class ConstraintGuard:
                 operation["if_version"],
                 operation_id,
                 actor,
+                lookup=lookup,
             ).to_dict()
         # A rule's update of a dependent (a cascade delete or an unset) whose dependent is
         # gone, or whose planned version was reclaimed, is settled against the record as it
@@ -905,7 +911,12 @@ class ConstraintGuard:
         if kind == "delete":
             try:
                 return self.data.delete(
-                    collection, record_id, operation["if_version"], operation_id, actor
+                    collection,
+                    record_id,
+                    operation["if_version"],
+                    operation_id,
+                    actor,
+                    lookup=lookup,
                 ).to_dict()
             except Conflict:
                 return self._apply_again(operation)
@@ -1032,16 +1043,19 @@ class ConstraintGuard:
             collection, record_id, value, current.version, operation_id, operation["actor"]
         ).to_dict()
 
-    def _execute(self, operations: list[dict]) -> tuple[dict | None, Exception | None, bool]:
+    def _execute(
+        self, operations: list[dict], lookup: OperationLookup | None = None
+    ) -> tuple[dict | None, Exception | None, bool]:
         """Applies a change; the follow-on writes (cascades) run only once its own write landed.
 
         Returns its own write's result, the first failure, and whether that write landed.
+        *lookup* is the store's search for the change's own write, from its answer.
         """
         result: dict | None = None
         failure: Exception | None = None
         for index, operation in enumerate(operations):
             try:
-                outcome = self._apply(operation)
+                outcome = self._apply(operation, lookup if index == 0 else None)
             except (Conflict, NotFound, CapacityExceeded, InvalidInput) as exc:
                 failure = failure or exc
                 if index == 0:
@@ -1051,8 +1065,8 @@ class ConstraintGuard:
                 result = outcome
         return result, failure, True
 
-    def _run(self, epoch: str, started: Document) -> dict:
-        result, failure, landed = self._execute(started.value["pending"])
+    def _run(self, epoch: str, started: Document, lookup: OperationLookup | None = None) -> dict:
+        result, failure, landed = self._execute(started.value["pending"], lookup)
         if landed and failure is not None:
             # The change itself was saved, but not every record its rules update: the plan
             # stays pending, and the next writer (or a retry of this one) finishes it.

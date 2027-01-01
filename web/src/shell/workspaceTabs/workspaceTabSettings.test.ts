@@ -1,8 +1,22 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
-import type { DefaultWorkspaceTab } from "@/lib/workspaceTabPreferences";
+import {
+  readSessionWorkspaceState,
+  type SessionWorkspaceState,
+  writeSessionWorkspaceState,
+} from "@/lib/sessionWorkspaceState";
+import {
+  type DefaultWorkspaceTab,
+  PINNED_WORKSPACE_TABS_STORAGE_KEY,
+  writePinnedWorkspaceTabs,
+} from "@/lib/workspaceTabPreferences";
 
-import { parseAppliedTabSettings, tabSettingsChange } from "./workspaceTabSettings";
+import {
+  parseAppliedTabSettings,
+  readWorkspaceTabSettings,
+  setPinnedForEverySession,
+  tabSettingsChange,
+} from "./workspaceTabSettings";
 
 const showsAll = () => true;
 /** A strip on its empty New tab, with room for every page. */
@@ -138,5 +152,34 @@ describe("parseAppliedTabSettings", () => {
     expect(parseAppliedTabSettings(undefined)).toBeUndefined();
     expect(parseAppliedTabSettings({ initial: "files" })).toBeUndefined();
     expect(parseAppliedTabSettings(["files"])).toBeUndefined();
+  });
+});
+
+describe("setPinnedForEverySession", () => {
+  afterEach(() => window.localStorage.clear());
+
+  const stored = () => window.localStorage.getItem(PINNED_WORKSPACE_TABS_STORAGE_KEY);
+  const pinned = () => readWorkspaceTabSettings().pinned;
+
+  it("stores what Settings stores, changing only the chosen page, in Settings order", () => {
+    writePinnedWorkspaceTabs(["files", "subagents", "tasks"]);
+    const pinnedBySettings = stored();
+    writePinnedWorkspaceTabs(["subagents", "tasks"]);
+    const unpinnedBySettings = stored();
+    writePinnedWorkspaceTabs(["files", "tasks"]);
+    setPinnedForEverySession("subagents", true);
+    expect(stored()).toBe(pinnedBySettings);
+    expect(pinned()).toEqual(["files", "subagents", "tasks"]);
+    setPinnedForEverySession("files", false);
+    expect(stored()).toBe(unpinnedBySettings);
+    expect(pinned()).toEqual(["subagents", "tasks"]);
+  });
+
+  it("keeps a page a session opened when the first pin is made with nothing stored", () => {
+    const state: SessionWorkspaceState = { rightRailTab: "changes", openPanels: ["changes"] };
+    writeSessionWorkspaceState("conv", state);
+    setPinnedForEverySession("files", true);
+    expect(pinned()).toEqual(["files"]);
+    expect(readSessionWorkspaceState("conv")).toEqual(state);
   });
 });

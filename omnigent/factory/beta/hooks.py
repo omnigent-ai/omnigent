@@ -29,13 +29,9 @@ from functools import partial
 from typing import TYPE_CHECKING, TypeVar
 
 from omnigent.factory.beta.cost import record
-from omnigent.factory.beta.memory import working_state_guidance
-from omnigent.factory.beta.slack_manager import (
-    clear_manager_checkpoint,
-    first_start_marker,
-    manager_mutation_problem,
-    pause_unbound_manager,
-)
+from omnigent.factory.beta.memory import role_memory_guidance
+from omnigent.factory.beta.repair_checkpoint import clear_manager_checkpoint
+from omnigent.factory.beta.slack_manager import first_start_marker, pause_unbound_manager
 from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.beta.usage import record_turn_end
 
@@ -78,9 +74,6 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
         runtime.slack_manager_loop = asyncio.get_running_loop()
     except RuntimeError:
         runtime.slack_manager_loop = None
-    previous_mutation = runtime.slack_manager_mutation_problem
-    mutation = partial(manager_mutation_problem, runtime)
-    runtime.slack_manager_mutation_problem = mutation
     previous_preflight = runtime.slack_manager_preflight
     preflight = partial(pause_unbound_manager, runtime)
     runtime.slack_manager_preflight = preflight
@@ -90,7 +83,7 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
     previous_clear = runtime.slack_manager_clear_checkpoint
     clear_checkpoint = partial(clear_manager_checkpoint, runtime)
     runtime.slack_manager_clear_checkpoint = clear_checkpoint
-    stops = [runtime.register_working_state_guidance(partial(working_state_guidance, runtime))]
+    stops = [runtime.register_working_state_guidance(partial(role_memory_guidance, runtime))]
     turn_callbacks = list(TURN_END)
     if turn_callbacks:
         stops.append(
@@ -108,8 +101,6 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
 
     def stop() -> None:
         runtime.slack_manager_loop = previous_loop
-        if runtime.slack_manager_mutation_problem is mutation:
-            runtime.slack_manager_mutation_problem = previous_mutation
         if runtime.slack_manager_preflight is preflight:
             runtime.slack_manager_preflight = previous_preflight
         if runtime.slack_manager_first_start is first_start:

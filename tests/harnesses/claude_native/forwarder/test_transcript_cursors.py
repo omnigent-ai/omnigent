@@ -669,6 +669,7 @@ async def test_relocation_during_batch_preserves_unread_result_without_reposting
             settled_response_id: str | None,
             pending_settled_response_id: str | None = None,
             pending_settled_at: float | None = None,
+            end_offset: int | None = None,
         ) -> TranscriptReadResult:
             """Relocate after a real read, before its async caller can persist the cursor."""
             result = read_items(
@@ -677,6 +678,7 @@ async def test_relocation_during_batch_preserves_unread_result_without_reposting
                 settled_response_id,
                 pending_settled_response_id,
                 pending_settled_at,
+                end_offset,
             )
             _relocate()
             return result
@@ -1225,6 +1227,7 @@ async def test_forwarder_migrates_hook_cursor_state_to_byte_offset(tmp_path: Pat
 
     context = request["body"]["data"].pop("failure_context")
     assert context["native_hook_cursor"] == 2
+    assert request["body"]["data"].pop("report_id").startswith("hook:")
     assert request["body"] == {
         "type": "external_session_status",
         "data": {"status": "failed"},

@@ -944,6 +944,17 @@ def _build_profile(
             lines.append(f"(allow file-write* (literal {_quote(str(fpath))}))")
 
     # ----------------------------------------------------------------
+    # Read-only entries inside a write grant (bwrap's ``--ro-bind``).
+    # Emitted after every write allow above, since the last matching
+    # rule wins. ``subpath`` also covers entries not yet created.
+    # ----------------------------------------------------------------
+    if policy.read_only_paths:
+        lines.append("")
+        lines.append(";; Spec-supplied read-only paths (denied over the write grants)")
+        for path in policy.read_only_paths:
+            lines.append(f"(deny file-write* (subpath {_quote(str(path))}))")
+
+    # ----------------------------------------------------------------
     # Ancestor traversal allows.
     #
     # SBPL's ``(allow file-read* (subpath X))`` grants access to the

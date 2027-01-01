@@ -131,6 +131,7 @@ from omnigent.harnesses.claude_native.main import (
     _AttachOutcome,
     attach_local_terminal,
 )
+from omnigent.host import local_server
 from omnigent.host.daemon_launch import (
     error_text,
     launch_or_reuse_daemon_runner,
@@ -389,14 +390,18 @@ def _run_with_local_server(
     """
     from omnigent.chat import (
         _bundle_agent,
-        _find_free_port,
         _start_local_server,
         _stop_local_server,
         _wait_for_server,
     )
 
-    port = _find_free_port()
-    server_handle = _start_local_server(spec_path, port, ephemeral=False)
+    port, listener = local_server.reserve_local_server_port()
+    try:
+        server_handle = _start_local_server(spec_path, port, ephemeral=False, listener=listener)
+    finally:
+        # The child holds its own copy of the listening socket once spawned.
+        if listener is not None:
+            listener.close()
     base_url = f"http://127.0.0.1:{port}"
     try:
         _wait_for_server(port, server_handle)

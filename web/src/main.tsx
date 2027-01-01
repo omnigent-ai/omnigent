@@ -25,10 +25,10 @@ import { createBootServerInfo, followServerInfo, withBootTimeout } from "./lib/b
 import { isLoginRedirectPending, resolveIdentity, setSessionHostResolver } from "./lib/identity";
 import { hideNativeChatTerminalBar } from "./lib/nativeChatTerminalBar";
 import { applyDesktopAppAttribute } from "./lib/desktopAppLayout";
+import { markMissingHighlightInheritance } from "./lib/highlightInheritance";
 import { applyMacElectronShellAttribute } from "./lib/nativeBridge";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { initNativeInsets } from "./lib/nativeInsets";
-import { initBrowserTelemetry } from "./lib/telemetry";
 import {
   applyStoredUiFontSize,
   applyUiFontFamily,
@@ -37,16 +37,21 @@ import {
 import { migrateLegacyProjectFolderPagination } from "./lib/projectFolderPaginationPreferences";
 import { applyThemePalette, readThemePalette } from "./lib/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
+import { applyFullWidthChat, readFullWidthChat } from "./lib/fullWidthChatPreferences";
 import { initChatStore } from "./store/chatStore";
 import { followThemePaletteChanges } from "./store/themePalette";
 import "katex/dist/katex.min.css";
 import "streamdown/styles.css";
 import "./index.css";
 
-// Start tracing before any request fires so fetch/XHR are patched in time
-// and a trace begins in the browser. No-op unless a collector endpoint is
-// configured (VITE_OTEL_EXPORTER_OTLP_ENDPOINT).
-initBrowserTelemetry();
+// Start tracing only when a collector endpoint is configured
+// (VITE_OTEL_EXPORTER_OTLP_ENDPOINT). Startup does not wait for the tracing
+// code, so requests sent before it loads are not traced from the browser.
+if (import.meta.env.VITE_OTEL_EXPORTER_OTLP_ENDPOINT?.trim()) {
+  void import("./lib/telemetry")
+    .then(({ initBrowserTelemetry }) => initBrowserTelemetry())
+    .catch((error: unknown) => console.warn("Browser telemetry failed to start", error));
+}
 
 // Single client at module scope — shared across the whole app.
 //
@@ -95,6 +100,8 @@ applyMacElectronShellAttribute();
 // Keep the desktop layout in the desktop app, whatever its window width.
 applyDesktopAppAttribute();
 applyMobileAppTargetAttribute();
+// Engines without highlight inheritance get the per-element ::selection/::highlight() rules.
+markMissingHighlightInheritance(document.documentElement);
 
 // The Chat/Terminal switcher lives in the header (ViewModeToggle) on every
 // shell; assert the iOS shell's legacy bottom pill hidden before the router
@@ -122,6 +129,7 @@ migrateLegacyProjectFolderPagination();
 // so the app renders in the chosen theme rather than flashing the brand default.
 applyCustomTheme(readCustomTheme());
 applyThemePalette(readThemePalette());
+applyFullWidthChat(readFullWidthChat());
 // The floating panel is a second window on this origin; it follows a palette changed in another.
 followThemePaletteChanges();
 
@@ -146,7 +154,6 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
   useEffect(() => followPullRequestMetadataGate(info), [info]);
   useEffect(() => {
     if (info === "loading") return;
-    if (info.branding?.app_name) document.title = info.branding.app_name;
     const faviconUrl = info.branding?.logos.favicon;
     if (!faviconUrl) return;
     let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');

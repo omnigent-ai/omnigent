@@ -17,7 +17,7 @@ MAX_CONCURRENT_HELPERS_SETTING = "max_concurrent_helpers"
 #: The limit a project has until an owner or Manager sets another.
 DEFAULT_MAX_CONCURRENT_HELPERS = 10
 #: A sanity ceiling on what an owner or Manager may set. No measured capacity sets it.
-MAX_CONCURRENT_HELPERS_CEILING = 20
+MAX_CONCURRENT_HELPERS_CEILING = 1000
 
 
 def _is_valid_limit(value: object) -> TypeGuard[int]:

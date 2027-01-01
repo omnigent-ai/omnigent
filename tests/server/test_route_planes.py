@@ -167,9 +167,10 @@ def test_project_routes_across_optional_routers(
             for entry in recorded
         )
         assert {entry.path for entry in recorded if entry.target == "project"} >= PROJECT_PATHS
-        factory_mcp = next(entry for entry in recorded if entry.path == "/v1/factory/mcp")
-        assert factory_mcp.target == "project"
-        assert route_identity(factory_mcp.route) not in PROJECT_SERVED_NOW
+        for factory_mcp_path in ("/v1/factory/mcp", "/v1/factory/mcp/pi-ask"):
+            factory_mcp = next(entry for entry in recorded if entry.path == factory_mcp_path)
+            assert factory_mcp.target == "project"
+            assert route_identity(factory_mcp.route) not in PROJECT_SERVED_NOW
         served = {
             (method, entry.path): route_identity(entry.route)
             for entry in recorded

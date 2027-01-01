@@ -77,7 +77,7 @@ repos:
         name: web prettier
         language: system
         entry: bash -c 'test -x web/node_modules/.bin/prettier && web/node_modules/.bin/prettier --write "$@"' --
-        files: ^web/.*\.(css|html|js|jsx|json|md|mdx|ts|tsx|yaml|yml)$
+        files: ^web/.*\.(css|html|js|jsx|cjs|mjs|json|md|mdx|ts|tsx|mts|cts|yaml|yml)$
         # Exclude generated assets: web-ui build output, Xcode asset catalogs,
         # Apple Icon Composer `.icon` bundles (machine-formatted; prettier
         # fights the tooling), and protobuf bindings (gen_protobuf.py --check).
@@ -200,6 +200,15 @@ repos:
         language: system
         entry: .venv/bin/python scripts/gen_protobuf.py --check
         files: ^(omnigent/api/.*(\.proto|_pb2\.pyi?|_connect\.py)|web/src/gen/.*_pb\..*)$
+        pass_filenames: false
+
+      # Fail if the connection read text changed without regenerating the web's copy (or
+      # vice versa). Verify-only, like protobuf-bindings-fresh; the script needs no packages.
+      - id: connection-reads-fresh
+        name: connection read text is up to date
+        language: system
+        entry: .venv/bin/python scripts/gen_connection_reads.py --check
+        files: ^(omnigent/factory/connection_reads\.json|scripts/gen_connection_reads\.py|web/src/gen/factory/.*)$
         pass_filenames: false
 
       # Hold the API protos to buf's STANDARD style rules (buf.yaml). buf comes

@@ -2,11 +2,11 @@
 // composer prefills (host, workspace, agent, worktree and base branch, and a model
 // and effort for native harnesses), shown with the project's last start applied.
 
-import { useQueryClient } from "@tanstack/react-query";
+import { replaceEqualDeep, useQueryClient } from "@tanstack/react-query";
 import { ChevronDownIcon } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
+import { Textarea } from "@/components/ui/textarea";
 import {
   Dialog,
   DialogContent,
@@ -23,29 +23,32 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
 import { FactoryOptInField } from "@/projectHome/FactoryOptInField";
 import { Switch } from "@/components/ui/switch";
-import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
+import { useProjectConfigRecord, useUpdateProjectConfig } from "@/hooks/useConversations";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
-import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
+import { useProjectAgentModelChoices } from "@/hooks/useAgentModelChoices";
 import { useStableCallback } from "@/hooks/useStableCallback";
 import { useHosts } from "@/hooks/useHosts";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
-import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
+import { isFeatureEnabled, sandboxOptionLabel, sandboxProviderOptions } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { readAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
-import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
+import {
+  SANDBOX_HOST_CHOICE,
+  sandboxHostChoice,
+  sandboxHostChoiceProvider,
+} from "@/lib/hostPreferences";
 import { getCliServerUrl } from "@/lib/host";
-import { normalizeEffortLabel } from "@/lib/composerModelLabel";
+import { useFactoryRoleModes } from "@/lib/agentLabels";
 import {
   factoryRuntimeConfigChanged,
   factoryRuntimeConfigIssue,
   type FactoryRuntimeConfigIssue,
 } from "@/lib/factoryRuntimeConfig";
 import { factoryKeys } from "@/lib/factoryApi";
-import { isNativeCodingAgent } from "@/lib/nativeCodingAgents";
-import type { ProjectConfig } from "@/lib/projectsApi";
+import { grantCovers, LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { isFilteredProjectConfig, type ProjectConfig } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import {
   isSandboxRepoInCatalog,
@@ -54,45 +57,37 @@ import {
 } from "@/lib/sandboxRepositories";
 import {
   clearProjectLaunchDefaults,
+  onProjectLaunchDefaultsCleared,
   projectConfigWithLaunch,
   readProjectLaunchDefaults,
 } from "@/lib/projectLaunchPreferences";
 import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
-import { AgentHarnessPicker, ConnectHostDialog } from "./NewChatDialog";
+import { ConnectHostDialog } from "./NewChatDialog";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
+import { ProjectAgentFields, ProjectSettingsField as Field } from "./ProjectAgentFields";
+import { guardModelPickerEscape } from "./ProjectModelPicker";
+
 const NONE = "__none__";
 const CONNECT_HOST = "__connect_host__";
-
-/** A labeled row: label + optional hint on the left, the control on the right. */
-function Field({
-  label,
-  hint,
-  htmlFor,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  htmlFor?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="flex flex-col gap-1.5 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
-      <label htmlFor={htmlFor} className="flex flex-col pt-1.5">
-        <span className="font-medium text-ui">{label}</span>
-        {hint && <span className="text-muted-foreground text-sm">{hint}</span>}
-      </label>
-      <div className="sm:w-64">{children}</div>
-    </div>
-  );
-}
 
 /** Trim a text input to `undefined` when blank, so an empty field stores no
  *  default (an unset key) rather than an empty string. */
 function trimOrUndef(value: string): string | undefined {
   const trimmed = value.trim();
   return trimmed === "" ? undefined : trimmed;
+}
+
+/** The draft text for a stored prompt; config is untyped, so a malformed value reads as none. */
+function storedSystemPrompt(config: ProjectConfig): string {
+  return typeof config.system_prompt === "string" ? config.system_prompt : "";
+}
+
+function projectHostChoice(config: ProjectConfig): string {
+  return config.host_type === "managed" || config.host_id === SANDBOX_HOST_CHOICE
+    ? sandboxHostChoice(config.sandbox_provider ?? null)
+    : (config.host_id ?? NONE);
 }
 
 function repositorySelection(repository: ProjectConfig["repository"]): LastSandboxRepo | undefined {
@@ -112,29 +107,29 @@ export function ProjectSettingsDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** First-class project id, or `null` for a label-only folder (promoted on
-   *  save — a row is created under `projectName` so its config can be stored). */
-  projectId: string | null;
+  projectId: string;
   projectName: string;
 }) {
-  // A label-only folder has no row to read; its config starts empty and the
-  // save promotes it. Fetch only runs for a first-class project.
-  const { data: stored, isLoading, isError } = useProjectConfig(open ? projectId : null);
-  // A failed config GET for a first-class project must NOT be treated as "no
-  // config" — saving the resulting blank draft would send `{}` and wipe the
-  // project's stored defaults. Block Save (and surface the error) until the
-  // fetch succeeds. A label-only folder (no id) has nothing to load, so it's
-  // never in this state.
-  const loadFailed = projectId !== null && isError;
+  const {
+    data: projectRecord,
+    isLoading,
+    isFetching,
+    isError,
+  } = useProjectConfigRecord(open ? projectId : null);
+  const stored = projectRecord?.config;
+  const readOnly = isFilteredProjectConfig(projectRecord);
+  // A failed read must not turn a config replacement into an accidental reset.
+  const loadFailed = isError;
   // The project's last start fills the fields, as it does the composer, until
   // the stored settings are edited after it; saving makes it the stored settings.
-  const launch = useMemo(
-    () =>
-      open && projectId !== null && stored !== undefined
-        ? readProjectLaunchDefaults(projectId, stored)
-        : null,
-    [open, projectId, stored],
-  );
+  const [launchClears, setLaunchClears] = useState(0);
+  useEffect(() => onProjectLaunchDefaultsCleared(() => setLaunchClears((count) => count + 1)), []);
+  const launch = useMemo(() => {
+    void launchClears;
+    return open && projectId !== null && stored !== undefined
+      ? readProjectLaunchDefaults(projectId, stored)
+      : null;
+  }, [open, projectId, stored, launchClears]);
   const queryClient = useQueryClient();
   const updateConfig = useUpdateProjectConfig();
   const hosts = useHosts();
@@ -145,11 +140,14 @@ export function ProjectSettingsDialog({
     pinnedAgentIds: [stored?.agent_id, launch?.agentId].filter((id): id is string => id != null),
   });
   const info = useServerInfo();
+  const roleModes = useFactoryRoleModes();
   // Sandbox is only a real default when the server can provision managed
   // sandbox hosts — mirror the composer's gate so we don't offer a target that
   // can only fail on create.
   const managedSandboxesEnabled = info !== "loading" && info.managed_sandboxes_enabled;
   const sandboxProvider = info !== "loading" ? info.sandbox_provider : null;
+  const sandboxProviders = managedSandboxesEnabled ? sandboxProviderOptions(info) : [];
+  const systemPromptOffered = isFeatureEnabled(info, "default_system_prompt");
 
   // Draft fields. Seeded from the stored config each time the dialog opens (or
   // the fetched config arrives); local until saved.
@@ -167,6 +165,7 @@ export function ProjectSettingsDialog({
   // alongside the worktree default, but kept independent so it survives toggling.
   const [baseBranch, setBaseBranch] = useState("");
   const [agentId, setAgentId] = useState<string | null>(null);
+  const [permissionHarness, setPermissionHarness] = useState<string | null>(null);
   const [permissionMode, setPermissionMode] = useState(NONE);
   // Default model for new sessions, only meaningful when the default agent is
   // a native harness with a model choice; NONE stores no default (unset key).
@@ -174,6 +173,9 @@ export function ProjectSettingsDialog({
   // Default reasoning effort, offered alongside the model for harnesses with an
   // effort ladder; NONE stores no default (unset key).
   const [effort, setEffort] = useState<string>(NONE);
+  // Seeded even while the field is hidden, so saving with the feature off keeps
+  // the stored prompt.
+  const [systemPrompt, setSystemPrompt] = useState("");
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
   const [factoryStatus, setFactoryStatus] = useState<{
@@ -182,6 +184,8 @@ export function ProjectSettingsDialog({
   } | null>(null);
   const [runtimeIssue, setRuntimeIssue] = useState<FactoryRuntimeConfigIssue | null>(null);
   const [factoryPending, setFactoryPending] = useState(false);
+  // The save's detached config refetch can settle after the Factory request.
+  const inputsDisabled = readOnly || isFetching || updateConfig.isPending || factoryPending;
   const [placementChanged, setPlacementChanged] = useState(false);
   // A Factory project's repository: the picked one, else a URL typed but not added.
   const [repositories, setRepositories] = useState<LastSandboxRepo[]>([]);
@@ -200,8 +204,16 @@ export function ProjectSettingsDialog({
   const factoryEnabled =
     isFeatureEnabled(info, "factory") &&
     (factoryStatus?.projectId === projectId ? factoryStatus.enabled : storedFactoryEnabled);
+  const selectedSandboxProvider = sandboxHostChoiceProvider(hostId);
+  const sandboxSelected = selectedSandboxProvider !== undefined;
+  const selectHostValue =
+    sandboxSelected && selectedSandboxProvider === null && sandboxProviders.length > 0
+      ? sandboxHostChoice(
+          sandboxProviders.includes(sandboxProvider) ? sandboxProvider : sandboxProviders[0],
+        )
+      : hostId;
   const selectHost = (nextHostId: string, clearWorkspace = factoryEnabled) => {
-    if (nextHostId !== hostId && clearWorkspace) {
+    if (nextHostId !== selectHostValue && clearWorkspace) {
       setWorkspace("");
       setWorkspaceHostId(null);
     }
@@ -252,16 +264,18 @@ export function ProjectSettingsDialog({
     // clobbering the fields would risk sending `{}` if the guard ever regressed.
     if (loadFailed) return;
     const c: ProjectConfig = projectConfigWithLaunch(stored ?? {}, launch);
-    setHostId(c.host_type === "managed" ? SANDBOX_HOST_CHOICE : (c.host_id ?? NONE));
+    setHostId(projectHostChoice(c));
     setWorkspace(c.workspace ?? "");
     setWorkspaceHostId(c.workspace ? (c.host_id ?? null) : null);
     setUseWorktree(c.use_worktree ?? readAlwaysUseWorktree());
     setBaseBranch(c.base_branch ?? "");
     setAgentId(c.agent_id ?? null);
+    setPermissionHarness(c.harness ?? null);
     setPermissionMode(c.permission_mode ?? NONE);
     setModel(c.model ?? NONE);
     // The server stores config untyped, so ignore a malformed effort.
     setEffort(typeof c.effort === "string" && c.effort ? c.effort : NONE);
+    setSystemPrompt(storedSystemPrompt(c));
     // Likewise ignore a malformed repository.
     const repository = repositorySelection(c.repository);
     setRepositories(repository ? [repository] : []);
@@ -275,8 +289,12 @@ export function ProjectSettingsDialog({
   }, [open, stored, loadFailed, launch]);
 
   const closeForLead = useStableCallback(() => {
-    // The switch saves separately. Keep any edits made before or during the Lead start.
-    const seeded = projectConfigWithLaunch(stored ?? {}, launch);
+    // Keep edits made while Factory was saving or starting the Lead.
+    // The launch override may have been cleared before the next render.
+    const seeded = projectConfigWithLaunch(
+      stored ?? {},
+      readProjectLaunchDefaults(projectId, stored ?? {}),
+    );
     if (
       !open ||
       placementChanged ||
@@ -286,18 +304,25 @@ export function ProjectSettingsDialog({
       baseBranch !== (seeded.base_branch ?? "") ||
       agentId !== (seeded.agent_id ?? null) ||
       model !== (seeded.model ?? NONE) ||
-      effort !== (seeded.effort || NONE)
+      effort !== (seeded.effort || NONE) ||
+      systemPrompt !== storedSystemPrompt(seeded)
     )
       return false;
     onOpenChange(false);
     return true;
   });
 
-  const onSubmit = (e: FormEvent) => {
-    e.preventDefault();
+  const saveSettings = async (enablingFactory = false) => {
     // Guard against submitting a blank draft seeded from a failed load, which
     // the server would read as "clear the stored defaults".
-    if (loadFailed) return;
+    if (
+      readOnly ||
+      loadFailed ||
+      isLoading ||
+      modelBlocked ||
+      (enablingFactory && choices.unsupported)
+    )
+      return;
     // A last-start agent that no longer exists saves as the stored agent, even
     // before the fallback effect below has re-rendered the field.
     const savedAgentId = launchAgentGone ? (stored?.agent_id ?? null) : agentId;
@@ -313,26 +338,34 @@ export function ProjectSettingsDialog({
       else delete config.host_type;
       if (seeded.host_id !== undefined) config.host_id = seeded.host_id;
       else delete config.host_id;
+      if (seeded.sandbox_provider !== undefined) config.sandbox_provider = seeded.sandbox_provider;
+      else delete config.sandbox_provider;
       if (seeded.workspace !== undefined) config.workspace = seeded.workspace;
       else delete config.workspace;
     } else {
-      if (hostId !== NONE) config.host_id = hostId;
-      else delete config.host_id;
-      if (hostId !== SANDBOX_HOST_CHOICE) delete config.host_type;
+      if (sandboxSelected) {
+        config.host_id = SANDBOX_HOST_CHOICE;
+        if (selectedSandboxProvider) config.sandbox_provider = selectedSandboxProvider;
+        else delete config.sandbox_provider;
+      } else {
+        if (hostId !== NONE) config.host_id = hostId;
+        else delete config.host_id;
+        delete config.host_type;
+        delete config.sandbox_provider;
+      }
       // A workspace is host-relative and only meaningful with a concrete host —
       // don't persist a stale path from a since-cleared host, and drop it for the
       // sandbox (a sandbox create provisions its own workspace and ignores this).
-      const ws =
-        hostId !== NONE && hostId !== SANDBOX_HOST_CHOICE ? trimOrUndef(workspace) : undefined;
+      const ws = hostId !== NONE && !sandboxSelected ? trimOrUndef(workspace) : undefined;
       if (ws) config.workspace = ws;
       else delete config.workspace;
     }
     if (savedAgentId) config.agent_id = savedAgentId;
     else delete config.agent_id;
-    // Store the worktree choice only when it overrides the user-global default;
-    // while it matches, leave the key unset so the project keeps inheriting
-    // (and an all-default dialog still clears to {}).
-    if (useWorktree !== readAlwaysUseWorktree()) config.use_worktree = useWorktree;
+    // Enabling Factory preserves untouched explicit preferences; plain Save
+    // stores only overrides of the user-global default.
+    if (enablingFactory && useWorktree === seeded.use_worktree) config.use_worktree = useWorktree;
+    else if (useWorktree !== readAlwaysUseWorktree()) config.use_worktree = useWorktree;
     else delete config.use_worktree;
     // A base branch only forks a worktree, so it's only meaningful when the
     // worktree default is on — drop it otherwise so it can't linger as a stale,
@@ -351,6 +384,9 @@ export function ProjectSettingsDialog({
     else if (!agentUnresolved) delete config.model;
     if (supportsEffortDefault && effortValue !== NONE) config.effort = effortValue;
     else if (!agentUnresolved) delete config.effort;
+    const prompt = trimOrUndef(systemPrompt);
+    if (prompt) config.system_prompt = prompt;
+    else delete config.system_prompt;
     if (repositoryVisible && repositoryEdited) {
       if (freeFormRepositoryVisible && repositories.length > 0 && pendingRepoUrl.trim() !== "") {
         setRepositoryProblem(
@@ -372,6 +408,12 @@ export function ProjectSettingsDialog({
       else delete config.repository;
     }
 
+    if (permissionHarness !== (seeded.harness ?? null)) {
+      // Roles with their own agent inherit the project harness too, so save a new one
+      // only for an explicit mode that needs it; otherwise roles follow their agents.
+      if (permissionHarness && permissionMode !== NONE) config.harness = permissionHarness;
+      else delete config.harness;
+    }
     if (modeEdited) {
       if (permissionMode === NONE) delete config.permission_mode;
       else config.permission_mode = permissionMode;
@@ -379,13 +421,15 @@ export function ProjectSettingsDialog({
 
     const runtimeChanged = factoryRuntimeConfigChanged(stored ?? {}, config);
     const workspaceChangedHosts =
-      factoryEnabled &&
+      (factoryEnabled || enablingFactory) &&
       runtimeChanged &&
       config.workspace !== undefined &&
       workspaceHostId !== config.host_id;
     const runtimeConfig = workspaceChangedHosts ? { ...config, workspace: undefined } : config;
     const issue =
-      factoryEnabled && runtimeChanged ? factoryRuntimeConfigIssue(runtimeConfig) : null;
+      enablingFactory || (factoryEnabled && runtimeChanged)
+        ? factoryRuntimeConfigIssue(runtimeConfig)
+        : null;
     if (workspaceChangedHosts) {
       setWorkspace("");
       setWorkspaceHostId(null);
@@ -393,19 +437,21 @@ export function ProjectSettingsDialog({
     setRuntimeIssue(issue);
     if (issue) return;
 
-    updateConfig.mutate(
-      { id: projectId, name: projectName, config },
-      {
-        onSuccess: (project) => {
-          if (modeEdited)
-            void queryClient.invalidateQueries({ queryKey: factoryKeys.identities(project.id) });
-          // The saved settings replace the last start, even when they match the
-          // settings it was recorded against.
-          if (projectId !== null) clearProjectLaunchDefaults(projectId);
-          onOpenChange(false);
-        },
-      },
-    );
+    const unchanged = enablingFactory && stored && replaceEqualDeep(stored, config) === stored;
+    const project = unchanged
+      ? { id: projectId, config: stored }
+      : await updateConfig.mutateAsync({ id: projectId, name: projectName, config });
+    if (modeEdited)
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.identities(project.id) });
+    // Saved settings replace the last start, even when they match its original settings.
+    if (projectId !== null) clearProjectLaunchDefaults(projectId);
+    if (!enablingFactory) onOpenChange(false);
+    return project.config ?? config;
+  };
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    // The mutation displays save errors in the dialog.
+    void saveSettings().catch(() => undefined);
   };
 
   // Offer only online hosts (an offline host can only fail on create), plus the
@@ -414,14 +460,14 @@ export function ProjectSettingsDialog({
   // dialog doesn't silently drop the saved default.
   const onlineHosts = (hosts.data ?? []).filter((h) => h.status === "online");
   const storedHostMissing =
-    hostId !== NONE &&
-    hostId !== SANDBOX_HOST_CHOICE &&
-    !onlineHosts.some((h) => h.host_id === hostId);
+    hostId !== NONE && !sandboxSelected && !onlineHosts.some((h) => h.host_id === hostId);
+  const storedSandboxMissing =
+    sandboxSelected &&
+    !sandboxProviders.some((provider) => sandboxHostChoice(provider) === selectHostValue);
   // The filesystem browser needs a concrete, online host to list against — so
   // it's only offered when a real host is the default (not sandbox / no-default
   // / an offline stored host). Otherwise the field is a plain path input.
-  const browsableHostId =
-    hostId !== NONE && hostId !== SANDBOX_HOST_CHOICE && !storedHostMissing ? hostId : null;
+  const browsableHostId = hostId !== NONE && !sandboxSelected && !storedHostMissing ? hostId : null;
 
   // Agent picker groups, mirroring the composer's split (native harness CLIs vs
   // SDK / bundle agents). The picker takes both lists and a selection.
@@ -429,77 +475,67 @@ export function ProjectSettingsDialog({
   // surfaces must offer the SAME set, or a project could pin a default the
   // composer refuses to show — and then silently substitutes another for.
   const agentList = useMemo(() => selectableSessionAgents(agents ?? []), [agents]);
-  const harnessEntries = useMemo(() => agentList.filter(isNativeCodingAgent), [agentList]);
-  const agentEntries = useMemo(() => agentList.filter((a) => !isNativeCodingAgent(a)), [agentList]);
   const selectedAgent = agentList.find((a) => a.id === agentId) ?? null;
   const supportsProjectModes =
     factoryEnabled && info !== "loading" && info.factory_project_permission_modes === true;
-  const permissionModes = supportsProjectModes ? identityPermissionModes(stored?.harness) : [];
-  const modeUnavailable =
-    permissionMode !== NONE && !permissionModes.some(({ value }) => value === permissionMode);
-  const modeEdited = supportsProjectModes && permissionMode !== (stored?.permission_mode ?? NONE);
-  const agentLabel = selectedAgent ? selectedAgent.display_name : "No default";
+  // Without a picker the mode changes only by a harness reset, which a round trip keeps.
+  const modeEdited =
+    permissionMode !== (stored?.permission_mode ?? NONE) &&
+    (supportsProjectModes || permissionMode === NONE);
   // Like the composer, fall back to the stored agent when the last start's agent
   // no longer exists, while the field still holds it.
-  const launchAgentGone =
+  const launchAgentMissing =
     launch?.agentId != null &&
-    agentId === launch.agentId &&
     agents !== undefined &&
     !agentsArePlaceholder &&
-    selectedAgent === null;
+    !agentList.some((agent) => agent.id === launch.agentId);
+  const launchAgentGone = launchAgentMissing && agentId === launch.agentId;
   useEffect(() => {
     if (!launchAgentGone) return;
     setAgentId(stored?.agent_id ?? null);
     setModel(stored?.model ?? NONE);
     setEffort(typeof stored?.effort === "string" && stored.effort ? stored.effort : NONE);
   }, [launchAgentGone, stored]);
-  // Live host-resolved model options. The project's default host when set,
-  // else the first online host (the composer's auto-pick) — without the
-  // fallback a Codex project (no static catalog) could never populate the
-  // picker unless a host default was also stored.
-  const modelCatalogHostId = browsableHostId ?? onlineHosts[0]?.host_id ?? null;
-  const choices = useAgentModelChoices(selectedAgent, modelCatalogHostId);
-  const { modelOptions } = choices;
-  const pinned = (value: string) => (value === NONE ? null : value);
-  // Keep a stored model the current options don't list as a labeled fallback
-  // item, so opening + saving the dialog doesn't silently drop the default.
-  const storedModelMissing = model !== NONE && !modelOptions.some((m) => m.id === model);
-  // With no catalog resolved and nothing stored, the select could only offer
-  // "No default" — an action it can't perform. Degrade honestly (documented
-  // catalog gap for host-resolved harnesses): disable it and say why, rather
-  // than hide the field the harness legitimately supports.
-  const modelPickerEmpty = modelOptions.length === 0 && model === NONE;
-  // Offer the control only for a model-taking harness; when it can only render
-  // "No default" it stays visible but disabled with an explanatory hint.
+  const offered = info !== "loading" ? info.sandbox_providers : undefined;
+  const chosenProvider = sandboxSelected ? selectedSandboxProvider : stored?.sandbox_provider;
+  const effectiveProvider =
+    chosenProvider != null && (!offered?.length || offered.includes(chosenProvider))
+      ? chosenProvider
+      : sandboxProvider;
+  const catalogHost =
+    hostId === NONE
+      ? onlineHosts.find((host) => !host.sandbox_provider)
+      : onlineHosts.find((host) => host.host_id === browsableHostId);
+  const modelProvider = sandboxHostChoiceProvider(selectHostValue);
+  const choices = useProjectAgentModelChoices(
+    open ? selectedAgent : null,
+    catalogHost?.host_id ?? null,
+    modelProvider,
+  );
+  const seededConfig = projectConfigWithLaunch(stored ?? {}, launch);
+  const modelDefaults = launchAgentMissing ? stored : seededConfig;
+  const sameModelScope =
+    hostId === projectHostChoice(seededConfig) && agentId === (modelDefaults?.agent_id ?? null);
+  const preserveMissingModel = sameModelScope && model === modelDefaults?.model;
+  const modelBlocked =
+    (!sameModelScope && choices.unsupported) ||
+    (choices.harnessTakesModel &&
+      !preserveMissingModel &&
+      model !== NONE &&
+      (choices.pending || choices.resolveModelId(model) === undefined));
   const supportsModelDefault = choices.harnessTakesModel;
-  // A stored level a known ladder lacks would never apply, so show and save no default.
-  const shown = choices.shownEffort(pinned(effort), pinned(model));
-  const effortOptions = shown.options;
-  const supportsEffortDefault = effortOptions !== null;
+  const shown = choices.shownEffort(effort === NONE ? null : effort, model === NONE ? null : model);
+  const supportsEffortDefault = shown.options !== null;
   const effortValue = shown.value ?? NONE;
-  const effortDropped = shown.dropped;
-  const storedEffortMissing = shown.missing;
-  const effortPickerEmpty = (effortOptions ?? []).length === 0 && effortValue === NONE;
-  const selectModel = (next: string) => {
-    setModel(next);
-    // Keep only the shown level, and only if the new model's ladder can run it.
-    if (choices.effortClearsOnModel(pinned(effortValue), pinned(next))) setEffort(NONE);
-  };
   // The host the agent picker's readiness badges check against (its config
   // hints show whether a harness is set up there). Null when no concrete host.
-  const warningHost = onlineHosts.find((h) => h.host_id === browsableHostId) ?? null;
-  const offered = info !== "loading" ? info.sandbox_providers : undefined;
-  const savedProvider = stored?.sandbox_provider;
-  const effectiveProvider =
-    savedProvider != null && (!offered?.length || offered.includes(savedProvider))
-      ? savedProvider
-      : sandboxProvider;
+  const warningHost = browsableHostId ? catalogHost : null;
   const repositoryCatalog =
     info !== "loading" && effectiveProvider
       ? (info.sandbox_provider_capabilities?.[effectiveProvider]?.repo_catalog ?? [])
       : [];
-  const catalogMode = hostId === SANDBOX_HOST_CHOICE && repositoryCatalog.length > 0;
-  const repositoryVisible = factoryEnabled && hostId === SANDBOX_HOST_CHOICE;
+  const catalogMode = sandboxSelected && repositoryCatalog.length > 0;
+  const repositoryVisible = factoryEnabled && sandboxSelected;
   const freeFormRepositoryVisible = repositoryVisible && !catalogMode;
   const repositoryDraft = repositories[0] ?? {
     url: freeFormRepositoryVisible ? pendingRepoUrl : "",
@@ -533,6 +569,7 @@ export function ProjectSettingsDialog({
         // Keep a nested dropdown's dismiss (pick an option, or click the modal
         // body while it's open) from closing the whole Dialog. See
         // `guardDialogDismiss`; real backdrop clicks and Escape still close.
+        onEscapeKeyDown={guardModelPickerEscape}
         onPointerDownOutside={guardDialogDismiss}
         onInteractOutside={guardDialogDismiss}
       >
@@ -551,7 +588,7 @@ export function ProjectSettingsDialog({
         <form onSubmit={onSubmit} className="flex flex-col gap-4">
           <Field label="Host" hint="Where new sessions run by default">
             <Select
-              value={factoryEnabled && hostId === NONE ? "" : hostId}
+              value={factoryEnabled && selectHostValue === NONE ? "" : selectHostValue}
               onValueChange={(nextHostId) => {
                 if (nextHostId === CONNECT_HOST) {
                   setConnectOpen(true);
@@ -560,7 +597,7 @@ export function ProjectSettingsDialog({
                 selectHost(nextHostId);
               }}
               onOpenChange={onDropdownOpenChange}
-              disabled={isLoading}
+              disabled={inputsDisabled}
             >
               <SelectTrigger
                 className="w-full"
@@ -576,9 +613,14 @@ export function ProjectSettingsDialog({
                 {!factoryEnabled && (
                   <SelectItem value={NONE}>None, choose for each session</SelectItem>
                 )}
-                {managedSandboxesEnabled && (
-                  <SelectItem value={SANDBOX_HOST_CHOICE}>
-                    {sandboxOptionLabel(sandboxProvider)}
+                {sandboxProviders.map((provider) => (
+                  <SelectItem key={sandboxHostChoice(provider)} value={sandboxHostChoice(provider)}>
+                    {sandboxOptionLabel(provider)}
+                  </SelectItem>
+                ))}
+                {storedSandboxMissing && (
+                  <SelectItem value={selectHostValue}>
+                    {`${sandboxOptionLabel(selectedSandboxProvider ?? null)} (unavailable)`}
                   </SelectItem>
                 )}
                 {onlineHosts.map((h) => (
@@ -608,7 +650,7 @@ export function ProjectSettingsDialog({
             )}
           </Field>
 
-          {(!factoryEnabled || hostId !== SANDBOX_HOST_CHOICE) && (
+          {(!factoryEnabled || !sandboxSelected) && (
             <Field
               label="Working directory"
               hint={
@@ -641,7 +683,7 @@ export function ProjectSettingsDialog({
                     type="button"
                     onClick={() => setWorkspaceOpen(true)}
                     aria-expanded={workspaceOpen}
-                    disabled={isLoading}
+                    disabled={inputsDisabled}
                     className="flex h-8 w-full items-center justify-between gap-2 rounded-md border border-input bg-transparent px-3 text-ui outline-none disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <span className={workspace ? "truncate" : "truncate text-muted-foreground"}>
@@ -681,7 +723,7 @@ export function ProjectSettingsDialog({
                     setPlacementChanged(true);
                     setRuntimeIssue(null);
                   }}
-                  disabled={isLoading}
+                  disabled={inputsDisabled}
                 />
               )}
               {runtimeIssue?.field === "workspace" && (
@@ -694,11 +736,11 @@ export function ProjectSettingsDialog({
 
           {repositoryVisible && (
             <Field label="Repository" hint="Cloned into new sandbox sessions">
-              <fieldset disabled={isLoading} className="contents">
+              <fieldset disabled={inputsDisabled} className="contents">
                 {catalogMode ? (
                   <Select
                     value={catalogRepository?.url ?? (repositoryDraft.url || NONE)}
-                    disabled={isLoading}
+                    disabled={inputsDisabled}
                     onValueChange={(value) => {
                       setRepositories(
                         value === NONE
@@ -784,7 +826,7 @@ export function ProjectSettingsDialog({
                     variant="link"
                     size="xs"
                     className="h-auto p-0"
-                    disabled={isLoading}
+                    disabled={inputsDisabled}
                     onClick={() => {
                       setRepositories([{ url: repositoryDraft.url, branch: "" }]);
                       setRepositoryChanged(true);
@@ -807,7 +849,7 @@ export function ProjectSettingsDialog({
                 data-testid="project-settings-worktree"
                 checked={useWorktree}
                 onCheckedChange={setUseWorktree}
-                disabled={isLoading}
+                disabled={inputsDisabled}
               />
             </div>
           </Field>
@@ -825,195 +867,81 @@ export function ProjectSettingsDialog({
                 placeholder="e.g. main"
                 value={baseBranch}
                 onChange={(e) => setBaseBranch(e.target.value)}
-                disabled={isLoading}
+                disabled={inputsDisabled}
               />
             </Field>
           )}
 
-          <Field label="Agent" hint="Default agent / harness for new sessions">
-            <div className="flex flex-col items-end gap-1" data-testid="project-settings-agent">
-              <AgentHarnessPicker
-                agentEntries={agentEntries}
-                harnessEntries={harnessEntries}
-                effectiveAgentId={agentId}
-                agentLabel={agentLabel}
-                hasAgents={agentList.length > 0}
-                host={warningHost}
-                onSelectAgent={(a) => {
-                  // A model default belongs to the picked harness's vocab —
-                  // don't carry an alias onto a different agent.
-                  if (a.id !== agentId) {
-                    setModel(NONE);
-                    setEffort(NONE);
-                  }
-                  setAgentId(a.id);
-                }}
-                pendingAgent={null}
-                pendingAgentId="__unused_pending_agent__"
-                onSelectPending={() => {}}
-                // No interactive create flow here, so hide the "Create custom
-                // agent" action and leave the handler inert.
-                onCreateCustomAgent={() => {}}
-                allowCreateCustomAgent={false}
-                sandboxSelected={hostId === SANDBOX_HOST_CHOICE}
-                // Modal so the menu establishes its own scroll context and can
-                // scroll inside the Dialog's scroll-lock (a non-modal dropdown
-                // portals outside that lock and can't scroll). The dismiss
-                // guard on DialogContent keeps this modal dropdown's own close
-                // from bubbling up and closing the settings dialog.
-                dropdownModal
-                onOpenChange={onDropdownOpenChange}
-                // Bound the menu height so it scrolls inside the modal instead
-                // of running off the bottom; fixed width matches the composer.
-                contentClassName="max-h-80 w-80"
-                contentAlign="end"
-                // Fill the field column and match the sibling <Select> triggers
-                // (full width, bordered, h-8) so the control right-aligns with
-                // the host / effort dropdowns instead of floating mid-row.
-                triggerClassName="h-8 w-full justify-between rounded-md border border-input bg-transparent px-3 text-foreground hover:bg-transparent hover:text-foreground"
-                triggerLabelClassName="max-w-none flex-1 text-ui"
-                triggerIcon={
-                  selectedAgent ? (
-                    <span
-                      className="flex size-4 shrink-0 items-center justify-center"
-                      data-testid="project-settings-agent-icon"
-                    >
-                      <ComposerAgentIcon agent={selectedAgent} />
-                    </span>
-                  ) : undefined
-                }
+          <ProjectAgentFields
+            agentId={agentId}
+            setAgentId={setAgentId}
+            model={model}
+            setModel={setModel}
+            effort={effort}
+            setEffort={setEffort}
+            permissionMode={permissionMode}
+            setPermissionMode={setPermissionMode}
+            agents={agents ?? []}
+            choices={choices}
+            modelTargetLabel={
+              modelProvider !== undefined
+                ? sandboxOptionLabel(modelProvider)
+                : (catalogHost?.name ?? "the host")
+            }
+            preserveMissingModel={preserveMissingModel}
+            permissionHarness={permissionHarness}
+            onHarnessChange={(next) => setPermissionHarness(permissionHarness ? next : null)}
+            supportsProjectModes={supportsProjectModes}
+            roleModes={roleModes}
+            host={warningHost}
+            sandboxSelected={sandboxSelected}
+            disabled={inputsDisabled}
+            onDropdownOpenChange={onDropdownOpenChange}
+          />
+
+          {systemPromptOffered && (
+            <Field
+              label="System prompt"
+              hint="Added to every session in this project, after your default system prompt"
+              htmlFor="project-settings-system-prompt"
+              stacked
+            >
+              <Textarea
+                id="project-settings-system-prompt"
+                data-testid="project-settings-system-prompt"
+                rows={4}
+                className="min-h-24 max-h-64"
+                value={systemPrompt}
+                onChange={(event) => setSystemPrompt(event.target.value)}
+                disabled={inputsDisabled}
               />
-              {agentId && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-auto p-0 text-muted-foreground text-sm hover:bg-transparent"
-                  onClick={() => {
-                    setAgentId(null);
-                    setModel(NONE);
-                    setEffort(NONE);
-                  }}
-                >
-                  Clear
-                </Button>
-              )}
-            </div>
-          </Field>
-
-          {permissionModes.length > 0 && (
-            <Field
-              label="Default permission mode"
-              htmlFor="project-settings-permission-mode"
-              hint="Applies to roles without their own agent, harness or permission mode."
-            >
-              <Select
-                value={modeUnavailable ? "" : permissionMode}
-                onValueChange={setPermissionMode}
-                onOpenChange={onDropdownOpenChange}
-                disabled={isLoading}
-              >
-                <SelectTrigger
-                  className="w-full"
-                  id="project-settings-permission-mode"
-                  data-testid="project-settings-permission-mode"
-                >
-                  <SelectValue placeholder="Unavailable" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={NONE}>Agent / harness default</SelectItem>
-                  {permissionModes.map(({ value, label }) => (
-                    <SelectItem key={value} value={value}>
-                      {label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
-          )}
-
-          {supportsProjectModes && permissionModes.length === 0 && permissionMode !== NONE && (
-            <Button type="button" variant="outline" onClick={() => setPermissionMode(NONE)}>
-              Clear saved permission mode
-            </Button>
-          )}
-
-          {supportsModelDefault && (
-            <Field
-              label="Model"
-              hint={
-                modelPickerEmpty
-                  ? "No model catalog available — pick a Host default (or connect a host) to choose from its models"
-                  : "Default model for new sessions with this agent"
-              }
-            >
-              <Select
-                value={model}
-                onValueChange={selectModel}
-                onOpenChange={onDropdownOpenChange}
-                disabled={isLoading || modelPickerEmpty}
-              >
-                <SelectTrigger className="w-full" data-testid="project-settings-model">
-                  <SelectValue placeholder="No default" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={NONE}>No default</SelectItem>
-                  {modelOptions.map((m) => (
-                    <SelectItem key={m.id} value={m.id}>
-                      {m.label}
-                    </SelectItem>
-                  ))}
-                  {storedModelMissing && <SelectItem value={model}>{model}</SelectItem>}
-                </SelectContent>
-              </Select>
-            </Field>
-          )}
-
-          {supportsEffortDefault && (
-            <Field
-              label="Effort"
-              hint={
-                effortDropped
-                  ? `The saved effort (${normalizeEffortLabel(effort)}) isn't available for this model; saving clears it.`
-                  : effortPickerEmpty
-                    ? "Pick a model or connect a host to see effort levels."
-                    : "Default reasoning effort for new sessions with this agent"
-              }
-            >
-              <Select
-                value={effortValue}
-                onValueChange={setEffort}
-                onOpenChange={onDropdownOpenChange}
-                disabled={isLoading || effortPickerEmpty}
-              >
-                <SelectTrigger className="w-full" data-testid="project-settings-effort">
-                  <SelectValue placeholder="No default" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={NONE}>No default</SelectItem>
-                  {(effortOptions ?? []).map((e) => (
-                    <SelectItem key={e.value} value={e.value}>
-                      {e.label}
-                    </SelectItem>
-                  ))}
-                  {storedEffortMissing && (
-                    <SelectItem value={effortValue}>{normalizeEffortLabel(effortValue)}</SelectItem>
-                  )}
-                </SelectContent>
-              </Select>
             </Field>
           )}
 
           {projectId !== null && (
             <FactoryOptInField
+              projectName={projectName}
               projectId={projectId}
               onOpenLead={closeForLead}
               onEnabledChange={reportFactoryEnabled}
               onPendingChange={setFactoryPending}
-              disabled={updateConfig.isPending}
+              prepareEnable={() => saveSettings(true)}
+              disabled={
+                readOnly ||
+                updateConfig.isPending ||
+                (!factoryEnabled &&
+                  (isLoading || loadFailed || modelBlocked || choices.unsupported))
+              }
             />
           )}
 
+          {readOnly && (
+            <p className="text-muted-foreground text-ui">
+              {grantCovers(projectRecord?.permission_level ?? 0, LEVEL_MANAGE)
+                ? "These settings can't be changed right now. On a team project, try again in a moment; otherwise only the project owner can change them."
+                : "Only the project owner can change these settings."}
+            </p>
+          )}
           {loadFailed && (
             <p
               className="text-destructive text-ui"
@@ -1043,7 +971,7 @@ export function ProjectSettingsDialog({
               type="submit"
               data-testid="project-settings-save"
               loading={updateConfig.isPending}
-              disabled={isLoading || loadFailed || factoryPending}
+              disabled={inputsDisabled || loadFailed || modelBlocked}
             >
               Save
             </Button>

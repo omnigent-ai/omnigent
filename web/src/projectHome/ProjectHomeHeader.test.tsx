@@ -7,13 +7,14 @@ import {
   renderHook,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { Link, MemoryRouter, useLocation, useSearchParams } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { Toaster, toast } from "sonner";
+import { toast } from "sonner";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys } from "@/lib/factoryApi";
@@ -75,6 +76,7 @@ vi.mock("./useFactoryProject", async (importOriginal) => {
         ? actual.useFactoryProject(projectName)
         : {
             owner: mocks.owner,
+            creatorControls: mocks.owner,
             projectId: mocks.factoryProjectId,
             canEdit: false,
             permissionLevel: null,
@@ -142,6 +144,7 @@ function serveProject({
   betaAvailable = false,
   boardTickets = false,
   factoryProject = true,
+  creatorControls,
   sessions = [],
 }: {
   renameError?: boolean;
@@ -150,6 +153,7 @@ function serveProject({
   betaAvailable?: boolean;
   boardTickets?: boolean;
   factoryProject?: boolean;
+  creatorControls?: boolean;
   sessions?: Conversation[];
 } = {}) {
   const state = {
@@ -157,16 +161,13 @@ function serveProject({
     otherName: "Reports",
     otherRenameGate: null as Promise<void> | null,
     leadSession,
-    refileError: false,
     renameError,
     renameGate: null as Promise<void> | null,
     renameResponseGate: null as Promise<void> | null,
     projectsGate: null as Promise<void> | null,
     projectsRequested: false,
     projectsError: false,
-    refileGate: null as Promise<void> | null,
-    refiling: false,
-    failedMemberRequested: false,
+    renameResponsePending: false,
     writes: [] as string[],
     createdSessions: [] as { project_id?: string; labels?: Record<string, string> }[],
   };
@@ -202,6 +203,7 @@ function serveProject({
           return Response.json({ error: { message: "Name is already in use" } }, { status: 409 });
         const savedName = (JSON.parse(String(init.body)) as { name: string }).name;
         state.name = savedName;
+        state.renameResponsePending = true;
         await state.renameResponseGate;
         return Response.json({ id: "project-1", name: savedName });
       }
@@ -218,7 +220,7 @@ function serveProject({
       }
       if (url.pathname === "/v1/sessions")
         return Response.json({
-          data: sessions.length > 0 ? sessions : state.refileGate ? [{ id: "member" }] : [],
+          data: sessions,
           has_more: false,
         });
       if (url.pathname === "/v1/hosts")
@@ -265,22 +267,22 @@ function serveProject({
         });
       if (url.pathname === "/v1/projects/project-1/read-state")
         return Response.json({ data: [], next_cursor: null });
-      if (url.pathname === "/v1/sessions/member" && init?.method === "PATCH") {
-        state.refiling = true;
-        await state.refileGate;
-        return state.refileError
-          ? Response.json({}, { status: 500 })
-          : Response.json({ id: "member" });
-      }
-      if (url.pathname === "/v1/sessions/failed-member" && init?.method === "PATCH") {
-        state.failedMemberRequested = true;
-        return Response.json({}, { status: 500 });
-      }
+      if (url.pathname === "/v1/projects/project-1/factory/connections")
+        return Response.json({
+          object: "project.connections",
+          configured_count: 0,
+          configured_count_more: false,
+          source_scan_complete: true,
+          sources: [],
+          slack_count: 0,
+          slack_count_more: false,
+        });
       if (url.pathname === "/v1/projects/project-1/factory")
         return factoryProject
           ? Response.json({
               permission_level: level,
               beta_available: betaAvailable,
+              creator_controls: creatorControls,
               enabled: true,
               mandate: "",
               stages: {
@@ -330,6 +332,13 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
+
+// Each project view's search; the Board is the project's plain URL.
+const PROJECT_VIEW_SEARCHES = [
+  ["Board", ""],
+  ["Home", "tab=home"],
+  ["Config", "tab=rules"],
+] as const;
 
 describe("ProjectHomeTitle", () => {
   function TitleSubject({
@@ -398,13 +407,25 @@ describe("ProjectHomeTitle", () => {
   } = {}) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     if (!queryProjects) client.setQueryData(["projects"], mocks.projects);
-    client.setQueryData(["project-config", "project-1"], { icon: "💸" });
-    client.setQueryData(["project-config", null], { icon: "💸" });
+    client.setQueryData(["project-config", "project-1"], {
+      id: "project-1",
+      name: "Payments",
+      config: { icon: "💸" },
+    });
+    client.setQueryData(["project-config", null], {
+      id: "project-1",
+      name: "Payments",
+      config: { icon: "💸" },
+    });
     if (showConsumers) {
       client.setQueryData(["project-config", "project-1"], {
-        host_id: "host-1",
-        workspace: "/workspace",
-        agent_id: "agent-1",
+        id: "project-1",
+        name: "Payments",
+        config: {
+          host_id: "host-1",
+          workspace: "/workspace",
+          agent_id: "agent-1",
+        },
       });
     }
     if (sharedLevel !== undefined) {
@@ -656,66 +677,60 @@ describe("ProjectHomeTitle", () => {
       ]);
     });
 
-    it.each([false, true])(
-      "keeps newer sidebar names authoritative after older refiling settles (failed: %s)",
-      async (refileError) => {
-        const state = serveProject();
-        let finishRefile!: () => void;
-        state.refileGate = new Promise<void>((resolve) => {
-          finishRefile = resolve;
-        });
-        const client = renderTitle({ destination: "/projects/Support" });
-        fireEvent.click(screen.getByRole("button", { name: "Payments" }));
-        const input = screen.getByRole("textbox", { name: "Project name" });
-        fireEvent.change(input, { target: { value: "Billing" } });
-        fireEvent.keyDown(input, { key: "Enter" });
-        await waitFor(() => expect(state.refiling).toBe(true));
-        expect(state.name).toBe("Billing");
-        state.refileGate = null;
-        let finishProjects!: () => void;
-        state.projectsGate = new Promise<void>((resolve) => {
-          finishProjects = resolve;
-        });
-        const { result } = renderHook(
-          () => ({ rename: useRenameProject(), projects: useProjects() }),
-          {
-            wrapper: ({ children }) => (
-              <QueryClientProvider client={client}>{children}</QueryClientProvider>
-            ),
-          },
-        );
-        await act(async () => {
-          await result.current.rename.mutateAsync({
-            id: "project-1",
-            oldName: "Payments",
-            newName: "Support",
-          });
-        });
-        fireEvent.click(screen.getByRole("link", { name: "Navigate elsewhere" }));
-        expect(await screen.findByRole("heading", { name: "Support" })).toBeInTheDocument();
-        state.refileError = refileError;
-        await act(async () => finishRefile());
-        await waitFor(() =>
-          expect(client.getMutationCache().getAll()[0]?.state.status).toBe(
-            refileError ? "error" : "success",
+    it("keeps newer sidebar names authoritative after an older rename response settles", async () => {
+      const state = serveProject();
+      let finishRenameResponse!: () => void;
+      state.renameResponseGate = new Promise<void>((resolve) => {
+        finishRenameResponse = resolve;
+      });
+      const client = renderTitle({ destination: "/projects/Support" });
+      fireEvent.click(screen.getByRole("button", { name: "Payments" }));
+      const input = screen.getByRole("textbox", { name: "Project name" });
+      fireEvent.change(input, { target: { value: "Billing" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() => expect(state.renameResponsePending).toBe(true));
+      expect(state.name).toBe("Billing");
+      state.renameResponseGate = null;
+      let finishProjects!: () => void;
+      state.projectsGate = new Promise<void>((resolve) => {
+        finishProjects = resolve;
+      });
+      const { result } = renderHook(
+        () => ({ rename: useRenameProject(), projects: useProjects() }),
+        {
+          wrapper: ({ children }) => (
+            <QueryClientProvider client={client}>{children}</QueryClientProvider>
           ),
-        );
-        const expectedProjects = [{ id: "project-1", name: "Support" }];
-        expect(client.getQueryData(["projects"])).toEqual(expectedProjects);
-        await waitFor(() => expect(result.current.projects.data).toEqual(expectedProjects));
-        expect(state.name).toBe("Support");
-        expect(screen.getByTestId("location").textContent).toBe("/projects/Support");
-        expect(screen.getByRole("heading", { name: "Support" })).toBeInTheDocument();
-        expect(client.getQueryState(["projects"])?.fetchStatus).toBe("fetching");
-        state.projectsError = true;
-        await act(async () => finishProjects());
-        await waitFor(() => expect(client.getQueryState(["projects"])?.status).toBe("error"));
-        expect(client.getQueryData(["projects"])).toEqual(expectedProjects);
-        expect(result.current.projects.data).toEqual(expectedProjects);
-        await waitFor(() => expect(screen.getByRole("button", { name: "Support" })).toBeEnabled());
-        expect(mocks.menuArgs.slice(0, 2)).toEqual(["Support", "project-1"]);
-      },
-    );
+        },
+      );
+      await act(async () => {
+        await result.current.rename.mutateAsync({
+          id: "project-1",
+          oldName: "Payments",
+          newName: "Support",
+        });
+      });
+      fireEvent.click(screen.getByRole("link", { name: "Navigate elsewhere" }));
+      expect(await screen.findByRole("heading", { name: "Support" })).toBeInTheDocument();
+      await act(async () => finishRenameResponse());
+      await waitFor(() =>
+        expect(client.getMutationCache().getAll()[0]?.state.status).toBe("success"),
+      );
+      const expectedProjects = [{ id: "project-1", name: "Support" }];
+      expect(client.getQueryData(["projects"])).toEqual(expectedProjects);
+      await waitFor(() => expect(result.current.projects.data).toEqual(expectedProjects));
+      expect(state.name).toBe("Support");
+      expect(screen.getByTestId("location").textContent).toBe("/projects/Support");
+      expect(screen.getByRole("heading", { name: "Support" })).toBeInTheDocument();
+      expect(client.getQueryState(["projects"])?.fetchStatus).toBe("fetching");
+      state.projectsError = true;
+      await act(async () => finishProjects());
+      await waitFor(() => expect(client.getQueryState(["projects"])?.status).toBe("error"));
+      expect(client.getQueryData(["projects"])).toEqual(expectedProjects);
+      expect(result.current.projects.data).toEqual(expectedProjects);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Support" })).toBeEnabled());
+      expect(mocks.menuArgs.slice(0, 2)).toEqual(["Support", "project-1"]);
+    });
 
     it("keeps the newer name when an older committed PATCH response arrives late", async () => {
       const state = serveProject();
@@ -768,9 +783,9 @@ describe("ProjectHomeTitle", () => {
         localStorage.clear();
         const state = serveProject({ boardTickets: true });
         mocks.realFactoryProject = true;
-        let finishRefile!: () => void;
-        state.refileGate = new Promise<void>((resolve) => {
-          finishRefile = resolve;
+        let finishRenameResponse!: () => void;
+        state.renameResponseGate = new Promise<void>((resolve) => {
+          finishRenameResponse = resolve;
         });
         const client = renderTitle({
           factoryAvailable: true,
@@ -784,7 +799,7 @@ describe("ProjectHomeTitle", () => {
         const input = screen.getByRole("textbox", { name: "Project name" });
         fireEvent.change(input, { target: { value: "Billing" } });
         fireEvent.keyDown(input, { key: "Enter" });
-        await waitFor(() => expect(state.refiling).toBe(true));
+        await waitFor(() => expect(state.renameResponsePending).toBe(true));
         state.projectsError = true;
         state.renameError = true;
         const { result } = renderHook(() => useRenameProject(), {
@@ -818,7 +833,7 @@ describe("ProjectHomeTitle", () => {
           );
           void client.invalidateQueries({ queryKey: ["projects"], refetchType: "none" });
         });
-        await act(async () => finishRefile());
+        await act(async () => finishRenameResponse());
         await waitFor(() =>
           expect(client.getMutationCache().getAll()[0]?.state.status).toBe("success"),
         );
@@ -837,7 +852,7 @@ describe("ProjectHomeTitle", () => {
           );
           expect(screen.getByRole("button", { name: /^(Payments|Billing)$/ })).toBeDisabled();
         }
-        expect(screen.getByText("Existing Factory ticket")).toBeInTheDocument();
+        expect(await screen.findByText("Existing Factory ticket")).toBeInTheDocument();
         state.projectsError = false;
         await act(async () => {
           await client.invalidateQueries({ queryKey: ["projects"] });
@@ -869,72 +884,37 @@ describe("ProjectHomeTitle", () => {
       },
     );
 
-    it("waits for every member move and the settled list before deciding partial navigation", async () => {
-      const sessions: Conversation[] = [
-        {
-          id: "member",
-          title: "Delayed member",
-          permission_level: null,
-          status: "idle",
-          created_at: 1,
-          updated_at: 1,
-          project_id: "project-1",
-          labels: {},
-        },
-        {
-          id: "failed-member",
-          title: "Already filed session",
-          permission_level: null,
-          status: "idle",
-          created_at: 1,
-          updated_at: 1,
-          project_id: "project-1",
-          labels: {},
-        },
-      ];
-      const state = serveProject({ sessions });
-      let finishRefile!: () => void;
-      state.refileGate = new Promise<void>((resolve) => {
-        finishRefile = resolve;
+    it("renames a first-class project without patching its members", async () => {
+      const state = serveProject({
+        sessions: [
+          {
+            id: "member",
+            title: "Existing session",
+            labels: {},
+            permission_level: null,
+            status: "idle",
+            created_at: 1,
+            updated_at: 1,
+            project_id: "project-1",
+          },
+        ],
       });
-      const client = renderTitle({
-        showBoard: false,
-        initialEntry: "/projects/Payments?filter=unread",
-      });
+      renderTitle({ initialEntry: "/projects/Payments?filter=unread" });
       fireEvent.click(screen.getByRole("button", { name: "Payments" }));
       const input = screen.getByRole("textbox", { name: "Project name" });
       fireEvent.change(input, { target: { value: "Billing" } });
       fireEvent.keyDown(input, { key: "Enter" });
-      await waitFor(() => expect(state.failedMemberRequested && state.refiling).toBe(true));
-      await act(async () => {
-        await client.invalidateQueries({ queryKey: ["projects"] });
-      });
-      expect(client.getMutationCache().getAll()[0]?.state.status).toBe("pending");
-      expect(screen.getByTestId("location").textContent).toBe("/projects/Payments?filter=unread");
-      let finishProjects!: () => void;
-      state.projectsGate = new Promise<void>((resolve) => {
-        finishProjects = resolve;
-      });
-      sessions[0]!.project_id = "project-1";
-      sessions[0]!.labels = {};
-      await act(async () => finishRefile());
-      await waitFor(() =>
-        expect(client.getMutationCache().getAll()[0]?.state.status).toBe("error"),
-      );
-      expect(client.getQueryState(["projects"])?.fetchStatus).toBe("fetching");
-      expect(screen.getByTestId("location").textContent).toBe("/projects/Payments?filter=unread");
-      await act(async () => finishProjects());
       await waitFor(() =>
         expect(screen.getByTestId("location").textContent).toBe("/projects/Billing?filter=unread"),
       );
-      expect(client.getQueryData(["projects"])).toEqual([{ id: "project-1", name: "Billing" }]);
+      expect(state.writes).toEqual(["PATCH /v1/projects/project-1"]);
     });
 
     it.each([
       { factoryAvailable: true, refreshError: false },
       { factoryAvailable: true, refreshError: true },
     ])(
-      "keeps board and composer filing intact during refiling (Factory: $factoryAvailable, refresh failed: $refreshError)",
+      "keeps board and composer filing intact during a pending rename response (Factory: $factoryAvailable, refresh failed: $refreshError)",
       async ({ factoryAvailable, refreshError }) => {
         resetLandingDraft();
         localStorage.clear();
@@ -952,9 +932,9 @@ describe("ProjectHomeTitle", () => {
         const state = serveProject({ sessions, boardTickets: true });
         mocks.realFactoryProject = true;
         mocks.factoryFeature = factoryAvailable;
-        let finishRefile!: () => void;
-        state.refileGate = new Promise<void>((resolve) => {
-          finishRefile = resolve;
+        let finishRenameResponse!: () => void;
+        state.renameResponseGate = new Promise<void>((resolve) => {
+          finishRenameResponse = resolve;
         });
         const locationChanges = vi.fn();
         const client = renderTitle({
@@ -970,7 +950,7 @@ describe("ProjectHomeTitle", () => {
         const input = screen.getByRole("textbox", { name: "Project name" });
         fireEvent.change(input, { target: { value: "Billing" } });
         fireEvent.keyDown(input, { key: "Enter" });
-        await waitFor(() => expect(state.refiling).toBe(true));
+        await waitFor(() => expect(state.renameResponsePending).toBe(true));
         expect(client.getQueryData(["projects"])).toEqual([{ id: "project-1", name: "Payments" }]);
         expect(screen.getByTestId("location").textContent).toBe("/projects/Payments?filter=unread");
         expect(screen.getByText("Existing Factory ticket")).toBeInTheDocument();
@@ -1012,7 +992,7 @@ describe("ProjectHomeTitle", () => {
         state.projectsGate = new Promise<void>((resolve) => {
           finishProjects = resolve;
         });
-        await act(async () => finishRefile());
+        await act(async () => finishRenameResponse());
         await waitFor(() =>
           expect(client.getMutationCache().getAll()[0]?.state.status).toBe("success"),
         );
@@ -1050,26 +1030,17 @@ describe("ProjectHomeTitle", () => {
     );
 
     const renameCases = [
-      { name: "enter", via: "enter", refileError: false, holdRefresh: false, projectsError: false },
-      { name: "blur", via: "blur", refileError: false, holdRefresh: false, projectsError: false },
-      {
-        name: "enter with failed session refiling",
-        via: "enter",
-        refileError: true,
-        holdRefresh: false,
-        projectsError: false,
-      },
+      { name: "enter", via: "enter", holdRefresh: false, projectsError: false },
+      { name: "blur", via: "blur", holdRefresh: false, projectsError: false },
       {
         name: "enter while the project refresh is pending",
         via: "enter",
-        refileError: false,
         holdRefresh: true,
         projectsError: false,
       },
       {
         name: "enter while a sidebar rename supersedes the refresh",
         via: "enter",
-        refileError: false,
         holdRefresh: true,
         projectsError: false,
         sidebarRename: true,
@@ -1077,7 +1048,6 @@ describe("ProjectHomeTitle", () => {
       {
         name: "enter while a sidebar rename restores the original name",
         via: "enter",
-        refileError: false,
         holdRefresh: true,
         projectsError: false,
         sidebarRename: true,
@@ -1086,7 +1056,6 @@ describe("ProjectHomeTitle", () => {
       {
         name: "enter when the refreshed list omits the renamed id",
         via: "enter",
-        refileError: false,
         holdRefresh: true,
         projectsError: false,
         missingProject: true,
@@ -1094,14 +1063,12 @@ describe("ProjectHomeTitle", () => {
       {
         name: "enter with failed Factory project refresh",
         via: "enter",
-        refileError: false,
         holdRefresh: true,
         projectsError: true,
       },
       {
         name: "enter with failed project refresh for a Factory URL with an existing projectId",
         via: "enter",
-        refileError: false,
         holdRefresh: true,
         projectsError: true,
         factoryAvailable: true,
@@ -1111,7 +1078,6 @@ describe("ProjectHomeTitle", () => {
     it.each(renameCases)("renames an owned project from its title on $name", async (testCase) => {
       const {
         via,
-        refileError,
         holdRefresh,
         projectsError,
         sidebarRename,
@@ -1134,12 +1100,10 @@ describe("ProjectHomeTitle", () => {
         mocks.realFactoryProject = true;
         mocks.factoryFeature = factoryAvailable;
       }
-      state.refileError = refileError;
-      if (refileError) render(<Toaster />);
-      let finishRefile!: () => void;
+      let finishRenameResponse!: () => void;
       if (via === "enter" && (!holdRefresh || waitForList))
-        state.refileGate = new Promise<void>((resolve) => {
-          finishRefile = resolve;
+        state.renameResponseGate = new Promise<void>((resolve) => {
+          finishRenameResponse = resolve;
         });
       const initialEntry = projectsError
         ? `/projects/Payments?tab=summary&filter=unread${existingProjectId ? "&projectId=project-1" : ""}`
@@ -1168,7 +1132,7 @@ describe("ProjectHomeTitle", () => {
       if (via === "enter") fireEvent.keyDown(input, { key: "Enter" });
       else fireEvent.blur(input);
       if (via === "enter" && !holdRefresh) {
-        await waitFor(() => expect(state.refiling).toBe(true));
+        await waitFor(() => expect(state.renameResponsePending).toBe(true));
         expect(state.name).toBe(newName);
         const savingTitle = screen.getByRole("button", { name: "Payments" });
         mocks.projects = [];
@@ -1181,15 +1145,15 @@ describe("ProjectHomeTitle", () => {
         expect(screen.queryByRole("button", { name: "Payments" })).toBeNull();
         fireEvent.click(screen.getByRole("heading", { name: "Payments" }));
         expect(screen.queryByRole("textbox", { name: "Project name" })).toBeNull();
-        expect(state.writes).toEqual(["PATCH /v1/projects/project-1", "PATCH /v1/sessions/member"]);
+        expect(state.writes).toEqual(["PATCH /v1/projects/project-1"]);
         mocks.projects = [{ id: "project-1", name: newName }];
-        await act(async () => finishRefile());
+        await act(async () => finishRenameResponse());
       }
       if (waitForList) {
-        await waitFor(() => expect(state.refiling).toBe(true));
+        await waitFor(() => expect(state.renameResponsePending).toBe(true));
         act(() => client.setQueryData(["projects"], []));
-        await act(async () => finishRefile());
-        state.refileGate = null;
+        await act(async () => finishRenameResponse());
+        state.renameResponseGate = null;
       }
       await waitFor(() =>
         expect(
@@ -1277,10 +1241,6 @@ describe("ProjectHomeTitle", () => {
           return;
         }
       }
-      if (refileError)
-        expect(
-          await screen.findByText(/Renamed the project, but some of its sessions weren't moved:/),
-        ).toBeVisible();
       await waitFor(() =>
         expect(screen.getByTestId("location")).toHaveTextContent(
           `/projects/${encodeURIComponent(newName)}`,
@@ -1290,8 +1250,8 @@ describe("ProjectHomeTitle", () => {
         const savedTitle = await screen.findByRole("button", { name: newName });
         expect(savedTitle).toBeEnabled();
         expect(savedTitle).toHaveFocus();
-        expect(state.writes).toEqual(["PATCH /v1/projects/project-1", "PATCH /v1/sessions/member"]);
-        state.refileGate = null;
+        expect(state.writes).toEqual(["PATCH /v1/projects/project-1"]);
+        state.renameResponseGate = null;
         fireEvent.click(savedTitle);
         const secondInput = screen.getByRole("textbox", { name: "Project name" });
         fireEvent.change(secondInput, { target: { value: "Invoices" } });
@@ -1300,7 +1260,6 @@ describe("ProjectHomeTitle", () => {
         await screen.findByRole("button", { name: "Invoices" });
         expect(state.writes).toEqual([
           "PATCH /v1/projects/project-1",
-          "PATCH /v1/sessions/member",
           "PATCH /v1/projects/project-1",
         ]);
       }
@@ -1388,50 +1347,65 @@ describe("ProjectHomeTitle", () => {
     }));
   }
 
-  it("keeps only the unboxed Lead and overflow controls on phones and opens their existing actions", async () => {
-    setHeaderViewport(390);
-    serveProject({ leadSession: "session-lead", betaAvailable: true });
-    mocks.factoryFeature = true;
-    mocks.realFactoryProject = true;
-    renderTitle({ factoryAvailable: true, showActions: true });
-    const lead = await screen.findByRole("button", { name: "Open Coordinator chat" });
-    const overflow = screen.getByRole("button", { name: "Project actions for Payments" });
-    expect(screen.getAllByRole("button")).toEqual([lead, overflow]);
-    expect(lead).toHaveAttribute("data-variant", "ghost");
-    expect(lead).toHaveClass("border-none", "shadow-none");
-    expect(overflow).toHaveAttribute("data-variant", "ghost");
-    fireEvent.click(lead);
-    await waitFor(() =>
-      expect(screen.getByTestId("location")).toHaveTextContent("session=session-lead"),
-    );
-    expect(lead).toHaveAttribute("aria-label", "Close Coordinator chat");
+  it.each(PROJECT_VIEW_SEARCHES)(
+    "keeps only the unboxed Lead and overflow controls on phones and opens their existing actions (%s)",
+    async (_view, viewSearch) => {
+      setHeaderViewport(390);
+      serveProject({ leadSession: "session-lead", betaAvailable: true });
+      mocks.factoryFeature = true;
+      mocks.realFactoryProject = true;
+      renderTitle({
+        factoryAvailable: true,
+        showActions: true,
+        initialEntry: `/projects/Payments${viewSearch && `?${viewSearch}`}`,
+      });
+      const lead = await screen.findByRole("button", { name: "Open Coordinator chat" });
+      const overflow = screen.getByRole("button", { name: "Project actions for Payments" });
+      expect(screen.getAllByRole("button")).toEqual([lead, overflow]);
+      expect(lead).toHaveAttribute("data-variant", "ghost");
+      expect(lead).toHaveClass("border-none", "shadow-none");
+      expect(overflow).toHaveAttribute("data-variant", "ghost");
+      fireEvent.click(lead);
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(
+          `?${viewSearch && `${viewSearch}&`}session=session-lead`,
+        ),
+      );
+      expect(lead).toHaveAttribute("aria-label", "Close Coordinator chat");
 
-    fireEvent.pointerDown(overflow, { button: 0, ctrlKey: false });
-    expect(await screen.findByRole("menuitem", { name: "Connections" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "Project settings" })).toBeInTheDocument();
-    act(() => useProjectComposerStore.setState({ open: true }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "New ticket" }));
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    const ticketLocation = screen.getByTestId("location").textContent!;
-    expect(new URL(ticketLocation, "https://example.test").search).toBe("?ticket=new");
-    expect(useProjectComposerStore.getState().open).toBe(false);
-    act(() => focusNewTicketTrigger());
-    expect(overflow).toHaveFocus();
+      fireEvent.pointerDown(overflow, { button: 0, ctrlKey: false });
+      expect(await screen.findByRole("menuitem", { name: "Connections" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Project settings" })).toBeInTheDocument();
+      act(() => useProjectComposerStore.setState({ open: true }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "New ticket" }));
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      const ticketLocation = screen.getByTestId("location").textContent!;
+      expect(new URL(ticketLocation, "https://example.test").search).toBe(
+        `?${viewSearch && `${viewSearch}&`}ticket=new`,
+      );
+      expect(useProjectComposerStore.getState().open).toBe(false);
+      act(() => focusNewTicketTrigger());
+      expect(overflow).toHaveFocus();
 
-    fireEvent.pointerDown(overflow, { button: 0, ctrlKey: false });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Project settings" }));
-    expect(mocks.actions.openSettings).toHaveBeenCalledOnce();
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      fireEvent.pointerDown(overflow, { button: 0, ctrlKey: false });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Project settings" }));
+      expect(mocks.actions.openSettings).toHaveBeenCalledOnce();
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
 
-    fireEvent.pointerDown(overflow, { button: 0, ctrlKey: false });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Connections" }));
-    expect(await screen.findByRole("dialog", { name: "Connections" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Manage channel links" })).toBeInTheDocument();
-    expect(screen.queryByRole("menu")).toBeNull();
-    fireEvent.keyDown(screen.getByRole("dialog", { name: "Connections" }), { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(overflow).toHaveFocus();
-  });
+      fireEvent.pointerDown(overflow, { button: 0, ctrlKey: false });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Connections" }));
+      expect(await screen.findByRole("dialog", { name: "Connections" })).toBeInTheDocument();
+      expect(
+        await within(await screen.findByRole("region", { name: "Slack" })).findByRole("button", {
+          name: "Open",
+        }),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole("menu")).toBeNull();
+      fireEvent.keyDown(screen.getByRole("dialog", { name: "Connections" }), { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(overflow).toHaveFocus();
+    },
+  );
 
   it("omits unavailable Connections from the owner's phone menu", async () => {
     setHeaderViewport(390);
@@ -1527,49 +1501,60 @@ describe("ProjectHomeTitle", () => {
     },
   );
 
-  it("prioritizes the desktop Lead action only while the settled roster has a session", async () => {
-    const state = serveProject({ leadSession: "session-lead" });
-    mocks.factoryFeature = true;
-    mocks.realFactoryProject = true;
-    const client = renderTitle({ factoryAvailable: true, showActions: true });
-    const newTicket = await screen.findByRole("button", { name: "New ticket" });
-    const chat = await screen.findByRole("button", { name: "Chat with Coordinator" });
-    expect(
-      screen.getAllByRole("button", { name: /^(Chat with Coordinator|New ticket)$/ }),
-    ).toHaveLength(2);
-    expect(chat).toHaveAttribute("data-variant", "default");
-    expect(newTicket).toHaveAttribute("data-variant", "outline");
-    // Below xl both are icon-only, so their names come from aria-label.
-    expect(chat).toHaveAttribute("aria-label", "Chat with Coordinator");
-    expect(newTicket).toHaveAttribute("aria-label", "New ticket");
-    fireEvent.click(chat);
-    await waitFor(() =>
-      expect(screen.getByTestId("location")).toHaveTextContent("session=session-lead"),
-    );
-    render(
-      <section data-project-session-panel="">
-        <textarea aria-label="Unanswered question" />
-        <div data-composer-input-area="">
-          <textarea data-composer-input="" aria-label="Disabled composer" disabled />
-          <textarea data-composer-input="" aria-label="Lead message" />
-        </div>
-      </section>,
-    );
-    fireEvent.click(chat);
-    expect(screen.getByTestId("location")).toHaveTextContent("session=session-lead");
-    expect(screen.getByRole("textbox", { name: "Lead message" })).toHaveFocus();
-    state.leadSession = null;
-    await act(async () => {
-      await client.invalidateQueries({ queryKey: factoryKeys.identities("project-1") });
-    });
-    await waitFor(() =>
-      expect(screen.getByRole("button", { name: "New ticket" })).toHaveAttribute(
-        "data-variant",
-        "default",
-      ),
-    );
-    expect(screen.queryByRole("button", { name: /^Chat with / })).toBeNull();
-  });
+  it.each(PROJECT_VIEW_SEARCHES)(
+    "prioritizes the desktop Lead action only while the settled roster has a session (%s)",
+    async (_view, viewSearch) => {
+      const state = serveProject({ leadSession: "session-lead", betaAvailable: true });
+      mocks.factoryFeature = true;
+      mocks.realFactoryProject = true;
+      const client = renderTitle({
+        factoryAvailable: true,
+        showActions: true,
+        initialEntry: `/projects/Payments${viewSearch && `?${viewSearch}`}`,
+      });
+      const newTicket = await screen.findByRole("button", { name: "New ticket" });
+      const chat = await screen.findByRole("button", { name: "Chat with Coordinator" });
+      expect(
+        screen.getAllByRole("button", { name: /^(Chat with Coordinator|New ticket)$/ }),
+      ).toHaveLength(2);
+      expect(chat).toHaveAttribute("data-variant", "default");
+      expect(newTicket).toHaveAttribute("data-variant", "outline");
+      // Below xl both are icon-only, so their names come from aria-label.
+      expect(chat).toHaveAttribute("aria-label", "Chat with Coordinator");
+      expect(newTicket).toHaveAttribute("aria-label", "New ticket");
+      fireEvent.click(chat);
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(
+          `?${viewSearch && `${viewSearch}&`}session=session-lead`,
+        ),
+      );
+      render(
+        <section data-project-session-panel="">
+          <textarea aria-label="Unanswered question" />
+          <div data-composer-input-area="">
+            <textarea data-composer-input="" aria-label="Disabled composer" disabled />
+            <textarea data-composer-input="" aria-label="Lead message" />
+          </div>
+        </section>,
+      );
+      fireEvent.click(chat);
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `?${viewSearch && `${viewSearch}&`}session=session-lead`,
+      );
+      expect(screen.getByRole("textbox", { name: "Lead message" })).toHaveFocus();
+      state.leadSession = null;
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: factoryKeys.identities("project-1") });
+      });
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "New ticket" })).toHaveAttribute(
+          "data-variant",
+          "default",
+        ),
+      );
+      expect(screen.queryByRole("button", { name: /^Chat with / })).toBeNull();
+    },
+  );
 
   it.each([false, true])("opens owner settings and actions (Factory: %s)", (factoryFeature) => {
     mocks.factoryFeature = factoryFeature;
@@ -1632,6 +1617,52 @@ describe("ProjectHomeTitle", () => {
     expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(menu);
   });
 
+  it.each([true, false])(
+    "uses a creator-not-owner's capability for the header review stage (%s)",
+    async (creatorControls) => {
+      mocks.factoryFeature = true;
+      mocks.realFactoryProject = true;
+      mocks.projects = [];
+      serveProject({ level: 3, creatorControls, betaAvailable: true, boardTickets: true });
+      renderTitle({
+        factoryAvailable: true,
+        initialEntry: "/projects/Payments?projectId=project-1",
+      });
+      const menu = await screen.findByRole("button", { name: "Project actions for Payments" });
+      expect(screen.queryByRole("button", { name: "Project settings" })).toBeNull();
+      fireEvent.pointerDown(menu, { button: 0 });
+      for (const name of ["Rename project", "Delete project", "Mute project", "Home space"])
+        expect(screen.queryByRole("menuitem", { name })).toBeNull();
+      expect(mocks.menuArgs[1]).toBeNull();
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Edit stages" }));
+      const dialog = await screen.findByRole("dialog", { name: "Edit stages" });
+      await within(dialog).findByRole("textbox", { name: "Stage name 1" });
+      expect(within(dialog).queryByRole("combobox", { name: "Review stage" }) !== null).toBe(
+        creatorControls,
+      );
+    },
+  );
+
+  it("opens the project's Share from a session's Project Share link while beta storage is closed", async () => {
+    mocks.factoryFeature = true;
+    mocks.realFactoryProject = true;
+    // The board's own dialogs wait for beta storage; the header's Share doesn't.
+    serveProject({ leadSession: "session-lead", betaAvailable: false });
+    renderTitle({
+      factoryAvailable: true,
+      showActions: true,
+      showBoard: true,
+      initialEntry: "/projects/Payments?projectId=project-1&share=open",
+    });
+
+    expect(await screen.findByRole("dialog", { name: "Share Payments" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        /^\/projects\/Payments\?projectId=project-1$/,
+      ),
+    );
+  });
+
   it.each(["pending", "error"])("keeps owner actions hidden while membership is %s", (state) => {
     mocks.factoryFeature = true;
     mocks.owner = false;
@@ -1666,10 +1697,10 @@ describe("ProjectHomeTitle", () => {
     },
   );
 
-  it("keeps icon editing and Mute available for a caller-owned legacy folder", () => {
+  it("keeps icon editing and Mute available for a caller-owned project", () => {
     mocks.factoryFeature = true;
     mocks.realFactoryProject = true;
-    mocks.projects = [{ id: null, name: "Payments" }];
+    mocks.projects = [{ id: "project-1", name: "Payments" }];
     const toggle = vi.fn();
     mocks.actions.mute = { muted: false, disabled: false, toggle };
     renderTitle({ factoryAvailable: true });
@@ -1916,14 +1947,14 @@ describe("the project's ⌘K commands", () => {
     renderTitle(true);
     expect(commands().map((command) => command.label)).toEqual([
       "New session in this project",
-      "Project settings…",
-      "Rename project…",
-      "Delete project…",
+      "Project settings",
+      "Rename project",
+      "Delete project",
     ]);
     expect(commands().every((command) => command.movesFocus)).toBe(true);
-    run("Project settings…");
-    run("Rename project…");
-    run("Delete project…");
+    run("Project settings");
+    run("Rename project");
+    run("Delete project");
     expect(mocks.actions.openSettings).toHaveBeenCalledTimes(1);
     expect(mocks.actions.openRename).toHaveBeenCalledTimes(1);
     expect(mocks.actions.openDelete).toHaveBeenCalledTimes(1);

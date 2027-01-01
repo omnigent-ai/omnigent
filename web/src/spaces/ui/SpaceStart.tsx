@@ -1,6 +1,7 @@
 // Starting a new space: describe it, or make one from a template. The New space dialog and the
 // create page show it. Build makes the space and starts the session that builds it, on the host
 // and with the agent chosen here, then opens that session with the space beside it.
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon } from "lucide-react";
@@ -134,7 +135,10 @@ function SpaceStartContent({
       dropUnfinished({ keepDraft: false });
     }
     const space =
-      unfinished.current?.space ?? (await createSpace(spaceNameFrom(description), description));
+      unfinished.current?.space ??
+      (await createSpace(spaceNameFrom(description), description, {
+        source: "new_dialog_custom",
+      }));
     unfinished.current = { description, space };
     if (dismissed.current) {
       // Cancelled while it was being made: it was never the viewer's to keep.
@@ -278,6 +282,7 @@ export function SpaceStartDialog({
 
 /** `/space/new`: the dialog's content as a page. */
 export function SpaceStartPage() {
+  useDocumentTitle("New space");
   const navigate = useNavigate();
   return (
     <PageScroll

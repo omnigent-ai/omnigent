@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { showToast } from "@/components/ui/toast";
 import { getProjectOrder, saveProjectOrder } from "@/lib/projectsApi";
-import { resolveOrCreateProjectId, type ProjectSummary } from "./useConversations";
+import type { ProjectSummary } from "./useConversations";
 
 export function useProjectOrder() {
   return useQuery({ queryKey: ["project-order"], queryFn: getProjectOrder });
@@ -13,9 +13,7 @@ export function useSaveProjectOrder() {
     mutationKey: ["project-order"],
     mutationFn: async (projects: ProjectSummary[] | null) => {
       if (projects === null) return saveProjectOrder(null);
-      const ids = await Promise.all(
-        projects.map((project) => project.id ?? resolveOrCreateProjectId(project.name)),
-      );
+      const ids = projects.map((project) => project.id);
       return saveProjectOrder(ids);
     },
     onMutate: async (projects) => {

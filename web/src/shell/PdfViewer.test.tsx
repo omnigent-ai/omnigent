@@ -4,7 +4,7 @@ import { factoryKeys } from "@/lib/factoryApi";
 import { serve, mount, comment } from "@/projectHome/projectFileViewerTestUtils";
 import { encodePdfAnchor } from "./pdfCommentHelpers";
 import { useEffect, useRef, type ReactNode } from "react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import type { FileContentResponse } from "@/hooks/useFileContent";
 
 vi.hoisted(() => {
@@ -98,6 +98,10 @@ const data: FileContentResponse = {
   bytes: 4,
 };
 const onSelect = () => {};
+
+beforeAll(async () => {
+  await import("./FileViewer");
+});
 
 afterEach(() => {
   cleanup();
@@ -222,6 +226,9 @@ it.each([
     expect(expected.anchor_content.length > 2000).toBe(oversized);
     selectPdfRange(text, rects);
     const add = screen.getByRole("button", { name: "Add comment" });
+    expect(add).toHaveClass("absolute");
+    expect(add.style.left).toBe("498px");
+    expect(add.style.top).toBe("305px");
     fireEvent.click(add);
     fireEvent.change(screen.getByLabelText("File comment"), {
       target: { value: "Review this selection" },

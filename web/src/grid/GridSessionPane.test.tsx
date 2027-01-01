@@ -35,7 +35,7 @@ import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import { retrySession, updateSession } from "@/lib/sessionsApi";
 import { toast } from "sonner";
 import { revealFolderInFilesPanel } from "@/shell/FilesPanel";
-import { selectPullRequestInPanel } from "@/shell/PullRequestPanel";
+import { selectPullRequestInPanel } from "@/shell/selectPullRequestInPanel";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { gridCellComposerKey, useChatStore } from "@/store/chatStore";
 import { clearSessionDrafts, setSessionDraft } from "@/lib/sessionDrafts";
@@ -135,7 +135,7 @@ vi.mock("@/lib/identity", async (importOriginal) => {
     },
   };
 });
-vi.mock("@/shell/PullRequestPanel", () => ({ selectPullRequestInPanel: vi.fn() }));
+vi.mock("@/shell/selectPullRequestInPanel", () => ({ selectPullRequestInPanel: vi.fn() }));
 vi.mock("@/shell/FilesPanel", async (original) => ({
   ...(await original<typeof FilesPanelModule>()),
   revealFolderInFilesPanel: vi.fn(),
@@ -423,7 +423,8 @@ it("shows each cell's session controls and targets that session's permission mod
   view.rerender(twoCellGrid());
   expect(second.getByRole("button", { name: "Permission mode: Manual" })).toBeDisabled();
   view.unmount();
-  expect(document.title).toBe("Single session");
+  // The next page sets its own title; until then the tab shows the app name.
+  expect(document.title).toBe("Omnigent");
 });
 
 it("gives each cell its own host-switch access and launch progress", () => {
