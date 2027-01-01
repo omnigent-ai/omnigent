@@ -1,11 +1,28 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
+import * as scrollParent from "@/lib/scrollParent";
+
 import type { QuickPickItem } from "./model";
 import type { QuickPickSegment } from "./presentation";
 import { QuickPick } from "./QuickPick";
 
+vi.mock("@/lib/scrollParent", async (importOriginal) => ({
+  ...(await importOriginal<typeof scrollParent>()),
+  scrollToNearestWithin: vi.fn(),
+}));
+
 afterEach(cleanup);
+
+// The elements the active-row reveal scrolled to.
+function spyOnScroll() {
+  const reveal = vi.mocked(scrollParent.scrollToNearestWithin);
+  reveal.mockClear();
+  return {
+    revealed: () => reveal.mock.calls.map(([element]) => element),
+    mockClear: () => reveal.mockClear(),
+  };
+}
 
 function item(id: string, overrides: Partial<QuickPickItem<string>> = {}): QuickPickItem<string> {
   return { id, label: id, value: id, ...overrides };
@@ -181,16 +198,6 @@ describe("QuickPick revealing the active row", () => {
     },
   ];
 
-  function spyOnScroll() {
-    const original = Element.prototype.scrollIntoView;
-    const scrollIntoView = vi.fn();
-    Element.prototype.scrollIntoView = scrollIntoView;
-    onTestFinished(() => {
-      Element.prototype.scrollIntoView = original;
-    });
-    return scrollIntoView;
-  }
-
   function renderControlled(segments: QuickPickSegment<string>[], query: string) {
     return (
       <QuickPick
@@ -205,47 +212,43 @@ describe("QuickPick revealing the active row", () => {
   }
 
   it("scrolls back to the top row when a new query resets the selection", () => {
-    const scrollIntoView = spyOnScroll();
+    const scroll = spyOnScroll();
     const { rerender } = render(renderControlled(rowsOf(20), ""));
     fireEvent.keyDown(screen.getByRole("combobox"), { key: "End" });
-    expect(scrollIntoView.mock.contexts.at(-1)).toBe(
-      screen.getByRole("option", { name: "row-19" }),
-    );
-    scrollIntoView.mockClear();
+    expect(scroll.revealed().at(-1)).toBe(screen.getByRole("option", { name: "row-19" }));
+    scroll.mockClear();
     rerender(renderControlled(rowsOf(20), "row"));
-    expect(scrollIntoView).toHaveBeenCalledOnce();
-    expect(scrollIntoView.mock.contexts[0]).toBe(screen.getByRole("option", { name: "row-0" }));
+    expect(scroll.revealed()).toEqual([screen.getByRole("option", { name: "row-0" })]);
   });
 
   it("scrolls to a result that arrives above the top row", () => {
-    const scrollIntoView = spyOnScroll();
+    const scroll = spyOnScroll();
     const { rerender } = render(renderControlled(rowsOf(3), "row"));
-    scrollIntoView.mockClear();
+    scroll.mockClear();
     const late: QuickPickSegment<string> = {
       sourceId: "titles",
       ranking: "provider",
       items: [item("late")],
     };
     rerender(renderControlled([late, ...rowsOf(3)], "row"));
-    expect(scrollIntoView.mock.contexts.at(-1)).toBe(screen.getByRole("option", { name: "late" }));
+    expect(scroll.revealed().at(-1)).toBe(screen.getByRole("option", { name: "late" }));
   });
 
   it("still scrolls for keys after the pointer hovers the active top row", () => {
-    const scrollIntoView = spyOnScroll();
+    const scroll = spyOnScroll();
     render(renderControlled(rowsOf(20), ""));
     fireEvent.pointerMove(screen.getByRole("option", { name: "row-0" }));
-    scrollIntoView.mockClear();
+    scroll.mockClear();
     fireEvent.keyDown(screen.getByRole("combobox"), { key: "End" });
-    expect(scrollIntoView).toHaveBeenCalledOnce();
-    expect(scrollIntoView.mock.contexts[0]).toBe(screen.getByRole("option", { name: "row-19" }));
+    expect(scroll.revealed()).toEqual([screen.getByRole("option", { name: "row-19" })]);
   });
 
   it("leaves the scroll alone when the pointer picks a row", () => {
-    const scrollIntoView = spyOnScroll();
+    const scroll = spyOnScroll();
     render(renderControlled(rowsOf(3), ""));
-    scrollIntoView.mockClear();
+    scroll.mockClear();
     fireEvent.pointerMove(screen.getByRole("option", { name: "row-2" }));
-    expect(scrollIntoView).not.toHaveBeenCalled();
+    expect(scroll.revealed()).toEqual([]);
   });
 });
 
@@ -310,16 +313,10 @@ describe("QuickPick other navigation keys", () => {
   });
 
   it("accept the row the keys moved to, and scroll it into view", () => {
-    const original = Element.prototype.scrollIntoView;
-    const scrollIntoView = vi.fn();
-    Element.prototype.scrollIntoView = scrollIntoView;
-    onTestFinished(() => {
-      Element.prototype.scrollIntoView = original;
-    });
+    const scroll = spyOnScroll();
     const { press, onAccept } = renderPicker();
     press("ArrowDown");
-    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
-    expect(scrollIntoView.mock.contexts.at(-1)).toBe(screen.getByRole("option", { name: "s2" }));
+    expect(scroll.revealed().at(-1)).toBe(screen.getByRole("option", { name: "s2" }));
     press("Enter");
     expect(onAccept).toHaveBeenCalledWith(expect.objectContaining({ id: "s2" }), {
       alternate: false,

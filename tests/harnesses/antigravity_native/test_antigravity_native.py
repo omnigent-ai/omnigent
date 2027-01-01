@@ -808,8 +808,8 @@ async def test_launch_and_record_isolates_gemini_dir_and_wires_relay(
 
     agy loads MCP servers and settings only from the dir its ``--gemini_dir``
     points at. Without the flag this path read the user's real ``~/.gemini``: agy
-    saw no Omnigent relay (so no ``sys_*`` tools, #1194) and the survey/trust
-    seeds rewrote the user's own ``settings.json``. Asserts the relay config lands
+    saw no Omnigent relay (so no ``sys_*`` tools, #1194) and the survey
+    seed rewrote the user's own ``settings.json``. Asserts the relay config lands
     in the isolated dir, the flag points at it, and ``HOME`` stays real so
     keyring-backed auth (macOS Keychain) still resolves (#1477).
     """
@@ -907,10 +907,11 @@ async def test_launch_and_record_isolates_gemini_dir_and_wires_relay(
     payload = json.loads(relay_config.read_text(encoding="utf-8"))
     assert "enabledTools" not in payload["mcpServers"]["omnigent"]
     assert (bridge_dir / "bridge.json").is_file()
-    # The survey/trust/permission seeds landed in the isolated dir, never the user's own file.
+    # The survey and permission settings landed only in the isolated dir.
     iso_settings = json.loads(
         (iso_gemini / "antigravity-cli" / "settings.json").read_text(encoding="utf-8")
     )
+    assert str(Path.cwd().resolve()) not in iso_settings.get("trustedWorkspaces", [])
     assert iso_settings["showFeedbackSurvey"] is False
     assert "mcp(omnigent/*)" in iso_settings["permissions"]["allow"]
     assert user_settings.read_text(encoding="utf-8") == '{"model":"gemini-3-pro"}'

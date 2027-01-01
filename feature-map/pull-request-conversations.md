@@ -67,7 +67,8 @@ together in Comments.
   provider, or else to the one linked repo whose PR numbers it falls near (half
   the lowest to twice the highest), and stay text when two repos could be meant.
   All of them stay text in tool output, code, existing links and after an
-  escaped `#`. Full PR URLs link as before.
+  escaped `#`. Full PR URLs link as before. One written alone as inline code
+  links too, with the chat's PR menu and opening preference but no status or card.
 - `chat-link-menu`: With `pull_requests_v2`, right-click, Shift+F10 or the Menu
   key on a PR link in chat, a side chat included, opens a menu. It offers **Link
   to this session**, **Open in workspace sidebar** (where the sidebar shows PRs in
@@ -120,6 +121,10 @@ together in Comments.
   opens the browser's own menu, whose **Copy Link Address** copies the link,
   and Shift or middle clicks keep the browser's own handling. A
   comment with no link of its own, such as a review's body, shows plain text.
+- `sidebar-flyout-link-click`: With `pull_requests_v2`, a plain click on the PR
+  number in a sidebar row's hover card follows the same setting for the session
+  on screen, even when its chat shows no PR link or its host is offline. Another
+  row's PR opens its code host, without switching sessions.
 - `render-recovery`: A panel render failure shows **Try again** while chat,
   Workspace tabs and mobile Close remain usable.
 
@@ -193,7 +198,8 @@ cover side/range selection, partial patches and historical coordinates.
 The existing
 `tests/e2e_ui/github/test_github_tab.py::test_post_top_level_pr_comment`
 covers the separate Comments composer and interleaved commit/force-push history
-through all four entry points. Component and runner tests carry the
+through `rail`, `composer-mobile` and `canvas`; on desktop the composer link
+opens the same panel as `rail`. Component and runner tests carry the
 pagination, old-side placement, revision, permission and failure matrices.
 
 Render recovery has component coverage in

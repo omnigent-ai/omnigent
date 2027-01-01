@@ -31,13 +31,21 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from omnigent.harness_aliases import is_claude_sdk_harness_name
 from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
-from omnigent.inner.terminal import TerminalInstance
+from omnigent.inner.terminal import (
+    TerminalInstance,
+    build_terminal_os_env_spec,
+    launch_sandbox_active,
+    require_cwd_within,
+    resolve_cwd_override_path,
+)
 from omnigent.spec.types import AgentSpec
 from omnigent.terminals import TerminalRegistry
 from omnigent.tools.base import Tool, ToolContext
@@ -423,6 +431,26 @@ def _check_overrides(
     return None
 
 
+# Operators can set this to "1" to let the tools reach runner-owned terminals again.
+_ALLOW_RUNNER_TERMINALS_ENV_VAR = "OMNIGENT_SYS_TERMINAL_ALLOW_RUNNER_TERMINALS"
+
+
+def _agent_may_use(instance: TerminalInstance) -> bool:
+    """Return whether the model-facing tools may reach *instance*.
+
+    Runner-owned terminals (the REPL pane, native harness panes, terminals a
+    client created without a spec declaration) are not the agent's: the REPL
+    pane runs shell commands and approval verdicts as the session owner,
+    outside the agent's sandbox. :data:`_ALLOW_RUNNER_TERMINALS_ENV_VAR` is
+    read from the runner's environment, which is fixed when the runner spawns,
+    so setting it on the host applies to runners spawned afterwards.
+
+    :param instance: A registered terminal.
+    :returns: ``True`` for terminals the agent launched or the spec declares.
+    """
+    return instance.agent_accessible or os.environ.get(_ALLOW_RUNNER_TERMINALS_ENV_VAR) == "1"
+
+
 def _resolve_running_instance(
     registry: TerminalRegistry,
     arguments: str,
@@ -460,7 +488,7 @@ def _resolve_running_instance(
     # Either the entry is missing from both (never launched / already
     # closed) or both are present (launched and registered atomically).
     # If only one is present, the registry's invariants are broken.
-    if instance is None or not instance.running or lock is None:
+    if instance is None or not instance.running or lock is None or not _agent_may_use(instance):
         return json.dumps(
             {
                 "error": (
@@ -591,10 +619,21 @@ class SysTerminalLaunchTool(Tool):
         #   ``os.getcwd()`` — AP's process cwd — instead of the
         #   §4.6-resolved workspace.
         #
-        # Neither path uses the inner builder's ``cwd_override``
-        # parameter — that one enforces ``allow_cwd_override``,
-        # an LLM-untrusted gate.
-        resolved_cwd = self._resolve_cwd(validated.cwd_override, validated.terminal_spec, ctx)
+        # An LLM override is containment-checked in ``_resolve_cwd``
+        # before either synthesis point sees it. The inner builder's
+        # ``cwd_override`` is passed the vetted path, not the raw one,
+        # so it checks the same value the spec now carries.
+        try:
+            resolved_cwd = self._resolve_cwd(
+                validated.cwd_override,
+                validated.terminal_spec,
+                ctx,
+                validated.sandbox_override,
+            )
+        except ValueError as exc:
+            return json.dumps({"error": f"cwd override rejected: {exc}"})
+        if validated.cwd_override is not None:
+            validated = replace(validated, cwd_override=resolved_cwd)
         parent_os_env = _synthesize_parent_os_env(self._spec.os_env, resolved_cwd)
         materialized_terminal_spec = _materialize_terminal_spec_for_launch(
             validated.terminal_spec, resolved_cwd
@@ -607,6 +646,15 @@ class SysTerminalLaunchTool(Tool):
             ctx.conversation_id, validated.terminal_name, validated.session_key
         )
         was_running = existing is not None and existing.running
+        if existing is not None and not _agent_may_use(existing):
+            return json.dumps(
+                {
+                    "error": (
+                        f"terminal '{validated.terminal_name}:{validated.session_key}' is "
+                        "held by the runner; launch it under another session key"
+                    )
+                }
+            )
 
         return self._spawn_and_format(
             ctx,
@@ -696,6 +744,7 @@ class SysTerminalLaunchTool(Tool):
                     # precedence flows through parent_os_env.
                     cwd_override=validated.cwd_override,
                     sandbox_override=validated.sandbox_override,
+                    agent_accessible=True,
                 )
             )
         except (RuntimeError, OSError, ValueError) as exc:
@@ -761,30 +810,123 @@ class SysTerminalLaunchTool(Tool):
         cwd_override: str | None,
         terminal_spec: TerminalEnvSpec,
         ctx: ToolContext,
+        sandbox_override: str | None = None,
     ) -> str | None:
         """
         Apply the §4.6 cwd-resolution precedence.
 
-        Order (first match wins):
-        1. ``cwd_override`` from the LLM (already vetted against
-           ``allow_cwd_override`` by the caller).
-        2. The terminal's own ``os_env.cwd`` if the terminal spec
-           declares a meaningful cwd (not ``None``, ``""``,
-           ``"."``, or ``"./"``).
-        3. ``spec.os_env.cwd`` if it's set to a meaningful path
-           (not ``None``, ``""``, ``"."``, or ``"./"``).
-        4. ``ctx.workspace`` — the per-task workspace Omnigent creates
-           in ``runtime/workflow.py``.
+        An LLM ``cwd_override`` (already vetted against
+        ``allow_cwd_override`` by the caller) is resolved against the root
+        the other tiers produce. Links and loops are always refused. An
+        escape from that root is refused only when the launch will run
+        sandboxed, because only then can it move the sandbox's workspace
+        root. An unsandboxed terminal keeps the cwd it asked for.
 
         :param cwd_override: Per-call override (or ``None``).
         :param terminal_spec: The :class:`TerminalEnvSpec`.
         :param ctx: Tool context with the per-task workspace.
-        :returns: The resolved cwd as a string, or ``None`` if no
-            tier matched (caller falls back to host cwd, mirroring
-            legacy behavior).
+        :param sandbox_override: Per-call sandbox override (or ``None``), which
+            can make an otherwise unsandboxed launch sandboxed.
+        :returns: The vetted override when one is given, otherwise the
+            default root (or ``None`` if no tier matched, in which case the
+            caller falls back to host cwd, mirroring legacy behavior).
+        :raises CwdOverrideRefused: When the override cannot be resolved, or
+            escapes the default root for a sandboxed launch.
         """
-        if cwd_override is not None:
-            return cwd_override
+        root = self._default_cwd(terminal_spec, ctx)
+        if cwd_override is None:
+            return root
+        base = root or os.getcwd()
+        # The launch starts in this resolved path, so the sandbox decision judges
+        # the same path: the registry asks the model-access resolver about it, and
+        # a sandbox is rooted there.
+        # Resolved once: the sandbox decision, the containment check and the
+        # launch all use this same canonical path.
+        allowed_root, launch_cwd = resolve_cwd_override_path(base, cwd_override)
+        sandboxed = self._launch_is_sandboxed(
+            launch_cwd, terminal_spec, sandbox_override, ctx.conversation_id
+        )
+        if sandboxed:
+            require_cwd_within(allowed_root, launch_cwd, cwd_override, sandboxed=True)
+        return launch_cwd
+
+    def _launch_is_sandboxed(
+        self,
+        cwd: str,
+        terminal_spec: TerminalEnvSpec,
+        sandbox_override: str | None,
+        conversation_id: str | None,
+    ) -> bool:
+        """
+        Decide whether a launch that starts in *cwd* will run sandboxed.
+
+        Uses the same effective spec and the same SDK-model-access rule as
+        :meth:`TerminalRegistry.launch`, through the shared helpers in
+        ``inner.terminal``. Fails closed on an evaluation error, so the escape
+        check applies, and logs the cause.
+        """
+        try:
+            materialized = _materialize_terminal_spec_for_launch(terminal_spec, cwd)
+            effective = build_terminal_os_env_spec(
+                materialized,
+                parent_os_env_spec=_synthesize_parent_os_env(self._spec.os_env, cwd),
+                sandbox_override=sandbox_override,
+            )
+            # The launch's environment carries the override as its cwd, even when
+            # the terminal declares its own cwd.
+            effective.cwd = cwd
+            # Model access is only consulted for a block-less spec: an explicit
+            # ``type: none`` or sandbox never depends on it.
+            sdk_model_access = effective.sandbox is None and self._sdk_model_access(
+                conversation_id, cwd
+            )
+            return launch_sandbox_active(
+                effective, sdk_model_access=sdk_model_access, cwd=Path(cwd)
+            )
+        except Exception as exc:
+            _logger.warning(
+                "could not decide sandboxing for a cwd override (%s); containing it",
+                exc,
+                exc_info=True,
+            )
+            return True
+
+    def _sdk_model_access(self, conversation_id: str | None, base: str) -> bool:
+        """
+        Return whether the launch will carry Claude SDK model access.
+
+        Asks the registry's model-access resolver, the same call
+        :meth:`TerminalRegistry.launch` makes, so a session whose harness is
+        pinned by the server is judged by the harness it actually runs. Without
+        a resolver the spec's own harness decides, as in the launch's factory.
+        """
+        resolver = self._registry.model_access_resolver
+        if resolver is not None and conversation_id is not None:
+            cwd = Path(base).resolve(strict=False)
+
+            async def _resolve_access() -> Any:
+                return await resolver(conversation_id, cwd)
+
+            return asyncio.run(_resolve_access()) is not None
+        return is_claude_sdk_harness_name(self._spec.executor.harness_kind)
+
+    def _default_cwd(self, terminal_spec: TerminalEnvSpec, ctx: ToolContext) -> str | None:
+        """
+        Apply the cwd tiers that run without an LLM override.
+
+        Order (first match wins):
+        1. The terminal's own ``os_env.cwd`` if the terminal spec
+           declares a meaningful cwd (not ``None``, ``""``,
+           ``"."``, or ``"./"``).
+        2. ``spec.os_env.cwd`` if it's set to a meaningful path
+           (not ``None``, ``""``, ``"."``, or ``"./"``).
+        3. ``ctx.workspace`` — the per-task workspace Omnigent creates
+           in ``runtime/workflow.py``.
+
+        :param terminal_spec: The :class:`TerminalEnvSpec`.
+        :param ctx: Tool context with the per-task workspace.
+        :returns: The default cwd, or ``None`` if no tier matched.
+        """
         terminal_os_env = getattr(terminal_spec, "os_env", None)
         # ``os_env`` on a TerminalEnvSpec may be the literal string
         # ``"inherit"`` (legacy sentinel for "use parent's"). That
@@ -1000,7 +1142,11 @@ class SysTerminalListTool(Tool):
             return json.dumps({"error": "sys_terminal_list requires a conversation_id"})
 
         entries = self._registry.list_for_conversation(ctx.conversation_id)
-        result = [_describe_entry(e.terminal_name, e.session_key, e.instance) for e in entries]
+        result = [
+            _describe_entry(e.terminal_name, e.session_key, e.instance)
+            for e in entries
+            if _agent_may_use(e.instance)
+        ]
         return json.dumps(result)
 
 
@@ -1066,6 +1212,11 @@ class SysTerminalCloseTool(Tool):
 
         terminal_name = parsed["terminal"]
         session_key = parsed["session"]
+        checked = self._registry.get(conversation_id, terminal_name, session_key)
+        if checked is None or not _agent_may_use(checked):
+            return json.dumps(
+                {"terminal": terminal_name, "session": session_key, "status": "not_found"}
+            )
 
         # Acquire the per-instance lock BEFORE asking the registry
         # to close. This serializes against any in-flight send/read
@@ -1078,7 +1229,9 @@ class SysTerminalCloseTool(Tool):
         def _do_close() -> bool:
             try:
                 return asyncio.run(
-                    self._registry.close(conversation_id, terminal_name, session_key)
+                    self._registry.close(
+                        conversation_id, terminal_name, session_key, expected=checked
+                    )
                 )
             except (RuntimeError, OSError) as exc:
                 # tmux teardown can raise when the server is already

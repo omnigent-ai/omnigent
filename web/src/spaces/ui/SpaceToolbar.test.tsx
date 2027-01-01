@@ -1,13 +1,31 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
+import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import { copySpace, getSpaceShelf, pinSpace, renameSpace } from "@/spaces/api/spaceApi";
 import { copyText } from "@/lib/clipboard";
+import {
+  hasRememberedSpaceConsent,
+  isSpaceConsentRemembered,
+  rememberSpaceConsent,
+} from "@/spaces/host/spaceConsentStore";
 import { SpaceActions, SpaceName, SpacePinButton } from "./SpaceToolbar";
+import { spaceKey, updateCachedSpace } from "./spaceQueries";
 import { SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
+import type * as IdentityModule from "@/lib/identity";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
+
+const transport = vi.hoisted(() => ({
+  fetch: vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(),
+}));
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof IdentityModule>()),
+  authenticatedFetch: (input: RequestInfo | URL, init?: RequestInit) =>
+    transport.fetch(input, init),
+}));
 
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
@@ -61,7 +79,11 @@ const VIEW_ONLY = spaceFixture({
 beforeEach(() => {
   vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: [], hasOwned: true });
 });
-afterEach(() => vi.clearAllMocks());
+afterEach(() => {
+  vi.clearAllMocks();
+  // Clearing keeps an implementation; a test's server answer must not reach the next test.
+  transport.fetch.mockReset();
+});
 
 describe("the space's name", () => {
   it("renames in place: Enter saves, Escape cancels", async () => {
@@ -129,6 +151,98 @@ describe("Share and the ⋯ menu", () => {
       button: 0,
     });
   }
+
+  it("shows where a space was made from, reading it only when its lister left it out", async () => {
+    // The server's answer for one space; the session panel's list carries no origin at all.
+    const listed = spaceFixture({ id: "made", name: "My course" });
+    transport.fetch.mockImplementation(async () =>
+      Response.json({
+        ...listed,
+        origin: {
+          template_id: "t1",
+          revision_id: "r1",
+          template_name: "Course planner",
+          publisher_name: "Ada",
+        },
+      }),
+    );
+    const { unmount } = renderWithSpaces(
+      <SpaceActions space={listed} onDeleted={vi.fn()} shareInMenu={false} />,
+    );
+    expect(transport.fetch).not.toHaveBeenCalled();
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
+    let details = await screen.findByRole("dialog", { name: "Space details" });
+    expect(await within(details).findByText("Made from")).toBeInTheDocument();
+    expect(within(details).getByText("Course planner, published by Ada")).toBeInTheDocument();
+    unmount();
+
+    // A space made before the template's name was recorded has only its IDs, which aren't shown.
+    const old = spaceFixture({ id: "old", name: "Old course" });
+    transport.fetch.mockImplementation(async () =>
+      Response.json({ ...old, origin: { template_id: "t1", revision_id: "r1" } }),
+    );
+    const legacy = renderWithSpaces(
+      <SpaceActions space={old} onDeleted={vi.fn()} shareInMenu={false} />,
+    );
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
+    details = await screen.findByRole("dialog", { name: "Space details" });
+    expect(await within(details).findByText("A template")).toBeInTheDocument();
+    expect(details).not.toHaveTextContent("t1");
+    legacy.unmount();
+
+    // A space already read, and made from nothing, asks for nothing more and has no row.
+    transport.fetch.mockClear();
+    const plain = spaceFixture({ id: "plain", name: "Board", origin: null });
+    renderWithSpaces(<SpaceActions space={plain} onDeleted={vi.fn()} shareInMenu={false} />);
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
+    details = await screen.findByRole("dialog", { name: "Space details" });
+    expect(within(details).queryByText("Made from")).toBeNull();
+    expect(transport.fetch).not.toHaveBeenCalled();
+  });
+
+  it("still shows where a space was made from after it is renamed", async () => {
+    const origin = {
+      template_id: "t1",
+      revision_id: "r1",
+      template_name: "Course planner",
+      publisher_name: "Ada",
+    };
+    const appQueries = () =>
+      new QueryClient({ defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } } });
+    // A rename's answer, like a list's, has no origin; cached fresh, it is still read again.
+    const renamed = spaceFixture({ id: "made", name: "Renamed course" });
+    transport.fetch.mockImplementation(async () => Response.json({ ...renamed, origin }));
+    let queryClient = appQueries();
+    updateCachedSpace(queryClient, renamed);
+    const first = renderWithSpaces(
+      <SpaceActions space={renamed} onDeleted={vi.fn()} shareInMenu={false} />,
+      { queryClient },
+    );
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
+    let details = await screen.findByRole("dialog", { name: "Space details" });
+    expect(await within(details).findByText("Course planner, published by Ada")).toBeVisible();
+    expect(transport.fetch).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    // An origin already read survives the rename's answer, so nothing more is asked.
+    transport.fetch.mockClear();
+    queryClient = appQueries();
+    queryClient.setQueryData(spaceKey("made"), { ...renamed, name: "My course", origin });
+    updateCachedSpace(queryClient, renamed);
+    expect(queryClient.getQueryData(spaceKey("made"))).toEqual({ ...renamed, origin });
+    renderWithSpaces(<SpaceActions space={renamed} onDeleted={vi.fn()} shareInMenu={false} />, {
+      queryClient,
+    });
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
+    details = await screen.findByRole("dialog", { name: "Space details" });
+    expect(within(details).getByText("Course planner, published by Ada")).toBeVisible();
+    expect(transport.fetch).not.toHaveBeenCalled();
+  });
 
   it("offers Share, details and Delete to managers", async () => {
     renderWithSpaces(<SpaceActions space={BOARD} onDeleted={vi.fn()} shareInMenu={false} />);
@@ -215,6 +329,128 @@ describe("Share and the ⋯ menu", () => {
     openMenu();
     expect(await screen.findByRole("menuitem", { name: "Delete space" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Share" })).toBeNull();
+  });
+});
+
+describe("Ask again in Space details", () => {
+  // Allows are kept per account registration, which the space's principal ID carries.
+  const VIEWED = { ...BOARD, viewer_principal_id: "principal-1" };
+  const VIEWER = VIEWED.viewer_principal_id;
+  const READS_CONTENT = {
+    revision_id: "rev-1",
+    html: "<main></main>",
+    sdk_version: 1,
+    capabilities: ["data.read", "sessions.read", "tickets.read"],
+  };
+
+  beforeEach(() => window.localStorage.clear());
+  afterEach(() => window.localStorage.clear());
+
+  async function openDetails() {
+    renderWithSpaces(
+      <SpaceActions
+        space={VIEWED}
+        content={READS_CONTENT}
+        onDeleted={vi.fn()}
+        shareInMenu={false}
+      />,
+    );
+    fireEvent.pointerDown(screen.getByRole("button", { name: "More space actions" }), {
+      button: 0,
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
+    const details = await screen.findByRole("dialog", { name: "Space details" });
+    return within(details).getByRole("list", { name: "Capabilities" });
+  }
+
+  it("offers Ask again only for a remembered Allow, and forgets it for every project on click", async () => {
+    rememberSpaceConsent({
+      kind: "tickets",
+      viewerId: VIEWER,
+      spaceId: BOARD.id,
+      projectId: "project-1",
+      revisionId: "rev-1",
+      ownsSpace: false,
+      capabilities: READS_CONTENT.capabilities,
+    });
+    const capabilities = await openDetails();
+
+    const tickets = within(capabilities).getByText("Read this project's tickets").closest("li");
+    expect(within(tickets as HTMLElement).getByRole("button", { name: "Ask again" })).toBeVisible();
+    const sessions = within(capabilities).getByText("Read your sessions").closest("li");
+    expect(within(sessions as HTMLElement).queryByRole("button", { name: "Ask again" })).toBeNull();
+
+    fireEvent.click(within(tickets as HTMLElement).getByRole("button", { name: "Ask again" }));
+    expect(within(tickets as HTMLElement).queryByRole("button", { name: "Ask again" })).toBeNull();
+    expect(hasRememberedSpaceConsent("tickets", VIEWER, BOARD.id)).toBe(false);
+  });
+
+  it("says so when the browser refuses to forget the Allow, which this tab then stops using", async () => {
+    rememberSpaceConsent({
+      kind: "sessions",
+      viewerId: VIEWER,
+      spaceId: BOARD.id,
+      revisionId: "rev-1",
+      ownsSpace: false,
+      capabilities: READS_CONTENT.capabilities,
+    });
+    const capabilities = await openDetails();
+    const blocked = [
+      vi.spyOn(Storage.prototype, "setItem"),
+      vi.spyOn(Storage.prototype, "removeItem"),
+    ].map((method) =>
+      method.mockImplementation(() => {
+        throw new Error("blocked");
+      }),
+    );
+
+    const sessions = within(capabilities).getByText("Read your sessions").closest("li");
+    fireEvent.click(within(sessions as HTMLElement).getByRole("button", { name: "Ask again" }));
+    for (const method of blocked) method.mockRestore();
+
+    expect(within(sessions as HTMLElement).getByRole("alert")).toHaveTextContent(
+      "will ask again in this tab only",
+    );
+    // A space opened again in this tab does not use the Allow the browser kept.
+    expect(
+      isSpaceConsentRemembered({
+        kind: "sessions",
+        viewerId: VIEWER,
+        spaceId: BOARD.id,
+        revisionId: "rev-1",
+        ownsSpace: false,
+        capabilities: READS_CONTENT.capabilities,
+      }),
+    ).toBe(false);
+  });
+
+  it("forgets a remembered sessions Allow", async () => {
+    rememberSpaceConsent({
+      kind: "sessions",
+      viewerId: VIEWER,
+      spaceId: BOARD.id,
+      revisionId: "rev-1",
+      ownsSpace: false,
+      capabilities: READS_CONTENT.capabilities,
+    });
+    const capabilities = await openDetails();
+
+    const sessions = within(capabilities).getByText("Read your sessions").closest("li");
+    fireEvent.click(within(sessions as HTMLElement).getByRole("button", { name: "Ask again" }));
+    expect(hasRememberedSpaceConsent("sessions", VIEWER, BOARD.id)).toBe(false);
+  });
+
+  it("offers nothing when no Allow is remembered, or only one under the same username", async () => {
+    rememberSpaceConsent({
+      kind: "sessions",
+      viewerId: "an-earlier-registration",
+      spaceId: BOARD.id,
+      revisionId: "rev-1",
+      ownsSpace: false,
+      capabilities: READS_CONTENT.capabilities,
+    });
+    const capabilities = await openDetails();
+    expect(within(capabilities).queryByRole("button", { name: "Ask again" })).toBeNull();
   });
 });
 

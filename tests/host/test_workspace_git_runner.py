@@ -482,7 +482,7 @@ async def test_a_sink_that_fails_ends_git_and_raises_its_error(
     assert not any(_alive(pid) for pid in leftover)
 
 
-async def test_failures_summarize_gits_last_error_line(
+async def test_failures_report_the_exit_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = _fake_git(tmp_path, monkeypatch, "echo first >&2\necho 'fatal: last' >&2\nexit 128\n")
@@ -492,7 +492,7 @@ async def test_failures_summarize_gits_last_error_line(
         await repository.run(["ls-files"], deadline=Deadline(10))
 
     assert failed.value.problem is GitProblem.FAILED
-    assert failed.value.detail == "fatal: last"
+    assert failed.value.detail == "git ls-files exited with 128"
 
 
 async def test_concurrency_is_held_per_host_and_per_repository(
@@ -831,16 +831,140 @@ async def test_partial_output_never_signals_a_reaped_git(
         ),
         # Unquoted, a path's end can't be told from the words after it, so they go too.
         ("error: C:\\repo\\.git\\index is locked", "error: <path>"),
-        ("fatal: bad revision 'origin/main'", "fatal: bad revision 'origin/main'"),
     ],
 )
-def test_a_failed_git_call_leaves_absolute_paths_out_of_its_detail(
-    stderr: str, detail: str
+def test_a_failed_git_call_leaves_absolute_paths_out_of_verbose_detail(
+    stderr: str, detail: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A linked worktree's Git directory may lie outside the workspace; clients don't see it."""
+    monkeypatch.setenv(runner.VERBOSE_GIT_FAILURES_ENV_VAR, "1")
     error = failure(
         GitOutput(stdout=b"", returncode=128, stderr=f"warning: first\n{stderr}\n"), "status"
     )
 
     assert error.problem is GitProblem.FAILED
-    assert error.detail == detail
+    assert error.detail == f"git status exited with 128: {detail}"
+
+
+_GIT_ERROR_LINES = ("sample-line-one", "sample-line-two")
+
+
+def test_workspace_git_failure_detail_has_no_git_output() -> None:
+    stderr = (
+        "\n".join(
+            f"error: object directory .git/objects/{line} does not exist"
+            for line in _GIT_ERROR_LINES
+        )
+        + "\nfatal: not a git repository"
+    )
+    error = failure(GitOutput(stdout=b"", returncode=128, stderr=stderr), "status")
+    assert error.problem is GitProblem.FAILED
+    assert error.detail == "git status exited with 128"
+    assert all(line not in str(error) for line in _GIT_ERROR_LINES)
+
+
+@pytest.mark.parametrize(
+    ("stderr", "problem"),
+    [
+        (
+            "fatal: Unable to create '/srv/repo/.git/index.lock': File exists.\n\n"
+            "Another git process seems to be running in this repository",
+            GitProblem.INDEX_LOCKED,
+        ),
+        ("fatal: bad revision 'origin/main'", GitProblem.UNKNOWN_REVISION),
+        (
+            "fatal: ambiguous argument 'nope': unknown revision or path not in the working tree.",
+            GitProblem.UNKNOWN_REVISION,
+        ),
+    ],
+)
+def test_known_git_messages_are_named_without_git_output(stderr: str, problem: GitProblem) -> None:
+    error = failure(GitOutput(stdout=b"", returncode=128, stderr=stderr), "diff")
+    assert error.problem is problem
+    assert error.detail == f"git diff exited with 128: {problem.value}"
+    assert "/srv/repo" not in error.detail
+    assert "origin/main" not in error.detail
+
+
+def test_a_partial_clone_gate_keeps_its_own_reason() -> None:
+    stderr = "fatal: partial clone needs Git 2.44 or newer for this read"
+    error = failure(GitOutput(stdout=b"", returncode=128, stderr=stderr), "show")
+    assert error.problem is GitProblem.PARTIAL_CLONE_NEEDS_NEWER_GIT
+
+
+def test_known_problems_reach_the_compare_ui_as_a_git_failure_with_their_detail() -> None:
+    from omnigent.api.workspace.v1alpha1.workspace_pb2 import COMPARISON_PROBLEM_GIT_FAILED
+    from omnigent.host.workspace_git.working_copy import as_unavailable
+
+    error = failure(
+        GitOutput(stdout=b"", returncode=128, stderr="fatal: bad revision 'x'"), "diff"
+    )
+    unavailable = as_unavailable(error)
+    assert unavailable.problem == COMPARISON_PROBLEM_GIT_FAILED
+    assert unavailable.detail == f"git diff exited with 128: {GitProblem.UNKNOWN_REVISION.value}"
+
+
+def test_the_verbose_switch_puts_gits_last_line_back_without_absolute_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.host.workspace_git.runner import VERBOSE_GIT_FAILURES_ENV_VAR
+
+    stderr = "warning: first\nfatal: not a git repository: '/srv/main/.git/worktrees/work'"
+    output = GitOutput(stdout=b"", returncode=128, stderr=stderr)
+    monkeypatch.delenv(VERBOSE_GIT_FAILURES_ENV_VAR, raising=False)
+    assert failure(output, "status").detail == "git status exited with 128"
+    monkeypatch.setenv(VERBOSE_GIT_FAILURES_ENV_VAR, "1")
+    assert (
+        failure(output, "status").detail
+        == "git status exited with 128: fatal: not a git repository: '<path>'"
+    )
+
+
+@pytest.mark.parametrize(
+    ("stderr", "problem"),
+    [
+        ("fatal: .git/index: index file smaller than expected", GitProblem.INDEX_CORRUPT),
+        ("error: bad signature 0x00000000\nfatal: index file corrupt", GitProblem.INDEX_CORRUPT),
+        ("fatal: bad config line 6 in file .git/config", GitProblem.CONFIG_INVALID),
+        (
+            'error: open("/srv/repo/.git/index"): Permission denied\nfatal: unable to read index',
+            GitProblem.PERMISSION_DENIED,
+        ),
+        (
+            "fatal: detected dubious ownership in repository at '/srv/repo'\n"
+            "To add an exception for this directory, call:\n\n"
+            "\tgit config --global --add safe.directory /srv/repo",
+            GitProblem.DUBIOUS_OWNERSHIP,
+        ),
+    ],
+)
+def test_common_git_failures_get_fixed_reasons(stderr: str, problem: GitProblem) -> None:
+    error = failure(GitOutput(stdout=b"", returncode=128, stderr=stderr), "status")
+    assert error.problem is problem
+    assert error.detail == f"git status exited with 128: {problem.value}"
+    assert "/srv/repo" not in error.detail
+
+
+def test_a_failure_keeps_gits_stderr_in_the_warning_log(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.workspace_git.runner"):
+        failure(
+            GitOutput(stdout=b"", returncode=128, stderr="fatal: something new from Git"), "diff"
+        )
+    assert "fatal: something new from Git" in caplog.text
+
+
+def test_verbose_details_keep_the_300_character_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.host.workspace_git.runner import VERBOSE_GIT_FAILURES_ENV_VAR
+
+    monkeypatch.setenv(VERBOSE_GIT_FAILURES_ENV_VAR, "1")
+    detail = failure(GitOutput(stdout=b"", returncode=1, stderr="x" * 1000), "diff").detail
+    assert detail == "git diff exited with 1: " + "x" * 300
+
+
+def test_the_verbose_switch_reaches_spawned_runners() -> None:
+    """The host filters a runner's env through an allowlist; the opt-in must pass it."""
+    from omnigent.host import connect
+    from omnigent.host.workspace_git.runner import VERBOSE_GIT_FAILURES_ENV_VAR
+
+    assert VERBOSE_GIT_FAILURES_ENV_VAR in connect._RUNNER_ENV_ALLOWLIST

@@ -73,6 +73,8 @@ def test_prune_removes_dead_keeps_live_and_unmarked(tmp_path: Path) -> None:
         )
 
     assert native_bridge_common.prune_orphaned_dirs(root) == 1
+    assert (root / "unmarked").exists()
+    assert attachment_cache_dir(root / "unmarked").exists()
     assert native_bridge_common.prune_orphaned_dirs(root, should_prune=lambda path: True) == 1
     for directory in directories:
         retained = directory.name in markers

@@ -607,6 +607,38 @@ async def test_changes_route_pins_revision_and_reports_truncation(
     assert partial.json()["detail"] == "Expected full head and base commit SHAs"
 
 
+@pytest.mark.parametrize(
+    ("query", "on"),
+    [({}, True), ({"github_read_budget": "true"}, True), ({"github_read_budget": "false"}, False)],
+    ids=["older-server", "on", "off"],
+)
+async def test_the_runner_app_reads_github_under_each_requests_read_budget(
+    tracked: str, monkeypatch: pytest.MonkeyPatch, query: dict[str, str], on: bool
+) -> None:
+    """Reads and writes alike: the server relays a write's stamp in its query too."""
+    seen: list[bool] = []
+
+    def gh(*_args: object, **_kwargs: object) -> tuple[int, str, str]:
+        seen.append(pr_resource.github_read_budget_on())
+        return 0, json.dumps({"labels": []}), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    app = create_runner_app(
+        runner_workspace=Path(tracked),
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        path = "/v1/sessions/session/resources/github"
+        await client.get(f"{path}/labels", params={"pr_url": B, **query})
+        await client.post(
+            f"{path}/labels", params=query, json={"pr_url": B, "add": ["bug"], "remove": []}
+        )
+
+    assert seen and set(seen) == {on}
+
+
 @pytest.mark.parametrize("bad_sha", ["", "abc", "A" * 40, "a" * 39, "a" * 41])
 def test_commit_ids_must_be_full_lowercase_shas(
     tracked: str, monkeypatch: pytest.MonkeyPatch, bad_sha: str

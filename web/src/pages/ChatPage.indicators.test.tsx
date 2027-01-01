@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
-import { WorkingIndicatorRow } from "@/components/chat/chatBubbleParts";
+import { WorkingIndicatorRow, replyHandoff } from "@/components/chat/chatBubbleParts";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import {
   TerminalFirstContextProvider,
@@ -32,6 +32,7 @@ afterEach(() => {
     backgroundTaskCount: 0,
     backgroundAgents: [],
     blockedOn: null,
+    stopRequested: false,
     blocks: [],
     sessionStatus: "idle",
     status: "idle",
@@ -211,6 +212,112 @@ describe("WorkingIndicatorRow", () => {
     expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
   });
 
+  const user: Bubble = {
+    kind: "user",
+    itemId: "u1",
+    content: [{ type: "input_text", text: "Hello" }],
+  };
+  const reply: Extract<Bubble, { kind: "assistant" }> = {
+    kind: "assistant",
+    stableId: "r1",
+    responseId: "r1",
+    lifecycle: "streaming",
+    error: null,
+    items: [{ kind: "text", itemId: "m1", text: "Hello!", final: false }],
+  };
+
+  it.each(["idle first", "text first", "together"])(
+    "hands Working directly to a one-line reply and its actions (%s)",
+    (order) => {
+      const finishedReply: typeof reply = {
+        ...reply,
+        items: [
+          {
+            kind: "text",
+            itemId: "m1",
+            text: "Hello!",
+            final: true,
+            phase: order === "text first" ? "final_answer" : undefined,
+          },
+        ],
+      };
+      const view = (busy: boolean, assistant?: typeof reply) => (
+        <>
+          {assistant && <BubbleView bubble={assistant} isLastAssistant actionsPersistent={!busy} />}
+          <WorkingIndicatorRow
+            show={busy}
+            handoff={replyHandoff(assistant ? [user, assistant] : [user])}
+          />
+        </>
+      );
+      const { rerender } = render(view(true));
+      const slot = screen.getByTestId("working-indicator").parentElement!;
+      if (order === "idle first") {
+        rerender(view(false, { ...reply, items: [] }));
+        expect(slot).toHaveClass("invisible");
+        expect(slot).toHaveAttribute("aria-hidden", "true");
+        expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
+      }
+      if (order === "text first") {
+        rerender(view(true, reply));
+        expect(screen.getByText("Hello!")).toBeVisible();
+        expect(screen.getByTestId("working-indicator")).toBeVisible();
+        rerender(view(true, finishedReply));
+        expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
+        expect(slot).toBeEmptyDOMElement();
+        expect(slot).toHaveClass("empty:hidden");
+      }
+      rerender(view(false, { ...finishedReply, lifecycle: "completed" }));
+      expect(screen.getByText("Hello!")).toBeVisible();
+      expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
+      expect(slot).not.toBeInTheDocument();
+      expect(closings).toHaveLength(0);
+    },
+  );
+
+  it("eases Working closed below an unphased reply that was already visible", () => {
+    const { rerender } = render(<WorkingIndicatorRow show handoff="awaiting" />);
+    rerender(<WorkingIndicatorRow show handoff={replyHandoff([user, reply])} />);
+    const row = screen.getByTestId("working-indicator");
+    expect(row).toBeVisible();
+    rerender(<WorkingIndicatorRow show={false} handoff={replyHandoff([user, reply])} />);
+    expect(row).toBeInTheDocument();
+    expect(closings).toHaveLength(1);
+    act(() => closings[0]!.onfinish?.());
+    expect(row).not.toBeInTheDocument();
+  });
+
+  it("keeps progress for an earlier reply, a commentary message, and a trace", () => {
+    const view = (bubbles: Bubble[]) => (
+      <WorkingIndicatorRow show handoff={replyHandoff(bubbles)} />
+    );
+    const { rerender } = render(view([{ ...reply, lifecycle: "completed" }]));
+    expect(screen.getByTestId("working-indicator")).toBeVisible();
+    rerender(view([user]));
+    for (const item of [
+      { kind: "text", itemId: null, text: "Check", final: false },
+      { kind: "text", itemId: "live:m1", text: "Checking.", final: true },
+      { kind: "text", itemId: "m1", text: "So far.", final: true, phase: "partial_answer" },
+      { kind: "text", itemId: "m1", text: "Checking.", final: true, phase: "commentary" },
+      { kind: "reasoning", itemId: "r2", text: "Checked.", duration: 1 },
+    ] as const) {
+      rerender(view([user, { ...reply, items: [item] }]));
+      expect(screen.getByTestId("working-indicator")).toBeVisible();
+    }
+  });
+
+  it("clears the reserved space if the turn ends without a reply", () => {
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(<WorkingIndicatorRow show handoff="awaiting" />);
+      rerender(<WorkingIndicatorRow show={false} handoff="awaiting" />);
+      act(() => vi.advanceTimersByTime(1000));
+      expect(screen.queryByTestId("working-indicator")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("goes at once under reduced motion", () => {
     vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("reduce") }));
     const { rerender } = render(<WorkingIndicatorRow show />);
@@ -222,6 +329,29 @@ describe("WorkingIndicatorRow", () => {
 });
 
 describe("WorkingIndicator", () => {
+  it("says the turn is stopping over the background agent it waits on", () => {
+    useChatStore.setState({
+      sessionStatus: "waiting",
+      status: "idle",
+      blockedOn: null,
+      backgroundAgents: [{ id: "a1", description: "Audit" }],
+      stopRequested: true,
+    });
+    render(<WorkingIndicator />);
+
+    expect(screen.getByTestId("working-indicator")).toHaveTextContent("Stopping…");
+    expect(screen.getByRole("status")).toHaveTextContent("Stopping…");
+    expect(screen.queryByTestId("background-agents-indicator")).toBeNull();
+  });
+
+  it("says the turn is stopping while an Interrupt waits for the server", () => {
+    useChatStore.setState({ sessionStatus: "running", blockedOn: null, stopRequested: true });
+    render(<WorkingIndicator />);
+
+    expect(screen.getByTestId("working-indicator")).toHaveTextContent("Stopping…");
+    expect(screen.getByRole("status")).toHaveTextContent("Stopping…");
+  });
+
   it("shows a static background-task icon after the turn and the shimmer during it", () => {
     useChatStore.setState({
       backgroundTaskCount: 2,

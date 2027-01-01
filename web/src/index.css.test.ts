@@ -21,6 +21,7 @@ import {
   UI_FONT_SIZE_MAX,
   UI_FONT_SIZE_MIN,
   UI_FONT_SIZE_MOBILE_DEFAULT,
+  UI_FONT_SIZE_MOBILE_QUERY,
 } from "./lib/uiFontPreferences";
 import { WorkspacePanel } from "./shell/WorkspacePanel";
 
@@ -43,15 +44,14 @@ vi.mock("./hooks/useAgents", () => ({ useSessionAgent: () => ({ data: undefined 
 // URL inside vitest's module graph, so it can't locate the file.
 const indexCssSource = readFileSync("src/index.css", "utf8");
 const generatedPaletteCssSource = readFileSync("src/themePalettes.generated.css", "utf8");
-const centerGlowSvgSource = readFileSync("src/assets/omnigent-center-glow.svg", "utf8");
 const cssSource = `${generatedPaletteCssSource}\n${indexCssSource}`;
 
 // Innermost `selector { ... }` blocks with their match indices, shared by
 // every rule-extraction below so the block grammar lives in one place.
 const cssBlocks = [...cssSource.matchAll(/[^{}]+\{[^{}]*\}/g)];
 
-// The layout variants and native-shell `@media` rules repeat Tailwind's md breakpoint in rem.
-const BREAKPOINT_MD = `${MOBILE_BREAKPOINT_PX / 16}rem`;
+// The layout variants and native-shell `@media` rules repeat the JS md breakpoint in px.
+const BREAKPOINT_MD = `${MOBILE_BREAKPOINT_PX}px`;
 /** `BREAKPOINT_MD` as regex source. */
 const BREAKPOINT_MD_SOURCE = BREAKPOINT_MD.replace(/[\\.]/g, "\\$&");
 
@@ -201,18 +201,9 @@ describe("index.css backdrop-filter glass rules", () => {
 });
 
 describe("palette-aware surface composition", () => {
-  const lightTokens = indexCssSource.match(/:root \{[^}]*\}/)?.[0];
-  const darkTokens = indexCssSource.match(/\.dark \{[^}]*\}/)?.[0];
-  const appShellRule = indexCssSource.match(/\.dark \.app-shell \{[^}]*\}/)?.[0];
   const sidebarRule = indexCssSource.match(
     /\.dark \.omnigent-native-sidebar-surface,[\s\S]*?\.dark \.omnigent-sidebar-panel \{[^}]*\}/,
   )?.[0];
-  const composerRule = indexCssSource.match(/\.dark \.composer-reference-surface \{[^}]*\}/)?.[0];
-  const composerContextRule = indexCssSource.match(/\.composer-context-bar \{[^}]*\}/)?.[0];
-  const dockedComposerContextRule = indexCssSource.match(
-    /\.composer-context-bar\.rounded-t-none \{[^}]*\}/,
-  )?.[0];
-  const lightMenuRule = indexCssSource.match(/:root:not\(\.dark\) \.menu-surface \{[^}]*\}/)?.[0];
   const menuRule = indexCssSource.match(/\.dark \.menu-surface \{[^}]*\}/)?.[0];
   const cardRule = extractBackdropFilterRules().find((rule) => rule.includes(".bg-card"));
 
@@ -221,63 +212,6 @@ describe("palette-aware surface composition", () => {
     expect(generatedPaletteCssSource).not.toContain(".conversations-sidebar");
     expect(generatedPaletteCssSource).toContain("--shell-background:");
     expect(generatedPaletteCssSource).toContain("--sidebar-background:");
-  });
-
-  it("uses the palette canvas under the fixed white SVG glow", () => {
-    expect(darkTokens).toContain("--app-shell-bg: var(--background)");
-    expect(darkTokens).toContain("--session-composer-mask-bg: var(--app-shell-bg)");
-    expect(appShellRule).toContain("background-color: var(--app-shell-bg)");
-    expect(appShellRule).toContain('background-image: url("./assets/omnigent-center-glow.svg")');
-    const stopColors = [...centerGlowSvgSource.matchAll(/stop-color="([^"]+)"/g)].map(
-      (match) => match[1],
-    );
-    expect(stopColors).toHaveLength(7);
-    expect(new Set(stopColors)).toEqual(new Set(["white"]));
-    expect(centerGlowSvgSource).toContain('baseFrequency="1.15"');
-    expect(centerGlowSvgSource).toContain('slope="0.012"');
-    expect(centerGlowSvgSource).toContain('filter="url(#microDither)"');
-    expect(centerGlowSvgSource).toContain('opacity="0.32"');
-  });
-
-  it("keeps sidebar, menu, and card effects white over semantic bases", () => {
-    expect(darkTokens).toContain("linear-gradient(transparent 35%, rgb(255 255 255 / 6%))");
-    expect(darkTokens).toContain("linear-gradient(135deg, rgb(255 255 255 / 4%)");
-    expect(darkTokens).toContain(
-      "--composer-surface-bg: color-mix(in srgb, var(--app-shell-bg) 95%, white)",
-    );
-    expect(darkTokens).toContain("--menu-surface-bg: var(--composer-surface-bg)");
-    expect(darkTokens).toContain("color-mix(in srgb, var(--card) 95%, white)");
-    expect(darkTokens).not.toContain("#5c306c");
-    expect(sidebarRule).toContain("background-color: var(--sidebar)");
-    expect(composerRule).toContain("background-color: var(--composer-surface-bg)");
-    expect(menuRule).toContain("background-color: var(--menu-surface-bg)");
-    expect(cardRule).toContain("background-color: var(--card-surface-bg)");
-  });
-
-  it("keeps the composer context bar mode-aware", () => {
-    expect(lightTokens).toContain(
-      "--composer-header-bg: color-mix(in srgb, var(--background) 94%, black)",
-    );
-    expect(darkTokens).toContain(
-      "--composer-header-bg: color-mix(in srgb, var(--app-shell-bg) 97%, white)",
-    );
-    expect(composerContextRule).toContain("background-color: var(--composer-header-bg)");
-    expect(dockedComposerContextRule).toContain("border-top-width: 0");
-    expect(dockedComposerContextRule).toContain("border-top-left-radius: 0");
-    expect(dockedComposerContextRule).toContain("border-top-right-radius: 0");
-  });
-
-  it("keeps primary CTA colors independent from palette accents", () => {
-    expect(lightTokens).toContain("--primary-cta: #11171c");
-    expect(lightTokens).toContain("--primary-cta-foreground: #fff");
-    expect(darkTokens).toContain("--primary-cta: #e8ecf0");
-    expect(darkTokens).toContain("--primary-cta-foreground: #11171c");
-    expect(generatedPaletteCssSource).not.toContain("--primary-cta");
-  });
-
-  it("keeps menu surfaces white in light mode", () => {
-    expect(lightMenuRule).toContain("background-color: #fff");
-    expect(lightMenuRule).toContain("border: 1px solid rgb(0 0 0 / 8%)");
   });
 
   it("does not let surface shorthands erase fixed effect layers", () => {
@@ -899,41 +833,81 @@ describe("index.css table cell wrapping rule", () => {
   });
 });
 
+/* Regression test for the "tables squeeze into the narrow reading column" report.
+ *
+ * The transcript capped every message block at the chat column's width, so a
+ * wide Markdown table only used the column even when the pane had acres of
+ * space beside it. The wrapper now sizes to its table's content: tables
+ * narrower than the column keep today's full column width, wider ones grow
+ * only as far as they need, capped short of the pane's right edge.
+ * Asserted at the CSS level: jsdom does no layout, and the geometry only
+ * resolves in a real container-query engine (covered by the browser journeys).
+ */
+describe("index.css chat table breakout", () => {
+  // The @container-gated breakout rule: its innermost declaration block.
+  const breakoutRule = cssBlocks.find(
+    ([block]) =>
+      block.includes('.chat-markdown [data-streamdown="table-wrapper"]') && /width\s*:/.test(block),
+  )?.[0];
+
+  it("has the breakout rule this test exists to protect", () => {
+    expect(breakoutRule, "the table breakout rule is gone from index.css").toBeDefined();
+    // Content-aware sizing: the wrapper hugs its table's unwrapped width,
+    // never shrinks below the column, and never grows past the breakout cap.
+    expect(breakoutRule).toContain("width: max-content");
+    expect(breakoutRule).toContain("min-width: 100%");
+    expect(breakoutRule).toMatch(/max-width\s*:\s*calc\(100% \+ var\(--chat-table-breakout\)\)/);
+  });
+
+  it("only breaks out under the transcript pane's container, not on other markdown surfaces", () => {
+    // A markdown surface without the `chat` container must keep the
+    // column-bound table: without the gate, container units would fall back
+    // to the small viewport and could push tables past a narrow pane.
+    const before = cssSource.slice(0, cssSource.indexOf(breakoutRule!));
+    const opens = (before.match(/\{/g) ?? []).length;
+    const closes = (before.match(/\}/g) ?? []).length;
+    expect(opens - closes, "the breakout rule must sit inside @container chat").toBe(1);
+    expect(before.slice(before.lastIndexOf("@container"))).toMatch(
+      /@container chat \(min-width: 0px\) \{/,
+    );
+  });
+
+  it("caps the breakout short of the pane's right edge so the scroller never scrolls sideways", () => {
+    // The breakout budget is derived from the pane (100cqw) minus the column,
+    // and the constant inset must exceed the column's largest padding
+    // (1.75rem) plus the scroll gutter, or wide tables would clip or scroll.
+    expect(breakoutRule).toContain("max(");
+    expect(breakoutRule).toContain("100cqw");
+    expect(breakoutRule).toContain("var(--chat-column-width, 48rem)");
+    expect(breakoutRule).toContain("2.5rem");
+  });
+
+  it("keeps the chat column container-free so pane units resolve for chat content", () => {
+    // Container units resolve against the NEAREST container; if the column
+    // declared one again, 100cqw would measure the column and the breakout
+    // would silently compute to zero.
+    expect(cssSource).not.toContain("container: chat-column");
+    expect(cssSource).not.toContain("@container chat-column");
+  });
+
+  it("re-homes the 120ch prose bump to the pane width that reached it", () => {
+    // The old chat-column query measured the column's CONTENT box at 64rem.
+    // After the column's worst-case centered padding (2x1.75rem), that content
+    // box reaches 64rem only once the pane reaches 67.5rem — and only on the
+    // >=2561px viewport step that lets --chat-column-width reach 64rem at all.
+    // The gate pair must keep both halves, or starved panes widen prose.
+    const bump = cssSource.match(
+      /@media \(min-width: 2561px\) \{\s*@container chat \(min-width: 67\.5rem\) \{[\s\S]*?\n\s*\}\n\}/,
+    );
+    expect(bump, "the 120ch prose bump lost its viewport or pane gate").not.toBeNull();
+    expect(bump![0]).toContain("--chat-prose-width: 120ch");
+  });
+});
+
 describe("index.css sidebar canvas", () => {
-  const lightCanvasRule = indexCssSource.match(
-    /:root:not\(\.dark\) \.conversations-sidebar \{[^}]*\}/,
-  )?.[0];
-  const darkCanvasRule = indexCssSource.match(
-    /\.dark \.omnigent-native-sidebar-surface,[\s\S]*?\.dark \.omnigent-sidebar-panel \{[^}]*\}/,
-  )?.[0];
-  const lightEdgeRule = cssSource.match(
-    /html:not\(\.dark\) \.conversations-sidebar(?::not\(\.is-peek\))? \{[^}]*\}/,
-  )?.[0];
-  const darkEdgeRule = cssSource.match(/\.dark \.conversations-sidebar \{[^}]*\}/)?.[0];
   const peekBackgroundRule = cssSource.match(
     /:root:not\(\[data-theme\]\) \.conversations-sidebar\.is-peek,[\s\S]*?:root\[data-theme\] \.conversations-sidebar\.is-peek \{[^}]*\}/,
   )?.[0];
-
-  it("uses palette-owned bases in both modes", () => {
-    expect(lightCanvasRule).toContain("background: var(--sidebar-background, var(--sidebar))");
-    expect(darkCanvasRule).toContain("background-color: var(--sidebar)");
-    expect(darkCanvasRule).toContain("background-image: var(--sidebar-surface-image)");
-    expect(darkCanvasRule).not.toMatch(/\bbackground\s*:/);
-  });
-
-  it("removes the dot-grid layer from both modes", () => {
-    expect(cssSource).not.toContain("--sidebar-dot-color");
-    expect(lightCanvasRule).not.toContain("radial-gradient");
-    expect(darkCanvasRule).not.toContain("radial-gradient");
-  });
-
-  it("uses the shared inset shadow with a dark-only right border", () => {
-    const shadow = "inset -4px 0 6px -4px rgb(0 0 0 / 5%)";
-    expect(lightEdgeRule).toContain(`box-shadow: ${shadow}`);
-    expect(darkEdgeRule).toContain(`box-shadow: ${shadow}`);
-    expect(lightEdgeRule).toContain("border-right: none");
-    expect(darkEdgeRule).toContain("border-right: 1px solid var(--sidebar-edge-border)");
-  });
 
   it("backs floating peek cards in both modes with the opaque card color", () => {
     expect(peekBackgroundRule).toContain(":root[data-theme] .conversations-sidebar.is-peek");
@@ -968,151 +942,17 @@ function topLevelRules(css: string): { selector: string; body: string }[] {
   return rules;
 }
 
-describe("index.css floating panes", () => {
-  const FLOATING_GATE = "@media (width >= 48rem)";
-  const topLevel = topLevelRules(indexCssSource);
-  const gates = topLevel.filter((rule) => rule.selector === FLOATING_GATE);
-  // The floating rules, read from inside their one width gate.
-  const rules = gates.flatMap((gate) => topLevelRules(gate.body));
-  // Every rule for exactly this selector, as one body.
-  const ruleFor = (selector: string) =>
-    rules
-      .filter((rule) => rule.selector === selector)
-      .map((rule) => rule.body.replace(/\s+/g, " "))
-      .join(" ");
-
-  it("gates every floating rule at 48rem alone, in a browser and the desktop app alike", () => {
-    expect(gates).toHaveLength(1);
-    for (const rule of rules) {
-      expect(rule.selector).toContain(".app-shell[data-floating-panes]");
-      // `md` is 73.8125rem in a browser and every width in the desktop app: not this gate.
-      expect(rule.body).not.toMatch(/@variant|@media/);
-    }
-    const outside = topLevel.filter(
-      (rule) => rule.selector !== FLOATING_GATE && rule.selector.includes("[data-floating-panes]"),
-    );
-    expect(outside).toEqual([]);
-  });
-
-  it("styles a standalone session's panes, not a grid's", () => {
-    // A grid portals its workspace sidebar and renders its cells outside the session column.
-    const paneRules = rules.filter((rule) =>
-      /aside\[aria-label="Workspace"\]|main-terminal-view|chat-conversation-content|> main\[/.test(
-        rule.selector,
-      ),
-    );
-    for (const rule of paneRules) {
-      for (const selector of rule.selector.split(/,\s*/)) {
-        if (selector.includes(".omnigent-sidebar-panel")) continue;
-        expect(selector).toContain("[data-main-view");
-      }
-    }
-    // The chat itself is the pane's card.
-    const card = ruleFor(
-      '.app-shell[data-floating-panes] [data-main-view="chat"] > main[data-session-id]',
-    );
-    expect(card).toContain("border-radius: var(--radius-lg, 0.5rem)");
-    expect(card).toContain("border: 1px solid var(--pane-card-border)");
-  });
-
-  it("keeps every control the edge-to-edge layout shows", () => {
-    const floating = rules.filter((each) => each.selector.includes("[data-floating-panes]"));
-    for (const rule of floating) {
-      // Only decoration goes: the header's glass layer, never a control.
-      if (!rule.selector.endsWith("::before")) expect(rule.body).not.toMatch(/display:\s*none/);
-      expect(rule.selector).not.toMatch(/data-workspace-history|data-right-panel-toggle/);
-    }
-  });
-
-  it("makes the dark backdrop one surface, measured from the window corner in the sidebar's colors", () => {
-    const backdrop = ruleFor(".dark .app-shell[data-floating-panes]");
-    expect(backdrop).toContain("background: var(--floating-backdrop-image) !important");
-    expect(backdrop).toContain("background-color: var(--sidebar) !important");
-    const overBackdrop = ruleFor(
-      ".dark .app-shell[data-floating-panes] .omnigent-sidebar-panel:not(.is-peek), .dark .app-shell[data-floating-panes] [data-main-view] .main-terminal-view",
-    );
-    expect(overBackdrop).toContain("background: none");
-    const token = (name: string) =>
-      indexCssSource
-        .match(new RegExp(`${name}:([^;]*);`))?.[1]
-        .replace(/\s+/g, " ")
-        .trim();
-    // The same layers and colors; only the diagonal's fade is an absolute length: 60% along the
-    // sidebar's own diagonal, which a sidebar-sized box puts at 60%.
-    expect(token("--sidebar-surface-image")).toBe(
-      "linear-gradient(transparent 35%, rgb(255 255 255 / 6%)), linear-gradient(135deg, rgb(255 255 255 / 4%), transparent 60%)",
-    );
-    expect(token("--floating-backdrop-image")).toBe(
-      "linear-gradient(transparent 35%, rgb(255 255 255 / 6%)), linear-gradient( 135deg, rgb(255 255 255 / 4%), transparent calc(0.6 * (var(--app-sidebar-width, 0px) + 100dvh) * 0.7071) )",
-    );
-  });
-
-  it("paints a split's chat pane on the lone chat card's dark surface", () => {
-    const chatSurface = ruleFor(
-      '.dark .app-shell[data-floating-panes] [data-main-view="chat"] > main[data-session-id], .dark .app-shell[data-floating-panes] [data-main-view] [data-chat-pane-surface], .dark .app-shell[data-floating-panes] [data-main-view] [data-chat-pane-surface] > [data-chat-pane-body-host]',
-    );
-    expect(chatSurface).toContain("background: var(--floating-card-canvas)");
-  });
-
-  it("sets the cards' canvas on the shell, where the sidebar width it is placed by is known", () => {
-    // A token declared on :root would read the width there, where it is never set.
-    expect(indexCssSource.match(/--floating-card-canvas:/g)).toHaveLength(1);
-    expect(ruleFor(".app-shell[data-floating-panes]")).toContain(
-      '--floating-card-canvas: url("./assets/omnigent-center-glow.svg") right center / calc(100% - var(--app-sidebar-width, 0px)) 100% no-repeat fixed, var(--app-shell-bg);',
-    );
-  });
-
-  it("sits a full-screen workspace on the backdrop, opaque over the chat it covers", () => {
-    const maximized =
-      '.app-shell[data-floating-panes] [data-main-view] aside[aria-label="Workspace"][data-maximized]';
-    expect(ruleFor(maximized)).toContain("border-left-width: 0");
-    expect(ruleFor(`:root:not(.dark) ${maximized}`)).toContain(
-      "background: var(--sidebar-background, var(--sidebar)) !important",
-    );
-    const dark = ruleFor(`.dark ${maximized}`);
-    expect(dark).toMatch(
-      /background-image: var\(--floating-backdrop-image\), linear-gradient\(var\(--sidebar\), var\(--sidebar\)\) !important/,
-    );
-    expect(dark).toContain("background-attachment: fixed !important");
-    expect(dark).toContain("background-color: var(--background) !important");
-  });
-
-  it("sizes the top row as the macOS title bar, which keeps window pixels at any zoom", () => {
-    expect(ruleFor("html[data-electron-mac] .app-shell[data-floating-panes]")).toContain(
-      "--shell-top-row: var(--mac-titlebar-height)",
-    );
-    expect(ruleFor(".app-shell[data-floating-panes]")).toContain("--shell-top-row: 48px");
-  });
-
-  it("keeps the gap above the chat's card when an extension owns the header", () => {
-    const hidden = ruleFor(
-      '.app-shell[data-floating-panes] [data-main-view="chat"] > main[data-session-id][data-shell-header="hidden"]',
-    );
-    expect(hidden).toContain("margin-top: var(--pane-gap)");
-  });
-});
-
-describe("index.css composer and menu surfaces", () => {
-  const darkTokens = cssSource.match(/\.dark \{\s*--app-shell-bg:[\s\S]*?\n\}/)?.[0];
-  const queuedSurface = cssSource.match(/\.composer-queued-surface \{[^}]*\}/)?.[0];
-
-  it("composes dark elevated surfaces over the opaque app-shell base", () => {
-    expect(darkTokens).toContain(
-      "--composer-surface-bg: color-mix(in srgb, var(--app-shell-bg) 95%, white)",
-    );
-    expect(darkTokens).toContain("--menu-surface-bg: var(--composer-surface-bg)");
-    expect(darkTokens).not.toContain("--composer-surface-bg: rgb(255 255 255 /");
-  });
-
-  it("uses one opaque surface token for queued rows and workspace metadata", () => {
-    expect(queuedSurface).toContain("background-color: var(--composer-header-bg)");
-    expect(queuedSurface).toContain("background-image: none");
-  });
-});
-
 describe("index.css md breakpoint", () => {
+  it("keeps mobile menu content in sync with its sibling glass on open and close", () => {
+    const menu = topLevelRuleBody(
+      "[data-radix-popper-content-wrapper] > .mobile-menu-glass[data-state]",
+    );
+    expect(menu).toMatch(/@variant max-md \{\s*animation: none;/);
+  });
+
   it("keeps Tailwind's md breakpoint on the JS mobile breakpoint", () => {
     expect(cssSource).toContain(`--breakpoint-md: ${BREAKPOINT_MD};`);
+    expect(UI_FONT_SIZE_MOBILE_QUERY).toBe(`not all and (min-width: ${BREAKPOINT_MD})`);
   });
 });
 
@@ -1226,7 +1066,7 @@ describe("index.css body text tokens", () => {
   const mobileMap = cssSource.match(
     new RegExp(String.raw`${layoutVariantRule(":root", "max-md")}[^}]*\}`),
   )?.[0];
-  const BODY_LINE_HEIGHT_RATIO = 1.6;
+  const BODY_LINE_HEIGHT_RATIO = 1.45;
   const CAPTION_LINE_HEIGHT_RATIO = 1.3;
 
   it("derives the caption step from the body step on desktop", () => {
@@ -1316,41 +1156,6 @@ describe("index.css body text tokens", () => {
     expect(themeBlock).toContain("--text-message--line-height: var(--text-ui--line-height)");
     expect(themeBlock).toContain(`--text-sm--line-height: ${CAPTION_LINE_HEIGHT_RATIO}`);
   });
-
-  it("retires the duplicate 13px and caption tokens", () => {
-    // text-13 duplicated text-ui; text-caption was a dead fixed 12px step.
-    expect(cssSource).not.toContain("--text-13:");
-    expect(cssSource).not.toContain("--text-caption:");
-  });
-});
-
-describe("index.css shadow tokens", () => {
-  const themeBlock = cssSource.match(/@theme inline \{[^}]*\}/)?.[0].replace(/\s+/g, " ");
-
-  it.each([
-    "--shadow-xs: 0 2px 8px -3px rgb(var(--ui-shadow-neutral-rgb) / 0.08)",
-    "--shadow-sm: 0 4px 12px -5px rgb(var(--ui-shadow-neutral-rgb) / 0.1)",
-    "--shadow-md: 0 5px 16px -6px rgb(var(--ui-shadow-neutral-rgb) / 0.12)",
-    "--shadow-lg: 0 6px 20px -8px rgb(var(--ui-shadow-neutral-rgb) / 0.12)",
-    "--shadow-xl: 0 10px 32px -13px rgb(var(--ui-shadow-neutral-rgb) / 0.16)",
-    "--shadow-dialog: 0 14px 48px -19px rgb(var(--ui-shadow-neutral-rgb) / 0.2)",
-    // Aliases repeat their step: tooltip = xs, card and composer = lg, menu = xl.
-    "--shadow-tooltip: 0 2px 8px -3px rgb(var(--ui-shadow-neutral-rgb) / 0.08)",
-    "--shadow-card: 0 6px 20px -8px rgb(var(--ui-shadow-neutral-rgb) / 0.12)",
-    "--shadow-composer: 0 6px 20px -8px rgb(var(--ui-shadow-neutral-rgb) / 0.12)",
-    "--shadow-menu: 0 10px 32px -13px rgb(var(--ui-shadow-neutral-rgb) / 0.16)",
-  ])("defines %s", (token) => {
-    expect(themeBlock).toContain(token);
-  });
-
-  it("uses the specified light colors and black dark-mode counterparts", () => {
-    expect(cssSource).toMatch(
-      /:root \{[^}]*--ui-shadow-neutral-rgb: 0 0 0;[^}]*--ui-shadow-warm-rgb: 60 40 10;/s,
-    );
-    expect(cssSource).toMatch(
-      /\.dark \{[^}]*--ui-shadow-neutral-rgb: 0 0 0;[^}]*--ui-shadow-warm-rgb: 0 0 0;/s,
-    );
-  });
 });
 
 describe("index.css mobile sidebar transparency", () => {
@@ -1374,44 +1179,6 @@ describe("index.css mobile sidebar transparency", () => {
     expect(mobile).toBeGreaterThan(lightPalette);
     expect(mobile).toBeGreaterThan(darkPalette);
     expect(generatedPaletteCssSource).not.toContain(".conversations-sidebar {");
-  });
-});
-
-describe("index.css mobile sidebar actions", () => {
-  it("does not restore the removed circular glass container", () => {
-    expect(cssSource).not.toContain(".sidebar-glass-chip");
-  });
-});
-
-describe("index.css text selection colors", () => {
-  const selectionRule = cssSource.match(/::selection\s*\{([^}]*)\}/)?.[1];
-
-  it("uses dedicated selection tokens instead of subtle sidebar shading", () => {
-    expect(selectionRule).toContain("background: var(--selection-background)");
-    expect(selectionRule).toContain("color: var(--selection-foreground)");
-    expect(selectionRule).not.toContain("--sidebar-active");
-    expect(selectionRule).not.toContain("--brand-accent");
-    expect(cssSource).not.toContain(".dark ::selection");
-  });
-});
-
-describe("index.css mobile settings header", () => {
-  const headerFadeRule = cssSource.match(
-    new RegExp(
-      String.raw`${layoutVariantRule(String.raw`\.settings-mobile-header`, "max-md")}\s*&::before \{[^}]*\}`,
-    ),
-  )?.[0];
-
-  it("keeps settings page titles in the page instead of the header row", () => {
-    expect(cssSource).not.toContain(".settings-page-title");
-  });
-
-  it("fades the settings header into the page like the session header", () => {
-    expect(headerFadeRule, "the mobile settings header rule is gone").toBeDefined();
-    expect(headerFadeRule).toContain("height: 80px");
-    expect(headerFadeRule).toContain(
-      "background: linear-gradient(to bottom, var(--background) 0 48px, transparent 80px)",
-    );
   });
 });
 

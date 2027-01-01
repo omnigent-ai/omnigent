@@ -1,5 +1,5 @@
-// A Factory board's project tools, Files and Team, opened from a rail of tabs on the board's
-// right edge. The open tool is the `tool` search parameter; the panel's width persists.
+// A Factory board's project tools open from tabs on its right edge.
+// The open tool is the `tool` search parameter; the panel's width persists.
 // On desktop the rail and open tool run the window's full height, beside the shell header.
 // Phones have no rail: a tool fills the screen.
 
@@ -11,28 +11,55 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { ClockIcon, FolderIcon, UsersIcon } from "lucide-react";
+import { BrainIcon, ClockIcon, FolderIcon, MessageCircleIcon, UsersIcon } from "lucide-react";
 import { create } from "zustand";
+import { useQuery } from "@tanstack/react-query";
+import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
+import { sessionQueryOptions } from "@/hooks/useSession";
+import { useProjects } from "@/hooks/useConversations";
+import type { Session } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { useParams, useSearchParams } from "@/lib/routing";
+import { AttentionDot } from "./FactoryAttentionBadges";
+import { FactoryAvatar } from "./FactoryAvatar";
+import { useProjectLeadToggle } from "./ProjectLeadButton";
+import { PROJECT_LEAD_TRIGGER_ATTRIBUTE, PROJECT_ID_PARAM } from "./projectHomeNavigation";
+import { resolvedSharedProjectId, sharedProjectLookupOptions } from "./useFactoryProject";
 
 /**
  * The tools in tab order. A tool marked unavailable keeps its entry but leaves the rail; a board
  * can also make a tool unavailable at runtime (see `unavailableTools`).
  * Files never shares the board with a ticket, so it takes Escape first; Team and Automations sit
- * beside a ticket and leave Escape to it.
+ * beside a ticket and leave Escape to it. A `dialog` tool opens over the board instead of beside it.
  */
 export const FACTORY_PROJECT_TOOLS = [
-  { id: "files", label: "Files", Icon: FolderIcon, available: true, ownsEscape: true },
-  { id: "team", label: "Team", Icon: UsersIcon, available: true, ownsEscape: false },
+  {
+    id: "files",
+    label: "Files",
+    Icon: FolderIcon,
+    available: true,
+    ownsEscape: true,
+    dialog: false,
+  },
+  { id: "team", label: "Team", Icon: UsersIcon, available: true, ownsEscape: false, dialog: false },
+  {
+    id: "memory",
+    label: "Memory",
+    Icon: BrainIcon,
+    available: true,
+    ownsEscape: false,
+    dialog: true,
+  },
   {
     id: "automations",
     label: "Automations",
     Icon: ClockIcon,
     available: true,
     ownsEscape: false,
+    dialog: false,
   },
 ] as const;
 export type FactoryProjectToolId = (typeof FACTORY_PROJECT_TOOLS)[number]["id"];
@@ -40,6 +67,7 @@ export type FactoryProjectToolId = (typeof FACTORY_PROJECT_TOOLS)[number]["id"];
 /** The `unavailableTools` default: every tool is available. */
 export const NO_UNAVAILABLE_TOOLS: ReadonlySet<FactoryProjectToolId> =
   new Set<FactoryProjectToolId>();
+const NO_ATTENTION: Partial<Record<FactoryProjectToolId, string>> = {};
 
 /** The narrowest a tool panel gets; the board keeps this much room beside it. */
 export const FACTORY_PROJECT_TOOL_MIN_WIDTH_PX = 320;
@@ -69,6 +97,11 @@ const KEY_STEPS: Partial<Record<string, -1 | 1>> = {
   ArrowDown: 1,
   ArrowRight: 1,
 };
+
+/** Whether a tool opens as a dialog, which leaves the board's layout as it is. */
+export function isDialogProjectTool(tool: FactoryProjectToolId | null): boolean {
+  return FACTORY_PROJECT_TOOLS.some((entry) => entry.id === tool && entry.dialog);
+}
 
 /**
  * The available tool a `tool` parameter names, not counting `unavailableTools`; anything else
@@ -100,6 +133,8 @@ export function FactoryProjectToolsRail({
   coversTicket = false,
   renderTool,
   unavailableTools = NO_UNAVAILABLE_TOOLS,
+  attention = NO_ATTENTION,
+  onLeadOpen,
 }: {
   children: ReactNode;
   /** The wrapper around the board and ticket panel, which bounds the ticket's width. */
@@ -117,19 +152,50 @@ export function FactoryProjectToolsRail({
   renderTool: (tool: FactoryProjectToolId) => ReactNode;
   /** Tools this board can't offer right now, which leave the rail. */
   unavailableTools?: ReadonlySet<FactoryProjectToolId>;
+  /** What waits on the viewer in a tool, which marks its tab and joins the tab's name. */
+  attention?: Partial<Record<FactoryProjectToolId | "lead", string>>;
+  /** Runs just before the Lead's chat opens, for closing anything it replaces. */
+  onLeadOpen?: () => void;
 }) {
   const phone = useIsMobileViewport();
+  const { projectName = "" } = useParams<{ projectName: string }>();
+  const [search] = useSearchParams();
+  const projects = useProjects({ enabled: false });
+  // Reads the board's lookup without fetching; the shared options keep any refetch real.
+  const shared = useQuery({ ...sharedProjectLookupOptions(projectName), enabled: false });
+  const projectId =
+    search.get(PROJECT_ID_PARAM) ??
+    projects.data?.find((project) => project.name === projectName)?.id ??
+    resolvedSharedProjectId(shared);
+  // Wider screens open the Lead from here, so every view reads the roster; phones use the
+  // header's button instead.
+  const leadToggle = useProjectLeadToggle(projectId ?? "", {
+    enabled: Boolean(projectId) && !phone,
+    onOpen: onLeadOpen,
+  });
+  const { lead } = leadToggle;
+  const leadSessionId = projectId ? leadToggle.sessionId : null;
+  const leadOpen = Boolean(leadSessionId) && leadToggle.open;
+  const leadAttention = attention.lead;
+  const leadLabel = leadAttention ? `Lead chat: ${leadAttention}` : "Lead chat";
+  // Reads the Lead session's harness only from the cache, so the badge never adds a request.
+  // It shares useSession's options so an invalidation refetch still runs the real fetch.
+  const { data: leadSession } = useQuery<Session>({
+    ...sessionQueryOptions(leadSessionId ?? null),
+    enabled: false,
+  });
   const panelId = useId();
   const tools = FACTORY_PROJECT_TOOLS.filter(
     (tool) => tool.available && !unavailableTools.has(tool.id),
   );
   const activeTool = tools.find((tool) => tool.id === selectedTool);
+  const panelTool = activeTool?.dialog ? undefined : activeTool;
   // The roving tab stop follows focus; until a tab is focused, it's the open tool's tab.
   const [focusedTab, setFocusedTab] = useState<number | null>(null);
   const selectedIndex = tools.findIndex((tool) => tool.id === selectedTool);
   const tabStop = focusedTab ?? Math.max(0, selectedIndex);
   const resize = useResizablePanel(
-    selectedTool !== null && !phone,
+    panelTool !== undefined && !phone,
     40,
     FACTORY_PROJECT_TOOL_MIN_WIDTH_PX,
     "factoryProjectToolPanelWidthPx",
@@ -165,49 +231,92 @@ export function FactoryProjectToolsRail({
   const tabs = phone ? null : (
     <div
       ref={tabsRef}
-      role="tablist"
-      aria-label="Project tools"
-      aria-orientation="vertical"
       // Collapsed, the tabs carry the sidebar's left edge; an open panel carries it otherwise.
-      className={cn("flex shrink-0 flex-col items-center gap-1 p-2", !activeTool && "border-l")}
+      className={cn("flex shrink-0 flex-col items-center gap-1 p-2", !panelTool && "border-l")}
       style={{ width: TABS_WIDTH, marginTop: TOOLS_RISE }}
     >
-      {tools.map((tool, index) => {
-        const selected = tool.id === selectedTool;
-        return (
-          <Tooltip key={tool.id}>
-            <TooltipTrigger asChild>
-              <button
-                type="button"
-                role="tab"
-                aria-label={tool.label}
-                aria-selected={selected}
-                aria-controls={selected ? panelId : undefined}
-                tabIndex={index === tabStop ? 0 : -1}
-                className={cn(
-                  "flex size-9 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
-                  selected && "bg-muted text-foreground",
-                )}
-                onClick={() => onSelectTool(selected ? null : tool.id)}
-                onFocus={() => setFocusedTab(index)}
-                onKeyDown={(event) => moveFocus(event, index)}
-              >
-                <tool.Icon aria-hidden className="size-4" />
-              </button>
-            </TooltipTrigger>
-            <TooltipContent side="left">{tool.label}</TooltipContent>
-          </Tooltip>
-        );
-      })}
+      {leadSessionId && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              aria-label={leadLabel}
+              aria-pressed={leadOpen}
+              aria-controls={leadOpen ? "project-session-panel" : undefined}
+              {...{ [PROJECT_LEAD_TRIGGER_ATTRIBUTE]: "" }}
+              className={cn(
+                "relative flex size-9 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
+                leadOpen && "bg-muted text-foreground",
+              )}
+              onClick={() => void leadToggle.toggle()}
+            >
+              {lead?.name ? (
+                <span aria-hidden className="relative inline-flex" data-testid="rail-lead-avatar">
+                  <FactoryAvatar name={lead.name} colorKey={lead.id} className="size-6" />
+                  {leadSession?.harness && (
+                    <span className="absolute -right-1 -bottom-1 grid size-3.5 place-items-center rounded-full border border-border/70 bg-background">
+                      <ComposerAgentIcon
+                        agent={{ name: leadSession.agentName ?? "", harness: leadSession.harness }}
+                        className="size-2.5"
+                      />
+                    </span>
+                  )}
+                </span>
+              ) : (
+                <MessageCircleIcon aria-hidden className="size-4" />
+              )}
+              {leadAttention && <AttentionDot corner />}
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="left">{leadLabel}</TooltipContent>
+        </Tooltip>
+      )}
+      <div
+        role="tablist"
+        aria-label="Project tools"
+        aria-orientation="vertical"
+        className="flex flex-col items-center gap-1"
+      >
+        {tools.map((tool, index) => {
+          const selected = tool.id === selectedTool;
+          const needs = attention[tool.id];
+          const name = needs ? `${tool.label}: ${needs}` : tool.label;
+          return (
+            <Tooltip key={tool.id}>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-label={name}
+                  aria-selected={selected}
+                  aria-controls={selected && !tool.dialog ? panelId : undefined}
+                  tabIndex={index === tabStop ? 0 : -1}
+                  className={cn(
+                    "relative flex size-9 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
+                    selected && "bg-muted text-foreground",
+                  )}
+                  onClick={() => onSelectTool(selected ? null : tool.id)}
+                  onFocus={() => setFocusedTab(index)}
+                  onKeyDown={(event) => moveFocus(event, index)}
+                >
+                  <tool.Icon aria-hidden className="size-4" />
+                  {needs && <AttentionDot corner />}
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="left">{name}</TooltipContent>
+            </Tooltip>
+          );
+        })}
+      </div>
     </div>
   );
 
-  const panel = activeTool && (
+  const panel = panelTool && (
     <section
       id={panelId}
       role="tabpanel"
-      aria-label={activeTool.label}
-      data-escape-owner={activeTool.ownsEscape || coversTicket ? "" : undefined}
+      aria-label={panelTool.label}
+      data-escape-owner={panelTool.ownsEscape || coversTicket ? "" : undefined}
       className={cn(
         "flex min-h-0 min-w-0 flex-col bg-background",
         phone ? "fixed inset-0 z-50" : "relative shrink-0 border-l",
@@ -227,7 +336,7 @@ export function FactoryProjectToolsRail({
           className="absolute inset-y-0 -left-1 z-20 w-2 touch-none cursor-col-resize rounded hover:bg-primary/15 focus-visible:bg-primary/15 focus-visible:outline-2 focus-visible:outline-ring"
         />
       )}
-      {renderTool(activeTool.id)}
+      {renderTool(panelTool.id)}
     </section>
   );
 
@@ -240,6 +349,7 @@ export function FactoryProjectToolsRail({
         {panel}
       </div>
       {tabs}
+      {activeTool?.dialog && renderTool(activeTool.id)}
     </div>
   );
 }

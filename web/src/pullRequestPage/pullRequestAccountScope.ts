@@ -88,6 +88,8 @@ export function forgetRepositoryAccounts(
 function withoutAccount(info: PullRequestInfo): PullRequestInfo {
   return {
     ...info,
+    // The next answer is the new account's: it shows even without the PR.
+    account_changed: true,
     ...(info.selected_account !== undefined ? { selected_account: null } : {}),
     ...(info.auth ? { auth: { ...info.auth, selected_account: null } } : {}),
   };

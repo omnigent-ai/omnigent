@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { showToast } from "@/components/ui/toast";
 import { useAutomationsEnabled } from "@/hooks/useConversations";
+import { runNowErrorMessage, showScheduledTaskActionFailed } from "@/hooks/useFactoryWatcher";
 import { useNow } from "@/hooks/useNow";
 import {
   useRunScheduledTaskNow,
@@ -21,7 +22,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { automationPagePath } from "@/lib/automationFromSession";
 import { sharedAutomationsListed } from "@/lib/permissionsApi";
 import { useNavigate } from "@/lib/routing";
-import { ScheduledTaskApiError, type ScheduledTask } from "@/lib/scheduledTasksApi";
+import type { ScheduledTask } from "@/lib/scheduledTasksApi";
 import { NO_UNAVAILABLE_TOOLS, type FactoryProjectToolId } from "./FactoryProjectToolsRail";
 
 const CreateScheduledTaskDialog = lazy(() =>
@@ -63,18 +64,13 @@ export function automationsFiledUnder(
 
 /**
  * The automations filed under *projectId* that the caller owns or that are shared with them. Reads
- * every page of the shared list, but not past a failure, which waits for Retry.
+ * one bounded page of the project's list at a time.
  */
 function useFiledAutomations(projectId: string) {
   const sharedAvailable = sharedAutomationsListed(useServerInfo());
   const own = useScheduledTasks();
-  const shared = useSharedScheduledTasks(sharedAvailable);
+  const shared = useSharedScheduledTasks(sharedAvailable, projectId);
   const { hasNextPage, isFetching, isError, fetchNextPage } = shared;
-  // The page count re-runs this when a page lands between two renders.
-  const loadedPages = shared.data?.pages.length ?? 0;
-  useEffect(() => {
-    if (sharedAvailable && hasNextPage && !isFetching && !isError) void fetchNextPage();
-  }, [sharedAvailable, hasNextPage, isFetching, isError, loadedPages, fetchNextPage]);
   const tasks = useMemo(
     () =>
       automationsFiledUnder(projectId, [
@@ -85,11 +81,17 @@ function useFiledAutomations(projectId: string) {
   );
   return {
     tasks,
-    loading: own.isPending || (sharedAvailable && (shared.isPending || (hasNextPage && !isError))),
+    loading: own.isPending || (sharedAvailable && shared.isPending),
+    hasMore: sharedAvailable && hasNextPage,
+    loadingMore: isFetching,
+    loadMore: () => void fetchNextPage(),
     failed: own.isError || (sharedAvailable && isError),
     retry: () => {
       void own.refetch();
-      if (sharedAvailable) void shared.refetch();
+      if (sharedAvailable) {
+        if (shared.isFetchNextPageError) void shared.fetchNextPage();
+        else void shared.refetch();
+      }
     },
   };
 }
@@ -110,7 +112,8 @@ export function FactoryProjectAutomations({
   focusOnOpen: boolean;
   onClose: () => void;
 }) {
-  const { tasks, loading, failed, retry } = useFiledAutomations(projectId);
+  const { tasks, loading, failed, retry, hasMore, loadingMore, loadMore } =
+    useFiledAutomations(projectId);
   const heading = useRef<HTMLHeadingElement>(null);
   const focusHeading = useRef(focusOnOpen);
   const [creating, setCreating] = useState(false);
@@ -123,6 +126,11 @@ export function FactoryProjectAutomations({
         <h2 ref={heading} tabIndex={-1} className="mr-auto text-base font-medium outline-none">
           Automations
         </h2>
+        {owner && (
+          <Button variant="outline" size="sm" onClick={() => setCreating(true)}>
+            New automation
+          </Button>
+        )}
         <Button size="icon-sm" variant="ghost" aria-label="Close automations" onClick={onClose}>
           <XIcon className="size-4" />
         </Button>
@@ -149,18 +157,19 @@ export function FactoryProjectAutomations({
                 ))}
               </ul>
             ) : (
-              !failed && (
+              !failed &&
+              !hasMore && (
                 <div className="flex flex-col items-start gap-3 text-sm">
                   <p className="text-muted-foreground">
                     No automations are filed in this project yet.
                   </p>
-                  {owner && (
-                    <Button variant="outline" size="sm" onClick={() => setCreating(true)}>
-                      New automation
-                    </Button>
-                  )}
                 </div>
               )
+            )}
+            {hasMore && !failed && (
+              <Button variant="outline" size="sm" disabled={loadingMore} onClick={loadMore}>
+                Load more automations
+              </Button>
             )}
           </>
         )}
@@ -206,7 +215,13 @@ function AutomationRow({ task }: { task: ScheduledTask }) {
         onPauseToggle={(target) =>
           update.mutate(
             { id: target.id, input: { state: target.state === "paused" ? "active" : "paused" } },
-            { onError: () => showToast("Couldn't update the automation") },
+            {
+              onError: (error) =>
+                showScheduledTaskActionFailed(
+                  target.state === "paused" ? "resume the automation" : "pause the automation",
+                  error,
+                ),
+            },
           )
         }
         onRunNow={(target) =>
@@ -215,12 +230,7 @@ function AutomationRow({ task }: { task: ScheduledTask }) {
               showToast(
                 "Run triggered, it will start shortly. Open automation details to check run history.",
               ),
-            onError: (error) =>
-              showToast(
-                error instanceof ScheduledTaskApiError && error.status === 409
-                  ? "This run is already in progress"
-                  : "Couldn't start the run",
-              ),
+            onError: (error) => showToast(runNowErrorMessage(target, error)),
           })
         }
       />

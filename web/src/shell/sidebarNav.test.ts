@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Conversation } from "@/hooks/useConversations";
+import type { Conversation, SessionSortBy } from "@/hooks/useConversations";
 import { clearOptimisticTitles, recordOptimisticTitle } from "@/lib/optimisticTitles";
+import { LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ } from "@/lib/permissionsApi";
 import { orderSessionFamilies } from "@/lib/sessionFamilies";
 import type { SidebarCustomOrder } from "@/lib/sidebarViewPreferences";
 import {
@@ -15,6 +16,7 @@ import {
   groupConversations,
   getConversationAgentType,
   customSortOrder,
+  isOwnedByViewer,
   isSharedAutomationRun,
   migratePinnedConversationIds,
   moveCustomOrder,
@@ -116,6 +118,24 @@ describe("computeNextActiveOverride", () => {
 
   it("drops the override while the new active chat hasn't loaded yet", () => {
     expect(computeNextActiveOverride("c", [a, b], { id: "a", updatedAt: 100 })).toBeNull();
+  });
+});
+
+describe("isOwnedByViewer", () => {
+  it("prefers the owner, then reads the viewer's own grant level", () => {
+    const me = "me@example.com";
+    const cases: [string, Parameters<typeof isOwnedByViewer>[0], boolean][] = [
+      ["the viewer's own row", { owner: me }, true],
+      ["another owner's row", { owner: "other@example.com" }, false],
+      ["no owner or level (permissions off)", {}, true],
+      ["no owner, owner level", { owner: null, permission_level: LEVEL_OWNER }, true],
+      // No owner-level grant left: the server sends owner: null with the viewer's own grant.
+      ["no owner, read grant", { owner: null, permission_level: LEVEL_READ }, false],
+      ["no owner, edit grant", { owner: null, permission_level: LEVEL_EDIT }, false],
+    ];
+    for (const [name, row, owned] of cases) {
+      expect(isOwnedByViewer(row, me), name).toBe(owned);
+    }
   });
 });
 
@@ -952,6 +972,37 @@ it("keeps nested drafts at the representative's active or frozen sort position",
   ).toEqual(["conv_b", "conv_a", "temp:draft"]);
 });
 
+it("orders nested sessions by the selected ordering beneath their head and drafts", () => {
+  const family = { id: "family", representative_id: "parent", pinned: false };
+  const row = (id: string, createdAt: number, updatedAt: number, extra = {}): Conversation => ({
+    ...conversation(id, id, new Date(0)),
+    created_at: createdAt,
+    updated_at: updatedAt,
+    family,
+    ...extra,
+  });
+  const rows = [
+    row("parent", 10, 20),
+    row("older", 20, 50),
+    row("newer", 30, 40),
+    row("temp:draft", 60, 20, { provisional: true }),
+    row("other", 25, 45, { family: undefined }),
+  ];
+  const order = (sortBy: SessionSortBy, activeOverride: ActiveChatOverride | null = null) =>
+    orderSessionFamilies(sortConversations(rows, activeOverride, null, sortBy)).map((c) => c.id);
+
+  expect(order("updated_at")).toEqual(["parent", "temp:draft", "older", "newer", "other"]);
+  expect(order("created_at")).toEqual(["parent", "temp:draft", "newer", "older", "other"]);
+  // The open nested session holds its slot until you navigate away.
+  expect(order("updated_at", { id: "older", updatedAt: 35 })).toEqual([
+    "other",
+    "parent",
+    "temp:draft",
+    "newer",
+    "older",
+  ]);
+});
+
 describe("Custom order", () => {
   // Whole-second server timestamps, as the API returns them.
   const row = (id: string, createdAt: number, updatedAt = createdAt): Conversation => ({
@@ -1196,14 +1247,14 @@ describe("automation runs shared with the viewer", () => {
   });
 
   it("files a shared run only in the default automation folder, when asked", () => {
-    const run = session({ [LAUNCH]: "st_1", omni_project: "Alpha" });
+    const run = { ...session({ [LAUNCH]: "st_1" }), project_id: "Alpha" };
     const automation = { id: "p_1", name: "Omnigent Automation" };
     expect(sessionInSidebarFolder(run, automation, "bob@example.com", true)).toBe(true);
     expect(sessionInSidebarFolder(run, automation, "bob@example.com", false)).toBe(false);
     // Not where its owner filed it.
-    expect(sessionInSidebarFolder(run, { id: null, name: "Alpha" }, "bob@example.com", true)).toBe(
-      false,
-    );
+    expect(
+      sessionInSidebarFolder(run, { id: "Alpha", name: "Alpha" }, "bob@example.com", true),
+    ).toBe(false);
   });
 
   it("places the default automation folder where a new project would go", () => {
@@ -1211,7 +1262,11 @@ describe("automation runs shared with the viewer", () => {
       { id: "p_a", name: "Alpha" },
       { id: "p_z", name: "Zeta" },
     ];
-    const placeholder = { id: null, name: "Omnigent Automation", placeholder: true };
+    const placeholder = {
+      id: null,
+      name: "Omnigent Automation",
+      placeholder: true,
+    };
     expect(withAutomationFolder(projects, true, false)).toEqual([
       projects[0],
       placeholder,
@@ -1225,7 +1280,7 @@ describe("automation runs shared with the viewer", () => {
     // A manual order puts unranked projects last.
     expect(withAutomationFolder(projects, true, true)).toEqual([...projects, placeholder]);
     expect(withAutomationFolder(projects, false, false)).toBe(projects);
-    const existing = [{ id: null, name: "Omnigent Automation" }];
+    const existing = [{ id: "Omnigent Automation", name: "Omnigent Automation" }];
     expect(withAutomationFolder(existing, true, false)).toBe(existing);
   });
 });

@@ -3,46 +3,23 @@
 // against the target's current facts, then runs it.
 
 import { useEffect } from "react";
-import { toast } from "sonner";
 import { PermissionsModal } from "@/components/PermissionsModal";
-import { CODE_EDITORS, launchEditorLink } from "@/lib/editorLinks";
 import { useRebasePath } from "@/lib/routing";
-import { revealInFileManager } from "../RevealInFileManager";
-import { isCommandAvailable } from "@/store/paletteCommands";
-import { copyWithToast } from "./copyWithToast";
-import { openFileShare, setFileShareOpen, useFileShareStore } from "./fileShareStore";
-import { rememberPreferredEditor } from "./preferredEditor";
-import { fileCommandsById, isShareableWorkspacePath, OPEN_IN_EDITOR } from "./model";
+import { setFileShareOpen, useFileShareStore } from "./fileShareStore";
 import {
   claimFileAction,
   type FileActionRequest,
-  type HostedFileCommandId,
   nextFileActionRequest,
   useFileActionStore,
   useRegisterFileActionHost,
 } from "./fileActionStore";
 import { useFocusedFile } from "./focusedFile";
-import { pathToCopy } from "./target";
 import { useFileCommandsForTarget } from "./useFileCommands";
-import { fileCommandFacts, fileEditorLink, useFileCommandEnvironment } from "./useFileCommandFacts";
+import { useFileCommandEnvironment } from "./useFileCommandFacts";
 import { useFilePaletteCommands } from "./useFilePaletteCommands";
+import { runFileAction } from "./runFileAction";
 
-/**
- * A link that opens `relativePath` in session `conversationId`'s viewer,
- * keeping `linkState`'s other query parameters.
- */
-export function fileLink(
-  conversationId: string,
-  relativePath: string,
-  rebasePath: (path: string) => string,
-  linkState = "",
-  origin = window.location.origin,
-): string {
-  const url = new URL(rebasePath(`/c/${conversationId}`), origin);
-  url.search = linkState;
-  url.searchParams.set("file", relativePath);
-  return url.toString();
-}
+export { fileLink } from "./runFileAction";
 
 /** Offers the focused Files row's or file link's actions in ⌘K. */
 function useFocusedFilePaletteCommands() {
@@ -82,68 +59,16 @@ function FileShareDialog() {
 }
 
 function FileActionRunner({ request }: { request: FileActionRequest }) {
-  const { target, command, linkState } = request;
+  const { target } = request;
   const rebasePath = useRebasePath();
   const environment = useFileCommandEnvironment(target.hostId, target.conversationId);
 
   useEffect(() => {
     // StrictMode runs this effect twice; only the first run claims the request.
     if (!claimFileAction(request)) return;
-    // An action that stopped applying since the request was made doesn't run; a greyed one
-    // says why. Share's session and workspace rules are checked again here.
-    const facts = fileCommandFacts(target, environment, { shareable: true });
-    const { availability } = fileCommandsById(facts)[command];
-    if (!isCommandAvailable(availability)) {
-      if (availability.available === false && availability.reason) toast(availability.reason);
-      return;
-    }
-    runFileAction(command);
+    runFileAction(request, environment, rebasePath);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once per request
   }, []);
-
-  function runFileAction(id: HostedFileCommandId) {
-    const { relativePath, absolutePath, conversationId } = target;
-    switch (id) {
-      case "copy-path":
-      case "copy-relative-path": {
-        // Each copies the other's path when its own isn't known, and says which it copied;
-        // a repository file's path, such as a pull request's, is its full path.
-        const copied = pathToCopy(target, id);
-        if (copied?.absolute || (copied && target.repositoryFile && id === "copy-path")) {
-          copyWithToast(copied.text, "Copied path", "Couldn't copy the path");
-        } else if (copied) {
-          copyWithToast(copied.text, "Copied relative path", "Couldn't copy the relative path");
-        }
-        return;
-      }
-      case "copy-link":
-        if (relativePath !== null && conversationId !== null) {
-          copyWithToast(
-            fileLink(conversationId, relativePath, rebasePath, linkState),
-            "Link copied",
-            "Couldn't copy the link",
-          );
-        }
-        return;
-      case "share":
-        if (conversationId !== null && isShareableWorkspacePath(relativePath)) {
-          openFileShare({ conversationId, relativePath });
-        }
-        return;
-      case "reveal":
-        if (target.hostId !== null && absolutePath !== null) {
-          revealInFileManager({ hostId: target.hostId, path: absolutePath });
-        }
-        return;
-      default: {
-        const editor = CODE_EDITORS.find(({ id: editorId }) => OPEN_IN_EDITOR[editorId] === id);
-        const url = editor && fileEditorLink(editor.id, target, environment);
-        if (!editor || !url) return;
-        rememberPreferredEditor(editor.id);
-        launchEditorLink(url);
-      }
-    }
-  }
 
   return null;
 }

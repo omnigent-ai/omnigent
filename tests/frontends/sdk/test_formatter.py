@@ -26,12 +26,10 @@ from omnigent_ui_sdk.terminal._formatter import (
     StreamingText,
     StreamLive,
     StreamReplace,
-    _LeftHeading,
 )
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.padding import Padding
-from rich.style import Style
 from rich.text import Text
 
 
@@ -381,6 +379,67 @@ def test_format_tool_group_no_output() -> None:
     assert len(items) == 1
 
 
+@pytest.mark.parametrize(
+    "args_summary", ["echo '[/dim]'", "printf '[bold]x[/bold]'", "echo ok # \\"]
+)
+def test_format_tool_group_renders_markup_like_args_literally(args_summary: str) -> None:
+    """Bracketed or backslash-terminated tool args on the ``⏵`` line are text, not markup."""
+    fmt = RichBlockFormatter()
+    group = ToolGroup(
+        executions=[
+            ToolExecution(
+                name="Bash",
+                arguments={"command": args_summary},
+                args_summary=args_summary,
+                call_id="c1",
+                agent_name="coder.worker",
+                executed_by="server",
+                output=None,
+            ),
+        ]
+    )
+    (line,) = fmt.format(group)
+    assert isinstance(line, Text)
+    assert line.plain == f"   coder.worker → ⏵ Bash({args_summary})", (
+        f"tool args must survive rendering unchanged; got {line.plain!r}"
+    )
+    prefix = "   coder.worker → "
+    assert [(s.start, s.end, str(s.style)) for s in line.spans] == [
+        (3, len(prefix), fmt.muted),
+        (len(prefix), len(prefix) + len("⏵ Bash"), fmt.accent),
+        (len(prefix) + len("⏵ Bash"), len(line.plain), "dim"),
+    ]
+
+
+def test_format_tool_group_renders_markup_like_names_literally() -> None:
+    """Tool and sub-agent names on the ``⏵`` line are escaped like the args."""
+    fmt = RichBlockFormatter()
+    group = ToolGroup(
+        executions=[
+            ToolExecution(
+                name="run[/dim]",
+                arguments={},
+                args_summary="ls",
+                call_id="c1",
+                agent_name="coder.[bold]worker",
+                executed_by="server",
+                output=None,
+            ),
+        ]
+    )
+    (line,) = fmt.format(group)
+    assert isinstance(line, Text)
+    assert line.plain == "   coder.[bold]worker → ⏵ run[/dim](ls)", (
+        f"tool and agent names must survive rendering unchanged; got {line.plain!r}"
+    )
+    prefix = "   coder.[bold]worker → "
+    assert [(s.start, s.end, str(s.style)) for s in line.spans] == [
+        (3, len(prefix), fmt.muted),
+        (len(prefix), len(prefix) + len("⏵ run[/dim]"), fmt.accent),
+        (len(prefix) + len("⏵ run[/dim]"), len(line.plain), "dim"),
+    ]
+
+
 def test_duplicate_tool_call_renders_call_line_once() -> None:
     """
     Regression: sessions API emits ``function_call`` twice per tool —
@@ -654,12 +713,6 @@ def test_show_agent_labels_not_for_root() -> None:
     items = fmt.format(block)
     # Just the StreamLive, no label.
     assert len(items) == 1
-
-
-def test_custom_accent_color() -> None:
-    """Custom accent color is used."""
-    fmt = RichBlockFormatter(accent_color="#ff0000")
-    assert fmt.accent == "#ff0000"
 
 
 def test_welcome_message() -> None:
@@ -1151,26 +1204,6 @@ def test_left_heading_gray_levels_have_color(level: int) -> None:
         f"h{level} missing #888888 foreground color. Expected "
         f"truecolor sequence 38;2;136;136;136.\nrender:\n{output!r}"
     )
-
-
-def test_left_heading_styles_dict_covers_all_levels() -> None:
-    """_HEADING_STYLES has entries for h1–h6. If one is missing,
-    the heading silently vanishes (the method yields nothing for
-    unknown tags).
-    """
-    for tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-        assert tag in _LeftHeading._HEADING_STYLES, (
-            f"{tag!r} missing from _HEADING_STYLES — headings at this "
-            f"level would silently disappear in rendered Markdown."
-        )
-
-
-def test_left_heading_styles_are_all_style_instances() -> None:
-    """Every entry in _HEADING_STYLES must be a rich.style.Style."""
-    for tag, style in _LeftHeading._HEADING_STYLES.items():
-        assert isinstance(style, Style), (
-            f"_HEADING_STYLES[{tag!r}] is {type(style).__name__}, expected Style."
-        )
 
 
 # ── Diamond paragraph splitting tests ────────────────────

@@ -8,9 +8,10 @@ export type SubAgentReadStage = "descendants" | "member_pull_requests";
 /**
  * What asked for the read: `initial`, its first load; `refresh`, of data already shown; `open`, a
  * PR opened in its own place whose sub-agent links the cache hadn't answered for; `composer`, the
- * composer's PR chip, counting the sub-agents' PRs while the list is closed.
+ * composer's PR chip, counting the sub-agents' PRs while the list is closed; `panel`, the Agents
+ * panel's tree listing. Readers share one cached tree, so the label names whichever one's read ran.
  */
-export type SubAgentReadTrigger = "initial" | "refresh" | "open" | "composer";
+export type SubAgentReadTrigger = "initial" | "refresh" | "open" | "composer" | "panel";
 
 /** The closed failure categories. `http` means the server answered with a status. */
 export type SubAgentReadReason = "http" | "network" | "invalid_response" | "other";

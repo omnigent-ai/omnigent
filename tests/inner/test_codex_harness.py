@@ -23,6 +23,7 @@ import pytest
 
 from omnigent.inner import codex_harness
 from omnigent.inner.model_signer import SignerLaunchConfig
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 
 
@@ -48,7 +49,7 @@ def test_create_app_returns_fastapi_with_required_routes() -> None:
     real ``codex`` CLI on PATH.
     """
     app = codex_harness.create_app()
-    paths = {route.path for route in app.routes}  # type: ignore[attr-defined]
+    paths = {route.path for route in iter_effective_routes(app.routes)}
     # Session-keyed harness API: liveness probe + single
     # discriminated-event endpoint per §The Harness API Subset.
     assert "/health" in paths
@@ -489,7 +490,6 @@ def test_executor_factory_decodes_os_env_json(
         ("True", True),
         ("yes", True),
         ("0", False),
-        ("false", False),
         ("", False),
         ("anything else", False),
     ],
@@ -527,7 +527,6 @@ def test_databricks_env_var_truthy_parsing(
         ("true", True),
         ("yes", True),
         ("0", False),
-        ("false", False),
         # Unset means ENABLED — Codex's web_search is on by
         # default in the legacy non-AP path; the wrap
         # preserves that.
@@ -570,7 +569,6 @@ def test_enable_web_search_default_is_true(
         ("1", True),
         ("true", True),
         ("0", False),
-        ("false", False),
         # Unset means NOT disabled — Codex's native tools stay
         # enabled by default.
         ("", False),

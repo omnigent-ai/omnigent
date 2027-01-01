@@ -24,6 +24,7 @@ vi.mock("@/hooks/useHostSshTarget", () => ({ useHostSshTarget: () => null }));
 vi.mock("@/lib/clipboard", () => ({ copyText: copyTextMock }));
 
 import { useSession } from "@/hooks/useSession";
+import { SANDBOXED_REASON } from "./BrowseLocationBar";
 import { FilesPanel, fileListStatus, revealFolderInFilesPanel } from "./FilesPanel";
 import { FilesPanelDrawer } from "./FilesPanelDrawer";
 import { FolderTree } from "./FolderTree";
@@ -74,7 +75,9 @@ let sandboxStarting = false;
 vi.mock("@/hooks/useSessionReconnect", () => ({
   useSandboxStarting: () => sandboxStarting,
 }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: vi.fn(() => ({ session: { hostId: "host_test" } })),
 }));
 
@@ -1689,10 +1692,10 @@ describe("FilesPanel browse location", () => {
     roots: [{ path: "/home/user/proj", access: "write", origin: "cwd" }],
   };
 
-  it("stays a plain label when the session has nowhere else to go", () => {
+  it("stays a plain label when the session has nowhere else to go", async () => {
     // A confined agent with no declared grants can only ever see its
-    // workspace, so the navigation affordance must not appear at all --
-    // the panel looks exactly as it did before this control existed.
+    // workspace, so the path browser must not appear, and the up-arrow
+    // says why it can't leave the workspace.
     renderPanel({
       conversationId: "conv_confined",
       files: [],
@@ -1702,7 +1705,20 @@ describe("FilesPanel browse location", () => {
 
     expect(screen.queryByTestId("browse-location-path")).toBeNull();
     expect(screen.getByText("proj")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Go to parent folder" })).toBeDisabled();
+    const up = screen.getByRole("button", { name: "Go to parent folder" });
+    expect(up).toHaveAttribute("aria-disabled", "true");
+    act(() => up.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(SANDBOXED_REASON);
+
+    fireEvent.pointerDown(up);
+    fireEvent.click(up);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(SANDBOXED_REASON);
+    expect(screen.getByText("proj")).toBeInTheDocument();
+    expect(useAllFilesMock).not.toHaveBeenCalledWith(
+      "conv_confined",
+      expect.anything(),
+      "/home/user",
+    );
   });
 
   it("shows the full path, clickable, when the session is unconfined", () => {

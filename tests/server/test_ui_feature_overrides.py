@@ -18,6 +18,23 @@ _DEFINITIONS_FILE = Path("server/feature_flags.py")
 _NOT_GATES = {
     # The SPA's route prefixes, so `/canvas` falls back to index.html.
     ("canvas", "server/app.py", '"canvas",'),
+    # The request field the web's metadata client marks its calls with, named like its flag.
+    (
+        "pull_request_metadata_sdk",
+        "host/workspace_pull_request_input.py",
+        'request, "pull_request_metadata_sdk", False',
+    ),
+    (
+        "pull_request_metadata_sdk",
+        "host/workspace_pull_request_input.py",
+        'if getattr(request, "pull_request_metadata_sdk", False) is not True:',
+    ),
+    (
+        "pull_request_metadata_sdk",
+        "runner/pull_request_metadata.py",
+        "return name in STAMPED_METHODS and "
+        'getattr(request, "pull_request_metadata_sdk", False) is True',
+    ),
 }
 
 
@@ -93,10 +110,10 @@ def test_each_listed_feature_is_visible_to_the_frontend(name: str) -> None:
 
 
 def test_follows_extraction_reads_entries_and_rejects_dynamic_ones() -> None:
-    source = 'const UI_FEATURE_FOLLOWS = { floating_panes: "workspace_sidebar_v2" };'
-    assert _follows_from_source(source) == {"floating_panes": "workspace_sidebar_v2"}
+    source = 'const UI_FEATURE_FOLLOWS = { floating_composer: "quick_pick_palette" };'
+    assert _follows_from_source(source) == {"floating_composer": "quick_pick_palette"}
     with pytest.raises(AssertionError, match="static features"):
-        _follows_from_source("const UI_FEATURE_FOLLOWS = { floating_panes: leader };")
+        _follows_from_source("const UI_FEATURE_FOLLOWS = { floating_composer: leader };")
 
 
 @pytest.mark.parametrize("name", _overridable_features())

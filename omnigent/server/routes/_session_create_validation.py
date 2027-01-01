@@ -12,13 +12,17 @@ import asyncio
 import logging
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
+from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE
+from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE, identity_launch_label_updates
+from omnigent.harness_aliases import canonicalize_harness
 from omnigent.models.model_override import validate_model_override
+from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, local_single_user_enabled
 from omnigent.server.proactive_agent import reject_proactive_agent_id
@@ -29,11 +33,29 @@ from omnigent.stores.project_store import ProjectStore
 from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
 
 if TYPE_CHECKING:
-    from omnigent.entities import Conversation
+    from omnigent.entities import Conversation, Project
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.spec import AgentSpec
 
 _logger = logging.getLogger(__name__)
+
+
+def permission_mode_skips_approval(mode: str | None, *, harness: str | None) -> bool:
+    """Judge normalized launch modes conservatively for exact-value harnesses."""
+    harness = canonicalize_harness(harness)
+    if mode is None:
+        return harness == "cursor"
+    normalized = mode.strip()
+    if harness == "cursor":
+        normalized = normalized or "auto"
+        if normalized == "auto":
+            return True
+    elif harness == "genie":
+        normalized = normalized or "full-access"
+    elif mode != normalized and harness not in {"acp", *ACP_CLI_HARNESSES}:
+        # Other launch paths retain exact values or have no known normalization contract.
+        return True
+    return normalized in APPROVAL_SKIPPING_PERMISSION_MODES
 
 
 @dataclass(frozen=True)
@@ -48,6 +70,10 @@ class ProjectCreateResolution:
     project_id: str | None = None
     project_identity_id: str | None = None
     project_identity_active_session_id: str | None = None
+    project: Project | None = None
+    factory_active: bool | None = None
+    # Server-set labels, applied after the create's reserved-label check.
+    launch_labels: dict[str, str] = dataclass_field(default_factory=dict)
 
 
 class IdentitySessionTaken(OmnigentError):
@@ -118,7 +144,7 @@ async def resolve_project_session_create(
         # Scope-derived filing must not opt into saved launch defaults.
         if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
             raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
-        return ProjectCreateResolution(body=body, project_id=project_id)
+        return ProjectCreateResolution(body=body, project_id=project_id, project=project)
 
     # Nested agents inherit filing, while the composer or MCP chooses their placement.
     config = {} if getattr(body, "sibling_source_id", None) else project.config
@@ -127,10 +153,11 @@ async def resolve_project_session_create(
         getattr(body, "host_type", None) == "managed"
         and getattr(body, "parent_session_id", None) is None
     )
-    repository = _saved_managed_repository(config) if managed else None
+    repository = saved_managed_repository(config) if managed else None
     identity_id = getattr(body, "project_identity_id", None)
     identity_updates: dict[str, Any] = {}
     identity_active: str | None = None
+    factory_active = None
     if identity_id is not None and factory is not None and factory.enabled_for(project.user_id):
         if getattr(body, "parent_session_id", None) is not None:
             raise OmnigentError(
@@ -141,10 +168,16 @@ async def resolve_project_session_create(
             project,
             identity_id,
             explicit=fields_set,
+            request_fields=(
+                {"harness_override": getattr(body, "harness_override", None)}
+                if "harness_override" in fields_set
+                else None
+            ),
             source_session_id=source_session_id,
             from_agent=from_agent,
             managed=managed,
         )
+        factory_active = True
         identity_id, identity_updates = start.identity_id, start.fields
         identity_active = start.active_session_id
         from omnigent.factory.role_launch import require_role_launch_flags
@@ -174,6 +207,8 @@ async def resolve_project_session_create(
         and saved_provider in launchable_sandbox_providers
     ):
         updates["sandbox_provider"] = saved_provider
+    # Kept out of the request's labels, which the create's reserved-label check reads.
+    launch_labels = identity_launch_label_updates(updates.pop("labels", None))
     resolved_data = body.model_dump()
     resolved_data.update(updates)
     # Re-validate project hints because config is intentionally stored as
@@ -205,6 +240,9 @@ async def resolve_project_session_create(
         project_id=project_id,
         project_identity_id=identity_id,
         project_identity_active_session_id=identity_active,
+        project=project,
+        factory_active=factory_active,
+        launch_labels=launch_labels,
     )
 
 
@@ -305,7 +343,7 @@ async def authorize_role_continuation(
     return source
 
 
-def _saved_managed_repository(config: dict[str, Any]) -> str | None:
+def saved_managed_repository(config: dict[str, Any]) -> str | None:
     """The project's saved repository as a managed workspace, or ``None``.
 
     A malformed saved value is ignored rather than failing the create, since
@@ -566,13 +604,14 @@ async def _authorize_host_for_workspace(
     host_id: str,
     host_store: Any | None,
     host_registry: Any,
+    host: Any | None = None,
 ) -> str | None:
     """
     Authorize host ownership and classify a wrong-replica landing.
 
     Ownership runs FIRST — before any agent-spec load or the
     ``host.stat`` round-trip the caller performs next. A non-owner must
-    be rejected (403/404 via the shared ``resolve_host_owner``) before
+    be rejected (403/404 via the shared ``require_host_owner``) before
     we touch the host or even read the agent bundle (cross-user host
     probe).
 
@@ -581,20 +620,18 @@ async def _authorize_host_for_workspace(
     :param host_store: Persistent host registrations; ``None`` skips
         the ownership check (minimal test wirings).
     :param host_registry: Live host tunnels on this replica.
+    :param host: The host's row, if the caller read it this request.
     :returns: The host's display name for error messages, or ``None``.
     :raises WrongReplicaError: When the host is live but its tunnel is on
         another replica.
     """
-    from omnigent.server.routes._host_launch import resolve_host_owner
+    from omnigent.server.routes._host_launch import require_host_owner
 
     if host_store is None:
         return None
-    host = await asyncio.to_thread(
-        resolve_host_owner,
-        user_id=user_id,
-        host_id=host_id,
-        host_store=host_store,
-    )
+    if host is None:
+        host = await asyncio.to_thread(host_store.get_host, host_id)
+    host = require_host_owner(host, user_id=user_id)
     # Wrong-replica classification, same as the /v1/hosts/* endpoints and
     # RunnerRouter: validate_workspace does a local host_registry miss
     # → "host is offline" (invalid_input), which the client can't recover
@@ -650,8 +687,10 @@ async def validate_existing_host_workspace(
     agent_cache: AgentCache | None,
     host_store: Any | None,
     host_registry: Any | None,
+    host: Any | None = None,
 ) -> str:
-    """Validate a connected-host workspace against the agent's os_env boundary."""
+    """Validate a connected-host workspace against the agent's os_env boundary. *host* is
+    the host's row, if the caller read it this request."""
     workspace = _require_absolute_host_workspace(workspace)
     if agent_cache is None:
         # Should never happen in production — the route factory always wires
@@ -672,6 +711,7 @@ async def validate_existing_host_workspace(
         host_id=host_id,
         host_store=host_store,
         host_registry=host_registry,
+        host=host,
     )
 
     # Read the agent's os_env.cwd — None when the spec has no os_env block

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -19,6 +19,13 @@ _CODEX_FILE_CHANGE_REQUEST_APPROVAL_METHOD = "item/fileChange/requestApproval"
 _CODEX_PERMISSIONS_REQUEST_APPROVAL_METHOD = "item/permissions/requestApproval"
 _CODEX_EXEC_COMMAND_APPROVAL_METHOD = "execCommandApproval"
 _CODEX_APPLY_PATCH_APPROVAL_METHOD = "applyPatchApproval"
+# Command approval params, besides ``kind``, that change what approving grants or where the
+# command runs, so the whole call shown for approval must include them.
+_CODEX_COMMAND_APPROVAL_CONTEXT_PARAMS = (
+    "networkApprovalContext",
+    "additionalPermissions",
+    "environmentId",
+)
 
 _CodexParamsBuilder = Callable[[Any, str, dict[str, Any]], ElicitationRequestParams]
 _CodexResponseBuilder = Callable[[ElicitationResult, str, dict[str, Any]], dict[str, Any]]
@@ -69,6 +76,15 @@ class CodexElicitationRequest:
         return self.response_builder(result, self.method, self.codex_params)
 
     @property
+    def is_blocking(self) -> bool:
+        """
+        Return whether this request holds up its turn until answered.
+
+        :returns: ``False`` only when the request sets ``isBlocking: false``.
+        """
+        return self.codex_params.get("isBlocking") is not False
+
+    @property
     def interrupts_on_decline(self) -> bool:
         """
         Return whether declining this request should interrupt Codex.
@@ -78,7 +94,7 @@ class CodexElicitationRequest:
 
         :returns: ``False`` when the request sets ``isBlocking: false``.
         """
-        return self.codex_params.get("isBlocking") is not False
+        return self.is_blocking
 
 
 def parse_codex_elicitation_request(payload: dict[str, Any]) -> CodexElicitationRequest:
@@ -649,6 +665,9 @@ def _codex_command_approval_params(
         extras["approval_id"] = approval_id
     if execpolicy_amendment is not None:
         extras["execpolicy_amendment"] = execpolicy_amendment
+    tool_input = _codex_command_tool_input(params)
+    if tool_input is not None:
+        extras["tool_input"] = tool_input
     message = "Codex wants to run a command"
     if command:
         message = f"Codex wants to run **{command}**"
@@ -805,6 +824,37 @@ def _codex_apply_patch_approval_params(
     )
 
 
+def _codex_command_tool_input(params: dict[str, Any]) -> dict[str, Any] | None:
+    """
+    Describe a Codex command approval's whole call in the shape of a Claude ``Bash`` input.
+
+    ``content_preview`` stops at 1024 characters, so without it a consumer could only show a
+    long call cut off. ``kind``, ``networkApprovalContext``, ``additionalPermissions`` and
+    ``environmentId`` change what an approval grants or where the command runs, so they are
+    included; Codex documents a missing kind as ``command``, so it is always sent, and the
+    others are sent when present. Codex's ``reason`` is the call's ``description``.
+
+    :param params: Codex command approval params.
+    :returns: e.g. ``{"command": "ls", "kind": "command"}``; ``None`` when there is no command.
+    """
+    command = _codex_command_preview(params)
+    if command is None:
+        return None
+    kind = params.get("kind")
+    arguments: dict[str, Any] = {
+        "command": command,
+        "kind": kind if isinstance(kind, str) and kind else "command",
+    }
+    for name in _CODEX_COMMAND_APPROVAL_CONTEXT_PARAMS:
+        value = params.get(name)
+        if value is not None:
+            arguments[name] = value
+    reason = params.get("reason")
+    if reason is not None:
+        arguments["description"] = reason
+    return arguments
+
+
 def _codex_command_preview(params: dict[str, Any]) -> str | None:
     """
     Extract a displayable command string from Codex approval params.
@@ -822,18 +872,69 @@ def _codex_command_preview(params: dict[str, Any]) -> str | None:
     return None
 
 
+_JSON_PREVIEW_CHARS = 1024
+
+
 def _json_preview(value: Any) -> str:
     """
     Return a bounded JSON preview for an elicitation payload.
 
-    :param value: JSON-like value to preview.
-    :returns: Preview string capped at 1024 characters.
+    Encodes only what the cut keeps, so a large payload costs no more than a
+    small one. The text is ``json.dumps(value, ensure_ascii=False)``'s.
+
+    :param value: JSON-like value to preview, e.g. ``{"command": "ls"}``.
+    :returns: Preview string capped at 1024 characters, or the value's
+        ``repr`` when it isn't JSON.
     """
+    chunks: list[str] = []
+    length = 0
     try:
-        preview = json.dumps(value, ensure_ascii=False)
-    except (TypeError, ValueError):
-        preview = repr(value)
-    return preview[:1024]
+        for chunk in _iter_json_preview_chunks(value):
+            chunks.append(chunk)
+            length += len(chunk)
+            if length >= _JSON_PREVIEW_CHARS:
+                break
+    except (TypeError, ValueError, RecursionError):
+        return repr(value)[:_JSON_PREVIEW_CHARS]
+    return "".join(chunks)[:_JSON_PREVIEW_CHARS]
+
+
+def _iter_json_preview_chunks(value: Any) -> Iterator[str]:
+    """
+    Yield a value's JSON text in order, with each string cut to the preview's length.
+
+    A cut string still fills the rest of the preview, so the preview's text
+    doesn't change.
+
+    :param value: JSON-like value, e.g. ``{"command": "ls"}``.
+    :returns: The text's chunks, e.g. ``"{"``, then ``'"command"'``.
+    :raises TypeError: For a value or key JSON can't encode.
+    """
+    if isinstance(value, str):
+        yield json.dumps(value[:_JSON_PREVIEW_CHARS], ensure_ascii=False)
+    elif isinstance(value, dict):
+        yield "{"
+        for index, (key, item) in enumerate(value.items()):
+            if index:
+                yield ", "
+            if not isinstance(key, str):
+                if key is not None and not isinstance(key, (int, float)):
+                    raise TypeError(f"keys must be str, int, float, bool or None, not {key!r}")
+                # JSON writes a non-string key as its scalar text, e.g. "true".
+                key = json.dumps(key)
+            yield json.dumps(key[:_JSON_PREVIEW_CHARS], ensure_ascii=False)
+            yield ": "
+            yield from _iter_json_preview_chunks(item)
+        yield "}"
+    elif isinstance(value, (list, tuple)):
+        yield "["
+        for index, item in enumerate(value):
+            if index:
+                yield ", "
+            yield from _iter_json_preview_chunks(item)
+        yield "]"
+    else:
+        yield json.dumps(value, ensure_ascii=False)
 
 
 _CODEX_ELICITATION_ADAPTERS: dict[str, _CodexElicitationAdapter] = {
@@ -866,3 +967,6 @@ _CODEX_ELICITATION_ADAPTERS: dict[str, _CodexElicitationAdapter] = {
         build_response=_codex_apply_patch_approval_response,
     ),
 }
+
+# App-server request methods that map to an Omnigent approval card.
+CODEX_ELICITATION_METHODS: frozenset[str] = frozenset(_CODEX_ELICITATION_ADAPTERS)

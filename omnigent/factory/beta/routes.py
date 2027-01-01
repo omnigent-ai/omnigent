@@ -12,19 +12,25 @@ gives 429 with ``Retry-After``, and a cipher that can't be reached right now giv
 # No ``from __future__ import annotations``: FastAPI reads the dependency annotations.
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
 
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from sqlalchemy.exc import StatementError
 
+from omnigent.db.account_authority import current_account_user
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import Project
+from omnigent.entities.project import is_project_owner
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.access import has_creator_controls
 from omnigent.factory.beta.memory import (
+    MemoryEdit,
     MemoryList,
+    MemoryNotFoundError,
     MemorySearch,
     MemorySizeError,
     MemoryWrite,
@@ -32,13 +38,16 @@ from omnigent.factory.beta.memory import (
 )
 from omnigent.factory.beta.store import (
     BetaCapError,
+    BetaNotCalculatedError,
     BetaRateLimitError,
+    BetaRefreshBusyError,
     BetaRevisionConflictError,
     BetaStoreError,
     BetaUnreadableCounterError,
     cipher_unavailable,
 )
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
+from omnigent.factory.team import FactoryTeam
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
@@ -60,11 +69,42 @@ class BetaCaller:
     @property
     def is_owner(self) -> bool:
         """Whether the caller owns the project, by ``projects.user_id``."""
-        return self.project.user_id == self.user_id
+        return is_project_owner(self.project, self.user_id)
+
+    def has_creator_controls(self, team: FactoryTeam | None) -> bool:
+        """Whether the caller has the creator's controls; *team* is the project's verified team.
+        The gate refuses every agent request, so a beta caller is never a capped session."""
+        return has_creator_controls(self.is_owner, self.level, team)
+
+
+def require_creator_controls(caller: BetaCaller, team: FactoryTeam | None) -> None:
+    """Refuse a caller who may not change the project's connections, as the gate would.
+
+    :raises OmnigentError: ``NOT_FOUND`` for a personal project's other members, who never
+        see its connections change; ``FORBIDDEN`` below Manager on a team's project.
+    """
+    if not caller.has_creator_controls(team):
+        raise _not_found() if team is None else _needs_more_access()
+
+
+async def owner_scope(
+    request: Request, caller: BetaCaller, needed: bool
+) -> AbstractContextManager[object]:
+    """The owner's account scope, when *needed*, for a caller who reads or changes the owner's
+    watchers without being the owner."""
+    if needed and not caller.is_owner and current_account_user() is not None:
+        return await asyncio.to_thread(
+            request.app.state.factory_owner_scope, caller.project.user_id
+        )
+    return nullcontext()
 
 
 def _not_found() -> OmnigentError:
     return OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+
+
+def _needs_more_access() -> OmnigentError:
+    return OmnigentError("You need more access to the project for this", code=ErrorCode.FORBIDDEN)
 
 
 @dataclass(frozen=True)
@@ -105,7 +145,7 @@ class BetaGate:
                 project = factory.project(project_id)
                 if project is None or not factory.project_active(project):
                     raise _not_found()
-                if project.user_id == user_id:
+                if is_project_owner(project, user_id):
                     level: int | None = LEVEL_MANAGE
                 elif owner_only:
                     level = None
@@ -114,10 +154,7 @@ class BetaGate:
                 if level is None or level < LEVEL_READ:
                     raise _not_found()
                 if level < min_level:
-                    raise OmnigentError(
-                        "You need more access to the project for this",
-                        code=ErrorCode.FORBIDDEN,
-                    )
+                    raise _needs_more_access()
                 return BetaCaller(user_id, project, level)
 
             return await asyncio.to_thread(resolve)
@@ -125,9 +162,43 @@ class BetaGate:
         return caller
 
 
-def _refusal(status: int, code: str, message: str, **headers: str) -> JSONResponse:
-    body = {"error": {"code": code, "message": message}}
+def _refusal(
+    status: int,
+    code: str,
+    message: str,
+    *,
+    fields: dict[str, Any] | None = None,
+    **headers: str,
+) -> JSONResponse:
+    body = {"error": {"code": code, "message": message, **(fields or {})}}
     return JSONResponse(status_code=status, content=body, headers=headers or None)
+
+
+#: What a beta store call raises for :func:`raise_store_failure` to answer.
+STORE_FAILURES = (BetaStoreError, EnvelopeCipherUnavailableError, StatementError)
+
+
+def raise_store_failure(exc: Exception) -> NoReturn:
+    """Answer a beta store failure as a beta route does.
+
+    While the cipher is unavailable, the application builds its existing storage-outage
+    response. A cap is a conflict that names its limit, and any other
+    :class:`BetaStoreError` is refused without naming what's stored.
+    """
+    if cipher_unavailable(exc):
+        # Let the application build its existing storage-outage response.
+        underlying = exc.orig if isinstance(exc, StatementError) else exc
+        if isinstance(underlying, BetaUnreadableCounterError):
+            underlying = underlying.__cause__
+        assert isinstance(underlying, EnvelopeCipherUnavailableError)
+        raise underlying from None
+    if not isinstance(exc, BetaStoreError):
+        raise exc
+    if isinstance(exc, BetaCapError):
+        raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
+    raise OmnigentError(
+        "The beta request could not be completed", code=ErrorCode.INVALID_INPUT
+    ) from exc
 
 
 class BetaRoute(APIRoute):
@@ -139,14 +210,14 @@ class BetaRoute(APIRoute):
         async def handle(request: Request) -> Response:
             try:
                 return await handler(request)
+            except BetaNotCalculatedError as exc:
+                return _refusal(
+                    409, ErrorCode.CONFLICT, str(exc), fields={"building": exc.building}
+                )
+            except BetaRefreshBusyError as exc:
+                return _refusal(409, "refresh_busy", str(exc))
             except BetaRevisionConflictError as exc:
                 return _refusal(409, ErrorCode.CONFLICT, str(exc))
-            except BetaCapError as exc:
-                what = (
-                    "documents of all kinds" if exc.limit == "total" else f"{exc.limit} documents"
-                )
-                message = f"at most {exc.cap:,} {what} in one project or scope"
-                return _refusal(409, ErrorCode.CONFLICT, message)
             except BetaRateLimitError as exc:
                 retry_after = str(exc.retry_after_seconds)
                 return _refusal(
@@ -155,19 +226,8 @@ class BetaRoute(APIRoute):
                     f"Try again in {retry_after}s",
                     **{"Retry-After": retry_after},
                 )
-            except (BetaStoreError, EnvelopeCipherUnavailableError, StatementError) as exc:
-                if cipher_unavailable(exc):
-                    # Let the application build its existing storage-outage response.
-                    underlying = exc.orig if isinstance(exc, StatementError) else exc
-                    if isinstance(underlying, BetaUnreadableCounterError):
-                        underlying = underlying.__cause__
-                    assert isinstance(underlying, EnvelopeCipherUnavailableError)
-                    raise underlying from None
-                if not isinstance(exc, BetaStoreError):
-                    raise
-                raise OmnigentError(
-                    "The beta request could not be completed", code=ErrorCode.INVALID_INPUT
-                ) from exc
+            except STORE_FAILURES as exc:
+                raise_store_failure(exc)
 
         return handle
 
@@ -189,6 +249,20 @@ def memory_routes(router: APIRouter, gate: BetaGate) -> None:
             return await asyncio.to_thread(memory.write, body.path, body.text)
         except MemorySizeError as exc:
             # The router's message for a cap is about document counts, so report the size limit.
+            raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
+
+    @router.patch(f"{base}/entry")
+    async def memory_edit(
+        request: Request,
+        body: MemoryEdit,
+        caller: editor,
+    ) -> dict[str, str | int]:
+        memory = ProjectMemory(request.app.state.factory.beta, caller.project.id)
+        try:
+            return await asyncio.to_thread(memory.edit, body.path, body.edits, body.append_text)
+        except MemoryNotFoundError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.NOT_FOUND) from exc
+        except MemorySizeError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
 
     @router.get(f"{base}/entry")
@@ -248,17 +322,23 @@ ROUTES: list[Callable[[APIRouter, BetaGate], None]] = [memory_routes, telemetry_
 
 def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
     """Mount every beta feature's routes on *app*. Runs no query."""
+    from omnigent.factory.beta.connection_rule_reads import (
+        add_routes as add_connection_rule_routes,
+    )
     from omnigent.factory.beta.cost import add_routes as add_cost_routes
     from omnigent.factory.beta.kpi_values import add_routes as add_kpi_value_routes
     from omnigent.factory.beta.kpis import add_routes as add_kpi_routes
     from omnigent.factory.beta.mandates import add_routes as add_mandate_routes
     from omnigent.factory.beta.pr_metrics import add_routes as add_pr_metrics_routes
     from omnigent.factory.beta.slack_link import add_routes as add_slack_link_routes
+    from omnigent.factory.beta.work_rules_tools import add_routes as add_work_rules_routes
 
     router = APIRouter(route_class=BetaRoute, include_in_schema=False)
     gate = BetaGate(auth_provider)
+    add_work_rules_routes(router, gate)
     add_mandate_routes(router, gate)
     add_slack_link_routes(router, gate)
+    add_connection_rule_routes(router, gate)
     add_cost_routes(router, gate)
     add_pr_metrics_routes(router, gate)
     add_kpi_routes(router, gate)

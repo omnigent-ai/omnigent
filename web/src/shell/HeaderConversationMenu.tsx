@@ -51,6 +51,11 @@ import {
 import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isIndentedSibling, isSessionPinned } from "@/lib/sessionFamilies";
+import {
+  useFactoryRoleSessionActionsHidden,
+  useFactorySessionProjectFixed,
+  useFactorySessionProjectSharePath,
+} from "@/projectHome/useFactorySessionRole";
 import { PIN_WRITE_MUTATION_KEY } from "@/lib/sessionListCache";
 import { canFlagUnread } from "@/lib/sessionMute";
 import { exportSessionTranscript } from "@/lib/sessionsApi";
@@ -98,6 +103,7 @@ interface HeaderConversationMenuProps {
   conversation: Conversation;
   workingDirectory?: string | null;
   currentProject: string | null;
+  projectReadOnly?: boolean;
   canShare: boolean;
   canFork: boolean;
   forkDisabledReason?: string;
@@ -121,6 +127,7 @@ export function HeaderConversationMenu({
   conversation,
   workingDirectory = conversation.workspace,
   currentProject,
+  projectReadOnly = false,
   canShare,
   canFork,
   forkDisabledReason,
@@ -133,6 +140,8 @@ export function HeaderConversationMenu({
   viewItems = null,
   workspaceItems = null,
 }: HeaderConversationMenuProps) {
+  const hasFixedFactoryProject = useFactorySessionProjectFixed();
+  const projectSharePath = useFactorySessionProjectSharePath(conversation);
   const navigate = useNavigate();
   const info = useServerInfo();
   const queryClient = useQueryClient();
@@ -146,6 +155,7 @@ export function HeaderConversationMenu({
   // Pin writes don't overlap, so Pin/Unpin is disabled while one is saving.
   const pinSaving = useIsMutating({ mutationKey: PIN_WRITE_MUTATION_KEY }) > 0;
   const moveToProject = useMoveToProject();
+  const canMoveProject = !projectReadOnly && !hasFixedFactoryProject(conversation);
   const archive = useArchiveConversation();
   const archivePrompt = useArchivePrompt();
   const deleteConversation = useStopAndDeleteConversation();
@@ -168,6 +178,8 @@ export function HeaderConversationMenu({
   const previousConversationId = useRef(conversation.id);
   const isPinned = isSessionPinned(conversation);
   const canPin = !isIndentedSibling(conversation);
+  // A Factory role's current session pins on its team, and Stop pauses it instead of Archive.
+  const roleActionsHidden = useFactoryRoleSessionActionsHidden(conversation);
   const isArchived = conversation.archived === true;
   const canAddAgent = !isArchived && info !== "loading" && info.sibling_sessions;
   const addAgentPath = `/?sibling=${encodeURIComponent(conversation.id)}`;
@@ -202,6 +214,7 @@ export function HeaderConversationMenu({
   };
 
   const handleProjectSelect = (project: string) => {
+    if (!canMoveProject) return;
     closeMenu();
     moveToProject.mutate({ id: conversation.id, project });
   };
@@ -268,11 +281,16 @@ export function HeaderConversationMenu({
       ? unpinWithUndo(queryClient, togglePinned.mutateAsync, conversation.id, conversation)
       : togglePinned.mutate({ id: conversation.id, pinned: true });
   // Desktop Session → Pin (⌥⌘P), Archive (⇧⌘A) and Fork (⌥⌘F) act on the session shown here.
-  // Like the menu item, Pin waits out a pending pin write (from any row).
-  useDesktopCommand("toggle-pin-session", pinSaving || !canPin ? null : togglePin, {
-    active: isPinned,
+  // Like the menu item, Pin waits out a pending pin write (from any row). A role's current
+  // session leaves Pin and Archive unhandled, so the shell disables them.
+  useDesktopCommand(
+    "toggle-pin-session",
+    pinSaving || !canPin || roleActionsHidden ? null : togglePin,
+    { active: isPinned },
+  );
+  useDesktopCommand("archive-session", roleActionsHidden ? null : archiveConversation, {
+    active: isArchived,
   });
-  useDesktopCommand("archive-session", archiveConversation, { active: isArchived });
   useDesktopCommand("fork-session", canFork && !forkDisabledReason ? onFork : null);
   const desktopShortcuts = supportsDesktopCommands();
   const runOpenSessionCommand = (id: OpenSessionCommandId) => {
@@ -317,9 +335,10 @@ export function HeaderConversationMenu({
     facts: {
       canAddAgent: canAddAgent === true,
       pinnable: canPin,
+      factoryRoleCurrent: roleActionsHidden,
       pinned: isPinned,
       pinSaving,
-      canShare,
+      canShare: canShare && !projectSharePath,
       shareDisabledReason: shareDisabled
         ? (shareDisabledReason ?? "Sharing is unavailable.")
         : undefined,
@@ -361,7 +380,7 @@ export function HeaderConversationMenu({
           Open in new window
         </DropdownMenuItem>
       )}
-      {canPin && (
+      {canPin && !roleActionsHidden && (
         <DropdownMenuItem
           data-testid="header-pin-conversation"
           className={itemClass}
@@ -375,7 +394,13 @@ export function HeaderConversationMenu({
           )}
         </DropdownMenuItem>
       )}
-      {canShare && (
+      {projectSharePath && (
+        <DropdownMenuItem className={itemClass} onSelect={() => navigate(projectSharePath)}>
+          <ShareIcon className="size-3.5" />
+          Project Share
+        </DropdownMenuItem>
+      )}
+      {canShare && !projectSharePath && (
         <DropdownMenuItem
           data-testid="header-share-conversation"
           className={itemClass}
@@ -484,7 +509,8 @@ export function HeaderConversationMenu({
       {/* Move to project is also reachable on desktop via the breadcrumb's
           folder tag (HeaderProjectTag); on mobile the native shells hide the
           breadcrumb, so this menu is the sole entry point. */}
-      {!isIndentedSibling(conversation) &&
+      {canMoveProject &&
+        !isIndentedSibling(conversation) &&
         (isMobile ? (
           // Mobile has no room for a side flyout, so this item swaps the menu body
           // to the project picker in place (see the `projectPickerOpen` branch).
@@ -522,21 +548,23 @@ export function HeaderConversationMenu({
         </>
       )}
       <DropdownMenuSeparator />
-      <DropdownMenuItem
-        data-testid="header-archive-conversation"
-        className={itemClass}
-        onSelect={archiveConversation}
-      >
-        {isArchived ? (
-          <ArchiveRestoreIcon className="size-3.5" />
-        ) : (
-          <ArchiveIcon className="size-3.5" />
-        )}
-        {isArchived ? "Unarchive" : "Archive"}
-        {desktopShortcuts && (
-          <CompactShortcutKeys keys={ARCHIVE_SESSION_KEYS} className="ml-auto pl-4" />
-        )}
-      </DropdownMenuItem>
+      {!roleActionsHidden && (
+        <DropdownMenuItem
+          data-testid="header-archive-conversation"
+          className={itemClass}
+          onSelect={archiveConversation}
+        >
+          {isArchived ? (
+            <ArchiveRestoreIcon className="size-3.5" />
+          ) : (
+            <ArchiveIcon className="size-3.5" />
+          )}
+          {isArchived ? "Unarchive" : "Archive"}
+          {desktopShortcuts && (
+            <CompactShortcutKeys keys={ARCHIVE_SESSION_KEYS} className="ml-auto pl-4" />
+          )}
+        </DropdownMenuItem>
+      )}
       <DropdownMenuItem
         data-testid="header-delete-conversation"
         className={itemClass}
@@ -589,7 +617,7 @@ export function HeaderConversationMenu({
           {isMobile && !projectPickerOpen && (
             <SessionMenuHeader title={label} workingDirectory={workingDirectory} />
           )}
-          {projectPickerOpen ? (
+          {projectPickerOpen && canMoveProject ? (
             <>
               <DropdownMenuItem
                 data-testid="header-project-picker-back"

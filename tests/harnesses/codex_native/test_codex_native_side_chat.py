@@ -21,6 +21,7 @@ import pytest
 
 from omnigent.harnesses.codex_native import app_server as codex_app_server
 from omnigent.harnesses.codex_native import forwarder as fwd
+from omnigent.harnesses.codex_native import main as codex_native
 from omnigent.harnesses.codex_native import side_chat
 from omnigent.harnesses.codex_native.app_server import CodexAppServerResponseError
 from omnigent.harnesses.codex_native.bridge import (
@@ -31,6 +32,7 @@ from omnigent.harnesses.codex_native.bridge import (
     write_bridge_state,
     write_unmirrored_codex_settings,
 )
+from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
 
 _JsonObject = dict[str, Any]
 
@@ -49,13 +51,16 @@ async def side_chat_api_client() -> AsyncIterator[httpx.AsyncClient]:
 class _FakeCodexClient:
     """Records app-server ``request`` calls and returns canned envelopes."""
 
-    def __init__(self, responses: dict[str, _JsonObject]) -> None:
+    def __init__(self, responses: dict[str, _JsonObject | Exception]) -> None:
         self.responses = responses
         self.calls: list[tuple[str, _JsonObject]] = []
 
     async def request(self, method: str, params: _JsonObject) -> _JsonObject:
         self.calls.append((method, params))
-        return self.responses.get(method, {"result": {}})
+        response = self.responses.get(method, {"result": {}})
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 _CATALOG: _JsonObject = {
@@ -85,6 +90,69 @@ def _write_parent_settings(bridge_dir: Path, model: str | None, effort: str | No
         if value
     ]
     (codex_home / "config.toml").write_text("".join(lines), encoding="utf-8")
+
+
+class _SavedSideChatHistory:
+    """Write a side-chat rollout with reference context and recorded usage."""
+
+    @staticmethod
+    def message(text: str) -> _JsonObject:
+        return {
+            "id": text,
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+            "created_at": 20,
+        }
+
+    def __init__(
+        self,
+        bridge_dir: Path,
+        thread_id: str,
+        *,
+        parent_text: str,
+        side_texts: list[str],
+        model_provider: str,
+        usage: tuple[int, int, int],
+        baseline: tuple[int, int, int],
+    ) -> None:
+        def rollout(items: list[_JsonObject], session_id: str) -> list[_JsonObject]:
+            return codex_native._codex_rollout_records_from_session_items(
+                items,
+                session_id=session_id,
+                external_session_id=thread_id,
+                cwd=bridge_dir,
+                model_provider=model_provider,
+                cli_version="0.0.0",
+            )
+
+        self.records = rollout([self.message(parent_text)], "conv_parent")
+        self.records.append(
+            {
+                "timestamp": self.records[0]["timestamp"],
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [
+                        {"type": "input_text", "text": side_chat.SIDE_REFERENCE_ONLY_INSTRUCTIONS}
+                    ],
+                },
+            }
+        )
+        self.records.extend(rollout([self.message(text) for text in side_texts], "conv_side")[1:])
+        self.usage = codex_native._codex_token_usage(
+            input_tokens=usage[0], cached_input_tokens=usage[1], output_tokens=usage[2]
+        )
+        self.records.append(
+            codex_native._codex_token_count_record(self.records, total_token_usage=self.usage)
+        )
+        self.path = codex_native._codex_resume_rollout_path(
+            codex_home_for_bridge_dir(bridge_dir), thread_id
+        )
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text("".join(json.dumps(record) + "\n" for record in self.records))
+        record_child_usage_baseline(bridge_dir, thread_id, baseline)
 
 
 def _text_items(text: str) -> list[_JsonObject]:
@@ -164,6 +232,7 @@ async def test_fork_sends_ephemeral_fork_rpc_and_returns_child_id() -> None:
     child = await side_chat.fork_ephemeral_side_thread(client, "thread_parent")
 
     assert child == "thread_side"
+    assert [method for method, _ in client.calls] == ["thread/fork", "thread/inject_items"]
     method, params = client.calls[0]
     assert method == "thread/fork"
     assert params["threadId"] == "thread_parent"
@@ -173,6 +242,46 @@ async def test_fork_sends_ephemeral_fork_rpc_and_returns_child_id() -> None:
     assert "side conversation" in params["developerInstructions"]
     assert "model" not in params
     assert "config" not in params
+    # The model never sees fork developerInstructions, so the boundary must follow
+    # the inherited history, including any parent turn that is still running.
+    assert client.calls[1][1] == {
+        "threadId": "thread_side",
+        "items": [
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": SIDE_REFERENCE_ONLY_INSTRUCTIONS}],
+            }
+        ],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "code", "opens"),
+    [
+        ("Method not found", -32601, True),
+        ("unknown variant `thread/inject_items`, expected one of `thread/fork`", -32600, True),
+        ("thread not found", -32600, False),
+    ],
+)
+async def test_fork_boundary_injection_tolerates_only_a_codex_without_it(
+    message: str, code: int, opens: bool
+) -> None:
+    error = CodexAppServerResponseError({"code": code, "message": message})
+    client = _FakeCodexClient(
+        {
+            "thread/fork": {"result": {"thread": {"id": "thread_side"}}},
+            "thread/inject_items": error,
+        }
+    )
+
+    if opens:
+        assert await side_chat.fork_ephemeral_side_thread(client, "thread_parent") == "thread_side"
+    else:
+        with pytest.raises(CodexAppServerResponseError) as caught:
+            await side_chat.fork_ephemeral_side_thread(client, "thread_parent")
+        assert caught.value is error
 
 
 @pytest.mark.parametrize(
@@ -354,7 +463,7 @@ async def test_open_side_chat_forks_then_submits_first_turn(parent_item_id: str)
             return httpx.Response(
                 200, json={"data": [{"id": parent_item_id}] if parent_item_id else []}
             )
-        assert [method for method, _ in client.calls] == ["thread/fork"]
+        assert [method for method, _ in client.calls] == ["thread/fork", "thread/inject_items"]
         event = json.loads(request.content)
         assert event["data"]["parent_item_id"] == parent_item_id
         assert event["data"]["agent_nickname"] == "Side chat"
@@ -372,9 +481,10 @@ async def test_open_side_chat_forks_then_submits_first_turn(parent_item_id: str)
         )
 
     assert child == "thread_side"
-    # order: fork first, then the first turn on the CHILD (not the main thread)
-    assert [m for m, _ in client.calls] == ["thread/fork", "turn/start"]
+    # order: fork, boundary, then the first turn on the CHILD (not the main thread)
+    assert [m for m, _ in client.calls] == ["thread/fork", "thread/inject_items", "turn/start"]
     assert client.calls[1][1]["threadId"] == "thread_side"
+    assert client.calls[2][1]["threadId"] == "thread_side"
 
 
 @pytest.mark.asyncio
@@ -419,9 +529,10 @@ async def test_open_side_chat_aborts_when_context_or_fork_fails(failure: str) ->
                     parent_thread_id="thread_parent",
                     question="q",
                 )
-    assert [m for m, _ in client.calls] == (
-        ["thread/fork"] if failure in {"fork", "registration"} else []
-    )
+    assert [m for m, _ in client.calls] == {
+        "fork": ["thread/fork"],
+        "registration": ["thread/fork", "thread/inject_items"],
+    }.get(failure, [])
 
 
 # --------------------------------------------------------------------------- #
@@ -723,10 +834,10 @@ async def test_drive_side_chat_requests_forks_on_the_forwarder_client(
             await asyncio.wait_for(drain, timeout=10)
         await asyncio.wait_for(finished.wait(), timeout=10)
 
-    assert [m for m, _ in client.calls] == ["thread/fork", "turn/start"]
+    assert [m for m, _ in client.calls] == ["thread/fork", "thread/inject_items", "turn/start"]
     assert client.calls[0][1]["threadId"] == "thread_parent"
     assert client.calls[0][1]["ephemeral"] is True
-    assert client.calls[1][1]["threadId"] == "thread_side"  # first turn on the fork
+    assert client.calls[2][1]["threadId"] == "thread_side"  # first turn on the fork
     assert side_chat.peek_side_chat_requests(tmp_path) == []  # request consumed after forking
 
 
@@ -894,18 +1005,26 @@ async def test_side_effort_reset_without_live_model_does_not_submit() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("lost", "reference_boundary"),
+    ("lost", "reference_boundary", "saved_usage"),
     [
-        (False, "parent-before"),
-        (True, "parent-before"),
-        (True, ""),
-        (True, None),
-        (True, "missing"),
+        (False, "parent-before", True),
+        (True, "parent-before", True),
+        (True, "parent-before", False),
+        (True, "", True),
+        (True, None, True),
+        (True, "missing", True),
     ],
-    ids=["live", "runner-restarted", "empty-parent", "legacy", "missing-boundary"],
+    ids=[
+        "live",
+        "runner-restarted",
+        "no-saved-usage",
+        "empty-parent",
+        "legacy",
+        "missing-boundary",
+    ],
 )
 async def test_resume_side_chat_keeps_its_thread_and_saved_context(
-    tmp_path: Path, lost: bool, reference_boundary: str | None
+    tmp_path: Path, lost: bool, reference_boundary: str | None, saved_usage: bool
 ) -> None:
     thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
     child = {
@@ -927,6 +1046,8 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
     }
     if reference_boundary is not None:
         child["labels"][side_chat.PARENT_REFERENCE_ITEM_LABEL] = reference_boundary
+    if not saved_usage:
+        del child["native_usage_baseline"]
     _write_parent_settings(tmp_path, "gpt-6-sol", "medium")
     write_bridge_state(
         tmp_path,
@@ -965,11 +1086,12 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
             )
         assert request.url.path == "/v1/sessions/conv_side/items"
         # Saved usage can advance during replay before the history fetch.
-        child["native_usage_baseline"] = {
-            "cumulative_input_tokens": 137,
-            "cumulative_output_tokens": 20,
-            "cumulative_cache_read_input_tokens": 30,
-        }
+        if saved_usage:
+            child["native_usage_baseline"] = {
+                "cumulative_input_tokens": 137,
+                "cumulative_output_tokens": 20,
+                "cumulative_cache_read_input_tokens": 30,
+            }
         if request.url.params.get("after") == "page-one":
             return httpx.Response(
                 200, json={"data": [message("side-second", 22)], "has_more": False}
@@ -1049,14 +1171,17 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
         ]
         assert len(usage) == 1
         assert usage[0]["type"] == "token_count"
+        input_tokens, cached_tokens, output_tokens = (137, 30, 20) if saved_usage else (0, 0, 0)
         assert usage[0]["info"]["total_token_usage"] == {
-            "input_tokens": 137,
-            "cached_input_tokens": 30,
-            "output_tokens": 20,
+            "input_tokens": input_tokens,
+            "cached_input_tokens": cached_tokens,
+            "output_tokens": output_tokens,
             "reasoning_output_tokens": 0,
-            "total_tokens": 157,
+            "total_tokens": input_tokens + output_tokens,
         }
-        assert all(value == 0 for value in usage[0]["info"]["last_token_usage"].values())
+        assert records[-1]["payload"] == usage[0]
+        context_tokens = usage[0]["info"]["last_token_usage"]["input_tokens"]
+        assert context_tokens == codex_native._codex_rollout_context_tokens(records[:-1]) > 0
     else:
         assert history_requests == []
 
@@ -1148,3 +1273,619 @@ def test_old_side_chat_forwarder_cannot_unregister_its_replacement(tmp_path: Pat
     side_chat.unregister_side_chat_forwarder(tmp_path, old)
     assert side_chat._side_chat_forwarders[tmp_path].codex_client is replacement
     side_chat.unregister_side_chat_forwarder(tmp_path, replacement)
+
+
+@pytest.mark.asyncio
+async def test_side_chat_session_for_thread_maps_only_its_parents_side_chats(
+    tmp_path: Path,
+) -> None:
+    parent_state = fwd._CodexForwarderState(parent_session_id="conv_parent")
+    parent_state.note_child_thread("thread_side", "conv_side")
+    parent_state.note_child_thread("thread_worker", "conv_worker")
+    parent_state.note_side_chat_thread("thread_side")
+    other_state = fwd._CodexForwarderState(parent_session_id="conv_other")
+    other_state.note_child_thread("thread_other_side", "conv_side")
+    other_state.note_side_chat_thread("thread_other_side")
+    clients = (_FakeCodexClient({}), _FakeCodexClient({}))
+    for bridge_dir, codex_client, state in zip(
+        (tmp_path / "other", tmp_path / "parent"),
+        clients,
+        (other_state, parent_state),
+        strict=True,
+    ):
+        side_chat.register_side_chat_forwarder(
+            bridge_dir,
+            codex_client=codex_client,
+            ap_client=AsyncMock(),
+            forwarder_state=state,
+        )
+    try:
+        resolved = [
+            await side_chat.side_chat_session_for_thread(parent, thread_id)
+            for parent, thread_id in (
+                ("conv_parent", "thread_side"),
+                ("conv_parent", "thread_worker"),
+                ("conv_parent", "thread_parent"),
+                ("conv_parent", "thread_other_side"),
+                ("conv_other", "thread_other_side"),
+            )
+        ]
+    finally:
+        side_chat.unregister_side_chat_forwarder(tmp_path / "other", clients[0])
+        side_chat.unregister_side_chat_forwarder(tmp_path / "parent", clients[1])
+
+    # The worker is mapped but never verified as a side chat, so it keeps the
+    # parent's identity, as do the parent's own thread and the other parent's
+    # unverified threads.
+    assert resolved == ["conv_side", None, None, None, "conv_side"]
+
+
+@pytest.mark.asyncio
+async def test_resume_side_chat_cannot_recover_without_new_provider(tmp_path: Path) -> None:
+    effective_provider = "old_provider"
+    thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    path = codex_native._codex_resume_rollout_path(codex_home_for_bridge_dir(tmp_path), thread_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = (
+        json.dumps(
+            {
+                "type": "session_meta",
+                "payload": {"id": thread_id, "model_provider": effective_provider},
+            }
+        )
+        + "\n"
+    )
+    path.write_text(original)
+    child = {
+        "id": "conv_side",
+        "kind": "sub_agent",
+        "parent_session_id": "conv_parent",
+        "labels": {
+            "omnigent.wrapper": "codex-native-ui-subagent",
+            "omnigent.codex_native.subagent_thread_id": thread_id,
+            "omnigent.codex_native.agent_nickname": "Side chat",
+        },
+    }
+    refusal = CodexAppServerResponseError(
+        {
+            "code": -32600,
+            "message": "provider is no longer configured",
+            "data": {"type": "modelProviderNotConfigured", "modelProvider": "old_provider"},
+        }
+    )
+    request = AsyncMock(
+        side_effect=[
+            refusal,
+            CodexAppServerResponseError({"code": -32603, "message": "config unavailable"}),
+            refusal,
+            {"result": {"config": {"model_provider": effective_provider}}},
+        ]
+    )
+    codex_client: Any = SimpleNamespace(request=request)
+    state = fwd._CodexForwarderState(
+        parent_session_id="conv_parent", child_usage_baseline_dir=tmp_path
+    )
+    record_child_usage_baseline(tmp_path, thread_id, (4, 2, 1))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "/items" not in request.url.path
+        return httpx.Response(
+            200,
+            json=child if request.url.path.endswith("conv_side") else {"workspace": str(tmp_path)},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as ap_client:
+        side_chat.register_side_chat_forwarder(
+            tmp_path, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
+        )
+        try:
+            # First config cannot be read; the next read still names the missing provider.
+            for _ in range(2):
+                with pytest.raises(CodexAppServerResponseError) as raised:
+                    await side_chat.resume_side_chat(tmp_path, "conv_side")
+                assert raised.value is refusal
+                assert state.session_for_child_thread(thread_id) is None
+                assert path.read_text() == original
+        finally:
+            side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
+    assert read_child_usage_baselines(tmp_path)[thread_id] == (4, 2, 1)
+    assert [call.args[0] for call in request.await_args_list] == [
+        "thread/resume",
+        "config/read",
+        "thread/resume",
+        "config/read",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal_kind", ["unconfigured", "mismatch"])
+async def test_provider_refusal_preserves_existing_side_chat_rollout(
+    tmp_path: Path, refusal_kind: str
+) -> None:
+    thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    child = {
+        "id": "conv_side",
+        "kind": "sub_agent",
+        "parent_session_id": "conv_parent",
+        "labels": {
+            "omnigent.wrapper": "codex-native-ui-subagent",
+            "omnigent.codex_native.subagent_thread_id": thread_id,
+            "omnigent.codex_native.agent_nickname": "Side chat",
+            side_chat.PARENT_REFERENCE_ITEM_LABEL: "parent-reference",
+        },
+    }
+    history = _SavedSideChatHistory(
+        tmp_path,
+        thread_id,
+        parent_text="saved parent reference",
+        side_texts=["saved side question"],
+        model_provider="old_provider",
+        usage=(137, 30, 20),
+        baseline=(4, 2, 1),
+    )
+    path, records, usage = history.path, history.records, history.usage
+    child_reads = 0
+    history_requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal child_reads
+        if request.url.path == "/v1/sessions/conv_side":
+            child_reads += 1
+            return httpx.Response(200, json=child)
+        if request.url.path == "/v1/sessions/conv_parent":
+            return httpx.Response(200, json={"workspace": str(tmp_path)})
+        history_requests.append(request.url.path)
+        if request.url.path == "/v1/sessions/conv_parent/items":
+            items = [history.message("parent-reference")]
+        else:
+            assert request.url.path == "/v1/sessions/conv_side/items"
+            items = [history.message("saved side question")]
+        return httpx.Response(200, json={"data": items, "has_more": False})
+
+    error_data = (
+        {"type": "modelProviderNotConfigured", "modelProvider": "old_provider"}
+        if refusal_kind == "unconfigured"
+        else {"type": "modelProviderMismatch", "currentModelProvider": "new_provider"}
+    )
+    refusal = CodexAppServerResponseError(
+        {"code": -32600, "message": "provider refused", "data": error_data}
+    )
+    resume_calls: list[_JsonObject] = []
+    config_reads: list[_JsonObject] = []
+
+    async def request(method: str, params: _JsonObject) -> _JsonObject:
+        if method == "config/read":
+            config_reads.append(params)
+            return {"result": {"config": {"model_provider": "new_provider"}}}
+        assert method == "thread/resume"
+        resume_calls.append(params)
+        if len(resume_calls) == 1:
+            raise refusal
+        return {"result": {"thread": {"id": thread_id}}}
+
+    codex_client: Any = SimpleNamespace(request=request)
+    state = fwd._CodexForwarderState(
+        parent_session_id="conv_parent", child_usage_baseline_dir=tmp_path
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as ap_client:
+        side_chat.register_side_chat_forwarder(
+            tmp_path, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
+        )
+        try:
+            await side_chat.resume_side_chat(tmp_path, "conv_side")
+        finally:
+            side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
+        state = fwd._CodexForwarderState(
+            parent_session_id="conv_parent", child_usage_baseline_dir=tmp_path
+        )
+        side_chat.register_side_chat_forwarder(
+            tmp_path, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
+        )
+        try:
+            await side_chat.resume_side_chat(tmp_path, "conv_side")
+        finally:
+            side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
+
+    actual = [json.loads(line) for line in path.read_text().splitlines()]
+    assert actual[1:] == records[1:]
+    assert actual[0] == {
+        **records[0],
+        "payload": {**records[0]["payload"], "model_provider": "new_provider"},
+    }
+    assert actual[-1]["payload"]["info"]["total_token_usage"] == usage
+    assert child_reads == 2
+    assert history_requests == []
+    assert config_reads == (
+        [{"includeLayers": False, "cwd": str(tmp_path)}] if refusal_kind == "unconfigured" else []
+    )
+    assert resume_calls == [
+        {"threadId": thread_id, "excludeTurns": True},
+        {"threadId": thread_id, "excludeTurns": True, "modelProvider": "new_provider"},
+        {"threadId": thread_id, "excludeTurns": True},
+    ]
+    assert state.session_for_child_thread(thread_id) == "conv_side"
+    assert read_child_usage_baselines(tmp_path)[thread_id] == (4, 2, 1)
+
+
+@pytest.mark.asyncio
+async def test_provider_refusal_without_local_rollout_preserves_original_error(
+    tmp_path: Path,
+) -> None:
+    thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    child = {
+        "id": "conv_side",
+        "kind": "sub_agent",
+        "parent_session_id": "conv_parent",
+        "labels": {
+            "omnigent.wrapper": "codex-native-ui-subagent",
+            "omnigent.codex_native.subagent_thread_id": thread_id,
+            "omnigent.codex_native.agent_nickname": "Side chat",
+            side_chat.PARENT_REFERENCE_ITEM_LABEL: "parent-reference",
+        },
+    }
+    reads: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        reads.append(request.url.path)
+        if request.url.path == "/v1/sessions/conv_side":
+            return httpx.Response(200, json=child)
+        if request.url.path == "/v1/sessions/conv_parent":
+            return httpx.Response(200, json={"workspace": str(tmp_path)})
+        text = (
+            "parent-reference" if request.url.path.endswith("conv_parent/items") else "side-turn"
+        )
+        item = {
+            "id": text,
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+            "created_at": 20,
+        }
+        return httpx.Response(200, json={"data": [item], "has_more": False})
+
+    refusal = CodexAppServerResponseError(
+        {
+            "code": -32600,
+            "message": "provider refused",
+            "data": {"type": "modelProviderMismatch", "currentModelProvider": "new_provider"},
+        }
+    )
+    request = AsyncMock(side_effect=refusal)
+    codex_client: Any = SimpleNamespace(request=request)
+    state = fwd._CodexForwarderState(
+        parent_session_id="conv_parent", child_usage_baseline_dir=tmp_path
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as ap_client:
+        side_chat.register_side_chat_forwarder(
+            tmp_path, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
+        )
+        try:
+            with pytest.raises(CodexAppServerResponseError) as raised:
+                await side_chat.resume_side_chat(tmp_path, "conv_side")
+            assert raised.value is refusal
+        finally:
+            side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
+    assert request.await_count == 1
+    assert reads == ["/v1/sessions/conv_side"]
+    assert state.session_for_child_thread(thread_id) is None
+    assert not codex_home_for_bridge_dir(tmp_path).exists()
+    assert not (tmp_path / "child_usage_baselines.json").exists()
+    assert thread_id not in state.child_usage_baselines
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal_kind", ["unconfigured", "mismatch"])
+async def test_provider_retry_refusal_preserves_history_and_allows_reopen(
+    tmp_path: Path, refusal_kind: str
+) -> None:
+    thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    child = {
+        "id": "conv_side",
+        "kind": "sub_agent",
+        "parent_session_id": "conv_parent",
+        "native_usage_baseline": {
+            "cumulative_input_tokens": 137,
+            "cumulative_cache_read_input_tokens": 30,
+            "cumulative_output_tokens": 20,
+        },
+        "labels": {
+            "omnigent.wrapper": "codex-native-ui-subagent",
+            "omnigent.codex_native.subagent_thread_id": thread_id,
+            "omnigent.codex_native.agent_nickname": "Side chat",
+            side_chat.PARENT_REFERENCE_ITEM_LABEL: "parent-reference",
+        },
+    }
+
+    history = _SavedSideChatHistory(
+        tmp_path,
+        thread_id,
+        parent_text="parent-reference",
+        side_texts=["side-first", "side-second"],
+        model_provider="old_provider",
+        usage=(137, 30, 20),
+        baseline=(400, 200, 100),
+    )
+    path, saved_records, usage = history.path, history.records, history.usage
+    state = fwd._CodexForwarderState(
+        parent_session_id="conv_parent", child_usage_baseline_dir=tmp_path
+    )
+    history_reads: list[str] = []
+    parent_reads = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_reads
+        if request.url.path == "/v1/sessions/conv_side":
+            return httpx.Response(200, json=child)
+        if request.url.path == "/v1/sessions/conv_parent":
+            parent_reads += 1
+            return httpx.Response(200, json={"workspace": str(tmp_path)})
+        history_reads.append(request.url.path)
+        if request.url.path == "/v1/sessions/conv_parent/items":
+            items = [history.message("parent-reference"), history.message("parent-after")]
+        else:
+            assert request.url.path == "/v1/sessions/conv_side/items"
+            items = [history.message("side-first"), history.message("side-second")]
+        return httpx.Response(200, json={"data": items, "has_more": False})
+
+    refusal = CodexAppServerResponseError(
+        {
+            "code": -32600,
+            "message": "provider refused",
+            "data": (
+                {"type": "modelProviderNotConfigured", "modelProvider": "old_provider"}
+                if refusal_kind == "unconfigured"
+                else {"type": "modelProviderMismatch", "currentModelProvider": "new_provider"}
+            ),
+        }
+    )
+    retry_error = CodexAppServerResponseError({"code": -32600, "message": "retry refused"})
+    resume_calls: list[_JsonObject] = []
+
+    async def request(method: str, params: _JsonObject) -> _JsonObject:
+        if method == "config/read":
+            return {"result": {"config": {"model_provider": "new_provider"}}}
+        assert method == "thread/resume"
+        resume_calls.append(params)
+        if len(resume_calls) == 1:
+            raise refusal
+        if len(resume_calls) == 2:
+            raise retry_error
+        return {"result": {"thread": {"id": thread_id}}}
+
+    codex_client: Any = SimpleNamespace(request=request)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as ap_client:
+        side_chat.register_side_chat_forwarder(
+            tmp_path, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
+        )
+        try:
+            with pytest.raises(CodexAppServerResponseError) as raised:
+                await side_chat.resume_side_chat(tmp_path, "conv_side")
+            assert raised.value is retry_error
+            assert state.session_for_child_thread(thread_id) is None
+            assert len(resume_calls) == 2
+            assert resume_calls[-1] == {
+                "threadId": thread_id,
+                "excludeTurns": True,
+                "modelProvider": "new_provider",
+            }
+            actual = [json.loads(line) for line in path.read_text().splitlines()]
+            assert actual[0]["payload"]["model_provider"] == "new_provider"
+            assert actual[0] == {
+                **saved_records[0],
+                "payload": {**saved_records[0]["payload"], "model_provider": "new_provider"},
+            }
+            assert actual[1:] == saved_records[1:]
+            payloads = [
+                record["payload"] for record in actual if record["type"] == "response_item"
+            ]
+            texts = [block["text"] for payload in payloads for block in payload.get("content", [])]
+            assert texts == [
+                "parent-reference",
+                side_chat.SIDE_REFERENCE_ONLY_INSTRUCTIONS,
+                "side-first",
+                "side-second",
+            ]
+            assert actual[-1]["payload"]["info"]["total_token_usage"] == usage
+            expected_baseline = (400, 200, 100)
+            assert state.child_usage_baselines[thread_id] == expected_baseline
+            assert read_child_usage_baselines(tmp_path)[thread_id] == expected_baseline
+            assert history_reads == []
+            assert parent_reads == (1 if refusal_kind == "unconfigured" else 0)
+            saved_file = path.read_text()
+
+            side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
+            state = fwd._CodexForwarderState(
+                parent_session_id="conv_parent", child_usage_baseline_dir=tmp_path
+            )
+            assert state.child_usage_baselines[thread_id] == expected_baseline
+            side_chat.register_side_chat_forwarder(
+                tmp_path, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
+            )
+            await side_chat.resume_side_chat(tmp_path, "conv_side")
+            assert state.session_for_child_thread(thread_id) == "conv_side"
+            assert not state.needs_child_thread_backfill(thread_id)
+            assert path.read_text() == saved_file
+            assert history_reads == []
+        finally:
+            side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
+    assert resume_calls[0] == {"threadId": thread_id, "excludeTurns": True}
+    assert resume_calls[-1] == {"threadId": thread_id, "excludeTurns": True}
+    assert len(resume_calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_cancelled_resume_joins_restamp_before_next_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    child = {
+        "id": "conv_side",
+        "kind": "sub_agent",
+        "parent_session_id": "conv_parent",
+        "labels": {
+            "omnigent.wrapper": "codex-native-ui-subagent",
+            "omnigent.codex_native.subagent_thread_id": thread_id,
+            "omnigent.codex_native.agent_nickname": "Side chat",
+            side_chat.PARENT_REFERENCE_ITEM_LABEL: "parent-reference",
+        },
+    }
+    local_path = codex_native._codex_resume_rollout_path(
+        codex_home_for_bridge_dir(tmp_path), thread_id
+    )
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    local_records = [
+        {
+            "timestamp": "2026-01-01T00:00:00Z",
+            "type": "session_meta",
+            "payload": {"id": thread_id, "model_provider": "old_provider"},
+        },
+        {
+            "timestamp": "2026-01-01T00:00:00Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "developer",
+                "content": [
+                    {"type": "input_text", "text": side_chat.SIDE_REFERENCE_ONLY_INSTRUCTIONS}
+                ],
+            },
+        },
+        {
+            "timestamp": "2026-01-01T00:00:00Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "saved side question"}],
+            },
+        },
+    ]
+    usage = codex_native._codex_token_usage(
+        input_tokens=137, cached_input_tokens=30, output_tokens=20
+    )
+    local_records.append(
+        codex_native._codex_token_count_record(local_records, total_token_usage=usage)
+    )
+    original = "".join(json.dumps(record) + "\n" for record in local_records)
+    local_path.write_text(original)
+    record_child_usage_baseline(tmp_path, thread_id, (4, 2, 1))
+
+    loop = asyncio.get_running_loop()
+    entered, finished, second_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    original_os = codex_app_server.os
+    writes = 0
+    write_targets: list[Path] = []
+
+    class PausedReplace:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(original_os, name)
+
+        def replace(self, source: Any, target: Any) -> None:
+            nonlocal writes
+            writes += 1
+            if writes == 1:
+                # The prepared file already contains the first recovery's snapshot.
+                write_targets.append(Path(target))
+                loop.call_soon_threadsafe(entered.set)
+                try:
+                    if not release.wait(timeout=10):
+                        raise TimeoutError("The test did not release the filesystem write")
+                    original_os.replace(source, target)
+                finally:
+                    loop.call_soon_threadsafe(finished.set)
+            else:
+                original_os.replace(source, target)
+
+    monkeypatch.setattr(codex_app_server, "os", PausedReplace())
+    child_reads = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal child_reads
+        assert request.url.path == "/v1/sessions/conv_side"
+        child_reads += 1
+        return httpx.Response(200, json=child)
+
+    resume_calls: list[_JsonObject] = []
+
+    async def request(method: str, params: _JsonObject) -> _JsonObject:
+        assert method == "thread/resume"
+        resume_calls.append(params)
+        if "modelProvider" not in params:
+            raise CodexAppServerResponseError(
+                {
+                    "code": -32600,
+                    "message": "provider mismatch",
+                    "data": {
+                        "type": "modelProviderMismatch",
+                        "currentModelProvider": "new_provider",
+                    },
+                }
+            )
+        return {"result": {"thread": {"id": thread_id}}}
+
+    codex_client: Any = SimpleNamespace(request=request)
+    state = fwd._CodexForwarderState(
+        parent_session_id="conv_parent", child_usage_baseline_dir=tmp_path
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as ap_client:
+        side_chat.register_side_chat_forwarder(
+            tmp_path, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
+        )
+        first = asyncio.create_task(side_chat.resume_side_chat(tmp_path, "conv_side"))
+        second: asyncio.Task[None] | None = None
+
+        async def recover_again() -> None:
+            second_started.set()
+            await side_chat.resume_side_chat(tmp_path, "conv_side")
+
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            assert write_targets == [local_path]
+            reads_before = child_reads
+            first.cancel()
+            await asyncio.sleep(0)
+            second = asyncio.create_task(recover_again())
+            await asyncio.wait_for(second_started.wait(), timeout=10)
+            assert not first.done()
+            assert not second.done()
+            assert not finished.is_set()
+            assert child_reads == reads_before
+            assert len(resume_calls) == 1
+            assert local_path.read_text() == original
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(first, timeout=10)
+            await asyncio.wait_for(second, timeout=10)
+        finally:
+            release.set()
+            tasks = [first] + ([second] if second is not None else [])
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=10)
+                if entered.is_set():
+                    await asyncio.wait_for(finished.wait(), timeout=10)
+            finally:
+                side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
+
+    assert len(resume_calls) == 3
+    assert resume_calls[-1] == {
+        "threadId": thread_id,
+        "excludeTurns": True,
+        "modelProvider": "new_provider",
+    }
+    assert state.session_for_child_thread(thread_id) == "conv_side"
+    records = [json.loads(line) for line in local_path.read_text().splitlines()]
+    assert records[0]["payload"]["model_provider"] == "new_provider"
+    assert records[1:] == local_records[1:]
+    assert records[-1]["payload"]["info"]["total_token_usage"] == usage
+    assert read_child_usage_baselines(tmp_path)[thread_id] == (4, 2, 1)

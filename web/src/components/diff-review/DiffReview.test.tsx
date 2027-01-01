@@ -1007,8 +1007,17 @@ describe("DiffReview source layer", () => {
     const hovered = () => ({ lineNumber: 4, side: "deletions" });
     recorded().renderGutterUtility!(hovered, diffItem());
     expect(renderGutterUtility).toHaveBeenCalledWith(hovered, PATH);
-    render(<TooltipProvider>{recorded().renderHeaderMetadata!(diffItem())}</TooltipProvider>);
-    expect(screen.getByText(`extras for ${PATH}`)).toBeInTheDocument();
+    // The extras end the title, before the library's line counts, so those line up across files.
+    const header = render(
+      <TooltipProvider>{recorded().renderHeaderFilenameSuffix!(diffItem())}</TooltipProvider>,
+    );
+    expect(within(header.container).getByText(`extras for ${PATH}`)).toBeInTheDocument();
+    header.unmount();
+    const metadata = render(
+      <TooltipProvider>{recorded().renderHeaderMetadata!(diffItem())}</TooltipProvider>,
+    );
+    expect(within(metadata.container).queryByText(`extras for ${PATH}`)).toBeNull();
+    metadata.unmount();
     expect(screen.getByRole("button", { name: "Next conversation" })).toBeInTheDocument();
     expect(screen.getByText("Earlier conversations")).toBeInTheDocument();
     // The source's footer comes before the end space, so it stays reachable.
@@ -1189,6 +1198,25 @@ describe("DiffReview rich Markdown diff", () => {
     releasePresentation();
     await settle();
     expect(item().type).toBe("file");
+  });
+
+  it("keeps an added or deleted Markdown file's mark beside its chevron in the rich diff", () => {
+    const prefix = () =>
+      within(render(<div>{codeView.props!.renderHeaderPrefix!(item())}</div>).container);
+    for (const [change, label] of [
+      ["added", "Added"],
+      ["deleted", "Deleted"],
+    ] as const) {
+      render(<DiffReview {...markdownProps({ files: [reviewFile(MARKDOWN, change)] })} />);
+      // The source diff's own header icon shows the change, so the prefix adds none.
+      expect(prefix().queryByRole("img")).toBeNull();
+      clickRichToggle();
+      expect(item().type).toBe("file");
+      expect(prefix().getByRole("img", { name: label })).toBeInTheDocument();
+      expect(prefix().getByRole("button", { name: `Collapse ${MARKDOWN}` })).toBeInTheDocument();
+      cleanup();
+      window.localStorage.clear();
+    }
   });
 
   it("switches a Markdown file to its rendered diff from the header and back", async () => {
@@ -1434,6 +1462,41 @@ describe("the current file's actions in ⌘K", () => {
       available: false,
       reason: "It was deleted.",
     });
+  });
+
+  it("selects the file the reader scrolls to in the tree, its header pinned at the top", async () => {
+    HTMLElement.prototype.scrollBy = () => undefined;
+    render(<DiffReview {...twoFiles()} />);
+    const selected = async (path: string) =>
+      (await findTreeRow(path)).getAttribute("aria-selected") === "true";
+    await waitFor(async () => expect(await selected(FIRST)).toBe(true));
+
+    // The second file's header reaches the viewport's top.
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const item = this.dataset.reviewItem ?? "";
+      const [top, bottom] = item.endsWith(FIRST)
+        ? [-400, -5]
+        : item.endsWith(SECOND)
+          ? [-5, 600]
+          : [0, 600];
+      return {
+        top,
+        bottom,
+        left: 0,
+        right: 0,
+        width: 0,
+        height: bottom - top,
+        x: 0,
+        y: top,
+      } as DOMRect;
+    });
+    fireEvent.scroll(screen.getByTestId("code-view"));
+    await settle();
+
+    await waitFor(async () => expect(await selected(SECOND)).toBe(true));
+    expect(await selected(FIRST)).toBe(false);
   });
 
   const folderCommands = () =>
@@ -2130,21 +2193,36 @@ describe("an opt-in presentation", () => {
     expect(given.setFiltersOpen).toBeTypeOf("function");
   });
 
-  it("marks added and deleted files by icon only with fileBadges icons", () => {
-    const added = props(ready, {
-      files: [reviewFile(PATH, "added", { additions: 1, deletions: 0 })],
-    });
+  it("marks added and deleted files by their icon alone, with no label beside the counts", () => {
     const header = () =>
       render(
         <TooltipProvider>
           {codeView.props?.renderHeaderMetadata?.(codeView.items[0])}
         </TooltipProvider>,
       ).container;
-    render(<DiffReview {...added} />);
-    expect(header()).toHaveTextContent("Added");
-    cleanup();
-    render(<DiffReview {...added} presentation={{ fileBadges: "icons" }} />);
-    expect(header()).not.toHaveTextContent("Added");
+    for (const change of ["added", "deleted"] as const) {
+      render(<DiffReview {...props(ready, { files: [reviewFile(PATH, change)] })} />);
+      expect(header()).not.toHaveTextContent(/Added|Deleted/);
+      cleanup();
+    }
+  });
+
+  it("keeps an added or deleted file's mark in a header with no diff to draw", () => {
+    const prefix = () =>
+      render(<div>{codeView.props?.renderHeaderPrefix?.(codeView.items[0])}</div>).container;
+    // An added binary file, and a deleted one whose diff is still loading.
+    const cases = [
+      { file: reviewFile(PATH, "added", { isBinary: true }), content: ready, label: "Added" },
+      { file: reviewFile(PATH, "deleted"), content: loading, label: "Deleted" },
+    ];
+    for (const { file, content, label } of cases) {
+      render(<DiffReview {...props(content, { files: [file] })} />);
+      expect(within(prefix()).getByRole("img", { name: label })).toBeInTheDocument();
+      cleanup();
+    }
+    // A modified file's placeholder keeps the plain spacer.
+    render(<DiffReview {...props(loading, { files: [reviewFile(PATH, "modified")] })} />);
+    expect(within(prefix()).queryByRole("img")).toBeNull();
   });
 
   it("uses its code size and line height, and the Appearance font's without", () => {

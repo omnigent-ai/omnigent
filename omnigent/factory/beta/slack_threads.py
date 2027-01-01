@@ -6,16 +6,24 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, model_validator
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta.reply_settings import (
+    REPLIES_OFF,
+    bot_reply_instructions,
+    reply_settings,
+)
 from omnigent.factory.beta.slack_forwarding import project_router
 from omnigent.factory.beta.slack_link import BINDING_KIND, CLAIM_KIND
 from omnigent.factory.beta.slack_reply import record_reply_outcome, reserve_reply
 from omnigent.factory.beta.store import CLAIM_HOLDER_KEY, WORKSPACE_SCOPE, BetaStoreError
+from omnigent.factory.managed_tasks import SLACK
+from omnigent.factory.signoffs import label_values
+from omnigent.factory.team import factory_team
 from omnigent.factory.ticket_store import parse_id
 
 if TYPE_CHECKING:
@@ -35,6 +43,8 @@ class SlackThread:
     binding_id: str
     channel_id: str
     thread_ts: str
+    #: The link's saved document, read with it.
+    binding: dict[str, Any]
 
 
 def _invalid() -> OmnigentError:
@@ -89,7 +99,7 @@ def resolve_thread(factory: FactoryRuntime, project: Project, value: str) -> Sla
         or binding.payload.get("channel_id") != channel_id
     ):
         raise _invalid()
-    return SlackThread(binding_id, binding.payload["channel_id"], thread_ts)
+    return SlackThread(binding_id, binding.payload["channel_id"], thread_ts, binding.payload)
 
 
 class ReplySlot(BaseModel):
@@ -97,14 +107,30 @@ class ReplySlot(BaseModel):
 
     ticket_id: str = Field(min_length=1, max_length=64)
     text: str = Field(min_length=1, max_length=4000)
+    #: Post at the top level of the ticket's linked channel instead of in its thread.
+    top_level: StrictBool = False
 
 
 class ReplyRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reservation: str = Field(pattern=r"^[0-9a-f]{64}$")
+    attempt: int = Field(default=0, strict=True, ge=0)
     ok: StrictBool
     slack_ts: str | None = Field(default=None, max_length=32)
+    refused_before_send: StrictBool = False
+    retry_after: int | None = Field(default=None, strict=True, ge=0)
+
+    @model_validator(mode="after")
+    def validate_refusal(self) -> ReplyRecord:
+        if self.refused_before_send:
+            if self.ok or self.slack_ts is not None or self.retry_after is None:
+                raise ValueError(
+                    "a refusal before send needs ok=false, retry_after and no slack_ts"
+                )
+        elif self.retry_after is not None:
+            raise ValueError("retry_after requires refused_before_send=true")
+        return self
 
 
 def _require_router(call: BetaToolCall) -> None:
@@ -131,19 +157,25 @@ def slot_tool(call: BetaToolCall) -> str:
     ticket = call.runtime.tickets.get_ticket(call.project.id, ticket_id) if ticket_id else None
     if ticket is None:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
-    value = next((label["value"] for label in ticket.labels if label["key"] == THREAD_LABEL), "")
+    value = label_values(ticket.labels).get(THREAD_LABEL, "")
     destination = resolve_thread(call.runtime, call.project, value)
+    # The team decides the reply's settings and its sender; a failing hook fails the reply.
+    team = factory_team(call.runtime, call.project)
+    reply = reply_settings(SLACK, destination.binding, team=team)
+    if not reply.allow_lead_reply:
+        raise BetaStoreError(REPLIES_OFF)
+    # Before reserving, so a failing hook or a refusal can't strand the reservation.
+    instructions = bot_reply_instructions(
+        call.runtime, team, call.conversation, destination.channel_id, reply
+    )
+    # The one post outside the request's thread: the link's own channel, at its top level.
+    thread_ts = None if body.top_level else destination.thread_ts
     digest = hashlib.sha256(body.text.encode()).hexdigest()
     reservation = hashlib.sha256(
-        json.dumps([destination.channel_id, destination.thread_ts, digest]).encode()
+        json.dumps([destination.channel_id, thread_ts, digest]).encode()
     ).hexdigest()
     result = reserve_reply(
-        call.runtime.beta,
-        call.project.id,
-        reservation,
-        digest,
-        destination.channel_id,
-        destination.thread_ts,
+        call.runtime.beta, call.project.id, reservation, digest, destination.channel_id, thread_ts
     )
     if result is None:
         raise BetaStoreError("Factory is off; do not post")
@@ -152,31 +184,42 @@ def slot_tool(call: BetaToolCall) -> str:
             "Slack reply limit reached (10 per thread and 20 per project each hour); "
             f"do not post; try again after {result.retry_after}s"
         )
+    if result.status == "refused_before_send":
+        raise BetaStoreError(
+            f"Slack post refused before send; do not post; try again after {result.retry_after}s"
+        )
     if result.status != "reserved":
         raise BetaStoreError("Duplicate Slack reply or previously attempted post; do not post")
-    return json.dumps(
-        {
-            "channel_id": destination.channel_id,
-            "thread_ts": destination.thread_ts,
-            "reservation": reservation,
-        }
-    )
+    output: dict[str, str | int] = {
+        "channel_id": destination.channel_id,
+        **({"thread_ts": thread_ts} if thread_ts is not None else {}),
+        "reservation": reservation,
+    }
+    if result.attempt:
+        output["attempt"] = result.attempt
+    if instructions:
+        output["reply_instructions"] = instructions
+    return json.dumps(output)
 
 
 def record_tool(call: BetaToolCall) -> str:
-    """Record one outcome without reopening a failed or uncertain posting attempt."""
+    """Record an outcome; only an explicit refusal before send permits a later retry."""
     _require_router(call)
     try:
         body = ReplyRecord.model_validate(call.arguments)
     except ValidationError as exc:
         raise BetaStoreError(
-            "Give the reservation, ok, and slack_ts for a successful post"
+            "Give reservation, attempt only if the slot returned one, ok, and slack_ts for "
+            "success; for a retryable refusal, give ok=false, refused_before_send=true and "
+            "nonnegative retry_after seconds"
         ) from exc
     changed = record_reply_outcome(
         call.runtime.beta,
         call.project.id,
         body.reservation,
-        "posted" if body.ok else "failed",
+        "refused_before_send" if body.refused_before_send else "posted" if body.ok else "failed",
         slack_ts=body.slack_ts,
+        retry_after=body.retry_after,
+        attempt=body.attempt,
     )
     return json.dumps({"recorded": changed})

@@ -74,7 +74,7 @@ def create_board_read_router(access: FactoryAccess) -> APIRouter:
                     if cap is not None:
                         actor = {**(actor or {}), "level_cap": str(cap)}
 
-                acting_user = (actor or {}).get("run_as") or None
+                acting_user = own_project.user_id
             caller = project_access(factory, target.id, acting_user)
             return BoardReadCaller(caller, source, actor)
 

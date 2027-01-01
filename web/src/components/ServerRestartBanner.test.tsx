@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+import { notifyServerAnswer } from "@/lib/serverRestart";
 import type * as IdentityApi from "@/lib/identity";
 import type * as CapabilitiesApi from "@/lib/capabilities";
 import type * as AccountsApi from "@/lib/accountsApi";
@@ -42,10 +43,10 @@ async function readText(path: string) {
   return response.text();
 }
 
-function CurrentData() {
+function CurrentData({ path = "/v1/example" }: { path?: string }) {
   const { data } = useQuery({
-    queryKey: ["restart-journey"],
-    queryFn: () => readText("/v1/example"),
+    queryKey: ["restart-journey", path],
+    queryFn: () => readText(path),
   });
   return <p>{data}</p>;
 }
@@ -55,6 +56,26 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+it.each(["ios", "android", "browser"])("clears the native header only on iOS (%s)", (kind) => {
+  vi.stubGlobal("omnigentNative", kind === "browser" ? undefined : { kind });
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ServerRestartBanner />
+    </QueryClientProvider>,
+  );
+  act(() => {
+    for (let failure = 0; failure < 3; failure++) notifyServerAnswer(true);
+  });
+  const notice = screen.getByRole("status");
+  expect(notice).toHaveClass("fixed", "pointer-events-none", "z-50");
+  if (kind === "ios") {
+    expect(notice).toHaveClass(/^top-.*--omnigent-inset-top/, /^top-.*--omnigent-header-height/);
+    expect(notice).not.toHaveClass("top-3");
+  } else {
+    expect(notice).toHaveClass("top-3");
+  }
 });
 
 // A real cache journey catches missed refreshes, double-counted failures and rewritten errors.
@@ -244,6 +265,47 @@ it("shows sustained restart failures and refreshes cached data after recovery", 
   await act(() => vi.advanceTimersByTimeAsync(4_010));
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
   expect(screen.getByText("After restart")).toBeVisible();
+  client.clear();
+});
+
+it("keeps probing when recovery refetches immediately hit another outage", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  let probes = 0;
+  let available = false;
+  vi.stubGlobal("fetch", async (path: string) => {
+    if (path === "/health") {
+      probes++;
+      return Response.json({ status: "ok" });
+    }
+    return available ? new Response(path) : new Response("Bad gateway", { status: 502 });
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <ServerRestartBanner />
+      <CurrentData path="/v1/example/1" />
+      <CurrentData path="/v1/example/2" />
+      <CurrentData path="/v1/example/3" />
+    </QueryClientProvider>,
+  );
+  await act(() => vi.advanceTimersByTimeAsync(10));
+  expect(screen.getByRole("status")).toBeVisible();
+
+  // The healthy probe and all three failed refetches settle in one React batch.
+  await act(() => vi.advanceTimersByTimeAsync(2_000));
+  expect(probes).toBe(1);
+  expect(screen.getByRole("status")).toBeVisible();
+
+  available = true;
+  await act(async () => {
+    await authenticatedFetch("/v1/sessions/example/stream");
+  });
+  expect(screen.getByRole("status")).toBeVisible();
+  await act(() => vi.advanceTimersByTimeAsync(60_000));
+  expect(probes).toBe(2);
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  expect(screen.getByText("/v1/example/1")).toBeVisible();
   client.clear();
 });
 

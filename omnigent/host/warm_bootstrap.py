@@ -35,6 +35,8 @@ POD_UID_ENV_VAR = "OMNIGENT_POD_UID"
 _DEFAULT_ACTIVATION_DIR = "/run/omnigent-activation"
 _MAX_ACTIVATION_BYTES = 1024 * 1024
 _POLL_INTERVAL = 0.2
+# While a step is waiting on the one before it, each poll delays the session's start.
+_HANDOFF_POLL_INTERVAL = 0.05
 _GENERATION_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\Z")
 _STAGES = frozenset({"preparing", "prepared", "failed"})
 
@@ -277,12 +279,16 @@ def prepare() -> int:
                 while os.waitpid(-1, os.WNOHANG)[0]:
                     pass
             if signals.signum is None:
-                time.sleep(_POLL_INTERVAL)
+                # Unassigned: the next poll is what notices the activation.
+                time.sleep(_HANDOFF_POLL_INTERVAL if activation is None else _POLL_INTERVAL)
     return 128 + signals.signum if signals.signum is not None else 0
 
 
 def host() -> int:
     """Start the ordinary managed host only after this assignment is prepared."""
+    # Imported while the Pod is still spare, not between preparation and exec.
+    from omnigent.onboarding.sandboxes.kubernetes import _render_host_command
+
     with _signals() as signals:
         while signals.signum is None:
             activation = _load_activation(_state_dir())
@@ -291,12 +297,10 @@ def host() -> int:
                 if stage == "failed":
                     raise BootstrapError("Sandbox workspace preparation failed.")
                 if stage == "prepared":
-                    from omnigent.onboarding.sandboxes.kubernetes import _render_host_command
-
                     command = _render_host_command(activation.server_url)
                     if signals.signum is None:
                         os.execvpe(command[0], command, activation.environment())
-            time.sleep(_POLL_INTERVAL)
+            time.sleep(_HANDOFF_POLL_INTERVAL)
     return 128 + signals.signum if signals.signum is not None else 0
 
 

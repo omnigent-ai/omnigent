@@ -105,7 +105,10 @@ def test_spawn_env_forwards_cwd_sandbox_and_quotes_command(
     ]
     assert env["HARNESS_ACP_NAME"] == "Fake CLI"
     assert env["HARNESS_ACP_CWD"] == "/work/space"
-    assert json.loads(env["HARNESS_ACP_OS_ENV"]) == dataclasses.asdict(os_env)
+    # Disabled build support must retain the payload understood by older runners.
+    expected_os_env = dataclasses.asdict(os_env)
+    expected_os_env["sandbox"].pop("docker_build")
+    assert json.loads(env["HARNESS_ACP_OS_ENV"]) == expected_os_env
     # Rows own their model selection: no model var may ride along.
     assert "HARNESS_ACP_MODEL" not in env
 

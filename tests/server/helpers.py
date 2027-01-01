@@ -14,6 +14,7 @@ from typing import Any, ClassVar
 
 import click
 import httpx
+import pytest
 import yaml
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
@@ -29,6 +30,7 @@ from omnigent.onboarding.sandboxes.types import SandboxCapabilities
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import session_stream
+from omnigent.server.activity_logging import ActivityLog, install_server_activity_observer
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.smart_routing import RoutingResult, RoutingSettings
 from tests._helpers.polling import poll_until_async
@@ -113,13 +115,16 @@ class SessionStreamCollector:
     queue: asyncio.Queue[dict[str, Any]]
     task: asyncio.Task[None]
 
-    async def next_event(self, timeout: float = 2.0) -> dict[str, Any]:
+    async def next_event(self, timeout: float | None = None) -> dict[str, Any]:
         """
         Await the next published event.
 
-        :param timeout: Seconds before failing the test, e.g. ``2.0``.
+        :param timeout: Explicit seconds before failing; defaults to ``budget(2.0)``.
+            Caller-supplied timeouts are not scaled again.
         :returns: The event dict as published.
         """
+        if timeout is None:
+            timeout = budget(2.0)
         return await asyncio.wait_for(self.queue.get(), timeout)
 
     async def assert_no_event(self, within: float) -> None:
@@ -269,6 +274,8 @@ class FakeSandboxLauncher(SandboxLauncher):
         self.home_dir: str | None = None
         self.registry: dict[str, object] | None = None
         self.disk_size_gb: int | None = None
+        self.cpus: int | None = None
+        self.memory_mib: int | None = None
         self.base_url: str | None = None
         self.gateway_profile: str | None = None
         self.snapshot_name: str | None = None
@@ -551,6 +558,8 @@ def install_fake_boxlite_launcher(
         home_dir: str | None = None,
         registry: dict[str, object] | None = None,
         disk_size_gb: int | None = None,
+        cpus: int | None = None,
+        memory_mib: int | None = None,
     ) -> FakeSandboxLauncher:
         """Stand-in constructor recording the construction wiring."""
         fake.endpoint = endpoint
@@ -559,6 +568,8 @@ def install_fake_boxlite_launcher(
         fake.home_dir = home_dir
         fake.registry = registry
         fake.disk_size_gb = disk_size_gb
+        fake.cpus = cpus
+        fake.memory_mib = memory_mib
         return fake
 
     monkeypatch.setattr(boxlite_mod, "BoxliteSandboxLauncher", _ctor)
@@ -1450,3 +1461,54 @@ def install_recording_runner(
 
     monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", get_runner_client)
     return runner
+
+
+def record_calling_threads(
+    monkeypatch: pytest.MonkeyPatch,
+    target: object,
+    *method_names: str,
+) -> list[int]:
+    """Wrap instance methods so every call records the thread it runs on.
+
+    Lets a test assert that a store or artifact call made from an async handler ran
+    off the event loop thread, e.g. ``assert loop_thread not in recorded``.
+
+    :param monkeypatch: Pytest fixture that restores the original methods after the test.
+    :param target: The store instance whose methods are wrapped.
+    :param method_names: Names of the methods to record, e.g. ``"list"``.
+    :returns: The list the wrappers append thread identifiers to, in call order.
+    """
+    calling_threads: list[int] = []
+    for method_name in method_names:
+        real_method = getattr(target, method_name)
+
+        def recording(*args: Any, _real: Callable[..., Any] = real_method, **kwargs: Any) -> Any:
+            calling_threads.append(threading.get_ident())
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(target, method_name, recording)
+    return calling_threads
+
+
+class RecordingObserver:
+    """A server activity observer that records every log it's handed."""
+
+    def __init__(self) -> None:
+        self.logs: list[ActivityLog] = []
+
+    def handle(self, activity: ActivityLog) -> None:
+        self.logs.append(activity)
+
+    def named(self, name: str) -> list[ActivityLog]:
+        """The recorded logs of the operation *name*, in the order they were logged."""
+        return [r for r in self.logs if r.name == name]
+
+
+def observe_activity(observer: RecordingObserver | None = None) -> RecordingObserver:
+    """Install *observer*, or a new one, to record the server's activity logs.
+
+    ``create_app`` installs the observer it was passed, so call this once the app is built.
+    """
+    observer = observer if observer is not None else RecordingObserver()
+    install_server_activity_observer(observer)
+    return observer

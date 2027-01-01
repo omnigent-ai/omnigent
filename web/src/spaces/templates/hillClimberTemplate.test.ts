@@ -592,7 +592,9 @@ describe("hill climber template", () => {
     const { load, ready } = startClimber();
     await waitFor(() => expect(ready()).toBe(true));
     await load({ climbs: { c1: { ...PLANNED, stage } } });
-    await waitFor(() => expect(document.querySelector(".stepper")).not.toBeNull());
+    await waitFor(() => expect(document.querySelector("h2")?.textContent).toBe(PLANNED.title));
+    // The setup steps show until the climb starts.
+    expect(document.querySelector(".stepper") !== null).toBe(stage === "planned");
     expect(document.querySelector('section[aria-label="Conversation"]')).toBeNull();
   });
 
@@ -2679,12 +2681,21 @@ describe("hill climber page order and counts", () => {
     const { load, ready } = startClimber();
     await waitFor(() => expect(ready()).toBe(true));
     await load({
-      climbs: { c1: CLIMBING },
+      climbs: { c1: PLANNED },
       suggestions: { g2: { ...SUGGESTION, title: "Restored suggestion", status: "saved" } },
     });
     await waitFor(() => expect(document.body.textContent).toContain("Saved (1)"));
     expect(document.body.textContent).toContain("Other suggestions from the scan (0)");
     expect(document.body.textContent).toContain("Restored suggestion");
+  });
+
+  it("drops the setup steps and the scan's suggestions once the climb runs", async () => {
+    const { load, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: CLIMBING }, suggestions: { g1: SUGGESTION } });
+    await waitFor(() => expect(button("Pause")).toBeDefined());
+    expect(document.querySelector(".stepper")).toBeNull();
+    expect(document.body.textContent).not.toContain("Other suggestions from the scan");
   });
 });
 

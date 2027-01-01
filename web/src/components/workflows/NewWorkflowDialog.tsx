@@ -13,9 +13,11 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
 
-// The server's limit on a workflow's name.
+// The server's limits on a workflow's name and description.
 const NAME_MAX_CHARS = 80;
+const DESCRIPTION_MAX_CHARS = 2000;
 const NO_NAMES: readonly string[] = [];
 
 /** What the user asked for in the "New workflow" dialog. */
@@ -49,6 +51,7 @@ export function NewWorkflowDialog({
   const nameId = useId();
   const nameTakenId = useId();
   const descriptionId = useId();
+  const descriptionCountId = useId();
 
   // Each opening starts empty.
   useEffect(() => {
@@ -60,14 +63,23 @@ export function NewWorkflowDialog({
 
   const trimmedName = name.trim();
   const nameTaken = trimmedName !== "" && takenNames.includes(trimmedName);
-  const canCreate = trimmedName !== "" && description.trim() !== "" && !nameTaken && !submitting;
+  const trimmedDescription = description.trim();
+  // Count code points, as the server does, so an emoji counts as one character.
+  const descriptionChars = [...trimmedDescription].length;
+  const descriptionTooLong = descriptionChars > DESCRIPTION_MAX_CHARS;
+  const canCreate =
+    trimmedName !== "" &&
+    trimmedDescription !== "" &&
+    !descriptionTooLong &&
+    !nameTaken &&
+    !submitting;
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!canCreate) return;
     setSubmitting(true);
     setError(null);
     try {
-      await onCreate({ name: trimmedName, description: description.trim() });
+      await onCreate({ name: trimmedName, description: trimmedDescription });
       onOpenChange(false);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Couldn’t create the draft. Try again.");
@@ -130,13 +142,26 @@ export function NewWorkflowDialog({
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) void submit(event);
                 }}
-                maxLength={2000}
+                aria-invalid={descriptionTooLong || undefined}
+                aria-describedby={descriptionCountId}
                 rows={5}
-                className="min-h-32 resize-y rounded-xl p-4 text-ui focus-visible:ring-0"
+                className="min-h-32 max-h-[40dvh] resize-y rounded-xl p-4 text-ui focus-visible:ring-0"
                 placeholder="Run the test suite a few times, file an issue for each flaky test, and fix the clear ones"
                 data-testid="new-workflow-description"
                 componentId="workflows.new.description"
               />
+              <p
+                id={descriptionCountId}
+                className={cn(
+                  "text-sm text-muted-foreground",
+                  descriptionTooLong && "text-destructive",
+                )}
+                data-testid="new-workflow-description-count"
+              >
+                {descriptionChars.toLocaleString("en-US")} /{" "}
+                {DESCRIPTION_MAX_CHARS.toLocaleString("en-US")} characters
+                {descriptionTooLong && " · Shorten it to create the draft."}
+              </p>
             </div>
           </div>
 

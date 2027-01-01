@@ -70,6 +70,10 @@ DATABASE_PREFIXES = (
 DATABASE_FILES = {
     # The PostgreSQL lane also runs this cross-process database smoke test.
     "tests/server/test_plane_processes.py",
+    # The PostgreSQL lane also runs these ticket journeys and their query budgets.
+    "tests/factory/test_ticket_journeys.py",
+    # The PostgreSQL lane also runs the forwarded-input claim rows and their PostgreSQL race.
+    "tests/server/test_forwarded_turn_caps.py",
     "omnigent/server/accounts_store.py",
     "omnigent/server/device_grant_store.py",
     # tests/stores calls these writers directly.
@@ -210,7 +214,28 @@ def python_matrix(backend: bool, *, tooling: bool = True) -> str:
     groups = json.loads(Path(__file__).with_name("python-matrix.json").read_text())
     if not tooling:
         groups = [group for group in groups if group["group"] != TOOLING_GROUP]
-    return json.dumps({"include": groups if backend else []}, separators=(",", ":"))
+    return json.dumps({"include": expand_shards(groups) if backend else []}, separators=(",", ":"))
+
+
+def expand_shards(groups: list[dict]) -> list[dict]:
+    """Split each group with `shards: N` into N hash-partitioned matrix rows."""
+    rows = []
+    for group in groups:
+        shards = group.get("shards")
+        if not shards:
+            rows.append(group)
+            continue
+        base = {key: value for key, value in group.items() if key != "shards"}
+        for shard_id in range(shards):
+            rows.append(
+                base
+                | {
+                    "shard_id": shard_id,
+                    "num_shards": shards,
+                    "shard_suffix": f"-{shard_id + 1}of{shards}",
+                }
+            )
+    return rows
 
 
 def select_scope(files: list[dict], *, read=None, reason: str = "") -> dict[str, str]:

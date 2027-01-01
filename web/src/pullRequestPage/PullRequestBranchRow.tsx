@@ -12,6 +12,13 @@ import { pullRequestBranchLabels } from "./pullRequestBranches";
 
 export const COPY_BRANCH_NAME_LABEL = "Copy branch name";
 
+export function copyBranchName(name: string) {
+  void copyText(name).then(
+    () => toast.success("Copied the branch name"),
+    () => toast.error("Couldn’t copy the branch name"),
+  );
+}
+
 function BranchChip({
   name,
   title,
@@ -49,11 +56,6 @@ export function PullRequestBranchRow({
 }) {
   const branches = pullRequestBranchLabels({ repository, headRef, baseRef, headRepositoryUrl });
   if (!branches && !lineTotals) return null;
-  const copyBranchName = (name: string) =>
-    void copyText(name).then(
-      () => toast.success("Copied the branch name"),
-      () => toast.error("Couldn’t copy the branch name"),
-    );
   return (
     <p className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 pt-1 text-xs text-muted-foreground">
       {branches && (

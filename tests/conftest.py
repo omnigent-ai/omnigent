@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import contextlib
+import gc
+import logging
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator
 from pathlib import Path
+from typing import Any, get_args
 from weakref import WeakKeyDictionary
 
 import pytest
+import sqlalchemy
 from sqlalchemy import Engine, event
 from sqlalchemy.engine import Connection
 
@@ -40,6 +45,10 @@ os.environ["OMNIGENT_HARNESS_TMP_PARENT"] = str(_TEST_HARNESS_TMP_PARENT)
 for _test_env_name in tuple(os.environ):
     if _test_env_name.startswith("OMNIGENT_DEBUG_LOG_"):
         os.environ.pop(_test_env_name)
+
+# A developer's exported OMNIGENT_SERVER overrides the configured server for
+# every command, so tests and their subprocesses must not inherit it.
+os.environ.pop("OMNIGENT_SERVER", None)
 
 # Skip the synchronous api.litellm.ai/model_catalog HTTP fallback during
 # tests. Hardened CI runners can't reach the public internet, so every
@@ -80,8 +89,11 @@ os.environ.setdefault("OMNIGENT_AUTH_PROVIDER", "header")
 # monkeypatch.delenv-ing this var.
 os.environ.setdefault("OMNIGENT_LOCAL_SINGLE_USER", "1")
 
+# A server freezes its startup heap after a full collection, which would walk
+# every module and test in the worker each time a test starts an app.
+os.environ.setdefault("OMNIGENT_SERVER_GC_FREEZE", "0")
+
 from omnigent.db.utils import _engine_cache, _engine_lock, get_or_create_engine  # noqa: E402
-from omnigent.runtime.filesystem_registry import GitFilesystemRegistry  # noqa: E402
 from tests import _model_pools  # noqa: E402
 
 pytest_plugins = ["tests._token_usage"]
@@ -118,9 +130,25 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 _PROGRESS_LOG_PATH: str | None = None
 
 
+def pytest_collection_finish() -> None:
+    """Keep full collections during the run from walking every collected module and test.
+
+    One can still take seconds, so raise its threshold and leave them to the gaps between
+    tests, where they cannot stall a test's event loop.
+    """
+    gc.collect()
+    gc.freeze()
+    gc.set_threshold(*gc.get_threshold()[:2], 100)
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Resolve the per-worker progress log path and run guardrails."""
     global _PROGRESS_LOG_PATH
+
+    # The visual-snapshot plugin installs a formatter that pretty-prints every
+    # frame's locals, which costs seconds per logged traceback.
+    for handler in logging.getLogger().handlers:
+        handler.setFormatter(logging.Formatter())
 
     log_dir = os.environ.get("PYTEST_PROGRESS_LOG_DIR")
     if log_dir:
@@ -277,6 +305,8 @@ def pytest_runtest_logfinish(nodeid: str, location: tuple[str, int | None, str])
     _write_progress_event("END", nodeid, rss_kb=rss_kb)
     # Clear so resolutions outside any test pass through unchanged.
     _model_pools.set_current_test(None)
+    if gc.get_count()[2] > 10:
+        gc.collect()
 
 
 def pytest_runtest_setup(item: pytest.Item) -> None:
@@ -388,6 +418,16 @@ def pytest_addoption(parser):
 
 
 @pytest.fixture(autouse=True)
+def _forget_host_process_refusals() -> Generator[None, None, None]:
+    """Start and end each test without a recorded host process-limit refusal."""
+    from omnigent.inner import terminal
+
+    terminal._process_start_refused_at = None
+    yield
+    terminal._process_start_refused_at = None
+
+
+@pytest.fixture(autouse=True)
 def _forget_cached_gh_accounts() -> Generator[None, None, None]:
     """Start and end each test without the PR panel's cached ``gh`` accounts and sign-ins."""
     _forget_gh_accounts_if_loaded()
@@ -400,6 +440,9 @@ def _forget_gh_accounts_if_loaded() -> None:
     github_resource = sys.modules.get("omnigent.runner.github_resource")
     if github_resource is not None:
         github_resource._forget_gh_accounts()
+    pr_resource = sys.modules.get("omnigent.runner.pr_resource")
+    if pr_resource is not None:
+        pr_resource.forget_read_budget()
 
 
 @pytest.fixture(autouse=True)
@@ -417,6 +460,18 @@ def _no_workspace_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_serving_feature_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start each test outside a server, whose flags would be stamped on runner messages.
+
+    A server app records where it reads its flags process-wide, so one built by an
+    earlier test would otherwise stamp the messages a later test builds.
+    """
+    from omnigent.server import feature_flags
+
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", None)
+
+
+@pytest.fixture(autouse=True)
 def _forget_space_grants() -> Generator[None, None, None]:
     """Forget the in-memory space grants after each test that used them.
 
@@ -429,9 +484,12 @@ def _forget_space_grants() -> Generator[None, None, None]:
         grant_store.reset_space_grants()
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def restore_recursion_limit() -> Generator[None, None, None]:
-    """Undo CEL's process-wide recursion-limit change for tests that opt in."""
+    """Restore the recursion limit after every test, so CEL's process-wide raise cannot leak.
+
+    It runs for every test; tests that request it by name get this same fixture once.
+    """
     limit = sys.getrecursionlimit()
     yield
     sys.setrecursionlimit(limit)
@@ -506,6 +564,7 @@ def _forget_live_claude_discovery() -> Generator[None, None, None]:
     module = sys.modules.get("omnigent.harnesses.claude_native.main")
     if module is not None:
         module._live_claude_discovery.clear()
+        module._live_claude_discovery_attempts.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -580,7 +639,7 @@ def _no_configured_codex_app_server_command(
     Run Codex directly unless a test configures an app-server wrapper.
 
     The wrapper is read from the user's ``~/.omnigent/config.yaml``, so without
-    this every native Codex session launch would depend on the machine.
+    this every host-started Codex would depend on the machine.
 
     :param monkeypatch: Fixture used to stub the config read.
     :returns: The real config reader, for a test that exercises it.
@@ -667,42 +726,6 @@ def _isolate_pi_host_mcp_servers(
     if "pi_host_mcp_servers" in request.fixturenames:
         return
     monkeypatch.setattr("omnigent.inner.pi_mcp._host_mcp_servers", list)
-
-
-@pytest.fixture()
-def untracked_cache_start() -> None:
-    """Opt back in to the real :meth:`GitFilesystemRegistry.start`.
-
-    Request this alongside the tests that exercise the optimization
-    worker itself; :func:`_stub_untracked_cache_start` then leaves the
-    method alone.
-
-    :returns: None.
-    """
-
-
-@pytest.fixture(autouse=True)
-def _stub_untracked_cache_start(
-    request: pytest.FixtureRequest,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Keep the git untracked-cache worker out of unrelated tests.
-
-    :meth:`GitFilesystemRegistry.start` spawns a daemon thread that shells
-    out to git. It lands at an unpredictable moment, so a test that swaps
-    the process-global ``subprocess.run`` can record the worker's argv as
-    one of its own calls and fail on an assertion about a wholly unrelated
-    command. Stubbing the method by default removes the race for every
-    such test; the worker's own tests request ``untracked_cache_start``.
-
-    :param request: Pytest request, inspected for the opt-in fixture.
-    :param monkeypatch: Pytest monkeypatch fixture; restores the method
-        at teardown.
-    :returns: None.
-    """
-    if "untracked_cache_start" in request.fixturenames:
-        return
-    monkeypatch.setattr(GitFilesystemRegistry, "start", lambda self: None)
 
 
 @pytest.fixture(autouse=True)
@@ -997,21 +1020,79 @@ def _worker_db_uri() -> Generator[str, None, None]:
     root_engine2.dispose()
 
 
-@pytest.fixture(scope="session")
-def _sqlite_db_template() -> Path | None:
-    """Suites may supply a migrated SQLite snapshot; the default runs migrations."""
-    return None
+@pytest.fixture(scope="session", autouse=True)
+def _reuse_request_validators() -> Generator[None, None, None]:
+    """Build each distinct request field's validator once per worker.
+
+    Every ``create_app`` declares the same few hundred routes, and building their
+    validators takes most of the time that an app fixture needs.
+    """
+    from fastapi._compat import v2
+
+    build = v2.TypeAdapter
+    validators: dict[tuple[Any, tuple[Any, ...], str], Any] = {}
+
+    def reuse_or_build(annotated: Any, *, config: Any = None) -> Any:
+        annotation, *metadata = get_args(annotated)
+        # Distinct default factories can have the same repr, so compare them directly.
+        factories = tuple(getattr(item, "default_factory", None) for item in metadata)
+        key = (annotation, factories, repr((annotation, metadata, config)))
+        try:
+            if key not in validators:
+                validators[key] = build(annotated, config=config)
+            return validators[key]
+        except TypeError:  # An unhashable annotation.
+            return build(annotated, config=config)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(v2, "TypeAdapter", reuse_or_build)
+        yield
+
+
+_migrated_sqlite_schema: sqlite3.Connection | None = None
+_migrated_sqlite_schema_lock = threading.Lock()
+
+
+@pytest.fixture(autouse=True)
+def _reuse_migrated_sqlite_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Migrate one empty SQLite database per worker and copy it into later ones.
+
+    A database that already has tables still migrates for real. Suites that test
+    migrations override this fixture.
+    """
+    from omnigent.db import utils
+
+    run_migrations = utils._run_migrations
+
+    def copy_or_migrate(engine: Engine, uri: str) -> None:
+        global _migrated_sqlite_schema
+
+        if engine.dialect.name != "sqlite" or sqlalchemy.inspect(engine).get_table_names():
+            run_migrations(engine, uri)
+            return
+        with _migrated_sqlite_schema_lock:
+            if _migrated_sqlite_schema is None:
+                run_migrations(engine, uri)
+                schema = sqlite3.connect(":memory:", check_same_thread=False)
+                with engine.connect() as connection:
+                    connection.connection.driver_connection.backup(schema)
+                _migrated_sqlite_schema = schema
+                return
+            with engine.connect() as connection:
+                _migrated_sqlite_schema.backup(connection.connection.driver_connection)
+
+    monkeypatch.setattr(utils, "_run_migrations", copy_or_migrate)
 
 
 @pytest.fixture()
 def db_uri(
-    tmp_path: Path, _worker_db_uri: str, _sqlite_db_template: Path | None
+    tmp_path: Path, _worker_db_uri: str, _reuse_migrated_sqlite_schema: None
 ) -> Generator[str, None, None]:
     """
     Per-test database URI.
 
-    * **SQLite** (default): fresh file per test, optionally copied from
-      a suite's migrated template. Engines and data remain fully isolated.
+    * **SQLite** (default): fresh file per test. Engines and data remain
+      fully isolated.
     * **Postgres / MySQL / CockroachDB** (``OMNIGENT_TEST_DB_URI`` set):
       reuses the session-scoped worker database and clears all non-alembic
       tables between tests so each test starts clean without re-migrating.
@@ -1021,8 +1102,6 @@ def db_uri(
     if not _worker_db_uri:
         # SQLite: per-test file.
         db_path = tmp_path / "test.db"
-        if _sqlite_db_template is not None:
-            shutil.copyfile(_sqlite_db_template, db_path)
         uri = f"sqlite:///{db_path}"
         engine = get_or_create_engine(uri)
         yield uri

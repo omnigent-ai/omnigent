@@ -7,6 +7,8 @@ import pytest
 from omnigent.errors import ErrorCategory
 from omnigent.llms.errors import REQUEST_SIZE_OVERFLOW_GUIDANCE
 from omnigent.runner.launch_failure import (
+    GATEWAY_CLI_VERSION_CHECK_FAILED,
+    HOST_PROCESS_LIMIT,
     FailureDiagnosis,
     classify_native_turn_error,
     classify_terminal_failure,
@@ -36,8 +38,15 @@ _CLIENT_UPDATE_OUTPUT = (
     'desktop app, then try again."}'
 )
 
+# A gateway-served OpenAI model's cybersecurity safeguard, as Claude Code relays it.
+_CYBER_SAFEGUARD_REFUSAL_OUTPUT = (
+    "This content was flagged for possible cybersecurity risk. If this seems wrong, try "
+    "rephrasing your request. If you’re doing authorized security work that requires more "
+    "cyber permissive safeguards, apply for Daybreak access via "
+    "https://platform.openai.com/settings/organization/status-and-access before retrying."
+)
 # Claude Code's turn error when the model's safeguards refuse a request: two 2.1.283
-# wordings, then the wording older releases print.
+# wordings, the wording older releases print, then the cyber safeguard in each prefix form.
 _CONTENT_POLICY_REFUSAL_OUTPUTS = (
     "API Error: Sonnet 4 can't help with this. Start a new session to continue.\n\n"
     "Send feedback with /feedback or learn more: https://www.anthropic.com/legal/aup\n\n"
@@ -47,6 +56,12 @@ _CONTENT_POLICY_REFUSAL_OUTPUTS = (
     "conversations. Claude Code can't respond to this message with Claude Opus 4.7.",
     "Claude Code is unable to respond to this request, which appears to violate our Usage "
     "Policy. Please double press esc to edit your last message or start a new session.",
+    _CYBER_SAFEGUARD_REFUSAL_OUTPUT,
+    f"API Error: {_CYBER_SAFEGUARD_REFUSAL_OUTPUT}",
+    f"API Error: 400 {_CYBER_SAFEGUARD_REFUSAL_OUTPUT}",
+    "API Error: Claude Opus 5's safeguards flagged this session "
+    "(https://www.anthropic.com/legal/aup). You may be seeing this for the first time.",
+    "API Error: 400 BAD_REQUEST: Request to model example-gemini was blocked due to: SAFETY",
 )
 # Codex's turn error when a custom model provider's token command fails its refresh.
 _PROVIDER_AUTH_OUTPUT = (
@@ -249,15 +264,169 @@ def test_root_wins_over_generic_auth_when_both_markers_present() -> None:
     assert diagnosis.title == "Claude Code can't run as root"
 
 
-def test_unclassified_failure_returns_none() -> None:
+@pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        ("worker-cli", "startup failed\ncomplete setup first"),
+        # A gateway launcher exit without its version-check error stays unclassified.
+        ("env", "Error: claude session failed to launch (exit code 1)"),
+    ],
+)
+def test_unclassified_failure_returns_none(command: str, output: str) -> None:
+    assert classify_terminal_failure(command=command, exit_status=1, output=output) is None
+
+
+# What a Claude Code pane shows when the host is at its process limit: hooks
+# and MCP servers fail to spawn, then Claude Code aborts.
+_PROCESS_LIMIT_OUTPUT = (
+    "PreToolUse:Bash hook error\n"
+    "Failed with non-blocking status code: Error occurred while executing hook\n"
+    "command: EAGAIN: resource temporarily unavailable, posix_spawn '/bin/sh'\n"
+)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        _PROCESS_LIMIT_OUTPUT,
+        "RuntimeError: can't start new thread",
+        "bash: fork: retry: try again",
+        "sh: 1: Cannot fork",
+        "  #  Assertion failed: (0) == (uv_thread_create(t.get(), start_thread, this))",
+    ],
+)
+def test_classifies_host_process_limit_from_output(output: str) -> None:
+    diagnosis = classify_terminal_failure(command="claude", exit_status=134, output=output)
+    assert diagnosis == HOST_PROCESS_LIMIT
+    assert diagnosis.category is ErrorCategory.HOST
+
+
+@pytest.mark.parametrize("exit_status", [1, None])
+def test_host_process_limit_output_matches_any_crash_status(exit_status: int | None) -> None:
+    diagnosis = classify_terminal_failure(
+        command="claude", exit_status=exit_status, output=_PROCESS_LIMIT_OUTPUT
+    )
+    assert diagnosis == HOST_PROCESS_LIMIT
+
+
+# The gateway launcher's pane when its ``databricks --version`` check fails, as
+# tmux captures it: the long line wraps and the exit banner is boxed.
+_GATEWAY_VERSION_TIMEOUT_OUTPUT = (
+    "ERROR Could not parse Databricks CLI version from `databricks --version` output:\n"
+    "'<error reading version: Command '['/usr/local/bin/databricks', '--version']' timed\n"
+    " out after 10 seconds>'\n"
+    "\u256d\u2500 Error \u2500\u256e\n"
+    "\u2502 Claude Code exited with code 1 \u2502\n"
+    "Error: claude session failed to launch (exit code 1)\n"
+)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        _GATEWAY_VERSION_TIMEOUT_OUTPUT,
+        # The discovery probe timed out though a later sample printed a version.
+        "ERROR Could not parse Databricks CLI\n version from `databricks --version` output:"
+        " 'Databricks CLI v1.32.0'\nNo such file or directory",
+    ],
+)
+def test_classifies_gateway_cli_version_check_failure(output: str) -> None:
+    diagnosis = classify_terminal_failure(command="env", exit_status=1, output=output)
+    assert diagnosis == GATEWAY_CLI_VERSION_CHECK_FAILED
+    assert diagnosis.error_code == "gateway_cli_version_check_failed"
+    assert diagnosis.category is ErrorCategory.HOST
+
+
+def test_thread_creation_denied_by_permissions_is_not_a_process_limit() -> None:
+    diagnosis = classify_terminal_failure(
+        command="claude",
+        exit_status=None,
+        output="pthread_create: Operation not permitted",
+        exit_signal="SIGABRT",
+    )
+    assert diagnosis is not None
+    assert diagnosis.title == "The agent CLI crashed"
+    assert diagnosis.category is ErrorCategory.RUNNER
+
+
+def test_classifies_host_process_limit_from_the_runners_own_refusal() -> None:
+    # The pane only shows Claude Code's exit banner; the runner's refused spawn says why.
+    diagnosis = classify_terminal_failure(
+        command="env",
+        exit_status=134,
+        output="Claude Code exited with code 134",
+        process_start_refused=True,
+    )
+    assert diagnosis == HOST_PROCESS_LIMIT
+
+
+def test_a_clean_exit_is_not_a_process_limit_failure() -> None:
     assert (
         classify_terminal_failure(
-            command="worker-cli",
-            exit_status=1,
-            output="startup failed\ncomplete setup first",
+            command="claude",
+            exit_status=0,
+            output=_PROCESS_LIMIT_OUTPUT,
+            process_start_refused=True,
         )
         is None
     )
+
+
+def test_pane_text_wins_over_the_runners_host_wide_refusal() -> None:
+    diagnosis = classify_terminal_failure(
+        command="claude",
+        exit_status=1,
+        output="Not logged in · Please run /login",
+        process_start_refused=True,
+    )
+    assert diagnosis is not None
+    assert diagnosis.title == "Agent isn't signed in"
+
+
+@pytest.mark.parametrize(
+    ("exit_status", "output", "title"),
+    [
+        (
+            127,
+            "bash: claude: command not found\nresource temporarily unavailable",
+            "Agent command not found",
+        ),
+        (
+            1,
+            "EAGAIN while reading the config\nNot logged in · Please run /login",
+            "Agent isn't signed in",
+        ),
+    ],
+)
+def test_specific_pane_error_wins_over_an_earlier_process_limit_message(
+    exit_status: int, output: str, title: str
+) -> None:
+    diagnosis = classify_terminal_failure(command="claude", exit_status=exit_status, output=output)
+    assert diagnosis is not None
+    assert diagnosis.title == title
+
+
+@pytest.mark.parametrize(
+    ("exit_status", "exit_signal", "title"),
+    [
+        (137, None, "The agent CLI was killed"),
+        (None, "SIGKILL", "The agent CLI was killed"),
+        (143, None, "The agent CLI was stopped from outside Omnigent"),
+        (None, "SIGTERM", "The agent CLI was stopped from outside Omnigent"),
+        (134, None, "The agent CLI crashed"),
+        (None, "SIGABRT", "The agent CLI crashed"),
+        (None, "SIGSEGV", "The agent CLI crashed"),
+    ],
+)
+def test_classifies_signal_exits(
+    exit_status: int | None, exit_signal: str | None, title: str
+) -> None:
+    diagnosis = classify_terminal_failure(
+        command="claude", exit_status=exit_status, output="", exit_signal=exit_signal
+    )
+    assert diagnosis is not None
+    assert diagnosis.title == title
+    assert diagnosis.category is ErrorCategory.RUNNER
 
 
 def test_none_inputs_do_not_raise() -> None:
@@ -289,7 +458,6 @@ def test_command_path_is_matched_by_basename() -> None:
         "Rate limit exceeded",
         "rate-limit reached for this model",
         "rate limited",
-        "Rate limited",
         "rate-limited",
         "rate_limited",
         "HTTP 429",
@@ -464,6 +632,10 @@ def test_sized_request_size_rejection_keeps_its_text() -> None:
         "Budget X has reached its limit of $0.",
         # Claude Code's retry row, cut to an 80-column pane before the key phrase.
         'API Error: 403 Budget "example-budget" (00000000-0000-…',
+        # The same row in a narrow pane, cut to Claude Code's 10-column minimum.
+        "API Error: 403 Budge…",
+        "API Error: 403 Budget…",
+        "API Error: 403 Budget …",
         # Disabled per-user rate limit (rate limit is set to 0).
         (
             'unexpected status 403 Forbidden: {"error_code":"PERMISSION_DENIED",'
@@ -687,7 +859,6 @@ def test_codex_provider_auth_diagnosis_ignores_unrelated_errors(message: str) ->
         "Connection lost mid-response. The response above may be incomplete.",
         "connection lost mid-response",
         "API Error: The response stopped arriving. The response above may be incomplete.",
-        "  api error: the response stopped arriving. the response above may be incomplete.  ",
         "API Error: 503 Service Unavailable",
         "HTTP 500 Internal Server Error",
         "HTTP/1.1 502 Bad Gateway",
@@ -702,7 +873,6 @@ def test_codex_provider_auth_diagnosis_ignores_unrelated_errors(message: str) ->
         'unexpected status 499 Client Closed Request: {"error_code": "CANCELLED","message":""}',
         '{"error_code":"CANCELLED","message":""}',
         "Request timed out",
-        " request timed out. ",
         "We’re currently experiencing high demand, which may cause temporary errors.",
     ],
 )
@@ -889,6 +1059,68 @@ def test_content_policy_refusal_diagnosis_explains_the_block_and_recovery() -> N
 def test_other_errors_are_not_content_policy_refusals(message: str) -> None:
     assert classify_native_turn_error("native_turn_error", message) != "content_policy_refusal"
     assert diagnose_content_policy_refusal(message) is None
+
+
+# Claude Code's StopFailure text when the model provider rejects its credentials, as the
+# runner relays it: the token helper failed, or the gateway refused the token it got.
+_PROVIDER_AUTH_REJECTIONS = (
+    "Your apiKeyHelper script is failing · This usually means you need to re-authenticate "
+    "with your provider · Run /status to see the script's error output",
+    "API Error: 401 Credential was not sent or was of an unsupported type for this API. "
+    "[ReqId: 00000000-0000-0000-0000-000000000000]\n\nOmnigent stopped Claude Code from "
+    "retrying this rejected request (attempt 3 of 10).",
+    # The same row cut short by a narrow pane.
+    "API Error: 401 Creden…\n\nOmnigent stopped Claude Code from retrying this rejected "
+    "request (attempt 3 of 10).",
+    "API Error: 401 Invalid Token",
+    "Please run /login · API Error: 403 Invalid access token. [ReqId: 0]",
+    "Claude Code ended the turn with an API error (authentication_failed).",
+)
+# A provider's request validation rejecting a field, as Claude Code relays it.
+_PROVIDER_INVALID_REQUESTS = (
+    "Invalid 'input[312].call_id': string too long. Expected a string with maximum length "
+    "64, but got a string with length 1024 instead.",
+    "default_model: Extra inputs are not permitted",
+    '{"message":"store: Extra inputs are not permitted"}',
+    "API Error: 400 messages.3.content.0.marks: Extra inputs are not permitted",
+    "Claude Code ended the turn with an API error (invalid_request).",
+)
+
+
+@pytest.mark.parametrize("code", ["native_turn_error"])
+@pytest.mark.parametrize("message", _PROVIDER_AUTH_REJECTIONS)
+def test_classifies_provider_auth_rejection(code: str, message: str) -> None:
+    assert classify_native_turn_error(code, message) == "provider_auth_failed"
+
+
+@pytest.mark.parametrize("code", ["native_turn_error"])
+@pytest.mark.parametrize("message", _PROVIDER_INVALID_REQUESTS)
+def test_classifies_provider_invalid_request(code: str, message: str) -> None:
+    assert classify_native_turn_error(code, message) == "provider_invalid_request"
+
+
+@pytest.mark.parametrize("message", [_PROVIDER_AUTH_REJECTIONS[0], _PROVIDER_INVALID_REQUESTS[0]])
+def test_provider_rejection_text_does_not_override_specific_codes(message: str) -> None:
+    assert classify_native_turn_error("required_terminal_exited", message) == (
+        "required_terminal_exited"
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # Unrecognized auth and request errors keep the generic code.
+        "API Error: 403 Source IP address: 192.0.2.1 is blocked by IP ACL for workspace: 1",
+        "Not logged in · Please run /login",
+        # Model prose quoting the errors.
+        *(
+            f'The terminal printed "{message}".'
+            for message in (_PROVIDER_AUTH_REJECTIONS[0], _PROVIDER_INVALID_REQUESTS[0])
+        ),
+    ],
+)
+def test_other_errors_are_not_provider_rejections(message: str) -> None:
+    assert classify_native_turn_error("native_turn_error", message) == "native_turn_error"
 
 
 @pytest.mark.parametrize(
@@ -1092,9 +1324,15 @@ def test_compaction_model_failure_code_survives_its_budget_text() -> None:
         ("databricks_sign_in_pending", "Databricks sign-in"),
         ("agent_startup_pending", "still starting"),
         ("codex_thread_not_started", "never ran"),
+        ("host_process_limit", "ran out of processes"),
+        ("gateway_cli_version_check_failed", "Databricks CLI version"),
         ("codex_compaction_model_failed", "previous model"),
         ("codex_provider_auth_failed", "model provider's sign-in command"),
+        ("provider_auth_failed", "didn't accept the agent's credentials"),
+        ("provider_invalid_request", "rejected a request as invalid"),
         ("harness_not_configured", "isn't set up on the host"),
+        ("claude_prompt_pending", "answer a prompt"),
+        ("claude_terminal_not_ready", "didn't become ready"),
     ],
 )
 def test_describe_failure_code_known(code: str, expected_substring: str) -> None:

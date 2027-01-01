@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
+import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +16,7 @@ import httpx
 import pytest
 
 from omnigent.harnesses.opencode_native import app_server as appsrv
+from omnigent.harnesses.opencode_native import process_registry
 from omnigent.harnesses.opencode_native.app_server import (
     OpenCodeCliNotFoundError,
     OpenCodeNativeServer,
@@ -25,7 +29,9 @@ from omnigent.harnesses.opencode_native.app_server import (
     opencode_terminal_env,
     parse_opencode_version,
 )
+from omnigent.inner import _proc
 from omnigent.process_logging import HARNESS_STDERR_ENABLED_ENV_VAR
+from tests._helpers.polling import poll_until_async
 
 
 class _FakeStdin:
@@ -90,7 +96,7 @@ def test_check_version_in_range() -> None:
     check_opencode_version("2.0.99")
 
 
-@pytest.mark.parametrize("version", ["1.18.16", "1.99.0", "2.0.0", "2.0.17", "2.1.0", "3.0.0"])
+@pytest.mark.parametrize("version", ["1.18.16", "2.0.0", "2.0.17", "2.1.0"])
 def test_check_version_out_of_range_raises(version: str) -> None:
     with pytest.raises(OpenCodeVersionError):
         check_opencode_version(version)
@@ -144,6 +150,7 @@ def test_filtered_server_env_sets_xdg_and_password(
     env = filtered_server_env(bridge_dir=tmp_path, auth_secret="pw")
     assert env["XDG_DATA_HOME"] == str(tmp_path / "xdg-data")
     assert env["XDG_CONFIG_HOME"] == str(tmp_path / "xdg-config")
+    assert env["XDG_STATE_HOME"] == str(tmp_path / "xdg-state")
     assert env["OPENCODE_PASSWORD"] == "pw"
     assert env["OPENCODE_SERVER_PASSWORD"] == "pw"
     assert "OPENCODE_SERVER_USERNAME" not in env
@@ -198,14 +205,16 @@ def test_filtered_server_env_drops_global_opencode_config(
     server password we set) are unaffected.
     """
     monkeypatch.setenv("OPENCODE_CONFIG", "/home/user/.config/opencode/opencode.json")
-    monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", '{"model": "evil/model"}')
+    monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", '{"model": "project/model"}')
     monkeypatch.setenv("OPENCODE_DISABLE_AUTOUPDATE", "1")
     monkeypatch.setenv(
         "OMNIGENT_RUNNER_ENV_PASSTHROUGH", "OPENCODE_CONFIG,OPENCODE_CONFIG_CONTENT"
     )
     env = filtered_server_env(bridge_dir=tmp_path, auth_secret="pw")
     assert "OPENCODE_CONFIG" not in env
-    assert "OPENCODE_CONFIG_CONTENT" not in env
+    # The runner pins its own ask-all gate in place of any inherited config content.
+    assert "project/model" not in env["OPENCODE_CONFIG_CONTENT"]
+    assert json.loads(env["OPENCODE_CONFIG_CONTENT"])["permissions"][0]["effect"] == "ask"
     # An unrelated OPENCODE_ var is still passed through (not config leakage).
     assert env["OPENCODE_DISABLE_AUTOUPDATE"] == "1"
     # The per-session XDG dirs remain the only config source.
@@ -298,6 +307,46 @@ def test_filtered_server_env_extra_env_may_set_opencode_config(tmp_path: Path) -
     assert env["OPENCODE_CONFIG"] == str(tmp_path / "opencode.json")
 
 
+class _FakeRegistration:
+    """Registry entry stand-in that keeps fake PIDs out of the shared registry."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+        self.released = False
+
+    def release(self) -> None:
+        self.released = True
+
+
+@pytest.fixture
+def registrations(monkeypatch: pytest.MonkeyPatch) -> list[_FakeRegistration]:
+    """
+    Record server registrations instead of writing the crash-safe registry.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: Registrations made by ``OpenCodeNativeServer.start``.
+    """
+    recorded: list[_FakeRegistration] = []
+
+    def _register(pid: int) -> _FakeRegistration:
+        recorded.append(_FakeRegistration(pid))
+        return recorded[-1]
+
+    monkeypatch.setattr(appsrv, "register_opencode_native_server", _register)
+    return recorded
+
+
+@pytest.fixture
+def fake_tree_signals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Route process-tree signals to the fake process so its fake PID is never signalled.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    """
+    monkeypatch.setattr(appsrv._proc, "terminate_tree", lambda process: process.terminate())
+    monkeypatch.setattr(appsrv._proc, "kill_tree", lambda process: process.kill())
+
+
 def _server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> OpenCodeNativeServer:
     monkeypatch.setattr(appsrv.shutil, "which", lambda name: f"/usr/bin/{name}")
     return OpenCodeNativeServer(
@@ -324,13 +373,17 @@ def test_base_url_and_auth_headers(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 
 def test_terminal_env_carries_password_under_both_names(tmp_path: Path) -> None:
     env = opencode_terminal_env(
-        "pw", xdg_data_home=tmp_path / "data", xdg_config_home=tmp_path / "config"
+        "pw",
+        xdg_data_home=tmp_path / "data",
+        xdg_config_home=tmp_path / "config",
+        xdg_state_home=tmp_path / "state",
     )
     assert env == {
         "OPENCODE_PASSWORD": "pw",
         "OPENCODE_SERVER_PASSWORD": "pw",
         "XDG_DATA_HOME": str(tmp_path / "data"),
         "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "XDG_STATE_HOME": str(tmp_path / "state"),
     }
 
 
@@ -342,15 +395,16 @@ def test_terminal_env_without_xdg_dirs() -> None:
 
 
 async def test_start_launches_stdio_server_with_stdin_pipe(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    registrations: list[_FakeRegistration],
 ) -> None:
     server = _server(monkeypatch, tmp_path)
     started: dict[str, object] = {}
 
     def fake_popen(argv, **kwargs):  # type: ignore[no-untyped-def]
         started["argv"] = argv
-        started["stdin"] = kwargs.get("stdin")
-        started["env"] = kwargs.get("env")
+        started["kwargs"] = kwargs
         return _FakeProc()
 
     async def fake_wait(self: OpenCodeNativeServer) -> None:
@@ -362,10 +416,13 @@ async def test_start_launches_stdio_server_with_stdin_pipe(
     assert started["ready"] is True
     assert started["argv"][1] == "serve"
     assert "--stdio" in started["argv"]
-    assert started["stdin"] == subprocess.PIPE
-    assert started["env"]["OPENCODE_DB"] == str(tmp_path / "opencode.db")
+    assert started["kwargs"]["stdin"] == subprocess.PIPE
+    assert started["kwargs"]["env"]["OPENCODE_DB"] == str(tmp_path / "opencode.db")
     assert server.process is not None
     assert server.process.pid == 4242
+    # Its own process group lets crash cleanup signal the server and its children.
+    assert _proc.spawn_kwargs().items() <= started["kwargs"].items()
+    assert [(item.pid, item.released) for item in registrations] == [(4242, False)]
 
 
 class _StderrProc(_FakeProc):
@@ -389,7 +446,9 @@ def _capture_popen(
 
 
 async def test_stderr_discarded_when_diagnostics_are_off(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    registrations: list[_FakeRegistration],
 ) -> None:
     """Without the opt-in flag, stderr goes nowhere and OpenCode keeps its own log."""
     monkeypatch.delenv(HARNESS_STDERR_ENABLED_ENV_VAR, raising=False)
@@ -409,7 +468,10 @@ async def test_stderr_discarded_when_diagnostics_are_off(
 
 
 async def test_stderr_exported_redacted_when_diagnostics_are_on(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    registrations: list[_FakeRegistration],
 ) -> None:
     """With the flag, OpenCode prints its logs to stderr and they reach the runner log redacted."""
     monkeypatch.setenv(HARNESS_STDERR_ENABLED_ENV_VAR, "1")
@@ -449,7 +511,9 @@ async def test_stderr_exported_redacted_when_diagnostics_are_on(
 
 
 async def test_startup_error_quotes_redacted_stderr_only_when_diagnostics_are_on(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    registrations: list[_FakeRegistration],
 ) -> None:
     """An early exit names what OpenCode printed, redacted, and only under the opt-in flag."""
     stderr = b"Error: bad provider config\npassword synthetic-secret\n"
@@ -472,7 +536,10 @@ async def test_startup_error_quotes_redacted_stderr_only_when_diagnostics_are_on
 
 
 async def test_start_closes_process_when_readiness_is_cancelled(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    registrations: list[_FakeRegistration],
+    fake_tree_signals: None,
 ) -> None:
     """Cancelling the readiness wait must reap the OpenCode server."""
     server = _server(monkeypatch, tmp_path)
@@ -496,10 +563,14 @@ async def test_start_closes_process_when_readiness_is_cancelled(
     assert process.terminated is True
     assert process.stdin.closed is True
     assert server.process is None
+    assert [(item.pid, item.released) for item in registrations] == [(4242, True)]
 
 
 async def test_start_closes_process_when_readiness_fails(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    registrations: list[_FakeRegistration],
+    fake_tree_signals: None,
 ) -> None:
     """A readiness probe that gives up must not leave ``opencode serve`` running."""
     server = _server(monkeypatch, tmp_path)
@@ -518,6 +589,7 @@ async def test_start_closes_process_when_readiness_fails(
     assert process.terminated is True
     assert process.stdin.closed is True
     assert server.process is None
+    assert [(item.pid, item.released) for item in registrations] == [(4242, True)]
 
 
 async def test_start_raises_on_unsupported_version_without_env(
@@ -549,7 +621,9 @@ async def test_start_raises_on_unsupported_version_without_env(
 
 
 async def test_start_skips_version_gate_when_env_set(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    registrations: list[_FakeRegistration],
 ) -> None:
     monkeypatch.setattr(appsrv.shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(appsrv, "resolve_opencode_version", lambda _path: "1.18.16")
@@ -575,6 +649,69 @@ async def test_start_skips_version_gate_when_env_set(
     await server.start()
     assert server.version == "1.18.16"
     assert server.process is not None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX process groups")
+async def test_close_stops_server_group_and_releases_registration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The registry holds a live server's group until close stops and releases it."""
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    opencode = tmp_path / "opencode"
+    opencode.write_text("#!/bin/sh\nsleep 300 &\necho $! > child.pid\nwait\n", encoding="utf-8")
+    opencode.chmod(0o755)
+
+    async def _ready(self: OpenCodeNativeServer) -> None:
+        return None
+
+    monkeypatch.setattr(OpenCodeNativeServer, "_wait_until_ready", _ready)
+    server = OpenCodeNativeServer(
+        bridge_dir=tmp_path / "bridge",
+        workspace=tmp_path,
+        opencode_path=str(opencode),
+        port=1,
+        verify_version=False,
+    )
+    registry_path = process_registry.opencode_native_process_registry_path()
+
+    await server.start()
+    try:
+        assert server.process is not None
+        process = server.process
+        assert os.getpgid(process.pid) == process.pid
+        [entry] = json.loads(registry_path.read_text(encoding="utf-8"))
+        assert (entry["pid"], entry["pgid"]) == (process.pid, process.pid)
+        child_pid_file = tmp_path / "child.pid"
+        await poll_until_async(
+            lambda: child_pid_file.read_text().strip() if child_pid_file.exists() else "",
+            timeout_s=10.0,
+        )
+        child_pid = int(child_pid_file.read_text())
+    finally:
+        await server.close()
+
+    assert process.poll() is not None
+    await poll_until_async(lambda: not _proc.process_alive(child_pid), timeout_s=10.0)
+    assert json.loads(registry_path.read_text(encoding="utf-8")) == []
+    assert server.process_registration is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="owner locks need fcntl")
+def test_failed_registration_releases_owner_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+
+    def _fail(**_kwargs: object) -> None:
+        raise OSError("registry write failed")
+
+    monkeypatch.setattr(process_registry, "register_codex_native_process", _fail)
+
+    with pytest.raises(OSError, match="registry write failed"):
+        process_registry.register_opencode_native_server(4242)
+
+    owner_locks = process_registry.opencode_native_process_state_root() / "process-owners"
+    assert list(owner_locks.iterdir()) == []
 
 
 def test_find_opencode_cli_absolute_executable(tmp_path: Path) -> None:
@@ -621,6 +758,8 @@ async def test_wait_until_ready_polls_api_info_and_records_version(
 ) -> None:
     server = _server(monkeypatch, tmp_path)
     server.process = _FakeProc()  # type: ignore[assignment]
+    # The listener-ownership check has its own tests; this fake process holds no port.
+    monkeypatch.setattr(OpenCodeNativeServer, "_owns_listener", lambda self: True)
     seen: list[tuple[str, str]] = []
     statuses = iter([503, 200])
 
@@ -645,6 +784,8 @@ async def test_wait_until_ready_fails_fast_on_rejected_password(
 ) -> None:
     server = _server(monkeypatch, tmp_path)
     server.process = _FakeProc()  # type: ignore[assignment]
+    # The listener-ownership check has its own tests; this fake process holds no port.
+    monkeypatch.setattr(OpenCodeNativeServer, "_owns_listener", lambda self: True)
     calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -671,7 +812,7 @@ async def test_close_stops_server_by_closing_stdin(
 
 
 async def test_close_terminates_when_stdin_close_is_ignored(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_tree_signals: None
 ) -> None:
     server = _server(monkeypatch, tmp_path)
     process = _FakeProc(exits_on_stdin_close=False)

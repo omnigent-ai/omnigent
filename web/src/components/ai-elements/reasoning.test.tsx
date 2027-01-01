@@ -62,6 +62,24 @@ describe("Reasoning — auto-expand", () => {
     const trigger = screen.getByRole("button");
     expect(trigger.getAttribute("data-state")).toBe("closed");
   });
+
+  it("closes unfinished emphasis only while the reasoning streams", () => {
+    const view = (isStreaming: boolean, text: string) => (
+      <Reasoning isStreaming={isStreaming} open>
+        <ReasoningContent>{text}</ReasoningContent>
+      </Reasoning>
+    );
+    const { container, rerender } = render(view(true, "Some **bold"));
+    expect(container.querySelector("[data-streamdown=strong]")?.textContent).toBe("bold");
+
+    // The reasoning settles with the text its last delta already showed.
+    const text = 'The stray "__" mark.\n\nLast line.';
+    rerender(view(true, text));
+    rerender(view(false, text));
+    expect(container.textContent).toContain('The stray "__" mark.');
+    expect(container.querySelector("[data-streamdown=strong]")).toBeNull();
+    expect(container.textContent).toMatch(/Last line\.$/);
+  });
 });
 
 describe("Reasoning — non-expandable (nothing to show)", () => {
