@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import enum
 import json
 import threading
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeAlias, runtime_checkable
 
@@ -70,6 +71,30 @@ def describe_exception(exc: BaseException) -> str:
     :returns: ``str(exc)`` when non-empty, otherwise ``repr(exc)``.
     """
     return str(exc) or repr(exc)
+
+
+# Receives the usage of a turn that ends without a terminal event, such as one
+# a harness watchdog cancels; set by the harness adapter around ``run_turn``.
+_unterminated_turn_usage_sink: contextvars.ContextVar[Callable[[ExecutorUsage], None] | None] = (
+    contextvars.ContextVar("unterminated_turn_usage_sink", default=None)
+)
+
+
+@contextlib.contextmanager
+def collect_unterminated_turn_usage(sink: Callable[[ExecutorUsage], None]) -> Iterator[None]:
+    """Send usage a turn reports before ending without a terminal event to *sink*."""
+    token = _unterminated_turn_usage_sink.set(sink)
+    try:
+        yield
+    finally:
+        _unterminated_turn_usage_sink.reset(token)
+
+
+def unterminated_turn_usage_reporter() -> Callable[[ExecutorUsage], None]:
+    """Return where this turn reports usage if it ends without a terminal event. Call it
+    when the turn starts: a generator closed later may run in another turn's context.
+    """
+    return _unterminated_turn_usage_sink.get() or (lambda _usage: None)
 
 
 @runtime_checkable
@@ -293,6 +318,11 @@ class CompactionStarted(ExecutorEvent):
 
 
 @dataclass
+class CompactionFailed(ExecutorEvent):
+    """A compaction announced by :class:`CompactionStarted` left the history unchanged."""
+
+
+@dataclass
 class CompactionComplete(ExecutorEvent):
     """The harness compacted its internal context.
 
@@ -307,12 +337,17 @@ class CompactionComplete(ExecutorEvent):
         session replays these instead of the full original history.
         ``None`` when the harness cannot export its compacted state
         (e.g. claude-sdk where compaction is internal to the CLI).
+    :param covered_item_id: Stored item id of the last input the compacted
+        messages cover, e.g. ``"msg_abc123"``. The runner stores the checkpoint
+        only while this is the session's newest item. ``None`` when the
+        compaction covers everything stored before it.
     """
 
     summary: str
     token_count: int
     model: str | None = None
     compacted_messages: CompactedMessages | None = None
+    covered_item_id: str | None = None
 
 
 @dataclass
@@ -546,6 +581,13 @@ class MessageSplit:
 def without_tool_history(messages: list[Message]) -> list[Message]:
     """Drop ``tool_call`` / ``tool_result`` items, which only a fresh-session replay uses."""
     return [msg for msg in messages if msg.get("role") not in ("tool_call", "tool_result")]
+
+
+def recorded_call_id(message: Message) -> str | None:
+    """Return the ``call_id`` a tool history message recorded, if any."""
+    metadata = message.get("metadata")
+    call_id = metadata.get("call_id") if isinstance(metadata, dict) else None
+    return call_id if isinstance(call_id, str) and call_id else None
 
 
 # The user message the runner appends to history after an interrupted turn.

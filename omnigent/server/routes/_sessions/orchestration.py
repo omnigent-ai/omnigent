@@ -10989,6 +10989,7 @@ async def _forward_event_to_runner(
     factory_live: bool | None = None,
     actor_factory_live: bool | None = None,
     runs_genie: bool = False,
+    agent: Agent | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -11022,6 +11023,7 @@ async def _forward_event_to_runner(
         ``None`` reads as unknown, which counts as backed.
     :param agent_revision: The agent's effective bundle and selection revision; the
         runner rebuilds the session's spec when it changes.
+    :param agent: The bound agent row when the caller already read it.
     :returns: The store-assigned id of the persisted item.
     """
     import uuid
@@ -11071,6 +11073,11 @@ async def _forward_event_to_runner(
     # harness don't have access to the server's file store — the
     # LLM endpoint needs the actual content, not an internal ID.
     forwarded_data = dict(body.data)
+    if isinstance(forwarded_data.get("content"), list):
+        from omnigent.inner.native_attachments import without_upload_references
+
+        # Only the resolver below records an upload reference; a client cannot.
+        forwarded_data["content"] = without_upload_references(forwarded_data["content"])
     if (
         file_store is not None
         and artifact_store is not None
@@ -11085,6 +11092,13 @@ async def _forward_event_to_runner(
             b for b in forwarded_data["content"] if isinstance(b, dict) and "file_id" in b
         ]
         if _unresolved:
+            from omnigent.harness_aliases import is_claude_sdk_harness_name
+
+            # Claude SDK checkpoints a block without its bytes; other harnesses, on
+            # any runner version, may send the reference on to a strict schema.
+            keep_upload_reference = is_claude_sdk_harness_name(
+                await asyncio.to_thread(_resolve_harness, conv, agent=agent)
+            )
             try:
                 # Store and artifact reads are synchronous; keep them off the event loop.
                 forwarded_data["content"] = await asyncio.to_thread(
@@ -11093,6 +11107,7 @@ async def _forward_event_to_runner(
                     file_store,
                     artifact_store,
                     session_id=session_id,
+                    keep_upload_reference=keep_upload_reference,
                 )
                 _logger.debug(
                     "Resolved %d file_id block(s) for session=%s before forwarding",
@@ -11507,7 +11522,9 @@ async def _forward_event_to_runner(
             else None
         )
         if sender_context or role_backlog is not None:
-            context_harness = _effective_harness or await asyncio.to_thread(_resolve_harness, conv)
+            context_harness = _effective_harness or await asyncio.to_thread(
+                _resolve_harness, conv, agent=agent
+            )
             if sender_context:
                 from omnigent.server.message_sender import runner_message_content
 
@@ -11993,6 +12010,7 @@ async def _dispatch_session_event_to_runner_impl(
     factory_project: Project | None = None,
     runs_genie: bool = False,
     connection_delivery: dict[str, str] | None = None,
+    agent: Agent | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -12073,6 +12091,7 @@ async def _dispatch_session_event_to_runner_impl(
     :param native_terminal: The caller's per-request native-terminal check, so
         a message whose session it already resolved is not resolved again.
         ``None`` resolves it here.
+    :param agent: The bound agent row when the caller already read it.
     :returns: A :class:`_SessionEventDispatchResult` carrying the
         persisted item id (non-native) or the pending-input id
         (claude-native message bypass).
@@ -12570,6 +12589,7 @@ async def _dispatch_session_event_to_runner_impl(
         factory=factory,
         factory_live=factory_live,
         actor_factory_live=actor_factory_live,
+        agent=agent,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
@@ -13601,12 +13621,13 @@ async def _relay_runner_stream_once(
     registration_tasks: set[asyncio.Task[None]] = set()
     try:
         # Every connection reopens this stream, so the runner relearns that inferred
-        # status edges and input-only failures are handled below; an older runner
-        # ignores the parameters.
+        # status edges, input-only failures and restored-history summary evaluations
+        # are handled here; an older runner ignores the parameters.
         async with runner_client.stream(
             "GET",
             f"/v1/sessions/{session_id}/stream"
-            "?accepts_inferred_status=true&accepts_input_only_failures=true",
+            "?accepts_inferred_status=true&accepts_input_only_failures=true"
+            "&accepts_replay_summary_policy=true",
             timeout=_relay_timeout,
         ) as resp:
             resp.raise_for_status()

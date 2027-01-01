@@ -67,6 +67,7 @@ async def _evaluate_policy_via_omnigent(
     data: dict[str, Any],
     factory_role_automation: bool = False,
     on_delivery_failure: Callable[[str], Awaitable[None]] | None = None,
+    server_accepts_replay_summary: bool = False,
 ) -> None:
     """
     Proxy a policy evaluation request from the harness to the Omnigent server.
@@ -110,6 +111,11 @@ async def _evaluate_policy_via_omnigent(
     :param factory_role_automation: Bind reviewed automation tool calls to their source session.
     :param on_delivery_failure: Called with *conversation_id* when the verdict
         cannot be delivered after retry; wired by callers to cancel the wedged turn.
+    :param server_accepts_replay_summary: Whether the server treats an
+        evaluation marked ``replay_summary`` as a side call. One that does not
+        would let a denied summary replace the turn's own reply, so such
+        evaluations are denied here without reaching it, and the harness skips
+        the summary.
     """
     # Default verdict on error / non-200 / timeout. Phase-aware: TOOL_CALL
     # fails CLOSED (this round-trip is the authoritative gate for
@@ -161,8 +167,17 @@ async def _evaluate_policy_via_omnigent(
         )
 
     try:
-        ap_resp = await wait_out_rate_limits(_send, budget_s=_RATE_LIMIT_BUDGET_S)
-        if ap_resp.status_code == 429:
+        if data.get("replay_summary") is True and not server_accepts_replay_summary:
+            verdict_action = "POLICY_ACTION_DENY"
+            verdict_reason = "This Omnigent server cannot evaluate restored-history summaries."
+            _logger.info(
+                "Server has not advertised restored-history summary evaluations; denying %s",
+                evaluation_id,
+                extra={"session_id": conversation_id},
+            )
+        elif (
+            ap_resp := await wait_out_rate_limits(_send, budget_s=_RATE_LIMIT_BUDGET_S)
+        ).status_code == 429:
             # Still rate limited when the budget ran out: the server never evaluated
             # the request, so report a rate limit rather than an evaluation failure.
             if _fail_closed:

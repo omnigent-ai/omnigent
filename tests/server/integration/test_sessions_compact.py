@@ -542,3 +542,59 @@ async def test_compaction_snapshot_persists_without_base64_payloads(
     assert source["media_type"] == "image/png"
     assert source["data"] == "[image/png content omitted from the compaction snapshot]"
     assert messages[1]["content"][0]["text"] == "I can see the screenshot."
+
+
+@pytest.mark.parametrize("follow_up", [False, True])
+async def test_conditional_compaction_is_stored_only_while_its_input_is_newest(
+    client: httpx.AsyncClient, db_uri: str, follow_up: bool
+) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore,
+    )
+
+    agent = await create_test_agent(client)
+    sid = await _create_session(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+
+    def user_message(text: str) -> NewConversationItem:
+        return NewConversationItem(
+            type="message",
+            response_id=f"resp_{text}",
+            data=MessageData(role="user", content=[{"type": "input_text", "text": text}]),
+        )
+
+    [question] = store.append(sid, [user_message("question")])
+    if follow_up:
+        store.append(sid, [user_message("follow-up")])
+
+    resp = await client.post(
+        f"/v1/sessions/{sid}/events",
+        json={
+            "type": "compaction",
+            "after_item_id": question.id,
+            "data": {"summary": "Summary", "last_item_id": question.id, "token_count": 0},
+        },
+    )
+
+    assert resp.status_code == (409 if follow_up else 202), resp.text
+    items = (await client.get(f"/v1/sessions/{sid}/items")).json()["data"]
+    assert [item["type"] for item in items if item["type"] == "compaction"] == (
+        [] if follow_up else ["compaction"]
+    )
+
+
+async def test_after_item_id_is_rejected_on_a_message_event(client: httpx.AsyncClient) -> None:
+    agent = await create_test_agent(client)
+    sid = await _create_session(client, agent["id"])
+
+    resp = await client.post(
+        f"/v1/sessions/{sid}/events",
+        json={
+            "type": "message",
+            "after_item_id": "f" * 32,
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        },
+    )
+
+    assert resp.status_code == 422, resp.text

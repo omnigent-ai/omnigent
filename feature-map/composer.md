@@ -691,6 +691,12 @@ N quotes` badge on the Open session button (in the space's header on a
   or openai) and the pick persists on the session. Changing effort after a
   completed turn applies on the next conversational turn and keeps the history.
   Claude SDK `/compact` still operates on the existing client's context.
+  When a `claude-sdk` client is rebuilt (effort change, runner restart, idle
+  shutdown) and the restored history exceeds half the model's window, the
+  first reply waits behind **Compacting conversation…**, which becomes
+  **Conversation compacted**; if summarizing fails the indicator disappears and
+  only the newest messages are replayed. `/compact` on a stopped client
+  summarizes the whole history.
   `/effort default` restores the harness's default. This is the in-session
   dial, distinct from the new-session composer's effort choice.
 - For a `genie` session, open configuration: it offers effort only, with no

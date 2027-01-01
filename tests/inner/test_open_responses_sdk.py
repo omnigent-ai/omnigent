@@ -173,6 +173,17 @@ class TestConvertMessages(unittest.TestCase):
         self.assertEqual(result[0]["role"], "user")
         self.assertEqual(result[1]["role"], "assistant")
 
+    def test_resolved_upload_reaches_the_api_without_its_reference(self):
+        attached = {
+            "type": "input_file",
+            "filename": "notes.txt",
+            "file_data": "data:text/plain;base64,aGk=",
+        }
+        msgs = [{"role": "user", "content": [{**attached, "upload_file_id": "file_1"}]}]
+        result = _convert_messages_to_responses(msgs)
+        # The Responses API rejects fields it does not know.
+        self.assertEqual(result[0]["content"], [attached])
+
     def test_tool_call_and_result_pair(self):
         msgs = [
             {"role": "tool_call", "content": {"tool": "calc", "args": {"x": 1}}},

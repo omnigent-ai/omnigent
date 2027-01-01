@@ -714,6 +714,10 @@ _server_version: str | None = None
 _server_accepts_inferred_status = False
 # Whether the current server supports input-only settlement; cleared on reconnect.
 _server_accepts_input_only_failures = False
+# Whether the current server keeps a denied restored-history summary from
+# replacing the turn's own reply and stores its checkpoint conditionally;
+# cleared on reconnect.
+_server_accepts_replay_summary_policy = False
 # Queued on a session's event stream to make an open stream deliver its held
 # input-only reports; never sent.
 _INPUT_REPORTS_READY: dict[str, object] = {"type": "runner.input_reports_ready"}
@@ -3657,12 +3661,13 @@ def create_runner_app(
         validate_runner_inference_config(envelope.snapshot.inference_config)
 
         global _server_version, _server_accepts_inferred_status
-        global _server_accepts_input_only_failures
+        global _server_accepts_input_only_failures, _server_accepts_replay_summary_policy
         _server_version = envelope.server_version
         set_remote_routing_available(envelope.smart_routing_available)
         set_remote_child_questions_available(envelope.child_questions_to_parent)
         _server_accepts_inferred_status = envelope.accepts_inferred_status
         _server_accepts_input_only_failures = envelope.accepts_input_only_failures
+        _server_accepts_replay_summary_policy = envelope.accepts_replay_summary_policy
         if _server_accepts_input_only_failures:
             _wake_input_report_delivery()
         snapshot = envelope.snapshot
@@ -5053,14 +5058,18 @@ def create_runner_app(
         session_id: str,
         accepts_inferred_status: bool = False,
         accepts_input_only_failures: bool = False,
+        accepts_replay_summary_policy: bool = False,
     ) -> StreamingResponse:
         global _server_accepts_inferred_status, _server_accepts_input_only_failures
+        global _server_accepts_replay_summary_policy
         # A reconnecting server reopens every bound session's stream, idle ones included.
         if accepts_inferred_status:
             _server_accepts_inferred_status = True
         if accepts_input_only_failures:
             _server_accepts_input_only_failures = True
             _wake_input_report_delivery()
+        if accepts_replay_summary_policy:
+            _server_accepts_replay_summary_policy = True
 
         async def _event_generator() -> AsyncIterator[bytes]:
             from omnigent.runtime import pending_elicitations
@@ -5801,6 +5810,7 @@ def create_runner_app(
         _session_histories=_session_histories,
         _session_spec_cache=_session_spec_cache,
         server_client=server_client,
+        server_stores_checkpoints=lambda: _server_accepts_replay_summary_policy,
     )
     _append_cancellation_items = _session_history.append_cancellation_items
     _convert_raw_items_to_input = _session_history.convert_raw_items_to_input
@@ -9563,6 +9573,9 @@ def create_runner_app(
                                                     _resync_turn_state_on_delivery_failure,
                                                     response_id=_response_id,
                                                 ),
+                                                server_accepts_replay_summary=(
+                                                    _server_accepts_replay_summary_policy
+                                                ),
                                             )
                                         )
                                     )
@@ -11533,6 +11546,10 @@ def create_runner_app(
     }
 
     async def _compact_session(session_id: str) -> Response:
+        if _session_harness_name(session_id) is None:
+            # A restarted runner learns an idle session's harness only from its spec.
+            with contextlib.suppress(OmnigentError, httpx.HTTPError, RuntimeError, ValueError):
+                await _resolve_session_spec_entry(session_id)
         handler = _compact_handlers.get(_session_harness_name(session_id) or "")
         return await handler(session_id) if handler is not None else Response(status_code=204)
 
@@ -12048,6 +12065,7 @@ def create_runner_app(
 
     async def _catch_up_scan() -> None:
         global _server_accepts_inferred_status, _server_accepts_input_only_failures
+        global _server_accepts_replay_summary_policy
         invalidate_server_features(server_client)
         # A server that restarted with ``chrome_browser`` off stops the host-Chrome tab watches.
         from omnigent.runner.chrome_browser_agent_routing import (
@@ -12058,10 +12076,11 @@ def create_runner_app(
             await refresh_host_chrome_after_reconnect(server_client)
         except Exception:
             _logger.warning("Host Chrome refresh after reconnect failed", exc_info=True)
-        # The new connection may reach an older server; it must accept inferred status
-        # and input-only failures anew.
+        # The new connection may reach an older server; it must accept inferred status,
+        # input-only failures and restored-history summary evaluations anew.
         _server_accepts_inferred_status = False
         _server_accepts_input_only_failures = False
+        _server_accepts_replay_summary_policy = False
         recreated_prompts = pending_approvals.notify_server_reconnect()
         if recreated_prompts:
             _logger.info(

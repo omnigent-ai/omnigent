@@ -350,6 +350,58 @@ async def test_success_deny_verdict_passed_through() -> None:
     assert verdict["reason"] == "blocked"
 
 
+class _RecordingServerClient(_StatusServerClient):
+    """A server that answers every evaluation with *result* and records the ones it receives."""
+
+    def __init__(self, result: str = "POLICY_ACTION_DENY") -> None:
+        super().__init__(200, {"result": result, "reason": "secret"})
+        self.evaluated: list[dict[str, Any]] = []
+
+    async def post(self, url: str, *, json: dict[str, Any], timeout: float) -> httpx.Response:
+        self.evaluated.append(json["event"])
+        return await super().post(url, json=json, timeout=timeout)
+
+
+@pytest.mark.parametrize("phase", ["PHASE_LLM_REQUEST", "PHASE_LLM_RESPONSE"])
+@pytest.mark.parametrize("server_accepts", [False, True], ids=["older-server", "current-server"])
+async def test_replay_summary_evaluations_reach_only_servers_that_accept_them(
+    phase: str, server_accepts: bool
+) -> None:
+    """A summary denied on an older server would replace the turn's own reply."""
+    server = _RecordingServerClient("POLICY_ACTION_ALLOW")
+    harness = _CapturingHarnessClient()
+    await _evaluate_policy_via_omnigent(
+        server_client=server,  # type: ignore[arg-type]
+        harness_client=harness,  # type: ignore[arg-type]
+        conversation_id="conv_test",
+        evaluation_id="poleval_test",
+        phase=phase,
+        data={"text_preview": "summary", "replay_summary": True},
+        server_accepts_replay_summary=server_accepts,
+    )
+    [verdict] = harness.posted
+    if server_accepts:
+        assert verdict["action"] == "POLICY_ACTION_ALLOW"
+        assert [event["type"] for event in server.evaluated] == [phase]
+    else:
+        # The harness drops the summary and trims, as before summaries existed.
+        assert verdict["action"] == "POLICY_ACTION_DENY"
+        assert server.evaluated == []
+        assert "restored-history summaries" in verdict["reason"]
+
+    # The turn's own evaluations still reach an older server.
+    ordinary = _RecordingServerClient()
+    await _evaluate_policy_via_omnigent(
+        server_client=ordinary,  # type: ignore[arg-type]
+        harness_client=harness,  # type: ignore[arg-type]
+        conversation_id="conv_test",
+        evaluation_id="poleval_turn",
+        phase=phase,
+        data={"text_preview": "reply"},
+    )
+    assert [event["type"] for event in ordinary.evaluated] == [phase]
+
+
 # ── Rate limits ──────────────────────────────────────────────────────────
 
 

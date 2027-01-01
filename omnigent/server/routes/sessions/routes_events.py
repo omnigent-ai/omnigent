@@ -3814,11 +3814,15 @@ def register_events_routes(
                 response_id=f"compact_{_uuid.uuid4().hex}",
                 data=parse_item_data("compaction", body.data),
             )
-            await asyncio.to_thread(
-                conversation_store.append,
-                session_id,
-                [item],
-            )
+            if body.after_item_id is None:
+                await asyncio.to_thread(conversation_store.append, session_id, [item])
+            elif not await asyncio.to_thread(
+                conversation_store.append, session_id, [item], after_item_id=body.after_item_id
+            ):
+                raise OmnigentError(
+                    "This compaction's input is no longer the session's newest item.",
+                    code=ErrorCode.CONFLICT,
+                )
             return {"queued": True}
         if body.type == _EXTERNAL_ASSISTANT_MESSAGE_TYPE:
             item_id = await _persist_external_assistant_message(
@@ -5591,6 +5595,7 @@ def register_events_routes(
             # Runner posts (sub-agent wake notices) are runtime status, not a person's message.
             sender_context=bool(factory_live),
             connection_delivery=connection_delivery,
+            agent=_agent,
         )
         if noted_forward is not None:
             from omnigent.factory.session_messaging import note_forward

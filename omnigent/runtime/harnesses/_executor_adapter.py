@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import re
@@ -31,11 +32,13 @@ from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.inner.executor import (
     CONVERSATION_ID_EXTRA_KEY,
     CompactionComplete,
+    CompactionFailed,
     CompactionStarted,
     Executor,
     ExecutorConfig,
     ExecutorError,
     ExecutorEvent,
+    ExecutorUsage,
     ExecutorWait,
     InjectionDeliveryAmbiguous,
     InterruptOutcome,
@@ -52,6 +55,7 @@ from omnigent.inner.executor import (
     ToolCallRequest,
     TurnCancelled,
     TurnComplete,
+    collect_unterminated_turn_usage,
 )
 from omnigent.inner.native_attachments import FRAMEWORK_NOTICE_BLOCK_TYPE
 from omnigent.inner.tracing import TracingContext, is_tracing_enabled
@@ -178,6 +182,11 @@ def _keep_turn_usage(event: ExecutorEvent, ctx: TurnContext) -> None:
     if isinstance(event, (TurnComplete, TurnCancelled, ExecutorError)) and event.usage is not None:
         ctx.provider_usage = event.usage
         ctx.runtime_connection = event.runtime_connection
+
+
+def _keep_usage(ctx: TurnContext, usage: ExecutorUsage) -> None:
+    """Keep usage a turn reported without a terminal event, for its terminal event."""
+    ctx.provider_usage = usage
 
 
 class InnerExecutorError(RuntimeError):
@@ -412,6 +421,7 @@ class ExecutorAdapter(HarnessApp):
                 trace_cm,
                 input_delivery_scope(input_identity, response_id=ctx.response_id),
                 native_shell_authorization(request.authorized_native_shell_command),
+                collect_unterminated_turn_usage(functools.partial(_keep_usage, ctx)),
             ):
                 log_input_event(
                     _logger, "native_input_execution_started", session_id=turn_session_id
@@ -1502,6 +1512,10 @@ class ExecutorAdapter(HarnessApp):
                     type="response.compaction.in_progress",
                 )
             )
+        elif isinstance(event, CompactionFailed):
+            from omnigent.server.schemas import CompactionFailedEvent
+
+            ctx.emit(CompactionFailedEvent(type="response.compaction.failed"))
         elif isinstance(event, CompactionComplete):
             from omnigent.server.schemas import CompactionCompletedEvent
 
@@ -1512,6 +1526,7 @@ class ExecutorAdapter(HarnessApp):
                     summary=event.summary,
                     summary_model=event.model,
                     compacted_messages=event.compacted_messages,
+                    covered_item_id=event.covered_item_id,
                 )
             )
         elif isinstance(event, ModelOptionsReported):

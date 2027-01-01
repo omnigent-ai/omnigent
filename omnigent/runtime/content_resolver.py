@@ -18,6 +18,7 @@ from typing import Any, Literal
 from omnigent.entities import ConversationItem, MessageData
 from omnigent.inner.native_attachments import (
     DELIVERY_KEY,
+    UPLOAD_REFERENCE_KEY,
     FilesystemAttachmentPolicy,
     framework_notice_block,
     requires_filesystem,
@@ -836,6 +837,7 @@ def _resolve_message_content(
     *,
     session_id: str | None = None,
     defer_filesystem_files: bool = False,
+    keep_upload_reference: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Resolve ``file_id`` references in a list of content blocks.
@@ -853,6 +855,8 @@ def _resolve_message_content(
         session-scoped file ownership, e.g. ``"conv_abc123"``.
     :param defer_filesystem_files: Leave files requiring filesystem tools as
         ``file_id`` references for a native runner to fetch, instead of raising.
+    :param keep_upload_reference: Record each resolved block's ``file_id``
+        under :data:`UPLOAD_REFERENCE_KEY`, for a runner that may store it.
     :returns: The original list (unchanged) or a new list with
         ``file_id`` references resolved to inline content.
     """
@@ -867,6 +871,7 @@ def _resolve_message_content(
                 cache,
                 session_id=session_id,
                 defer_filesystem_files=defer_filesystem_files,
+                keep_upload_reference=keep_upload_reference,
             )
             resolved.append(resolved_block)
             if notice is not None:
@@ -902,6 +907,7 @@ def _resolve_file_id_block(
     *,
     session_id: str | None = None,
     defer_filesystem_files: bool = False,
+    keep_upload_reference: bool = False,
 ) -> tuple[dict[str, Any], dict[str, int] | None]:
     """
     Resolve a single content block's ``file_id`` to inline content.
@@ -924,6 +930,8 @@ def _resolve_file_id_block(
         session-scoped file ownership, e.g. ``"conv_abc123"``.
     :param defer_filesystem_files: Return a filesystem block
         unchanged, ``file_id`` kept, for a native runner to fetch.
+    :param keep_upload_reference: Keep the ``file_id`` under
+        :data:`UPLOAD_REFERENCE_KEY` beside the inlined content.
     :returns: ``(block, notice)`` — a new dict with ``file_id`` replaced by
         inline content (all other fields preserved), and an optional resize
         source dimensions to emit alongside a downscaled image (``None`` otherwise).
@@ -969,8 +977,10 @@ def _resolve_file_id_block(
     # Copy all fields except file_id, and any delivery the client claimed:
     # the stored record above already decided this file is inlined.
     resolved: dict[str, Any] = {
-        k: v for k, v in block.items() if k not in ("file_id", DELIVERY_KEY)
+        k: v for k, v in block.items() if k not in ("file_id", DELIVERY_KEY, UPLOAD_REFERENCE_KEY)
     }
+    if keep_upload_reference:
+        resolved[UPLOAD_REFERENCE_KEY] = file_id
     if file_meta.filename:
         # The stored name decides delivery; the block's own filename is
         # client-supplied and must not be able to relabel the file.

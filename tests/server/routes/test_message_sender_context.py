@@ -41,12 +41,14 @@ from omnigent.server.routes._sessions.orchestration import (
     _dispatch_session_event_to_runner_impl,
     _forward_event_to_runner,
     _forward_native_terminal_message,
+    _NativeTerminalCheck,
     _persist_external_conversation_item,
     _settle_input_only_failure,
 )
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle, register_test_runner
@@ -564,6 +566,59 @@ async def test_retry_does_not_persist_derived_context(
     assert saved.created_by == BOB
     assert saved.data.content == body.data["content"]
     assert len(sent) == 2
+
+
+async def test_agent_bound_claude_sdk_attachment_reuses_the_routes_agent_row(
+    sender_session: Any, db_uri: str
+) -> None:
+    app, store, conv, runner, sent = sender_session
+    agent = app.state.agent_store.get(conv.agent_id)
+    artifacts = get_artifact_store()
+    assert agent is not None and artifacts is not None
+    artifacts.put(
+        agent.bundle_location,
+        build_agent_bundle(
+            "sender-worker", executor={"type": "omnigent", "config": {"harness": "claude-sdk"}}
+        ),
+    )
+    files = SqlAlchemyFileStore(db_uri)
+    image = b"\x89PNG\r\n\x1a\npixel-data"
+    stored = files.create(
+        filename="pixel.png", bytes=len(image), content_type="image/png", session_id=conv.id
+    )
+    artifacts.put(stored.blob_key or stored.id, image)
+    typed = [{"type": "input_image", "file_id": stored.id}]
+    body = SessionEventInput(type="message", data={"role": "user", "content": typed})
+    agent_reads: list[str] = []
+
+    def record(_connection, _cursor, statement, _parameters, _context, _many):
+        if "FROM agents" in statement:
+            agent_reads.append(statement)
+
+    sa.event.listen(sa.engine.Engine, "before_cursor_execute", record)
+    try:
+        # The route passes the agent row it already read for this message.
+        await _dispatch_session_event_to_runner_impl(
+            conv.id,
+            conv,
+            body,
+            store,
+            runner,
+            agent_name=agent.name,
+            file_store=files,
+            artifact_store=artifacts,
+            created_by=BOB,
+            sender_context=True,
+            native_terminal=_NativeTerminalCheck(agent=agent),
+            agent=agent,
+            factory=None,
+        )
+    finally:
+        sa.event.remove(sa.engine.Engine, "before_cursor_execute", record)
+    assert agent_reads == []
+    [delivered, notice] = sent[-1]["content"]
+    assert delivered["upload_file_id"] == stored.id
+    assert framework_notices([notice]) == [sender_notice(BOB)]
 
 
 @pytest.mark.parametrize("harness", ["openai-agents", "claude-native"])

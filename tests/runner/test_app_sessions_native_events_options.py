@@ -3970,11 +3970,37 @@ def _body_carries_text(body: dict[str, Any], needle: str) -> bool:
     return _walk(body.get("content"))
 
 
+class _AgentBoundSessionServerClient(NullServerClient):
+    """Server stub whose session snapshot names the bound agent."""
+
+    def __init__(self, session_id: str, agent_id: str) -> None:
+        self._session_url = f"/v1/sessions/{session_id}"
+        self._agent_id = agent_id
+
+    async def get(self, url: str, **kwargs: Any) -> NullServerClient._Response:
+        """Serve the session snapshot; defer everything else to the null parent."""
+        if url.split("?", 1)[0] != self._session_url:
+            return await super().get(url, **kwargs)
+        agent_id = self._agent_id
+
+        class _SnapshotResponse(NullServerClient._Response):
+            def json(self) -> dict[str, Any]:
+                return {"agent_id": agent_id}
+
+        return _SnapshotResponse()
+
+
 @pytest.mark.asyncio
-async def test_events_compact_on_claude_sdk_session_dispatches_compact_turn() -> None:
+@pytest.mark.parametrize("runner_restarted", [False, True])
+async def test_events_compact_on_claude_sdk_session_dispatches_compact_turn(
+    runner_restarted: bool,
+) -> None:
     """
     POST ``/events`` with ``{"type":"compact"}`` on a claude-sdk session
     dispatches a ``/compact`` turn to the harness and returns 200.
+
+    After a runner restart the server defers an idle session's init, so the
+    runner must resolve the session's spec to find its harness.
 
     The Claude SDK owns its own context window in the harness subprocess;
     the only effective way to compact it is to send the literal ``/compact``
@@ -4003,19 +4029,20 @@ async def test_events_compact_on_claude_sdk_session_dispatches_compact_turn() ->
         del agent_id, session_id
         return sdk_spec
 
+    sid = "b1d0f6a2c3e14f5a9b8c7d6e5f403122"
+    agent_id = "880b5afda28ad55ff74cbeb9b5fc67fb"
     app = create_runner_app(
         process_manager=pm,  # type: ignore[arg-type]
         spec_resolver=_resolver,
-        server_client=NullServerClient(),  # type: ignore[arg-type]
+        server_client=_AgentBoundSessionServerClient(sid, agent_id),  # type: ignore[arg-type]
     )
 
-    sid = "b1d0f6a2c3e14f5a9b8c7d6e5f403122"
     async with _runner_client(app) as client:
-        create_resp = await client.post(
-            "/v1/sessions",
-            json={"session_id": sid, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
-        )
-        assert create_resp.status_code == 201, create_resp.text
+        if not runner_restarted:
+            create_resp = await client.post(
+                "/v1/sessions", json={"session_id": sid, "agent_id": agent_id}
+            )
+            assert create_resp.status_code == 201, create_resp.text
 
         resp = await client.post(
             f"/v1/sessions/{sid}/events",

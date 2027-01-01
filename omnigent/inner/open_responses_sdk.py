@@ -46,6 +46,7 @@ from .executor import (
     ToolSpec,
     TurnComplete,
     iterate_blocking_stream,
+    recorded_call_id,
     split_transient_tail,
 )
 
@@ -210,15 +211,11 @@ def _normalize_message_content(
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return content
+        from .native_attachments import without_upload_references
+
+        # The Responses API rejects fields it does not know.
+        return without_upload_references(content)
     return str(content)
-
-
-def _recorded_call_id(message: Message) -> str | None:
-    """Return the ``call_id`` a tool history message recorded, if any."""
-    metadata = message.get("metadata")
-    call_id = metadata.get("call_id") if isinstance(metadata, dict) else None
-    return call_id if isinstance(call_id, str) and call_id else None
 
 
 def _tool_output_text(content: object) -> str:
@@ -238,7 +235,7 @@ def _convert_messages_to_responses(
     # history repeats a call per status, and the API rejects a call without output.
     outputs_by_id: dict[str, Message] = {}
     for message in messages:
-        recorded = _recorded_call_id(message)
+        recorded = recorded_call_id(message)
         if recorded is not None and message.get("role") == "tool_result":
             outputs_by_id.setdefault(recorded, message)
     emitted_ids: set[str] = set()
@@ -286,7 +283,7 @@ def _convert_messages_to_responses(
                 i += 1
                 continue
             tool_args = parsed.get("args", {})
-            recorded_id = _recorded_call_id(msg)
+            recorded_id = recorded_call_id(msg)
             if recorded_id is not None and (
                 recorded_id in emitted_ids or recorded_id not in outputs_by_id
             ):
@@ -316,7 +313,7 @@ def _convert_messages_to_responses(
             elif (
                 i + 1 < len(messages)
                 and messages[i + 1].get("role") == "tool_result"
-                and _recorded_call_id(messages[i + 1]) is None
+                and recorded_call_id(messages[i + 1]) is None
             ):
                 i += 1
                 result.append(
@@ -329,7 +326,7 @@ def _convert_messages_to_responses(
 
         elif role == "tool_result":
             # A recorded output already went out with its call.
-            if _recorded_call_id(msg) not in emitted_ids:
+            if recorded_call_id(msg) not in emitted_ids:
                 result.append(
                     {
                         "type": "message",

@@ -1614,6 +1614,8 @@ class SessionEventInput(BaseModel):
     :param workflow_run_id: Optional plan-entry ID limiting a user message to
         that workflow run. A superseded run is rejected with HTTP 409.
     :param question_wake: Optional identity limiting a runner wake to a live child question.
+    :param after_item_id: For a ``"compaction"`` event, store it only while this item is the
+        newest one a replay reads and no other input is pending; otherwise respond with HTTP 409.
     """
 
     type: str
@@ -1628,12 +1630,19 @@ class SessionEventInput(BaseModel):
     question_wake: ChildQuestionWake | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    after_item_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("data")
     @classmethod
     def reject_framework_blocks(cls, data: dict[str, Any]) -> dict[str, Any]:
         reject_authored_framework_notices(data)
         return data
+
+    @model_validator(mode="after")
+    def _check_after_item_id(self) -> Self:
+        if self.after_item_id is not None and self.type != "compaction":
+            raise ValueError("after_item_id applies only to compaction events")
+        return self
 
 
 class SessionStartupInput(SessionEventInput):
@@ -6294,6 +6303,10 @@ class CompactionCompletedEvent(_SSEEventBase):
         or ``None`` for server-side compaction (already persisted).
     :param summary_model: Model used for summarization, or ``None``
         if truncation-based or server-side.
+    :param covered_item_id: Stored item id of the last input the
+        ``compacted_messages`` cover; the runner stores the checkpoint only
+        while it is the session's newest item. ``None`` when they cover
+        everything stored before the compaction.
     """
 
     type: Literal["response.compaction.completed"]
@@ -6301,6 +6314,7 @@ class CompactionCompletedEvent(_SSEEventBase):
     summary: str | None = None
     summary_model: str | None = None
     compacted_messages: list[dict[str, Any]] | None = None
+    covered_item_id: str | None = None
 
 
 class CompactionFailedEvent(_SSEEventBase):

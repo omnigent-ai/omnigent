@@ -2078,6 +2078,19 @@
             "default": null,
             "title": "Compacted Messages"
           },
+          "covered_item_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Stored item id of the last input the `compacted_messages` cover; the runner stores the checkpoint only while it is the session's newest item. `None` when they cover everything stored before the compaction.",
+            "title": "Covered Item Id"
+          },
           "sequence_number": {
             "anyOf": [
               {
@@ -11430,6 +11443,19 @@
       "SessionEventInput": {
         "description": "A single client-submitted event/input item for a session.\n\nUsed both as an element of `initial_items` on session\ncreation and as the body of `POST /v1/sessions/{id}/events`.\nCarries a discriminator (`type`) and a free-form `data`\npayload whose shape is interpreted by the route layer based\non `type` (e.g. user message, function-call output,\napproval, interrupt).",
         "properties": {
+          "after_item_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "For a `\"compaction\"` event, store it only while this item is the newest one a replay reads and no other input is pending; otherwise respond with HTTP 409.",
+            "title": "After Item Id"
+          },
           "created_by": {
             "anyOf": [
               {
@@ -15579,6 +15605,18 @@
       "SessionStartupInput": {
         "description": "A first user input the server accepts durably before provisioning a host.",
         "properties": {
+          "after_item_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "After Item Id"
+          },
           "created_by": {
             "anyOf": [
               {
