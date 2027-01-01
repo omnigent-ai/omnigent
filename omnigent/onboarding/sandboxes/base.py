@@ -610,6 +610,19 @@ class SandboxLifecycle(ABC):
         """
         raise self._capability_error("attach to an existing sandbox")
 
+    def prepare_connect(self, sandbox_id: str) -> None:
+        """
+        Make an existing sandbox ready for ``connect``'s remote commands.
+
+        ``connect`` calls this before it edits the host name or starts
+        ``omnigent host``. Providers whose sandboxes stop on their own start
+        them here; the default does nothing.
+
+        :param sandbox_id: The sandbox ``connect`` targets.
+        :raises click.ClickException: If the sandbox cannot be made ready.
+        """
+        del sandbox_id
+
     def keep_alive(self, sandbox_id: str) -> bool | None:
         """
         Keep the sandbox from being reclaimed while it is still in use,

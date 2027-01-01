@@ -1338,8 +1338,29 @@ class SqlAlchemyPermissionStore(PermissionStore):
         project_id: str | None = None,
     ) -> bool:
         """Check grant-level access, filtering a filed root's grants through the store seam."""
+        return self._check_access(user_id, conversation_id, required_level, project_id)[0]
+
+    def check_access_with_snapshot(
+        self, user_id: str | None, root_id: str, required_level: int, *, project_id: str | None
+    ) -> tuple[bool, Callable[[], ResolvedAccess]]:
+        """See base class; one read decides and gives it, unless a subclass overrides the check."""
+        if type(self).check_access is not SqlAlchemyPermissionStore.check_access:
+            return super().check_access_with_snapshot(
+                user_id, root_id, required_level, project_id=project_id
+            )
+        allowed, decided = self._check_access(user_id, root_id, required_level, project_id)
+        return allowed, lambda: decided
+
+    def _check_access(
+        self,
+        user_id: str | None,
+        conversation_id: str,
+        required_level: int,
+        project_id: str | None,
+    ) -> tuple[bool, ResolvedAccess]:
+        decided = ResolvedAccess(False, None, None)
         if user_id is None:
-            return False
+            return False, decided
 
         def allows(access: ResolvedAccess) -> bool:
             return any(
@@ -1351,11 +1372,13 @@ class SqlAlchemyPermissionStore(PermissionStore):
             )
 
         def filtered_allows(access: ResolvedAccess) -> bool:
-            if project_id is None:
-                return allows(access)
-            return allows(
-                self.filter_session_access(user_id, conversation_id, access, project_id=project_id)
-            )
+            nonlocal decided
+            if project_id is not None:
+                access = self.filter_session_access(
+                    user_id, conversation_id, access, project_id=project_id
+                )
+            decided = access
+            return allows(access)
 
         def last_read() -> AbstractContextManager[None]:
             # While Factory may be on, the filter's project read reuses the checkout of the
@@ -1370,12 +1393,12 @@ class SqlAlchemyPermissionStore(PermissionStore):
             grant = self.get(user_id, conversation_id)
             user_level = grant.level if grant is not None else None
             if level_satisfies(user_level, required_level):
-                return filtered_allows(ResolvedAccess(False, user_level, None))
+                return filtered_allows(ResolvedAccess(False, user_level, None)), decided
         with last_read():
             public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
             public_level = public_grant.level if public_grant is not None else None
             access = ResolvedAccess(False, user_level, public_level)
-            return allows(access) and filtered_allows(access)
+            return allows(access) and filtered_allows(access), decided
 
     def get_permission_level(
         self,

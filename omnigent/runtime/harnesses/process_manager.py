@@ -43,7 +43,11 @@ from omnigent.debug_logging import debug_event
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.harness_plugins import missing_install_packages
 from omnigent.inner import _proc
-from omnigent.inner._subprocess_lifecycle import await_cleanup_task, close_subprocess_transport
+from omnigent.inner._subprocess_lifecycle import (
+    await_cleanup_task,
+    close_subprocess_transport,
+    to_thread_joined,
+)
 from omnigent.inner.agent_env import strip_desktop_session_env
 from omnigent.native.owner_claim import owner_is_gone, read_owner_claim, write_owner_claim
 from omnigent.native.permission_modes import (
@@ -1357,8 +1361,10 @@ class HarnessProcessManager:
         # we couldn't kill is still holding a socket file, the
         # rmtree leaves it behind; the next Omnigent boot's orphan
         # sweep handles it.
-        shutil.rmtree(self._instance_dir, ignore_errors=True)
-        self._started = False
+        try:
+            await to_thread_joined(shutil.rmtree, self._instance_dir, ignore_errors=True)
+        finally:
+            self._started = False
 
     async def _get_spawn_lock(self, conversation_id: str) -> asyncio.Lock:
         """

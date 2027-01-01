@@ -118,6 +118,7 @@ describe("AdminGeneralPage", () => {
     expect(screen.getByRole("heading", { name: "Admin settings" })).toBeInTheDocument();
     const trigger = screen.getByRole("combobox", { name: "Nested agent destinations" });
     expect(trigger).toHaveTextContent("Any available host");
+    expect(trigger).not.toHaveAccessibleDescription(/Managed by this deployment/);
     fireEvent.click(trigger);
     fireEvent.click(await screen.findByRole("option", { name: /Current host or new sandbox/ }));
     expect(mutate).toHaveBeenCalledWith(
@@ -132,7 +133,9 @@ describe("AdminGeneralPage", () => {
       data: { ...state, sibling_session_destinations_editable: false },
     } as never);
     renderPage();
-    expect(screen.getByRole("combobox", { name: "Nested agent destinations" })).toBeDisabled();
+    const trigger = screen.getByRole("combobox", { name: "Nested agent destinations" });
+    expect(trigger).toBeDisabled();
+    expect(trigger).toHaveAccessibleDescription(/Managed by this deployment/);
     expect(mutate).not.toHaveBeenCalled();
   });
 
