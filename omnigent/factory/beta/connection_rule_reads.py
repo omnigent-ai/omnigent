@@ -413,7 +413,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         async def save_and_register() -> dict[str, Any]:
             try:
                 await factory.slack_manager_executor.run(
-                    save_rule, factory, caller.project, rule, agent, placement, caller.user_id
+                    save_rule,
+                    factory,
+                    caller.project,
+                    rule,
+                    agent,
+                    placement,
+                    team,
+                    caller.user_id,
                 )
                 return await rule_view_after(request, caller, team, rule.id)
             except Exception:
@@ -451,6 +458,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 rule_target(rule),
                 manager_agent_resolver(request, caller, placement, provider),
                 placement=placement,
+                team=team,
                 actor=caller.user_id,
             )
             return await rule_view_after(request, caller, team, rule.id)
@@ -471,7 +479,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         async def change_and_register() -> dict[str, Any]:
             await asyncio.to_thread(
-                set_desired_state, factory, rule_target(rule), desired_state, actor=caller.user_id
+                set_desired_state,
+                factory,
+                rule_target(rule),
+                desired_state,
+                team=team,
+                actor=caller.user_id,
             )
             return await rule_view_after(request, caller, team, rule.id)
 
@@ -499,14 +512,16 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         return await creator_write(request, caller, delete_rule, rule_id)
 
     async def delete_rule(
-        request: Request, caller: BetaCaller, _team: FactoryTeam | None, rule_id: str
+        request: Request, caller: BetaCaller, team: FactoryTeam | None, rule_id: str
     ) -> dict[str, Any]:
         factory = request.app.state.factory
         rules = ConnectionRuleStore(factory.beta)
         rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
 
         async def retire_and_unregister() -> None:
-            removed = await asyncio.to_thread(retire_rule, factory, rule, actor=caller.user_id)
+            removed = await asyncio.to_thread(
+                retire_rule, factory, rule, team=team, actor=caller.user_id
+            )
             factory.queue_usage(
                 "connection.removed",
                 project_id=caller.project.id,

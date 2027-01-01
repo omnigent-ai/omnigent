@@ -186,6 +186,7 @@ async def watcher(request: Any, manager: Any, monkeypatch: pytest.MonkeyPatch) -
             target,
             env.agent_id,
             placement=env.placement,
+            team=None,
             actor=owner,
         )
         await _fire(env, started["manager_task_id"])

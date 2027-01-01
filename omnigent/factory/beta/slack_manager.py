@@ -18,7 +18,6 @@ from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.beta.connection_rules import (
     RULE_CAP,
     connection_owner,
-    project_connection_owner,
     source_scope_key,
     stored_connection_owner,
 )
@@ -84,6 +83,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project, ScheduledTask
     from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.team import FactoryTeam
     from omnigent.stores.permission_store import PermissionStore
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
@@ -659,6 +659,7 @@ def retire_and_delete(
     target: WatcherTarget,
     delete: Callable[[dict[str, Any]], bool],
     *,
+    team: FactoryTeam | None,
     actor: str | None,
     retry: str,
 ) -> str | None:
@@ -670,7 +671,7 @@ def retire_and_delete(
     asked.
     """
     project = factory.project(target.project_id, refresh_gate=False)
-    owner = project_connection_owner(factory, project) if project else None
+    owner = connection_owner(project, team) if project else None
     provider = target_provider(target)
     label = connection_label(provider)
     key = (target.project_id, target.kind, target.connection_id)
@@ -907,6 +908,7 @@ def set_desired_state(
     target: WatcherTarget,
     desired_state: str,
     *,
+    team: FactoryTeam | None,
     actor: str | None,
 ) -> dict[str, Any]:
     """Save Pause or Resume on the connection, apply it to its watcher, and return the document.
@@ -915,7 +917,7 @@ def set_desired_state(
     watcher runs as the project's owner; *actor* asked.
     """
     project = factory.project(target.project_id, refresh_gate=False)
-    owner = project_connection_owner(factory, project) if project else None
+    owner = connection_owner(project, team) if project else None
     provider = target_provider(target)
     key = (target.project_id, target.kind, target.connection_id)
     tasks = factory.slack_manager_tasks()
@@ -962,6 +964,7 @@ def ensure_manager(
     agent_id: str | Callable[[ScheduledTask | None], tuple[str, tuple[str, ...]]],
     *,
     placement: ManagerPlacement,
+    team: FactoryTeam | None,
     actor: str | None,
     mcp_services: tuple[str, ...] = (),
     held: dict[str, Any] | None = None,
@@ -975,7 +978,7 @@ def ensure_manager(
     tasks = factory.slack_manager_tasks()
     if tasks is None:
         raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
-    owner = project_connection_owner(factory, project)
+    owner = connection_owner(project, team)
     provider = target_provider(target)
     key = (target.project_id, target.kind, target.connection_id)
     claim = held_claim(target.kind)
@@ -1218,6 +1221,7 @@ def repair_sandbox_manager(
     agent_id: str | Callable[[ScheduledTask | None], tuple[str, tuple[str, ...]]],
     *,
     placement: ManagerPlacement,
+    team: FactoryTeam | None,
     actor: str | None,
     interrupt: Callable[[str], None],
 ) -> dict[str, Any]:
@@ -1229,7 +1233,7 @@ def repair_sandbox_manager(
     tasks = factory.slack_manager_tasks()
     if tasks is None:
         raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
-    owner = project_connection_owner(factory, project)
+    owner = connection_owner(project, team)
     provider = target_provider(target)
     key = (target.project_id, target.kind, target.connection_id)
     claim = held_claim(target.kind)
@@ -1324,6 +1328,7 @@ def repair_sandbox_manager(
                 target,
                 agent_id,
                 placement=replace(placement, guard=None),
+                team=team,
                 actor=actor,
                 mcp_services=mcp_services,
                 held=payload,

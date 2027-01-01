@@ -728,6 +728,10 @@ async def test_a_team_projects_link_offers_no_sender_and_keeps_posting_as_omni(
     assert [link["post_as_bot_available"] for link in listed] == [False, False]
     summary = await client.get(f"/v1/projects/{project}/factory/connections")
     assert summary.json()["slack_count"] == 2
+    link = f"{_links(project)}/{linked['id']}"
+    for sent in (client.post(f"{link}/pause"), client.post(f"{link}/resume"), client.delete(link)):
+        changed = await once(sent)
+        assert changed.status_code == 200, changed.text
 
 
 @pytest.mark.asyncio
@@ -2154,7 +2158,9 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
     sandbox = ManagerPlacement(execution_target="managed_sandbox")
     interrupted: list[str] = []
     github = _saved_rule(factory, project, owner, "github", "example/widgets")
-    first = ensure_manager(factory, record, github, agent, placement=sandbox, actor=owner)
+    first = ensure_manager(
+        factory, record, github, agent, placement=sandbox, team=None, actor=owner
+    )
     # Its run ended with a reply in the rule's format, which has no Slack threads.
     session = factory.conversation_store.create_conversation()
     tasks.update(first["manager_task_id"], session_id=session.id)
@@ -2174,6 +2180,7 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
         github,
         agent,
         placement=sandbox,
+        team=None,
         actor=owner,
         interrupt=interrupted.append,
     )
@@ -2197,7 +2204,9 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
         assert saved() == before
 
     def start() -> None:
-        ensure_manager(factory, record, jira, agent, placement=ManagerPlacement(), actor=owner)
+        ensure_manager(
+            factory, record, jira, agent, placement=ManagerPlacement(), team=None, actor=owner
+        )
 
     refused(start)
     header = {
@@ -2216,6 +2225,7 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
             jira,
             agent,
             placement=sandbox,
+            team=None,
             actor=owner,
             interrupt=interrupted.append,
         )
@@ -2223,7 +2233,7 @@ async def test_a_rules_start_repairs_and_resume_read_its_live_check(make: Any) -
     task = tasks.update(task.id, state="paused")
     assert factory.beta.update_claim_metadata(*key, {"desired_state": "paused"}, claim_kind=None)
     refused(start)
-    resumed = set_desired_state(factory, jira, "active", actor=owner)
+    resumed = set_desired_state(factory, jira, "active", team=None, actor=owner)
     assert resumed["desired_state"] == "active" and tasks.get(task.id).state == "paused"
     assert interrupted == []
 
@@ -2249,12 +2259,13 @@ async def test_a_rules_sandbox_repair_retires_only_a_watcher_its_operation_holds
             github,
             task.agent_id,
             placement=placement,
+            team=None,
             actor=record.user_id,
             interrupt=lambda _: None,
         )
 
     first = ensure_manager(
-        factory, record, github, task.agent_id, placement=sandbox, actor=record.user_id
+        factory, record, github, task.agent_id, placement=sandbox, team=None, actor=record.user_id
     )
     tasks.delete(first["manager_task_id"])
     rebuilt = await asyncio.to_thread(repair, sandbox)
@@ -2672,6 +2683,7 @@ async def test_a_delete_whose_hold_expires_while_it_retires_keeps_the_connection
             github,
             task.agent_id,
             placement=placement,
+            team=None,
             actor=record.user_id,
         )
         key = (project, "connection_rule", github.connection_id)

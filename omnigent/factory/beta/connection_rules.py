@@ -26,7 +26,6 @@ from omnigent.factory.connectors.types import (
     SourceOccurrence,
 )
 from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS
-from omnigent.factory.team import require_factory_team
 from omnigent.server.auth import canonical_owner
 from omnigent.server.routes.scheduled_task_permissions import (
     ConnectionOwner,
@@ -36,7 +35,6 @@ from omnigent.util.uuid import parse_uuid
 
 if TYPE_CHECKING:
     from omnigent.entities import Project, ScheduledTask
-    from omnigent.factory.runtime import FactoryRuntime
     from omnigent.factory.team import FactoryTeam
 
 _logger = logging.getLogger(__name__)
@@ -106,11 +104,6 @@ def connection_owner(project: Project, team: FactoryTeam | None = None) -> Conne
     if team is not None:
         return ConnectionOwner("team", team.owner_team)
     return ConnectionOwner("user", canonical_owner(project.user_id))
-
-
-def project_connection_owner(runtime: FactoryRuntime, project: Project) -> ConnectionOwner:
-    """:func:`connection_owner` with *project*'s team, which may block on the team hook."""
-    return connection_owner(project, require_factory_team(runtime, project))
 
 
 def stored_connection_owner(principal: str | None, task: ScheduledTask | None) -> ConnectionOwner:

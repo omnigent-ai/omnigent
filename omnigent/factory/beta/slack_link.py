@@ -952,6 +952,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     WatcherTarget(caller.project.id, found["id"], BINDING_KIND),
                     manager_agent_resolver(request, caller, placement, SLACK),
                     placement=placement,
+                    team=team,
                     actor=caller.user_id,
                 )
                 found = _link_json(found["id"], started, request.app.state.factory, team)
@@ -983,7 +984,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         return await creator_write(request, caller, unlink_channel, binding_id)
 
     async def unlink_channel(
-        request: Request, caller: BetaCaller, _team: FactoryTeam | None, binding_id: str
+        request: Request, caller: BetaCaller, team: FactoryTeam | None, binding_id: str
     ) -> dict[str, Any]:
         from omnigent.factory.beta.slack_forwarding import drop_queued_forwards
         from omnigent.factory.beta.slack_manager import retire_and_delete
@@ -1007,6 +1008,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 lambda expected: unlink(
                     store, caller.project.id, key, actor=caller.user_id, expected_metadata=expected
                 ),
+                team=team,
                 actor=caller.user_id,
                 retry="Unlink",
             )
@@ -1103,6 +1105,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             WatcherTarget(caller.project.id, key, BINDING_KIND),
             manager_agent_resolver(request, caller, placement, SLACK),
             placement=placement,
+            team=team,
             actor=caller.user_id,
         )
         residual = started.get("manager_residual")
@@ -1135,7 +1138,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         factory = request.app.state.factory
         target = WatcherTarget(caller.project.id, key, BINDING_KIND)
         changed = await asyncio.to_thread(
-            set_desired_state, factory, target, desired_state, actor=caller.user_id
+            set_desired_state, factory, target, desired_state, team=team, actor=caller.user_id
         )
         found = _link_json(key, changed, factory, team)
         if found.get("manager_task_id"):
