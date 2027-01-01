@@ -215,6 +215,15 @@ async def _factory_tools_on(
         return False
     try:
         owner = await session_owner()
+        if conv.project_id is None and conv.parent_conversation_id is not None:
+            # An unfiled execution child gets the tools its parents' board allows.
+            from omnigent.factory.access import inherited_board
+
+            try:
+                await asyncio.to_thread(inherited_board, factory, conv, owner)
+            except OmnigentError:
+                return False
+            return True
         return await asyncio.to_thread(factory.session_active, conv, owner)
     except Exception:
         _logger.warning("Factory gate check failed for session %s", conv.id, exc_info=True)

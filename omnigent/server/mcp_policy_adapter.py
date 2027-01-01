@@ -220,7 +220,7 @@ class McpPolicyAdapter:
                 owner = bounded_owner.user_id
             lineage_cap = None
             if conv.project_id is None and conv.parent_conversation_id is not None:
-                from omnigent.factory.access import inherited_board
+                from omnigent.factory.access import inherited_board, lowest_level
 
                 try:
                     inherited = await asyncio.to_thread(inherited_board, factory, conv, owner)
@@ -251,7 +251,7 @@ class McpPolicyAdapter:
                 from omnigent.factory.notifications import read_level_cap
 
                 own = (actor or {}).get(LEVEL_CAP_ACTOR_KEY)
-                cap = lineage_cap if own is None else min(read_level_cap(own), lineage_cap)
+                cap = lowest_level(None if own is None else read_level_cap(own), lineage_cap)
                 actor = {**(actor or {}), LEVEL_CAP_ACTOR_KEY: str(cap)}
 
         return McpPolicyContext(

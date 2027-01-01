@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
 
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
+from omnigent.mcp_selection import FACTORY_MCP_SELECTION, MCP_SELECTION_HEADER
+from omnigent.server.auth import (
+    LEVEL_COMMENT,
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    RESERVED_USER_PUBLIC,
+)
 from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
+from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
     PROJECT_AGENT_ID,
@@ -56,6 +66,7 @@ async def _refused(client: Any, headers: dict[str, str], tool: str, **arguments:
     """The refusal *tool* gets, whether the gateway or the tool gives it."""
     response = await _rpc(client, headers, "tools/call", {"name": tool, "arguments": arguments})
     if response.status_code != 200:
+        assert response.status_code in (403, 404), response.text
         return response.text
     result = response.json()["result"]
     assert result.get("isError"), result
@@ -167,3 +178,80 @@ async def test_a_role_s_worker_never_acts_as_the_role(
         client, child, "identity_update", identity_id=identity_id, instructions="Hijack."
     )
     assert "role" in refusal.lower() or "forbidden" in refusal.lower(), refusal
+
+
+async def test_an_unfiled_child_is_offered_its_parents_board_tools(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """The agent contents a child's runner fetches select the Factory tools it may use."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    parent = _agent_in(db_uri, project_id)
+    child = _child_of(db_uri, parent)
+    child_id, _ = _session_of(child)
+
+    async def selection() -> dict[str, str]:
+        response = await client.get(
+            f"/v1/sessions/{child_id}/agent/contents",
+            headers={MCP_SELECTION_HEADER: "1", "X-Forwarded-Email": ALICE},
+        )
+        assert response.status_code == 200, response.text
+        return json.loads(response.headers[MCP_SELECTION_HEADER])
+
+    assert (await selection()).get(FACTORY_MCP_SELECTION) == "1"
+    SqlAlchemyConversationStore(db_uri).update_conversation(_session_of(parent)[0], archived=True)
+    assert FACTORY_MCP_SELECTION not in await selection()
+
+
+async def test_comment_sharing_leaves_a_child_its_parents_board(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """Comment ranks below Edit, so sharing a family for comments isn't edit-sharing."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    parent = _agent_in(db_uri, project_id)
+    child = _child_of(db_uri, parent)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(BOB)
+    permissions.grant(BOB, _session_of(parent)[0], LEVEL_COMMENT)
+    failed, ticket = await _call(client, child, "ticket_create", title="Still allowed")
+    assert not failed, ticket
+
+
+async def test_a_forwarded_cap_on_a_middle_parent_reaches_the_grandchild(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """An outstanding read-capped input on any ancestor keeps a deeper worker to reads."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    middle = _child_of(db_uri, _agent_in(db_uri, project_id))
+    grandchild = _child_of(db_uri, middle)
+    failed, before = await _call(client, grandchild, "ticket_create", title="Allowed first")
+    assert not failed, before
+    _label(db_uri, middle, {FORWARDED_INPUT_CAP_LABEL: json.dumps({"a" * 32: LEVEL_READ})})
+    assert await _refused(client, grandchild, "ticket_create", title="Must be refused")
+    failed, page = await _call(client, grandchild, "ticket_list")
+    assert not failed, page
+
+
+@pytest.mark.parametrize("factory_on", [False, True], ids=["gate-off", "gate-on"])
+async def test_the_family_s_grants_are_read_only_behind_the_live_gate(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    factory_on: bool,
+) -> None:
+    """With the project owner's Factory off, a child's call adds no grant-range read."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=factory_on)
+    child = _child_of(db_uri, _agent_in(db_uri, project_id))
+    with recorded_statements(db_uri) as statements:
+        await _rpc(client, child, "tools/call", {"name": "ticket_list", "arguments": {}})
+    # Only the grant-snapshot read selects the viewer columns.
+    assert any("viewer_matches" in statement for statement in statements) is factory_on

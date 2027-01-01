@@ -25,10 +25,13 @@ from omnigent.server.auth import (
     LEVEL_READ,
     RESERVED_USER_LOCAL,
     AuthProvider,
+    level_rank,
+    level_satisfies,
 )
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
 from omnigent.stores import ConversationStore, PermissionStore
 from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
 
@@ -189,6 +192,8 @@ def agent_caller(
 
 #: The most execution parents followed to find the project a child works in.
 MAX_INHERITED_LINEAGE = 32
+#: The only labels the walk reads from each parent.
+_INHERITED_CAP_LABELS = (TURN_LEVEL_CAP_LABEL, FORWARDED_INPUT_CAP_LABEL)
 
 
 @dataclass(frozen=True)
@@ -215,6 +220,9 @@ def inherited_board(
     editing with anyone else. A child never inherits its parents' role bindings; see
     :func:`agent_caller`.
 
+    The walk reads only the cap labels of each parent, and the family's grants are
+    read only once the project's live Factory gate is open.
+
     :raises OmnigentError: ``NOT_FOUND`` when no live ancestor is filed in an active
         project or the lineage can't be followed; ``FORBIDDEN`` for an unreadable cap,
         a changed credential owner or an edit-shared family.
@@ -226,34 +234,20 @@ def inherited_board(
     store = factory.conversation_store
     if store is None or credential_owner is None:
         raise not_found()
-    bounded = store.get_session_owner_bounded(child.root_conversation_id, include_grants=True)
-    if not bounded.complete or bounded.user_id != credential_owner:
-        raise OmnigentError(
-            "The session owner cannot be resolved for this session's parents",
-            code=ErrorCode.FORBIDDEN,
-        )
-    if any(
-        grant.user_id != credential_owner and grant.level >= LEVEL_EDIT
-        for grant in bounded.grants or ()
-    ):
-        raise OmnigentError(
-            "A session shared for editing can't work on its parents' project",
-            code=ErrorCode.FORBIDDEN,
-        )
     caps: list[int] = []
     seen = {child.id}
     current = child
+    project: Project | None = None
     for _ in range(MAX_INHERITED_LINEAGE):
         parent_id = current.parent_conversation_id
         if parent_id is None or parent_id in seen:
             break
         seen.add(parent_id)
-        parent = factory.session_conversation(parent_id)
+        parent = factory.session_conversation(parent_id, label_keys=_INHERITED_CAP_LABELS)
         if (
             parent is None
             or parent.archived
             or parent.root_conversation_id != child.root_conversation_id
-            or factory.owner_of_session(parent) != credential_owner
         ):
             raise not_found()
         try:
@@ -267,11 +261,32 @@ def inherited_board(
             caps.append(cap)
         if parent.project_id is not None:
             project = factory.session_events_project(parent.project_id)
-            if project is None:
-                raise not_found()
-            return InheritedBoard(project, min(caps) if caps else None)
+            break
         current = parent
-    raise not_found()
+    if project is None:
+        raise not_found()
+    # Every parent shares the child's root, so the root's owner and grants cover them all.
+    bounded = store.get_session_owner_bounded(child.root_conversation_id, include_grants=True)
+    if not bounded.complete or bounded.user_id != credential_owner:
+        raise OmnigentError(
+            "The session owner cannot be resolved for this session's parents",
+            code=ErrorCode.FORBIDDEN,
+        )
+    if any(
+        grant.user_id != credential_owner and level_satisfies(grant.level, LEVEL_EDIT)
+        for grant in bounded.grants or ()
+    ):
+        raise OmnigentError(
+            "A session shared for editing can't work on its parents' project",
+            code=ErrorCode.FORBIDDEN,
+        )
+    return InheritedBoard(project, lowest_level(*caps))
+
+
+def lowest_level(*levels: int | None) -> int | None:
+    """The least privileged of *levels*, ignoring ``None``; ``None`` when all are."""
+    present = [level for level in levels if level is not None]
+    return min(present, key=level_rank) if present else None
 
 
 @dataclass(frozen=True)
