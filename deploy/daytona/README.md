@@ -380,10 +380,13 @@ the Modal guide.
   still bills while stopped. Omnigent deletes a managed sandbox when its
   session is deleted.
 - **Waiting for capacity.** While Daytona has no free capacity, Omnigent
-  waits up to 15 minutes for a new sandbox (image import included) and 10
-  minutes for a stopped one. The launch or wake then fails and says so. A
-  new sandbox that did not start is deleted; a stopped one keeps its files,
-  and the next message or `connect` tries again.
+  waits up to 15 minutes for a new sandbox (image import included) or a
+  stopped one. Daytona queues the start of a stopped sandbox for up to 10
+  minutes; a second wake follows that start and doesn't extend its time in
+  the queue. If Daytona accepted the start late, the wake waits up to 15 more
+  minutes, until the start has left the queue. The launch or wake then fails
+  and says so. A new sandbox that did not start is deleted; a stopped one
+  keeps its files, and the next message or `connect` tries again.
 - **First launch per image is slow.** Omnigent imports each image
   reference once per project and region (about a minute for the ~4 GB host
   image); later launches reuse it (seconds). A moving tag such as `:latest`

@@ -327,14 +327,6 @@ def _no_capacity_error(sandbox_id: str) -> click.ClickException:
     )
 
 
-def _start_unfinished_error(sandbox_id: str) -> click.ClickException:
-    """Explain a start that outlasted :data:`_RESUME_TIMEOUT_S`; the next attempt follows it."""
-    return click.ClickException(
-        f"Daytona sandbox '{sandbox_id}' did not start within {int(_RESUME_TIMEOUT_S)} "
-        "seconds and may still be starting; try again later."
-    )
-
-
 def _lifecycle_error(exc: Exception, sandbox_id: str, action: str) -> click.ClickException:
     """
     Map a Daytona error from a lifecycle call to the launcher contract.
@@ -769,7 +761,10 @@ class DaytonaSandboxLauncher(SandboxLauncher):
 
     def _follow_start(self, handle: DaytonaSandbox, sandbox_id: str) -> bool:
         """
-        Wait out a start that another request sent; Daytona refuses a second one.
+        Wait out a pending start, sent here or by another request; Daytona refuses a second one.
+
+        This waits for longer than :data:`_START_QUEUE_TIMEOUT_S`, so a start sent
+        here has left Daytona's queue by the end.
 
         :param handle: The sandbox handle.
         :param sandbox_id: The sandbox's id, for error messages.
@@ -787,12 +782,19 @@ class DaytonaSandboxLauncher(SandboxLauncher):
                 handle.wait(until="started", timeout=_PENDING_START_CHECK_S)
                 if not handle.start_pending:
                     return True
-            # The wait only sees the sandbox start; a read also shows a start that ended.
-            handle.refresh_data()
-            if not handle.start_pending:
-                break
+            try:
+                # The wait only sees the sandbox start; a read also shows a start that ended.
+                handle.refresh_data()
+            except v2.DaytonaError:
+                pass  # The next wait retries it, or raises it if it lasts.
+            else:
+                if not handle.start_pending:
+                    break
             if time.monotonic() >= deadline:
-                raise _start_unfinished_error(sandbox_id)
+                raise click.ClickException(
+                    f"Daytona sandbox '{sandbox_id}' did not start in time and may still be "
+                    "starting; try again later."
+                )
         if handle.last_error == "QUEUE_TIMEOUT":
             raise _no_capacity_error(sandbox_id)
         return handle.state == "started"
@@ -831,7 +833,12 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         except v2.QueueTimeoutError as exc:
             raise _no_capacity_error(sandbox_id) from exc
         except v2.RequestTimeoutError as exc:
-            raise _start_unfinished_error(sandbox_id) from exc
+            # Refused attempts shorten this wait but not the queue, so the start can outlive
+            # it. Follow it: a stop could hit a sandbox that is already booting.
+            if not self._follow_start(handle, sandbox_id):
+                raise v2.SandboxTerminalStateError(
+                    sandbox_id, handle.state, operation="start"
+                ) from exc
         except v2.SandboxTerminalStateError:
             raise
         except v2.ConflictError:

@@ -75,7 +75,11 @@ class _FakeTerminalStateError(_FakeConflictError):
         reason: str | None = None,
         operation: str | None = None,
     ) -> None:
-        super().__init__(f"sandbox {sandbox_id} reached terminal state {state}")
+        super().__init__(
+            f"{operation} did not complete: sandbox {sandbox_id} is {state}"
+            if operation
+            else f"sandbox {sandbox_id} reached terminal state {state}"
+        )
         self.sandbox_id = sandbox_id
         self.state = state
         self.reason = reason
@@ -287,9 +291,11 @@ class _FakeSandbox:
         self.start_pending = False
         self.last_error: str | None = None
         # What successive reads show of a pending start, front-first: "pending",
-        # "cancelled" or "QUEUE_TIMEOUT". Empty lets the next wait see it run.
+        # "cancelled", "QUEUE_TIMEOUT" or "502" (the read fails). Empty lets the
+        # next wait see it run.
         self.pending_reads: list[str] = []
         self.wait_timeout_error: type[Exception] = _FakeRequestTimeoutError
+        self.read_error: type[Exception] = _FakeDaytonaError
         self.start_raises: Exception | None = None
         self.process = _FakeProcess(lambda: self.state == "started")
         self.fs = _FakeFileSystem()
@@ -324,6 +330,8 @@ class _FakeSandbox:
     def refresh_data(self) -> None:
         """Show the next scripted read of a pending start."""
         read = self.pending_reads.pop(0)
+        if read == "502":
+            raise self.read_error("bad gateway")
         self.start_pending = read == "pending"
         if read == "QUEUE_TIMEOUT":
             self.last_error = read
@@ -1318,6 +1326,7 @@ def _sandbox_with_pending_start(
     sandbox.start_pending = True
     sandbox.pending_reads = list(reads)
     sandbox.wait_timeout_error = fake_daytona.v2.RequestTimeoutError
+    sandbox.read_error = fake_daytona.v2.DaytonaError
     fake_daytona.sandboxes[sandbox.id] = sandbox
     return sandbox
 
@@ -1382,24 +1391,37 @@ def test_resume_gives_up_on_a_start_that_stays_pending(
 
 
 @_with_sdk_errors
-def test_resume_that_times_out_first_leaves_the_start_for_the_next_wake(
-    fake_daytona: _FakeDaytonaState,
+@pytest.mark.parametrize(
+    ("reads", "error"),
+    [
+        # A failed read must not end the wake with its start still queued.
+        (["502", "pending"], None),
+        (["pending", "QUEUE_TIMEOUT"], "no free capacity to start sandbox"),
+        (["pending", "cancelled"], "start did not complete: sandbox sbx-1 is stopped"),
+    ],
+    ids=["runs", "no-capacity", "stopped-elsewhere"],
+)
+def test_resume_that_times_out_first_follows_its_own_start(
+    fake_daytona: _FakeDaytonaState, reads: list[str], error: str | None
 ) -> None:
     """
-    A client timeout does not cancel the start, so the next wake follows it
-    instead of sending a second one.
+    Refused attempts shorten the wake's wait but not the queue, so the start can
+    outlive it. Left alone, it could run the sandbox later with no host; a stop
+    could hit one that is already booting. The wake sees its start to the end.
     """
-    sandbox = _sandbox_with_pending_start(fake_daytona, "stopped")
+    sandbox = _sandbox_with_pending_start(fake_daytona, "stopped", reads)
     sandbox.start_pending = False
-    sandbox.start_raises = fake_daytona.v2.RequestTimeoutError("still waiting; call stop()")
+    sandbox.start_raises = fake_daytona.v2.RequestTimeoutError("still waiting to start")
 
-    with pytest.raises(click.ClickException, match="may still be starting; try again later"):
+    if error is None:
         DaytonaSandboxLauncher().resume(sandbox.id)
-
-    sandbox.start_pending = True
-    DaytonaSandboxLauncher().resume(sandbox.id)
+        assert (sandbox.state, sandbox.idle_resets) == ("started", 1)
+    else:
+        with pytest.raises(click.ClickException, match=error) as exc:
+            DaytonaSandboxLauncher().resume(sandbox.id)
+        assert not isinstance(exc.value, SandboxGoneError)
     assert sandbox.start_calls == [_START]
-    assert sandbox.state == "started"
+    assert sandbox.stop_calls == []
 
 
 @_with_sdk_errors
