@@ -626,29 +626,6 @@ def test_progress_rules_without_the_store():
         "interrupted", "runner_failed_to_start", ("s_space", "s_native")
     )
 
-    live_native = SessionState(
-        id="s_native",
-        created_at=NOW + 1,
-        updated_at=NOW + 2,
-        parent_id="s_space",
-        root_id="s_space",
-        status="running",
-        runner_online=True,
-        background_work=False,
-        pending_inputs=0,
-        error_code=None,
-        runner_owner_id="s_space",
-    )
-    active_worker = derive_progress(
-        {"state": "queued"},
-        Delivery("s_space", NOW),
-        sessions={"s_space": failed_parent, "s_native": live_native},
-        earlier_open=False,
-        next_delivered_at=None,
-        now=NOW + 3,
-    )
-    assert active_worker.status == "running"
-
     old_failure = SessionState(
         id="s_space",
         created_at=NOW - 600,

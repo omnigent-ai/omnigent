@@ -235,7 +235,7 @@ def derive_progress(
         and state.updated_at >= delivery.delivered_at
         and not _working(state)
     ]
-    if failed and not any(_busy(state, now) for state in states):
+    if failed:
         return ActionProgress("interrupted", failed[0].error_code or "session_failed", tuple(ids))
     # Not every session that could do the work was read: one of them may still run it.
     if not getattr(sessions, "complete", True) and now - delivery.delivered_at < (
