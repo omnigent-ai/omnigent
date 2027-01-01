@@ -11385,9 +11385,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                             break
                         last_id = resp_page[-1][0]
                         # Drain any sibling rows sharing ``last_id`` at different ``created_at``
-                        # timestamps via PRIMARY before advancing strictly past ``last_id``.
+                        # timestamps via PRIMARY before advancing strictly past ``last_id``,
+                        # charging every examined sibling against a fixed aggregate budget.
                         tie_after_ts: int | None = None
+                        tie_examined = 0
+                        max_tie_examined = 10_000
                         while True:
+                            tie_limit = min(200, max_tie_examined - tie_examined + 1)
                             tie_stmt = (
                                 select(
                                     SqlConversationItem.created_at,
@@ -11405,7 +11409,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                                     SqlConversationItem.id == last_id,
                                 )
                                 .order_by(SqlConversationItem.created_at.asc())
-                                .limit(200)
+                                .limit(tie_limit)
                             )
                             if tie_after_ts is not None:
                                 tie_stmt = tie_stmt.where(
@@ -11416,6 +11420,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                                     )
                                 )
                             tie_rows = list(session.execute(tie_stmt).all())
+                            tie_examined += len(tie_rows)
+                            if tie_examined > max_tie_examined:
+                                raise OmnigentError(
+                                    "Too many duplicate-ID sibling rows to resolve fork cutoff",
+                                    code=ErrorCode.CONFLICT,
+                                )
                             for created_at, pos, resp_id in tie_rows:
                                 if resp_id == up_to_response_id:
                                     seen_resp_keys.add((last_id, created_at))
@@ -11430,7 +11440,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                                     f"{max_copied_items} items"
                                 )
                                 raise ValueError(msg)
-                            if len(tie_rows) < 200:
+                            if len(tie_rows) < tie_limit:
                                 break
                             tie_after_ts = tie_rows[-1][0]
                         after_resp_id = last_id
@@ -11525,44 +11535,80 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Copy items ordered by position so the fork preserves
             # the original chronological order.
             if bounded_p1 and copy_items:
+                # D1 executes each HTTP /raw call in autocommit mode without a cross-page
+                # lock/snapshot; retry up to 3 times if source.next_position advances mid-copy
+                # (e.g. a concurrent append() replacing a pending input and appending a reply).
+                max_d1_attempts = 3 if conv_dialect == "cloudflare_d1" else 1
                 source_items_list: list[SqlConversationItem] = []
-                after_pos: int | None = None
-                while True:
-                    page_stmt = (
-                        select(SqlConversationItem)
-                        .with_hint(
-                            SqlConversationItem,
-                            "FORCE INDEX (ix_conversation_items_conversation_id_position)",
-                            dialect_name="mysql",
+                for attempt in range(max_d1_attempts):
+                    initial_next_pos = (
+                        source.next_position if conv_dialect == "cloudflare_d1" else None
+                    )
+                    source_items_list = []
+                    skipped_pending_positions: list[int] = []
+                    after_pos: int | None = None
+                    while True:
+                        page_stmt = (
+                            select(SqlConversationItem)
+                            .with_hint(
+                                SqlConversationItem,
+                                "FORCE INDEX (ix_conversation_items_conversation_id_position)",
+                                dialect_name="mysql",
+                            )
+                            .where(
+                                SqlConversationItem.workspace_id == workspace_id,
+                                SqlConversationItem.conversation_id == source_conversation_id,
+                            )
                         )
-                        .where(
-                            SqlConversationItem.workspace_id == workspace_id,
-                            SqlConversationItem.conversation_id == source_conversation_id,
+                        if after_pos is not None:
+                            page_stmt = page_stmt.where(
+                                keyset_after(
+                                    conv_dialect, (SqlConversationItem.position,), (after_pos,)
+                                )
+                            )
+                        if cutoff_position is not None:
+                            page_stmt = page_stmt.where(
+                                SqlConversationItem.position <= cutoff_position
+                            )
+                        page_stmt = page_stmt.order_by(SqlConversationItem.position.asc()).limit(
+                            500
+                        )
+                        item_page = list(session.execute(page_stmt).scalars().all())
+                        for item in item_page:
+                            if item.response_id != PENDING_INPUT_RESPONSE_ID:
+                                source_items_list.append(item)
+                                if (
+                                    max_copied_items is not None
+                                    and len(source_items_list) > max_copied_items
+                                ):
+                                    msg = (
+                                        f"history too large to copy: more than "
+                                        f"{max_copied_items} items"
+                                    )
+                                    raise ValueError(msg)
+                            elif conv_dialect == "cloudflare_d1":
+                                skipped_pending_positions.append(item.position)
+                        if len(item_page) < 500:
+                            break
+                        after_pos = item_page[-1].position
+                    if conv_dialect != "cloudflare_d1":
+                        break
+                    current_next_pos = session.scalar(
+                        select(SqlConversation.next_position).where(
+                            SqlConversation.workspace_id == workspace_id,
+                            SqlConversation.id == source_conversation_id,
                         )
                     )
-                    if after_pos is not None:
-                        page_stmt = page_stmt.where(SqlConversationItem.position > after_pos)
-                    if cutoff_position is not None:
-                        page_stmt = page_stmt.where(
-                            SqlConversationItem.position <= cutoff_position
-                        )
-                    page_stmt = page_stmt.order_by(SqlConversationItem.position.asc()).limit(500)
-                    item_page = list(session.execute(page_stmt).scalars().all())
-                    for item in item_page:
-                        if item.response_id != PENDING_INPUT_RESPONSE_ID:
-                            source_items_list.append(item)
-                            if (
-                                max_copied_items is not None
-                                and len(source_items_list) > max_copied_items
-                            ):
-                                msg = (
-                                    f"history too large to copy: more than "
-                                    f"{max_copied_items} items"
-                                )
-                                raise ValueError(msg)
-                    if len(item_page) < 500:
+                    if current_next_pos == initial_next_pos or not skipped_pending_positions:
                         break
-                    after_pos = item_page[-1].position
+                    if attempt + 1 >= max_d1_attempts:
+                        raise OmnigentError(
+                            "Source conversation changed concurrently during fork",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    source.next_position = (
+                        current_next_pos if current_next_pos is not None else source.next_position
+                    )
                 source_items: Sequence[SqlConversationItem] = source_items_list
             else:
                 items_query = (

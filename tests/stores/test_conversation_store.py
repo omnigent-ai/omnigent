@@ -15630,7 +15630,7 @@ def test_fork_conversation_p1_full_pages(
             for index, (sql, params) in enumerate(pages):
                 assert "ORDER BY conversation_items.position ASC" in sql
                 assert _extract_sql_limits(sql, params) == ([500] if bounded else [])
-                assert ("conversation_items.position >" in sql) == (index > 0)
+                assert bool(re.search(r"conversation_items\.position\)? >", sql)) == (index > 0)
             copied = store.list_items(fork.id, limit=size + 1).data
             assert [item.model_dump(exclude={"id"}) for item in copied] == expected
             assert _stored_positions(store, fork.id) == list(range(len(expected)))
