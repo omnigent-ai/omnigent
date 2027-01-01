@@ -1,4 +1,4 @@
-"""An extension point for deployments that restrict which hosts a caller may use."""
+"""Each resolver call has a named group; only entries await the check, once each."""
 
 from __future__ import annotations
 

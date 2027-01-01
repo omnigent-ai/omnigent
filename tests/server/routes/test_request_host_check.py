@@ -1,4 +1,4 @@
-"""An extension point for deployments that restrict which hosts a caller may use."""
+"""A refusing hook stops each body-host entry before any write or frame."""
 
 from __future__ import annotations
 
