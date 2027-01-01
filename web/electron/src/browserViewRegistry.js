@@ -29,6 +29,7 @@ const {
   lookupHostAddresses,
 } = require("./browserUrlPolicy");
 const { isDesktopOpenRequest } = require("./desktopOpenServer");
+const { isOktaVerifyLink } = require("./oktaVerify");
 const { createAgentNavigation } = require("./agentNavigation");
 const { hasHostLocalAccess } = require("./hostIdentity");
 const { agentInputInFlight } = require("./browserInput");
@@ -120,6 +121,8 @@ function createBrowserViewRegistry({
   copyTextToClipboard = () => {}, // (text) => clipboard.writeText(text)
   showContextMenu = () => {}, // (items) => Menu.buildFromTemplate(items).popup(...)
   onSuppressionChange = () => {}, // dismiss shell-owned UI when an overlay hides the pane
+  // (url, webContents) => hand a page's Okta Verify link to the OS, the only app link pages open.
+  openOktaVerify = () => {},
   allowsLocalhost: contextAllowsLocalhost = () => false,
   // () => Map of the desktop's own Omnigent server ports to where each was found. Those ports
   // are refused under each loopback name.
@@ -388,6 +391,15 @@ function createBrowserViewRegistry({
     const wc = entry.view && entry.view.webContents;
     if (!wc || typeof wc.on !== "function") return;
     const guard = (event, targetUrl) => {
+      if (isOktaVerifyLink(targetUrl)) {
+        try {
+          event.preventDefault();
+        } catch {
+          /* event shape without preventDefault — nothing to cancel */
+        }
+        openOktaVerify(targetUrl, wc);
+        return;
+      }
       if (!entry.navigationPolicyEnforced) return;
       const verdict = isAgentNavigationAllowed(targetUrl, localhostPolicy(entry.agentContext));
       if (!verdict.ok) {

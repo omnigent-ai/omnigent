@@ -752,6 +752,31 @@ describe("browserViewRegistry — redirect/nav guard (SSRF: allowlist on every h
     const ev = fire("will-redirect", "http://192.168.1.10/");
     assert.equal(ev.prevented, false, "the later direct registry navigation cleared enforcement");
   });
+
+  it("hands a page's Okta Verify link to the OS and keeps other app links blocked", () => {
+    const opened = [];
+    const { registry, sent, fire } = makeEventCapturingRegistry({
+      openOktaVerify: (url, webContents) => opened.push({ url, webContents }),
+    });
+    const link = "com-okta-authenticator:/deviceChallenge?challengeRequest=example";
+    for (const opts of [{ agent: true }, { force: true }]) {
+      registry.openOrNavigate("conv_1", "https://example.okta.com/", undefined, opts);
+      for (const event of ["will-navigate", "will-redirect", "will-frame-navigate"]) {
+        assert.equal(fire(event, link).prevented, true, `${event} leaves the link to the OS`);
+      }
+    }
+    assert.deepEqual(
+      opened.map(({ url }) => url),
+      Array(6).fill(link),
+    );
+    assert.equal(opened[0].webContents, registry.get("conv_1").view.webContents);
+    assert.equal(sent.filter((s) => s.channel === "browser-nav-blocked").length, 0);
+
+    registry.openOrNavigate("conv_1", "https://example.okta.com/", undefined, { agent: true });
+    assert.equal(fire("will-frame-navigate", "zoommtg://example.com/join").prevented, true);
+    assert.equal(opened.length, 6, "no other app link is handed off");
+    assert.equal(sent.filter((s) => s.channel === "browser-nav-blocked").length, 1);
+  });
 });
 
 // DNS and proxy stubs for the network-layer guard; lookups record their

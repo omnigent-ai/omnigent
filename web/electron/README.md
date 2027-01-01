@@ -747,6 +747,14 @@ still receive the original rejected promise.
 Windows already shows its own WebAuthn dialog, so the shell skips this notice
 there.
 
+### Okta Verify links
+
+An Okta sign-in can also open Okta Verify with a `com-okta-authenticator:` link
+instead of its loopback service. The pane hands the shown tab's Okta Verify link,
+and no other app's, to the system (`src/oktaVerify.js`), at most once every
+5 seconds across Browser tabs. A link from a background, hidden, or covered tab
+is dropped. Every other non-web link stays blocked.
+
 ### Browser implementation
 
 The browser runs on the user's machine (a native `WebContentsView`); the agent —

@@ -2782,6 +2782,59 @@ describe("browser permission wiring", () => {
     }
   });
 
+  it("opens Okta Verify only from the shown Browser tab's page, through one shared opener", async () => {
+    const h = loadNavigationHarness({ registerFallbacks: false, realBrowserRegistry: true });
+    try {
+      const opened = [];
+      h.electron.shell.openExternal = async (url) => opened.push(url);
+      h.win.isVisible = () => true;
+      h.win.isMinimized = () => false;
+      h.electron.session.fromPartition = () => ({
+        setPermissionRequestHandler() {},
+        setPermissionCheckHandler() {},
+        webRequest: { onBeforeRequest() {}, onBeforeSendHeaders() {}, onHeadersReceived() {} },
+      });
+      h.electron.createWebContentsView = () => {
+        const wc = Object.assign(new EventEmitter(), {
+          ipc: new EventEmitter(),
+          mainFrame: {},
+          setWindowOpenHandler() {},
+          loadURL() {},
+        });
+        return { webContents: wc, setVisible() {}, setBounds() {}, getBounds: () => ({}) };
+      };
+      const registry = h.api.createBrowserRegistryForWindow(h.win);
+      const tab = (id) =>
+        registry.openOrNavigate(id, "https://example.okta.com/").entry.view.webContents;
+      const shown = tab("browser-tab:conv:t1");
+      const background = tab("browser-tab:conv:t2");
+      const link = "com-okta-authenticator:/deviceChallenge?challengeRequest=example";
+      const requestLink = (wc) => {
+        const event = {
+          url: link,
+          prevented: false,
+          preventDefault: () => (event.prevented = true),
+        };
+        wc.emit("will-frame-navigate", event);
+        return event.prevented;
+      };
+      registry.setActive("browser-tab:conv:t1");
+      assert.equal(requestLink(background), true);
+      registry.setSuppressed(true);
+      assert.equal(requestLink(shown), true);
+      await wait();
+      assert.deepEqual(opened, [], "a background or overlaid tab's page opens nothing");
+      registry.setSuppressed(false);
+      assert.equal(requestLink(shown), true);
+      assert.equal(requestLink(shown), true);
+      await until(() => opened.length === 1, "the shown tab's link opens Okta Verify");
+      await wait();
+      assert.deepEqual([...opened], [link], "a repeated request within the interval opens nothing");
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it("guards each agent partition's network requests through its own Chromium session", async () => {
     const h = loadNavigationHarness({ registerFallbacks: false, realBrowserRegistry: true });
     try {
