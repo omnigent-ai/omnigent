@@ -15,7 +15,13 @@ from typing import TYPE_CHECKING, Any, Literal
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id, workspace_scope
 from omnigent.entities import MessageData
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.factory.beta.connection_rules import RULE_CAP, connection_owner, source_scope_key
+from omnigent.factory.beta.connection_rules import (
+    RULE_CAP,
+    connection_owner,
+    project_connection_owner,
+    source_scope_key,
+    stored_connection_owner,
+)
 from omnigent.factory.beta.slack_link import (
     BINDING_KIND,
     manager_operation,
@@ -69,6 +75,7 @@ from omnigent.factory.slack_trigger import (
     PreparedManagerSession,
 )
 from omnigent.server.routes.scheduled_task_permissions import (
+    ConnectionOwner,
     has_scheduled_task_grants,
     owns_scheduled_task,
     scheduled_task_owner_id,
@@ -403,8 +410,7 @@ MANAGER_GRANT_PAGE_SIZE = 100
 
 
 def _require_snapshot(current: ScheduledTask, previous: ScheduledTask, state: str) -> None:
-    owner = scheduled_task_owner_id(previous.user_id)
-    if not owns_scheduled_task(current, owner, include_deleted=True):
+    if not owns_scheduled_task(current, ConnectionOwner.of(previous), include_deleted=True):
         raise OmnigentError("The watcher belongs to another owner", code=ErrorCode.CONFLICT)
     if current.state != state or any(
         getattr(current, name) != getattr(previous, name)
@@ -510,7 +516,7 @@ def stop_manager(
     document: dict[str, Any],
     *,
     provider: ConnectionProvider,
-    actor: str | None,
+    actor: ConnectionOwner | str | None,
     bounded: bool = False,
     wait_for_history: bool = True,
     drain_history: bool = True,
@@ -575,7 +581,7 @@ def retire_watcher(
     target: WatcherTarget,
     document: dict[str, Any],
     *,
-    owner: str | None,
+    owner: ConnectionOwner | str | None,
     actor: str | None,
     snapshot: ScheduledTask | None,
     sandbox: ScheduledTask | None,
@@ -660,8 +666,11 @@ def retire_and_delete(
 
     *delete* removes the connection only while it holds the metadata it is given, and
     returns False once it is gone. Returns the deleted task's id, or None when only the
-    connection's reference was cleared.
+    connection's reference was cleared. The watcher runs as the project's owner; *actor*
+    asked.
     """
+    project = factory.project(target.project_id, refresh_gate=False)
+    owner = project_connection_owner(factory, project) if project else None
     provider = target_provider(target)
     label = connection_label(provider)
     key = (target.project_id, target.kind, target.connection_id)
@@ -672,7 +681,7 @@ def retire_and_delete(
             raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
         previous = tasks.get(task_id) if tasks is not None and task_id else None
         if previous is not None:
-            _require_owner(previous, actor, provider)
+            _require_owner(previous, owner, provider)
 
         def require_current() -> None:
             current = factory.beta.get_doc(*key)
@@ -685,7 +694,7 @@ def retire_and_delete(
                 raise OmnigentError(f"The {label} changed; retry", code=ErrorCode.CONFLICT)
 
         require_current()
-        cleanup_pending_manager(factory, target, payload, actor=actor)
+        cleanup_pending_manager(factory, target, payload, owner=owner, actor=actor)
         retired: RetirementAction = "manager_removed"
         if task_id and tasks is not None:
             # Keep the connection and its hold until retirement succeeds, so failures retry.
@@ -694,7 +703,7 @@ def retire_and_delete(
                 tasks,
                 target,
                 payload,
-                owner=actor,
+                owner=owner,
                 actor=actor,
                 snapshot=previous,
                 sandbox=previous,
@@ -724,12 +733,14 @@ def cleanup_pending_manager(
     target: WatcherTarget,
     payload: dict[str, Any],
     *,
+    owner: ConnectionOwner | str | None,
     actor: str | None,
     bounded: bool = False,
     clear: bool = True,
     expected_snapshot: ScheduledTask | None = None,
 ) -> RetirementAction | None:
-    """Retire a displaced watcher the connection created, if it still targets the connection."""
+    """Retire a displaced watcher the connection created, if it still targets the connection.
+    The watcher runs as *owner*; *actor* asked."""
     provider = target_provider(target)
     pending = payload.get(PENDING_MANAGER_RETIREMENT)
     if pending is None:
@@ -752,7 +763,7 @@ def cleanup_pending_manager(
     if expected_snapshot is not None:
         _require_retirement_snapshot(snapshot, expected_snapshot)
     if snapshot is not None:
-        _require_owner(snapshot, actor, provider)
+        _require_owner(snapshot, owner, provider)
     if clear:
         _require_repair_operation(factory, target, payload.get("manager_operation"))
     # The payload, pointing at the displaced watcher instead.
@@ -762,7 +773,7 @@ def cleanup_pending_manager(
         tasks,
         target,
         displaced,
-        owner=actor,
+        owner=owner,
         actor=actor,
         snapshot=snapshot,
         sandbox=None,
@@ -840,7 +851,7 @@ def synchronize_manager_state(
     factory: FactoryRuntime,
     target: WatcherTarget,
     *,
-    owner: str | None,
+    owner: ConnectionOwner | str | None,
     prepared: bool = False,
 ) -> dict[str, Any]:
     """Converge the current task to the connection's latest state without holding a beta lock."""
@@ -892,20 +903,33 @@ def synchronize_manager_state(
 
 
 def set_desired_state(
-    factory: FactoryRuntime, target: WatcherTarget, desired_state: str, *, actor: str | None
+    factory: FactoryRuntime,
+    target: WatcherTarget,
+    desired_state: str,
+    *,
+    actor: str | None,
 ) -> dict[str, Any]:
     """Save Pause or Resume on the connection, apply it to its watcher, and return the document.
 
-    The write doesn't take Repair's operation, so a Pause wins over a start in progress.
+    The write doesn't take Repair's operation, so a Pause wins over a start in progress. The
+    watcher runs as the project's owner; *actor* asked.
     """
+    project = factory.project(target.project_id, refresh_gate=False)
+    owner = project_connection_owner(factory, project) if project else None
     provider = target_provider(target)
     key = (target.project_id, target.kind, target.connection_id)
+    tasks = factory.slack_manager_tasks()
     for _ in range(8):
         current = factory.beta.get_doc(*key)
         if current is None or current.payload.get("v") != 1:
             raise OmnigentError(
                 f"This project has no such {connection_label(provider)}", code=ErrorCode.NOT_FOUND
             )
+        task_id = current.payload.get("manager_task_id")
+        task = tasks.get(task_id) if tasks is not None and task_id else None
+        # Before the connection changes, so another owner's watcher is refused with no write.
+        if task is not None:
+            _require_owner(task, owner, provider)
         if factory.beta.update_claim_metadata(
             *key,
             {"desired_state": desired_state},
@@ -915,7 +939,7 @@ def set_desired_state(
                 "manager_task_id": current.payload.get("manager_task_id"),
             },
         ):
-            found = synchronize_manager_state(factory, target, owner=actor)
+            found = synchronize_manager_state(factory, target, owner=owner)
             _audit(
                 factory,
                 provider,
@@ -938,17 +962,20 @@ def ensure_manager(
     agent_id: str | Callable[[ScheduledTask | None], tuple[str, tuple[str, ...]]],
     *,
     placement: ManagerPlacement,
+    actor: str | None,
     mcp_services: tuple[str, ...] = (),
     held: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Rebuild a canonical watcher and return its connection's document payload.
 
     The document is the only source of desired state. *held* is the payload of a manager
-    operation the caller already holds.
+    operation the caller already holds. The watcher runs as the project's owner; *actor*
+    asked.
     """
     tasks = factory.slack_manager_tasks()
     if tasks is None:
         raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
+    owner = project_connection_owner(factory, project)
     provider = target_provider(target)
     key = (target.project_id, target.kind, target.connection_id)
     claim = held_claim(target.kind)
@@ -959,13 +986,13 @@ def ensure_manager(
         if built is None:
             raise OmnigentError(unsupported_watcher(provider), code=ErrorCode.CONFLICT)
         name, configuration = built
-        cleanup_pending_manager(factory, target, payload, actor=project.user_id)
+        cleanup_pending_manager(factory, target, payload, owner=owner, actor=actor)
         previous_id: str | None = payload.get("manager_task_id")
         previous = tasks.get(previous_id) if previous_id else None
         if placement.guard is not None:
             placement.guard(previous)
         if previous is not None:
-            _require_owner(previous, connection_owner(project), provider)
+            _require_owner(previous, owner, provider)
         if "desired_state" not in payload:
             desired = "paused" if previous is not None and previous.state == "paused" else "active"
             if factory.beta.cleanup_claim_metadata(
@@ -1003,7 +1030,7 @@ def ensure_manager(
             previous_id
             if reserved
             else tasks.allocate_scheduled_task_id(
-                user_id=scheduled_task_owner_id(connection_owner(project)),
+                user_id=scheduled_task_owner_id(connection_owner(project).id),
                 name=f"{provider.name} watcher",
             )
         )
@@ -1070,7 +1097,7 @@ def ensure_manager(
                 name,
                 configuration["prompt"],
                 configuration["rrule"],
-                scheduled_task_owner_id(connection_owner(project)),
+                scheduled_task_owner_id(connection_owner(project).id),
                 agent_id,
                 "UTC",
                 session_mode="continue",
@@ -1103,18 +1130,16 @@ def ensure_manager(
             # and nothing after this point may discard it.
             attached = True
             if pending is not None:
-                cleanup_pending_manager(factory, target, active_payload, actor=project.user_id)
+                cleanup_pending_manager(factory, target, active_payload, owner=owner, actor=actor)
             _require_repair_operation(factory, target, payload["manager_operation"])
-            synchronize_manager_state(
-                factory, target, owner=connection_owner(project), prepared=True
-            )
+            synchronize_manager_state(factory, target, owner=owner, prepared=True)
             _require_repair_operation(factory, target, payload["manager_operation"])
             _audit(
                 factory,
                 provider,
                 project.id,
                 "manager_created",
-                actor=project.user_id,
+                actor=actor,
                 binding_id=target.connection_id,
                 manager_task_id=task_id,
             )
@@ -1131,7 +1156,7 @@ def ensure_manager(
                 prepared_session.discard()
     # Resume may accept a new desired state after preparation's last snapshot.
     # Once the marker is released, either this handoff or Resume applies it.
-    current = synchronize_manager_state(factory, target, owner=connection_owner(project))
+    current = synchronize_manager_state(factory, target, owner=owner)
     if checkpoint is not None:
         current = {**current, "manager_residual": CHECKPOINT_RESIDUAL}
     return current
@@ -1193,15 +1218,18 @@ def repair_sandbox_manager(
     agent_id: str | Callable[[ScheduledTask | None], tuple[str, tuple[str, ...]]],
     *,
     placement: ManagerPlacement,
+    actor: str | None,
     interrupt: Callable[[str], None],
 ) -> dict[str, Any]:
     """Repair a sandbox Lead's watcher: save a Slack watcher's record, then replace the watcher.
 
     Each step repeats safely, so a Repair interrupted anywhere is finished by the next one.
+    The watcher runs as the project's owner; *actor* asked.
     """
     tasks = factory.slack_manager_tasks()
     if tasks is None:
         raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
+    owner = project_connection_owner(factory, project)
     provider = target_provider(target)
     key = (target.project_id, target.kind, target.connection_id)
     claim = held_claim(target.kind)
@@ -1213,14 +1241,14 @@ def repair_sandbox_manager(
                 raise OmnigentError(unsupported_watcher(provider), code=ErrorCode.CONFLICT)
             # Only Slack's watcher keeps a recovery record, for the channel it is built for.
             scope = watcher_scope(built[1]["prompt"]) if target.kind == "slack_binding" else None
-            cleanup_pending_manager(factory, target, payload, actor=project.user_id)
+            cleanup_pending_manager(factory, target, payload, owner=owner, actor=actor)
             operation = payload["manager_operation"]
             task_id: str | None = payload.get("manager_task_id")
             task = tasks.get(task_id) if task_id else None
             if placement.guard is not None:
                 placement.guard(task)
             if task is not None:
-                _require_owner(task, connection_owner(project), provider)
+                _require_owner(task, owner, provider)
             live = (
                 task is not None
                 and task.state != "deleted"
@@ -1267,8 +1295,8 @@ def repair_sandbox_manager(
                     tasks,
                     target,
                     payload,
-                    owner=connection_owner(project),
-                    actor=project.user_id,
+                    owner=owner,
+                    actor=actor,
                     snapshot=tasks.get(task_id),
                     # The row checked above, so its sandbox stops even if the row is purged.
                     sandbox=task,
@@ -1296,13 +1324,14 @@ def repair_sandbox_manager(
                 target,
                 agent_id,
                 placement=replace(placement, guard=None),
+                actor=actor,
                 mcp_services=mcp_services,
                 held=payload,
             )
     finally:
         # A Pause or Resume written while the operation was held is applied once it is released.
         try:
-            synchronize_manager_state(factory, target, owner=connection_owner(project))
+            synchronize_manager_state(factory, target, owner=owner)
         except Exception:  # the Repair's own result or error stands
             _logger.warning(
                 "Could not apply %s %s's state", provider.name, target.connection_id, exc_info=True
@@ -1471,8 +1500,12 @@ def _audit(
         record(factory.beta, *args, stream=provider.audit_stream, **fields)
 
 
-def _require_owner(task: ScheduledTask, owner: str | None, provider: ConnectionProvider) -> None:
-    if not owns_scheduled_task(task, scheduled_task_owner_id(owner), include_deleted=True):
+def _require_owner(
+    task: ScheduledTask, owner: ConnectionOwner | str | None, provider: ConnectionProvider
+) -> None:
+    if not isinstance(owner, ConnectionOwner):
+        owner = scheduled_task_owner_id(owner)
+    if not owns_scheduled_task(task, owner, include_deleted=True):
         raise OmnigentError(
             f"The {provider.name} watcher belongs to another owner", code=ErrorCode.CONFLICT
         )
@@ -1523,14 +1556,21 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
                     project_id,
                 )
                 continue
-            owner = provider.owner(doc.payload)
+            principal = provider.owner(doc.payload)
+            pending = doc.payload.get(PENDING_MANAGER_RETIREMENT)
+            current_id = doc.payload.get("manager_task_id")
+            named = current_id or (pending.get("task_id") if isinstance(pending, dict) else None)
+            # The project is gone, so the watcher's own row says whether it's a team's.
+            row = tasks.get(named) if tasks is not None and isinstance(named, str) else None
+            owner = stored_connection_owner(principal, row)
             target = WatcherTarget(project_id, doc.key, provider.kind, provider.source)
             try:
                 cleanup_pending_manager(
                     factory,
                     target,
                     doc.payload,
-                    actor=owner,
+                    owner=owner,
+                    actor=principal,
                     bounded=True,
                     clear=False,
                 )
@@ -1545,10 +1585,10 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
                     manager_task_id=doc.payload[PENDING_MANAGER_RETIREMENT]["task_id"],
                     reason="The displaced automation changed during cleanup; it was retained.",
                 )
-            if doc.payload.get("manager_task_id"):
+            if current_id:
                 if tasks is None:
                     raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
-                snapshot = tasks.get(doc.payload["manager_task_id"])
+                snapshot = row
                 # A retried pass finds the watcher retired and its teardown already run.
                 live = snapshot if snapshot is not None and snapshot.state != "deleted" else None
                 try:

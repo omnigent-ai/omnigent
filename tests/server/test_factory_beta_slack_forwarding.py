@@ -186,6 +186,7 @@ async def _ensure(env: Any) -> Any:
         WatcherTarget(env.project, env.binding, "slack_binding"),
         env.agent_id,
         placement=env.placement,
+        actor=env.factory.project(env.project).user_id,
     )
 
 
@@ -251,6 +252,7 @@ async def _private(env: Any, session: str) -> None:
         ("unshared", 2),
         ("missing-session", 0),
         ("wrong-owner", 2),
+        ("team-task", 0),
         ("foreign-project", 0),
     ],
 )
@@ -306,14 +308,16 @@ async def test_binding_security_and_read_budget(manager: Any, condition: str, re
         )
     elif condition == "project-deleted":
         assert env.factory._project_store.delete(env.project, user_id=ALICE)
-    elif condition == "wrong-owner":
+    elif condition in {"wrong-owner", "team-task"}:
         from omnigent.db.db_models import SqlScheduledTask
 
+        # A team's task is no person's, its creator's included.
+        owner = {"user_id": BOB} if condition == "wrong-owner" else {"owner_team": "team"}
         with get_or_create_engine(env.db_uri).begin() as connection:
             connection.execute(
                 sa.update(SqlScheduledTask)
                 .where(SqlScheduledTask.id == env.task_id)
-                .values(user_id=BOB)
+                .values(**owner)
             )
     elif condition.endswith("share"):
         user = RESERVED_USER_PUBLIC if condition == "public-share" else BOB
@@ -586,6 +590,9 @@ async def test_a_slack_thread_gets_a_ticket_per_issue(manager: Any) -> None:
 async def test_a_thread_labelled_update_runs_a_fixed_number_of_statements(manager: Any) -> None:
     """Checking a ticket's Slack thread adds a bounded set of reads and no write."""
     env = manager
+    # Keep the update's digest pending so delivery cannot add unrelated SQL.
+    notification_time = time.time()
+    env.app.state.factory_push._clock = lambda: notification_time
     tickets = f"/v1/projects/{env.project}/tickets"
     plain = await env.client.post(tickets, json={"title": "Plain"})
     assert plain.is_success, plain.text

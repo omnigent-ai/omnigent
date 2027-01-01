@@ -751,6 +751,7 @@ def test_sql_permission_batch_eligibility(connections: Any, db_uri: str) -> None
         "no-permissions-owned",
         "no-permissions-ownerless",
         "overridden-direct",
+        "team",
     ],
 )
 def test_continuation_health_agrees_with_slack(connections: Any, db_uri: str, case: str) -> None:
@@ -789,6 +790,8 @@ def test_continuation_health_agrees_with_slack(connections: Any, db_uri: str, ca
         conv = replace(conv, labels={**conv.labels, CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"})
     elif case == "host-mismatch":
         task = replace(task, host_id=uuid4().hex)
+    elif case == "team":
+        task = replace(task, owner_team="team")
     store = None if case.startswith("no-permissions") else permissions
     if case == "overridden-direct":
         store = DirectPermissionStore(db_uri)

@@ -1149,6 +1149,386 @@ def test_get_conversations_empty_input_skips_query(
     assert conversation_store.get_conversations([]) == {}
 
 
+def test_bounded_get_conversations_chunks_pk_lookups_pages_labels_and_isolates_transactions(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bounded get_conversations chunks PK lookups at 200, pages labels at 500, and bounds txns."""
+    from sqlalchemy import insert as sa_insert
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        workspace_scope,
+    )
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+    from tests._helpers.statements import recorded_statements
+
+    # Seed 450 conversations (3 chunks at real 200-ID bound: 200 + 200 + 50), 30 unknown IDs,
+    # missing metadata on every 3rd row, another workspace's rows, and heavy label boundaries:
+    # - known_ids[0]: 0 labels
+    # - known_ids[1]: exact 500 low-range labels + 1 receipt + 1 recovery + EXPIRED_AUTOMATIC
+    # - known_ids[2]: 1,100 labels across both ordinary ranges with accented/mixed-case keys
+    #   straddling the 500-row MySQL utf8mb4_unicode_ci boundary ("café" vs "caff", "A" vs "b")
+    # - known_ids[3..449]: 1-2 labels each
+    known_ids = [f"{idx + 1:032x}" for idx in range(450)]
+    unknown_ids = [f"{10_000 + idx:032x}" for idx in range(30)]
+    conv_rows = [
+        {
+            "workspace_id": 0,
+            "id": cid,
+            "root_conversation_id": cid,
+            "created_at": 1_000 + idx,
+            "updated_at": 2_000 + idx,
+            "title": f"conv-{idx:04d}",
+            "next_position": idx % 5,
+            "archived": idx % 7 == 0,
+        }
+        for idx, cid in enumerate(known_ids)
+    ] + [
+        {
+            "workspace_id": 7,
+            "id": cid,
+            "root_conversation_id": cid,
+            "created_at": 9_000,
+            "updated_at": 9_000,
+            "title": "other-ws",
+            "next_position": 0,
+            "archived": False,
+        }
+        for cid in known_ids[:5]
+    ]
+    meta_rows = [
+        {
+            "workspace_id": 0,
+            "id": cid,
+            "kind": 1,
+            "runner_id": f"r-{idx % 4}" if idx % 2 == 0 else None,
+            "task_summary": f"sum-{idx}" if idx % 5 == 0 else None,
+        }
+        for idx, cid in enumerate(known_ids)
+        if idx % 3 != 0
+    ]
+    label_rows: list[dict[str, Any]] = []
+    # Exact 500 low-range labels + receipt + recovery + expired automatic on known_ids[1].
+    for j in range(500):
+        label_rows.append(
+            {
+                "workspace_id": 0,
+                "conversation_id": known_ids[1],
+                "key": f"a_exact_{j:04d}",
+                "value": f"ve-{j}",
+                "updated_at": 1,
+            }
+        )
+    label_rows.extend(
+        [
+            {
+                "workspace_id": 0,
+                "conversation_id": known_ids[1],
+                "key": f"{store_mod.RECEIPT_LABEL_PREFIX}rcpt1",
+                "value": "ignored-receipt",
+                "updated_at": 1,
+            },
+            {
+                "workspace_id": 0,
+                "conversation_id": known_ids[1],
+                "key": f"{store_mod.RECOVERY_LABEL_PREFIX}internal",
+                "value": "ignored-recovery",
+                "updated_at": 1,
+            },
+            {
+                "workspace_id": 0,
+                "conversation_id": known_ids[1],
+                "key": EXPIRED_AUTOMATIC_LABEL,
+                "value": "3",
+                "updated_at": 1,
+            },
+        ]
+    )
+    # 1,100 labels on known_ids[2]: 550 low-range (including collation edge keys) + 550 high-range.
+    edge_keys = ["a_edge_café", "a_edge_caff", "a_edge_A000", "a_edge_b000"]
+    for k in edge_keys:
+        label_rows.append(
+            {
+                "workspace_id": 0,
+                "conversation_id": known_ids[2],
+                "key": k,
+                "value": f"val-{k}",
+                "updated_at": 1,
+            }
+        )
+    for j in range(546):
+        label_rows.append(
+            {
+                "workspace_id": 0,
+                "conversation_id": known_ids[2],
+                "key": f"a_heavy_{j:04d}",
+                "value": f"vl-{j}",
+                "updated_at": 1,
+            }
+        )
+    for j in range(550):
+        label_rows.append(
+            {
+                "workspace_id": 0,
+                "conversation_id": known_ids[2],
+                "key": f"z_heavy_{j:04d}",
+                "value": f"vh-{j}",
+                "updated_at": 1,
+            }
+        )
+    for idx, cid in enumerate(known_ids[3:], start=3):
+        label_rows.append(
+            {
+                "workspace_id": 0,
+                "conversation_id": cid,
+                "key": "omnigent.ui",
+                "value": "web" if idx % 2 == 0 else "terminal",
+                "updated_at": 1,
+            }
+        )
+        if idx % 2 == 0:
+            label_rows.append(
+                {
+                    "workspace_id": 0,
+                    "conversation_id": cid,
+                    "key": f"extra_{idx:04d}",
+                    "value": "x",
+                    "updated_at": 1,
+                }
+            )
+    with conversation_store._conv_engine.begin() as conn:
+        for start in range(0, len(conv_rows), 500):
+            conn.execute(sa_insert(SqlConversation), conv_rows[start : start + 500])
+        for start in range(0, len(label_rows), 500):
+            conn.execute(sa_insert(SqlConversationLabel), label_rows[start : start + 500])
+    with conversation_store._engine.begin() as conn:
+        for start in range(0, len(meta_rows), 500):
+            conn.execute(sa_insert(SqlConversationMetadata), meta_rows[start : start + 500])
+
+    engines = list(dict.fromkeys([conversation_store._engine, conversation_store._conv_engine]))
+    conv_dialect = conversation_store._conv_engine.dialect.name
+    meta_dialect = conversation_store._engine.dialect.name
+
+    @contextmanager
+    def _observe() -> Any:
+        stmts: list[tuple[str, Any]] = []
+        txns: list[str] = []
+
+        def _on_exec(
+            _conn: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool
+        ) -> None:
+            stmts.append((stmt, params))
+
+        def _on_begin(_conn: Any) -> None:
+            txns.append("begin")
+
+        def _on_end(_conn: Any) -> None:
+            txns.append("end")
+
+        for eng in engines:
+            event.listen(eng, "before_cursor_execute", _on_exec)
+        event.listen(conversation_store._conv_engine, "begin", _on_begin)
+        event.listen(conversation_store._conv_engine, "rollback", _on_end)
+        event.listen(conversation_store._conv_engine, "commit", _on_end)
+        try:
+            yield stmts, txns
+        finally:
+            for eng in engines:
+                event.remove(eng, "before_cursor_execute", _on_exec)
+            event.remove(conversation_store._conv_engine, "begin", _on_begin)
+            event.remove(conversation_store._conv_engine, "rollback", _on_end)
+            event.remove(conversation_store._conv_engine, "commit", _on_end)
+
+    # Shuffled input with 120 duplicates, equivalent dashed/conv_ aliases, 30 unknown IDs,
+    # and whitespace-containing malformed UUIDs.
+    alias_ids = [
+        str(uuid.UUID(known_ids[1])),
+        f"conv_{known_ids[2]}",
+        " " * 32,
+        " " * 30 + "ab",
+    ]
+    mixed_ids = known_ids + known_ids[:120] + unknown_ids + alias_ids
+    keys_300 = tuple(f"a_exact_{j:04d}" for j in range(300))
+
+    with serving_features(set()) as active:
+        # Empty input issues zero SQL in both flag states.
+        for flag_on in (False, True):
+            active.add(Feature.BOUNDED_STORE_READS) if flag_on else active.discard(
+                Feature.BOUNDED_STORE_READS
+            )
+            with _observe() as (empty_stmts, _):
+                assert conversation_store.get_conversations([]) == {}
+            assert empty_stmts == []
+
+        # Whole-operation flag-off statement budget via recorded_statements (3 queries, no hints).
+        active.discard(Feature.BOUNDED_STORE_READS)
+        with recorded_statements(db_uri) as off_all, _observe() as (off_stmts, _):
+            off_full = conversation_store.get_conversations(mixed_ids)
+        off_queries = [s for s in off_all if not s.lstrip().upper().startswith("PRAGMA")]
+        assert len(off_queries) == 3
+        assert all("FORCE INDEX" not in s for s, _ in off_stmts)
+
+        # Flag ON parity across all 4 label_keys modes (None, (), few+expired, 300 exact keys).
+        active.add(Feature.BOUNDED_STORE_READS)
+        with shared_read_scope():
+            assert conversation_store.get_conversation(known_ids[0]) is not None
+            with _observe() as (on_stmts, on_txns):
+                on_full = conversation_store.get_conversations(mixed_ids)
+            assert conversation_store.get_conversation(known_ids[0]) is not None
+        assert on_full == off_full
+        assert len(on_full) == 450
+        assert len(on_full[known_ids[1]].labels) == 500
+        assert len(on_full[known_ids[2]].labels) == 1_100
+        assert all(k in on_full[known_ids[2]].labels for k in edge_keys)
+        assert EXPIRED_AUTOMATIC_LABEL not in on_full[known_ids[1]].labels
+        assert on_txns[0] == "end" and on_txns.count("begin") >= 10
+
+        conv_reads = [
+            (s, p)
+            for s, p in on_stmts
+            if "FROM conversations" in s and "conversations.id IN (" in s
+        ]
+        meta_reads = [
+            (s, p)
+            for s, p in on_stmts
+            if "FROM omnigent_conversation_metadata" in s
+            and "omnigent_conversation_metadata.id IN (" in s
+        ]
+        label_reads = [(s, p) for s, p in on_stmts if "FROM conversation_labels" in s]
+        # 450 known + 30 unknown + 2 whitespace-malformed = 482 unique query IDs -> 200+200+82.
+        assert [len(p) - 1 for _, p in conv_reads] == [200, 200, 82]
+        assert [len(p) - 1 for _, p in meta_reads] == [200, 200, 50]
+        assert label_reads and any("UNION ALL" in s for s, _ in label_reads)
+        for stmt, params in label_reads:
+            assert "conversation_labels.conversation_id IN" not in stmt
+            limits = _extract_sql_limits(stmt, params)
+            assert limits and all(val == 500 for val in limits) and sum(limits) <= 10_000
+            if conv_dialect == "mysql":
+                assert "FORCE INDEX (PRIMARY)" in stmt
+        if conv_dialect == "mysql":
+            assert all("FORCE INDEX (PRIMARY)" in s for s, _ in conv_reads)
+        if meta_dialect == "mysql":
+            assert all("FORCE INDEX (PRIMARY)" in s for s, _ in meta_reads)
+
+        # label_keys=() issues zero label queries; few + EXPIRED_AUTOMATIC and 300 keys match.
+        for lkeys in ((), ("omnigent.ui", EXPIRED_AUTOMATIC_LABEL), keys_300):
+            active.discard(Feature.BOUNDED_STORE_READS)
+            off_k = conversation_store.get_conversations(known_ids[:15], label_keys=lkeys)
+            active.add(Feature.BOUNDED_STORE_READS)
+            with _observe() as (k_stmts, _):
+                on_k = conversation_store.get_conversations(known_ids[:15], label_keys=lkeys)
+            assert on_k == off_k
+            k_lbl = [(s, p) for s, p in k_stmts if "FROM conversation_labels" in s]
+            if lkeys == ():
+                assert k_lbl == []
+            else:
+                assert k_lbl
+                if conv_dialect == "mysql":
+                    assert all("FORCE INDEX (PRIMARY)" in s for s, _ in k_lbl)
+        assert (
+            EXPIRED_AUTOMATIC_LABEL
+            in conversation_store.get_conversations(
+                [known_ids[1]], label_keys=(EXPIRED_AUTOMATIC_LABEL,)
+            )[known_ids[1]].labels
+        )
+
+        # Unknown-only input issues zero label or metadata queries.
+        with _observe() as (miss_stmts, _):
+            assert conversation_store.get_conversations(unknown_ids) == {}
+        assert not any("FROM conversation_labels" in s for s, _ in miss_stmts)
+        assert not any("FROM omnigent_conversation_metadata" in s for s, _ in miss_stmts)
+
+        # Genuinely invalid non-UUID raises StatementError identically flag OFF and ON.
+        active.discard(Feature.BOUNDED_STORE_READS)
+        with pytest.raises(StatementError):
+            conversation_store.get_conversations(["not-a-uuid"])
+        active.add(Feature.BOUNDED_STORE_READS)
+        with pytest.raises(StatementError):
+            conversation_store.get_conversations(["not-a-uuid"])
+
+        # Workspace 7 isolation parity.
+        with workspace_scope(7):
+            active.add(Feature.BOUNDED_STORE_READS)
+            ws7_res = conversation_store.get_conversations(known_ids[:10])
+            assert set(ws7_res) == set(known_ids[:5])
+            assert all(c.title == "other-ws" for c in ws7_res.values())
+
+        # Simulated Cloudflare D1 bind-budget check on SQLite (150 IDs + 300 exact keys):
+        # every SELECT across conversations, labels, and metadata stays <= 100 binds.
+        if conv_dialect == "sqlite":
+            with monkeypatch.context() as d1_mp, _observe() as (d1_stmts, _):
+                d1_mp.setattr(conversation_store._conv_engine.dialect, "name", "cloudflare_d1")
+                d1_mp.setattr(conversation_store._engine.dialect, "name", "cloudflare_d1")
+                d1_full = conversation_store.get_conversations(known_ids[:150])
+                d1_exact = conversation_store.get_conversations(
+                    known_ids[:15], label_keys=keys_300
+                )
+            assert len(d1_full) == 150 and len(d1_exact[known_ids[1]].labels) == 300
+            assert all(
+                len(p) <= 100
+                for s, p in d1_stmts
+                if s.lstrip().upper().startswith(("SELECT", "(SELECT"))
+            )
+
+        # Finite-pool regression: register a real 1-connection pool in _engine_cache so
+        # SqlAlchemyConversationStore constructs through get_or_create_engine untouched.
+        finite_uri = f"sqlite:///{tmp_path / 'finite_get_convs.db'}"
+        finite_engine = create_small_pool_engine(finite_uri, pool_size=1, pool_timeout=1)
+        prev_engine = db_utils._engine_cache.get(finite_uri)
+        db_utils._engine_cache[finite_uri] = finite_engine
+        try:
+            finite_store = SqlAlchemyConversationStore(finite_uri)
+            with finite_engine.begin() as conn:
+                conn.execute(sa_insert(SqlConversation), conv_rows[:210])
+                conn.execute(sa_insert(SqlConversationMetadata), meta_rows[:140])
+                conn.execute(sa_insert(SqlConversationLabel), label_rows[:600])
+            with shared_read_scope():
+                assert finite_store.get_conversation(known_ids[0]) is not None
+                f_res = finite_store.get_conversations(known_ids[:210])
+                assert len(f_res) == 210 and len(f_res[known_ids[1]].labels) == 500
+                assert finite_store.get_conversation(known_ids[0]) is not None
+        finally:
+            if prev_engine is None:
+                db_utils._engine_cache.pop(finite_uri, None)
+            else:
+                db_utils._engine_cache[finite_uri] = prev_engine
+            finite_engine.dispose()
+
+
+def test_bounded_get_conversations_d1_dialect_compilation_stays_within_bind_limit() -> None:
+    """Both upstream D1 and deployed SQLite-backed D1 shim stay <= 100 binds for 10-conv UNION."""
+    from sqlalchemy.dialects.sqlite.base import SQLiteDialect
+    from sqlalchemy.engine import Dialect
+
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    dialects: list[Dialect] = [SQLiteDialect()]
+    try:
+        from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+    except ImportError:
+        pass  # Optional D1 dialect absent: still check the SQLite-family shim compilation.
+    else:
+        dialects.append(CloudflareD1Dialect())
+
+    conv_ids = [f"{idx + 1:032x}" for idx in range(store_mod._RUNNER_SESSION_LABELS_UNION_CONVS)]
+    for dialect in dialects:
+        stmt = store_mod._build_bulk_label_union_stmt(
+            0, conv_ids, store_mod._RUNNER_SESSION_LABELS_PAGE_SIZE, is_sqlite_family=True
+        )
+        compiled = stmt.compile(dialect=dialect)
+        # Positional dialects bind every occurrence; unique names undercount repeated params.
+        binds = len(compiled.positiontup) if compiled.positiontup else len(compiled.params)
+        assert binds <= 100, (type(dialect).__name__, binds)
+
+
 @pytest.mark.parametrize("cost", [None, 0.0, 1.234])
 def test_get_session_activity(
     conversation_store: SqlAlchemyConversationStore,

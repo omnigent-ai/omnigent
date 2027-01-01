@@ -59,7 +59,7 @@ import {
   readProjectLaunchDefaults,
   writeProjectLaunchDefaults,
 } from "@/lib/projectLaunchPreferences";
-import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
+import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ApiError } from "@/lib/sessionsApi";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
@@ -210,6 +210,8 @@ function serve({
     agents: [{ id: "intake-agent", name: "intake", harness: null as string | null, skills: [] }],
     ownedProjects: [{ id: PROJECT_ID, name: "Payments" }] as ProjectSummary[],
     permissionLevel: LEVEL_MANAGE,
+    creatorControls: undefined as boolean | undefined,
+    slackLinkError: null as string | null,
     settingsGate: null as Promise<void> | null,
     projectSaveGate: null as Promise<void> | null,
     projectReadGate: null as Promise<void> | null,
@@ -295,6 +297,7 @@ function serve({
   const settings = () => ({
     enabled: state.enabled,
     beta_available: betaAvailable,
+    creator_controls: state.creatorControls,
     mandate: "",
     permission_level: state.permissionLevel,
     ...(headerControls
@@ -656,6 +659,8 @@ function serve({
       if (state.refuseLinks)
         return json({ error: { message: "Linked channels unavailable" } }, 503);
       if (method === "POST") {
+        if (state.slackLinkError)
+          return json({ error: { code: "conflict", message: state.slackLinkError } }, 409);
         if (state.claimedChannel)
           return json(
             { error: { code: "conflict", message: "Channel belongs to another project" } },
@@ -1209,6 +1214,7 @@ function ConnectionsView() {
       projectName="Payments"
       initialStage={STAGES[0]}
       owner
+      creatorControls
       slackAvailable
     />
   );
@@ -1262,6 +1268,29 @@ function mountBoard() {
   );
 }
 
+it("shows Slack as read-only for an owner without creator controls", async () => {
+  const server = serve({ links: [slackLink("channel-link", "C0123ABCD", "project-updates")] });
+  server.creatorControls = false;
+  mount(
+    <FactoryConnectionsMenu
+      projectId={PROJECT_ID}
+      projectName="Payments"
+      initialStage={STAGES[0]}
+      owner
+      creatorControls={false}
+      slackAvailable
+    />,
+    projectConnectionPath("Payments", PROJECT_ID, "slack", "channel-link"),
+    CONNECTIONS_INFO,
+  );
+  const dialog = await screen.findByRole("dialog", { name: "Connections · Slack" });
+  await within(dialog).findByText("#project-updates");
+  expect(
+    within(dialog).getByText("Connection settings are read-only for your project role."),
+  ).toBeVisible();
+  expect(within(dialog).queryByRole("button", { name: /Link channel|Disconnect/ })).toBeNull();
+});
+
 // A closed menu never reads; every provider shares the same bounded summary.
 it.each([
   "owner",
@@ -1306,6 +1335,7 @@ it.each([
       projectName="Payments"
       initialStage={mode === "no-stages" ? undefined : STAGES[0]}
       owner={owner}
+      creatorControls={owner}
       slackAvailable={slackAvailable}
     />,
     ["factory-off", "automations-off"].includes(mode)
@@ -1715,6 +1745,7 @@ it.each([
             projectName="Payments"
             initialStage={STAGES[0]}
             owner
+            creatorControls
           />
         )}
       </SidebarDataProvider>,
@@ -5219,6 +5250,128 @@ it("parses Slack links and completes the channel lifecycle", async () => {
   expect(server.links).toHaveLength(0);
 });
 
+// A team project’s Manager manages Slack using the server’s caller-specific capability.
+it.each([true, false])(
+  "uses the server's Slack management capability for a non-owner, canManage=%s",
+  async (canManage) => {
+    const server = serve();
+    server.ownedProjects = [];
+    server.permissionLevel = canManage ? LEVEL_MANAGE : LEVEL_EDIT;
+    server.creatorControls = canManage;
+    const { client } = mount(
+      watcherPage(),
+      `/projects/Payments?projectId=${PROJECT_ID}`,
+      CONNECTIONS_INFO,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
+    const menuSlack = await screen.findByRole("region", { name: "Slack" });
+    expect(
+      Boolean(screen.queryByText("Connection settings are read-only for your project role.")),
+    ).toBe(!canManage);
+    fireEvent.click(within(menuSlack).getByRole("button", { name: "Open" }));
+    const dialog = await screen.findByRole("dialog", { name: "Connections · Slack" });
+    const slack = await within(dialog).findByRole("region", { name: "Slack connections" });
+    await within(slack).findByText("No connections configured.");
+    expect(
+      Boolean(
+        within(dialog).queryByText("Connection settings are read-only for your project role."),
+      ),
+    ).toBe(!canManage);
+    expect(Boolean(within(slack).queryByRole("button", { name: "Link channel" }))).toBe(canManage);
+    if (!canManage) {
+      expect(
+        within(slack).queryByRole("button", { name: /Disconnect|Pause|Resume|Repair/ }),
+      ).toBeNull();
+      return;
+    }
+    const input = within(slack).getByRole("textbox", { name: "Channel link or ID" });
+    fireEvent.change(input, { target: { value: "C0EXAMPLE" } });
+    server.slackLinkError = "Invite @omni to the channel, then link it";
+    fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
+    expect(await within(slack).findByRole("alert")).toHaveTextContent(
+      "Not saved: Invite @omni to the channel, then link it",
+    );
+    server.slackLinkError = null;
+    fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
+    expect(
+      await within(slack).findByRole("button", { name: "Disconnect C0EXAMPLE" }),
+    ).toBeVisible();
+    // The menu must pass creator controls, independently of project ownership.
+    fireEvent.click(await within(slack).findByRole("button", { name: "Pause C0EXAMPLE" }));
+    await within(slack).findByRole("button", { name: "Resume C0EXAMPLE" });
+    expect(server.requests).toContain(`POST ${LINKS}/channel-link/pause`);
+    fireEvent.click(within(slack).getByRole("button", { name: "Resume C0EXAMPLE" }));
+    await within(slack).findByRole("button", { name: "Pause C0EXAMPLE" });
+    Object.assign(server.links[0], {
+      manager_state: "needs_repair",
+      post_as_bot: true,
+      post_as_bot_available: false,
+    });
+    await act(() => client.invalidateQueries({ queryKey: factoryKeys.slackLinks(PROJECT_ID) }));
+    fireEvent.click(await within(slack).findByRole("button", { name: "Repair C0EXAMPLE" }));
+    await waitFor(() =>
+      expect(within(slack).queryByRole("button", { name: "Repair C0EXAMPLE" })).toBeNull(),
+    );
+    expect(server.requests).toContain(`POST ${LINKS}/channel-link/repair`);
+    fireEvent.click(within(slack).getByText("Connection details", { exact: true }));
+    const ask = within(slack).getByRole("checkbox", {
+      name: "Ask Lead to post link to Factory ticket",
+    });
+    expect(ask).toBeEnabled();
+    expect(within(slack).queryByRole("checkbox", { name: "Post as @omni" })).toBeNull();
+    fireEvent.click(ask);
+    fireEvent.click(
+      within(slack).getByRole("button", { name: "Save reply settings for C0EXAMPLE" }),
+    );
+    await waitFor(() =>
+      expect(
+        within(slack).getByRole("button", { name: "Save reply settings for C0EXAMPLE" }),
+      ).toBeDisabled(),
+    );
+    expect(server.calls).toContainEqual(
+      expect.objectContaining({
+        method: "PUT",
+        path: `${LINKS}/channel-link/reply-settings`,
+        body: { allow_lead_reply: true, ask_ticket_link: true, post_as_bot: true },
+      }),
+    );
+    fireEvent.click(within(slack).getByRole("button", { name: "Disconnect C0EXAMPLE" }));
+    await within(slack).findByRole("button", { name: "Link channel" });
+    expect(server.requests).toContain(`DELETE ${LINKS}/channel-link`);
+  },
+);
+
+// Older servers omit the capability: only the project owner keeps Slack controls.
+it.each([true, false])("falls back to owner-only Slack management, owner=%s", async (owner) => {
+  const server = serve({
+    links: [
+      {
+        ...slackLink("channel-link", "C0EXAMPLE", null),
+        desired_state: "active",
+        manager_state: "needs_repair",
+      },
+    ],
+  });
+  if (!owner) server.ownedProjects = [];
+  mount(
+    watcherPage(),
+    projectConnectionPath("Payments", PROJECT_ID, "slack", "channel-link"),
+    CONNECTIONS_INFO,
+  );
+  const slack = await screen.findByRole("region", { name: "Slack connections" });
+  await within(slack).findByText("C0EXAMPLE");
+  for (const action of ["Pause", "Repair", "Disconnect"]) {
+    expect(Boolean(within(slack).queryByRole("button", { name: `${action} C0EXAMPLE` }))).toBe(
+      owner,
+    );
+  }
+  fireEvent.click(within(slack).getByText("Connection details", { exact: true }));
+  expect(within(slack).getByRole("checkbox", { name: "Allow Lead to reply" })).toHaveProperty(
+    "disabled",
+    !owner,
+  );
+});
+
 // Opt-in failures must stay visible without starting Slack reads, then recover on explicit retry.
 it.each([
   { enabled: false, betaAvailable: true, unavailable: false },
@@ -5902,6 +6055,7 @@ it.each(
         projectName="Payments"
         initialStage={STAGES[0]}
         owner={owner}
+        creatorControls={owner}
       />
     </>,
     owner
