@@ -26,6 +26,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ReconnectSessionDialog, buildReconnectCommand } from "./ReconnectSessionDialog";
 import { useSessionActionRestrictions } from "@/hooks/useSessionActionRestrictions";
+import { setOmnigentHostConfig } from "@/lib/host";
 import { SESSION_ACTIONS_LOADING } from "@/lib/sessionCapabilities";
 
 vi.mock("@/hooks/useSessionActionRestrictions", () => ({
@@ -109,6 +110,55 @@ describe("buildReconnectCommand", () => {
     });
     expect(cmd).toContain("omnigent host");
     expect(cmd).not.toContain("omnigent claude");
+  });
+
+  it("shows a host-configured connect command as is for host_offline", () => {
+    // The configured command is the whole command: no `omnigent host` and
+    // nothing appended, not even `--server`.
+    const cmd = buildReconnectCommand({
+      conversationId: "conv_host_wrap",
+      serverUrl: "https://ws.example",
+      state: "host_offline",
+      connectHostCommand: " mycli omni ",
+    });
+    expect(cmd).toBe("mycli omni");
+    expect(cmd).not.toContain("omnigent host");
+    expect(cmd).not.toContain("--server");
+  });
+
+  it("ignores connectHostCommand for local_stranded (runner resume, not a host)", () => {
+    // The configured command only replaces connecting a host; a stranded
+    // runner still resumes through the run form.
+    const cmd = buildReconnectCommand({
+      conversationId: "conv_stranded",
+      serverUrl: "https://ws.example",
+      state: "local_stranded",
+      connectHostCommand: "mycli omni",
+    });
+    expect(cmd).toContain("omnigent run path/to/agent.yaml");
+    expect(cmd).toContain("--resume conv_stranded");
+    expect(cmd).not.toBe("mycli omni");
+  });
+
+  it.each([
+    { wrapper: "codex-native-ui", command: "codex" },
+    { wrapper: null, command: "run path/to/agent.yaml" },
+  ])("starts $command with the host-configured resume prefix", ({ wrapper, command }) => {
+    setOmnigentHostConfig({ resumeCommandPrefix: " mycli omni " });
+    try {
+      expect(
+        buildReconnectCommand({
+          conversationId: "conv_stranded",
+          serverUrl: "https://ws.example",
+          wrapper,
+          state: "local_stranded",
+        }),
+      ).toBe(
+        `mycli omni ${command} \\\n  --resume conv_stranded \\\n  --server 'https://ws.example'`,
+      );
+    } finally {
+      setOmnigentHostConfig({});
+    }
   });
 
   it("emits the generic run form for a local_stranded session", () => {
@@ -296,6 +346,16 @@ describe("<ReconnectSessionDialog />", () => {
     // The clone form stays mounted (forceMount) but its panel is the
     // inactive one while the Reconnect tab is the default.
     expect(clonePanelState()).toBe("inactive");
+  });
+
+  it("shows the host-configured connect command to a host_offline owner", () => {
+    setOmnigentHostConfig({ connectHostCommand: "mycli omni" });
+    try {
+      renderDialog({ state: "host_offline", isOwner: true });
+      expect(screen.getByTestId("reconnect-session-command")).toHaveTextContent(/^mycli omni$/);
+    } finally {
+      setOmnigentHostConfig({});
+    }
   });
 
   it("offers the host switch to a host_offline owner and hands off to that dialog", () => {
