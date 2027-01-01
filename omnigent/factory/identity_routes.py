@@ -375,7 +375,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         """Add an identity with its project-specific instructions (Manager or more)."""
         host_id = (body.session_overrides or {}).get("host_id")
         if isinstance(host_id, str) and host_id.strip() and host_id != SANDBOX_HOST_CHOICE:
-            await check_request_host(request, host_id)
+            await check_request_host(request, caller.principal_id, host_id)
         created = await run(
             request,
             caller,
@@ -424,7 +424,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         """
         host_id = (body.session_overrides or {}).get("host_id")
         if isinstance(host_id, str) and host_id.strip() and host_id != SANDBOX_HOST_CHOICE:
-            await check_request_host(request, host_id)
+            await check_request_host(request, caller.principal_id, host_id)
         changes = {
             key: value
             for key, value in body.model_dump(exclude_unset=True).items()

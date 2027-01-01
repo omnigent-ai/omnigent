@@ -1,4 +1,4 @@
-"""Each resolver call has a named group; only entries await the check, once each."""
+"""Each resolver call has a named group; only named sites await the check."""
 
 from __future__ import annotations
 
@@ -135,6 +135,12 @@ ENTRIES = (
 )
 
 
+CHECK_SITES = set(ENTRIES) | {
+    (ROUTES + "scheduled_tasks.py", "create_scheduled_tasks_router._validate_launch_inputs"),
+    (ROUTES + "_session_create_validation.py", "validate_uploaded_bundle_host_workspace"),
+}
+
+
 def _name(node: ast.AST) -> str:
     if isinstance(node, ast.Name):
         return node.id
@@ -213,11 +219,11 @@ def test_request_host_check_coverage() -> None:
                 actual[relative, function, name] += 1
             elif relative != ROUTES + "_request_host_check.py":
                 key = (relative, function)
-                assert key in ENTRIES, ("unexpected request host check", key)
+                assert key in CHECK_SITES, ("unexpected request host check", key)
                 assert awaited, ("request host check must be awaited", key)
                 checks[key] += 1
     assert actual == expected, {"new_or_extra": actual - expected, "stale": expected - actual}
-    assert checks == Counter(dict.fromkeys(ENTRIES, 1))
+    assert checks == Counter(dict.fromkeys(CHECK_SITES, 1))
     assert set(ENTRIES.values()) == set(range(1, 9))
 
 

@@ -2663,7 +2663,7 @@ def register_core_routes(
 
         host_id = body.host_id or body.requested_host_id
         if host_id is not None:
-            await check_request_host(request, host_id)
+            await check_request_host(request, user_id, host_id)
 
         from omnigent.server.routes._session_create_validation import authorize_role_continuation
 
@@ -3410,9 +3410,8 @@ def register_core_routes(
         if not isinstance(bundle, StarletteUploadFile):
             raise HTTPException(status_code=422, detail=[_multipart_missing_detail("bundle")])
         parsed_metadata = _parse_session_create_metadata(metadata)
-        host_id = parsed_metadata.host_id or parsed_metadata.requested_host_id
-        if host_id is not None:
-            await check_request_host(request, host_id)
+        if parsed_metadata.requested_host_id is not None:
+            await check_request_host(request, user_id, parsed_metadata.requested_host_id)
         await scope_session_create(request, parsed_metadata)
         if parsed_metadata.sibling_source_id is not None:
             from omnigent.server.session_families import authorize_sibling_source
@@ -3615,6 +3614,7 @@ def register_core_routes(
 
             os_env = getattr(spec, "os_env", None)
             canonical_workspace = await validate_uploaded_bundle_host_workspace(
+                request=request,
                 user_id=user_id,
                 host_id=parsed_metadata.host_id,
                 workspace=parsed_metadata.workspace,
@@ -7499,8 +7499,6 @@ def register_core_routes(
                     f"Session not found: {source_id!r}",
                     code=ErrorCode.NOT_FOUND,
                 )
-        if body.host_id is not None:
-            await check_request_host(request, body.host_id)
         if body.side_chat and not await asyncio.to_thread(
             _is_session_owner,
             user_id,
@@ -8182,6 +8180,7 @@ def register_core_routes(
 
         if body.host_id is not None:
             await _check_requested_host_id(request, body.host_id, user_id)
+            await check_request_host(request, user_id, body.host_id)
 
         if validate_only:
             return None
@@ -8478,7 +8477,7 @@ def register_core_routes(
         if conv is None:
             raise _session_not_found()
         if body.host_id is not None:
-            await check_request_host(request, body.host_id)
+            await check_request_host(request, user_id, body.host_id)
         if conv.kind == "sub_agent" or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1":
             raise OmnigentError(
                 "Sub-agents and side chats run on their parent's runner; "

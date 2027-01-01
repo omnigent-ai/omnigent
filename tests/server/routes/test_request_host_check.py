@@ -51,7 +51,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     decode_frame,
 )
 from omnigent.runtime import get_runner_router, set_runner_router
-from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.managed_hosts import (
     REQUESTED_HOST_ID_LABEL_KEY,
     ManagedLaunchTracker,
@@ -92,25 +92,30 @@ ITEMS = [
 
 
 @pytest.mark.parametrize("host_id", [HOST, str(uuid.UUID(HOST)).upper(), "host-choice"])
-async def test_async_hook_contract(host_id: str) -> None:
+@pytest.mark.parametrize("user_id", [OWNER, None])
+async def test_async_hook_contract(host_id: str, user_id: str | None) -> None:
     app = FastAPI()
     request = Request({"type": "http", "app": app})
     loop = asyncio.get_running_loop()
     thread = threading.get_ident()
     observed = []
 
-    async def check(incoming: Request, selected: str) -> None:
+    async def check(incoming: Request, caller: str | None, selected: str) -> None:
         await asyncio.sleep(0)
-        observed.append((incoming, selected, asyncio.get_running_loop(), threading.get_ident()))
+        observed.append(
+            (incoming, caller, selected, asyncio.get_running_loop(), threading.get_ident())
+        )
 
     app.state.request_host_check = check
-    assert await check_request_host(request, host_id) is None
-    assert observed == [(request, HOST if host_id != "host-choice" else host_id, loop, thread)]
+    assert await check_request_host(request, user_id, host_id) is None
+    assert observed == [
+        (request, user_id, HOST if host_id != "host-choice" else host_id, loop, thread)
+    ]
 
 
 async def test_no_hook_contract() -> None:
     request = Request({"type": "http", "app": FastAPI()})
-    assert await check_request_host(request, HOST) is None
+    assert await check_request_host(request, OWNER, HOST) is None
 
 
 async def test_hook_exception_contract() -> None:
@@ -118,12 +123,12 @@ async def test_hook_exception_contract() -> None:
     request = Request({"type": "http", "app": app})
     error = HTTPException(418, detail=DETAIL, headers=ERROR_HEADERS)
 
-    async def check(_request: Request, _host_id: str) -> None:
+    async def check(_request: Request, _user_id: str | None, _host_id: str) -> None:
         raise error
 
     app.state.request_host_check = check
     with pytest.raises(HTTPException) as caught:
-        await check_request_host(request, HOST)
+        await check_request_host(request, OWNER, HOST)
     assert caught.value is error
     assert (error.status_code, error.detail, error.headers) == (418, DETAIL, ERROR_HEADERS)
 
@@ -202,7 +207,7 @@ async def _host_peers(app: FastAPI) -> AsyncIterator[list[Any]]:
                         HostHelloFrame(
                             version="test",
                             frame_protocol_version=1,
-                            name="test-host",
+                            name=f"test-{host_id}",
                             configured_harnesses={"claude-sdk": True, "claude-native": True},
                         )
                     ),
@@ -223,8 +228,10 @@ async def _host_peers(app: FastAPI) -> AsyncIterator[list[Any]]:
 
 
 @asynccontextmanager
-async def _runner_peer(app: FastAPI, runner_id: str) -> AsyncIterator[list[Any]]:
-    register_test_runner(app, runner_id, owner=OWNER, harnesses=["claude-sdk"])
+async def _runner_peer(
+    app: FastAPI, runner_id: str, *, owner: str = OWNER
+) -> AsyncIterator[list[Any]]:
+    register_test_runner(app, runner_id, owner=owner, harnesses=["claude-sdk"])
     registry = app.state.tunnel_registry
     session = registry.get(runner_id)
     assert session is not None
@@ -285,7 +292,7 @@ def _artifacts(root: Path) -> dict[str, bytes]:
     }
 
 
-async def _refuse(_request: Request, _host_id: str) -> None:
+async def _refuse(_request: Request, _user_id: str | None, _host_id: str) -> None:
     raise HTTPException(418, detail=DETAIL, headers=ERROR_HEADERS)
 
 
@@ -302,11 +309,14 @@ ROWS = [
     "factory-enable",
     "session-json",
     "session-bundle",
+    "session-bundle-requested",
     "session-orchestrated",
     "session-explicit",
     "session-requested",
     "task-create",
     "task-update",
+    "task-update-reminder",
+    "task-update-pause",
     "task-clone",
     "task-guarded-create",
     "task-guarded-update",
@@ -320,16 +330,50 @@ ROWS = [
 ]
 
 
+def _sandbox(app: FastAPI) -> None:
+    from tests.server.helpers import FakeSandboxLauncher
+
+    launcher = FakeSandboxLauncher(fail_on_host_start=True)
+    app.state.sandbox_config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            provider="test",
+            server_url="https://server.example.test",
+            token_ttl_s=100,
+            launcher_factory=lambda: launcher,
+        )
+    )
+    app.state.managed_launches = ManagedLaunchTracker()
+
+
 @pytest.mark.parametrize("mode", ["absent", "allow", "refuse"])
-@pytest.mark.parametrize("row", ROWS)
+@pytest.mark.parametrize(
+    ("authenticated", "row"),
+    [
+        (authenticated, row)
+        for authenticated in (True, False)
+        for row in ROWS
+        if authenticated
+        or row
+        not in {
+            "session-orchestrated",
+            "session-explicit",
+            "task-guarded-create",
+            "task-guarded-update",
+            "task-update-pause",
+        }
+    ],
+)
 async def test_request_host_grid(
-    client_for: Any, db_uri: str, tmp_path: Path, row: str, mode: str
+    client_for: Any, db_uri: str, tmp_path: Path, row: str, mode: str, authenticated: bool
 ) -> None:
     tasks = SqlAlchemyScheduledTaskStore(db_uri)
     client = client_for(
         "" if row == "project-update-off" else "factory,automations,automations_v2",
         scheduled_tasks=tasks,
+        authenticated=authenticated,
     )
+    caller = OWNER if authenticated else None
+    observed: list[tuple[str | None, str]] = []
     app = client._transport.app
     client.headers.update(HEADERS)
     if row.startswith("import"):
@@ -339,7 +383,7 @@ async def test_request_host_grid(
             bundle_location="builtin://claude-native-ui",
         )
     project_id, identity_id = await identities._project_with_identity(
-        client, db_uri, factory_on=True
+        client, db_uri, factory_on=True, owner=caller
     )
     app.state.host_store.upsert_on_connect(HOST, "test-host", OWNER)
     projects = SqlAlchemyProjectStore(db_uri)
@@ -351,9 +395,11 @@ async def test_request_host_grid(
         host_id=HOST,
         workspace="/work",
         project_id=project_id,
-        harness_override="claude-native" if "guarded" in row else "claude-sdk",
+        harness_override="claude-native"
+        if "guarded" in row or row == "task-update-pause"
+        else "claude-sdk",
         terminal_launch_args=PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
-        if "guarded" in row
+        if "guarded" in row or row == "task-update-pause"
         else None,
     )
     target = conversations.create_conversation(agent_id=identities.PROJECT_AGENT_ID)
@@ -378,14 +424,14 @@ async def test_request_host_grid(
         "agent_id": identities.PROJECT_AGENT_ID,
         "factory": {"enabled": True},
     }
-    projects.update(project_id, user_id=OWNER, config=config)
+    projects.update(project_id, user_id=caller, config=config)
     if row == "factory-enable":
         SqlAlchemyFactorySettingsStore(db_uri).update(
-            project_id, actor_user_id=OWNER, changes={"enabled": False}
+            project_id, actor_user_id=caller, changes={"enabled": False}
         )
     if row == "identity-resave":
         identity_store.update_identity(
-            project_id, identity_id, actor_user_id=OWNER, session_overrides={"host_id": HOST}
+            project_id, identity_id, actor_user_id=caller, session_overrides={"host_id": HOST}
         )
     method, url, payload = (
         "POST",
@@ -431,14 +477,16 @@ async def test_request_host_grid(
             }.get(row, "")
         )
         payload = {"agent_id": identities.PROJECT_AGENT_ID, "host_id": HOST, "workspace": "/work"}
-        if row == "session-bundle":
+        if row in {"session-bundle", "session-bundle-requested"}:
             payload.pop("agent_id")
-        if row == "session-requested":
+        if row in {"session-requested", "session-bundle-requested"}:
             payload = {
                 "agent_id": identities.PROJECT_AGENT_ID,
                 "host_type": "managed",
                 "host_id": FUTURE_HOST,
             }
+        if row == "session-bundle-requested":
+            payload.pop("agent_id")
         if row in {"session-orchestrated", "session-explicit"}:
             conversations.set_runner_id(source.id, runner_id)
     elif row.startswith("task-"):
@@ -452,7 +500,7 @@ async def test_request_host_grid(
             "host_id": HOST,
             "workspace": "/work",
         }
-        if "guarded" in row:
+        if "guarded" in row or row == "task-update-pause":
             payload.update(session_mode="continue", session_id=source.id, project_id=project_id)
     elif row.startswith("transfer"):
         url, payload, expected = (
@@ -474,8 +522,35 @@ async def test_request_host_grid(
         )
         payload = {"host_id": FUTURE_HOST, **({"host_type": "managed"} if row == "fork" else {})}
         expected = 201 if row == "fork" else 202
-    async with _host_peers(app) as host_frames, _runner_peer(app, runner_id) as runner_frames:
-        if row in {"task-update", "task-clone", "task-guarded-update"}:
+    async with (
+        _host_peers(app) as host_frames,
+        _runner_peer(
+            app, runner_id, owner=OWNER if authenticated else RESERVED_USER_LOCAL
+        ) as runner_frames,
+    ):
+        if row == "task-update-reminder":
+            app.state.host_store.reserve_sandbox_host(
+                host_id=HOST,
+                name=f"test-{HOST}",
+                user_id=caller or RESERVED_USER_LOCAL,
+                provider="test",
+            )
+            task = tasks.create(
+                uuid.uuid4().hex,
+                "Reminder",
+                "Review the files",
+                "FREQ=DAILY;COUNT=1",
+                caller,
+                identities.PROJECT_AGENT_ID,
+                "UTC",
+                kind="reminder",
+                session_mode="continue",
+                session_id=source.id,
+                execution_target="managed_sandbox",
+                host_id=HOST,
+            )
+            method, url, payload = "PATCH", f"{url}/{task.id}", {"host_id": HOST}
+        elif row in {"task-update", "task-clone", "task-guarded-update", "task-update-pause"}:
             created = await client.post(url, json=payload)
             assert created.status_code == 200, created.text
             url += f"/{created.json()['id']}"
@@ -484,8 +559,14 @@ async def test_request_host_grid(
                 payload = {"host_id": HOST}
             else:
                 method, payload = "PATCH", {"host_id": HOST, "workspace": "/work"}
+                if row == "task-update-pause":
+                    payload["state"] = "paused"
         headers = {}
-        if "guarded" in row or row in {"session-orchestrated", "session-explicit"}:
+        if "guarded" in row or row in {
+            "session-orchestrated",
+            "session-explicit",
+            "task-update-pause",
+        }:
             conversations.set_runner_id(source.id, runner_id)
             headers = {
                 ORCHESTRATION_SOURCE_HEADER: source.id,
@@ -493,28 +574,20 @@ async def test_request_host_grid(
             }
             if "guarded" in row:
                 url += "/guarded"
-        if row in {"fork", "move", "session-requested"}:
-            from tests.server.helpers import FakeSandboxLauncher
-
-            launcher = FakeSandboxLauncher(fail_on_host_start=True)
-            app.state.sandbox_config = ManagedSandboxDeployment.single(
-                ManagedSandboxConfig(
-                    provider="test",
-                    server_url="https://server.example.test",
-                    token_ttl_s=100,
-                    launcher_factory=lambda: launcher,
-                )
-            )
-            app.state.managed_launches = ManagedLaunchTracker()
+        if row in {"fork", "move", "session-requested", "session-bundle-requested"}:
+            _sandbox(app)
         if mode != "absent":
 
-            async def check(request: Request, host_id: str) -> None:
+            async def check(request: Request, user_id: str | None, host_id: str) -> None:
+                observed.append((user_id, host_id))
                 assert request.app is app
                 assert host_id == (
-                    FUTURE_HOST if row in {"fork", "move", "session-requested"} else HOST
+                    FUTURE_HOST
+                    if row in {"fork", "move", "session-requested", "session-bundle-requested"}
+                    else HOST
                 )
                 if mode == "refuse":
-                    await _refuse(request, host_id)
+                    await _refuse(request, user_id, host_id)
 
             app.state.request_host_check = check
         before = _snapshot(db_uri)
@@ -523,7 +596,7 @@ async def test_request_host_grid(
         runner_frames.clear()
         before_tasks = asyncio.all_tasks()
         with recorded_statements(db_uri) as statements:
-            if row == "session-bundle":
+            if row in {"session-bundle", "session-bundle-requested"}:
                 response = await post_session_bundle(
                     client.post,
                     url,
@@ -536,6 +609,12 @@ async def test_request_host_grid(
                 response = await asyncio.wait_for(
                     client.request(method, url, json=payload, headers=headers), timeout=budget(20)
                 )
+            expected_host = (
+                FUTURE_HOST
+                if row in {"fork", "move", "session-requested", "session-bundle-requested"}
+                else HOST
+            )
+            assert observed == ([] if mode == "absent" else [(caller, expected_host)])
             if mode == "refuse":
                 pending = asyncio.all_tasks() - before_tasks
                 if pending:
@@ -559,16 +638,24 @@ async def test_request_host_grid(
                     assert len(imported) == (2 if row in {"import-local", "import-stream"} else 1)
                     assert all(item.host_id == HOST for item in imported)
                 elif row.startswith("project-"):
-                    saved = projects.get(response.json()["id"], user_id=OWNER)
+                    saved = projects.get(response.json()["id"], user_id=caller)
                     assert saved is not None and saved.config["host_id"] == HOST
                 elif row == "factory-enable":
-                    saved = projects.get(project_id, user_id=OWNER)
+                    saved = projects.get(project_id, user_id=caller)
                     assert saved is not None and saved.config["factory"]["enabled"] is True
                 elif row.startswith("identity-"):
                     saved = identity_store.get_identity(project_id, response.json()["id"])
                     assert saved is not None and saved.session_overrides["host_id"] == HOST
                 elif row.startswith("task-"):
-                    assert tasks.get(response.json()["id"]).host_id == HOST
+                    saved = tasks.get(response.json()["id"])
+                    assert saved.host_id == HOST
+                    if row == "task-update-pause":
+                        assert saved.state == "paused"
+                    if row == "task-update-reminder":
+                        assert saved.kind == "reminder" and saved.session_id == source.id
+                    if row in {"task-update-pause", "task-update-reminder"}:
+                        assert not host_frames
+                        assert not runner_frames
                 elif row.startswith("transfer"):
                     assert conversations.get_conversation(target.id).host_id == (
                         None if row == "transfer-inherited" else HOST
@@ -577,7 +664,7 @@ async def test_request_host_grid(
                         isinstance(frame, RequestFrame) and frame.path.endswith("/transfer")
                         for frame in runner_frames
                     )
-                elif row in {"fork", "move", "session-requested"}:
+                elif row in {"fork", "move", "session-requested", "session-bundle-requested"}:
                     selected = response.json().get("id") or response.json().get("session_id")
                     launch = app.state.managed_launches.get(selected)
                     if launch is not None:
@@ -597,6 +684,7 @@ async def test_session_placement_refusals(client_for: Any, db_uri: str, tmp_path
     client = client_for("factory")
     client.headers.update(HEADERS)
     app = client._transport.app
+    _sandbox(app)
     conversations = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
     source = conversations.create_conversation(
@@ -625,7 +713,7 @@ async def test_session_placement_refusals(client_for: Any, db_uri: str, tmp_path
                 "POST",
                 f"/v1/sessions/{source.id}/fork",
                 {"host_type": "managed", "host_id": host_id},
-                418,
+                409 if host_id == OTHER_HOST else 418,
             )
             for host_id in (FUTURE_HOST, OTHER_HOST)
         ],
@@ -714,3 +802,130 @@ async def test_placement_expected_host_is_compare_only(client_for: Any, db_uri: 
         assert saved is not None
         assert saved.session_overrides.get("host_id") != OTHER_HOST
         assert not frames
+
+
+@pytest.mark.parametrize("case", ["source", "agent", "occupied"])
+async def test_fork_authorization_precedes_hook(
+    client_for: Any, db_uri: str, tmp_path: Path, case: str
+) -> None:
+    client = client_for("factory")
+    client.headers.update(HEADERS)
+    app = client._transport.app
+    _sandbox(app)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source = conversations.create_conversation(agent_id=identities.PROJECT_AGENT_ID)
+    SqlAlchemyPermissionStore(db_uri).grant(
+        "other@example.test" if case == "source" else OWNER, source.id, LEVEL_OWNER
+    )
+    observed: list[tuple[str | None, str]] = []
+
+    async def check(_request: Request, user_id: str | None, host_id: str) -> None:
+        observed.append((user_id, host_id))
+        await _refuse(_request, user_id, host_id)
+
+    app.state.request_host_check = check
+    payload = {"host_type": "managed", "host_id": HOST if case == "occupied" else FUTURE_HOST}
+    if case == "agent":
+        payload["agent_id"] = "4234567890abcdef1234567890abcdef"
+    async with _host_peers(app) as host_frames, _runner_peer(app, "fork-peer") as runner_frames:
+        before = _snapshot(db_uri)
+        artifacts = _artifacts(tmp_path / "artifacts")
+        with recorded_statements(db_uri) as statements:
+            response = await client.post(f"/v1/sessions/{source.id}/fork", json=payload)
+        assert response.status_code == (409 if case == "occupied" else 404), response.text
+        assert observed == []
+        assert _snapshot(db_uri) == before
+        assert _artifacts(tmp_path / "artifacts") == artifacts
+        assert not [sql for sql in statements if is_write_statement(sql)]
+        assert not host_frames
+        assert not runner_frames
+
+
+@pytest.mark.parametrize("host_id, expected", [(FUTURE_HOST, 404), (OTHER_HOST, 403)])
+async def test_bundle_authorization_precedes_hook(
+    client_for: Any, db_uri: str, tmp_path: Path, host_id: str, expected: int
+) -> None:
+    client = client_for("factory")
+    client.headers.update(HEADERS)
+    app = client._transport.app
+    observed: list[tuple[str | None, str]] = []
+
+    async def check(_request: Request, user_id: str | None, selected: str) -> None:
+        observed.append((user_id, selected))
+        await _refuse(_request, user_id, selected)
+
+    app.state.request_host_check = check
+    async with _host_peers(app) as host_frames, _runner_peer(app, "bundle-peer") as runner_frames:
+        before = _snapshot(db_uri)
+        artifacts = _artifacts(tmp_path / "artifacts")
+        with recorded_statements(db_uri) as statements:
+            response = await post_session_bundle(
+                client.post,
+                "/v1/sessions",
+                bundle_files({"config.yaml": identities._spec("upload", "harness: claude-sdk")}),
+                metadata={"host_id": host_id, "workspace": "/work"},
+            )
+        assert response.status_code == expected, response.text
+        assert observed == []
+        assert _snapshot(db_uri) == before
+        assert _artifacts(tmp_path / "artifacts") == artifacts
+        assert not [sql for sql in statements if is_write_statement(sql)]
+        assert not host_frames
+        assert not runner_frames
+
+
+@pytest.mark.parametrize("operation", ["create", "create-no-workspace", "clone", "update"])
+@pytest.mark.parametrize("host_id, expected", [(FUTURE_HOST, 404), (OTHER_HOST, 403)])
+async def test_task_authorization_precedes_hook(
+    client_for: Any, db_uri: str, tmp_path: Path, operation: str, host_id: str, expected: int
+) -> None:
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    client = client_for("automations,automations_v2", scheduled_tasks=tasks)
+    client.headers.update(HEADERS)
+    app = client._transport.app
+    payload: dict[str, Any] = {
+        "name": "Review",
+        "prompt": "Review the files",
+        "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+        "timezone": "UTC",
+        "agent_id": identities.PROJECT_AGENT_ID,
+        "host_id": HOST,
+        "workspace": "/work",
+    }
+    method, url = "POST", "/v1/scheduled-tasks"
+    observed: list[tuple[str | None, str]] = []
+
+    async def check(_request: Request, user_id: str | None, selected: str) -> None:
+        observed.append((user_id, selected))
+        await _refuse(_request, user_id, selected)
+
+    async with _host_peers(app) as host_frames, _runner_peer(app, "task-peer") as runner_frames:
+        if operation in {"clone", "update"}:
+            created = await client.post(url, json=payload)
+            assert created.status_code == 200, created.text
+            url += f"/{created.json()['id']}"
+            if operation == "clone":
+                assert tasks.update(created.json()["id"], host_id=host_id) is not None
+                url += "/clone"
+                payload = {"host_id": host_id}
+            else:
+                method = "PATCH"
+                payload = {"host_id": host_id, "workspace": "/work"}
+        else:
+            payload["host_id"] = host_id
+            if operation == "create-no-workspace":
+                payload.pop("workspace")
+        app.state.request_host_check = check
+        host_frames.clear()
+        runner_frames.clear()
+        before = _snapshot(db_uri)
+        artifacts = _artifacts(tmp_path / "artifacts")
+        with recorded_statements(db_uri) as statements:
+            response = await client.request(method, url, json=payload)
+        assert response.status_code == expected, response.text
+        assert observed == []
+        assert _snapshot(db_uri) == before
+        assert _artifacts(tmp_path / "artifacts") == artifacts
+        assert not [sql for sql in statements if is_write_statement(sql)]
+        assert not host_frames
+        assert not runner_frames

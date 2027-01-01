@@ -5,10 +5,12 @@ from fastapi import Request
 from omnigent.util.uuid import normalize_uuid
 
 
-async def check_request_host(request: Request, host_id: str) -> None:
+async def check_request_host(request: Request, user_id: str | None, host_id: str) -> None:
     """An extension point for deployments that restrict which hosts a caller may use.
 
-    Set ``app.state.request_host_check`` to an async callable taking ``(request, host_id)``.
+    Set ``app.state.request_host_check`` to an async callable taking
+    ``(request, user_id, host_id)``. Pass the route's resolved caller as ``user_id``,
+    or ``None`` with auth off. Factory routes pass the credential principal.
     The hook's return value is ignored; raise to refuse.
     It may raise ``HTTPException``; status, detail and headers propagate. The hook
     receives UUIDs as bare lowercase hex; the route retains the original value.
@@ -18,4 +20,4 @@ async def check_request_host(request: Request, host_id: str) -> None:
     check = getattr(request.app.state, "request_host_check", None)
     if check is None:
         return
-    await check(request, normalize_uuid(host_id))
+    await check(request, user_id, normalize_uuid(host_id))

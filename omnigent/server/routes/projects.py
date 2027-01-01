@@ -287,7 +287,7 @@ def create_projects_router(
             )
         host_id = (body.config or {}).get("host_id")
         if isinstance(host_id, str) and host_id.strip() and host_id != SANDBOX_HOST_CHOICE:
-            await check_request_host(request, host_id)
+            await check_request_host(request, user_id, host_id)
         _check_auto_compact_window(body.config)
         _check_system_prompt(body.config)
         if request_from_agent(request) and body.config.get(PROJECT_SYSTEM_PROMPT_KEY) is not None:
@@ -442,7 +442,7 @@ def create_projects_router(
         expected_runtime_config: dict[str, Any] | None = None
         host_id = (body.config or {}).get("host_id")
         if isinstance(host_id, str) and host_id.strip() and host_id != SANDBOX_HOST_CHOICE:
-            await check_request_host(request, host_id)
+            await check_request_host(request, user_id, host_id)
         _check_auto_compact_window(body.config)
         _check_system_prompt(body.config)
         factory_on = _opens_settings(request, user_id)

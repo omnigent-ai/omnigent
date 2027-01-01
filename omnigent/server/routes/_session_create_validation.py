@@ -763,6 +763,7 @@ async def validate_existing_host_workspace(
 
 async def validate_uploaded_bundle_host_workspace(
     *,
+    request: Any,
     user_id: str | None,
     host_id: str,
     workspace: str | None,
@@ -782,6 +783,7 @@ async def validate_uploaded_bundle_host_workspace(
     wrong-replica classification, the seven-step host validation) so
     the two create forms cannot drift.
 
+    :param request: Originating request for the optional host check.
     :param user_id: Authenticated caller, or ``None`` when auth is off.
     :param host_id: Caller-supplied external host id.
     :param workspace: Caller-supplied absolute path on the host.
@@ -806,6 +808,9 @@ async def validate_uploaded_bundle_host_workspace(
         host_store=host_store,
         host_registry=host_registry,
     )
+    from omnigent.server.routes._request_host_check import check_request_host
+
+    await check_request_host(request, user_id, host_id)
     return await _canonical_workspace_or_invalid_input(
         host_registry=host_registry,
         host_id=host_id,

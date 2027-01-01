@@ -2757,7 +2757,7 @@ def register_resources_routes(
         # Sub-agents inherit their parent's host; check the host the terminal runs on.
         source_host_id = await asyncio.to_thread(routing_host_id, conv, conversation_store)
         if source_host_id is not None:
-            await check_request_host(request, source_host_id)
+            await check_request_host(request, user_id, source_host_id)
         if source_host_id is not None and user_id is not None:
             host_store = getattr(request.app.state, "host_store", None)
             if host_store is None:

@@ -1329,6 +1329,7 @@ def create_scheduled_tasks_router(
         reasoning_effort: str | None,
         execution_target: str = "connected_host",
         project: Project | None,
+        body_host_id: str | None,
         joins_session_sandbox: bool = False,
     ) -> tuple[Agent, str | None, str | None, str | None]:
         """Validate inputs that scheduled tasks persist into future sessions.
@@ -1422,6 +1423,8 @@ def create_scheduled_tasks_router(
                         "select a new sandbox for each run",
                         code=ErrorCode.INVALID_INPUT,
                     )
+        if body_host_id is not None:
+            await check_request_host(request, user_id, body_host_id)
         if workspace is None:
             # The fire resolves an omitted workspace to the authorized host's HOME.
             return agent, None, validated_model, validated_effort
@@ -2399,8 +2402,10 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause."""
         owner = _owner(request)
-        if body.host_id is not None:
-            await check_request_host(request, body.host_id)
+        if body.host_id is not None and body.execution_target != "connected_host":
+            await check_request_host(
+                request, None if owner == RESERVED_USER_LOCAL else owner, body.host_id
+            )
         agent_source_id = await asyncio.to_thread(
             require_agent_origin,
             request,
@@ -2500,6 +2505,7 @@ def create_scheduled_tasks_router(
             reasoning_effort=body.reasoning_effort,
             execution_target=execution_target,
             project=project,
+            body_host_id=body.host_id if body.execution_target == "connected_host" else None,
             joins_session_sandbox=joined_sandbox is not None,
         )
         if body.source_session_id is None and body.session_id is None:
@@ -3465,8 +3471,6 @@ def create_scheduled_tasks_router(
         guarded: bool,
     ) -> dict[str, Any]:
         owner = _owner(request)
-        if body.host_id is not None:
-            await check_request_host(request, body.host_id)
         agent_source_id = await asyncio.to_thread(
             require_agent_origin,
             request,
@@ -3759,6 +3763,15 @@ def create_scheduled_tasks_router(
             or "permission_mode" in fields
             or (mode is not None and fixed_session_changed)
         )
+        check_in_launch_inputs = (
+            validate_harness
+            and validate_placement
+            and target_execution == "connected_host"
+            and not keeps_session_sandbox
+            and fields.get("host_id", existing.host_id) is not None
+        )
+        if body.host_id is not None and not check_in_launch_inputs:
+            await check_request_host(request, owner_id, body.host_id)
         project = None
         if "project_id" in fields or validate_placement:
             project = await _launch_project(
@@ -3786,6 +3799,7 @@ def create_scheduled_tasks_router(
                     reasoning_effort=fields.get("reasoning_effort", existing.reasoning_effort),
                     execution_target=target_execution,
                     project=project,
+                    body_host_id=body.host_id if check_in_launch_inputs else None,
                     joins_session_sandbox=keeps_session_sandbox,
                 )
                 if switching_to_managed and not keeps_session_sandbox:

@@ -373,7 +373,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         if body.enabled:
             host_id = caller.project.config.get("host_id")
             if isinstance(host_id, str) and host_id.strip() and host_id != SANDBOX_HOST_CHOICE:
-                await check_request_host(request, host_id)
+                await check_request_host(request, caller.principal_id, host_id)
         had_lead = body.enabled and await asyncio.to_thread(
             factory.settings.lead_exists, caller.project.id
         )
