@@ -102,7 +102,8 @@ export interface FactorySettings {
   beta_available?: boolean;
   /** Whether a new Slack connection is available for this project; older servers omit it. */
   slack_connection_available?: boolean;
-  /** Whether the caller has the project creator's controls (the owner, or a Manager on a team project); older servers omit it. */
+  /** Whether a non-owner caller has creator controls (a Manager on a team project).
+   * Can be false for the owner during a degraded read; older servers omit it. */
   creator_controls?: boolean;
   /** Explicit deployment opt-in after all ticket writers preserve independent owners. */
   ticket_owner_handoffs?: boolean;
@@ -625,7 +626,7 @@ export interface ReplySettings {
   allow_lead_reply: boolean;
   ask_ticket_link: boolean;
   /** Slack only. */
-  post_as_bot?: boolean;
+  post_as_bot: boolean;
 }
 
 /** Every Slack link and rule view carries its reply settings, for every reader. */
