@@ -1452,3 +1452,49 @@ it.each([false, true])(
     expect(screen.queryByText(reject ? "Link copied" : "Couldn't copy the link")).toBeNull();
   },
 );
+
+it.each([true, false])(
+  "uses creator controls for Manager board readers (%s)",
+  async (creator_controls) => {
+    const writes = serveSettings(false);
+    renderRules("rules_section=people", LEVEL_MANAGE, { creator_controls, board_readers: ["old"] });
+    await screen.findByRole("heading", { name: "Ownership & access" });
+    if (!creator_controls) {
+      expect(screen.queryByRole("button", { name: "Edit board readers" })).toBeNull();
+      return;
+    }
+    fireEvent.click(await screen.findByRole("button", { name: "Edit board readers" }));
+    fireEvent.click(screen.getByRole("button", { name: /Remove/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Save board readers" }));
+    await waitFor(() => expect(writes).toEqual([{ board_readers: [] }]));
+  },
+);
+
+it.each([true, false])(
+  "uses creator controls for Manager approval editing (%s)",
+  async (creator_controls) => {
+    const writes = serveSettings(false);
+    renderRules("rules_section=approvals", LEVEL_MANAGE, {
+      creator_controls,
+      approval_delegation: true,
+      approval_limits: { ordinary: 5, confirmation_id: "approved" },
+      work_rules_fingerprint: "revision",
+      work_rules: { format: 3, kinds: [], approvals: [] },
+    });
+    await screen.findByRole("heading", { name: "Approvals" });
+    expect(screen.queryByRole("button", { name: "Add approval" }) !== null).toBe(creator_controls);
+    if (creator_controls) {
+      fireEvent.click(screen.getByRole("button", { name: "Add approval" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Approval name" }), {
+        target: { value: "Change review" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(writes).toHaveLength(1));
+      expect(writes[0]).toMatchObject({
+        work_rules: {
+          approvals: [{ name: "Change review", approvers: { roles: ["owner"], members: [] } }],
+        },
+      });
+    }
+  },
+);

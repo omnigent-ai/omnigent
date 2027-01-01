@@ -816,12 +816,23 @@ class SqlAlchemyProjectStore(ProjectStore):
             raise ValueError(f"at most {MAX_LEVELS_BATCH} project ids per call")
         if not project_ids:
             return {}
-        stmt = select(SqlProject).where(
-            SqlProject.workspace_id == current_workspace_id(),
-            SqlProject.id.in_(list(dict.fromkeys(project_ids))),
-        )
+        unique_ids = list(dict.fromkeys(project_ids))
+        batch_size = len(unique_ids)
+        if self._engine.dialect.name == "cloudflare_d1":
+            from omnigent.stores.conversation_store.sqlalchemy_store import (
+                _D1_MAX_BOUND_PARAMETERS,
+            )
+
+            batch_size = _D1_MAX_BOUND_PARAMETERS - 1
+        projects: dict[str, Project] = {}
         with self._session("select_projects_for_access") as session:
-            return {row.id: project_entity(row) for row in session.scalars(stmt)}
+            for start in range(0, len(unique_ids), batch_size):
+                stmt = select(SqlProject).where(
+                    SqlProject.workspace_id == current_workspace_id(),
+                    SqlProject.id.in_(unique_ids[start : start + batch_size]),
+                )
+                projects.update((row.id, project_entity(row)) for row in session.scalars(stmt))
+        return projects
 
     def _select_page(
         self,

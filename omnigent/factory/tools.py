@@ -1036,8 +1036,9 @@ TOOLS: tuple[_Tool, ...] = (
         "ticket_update",
         "Edit, move, label and comment on a ticket at once, and list the pull requests its "
         "work opened as outputs (Editor). A sign-off needs its giver: product-ok, risk-ok "
-        "and push-ok a Manager in person, owner-ok the owner in person, and approved the "
-        "owner or a current project Reviewer using its own uncapped Manager authority. "
+        "and push-ok a Manager in person, owner-ok the owner in person or on a team project "
+        "a Manager in person, and approved a Manager in person or a current project Reviewer "
+        "using its own uncapped Manager authority. "
         "To ask a person, add needs-human with the exact question in comment and an "
         "@mention of who decides; a plain comment raises no ask. "
         "Pass one-line choices without @ in ask_options; keep them readable in the question too. "

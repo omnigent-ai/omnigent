@@ -100,7 +100,7 @@ from omnigent.factory.slack_manager_fire import (
     skip_disabled_manager_fire,
 )
 from omnigent.factory.slack_trigger import manager_marker_policy
-from omnigent.factory.team import is_team_host
+from omnigent.factory.team import TEAM_EXECUTION_UNAVAILABLE, is_team_host
 from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
@@ -1102,6 +1102,16 @@ async def _run_fire(
             recorder.release()
 
 
+async def _refused_team_task(task: ScheduledTask, recorder: _FireRecorder) -> bool:
+    """Refuse team runs before entering the owner's identity or using credentials."""
+    if not task.owner_team:
+        return False
+    await recorder.finish(
+        "failed", error=TEAM_EXECUTION_UNAVAILABLE, error_code="team_execution_unavailable"
+    )
+    return True
+
+
 async def _run_fire_for_task(
     deps: FireDeps,
     task: ScheduledTask,
@@ -1119,6 +1129,8 @@ async def _run_fire_for_task(
     for recovery.
     """
     if await skip_disabled_manager_fire(deps.app_state, task, recorder.finish):
+        return
+    if await _refused_team_task(task, recorder):
         return
     # A deleted / rotated owner registration fires nothing — managed or
     # connected — and disables the task.
@@ -2336,7 +2348,10 @@ def continued_session_placement_problem(
                 "the session runs in a sandbox the automation's owner does not own",
                 "host_not_owned",
             )
-        in_sandbox = host.sandbox_provider is not None
+        # A team task's pinned host that its owner doesn't own is its team's lasting host.
+        in_sandbox = host.sandbox_provider is not None and (
+            task.owner_team is None or _task_owns_host(task, host)
+        )
         if in_sandbox != (task.execution_target == "managed_sandbox"):
             where = "in a sandbox" if in_sandbox else "on a connected host"
             return (
@@ -2531,7 +2546,9 @@ async def _owner_is_deleted(deps: FireDeps, task: ScheduledTask) -> bool:
     return owner.account_generation != task.account_generation
 
 
-async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> ScheduledTask:
+async def _resolve_effective_task(
+    deps: FireDeps, task: ScheduledTask, pinned: _PinnedHost | None = None
+) -> ScheduledTask:
     """Resolve the host/workspace the fire actually launches against.
 
     A managed-sandbox task starts hostless, even if a legacy row has a stale
@@ -2550,6 +2567,7 @@ async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> Schedu
     A pinned ``host_id`` is left untouched — not re-resolved — and its liveness is
     enforced by the existing preflight, not here. The resolved values are never
     written back to the stored row; the next fire re-resolves the live host.
+    *pinned* is that host's authorization, if the caller already has it.
     """
     if task.execution_target == "managed_sandbox":
         if deps.sandbox_config is None or not deps.sandbox_config.managed_launch_supported:
@@ -2582,14 +2600,16 @@ async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> Schedu
         # a stat to a host it doesn't own before being rejected. A host resolved
         # above (``task.host_id`` was None) is by construction the owner's own, so
         # only the pinned case needs this pre-RPC check.
+        scope: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
         if task.host_id is not None:
-            await _authorize_pinned_host(deps, task.user_id, task.account_generation, host_id)
+            scope = (pinned or await _authorize_task_host(deps, task, host_id)).scope()
         # Canonicalize the host's home dir to an ABSOLUTE realpath rather than
         # persisting the literal ``~``. ``conv.workspace`` is contracted to be an
         # already-resolved absolute path (many consumers do plain ``Path`` math /
         # ``startswith('/')`` on it without expanding ``~``), so a stat round-trip
         # here mirrors how the normal session-create path stores canonical_path.
-        workspace = await _resolve_default_workspace(deps, host_id)
+        with scope:
+            workspace = await _resolve_default_workspace(deps, host_id)
     if host_id is task.host_id and workspace is task.workspace:
         return task
     return replace(task, host_id=host_id, workspace=workspace)
@@ -2643,7 +2663,13 @@ async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> str | No
     if host_id is not None:
         return host_id
     if task.host_id is not None:
-        await _authorize_pinned_host(deps, task.user_id, task.account_generation, task.host_id)
+        await _authorize_pinned_host(
+            deps,
+            task.user_id,
+            task.account_generation,
+            task.host_id,
+            team=await _task_team(deps, task),
+        )
     _logger.info("scheduled fire: task %s waiting up to %.0fs for its host", task.id, grace_s)
     before_wait = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
     deadline = time.monotonic() + grace_s
@@ -3575,8 +3601,13 @@ async def _validate_fire_session_inputs(
     task: ScheduledTask,
     *,
     validate_workspace: bool,
+    pinned: _PinnedHost | None = None,
 ) -> Agent | tuple[str, str]:
-    """Return the validated agent or a failure reason and code."""
+    """Return the validated agent or a failure reason and code. *pinned* is the task's host
+    authorization, if the caller already has it.
+
+    :raises _CannotLaunchScheduledFire: When a team task's host isn't its team's.
+    """
     try:
         owner = task.user_id
         agent = await validate_session_agent(
@@ -3602,17 +3633,28 @@ async def _validate_fire_session_inputs(
                     "scheduled tasks connected-host execution requires host_id and workspace",
                     "missing_execution_input",
                 )
-            await validate_existing_host_workspace(
-                user_id=owner,
-                host_id=task.host_id,
-                workspace=task.workspace,
-                agent=agent,
-                agent_cache=deps.agent_cache,
-                host_store=deps.host_store,
-                host_registry=deps.host_registry,
-            )
+            host_owner = owner
+            scope: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
+            if task.owner_team is not None:
+                # A team task's host is its team's, checked here, not its owner's.
+                pinned = pinned or await _authorize_task_host(deps, task, task.host_id)
+                scope = pinned.scope()
+                host_owner = None
+            with scope:
+                await validate_existing_host_workspace(
+                    user_id=host_owner,
+                    host_id=task.host_id,
+                    workspace=task.workspace,
+                    agent=agent,
+                    agent_cache=deps.agent_cache,
+                    host_store=deps.host_store,
+                    host_registry=deps.host_registry,
+                    host=pinned.host if pinned is not None else None,
+                )
     except OmnigentError as exc:
         return exc.message, exc.code
+    except _CannotLaunchScheduledFire:
+        raise
     except Exception:
         _logger.exception("scheduled fire: unexpected validation failure for task %s", task.id)
         return "scheduled task validation failed", ErrorCode.INTERNAL_ERROR
@@ -3679,6 +3721,55 @@ async def _authorize_pinned_host(
     )
 
 
+async def _task_team(deps: FireDeps, task: ScheduledTask) -> FactoryTeam | None:
+    """The verified team a team task runs for, read through its project, or None for a
+    personal task.
+
+    :raises _CannotLaunchScheduledFire: When the task's team isn't its project's team now.
+    """
+    if task.owner_team is None:
+        return None
+    from omnigent.factory.managed_tasks import watcher_target
+    from omnigent.factory.team import factory_team
+
+    target = watcher_target(task.prompt)
+    factory = getattr(deps.app_state, "factory", None)
+    team = None
+    if factory is not None and target is not None:
+        project = await asyncio.to_thread(factory.project, target.project_id, refresh_gate=False)
+        if project is not None:
+            team = await asyncio.to_thread(factory_team, factory, project)
+    if team is None or team.owner_team != task.owner_team:
+        raise _CannotLaunchScheduledFire(
+            "the automation's team is not its project's verified team",
+            error_code="host_not_owned",
+        )
+    return team
+
+
+@dataclass(frozen=True)
+class _PinnedHost:
+    """A task's authorized pinned host, and the verified team it runs for, if any."""
+
+    host: Host
+    team: FactoryTeam | None
+
+    def scope(self) -> contextlib.AbstractContextManager[None]:
+        """Scope team RPCs to the team's verified registration; preserve personal callers'."""
+        if self.team is None:
+            return contextlib.nullcontext()
+        return host_owner_scope(self.team.principal_id, self.host.account_generation)
+
+
+async def _authorize_task_host(deps: FireDeps, task: ScheduledTask, host_id: str) -> _PinnedHost:
+    """Authorize *task*'s pinned host, with the verified team it runs for, once a request."""
+    team = await _task_team(deps, task)
+    host = await _authorize_pinned_host(
+        deps, task.user_id, task.account_generation, host_id, team=team
+    )
+    return _PinnedHost(host, team)
+
+
 def _owner_may_use_host(host: Host, owner: str | None, team: FactoryTeam | None) -> bool:
     """Whether *owner*'s work may run on *host*: a project's verified *team* host for a team
     project, never the owner's own, and the owner's own host for any other."""
@@ -3718,7 +3809,8 @@ def _require_pinned_host(
             f"connected host {host_id!r} belongs to a different account registration",
             error_code="host_authority_revoked",
         )
-    if host.sandbox_provider is not None and not allow_sandbox:
+    # A team's verified host, checked above, is its project's lasting host, not a sandbox run.
+    if host.sandbox_provider is not None and not allow_sandbox and team is None:
         raise _CannotLaunchScheduledFire(
             "automations cannot use an existing sandbox; select a new sandbox for each run",
             error_code="existing_sandbox_not_allowed",
@@ -5423,6 +5515,9 @@ class ClaimedRunExecutor:
             progress_token = _PROMPT_SEND_PROGRESS.set(_PromptSendProgress(recorder.dispatching))
             stack.callback(_PROMPT_SEND_PROGRESS.reset, progress_token)
             stack.enter_context(scheduled_run_scope(run_log_context(task, lease.run)))
+            # Before acting as the owner or reading an event as them.
+            if await _refused_team_task(task, recorder):
+                return
             try:
                 with fire_stage("owner_identity"):
                     await self._enter_owner_identity(stack, task)
@@ -5562,6 +5657,9 @@ class ClaimedRunExecutor:
         propagates, so a later sweep checks the run again.
         """
         task = await asyncio.to_thread(self._deps.scheduled_task_store.get, run.scheduled_task_id)
+        if task is not None and task.owner_team:
+            # This server never runs a team task, so it has no startup of its own to inspect.
+            return "failed"
         if task is not None and task.kind == "timer":
             # A timer's wake is never resent; an interrupted firing is lost, and the
             # finished run removes a spent one-shot timer.
