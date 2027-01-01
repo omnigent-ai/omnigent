@@ -46,6 +46,7 @@ def _executor_for_agent() -> QwenExecutor:
     """
     spec = _load_agent()
     ex = QwenExecutor(model=spec.executor.model)
+    ex._active_model = ex._model  # The fake agent never answers a model switch.
     ex._initialized = True
     ex._session_id = _SESSION_ID
     ex._proc = MagicMock()

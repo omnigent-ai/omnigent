@@ -14,6 +14,7 @@ from omnigent.databricks_ai_gateway import (
     gateway_attribution_headers,
     gateway_request_tag_headers,
     is_databricks_ai_gateway_url,
+    is_databricks_anthropic_url,
     with_gateway_attribution,
     with_gateway_attribution_lines,
     with_gateway_attribution_pairs,
@@ -383,6 +384,25 @@ def test_ci_gateway_url_moves_workspace_routes_to_gateway(
 def test_ci_gateway_url_rejects_other_destinations(url: str) -> None:
     with pytest.raises(ValueError):
         ci_gateway_base_url(url, "anthropic")
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://wkspc.example.test/serving-endpoints/anthropic", True),
+        ("https://wkspc.example.test/serving-endpoints/anthropic/", True),
+        ("https://proxy.example/serving-endpoints/anthropic", False),
+        ("http://wkspc.example.test/serving-endpoints/anthropic", False),
+        ("https://wkspc.example.test/serving-endpoints/openai", False),
+    ],
+)
+def test_databricks_anthropic_url_needs_a_trusted_https_host(
+    monkeypatch: pytest.MonkeyPatch, url: str, expected: bool
+) -> None:
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    assert is_databricks_anthropic_url(url) is expected
 
 
 @pytest.mark.parametrize(("via_ug", "surfaces"), [(False, "omnigent"), (True, "omnigent, ug")])

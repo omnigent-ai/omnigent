@@ -40,6 +40,7 @@ from omnigent.server.schemas import ElicitationResult
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.tools._elicitation_schema import (
+    has_codex_approval_metadata,
     schema_requires_fields,
     validate_content_against_schema,
 )
@@ -120,34 +121,35 @@ def _route(
     return None
 
 
-def prompt_answer_kind(params: dict[str, Any]) -> Literal["question", "permission", "unsupported"]:
-    """Keep the affirmative-form policy in one place; denials do not depend on this kind."""
+def prompt_answer_kind(params: dict[str, Any]) -> Literal["question", "unsupported"]:
+    """Allow only known plain questions; denials do not depend on this kind."""
     pi = params.get("pi_extension_ui")
     if (
-        (isinstance(pi, dict) and pi.get("method") == "confirm")
-        or params.get("tool_name") == "ExitPlanMode"
-        or params.get("phase") == "codex_permissions_approval"
+        params.get("mode") != "form"
+        or not isinstance(params.get("ask_user_question"), dict)
         or params.get("exit_plan_mode") is not None
+        or params.get("tool_name") == "ExitPlanMode"
+        or has_codex_approval_metadata(params)
+        # Older extensions send trust selections without provenance.
+        or (isinstance(pi, dict) and pi.get("method") in {"confirm", "select"})
     ):
         return "unsupported"
-    if isinstance(params.get("ask_user_question"), dict):
-        return "question"
-    if params.get("phase") in {
-        "pre_tool_use",
-        "tool_call",
-        "tool_result",
-        "request",
-        "llm_request",
-        "llm_response",
-        "codex_command_approval",
-        "codex_file_change_approval",
-        "codex_apply_patch_approval",
-    }:
-        return "permission"
-    if (
-        params.get("mode") == "form"
-        and params.get("phase") in (None, "mcp_elicitation", "codex_mcp_elicitation")
-        and isinstance(params.get("requestedSchema"), dict)
+    phase = params.get("phase")
+    if phase == "pre_tool_use":
+        if params.get("tool_name") == "AskUserQuestion" or (
+            params.get("tool_name") is None
+            and params.get("policy_name")
+            in {
+                "cursor_native_permission",
+                "opencode_native_question",
+                "devin_native_ask_question",
+            }
+        ):
+            return "question"
+    elif phase in {"codex_request_user_input", "agy_ask_question"} or (
+        phase == "pi_extension_ui"
+        and isinstance(pi, dict)
+        and pi.get("method") in {"input", "editor"}
     ):
         return "question"
     return "unsupported"
@@ -200,8 +202,6 @@ def _verdict(answer: SessionPromptAnswer, params: dict[str, Any]) -> Elicitation
     kind = prompt_answer_kind(params)
     if kind == "unsupported":
         raise _refusal("This prompt cannot be accepted by the router; answer it in person")
-    if kind == "permission":
-        return ElicitationResult(action="accept")
     content = {k: v for k, v in (answer.content or {}).items() if k not in _PERSISTENCE_FIELDS}
     schema = params.get("requestedSchema")
     if isinstance(schema, dict):

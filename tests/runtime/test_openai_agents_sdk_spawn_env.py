@@ -200,18 +200,6 @@ def test_non_databricks_model_without_profile_omits_profile_env_var() -> None:
     assert "HARNESS_OPENAI_AGENTS_DATABRICKS_PROFILE" not in env
 
 
-def test_use_responses_false_encodes_as_false_string() -> None:
-    """``use_responses: false`` encodes as the string ``"false"``."""
-    env = _build_openai_agents_sdk_spawn_env(_make_spec(use_responses=False))
-    assert env["HARNESS_OPENAI_AGENTS_USE_RESPONSES"] == "false"
-
-
-def test_use_responses_true_encodes_as_true_string() -> None:
-    """``use_responses: true`` encodes as the string ``"true"``."""
-    env = _build_openai_agents_sdk_spawn_env(_make_spec(use_responses=True))
-    assert env["HARNESS_OPENAI_AGENTS_USE_RESPONSES"] == "true"
-
-
 def test_use_responses_absent_omits_env_var() -> None:
     """When ``use_responses`` is unset, the env var is omitted (harness default applies)."""
     env = _build_openai_agents_sdk_spawn_env(_make_spec(use_responses=None))

@@ -140,6 +140,30 @@ function createReactChunkCheck(paths: ReactPaths): Plugin {
   };
 }
 
+// What the React 19 entry imports statically, filled once the build has loaded every module.
+const react19EntryModules = new Set<string>();
+
+/** Whether the React 19 entry imports `id` statically. Such a module must stay out of the app's chunks. */
+export const isReact19EntryModule = (id: string) => react19EntryModules.has(id);
+
+function collectReact19EntryModules(): Plugin {
+  return {
+    name: "collect-react19-entry-modules",
+    buildEnd() {
+      react19EntryModules.clear();
+      const queue = [...this.getModuleIds()].filter((id) =>
+        normalizeModuleId(id).endsWith("/src/reactOverride/react19Entry.ts"),
+      );
+      while (queue.length) {
+        const id = queue.pop()!;
+        if (react19EntryModules.has(id)) continue;
+        react19EntryModules.add(id);
+        queue.push(...(this.getModuleInfo(id)?.importedIds ?? []));
+      }
+    },
+  };
+}
+
 export function checkReactChunks(webDir: string): Plugin {
   return createReactChunkCheck(resolveReactPaths(webDir));
 }
@@ -164,15 +188,19 @@ export function replaceAppEntryScript(
   html: string,
   appUrl: string,
   command: "build" | "serve",
-  replacement: string,
+  replacement: (entryUrl: string) => string,
 ): string {
-  const count = html.split(appUrl).length - 1;
+  const occurrences = html.split(appUrl);
+  const count = occurrences.length - 1;
   if (count !== 1) throw new Error(`Expected one app entry URL, found ${count}`);
+  // Vite appends an HMR timestamp to the entry URL after a source edit.
+  const timestamp = command === "serve" ? occurrences[1].match(/^\?t=\d+/)?.[0] : "";
+  const entryUrl = appUrl + (timestamp ?? "");
   const crossorigin = command === "build" ? " crossorigin" : "";
-  const entry = `<script type="module"${crossorigin} src="${appUrl}"></script>`;
+  const entry = `<script type="module"${crossorigin} src="${entryUrl}"></script>`;
   const parts = html.split(entry);
   if (parts.length !== 2) throw new Error("Expected a canonical app entry script");
-  return parts[0] + replacement + parts[1];
+  return parts[0] + replacement(entryUrl) + parts[1];
 }
 
 function holdAppInHtml(command: "build" | "serve"): Plugin {
@@ -201,10 +229,16 @@ function holdAppInHtml(command: "build" | "serve"): Plugin {
           react19Url = `./${react19.fileName}`;
           loader = `<script type="module" crossorigin src="./${loaderFileName}"></script>`;
         }
-        const replacement = `<link id="omnigent-app-entry" rel="modulepreload" crossorigin href="${appUrl}">
+        return replaceAppEntryScript(
+          html,
+          appUrl,
+          command,
+          (
+            entryUrl,
+          ) => `<link id="omnigent-app-entry" rel="modulepreload" crossorigin href="${entryUrl}">
 <meta name="omnigent-react19-entry" content="${react19Url}">
-${loader}`;
-        return replaceAppEntryScript(html, appUrl, command, replacement);
+${loader}`,
+        );
       },
     },
   };
@@ -236,7 +270,7 @@ function reactOverrideConfig(webDir: string, command: "build" | "serve") {
     aliases,
     plugins: [
       react19InternalAliases(paths),
-      ...(command === "build" ? [createReactChunkCheck(paths)] : []),
+      ...(command === "build" ? [collectReact19EntryModules(), createReactChunkCheck(paths)] : []),
       holdAppInHtml(command),
     ],
     optimizeDeps: {

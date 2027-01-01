@@ -61,6 +61,13 @@ def watcher_owned(
     return owns_scheduled_task(task, scheduled_task_owner_id(provider.owner(payload)))
 
 
+def is_current_watcher(
+    provider: ConnectionProvider, payload: Mapping[str, Any], task: ScheduledTask
+) -> bool:
+    """Whether *task* is the watcher its connection both created and still names."""
+    return payload.get("manager_task_id") == task.id == payload.get(provider.created_task_field)
+
+
 def management_documents(
     session: Session, tasks: Iterable[ScheduledTask]
 ) -> dict[WatcherTarget, dict[str, Any] | None]:
@@ -188,7 +195,10 @@ def watcher_lock(
         raise OmnigentError(unread_message, code=ErrorCode.CONFLICT) from error
 
     def guard(current: ScheduledTask) -> None:
-        if watcher_target(current.prompt) != target or current.user_id != task.user_id:
+        if watcher_target(current.prompt) != target or (current.user_id, current.owner_team) != (
+            task.user_id,
+            task.owner_team,
+        ):
             raise OmnigentError("The automation changed; retry", code=ErrorCode.CONFLICT)
         if not factory.may_be_enabled() or not factory.enabled_for(current.user_id):
             return
