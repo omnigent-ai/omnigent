@@ -142,6 +142,7 @@ from omnigent.stores.scheduled_task_store.dispatch import (
     DispatchCursor,
     TaskCursor,
 )
+from omnigent.util.uuid import uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
@@ -1597,7 +1598,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             allowed_kinds = (
                 {encode_scheduled_task_kind(kind) for kind in kinds} if kinds is not None else None
             )
-            excluded = set(exclude_agent_ids)
+            # Canonicalize exclusions with Uuid16 semantics (preserving invalid-UUID errors).
+            excluded = {uuid_to_bytes(aid).hex() for aid in exclude_agent_ids}
             page_size = 500
             release_shared_read_session(self._engine)
             matched: builtins.list[ScheduledTask] = []
