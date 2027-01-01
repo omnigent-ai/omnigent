@@ -1249,7 +1249,7 @@ function IdentityPane({
           <p className="text-sm text-muted-foreground">
             {creatorControls
               ? "Choose a supported permission mode under Agent & model to save these settings."
-              : "Ask the project owner or a team project Manager to choose a supported permission mode before saving these settings."}
+              : "Ask the project owner to choose a supported permission mode before saving these settings."}
           </p>
         )}
         {canEdit ? (

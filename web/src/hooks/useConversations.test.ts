@@ -4124,11 +4124,15 @@ describe("project config readers", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     await waitFor(() => expect(result.current.record.data).toEqual(project));
     client.setQueryData(["projects"], []);
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({ id: project.id, name: project.name, config: {} }),
-    );
+    // Hold the post-save refetch so the cache shows only the save's merge.
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ id: project.id, name: project.name, config: {} }))
+      .mockReturnValueOnce(new Promise(() => {}));
     act(() => result.current.save.mutate({ id: project.id, name: project.name, config: {} }));
     await waitFor(() => expect(result.current.save.isSuccess).toBe(true));
+    expect(client.getQueryData<{ shared?: boolean }>(["project-config", "p_shared"])?.shared).toBe(
+      true,
+    );
     expect(client.getQueryData(["projects"])).toEqual([]);
   });
 });
@@ -4140,7 +4144,7 @@ describe("useUpdateProjectConfig cache seeding", () => {
     // staleTime window reads the old config and drops the just-saved defaults.
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     queryClient.setQueryData(["projects"], [{ id: "p_new", name: "Work" }]);
-    queryClient.setQueryData(["project-config", "p_new"], {});
+    queryClient.setQueryData(["project-config", "p_new"], { shared: false });
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client: queryClient }, children);
     fetchMock.mockResolvedValueOnce(
@@ -4151,8 +4155,11 @@ describe("useUpdateProjectConfig cache seeding", () => {
     result.current.mutate({ id: "p_new", name: "Work", config: { agent_id: "ag_x", muted: true } });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
 
+    expect(
+      queryClient.getQueryData<{ shared?: boolean }>(["project-config", "p_new"])?.shared,
+    ).toBe(false);
     // The config cache holds the fresh value keyed by the NEW id.
-    expect(queryClient.getQueryData(["project-config", "p_new"])).toEqual({
+    expect(queryClient.getQueryData(["project-config", "p_new"])).toMatchObject({
       id: "p_new",
       name: "Work",
       config: { agent_id: "ag_x", muted: true },

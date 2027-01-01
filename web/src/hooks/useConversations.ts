@@ -3635,10 +3635,12 @@ function projectConfigQuery(id: string | null) {
   };
 }
 
+const selectProjectConfig = (project: Project): ProjectConfig => project.config ?? {};
+
 export function useProjectConfig(id: string | null) {
   return useQuery({
     ...projectConfigQuery(id),
-    select: (project): ProjectConfig => project.config ?? {},
+    select: selectProjectConfig,
   });
 }
 

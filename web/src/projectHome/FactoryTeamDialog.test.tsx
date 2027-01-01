@@ -707,9 +707,7 @@ describe("a role's session settings", () => {
       } else {
         expect(dialog).toHaveTextContent("Set by owner: Agent, Workspace.");
         expect(dialog).toHaveTextContent("Saved: approve-for-me");
-        expect(dialog).toHaveTextContent(
-          "The project owner or a team project Manager can change this.",
-        );
+        expect(dialog).toHaveTextContent("The project owner can change this.");
       }
       if (redacted) {
         expect(dialog).not.toHaveTextContent("Harness:");
@@ -1263,7 +1261,7 @@ describe("a role's session settings", () => {
       within(dialog).getByText(
         creatorControls
           ? /^Choose a supported permission mode before saving session settings/
-          : /Ask the project owner or a team project Manager to choose a supported permission mode/,
+          : /Ask the project owner to choose a supported permission mode/,
       ),
     ).toBeInTheDocument();
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
@@ -1284,7 +1282,7 @@ describe("a role's session settings", () => {
     expect(dialog).toHaveTextContent(
       creatorControls
         ? "Choose a supported permission mode under Agent & model to save these settings."
-        : "Ask the project owner or a team project Manager to choose a supported permission mode before saving these settings.",
+        : "Ask the project owner to choose a supported permission mode before saving these settings.",
     );
   };
   it.each([false, true])(

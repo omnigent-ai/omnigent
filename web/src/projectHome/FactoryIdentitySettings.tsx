@@ -328,7 +328,7 @@ export function IdentitySessionSettings({
           <p role="alert" className="text-destructive">
             {creatorControls
               ? "Choose a supported permission mode before saving session settings."
-              : "Ask the project owner or a team project Manager to choose a supported permission mode before saving session settings."}{" "}
+              : "Ask the project owner to choose a supported permission mode before saving session settings."}{" "}
             Instructions can still be saved separately.
           </p>
         )}
@@ -475,7 +475,7 @@ function PermissionReadOnly({
       <p>{hint}</p>
       <p>Saved: {saved ?? "inherited"}</p>
       <p>Available modes: {modes?.join(", ") || emptyModes}</p>
-      <p>The project owner or a team project Manager can change this.</p>
+      <p>The project owner can change this.</p>
     </div>
   );
 }

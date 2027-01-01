@@ -2802,20 +2802,38 @@ it("keeps a non-owner creator's off switch disabled while settings are rechecked
   }
 });
 
-it.each([{}, { host_id: "h1", workspace: "/work/example" }])(
-  "protects an unreadable team's filtered config and saves readable shared settings (%j)",
-  async (config) => {
-    projectGet.mockResolvedValue({ id: "p_1", name: "Work", shared: true, config });
-    projectPatch.mockResolvedValue({ id: "p_1", name: "Work", shared: true, config });
+it.each([
+  {
+    config: {},
+    level: 3,
+    message:
+      "These settings can't be changed right now. On a team project, try again in a moment; otherwise only the project owner can change them.",
+  },
+  { config: {}, level: 2, message: "Only the project owner can change these settings." },
+  { config: {}, level: 1, message: "Only the project owner can change these settings." },
+  { config: { host_id: "h1", workspace: "/work/example" }, level: 3, message: null },
+])(
+  "protects an unreadable team's filtered config and saves readable shared settings ($level, $config)",
+  async ({ config, level, message }) => {
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      shared: true,
+      permission_level: level,
+      config,
+    });
+    projectPatch.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      shared: true,
+      permission_level: level,
+      config,
+    });
     renderDialog();
     const save = await screen.findByTestId("project-settings-save");
     await waitFor(() => expect(projectGet).toHaveBeenCalled());
-    if (Object.keys(config).length === 0) {
-      expect(
-        await screen.findByText(
-          "Only the project owner or a team project Manager can change these settings.",
-        ),
-      ).toBeInTheDocument();
+    if (message !== null) {
+      expect(await screen.findByText(message)).toBeInTheDocument();
       expect(save).toBeDisabled();
       fireEvent.submit(save.closest("form")!);
       expect(projectPatch).not.toHaveBeenCalled();

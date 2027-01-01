@@ -47,6 +47,7 @@ import {
   type FactoryRuntimeConfigIssue,
 } from "@/lib/factoryRuntimeConfig";
 import { factoryKeys } from "@/lib/factoryApi";
+import { grantCovers, LEVEL_MANAGE } from "@/lib/permissionsApi";
 import type { ProjectConfig } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import {
@@ -936,7 +937,9 @@ export function ProjectSettingsDialog({
 
           {readOnly && (
             <p className="text-muted-foreground text-ui">
-              Only the project owner or a team project Manager can change these settings.
+              {grantCovers(projectRecord?.permission_level ?? 0, LEVEL_MANAGE)
+                ? "These settings can't be changed right now. On a team project, try again in a moment; otherwise only the project owner can change them."
+                : "Only the project owner can change these settings."}
             </p>
           )}
           {loadFailed && (
