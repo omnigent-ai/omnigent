@@ -62,6 +62,7 @@ import {
 } from "@/lib/projectLaunchPreferences";
 import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
 import { ConnectHostDialog } from "./NewChatDialog";
+import { ProjectMcpDisabledField } from "./ProjectMcpDisabledField";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
@@ -920,6 +921,14 @@ export function ProjectSettingsDialog({
                 (!factoryEnabled &&
                   (isLoading || loadFailed || modelBlocked || choices.unsupported))
               }
+            />
+          )}
+
+          {projectId !== null && (
+            <ProjectMcpDisabledField
+              projectId={projectId}
+              hostId={browsableHostId}
+              onDropdownOpenChange={onDropdownOpenChange}
             />
           )}
 

@@ -19,6 +19,7 @@ from omnigent.harnesses.claude_native import settings_validation as validation
 from omnigent.host.harness_startup import env_wrapper_launch
 from omnigent.inner.sandbox import SandboxPolicy
 from omnigent.inner.terminal import TerminalInstance
+from omnigent.mcp_disabled_servers import ServerKey
 from omnigent.terminals import program_status
 from tests._helpers.live_server import terminate_process
 from tests._helpers.polling import poll_until_async
@@ -329,6 +330,38 @@ async def test_settings_read_uses_terminal_view_and_wrapper_directory(
     assert json.loads(output.read_text())["env"]["FROM"] == "terminal"
     assert instance.args[: len(prefix)] == prefix
     assert validator.await_args.kwargs["wrapper_prefix"] == prefix
+
+
+@pytest.mark.asyncio
+async def test_caller_settings_keep_project_mcp_denials(
+    tmp_path: Path,
+    validator: AsyncMock,
+) -> None:
+    bridge = tmp_path / "bridge"
+    bridge.mkdir(mode=0o700)
+    baseline = bridge / "claude-settings.json"
+    baseline.write_text('{"deniedMcpServers": [{"serverName": "browser"}]}')
+    (tmp_path / "caller.json").write_text(
+        '{"deniedMcpServers": [{"serverName": "caller"}], "env": {"FROM": "caller"}}'
+    )
+    instance = _instance(tmp_path, ["--settings", "caller.json", "--settings", str(baseline)])
+    instance.os_env.read = AsyncMock(
+        return_value={"content": (tmp_path / "caller.json").read_text(), "encoding": "utf-8"}
+    )
+    # The runner booted with the gate off; the project's denials still apply.
+    await settings.prepare_claude_caller_settings(
+        instance,
+        bridge_dir=bridge,
+        args_start=0,
+        active_harnesses=None,
+        extra_mcp_entries=(ServerKey("claude", "browser"), ServerKey("claude", "files", "figma")),
+    )
+    output = json.loads((instance.private_dir / "claude-caller-settings.json").read_text())
+    assert output["deniedMcpServers"] == [
+        {"serverName": "caller"},
+        {"serverName": "browser"},
+        {"serverName": "plugin:figma:files"},
+    ]
 
 
 @pytest.mark.asyncio
