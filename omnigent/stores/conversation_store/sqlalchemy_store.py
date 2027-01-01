@@ -2582,9 +2582,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                             workspace_id = current_workspace_id()
                             conv_dialect = self._conv_engine.dialect.name
                             expected_title = title or ""
+                            max_scan_rows = 10_000
+                            examined = 0
                             after_child: tuple[int, str] | None = None
                             duplicate: Any = None
                             while True:
+                                page_limit = min(500, max_scan_rows - examined + 1)
                                 page_stmt = (
                                     select(
                                         SqlConversation.created_at,
@@ -2615,13 +2618,19 @@ class SqlAlchemyConversationStore(ConversationStore):
                                 page_stmt = page_stmt.order_by(
                                     SqlConversation.created_at.asc(),
                                     SqlConversation.id.asc(),
-                                ).limit(500)
+                                ).limit(page_limit)
                                 page_rows = list(ap_sess.execute(page_stmt).all())
                                 if any(same_title for _, _, same_title in page_rows):
                                     duplicate = True
                                     break
-                                if len(page_rows) < 500:
+                                examined += len(page_rows)
+                                if len(page_rows) < page_limit:
                                     break
+                                if examined > max_scan_rows:
+                                    raise OmnigentError(
+                                        "Too many sibling sessions to verify unique title",
+                                        code=ErrorCode.CONFLICT,
+                                    )
                                 last_created_at, last_id, _ = page_rows[-1]
                                 after_child = (last_created_at, last_id)
                         else:
