@@ -7,6 +7,7 @@ atomically. Host delivery is a separate, explicitly invoked service contract.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -215,6 +216,19 @@ class TrustedRevokeEvidence:
     pending_operation: str
     approval: TrustedHostBinding
     observation: NetworkGrantObservation
+
+
+@dataclass(frozen=True)
+class _VerifiedRevokeEvidence:
+    """Fresh portable removal proof from the authenticated verifier."""
+
+    revision: int
+    pending_operation: str
+    approval: NetworkIntent
+    provider_version: int
+    expected_record: GrantRecord
+    project_clock_bound_us: int
+    attempt_is_current: Callable[[], bool]
 
 
 @dataclass(frozen=True)
@@ -445,6 +459,45 @@ def _binding_matches(binding: TrustedHostBinding, intent: NetworkIntent) -> bool
     )
 
 
+def _recovery_intent(proof: TrustedRevokeEvidence | _VerifiedRevokeEvidence) -> NetworkIntent:
+    return proof.approval.intent if isinstance(proof, TrustedRevokeEvidence) else proof.approval
+
+
+def _select_recovery_approval(
+    record: GrantRecord,
+    *,
+    original: NetworkIntent | None = None,
+    provider_version: int | None = None,
+) -> NetworkIntent:
+    """Select only the retained or pending approval identified by exact proof.
+
+    The authorized conditional version can select the single inspection target;
+    the resulting evidence must still prove that complete original command.
+    """
+    _require(original is not None or type(provider_version) is int, "unverified_provider_version")
+    candidates: list[NetworkIntent] = []
+    for intent in (record.last_acknowledged_intent, record.approval_intent):
+        if intent is None:
+            continue
+        if original is not None and intent != original:
+            continue
+        if provider_version is not None and intent.expected_version + 1 != provider_version:
+            continue
+        if intent not in candidates:
+            candidates.append(intent)
+    _require(len(candidates) == 1, "unrelated_recovery")
+    selected = candidates[0]
+    approval = (
+        record.last_acknowledged_approval
+        if selected == record.last_acknowledged_intent
+        else record.latest
+    )
+    _require(approval is not None, "unverified_recovery")
+    assert approval is not None
+    _require(selected.request_id == approval.request.request_id, "unrelated_recovery")
+    return selected
+
+
 def _local_window(
     binding: TrustedHostBinding,
     project_clock_bound_us: int | None,
@@ -521,7 +574,7 @@ class GrantOperations:
         actor: AuthenticatedGrantActor,
         command: GrantCommand,
         *,
-        recovery: TrustedRevokeEvidence | None = None,
+        recovery: TrustedRevokeEvidence | _VerifiedRevokeEvidence | None = None,
     ) -> GrantReceipt:
         """Request, approve, deny or revoke; acknowledgements require host evidence."""
         _require(
@@ -583,7 +636,7 @@ class GrantOperations:
         self,
         found: GrantLookup,
         command: GrantCommand,
-        recovery: TrustedRevokeEvidence | None = None,
+        recovery: TrustedRevokeEvidence | _VerifiedRevokeEvidence | None = None,
     ) -> GrantRecord:
         current, prior = _policy_context(found), found.record
         _require(command.expected_revision == (prior.revision if prior else 0), "stale_revision")
@@ -698,7 +751,7 @@ class GrantOperations:
         if status in ("approved", "revoking"):
             assert found.destination is not None
             withdrawal = (
-                recovery.approval.intent
+                _recovery_intent(recovery)
                 if command.action == "recover_revoke" and recovery
                 else prior.last_acknowledged_intent or prior.approval_intent
             )
@@ -732,7 +785,9 @@ class GrantOperations:
 
     @staticmethod
     def _require_recovery(
-        found: GrantLookup, command: GrantCommand, proof: TrustedRevokeEvidence | None
+        found: GrantLookup,
+        command: GrantCommand,
+        proof: TrustedRevokeEvidence | _VerifiedRevokeEvidence | None,
     ) -> None:
         record = found.record
         _require(
@@ -745,6 +800,13 @@ class GrantOperations:
         assert record is not None and record.intent is not None
         _require(proof is not None, "unverified_recovery")
         assert proof is not None
+        if isinstance(proof, _VerifiedRevokeEvidence):
+            _require(proof.expected_record == record, "stale_recovery")
+            _require(proof.attempt_is_current(), "stale_attempt")
+            _require(
+                proof.project_clock_bound_us == found.project_clock_bound_us,
+                "project_clock_bound_unavailable",
+            )
         _require(
             proof.revision == record.revision
             and proof.pending_operation
@@ -753,25 +815,26 @@ class GrantOperations:
             == record.intent.operation_id,
             "stale_recovery",
         )
-        approval, approval_intent = record.latest, record.approval_intent
-        if proof.approval.intent == record.last_acknowledged_intent:
-            approval = record.last_acknowledged_approval
-            approval_intent = record.last_acknowledged_intent
-        _require(approval is not None and approval_intent is not None, "unverified_recovery")
-        assert approval is not None and approval_intent is not None
+        original = _recovery_intent(proof)
+        approval_intent = _select_recovery_approval(record, original=original)
         _require(
             approval_intent.key == command.key
-            and approval_intent.destination == found.destination
-            and approval_intent.request_id == approval.request.request_id
-            and _binding_matches(proof.approval, approval_intent),
+            and approval_intent.destination == found.destination,
             "unrelated_recovery",
         )
+        if isinstance(proof, TrustedRevokeEvidence):
+            _require(_binding_matches(proof.approval, approval_intent), "unrelated_recovery")
+            confirmed = change_confirmed(proof.approval.change, proof.observation)
+            version = proof.observation.grant.version
+        else:
+            confirmed, version = True, proof.provider_version
         # Withdrawal needs a fresh conditional state proof, not a UTC clock mapping.
         _require(
-            command.expected_provider_version == proof.observation.grant.version
-            and record.last_acknowledged_version <= proof.observation.grant.version
-            and record.intent.expected_version <= proof.observation.grant.version
-            and change_confirmed(proof.approval.change, proof.observation),
+            command.expected_provider_version == version
+            and version == approval_intent.expected_version + 1
+            and record.last_acknowledged_version <= version
+            and record.intent.expected_version <= version
+            and confirmed,
             "unverified_provider_version",
         )
 
@@ -844,11 +907,24 @@ class GrantOperations:
         operation_id: str,
         ack_operation_id: str,
         reply: TrustedGrantConfirmation,
+        *,
+        expected_record: GrantRecord | None = None,
+        attempt_is_current: Callable[[], bool] | None = None,
+        expected_project_clock_bound_us: int | None = None,
     ) -> GrantReceipt:
         """One authority lookup and conditional receipt path for verified replies."""
         try:
             found = _lookup(self._store, actor, key, ack_operation_id)
-            return self._confirm_found(actor, found, operation_id, ack_operation_id, reply)
+            return self._confirm_found(
+                actor,
+                found,
+                operation_id,
+                ack_operation_id,
+                reply,
+                expected_record=expected_record,
+                attempt_is_current=attempt_is_current,
+                expected_project_clock_bound_us=expected_project_clock_bound_us,
+            )
         except GrantOperationError as error:
             raise GrantOperationError(str(error), may_have_applied=True) from error
 
@@ -859,8 +935,24 @@ class GrantOperations:
         operation_id: str,
         ack_operation_id: str,
         reply: TrustedGrantConfirmation,
+        *,
+        expected_record: GrantRecord | None = None,
+        attempt_is_current: Callable[[], bool] | None = None,
+        expected_project_clock_bound_us: int | None = None,
     ) -> GrantReceipt:
         record = found.record
+        if expected_record is not None:
+            _require(
+                expected_record.pending_operation == operation_id and record == expected_record,
+                "conditional_conflict",
+            )
+        if attempt_is_current is not None:
+            _require(attempt_is_current(), "stale_attempt")
+        if expected_project_clock_bound_us is not None:
+            _require(
+                found.project_clock_bound_us == expected_project_clock_bound_us,
+                "project_clock_bound_unavailable",
+            )
         _require(
             reply.intent.key == found.key and reply.intent.operation_id == operation_id,
             "unrelated_confirmation",
@@ -941,6 +1033,70 @@ class GrantOperations:
             may_have_applied=True,
         )
 
+    def _reserve_untimed_withdrawal(
+        self,
+        actor: AuthenticatedGrantActor,
+        found: GrantLookup,
+        ack_operation_id: str,
+        refusal: str,
+    ) -> GrantReceipt:
+        record = found.record
+        assert record is not None and record.intent is not None
+        _require(
+            record.status == "revoking" and not record.requires_withdrawal, "withdrawal_required"
+        )
+        _require(record.pending_operation == record.intent.operation_id, "stale_intent")
+        command = GrantCommand(
+            found.key,
+            ack_operation_id,
+            actor.actor.key,
+            "ack",
+            record.revision,
+            confirmed_intent=record.intent,
+        )
+        return self._commit(
+            actor,
+            found,
+            command,
+            replace(record, revision=record.revision + 1, requires_withdrawal=True),
+            refusal=refusal,
+            may_have_applied=True,
+        )
+
+    def _pending(
+        self,
+        actor: AuthenticatedGrantActor,
+        key: GrantKey,
+        operation_id: str,
+        ack_operation_id: str,
+        *,
+        retry: bool,
+    ) -> GrantLookup | None:
+        found = _lookup(self._store, actor, key, ack_operation_id)
+        if found.receipt is not None:
+            saved = found.receipt.command
+            _require(
+                saved.action == "ack"
+                and saved.actor == actor.actor.key
+                and saved.confirmed_intent is not None
+                and saved.confirmed_intent.operation_id == operation_id,
+                "conflicting_operation_id",
+            )
+            return found
+        record, receipt = found.record, found.pending_receipt
+        _require(record is not None and receipt is not None, "uncommitted_intent")
+        assert record is not None and receipt is not None
+        if retry and record.pending_operation != operation_id:
+            return None
+        _require(receipt.command.actor == actor.actor.key, "actor_mismatch")
+        _require(
+            record.pending_operation == operation_id
+            and record.intent is not None
+            and record.intent.operation_id == operation_id,
+            "stale_intent",
+        )
+        return found
+
     def apply_pending(
         self,
         actor: AuthenticatedGrantActor,
@@ -953,27 +1109,17 @@ class GrantOperations:
         retry: bool = False,
     ) -> GrantReceipt | None:
         """Explicit post-commit call. Ambiguity leaves the committed intent pending."""
-        found = _lookup(self._store, actor, key, ack_operation_id)
+        found = self._pending(actor, key, operation_id, ack_operation_id, retry=retry)
+        if found is None:
+            return None
         if found.receipt is not None:
-            saved = found.receipt.command
             _require(
-                binding is not None
-                and saved.action == "ack"
-                and saved.actor == actor.actor.key
-                and saved.confirmed_intent == binding.intent
-                and binding.intent.operation_id == operation_id,
+                binding is not None and found.receipt.command.confirmed_intent == binding.intent,
                 "conflicting_operation_id",
             )
             return found.receipt
-        record, receipt = found.record, found.pending_receipt
-        _require(record is not None and receipt is not None, "uncommitted_intent")
-        assert record is not None and receipt is not None
-        if retry and record.pending_operation != operation_id:
-            return None
-        _require(receipt.command.actor == actor.actor.key, "actor_mismatch")
-        _require(
-            record.pending_operation == operation_id and record.intent is not None, "stale_intent"
-        )
+        record = found.record
+        assert record is not None
         _require(
             binding is not None
             and binding.intent == record.intent
@@ -992,22 +1138,8 @@ class GrantOperations:
                 binding.host_clock_bound_us, found.project_clock_bound_us
             )
             if clock_refusal:
-                # Reserve the one untimed withdrawal attempt before possible mutation.
-                command = GrantCommand(
-                    key,
-                    ack_operation_id,
-                    actor.actor.key,
-                    "ack",
-                    record.revision,
-                    confirmed_intent=record.intent,
-                )
-                pending = self._commit(
-                    actor,
-                    found,
-                    command,
-                    replace(record, revision=record.revision + 1, requires_withdrawal=True),
-                    refusal=clock_refusal,
-                    may_have_applied=True,
+                pending = self._reserve_untimed_withdrawal(
+                    actor, found, ack_operation_id, clock_refusal
                 )
                 if not retry:
                     with suppress(TimeoutError, ConnectionError, NotImplementedError):
@@ -1044,6 +1176,8 @@ class GrantOperations:
             if reply is None:
                 return None
             _require(fresh.record == record, "conditional_conflict")
-            return self._confirm_found(actor, fresh, operation_id, ack_operation_id, reply)
+            return self._confirm_found(
+                actor, fresh, operation_id, ack_operation_id, reply, expected_record=record
+            )
         except GrantOperationError as error:
             raise GrantOperationError(str(error), may_have_applied=True) from error

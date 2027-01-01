@@ -49,7 +49,7 @@ import {
 } from "@/lib/factoryApi";
 import { isProjectTextFile } from "@/lib/attachments";
 import { classifyImage, mimeEssence } from "@/lib/imageSource";
-import { projectLinkHref } from "@/lib/projectLinkUrl";
+import { openProjectLinkViewer, projectLinkHref } from "@/lib/projectLinkUrl";
 import {
   FileError,
   ProjectFileDelete,
@@ -1126,6 +1126,7 @@ function FileBody({
 }) {
   const canEdit = canEditBoard(level);
   const [linkAction, setLinkAction] = useState(initialAction);
+  const rebasePath = useRebasePath();
   const finishLinkAction = () =>
     ["view", "details"].includes(initialAction) ? setLinkAction("view") : onClose();
   const [folder, setFolder] = useState(file.folder);
@@ -1217,6 +1218,7 @@ function FileBody({
           {linkDestination ? (
             <a
               href={linkDestination}
+              onClick={(event) => openProjectLinkViewer(event, linkDestination, rebasePath)}
               target="_blank"
               rel="noopener noreferrer"
               className="min-w-0 flex-1 break-all text-sm underline"
