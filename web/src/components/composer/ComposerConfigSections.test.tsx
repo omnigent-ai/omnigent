@@ -1,3 +1,4 @@
+import { type ReactNode, useState } from "react";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -12,19 +13,16 @@ afterEach(cleanup);
 
 // The checkbox rows need a menu context; render the sections inside an open
 // menu, the same way both harness pickers mount them.
-function renderSections(props: {
-  sdk?: ComposerConfigSection;
-  models?: ComposerConfigSection;
-  efforts?: ComposerConfigSection;
-  extra?: ComposerConfigSection[];
-}) {
+function renderInMenu(children: ReactNode) {
   return render(
     <DropdownMenu open>
-      <DropdownMenuContent>
-        <ComposerConfigSections {...props} />
-      </DropdownMenuContent>
+      <DropdownMenuContent>{children}</DropdownMenuContent>
     </DropdownMenu>,
   );
+}
+
+function renderSections(props: Parameters<typeof ComposerConfigSections>[0]) {
+  return renderInMenu(<ComposerConfigSections {...props} />);
 }
 
 const modelsSection = (testId: string): ComposerConfigSection => ({
@@ -70,28 +68,86 @@ describe("ComposerConfigSections", () => {
     expect(screen.getAllByRole("separator")).toHaveLength(1);
   });
 
-  it("renders Models and Effort sections with headers, testids, and one row per choice", () => {
-    renderSections({
-      models: modelsSection("models"),
-      efforts: {
-        testId: "efforts",
-        header: "Effort",
-        choices: [
-          {
-            key: "default",
-            label: "Default",
-            checked: true,
-            onSelect: vi.fn(),
-            testId: "efforts-default",
-          },
-          { key: "high", label: "High", checked: false, onSelect: vi.fn(), testId: "efforts-high" },
-        ],
-      },
-    });
+  it("renders model choices and a stepped effort slider that supports keyboard selection", () => {
+    function Picker() {
+      const [effort, setEffort] = useState<string | null>(null);
+      return (
+        <ComposerConfigSections
+          models={modelsSection("models")}
+          efforts={{
+            testId: "efforts",
+            header: "Effort",
+            choices: ["Low", "High"].map((label) => ({
+              key: label,
+              label,
+              checked: effort === label,
+              onSelect: () => setEffort(label),
+            })),
+          }}
+        />
+      );
+    }
+    renderInMenu(<Picker />);
     expect(within(screen.getByTestId("models")).getByText("Models")).toBeInTheDocument();
     expect(screen.getByTestId("models-opus")).toHaveAttribute("data-model-id", "opus");
     expect(within(screen.getByTestId("efforts")).getByText("Effort")).toBeInTheDocument();
-    expect(screen.getByTestId("efforts-high")).toBeInTheDocument();
+    const slider = screen.getByRole("slider", { name: "Effort" });
+    expect(slider).toHaveAttribute("aria-valuetext", "Default");
+    expect(slider).toHaveAttribute("aria-valuemax", "1");
+    fireEvent.keyDown(slider, { key: "Home" });
+    expect(slider).toHaveAttribute("aria-valuetext", "Low");
+    expect(screen.getByRole("menuitemcheckbox", { name: "Low" })).toBeChecked();
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    expect(slider).toHaveAttribute("aria-valuetext", "High");
+    expect(screen.getByRole("menuitemcheckbox", { name: "High" })).toBeChecked();
+  });
+
+  it("previews effort while dragging and applies only the released stop", () => {
+    const choose = vi.fn();
+    function Picker() {
+      const [effort, setEffort] = useState("Low");
+      return (
+        <ComposerConfigSections
+          efforts={{
+            testId: "efforts",
+            header: "Effort",
+            choices: ["Low", "Medium", "High"].map((label) => ({
+              key: label,
+              label,
+              checked: effort === label,
+              onSelect: () => {
+                choose(label);
+                setEffort(label);
+              },
+            })),
+          }}
+        />
+      );
+    }
+    renderInMenu(<Picker />);
+    const low = screen.getByRole("menuitemcheckbox", { name: "Low" });
+    const high = screen.getByRole("menuitemcheckbox", { name: "High" });
+    const thumb = screen.getByRole("slider", { name: "Effort" });
+    const rail = thumb.closest<HTMLElement>(".composer-effort-slider")!;
+    vi.spyOn(rail, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 32));
+    vi.spyOn(rail, "hasPointerCapture").mockReturnValue(true);
+    fireEvent.pointerDown(rail, { button: 0, pointerId: 1, clientX: 100 });
+    expect(thumb).toHaveAttribute("aria-valuetext", "Medium");
+    fireEvent.pointerCancel(rail, { pointerId: 1 });
+    expect(thumb).toHaveAttribute("aria-valuetext", "Low");
+    expect(low).toBeChecked();
+    expect(choose).not.toHaveBeenCalled();
+
+    fireEvent.pointerDown(rail, { button: 0, pointerId: 2, clientX: 100 });
+    fireEvent.pointerMove(rail, { buttons: 1, pointerId: 2, clientX: 190 });
+    expect(thumb).toHaveAttribute("aria-valuetext", "High");
+    expect(low).toBeChecked();
+    expect(high).not.toBeChecked();
+    expect(choose).not.toHaveBeenCalled();
+    fireEvent.pointerUp(rail, { button: 0, pointerId: 2, clientX: 190 });
+    expect(high).toBeChecked();
+    expect(low).not.toBeChecked();
+    expect(choose.mock.calls).toEqual([["High"]]);
   });
 
   it("omits the leading separator for a standalone effort submenu", () => {

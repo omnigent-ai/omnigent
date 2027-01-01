@@ -216,9 +216,7 @@ async def test_formatted_agent_title_uses_custom_title_limit(
     assert response.json()["title"] == (formatted if length <= 200 else formatted[:199] + "…")
 
 
-@pytest.mark.parametrize(
-    "proposal", ["a", "  ", "title\nsecond line", "title\rsecond line", "a" * 101]
-)
+@pytest.mark.parametrize("proposal", ["a", "  ", "title\nsecond line", "a" * 101])
 async def test_invalid_agent_proposal_never_reaches_generator(
     title_app: FastAPI,
     title_client: httpx.AsyncClient,

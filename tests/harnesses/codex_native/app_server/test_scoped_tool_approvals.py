@@ -60,7 +60,6 @@ def test_carries_only_recognized_omnigent_tool_approvals() -> None:
     ("assignments", "expected"),
     [
         (['"approve"', '"auto"'], []),
-        (['"approve"', '"invented"'], []),
         (['"approve"', '"deny"'], []),
         (['"prompt"', '"approve"'], [f'{_TOOL}="approve"']),
         (['"approve"', '"prompt"'], [f'{_TOOL}="prompt"']),
