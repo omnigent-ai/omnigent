@@ -103,7 +103,7 @@ def native_shell_terminal_spec() -> dict[str, dict[str, object]]:
     user open an interactive shell. We declare one terminal per installed shell
     (:func:`omnigent._platform.installed_interactive_shells`), keyed and
     commanded by the shell basename (``zsh``/``bash``/``fish``), with the user's
-    ``$SHELL`` first so the UI can treat it as the click default and offer the
+    login shell first so the UI can treat it as the click default and offer the
     rest behind a picker. Host-bound runners replace these declarations with the
     selected host's inventory. ``caller_process`` / no sandbox matches the
     native CLI's own unsandboxed stance on the user's workspace. The block is
@@ -132,15 +132,16 @@ def native_shell_terminal_specs(
 ) -> dict[str, TerminalEnvSpec]:
     """Build parsed terminal specs for a host's ordered shell inventory.
 
-    Resolution runs in the host-launched runner and honors a matching absolute
-    ``$SHELL`` path, including login shells outside the standard directories.
+    The runner honors a matching absolute login shell even outside the
+    standard directories. Discover it only once for the whole inventory.
     """
-    from omnigent._platform import _resolve_interactive_shell
+    from omnigent._platform import _login_shell, _resolve_interactive_shell
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 
+    login_shell = _login_shell() if shells else ""
     return {
         shell: TerminalEnvSpec(
-            command=_resolve_interactive_shell(shell) or shell,
+            command=_resolve_interactive_shell(shell, login_shell=login_shell) or shell,
             allow_cwd_override=True,
             os_env=OSEnvSpec(
                 type="caller_process",

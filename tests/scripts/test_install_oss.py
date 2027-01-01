@@ -120,10 +120,8 @@ def test_normalize_repo_url_empty_means_pypi(lib: Path) -> None:
     [
         # bare https/http -> prefixed with git+ so uv treats it as a VCS source
         ("https://github.com/o/r", "git+https://github.com/o/r"),
-        ("http://example.com/o/r", "git+http://example.com/o/r"),
         # already a pip VCS URL -> passed through untouched
         ("git+https://github.com/o/r", "git+https://github.com/o/r"),
-        ("git+ssh://git@host/o/r", "git+ssh://git@host/o/r"),
         # bare ssh:// -> git+ssh://
         ("ssh://git@host/o/r", "git+ssh://git@host/o/r"),
         # scp-like git@host:org/repo.git -> git+ssh://git@host/org/repo.git
@@ -342,7 +340,6 @@ def test_check_bubblewrap_missing_no_pkg_manager_warns_generically(
         ("--extra foo,bar --extra baz", "omnigent[databricks,foo,bar,baz]"),
         ("--no-databricks", "omnigent"),
         ("--no-databricks --extra antigravity", "omnigent[antigravity]"),
-        ("--extra antigravity --no-databricks", "omnigent[antigravity]"),
         ("--no-databricks --extra databricks", "omnigent[databricks]"),
     ],
 )

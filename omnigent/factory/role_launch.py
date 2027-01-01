@@ -136,6 +136,29 @@ def role_permission_args(harness: str | None, mode: str | None) -> list[str] | N
     return args
 
 
+def agent_approval_launch_args(harness: str | None, args: list[str] | None) -> list[str] | None:
+    """Pi has no approval gate unless its extension's ask flag is explicit."""
+    if harness != "pi-native":
+        return args
+    options = list(args or [])
+    if any(arg.startswith("--no-omnigent-approval") for arg in options):
+        raise ValueError("Pi sessions require --omnigent-approval=ask")
+    end = options.index("--") if "--" in options else len(options)
+    for index, arg in enumerate(options[:end]):
+        if arg == "--omnigent-approval":
+            value = options[index + 1] if index + 1 < end else None
+        elif arg.startswith("--omnigent-approval="):
+            value = arg.partition("=")[2]
+        else:
+            continue
+        if value != "ask":
+            raise ValueError("Pi sessions require --omnigent-approval=ask")
+    # Keep the server's flag ahead of value-taking user options.
+    if not options or options[0] != "--omnigent-approval=ask":
+        options[:0] = role_permission_args(harness, None) or []
+    return options
+
+
 def role_relaunch_args(
     harness: str, labels: Mapping[str, Any], args: list[str] | None
 ) -> list[str] | None:

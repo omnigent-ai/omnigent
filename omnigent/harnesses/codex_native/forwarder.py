@@ -10162,7 +10162,8 @@ async def _post_status(
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param status: Session status, e.g. ``"running"``.
     :param response_id: Optional response id for this status edge,
-        e.g. ``"codex_turn_abc123"``.
+        e.g. ``"codex_turn_abc123"``. A terminal edge also sends it as its
+        ``report_id``: it names the turn, and every retry posts it again.
     :param output: Optional human-readable reason carried with a terminal
         edge, e.g. a Codex error message. The server forwards this as
         the authoritative terminal output for a ``failed`` / ``idle`` edge.
@@ -10177,6 +10178,8 @@ async def _post_status(
     data: _JsonObject = {"status": status}
     if response_id is not None:
         data["response_id"] = response_id
+        if status in ("idle", "failed"):
+            data["report_id"] = response_id
     if output is not None:
         data["output"] = output
     if reauth_required:
