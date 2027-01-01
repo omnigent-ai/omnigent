@@ -92,6 +92,7 @@ import {
   clearProjectTickets,
   getProject as apiGetProject,
   listProjects as apiListProjects,
+  type Project,
   type ProjectConfig,
   renameProject as apiRenameProject,
   updateProjectConfig as apiUpdateProjectConfig,
@@ -2839,6 +2840,9 @@ export interface ProjectSummary {
   icon?: string | null;
   /** Whether the viewer muted every session in the project (`config.muted`). */
   muted?: boolean;
+  /** True while the project's Share alone gives its sessions' access, so they refuse their
+      own shares; absent otherwise and from older servers. */
+  sessions_follow_project_acl?: boolean;
 }
 
 /** Fetch the caller's first-class projects, including empty folders. */
@@ -3228,6 +3232,10 @@ export function useMoveToProject() {
       if (previous !== undefined) {
         previous.move.projectId = confirmedId ?? null;
       }
+      // The open session's snapshot, which its Share reads, takes the confirmed project too.
+      queryClient.setQueryData<Session>(["session", id], (session) =>
+        session ? { ...session, projectId: confirmedId ?? null } : session,
+      );
       void Promise.all([
         queryClient.invalidateQueries({ queryKey: ["conversations"] }),
         // Moving into/out of a project changes both folders' paginated lists.
@@ -3618,13 +3626,27 @@ export function useRenameProject({ mutationKey }: { mutationKey?: MutationKey } 
  * by the composer to read a project's stored session defaults. Disabled when
  * no project is selected (`id` is `null`).
  */
-export function useProjectConfig(id: string | null) {
-  return useQuery<ProjectConfig>({
+function projectConfigQuery(id: string | null) {
+  return {
     queryKey: ["project-config", id],
-    queryFn: async () => (await apiGetProject(id as string)).config ?? {},
+    queryFn: () => apiGetProject(id as string),
     enabled: id !== null,
     staleTime: 30_000,
+  };
+}
+
+const selectProjectConfig = (project: Project): ProjectConfig => project.config ?? {};
+
+export function useProjectConfig(id: string | null) {
+  return useQuery({
+    ...projectConfigQuery(id),
+    select: selectProjectConfig,
   });
+}
+
+/** Settings also need the shared marker to recognize a filtered config. */
+export function useProjectConfigRecord(id: string | null) {
+  return useQuery(projectConfigQuery(id));
 }
 
 /**
@@ -3643,10 +3665,14 @@ export function useUpdateProjectConfig() {
       // — the prefill settles once and would otherwise latch onto the stale
       // cached value during the 30s staleTime window while a refetch is still
       // in flight.
-      queryClient.setQueryData<ProjectConfig>(["project-config", project.id], project.config ?? {});
+      queryClient.setQueryData<Project>(["project-config", project.id], (previous) => ({
+        ...previous,
+        ...project,
+      }));
       // Keep cached project icons and mute settings current immediately.
       queryClient.setQueryData<ProjectSummary[]>(["projects"], (prev) => {
-        if (!prev) return prev;
+        if (!prev || queryClient.getQueryData<Project>(["project-config", project.id])?.shared)
+          return prev;
         const summary = {
           id: project.id,
           name: project.name,

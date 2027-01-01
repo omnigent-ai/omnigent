@@ -53,7 +53,6 @@ import {
   stripGatedSubagentRoutingChips,
   stripPendingElicitations,
   unboundSessionResumableInApp,
-  WORKING_MESSAGES,
   workingIndicatorLabel,
 } from "./ChatPage";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
@@ -1140,47 +1139,39 @@ describe("shouldShowWorkingIndicator", () => {
 
 describe("workingIndicatorLabel — parked on a dialog", () => {
   it("names what the agent is waiting on beside a chat card that can answer it", () => {
-    expect(workingIndicatorLabel(0, "permission prompt", { answerableInChat: true })).toBe(
+    expect(workingIndicatorLabel("permission prompt", { answerableInChat: true })).toBe(
       "Blocked on: permission prompt",
     );
   });
 
   it("says a permission prompt with no chat card needs approval in the terminal", () => {
-    expect(workingIndicatorLabel(0, "permission prompt")).toBe(
+    expect(workingIndicatorLabel("permission prompt")).toBe(
       "Waiting for your approval in the agent's terminal.",
     );
-    expect(workingIndicatorLabel(0, "permission prompt", { terminalView: true })).toBe(
+    expect(workingIndicatorLabel("permission prompt", { terminalView: true })).toBe(
       "Waiting for your approval in the agent's terminal. Open the Terminal view to respond.",
     );
   });
 
   it("names other terminal-only block reasons", () => {
-    expect(workingIndicatorLabel(0, "input needed")).toBe(
+    expect(workingIndicatorLabel("input needed")).toBe(
       "Waiting for you in the agent's terminal (input needed).",
     );
-  });
-
-  it("outranks the rotation", () => {
-    // Being blocked on the user is the one state that needs an action, and the
-    // dialog may exist only in the terminal tab — so it must not be buried
-    // under a rotating "Cooking…".
-    const label = workingIndicatorLabel(2, "dialog open");
-    expect(WORKING_MESSAGES).not.toContain(label);
   });
 
   it("points the user at the terminal for a dialog open", () => {
     // "dialog open" means the agent is waiting on a dialog that lives only in
     // the terminal tab. A bare "Blocked on: dialog open" leaves the user with
     // no idea where to respond, so the label must guide them to the terminal.
-    expect(workingIndicatorLabel(2, "dialog open")).toMatch(/terminal/i);
+    expect(workingIndicatorLabel("dialog open")).toMatch(/terminal/i);
   });
 
   it("tentatively points at the terminal when a hidden prompt replaced its input box", () => {
-    expect(workingIndicatorLabel(0, TERMINAL_PROMPT_BLOCKED_ON)).toBe(
+    expect(workingIndicatorLabel(TERMINAL_PROMPT_BLOCKED_ON)).toBe(
       "Something in the agent's terminal may need your input.",
     );
     expect(
-      workingIndicatorLabel(0, TERMINAL_PROMPT_BLOCKED_ON, {
+      workingIndicatorLabel(TERMINAL_PROMPT_BLOCKED_ON, {
         terminalView: true,
         answerableInChat: true,
       }),
@@ -1190,33 +1181,7 @@ describe("workingIndicatorLabel — parked on a dialog", () => {
   });
 
   it("falls back to the normal label when not parked", () => {
-    expect(workingIndicatorLabel(0, null)).toBe("Working…");
-  });
-});
-
-describe("workingIndicatorLabel", () => {
-  it("does not report background tasks — the pill owns that count", () => {
-    // The shimmer is the working indicator; the background-task tally lives in
-    // BackgroundTaskPill, so the label never mentions it regardless of tick.
-    expect(workingIndicatorLabel(0)).toBe("Working…");
-    expect(workingIndicatorLabel(5)).toBe(WORKING_MESSAGES[5 % WORKING_MESSAGES.length]);
-  });
-
-  it("pins the first rotation message to 'Working…'", () => {
-    // A fresh tick and the default arg both land on index 0, so this label
-    // must stay "Working…".
-    expect(WORKING_MESSAGES[0]).toBe("Working…");
-    expect(workingIndicatorLabel(0)).toBe("Working…");
-  });
-
-  it("rotates through the message pool by tick", () => {
-    expect(workingIndicatorLabel(1)).toBe(WORKING_MESSAGES[1]);
-    expect(workingIndicatorLabel(2)).toBe(WORKING_MESSAGES[2]);
-  });
-
-  it("wraps the rotation modulo the pool length", () => {
-    expect(workingIndicatorLabel(WORKING_MESSAGES.length)).toBe("Working…");
-    expect(workingIndicatorLabel(WORKING_MESSAGES.length + 1)).toBe(WORKING_MESSAGES[1]);
+    expect(workingIndicatorLabel(null)).toBe("Working…");
   });
 });
 

@@ -598,7 +598,7 @@ async def test_reading_needs_read_access_and_writing_needs_edit(
                 "k",
             ),
             400,
-            "stored bytes; the limit is 2000",
+            "stored bytes after compression and any storage envelope; the limit is 2000",
         ),
         (_write("dispatch", {"dispatch_id": "x"}, "k"), 422, "kind"),
         (
@@ -665,6 +665,8 @@ async def test_a_full_journal_refuses_new_entries_with_journal_full(
         SCHEDULED_TASK_RUN_LABEL_KEY,
         "omnigent.scheduled_task_activity",
         "omnigent.scheduled_task_initial_run",
+        # Only the run's own agent reports its outcome, through its own route.
+        "omnigent.scheduled_task_outcome",
         "omnigent.pending_scheduled_run.reserved",
         # The label naming a user's running /loop: an editor can't redirect it.
         "omnigent.loop_timer.reserved",
