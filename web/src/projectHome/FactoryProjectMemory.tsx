@@ -72,6 +72,7 @@ function projectMemoryOperations(projectId: string): MemoryOperations {
 export function FactoryProjectMemory({
   projectId,
   canEdit,
+  creatorControls,
   selectedPath,
   onSelectPath,
   onClose,
@@ -79,6 +80,7 @@ export function FactoryProjectMemory({
 }: {
   projectId: string;
   canEdit: boolean;
+  creatorControls: boolean;
   selectedPath: string | null;
   onSelectPath: (path: string | null) => void;
   onClose: () => void;
@@ -122,6 +124,9 @@ export function FactoryProjectMemory({
             scopeKey={scopeKey}
             operations={projectMemoryOperations(projectId)}
             canEdit={canEdit}
+            canEditPath={(path) =>
+              creatorControls || (path !== "/identities" && !path.startsWith("/identities/"))
+            }
             selectedPath={selectedPath}
             onSelectPath={onSelectPath}
             focusViewed

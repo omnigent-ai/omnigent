@@ -342,6 +342,89 @@ async def test_memory_routes_round_trip_and_share_levels(make: Any, db_uri: str)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
+@pytest.mark.parametrize("team", [False, True], ids=["personal", "team"])
+@pytest.mark.parametrize("who", ["owner", "editor", "manager"])
+async def test_role_memory_routes_require_creator_controls(
+    make: Any, db_uri: str, method: str, team: bool, who: str
+) -> None:
+    """Role memory mutations require creator controls while entries remain readable."""
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.factory.team import FactoryTeam
+    from tests._helpers.factory_team import team_hook
+    from tests._helpers.home_space import share_project
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    team_hook(app.state.factory, FactoryTeam("team", "principal", "host") if team else None)
+    headers = {} if who == "owner" else {"X-Forwarded-Email": BOB}
+    if who != "owner":
+        share_project(db_uri, project, BOB, LEVEL_EDIT if who == "editor" else LEVEL_MANAGE)
+    endpoint = f"/v1/projects/{project}/memory/entry"
+    path = f"/identities/{LEAD_IDENTITY_UUID}/working-state"
+    original = {"path": path, "text": "Status: pending"}
+    assert (await client.put(endpoint, json=original)).status_code == 200
+    assert (await client.get(endpoint, params={"path": path}, headers=headers)).json() == original
+    permitted = who == "owner" or (team and who == "manager")
+
+    async def change(target: str) -> httpx.Response:
+        if method == "DELETE":
+            return await client.delete(endpoint, params={"path": target}, headers=headers)
+        body = (
+            {"path": target, "text": "Status: done"}
+            if method == "PUT"
+            else {"path": target, "append_text": "\nNext: review"}
+        )
+        return await client.request(method, endpoint, json=body, headers=headers)
+
+    response = await change(path)
+    assert response.status_code == (200 if permitted else 403), response.text
+    stored = await client.get(endpoint, params={"path": path})
+    if not permitted:
+        assert (
+            response.json()["error"]["message"] == "You need more access to the project for this"
+        )
+        assert stored.json() == original
+        missing = f"/identities/{LEAD_IDENTITY_UUID}/new-note"
+        assert (await change(missing)).status_code == 403
+        assert (await client.get(endpoint, params={"path": missing})).status_code == 404
+    elif method == "DELETE":
+        assert stored.status_code == 404
+    else:
+        assert stored.json() == {
+            "path": path,
+            "text": "Status: done" if method == "PUT" else "Status: pending\nNext: review",
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
+async def test_memory_route_path_validation_precedes_creator_controls(
+    make: Any, db_uri: str, method: str
+) -> None:
+    """Directory roots and noncanonical paths keep their validation response for Editors."""
+    from tests._helpers.home_space import share_project
+
+    _, client, project, _ = await make("factory", opted_in=True, people=True)
+    share_project(db_uri, project, BOB, LEVEL_EDIT)
+    endpoint = f"/v1/projects/{project}/memory/entry"
+    for path in (
+        "/identities",
+        "/identities/lead",
+        "/identities/lead/../note",
+        "/identities//note",
+    ):
+        options = (
+            {"params": {"path": path}}
+            if method == "DELETE"
+            else {"json": {"path": path, "text" if method == "PUT" else "append_text": "Note"}}
+        )
+        response = await client.request(
+            method, endpoint, headers={"X-Forwarded-Email": BOB}, **options
+        )
+        assert response.status_code == 400, response.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["write", "edit"])
 async def test_memory_routes_stored_payload_size_conflict(make: Any, operation: str) -> None:
     """A stored payload over the cap returns 409 with the stored-payload message.

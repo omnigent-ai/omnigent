@@ -73,6 +73,7 @@ export interface MemoryManagerProps {
   scopeKey: QueryKey;
   operations: MemoryOperations;
   canEdit: boolean;
+  canEditPath?: (path: string) => boolean;
   paginateSearch?: boolean;
   searchMaxLength?: number;
   selectedPath?: string | null;
@@ -322,6 +323,7 @@ export function MemoryManager({
   scopeKey,
   operations,
   canEdit,
+  canEditPath,
   paginateSearch = false,
   searchMaxLength = 1000,
   selectedPath,
@@ -371,8 +373,10 @@ export function MemoryManager({
     return () => clearTimeout(timer);
   }, [prefixInput, searchAvailable]);
 
-  const editable = useRef(canEdit);
-  editable.current = canEdit;
+  const mayEdit = (path: string) => canEdit && (canEditPath?.(path) ?? true);
+  const editable = useRef(mayEdit);
+  editable.current = mayEdit;
+  const writableSelected = new Map([...selected].filter(([path]) => mayEdit(path)));
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const [editing, setEditing] = useState<{ path: string; existing: boolean } | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
@@ -421,7 +425,8 @@ export function MemoryManager({
               ?.pages.flatMap((loaded) => loaded.entries) ?? [])
           : null,
       );
-  const allShown = shown.length > 0 && shown.every(isSelected);
+  const writableShown = shown.filter((entry) => mayEdit(entry.path));
+  const allShown = writableShown.length > 0 && writableShown.every(isSelected);
 
   function viewPath(path: string) {
     setViewed(path);
@@ -429,6 +434,7 @@ export function MemoryManager({
   }
 
   function editEntry(path: string) {
+    if (!mayEdit(path)) return;
     viewPath(path);
     setDraft(null);
     save.reset();
@@ -471,7 +477,7 @@ export function MemoryManager({
   function selectShown() {
     setSelected((previous) => {
       const next = new Map(previous);
-      for (const entry of shown) {
+      for (const entry of writableShown) {
         if (allShown) next.delete(entry.path);
         else next.set(entry.path, entry.entry_id ?? null);
       }
@@ -480,14 +486,18 @@ export function MemoryManager({
   }
 
   async function removeSelected() {
-    if (busy || !canEdit) return;
+    if (busy || !writableSelected.size) return;
     setBusy(true);
     setMessage(null);
     let result: MemoryDeleteResult;
     try {
-      result = await operations.delete(selected, () => active.current && editable.current);
+      result = await operations.delete(
+        writableSelected,
+        () =>
+          active.current && [...writableSelected.keys()].every((path) => editable.current(path)),
+      );
     } catch {
-      result = { succeeded: 0, failed: [...selected.keys()] };
+      result = { succeeded: 0, failed: [...writableSelected.keys()] };
     }
     if (!active.current) return;
     const { succeeded, failed } = result;
@@ -524,7 +534,7 @@ export function MemoryManager({
     attributes,
     renderEntry: (entry, name) => (
       <li data-memory-row {...attributes?.row} className="flex items-start gap-2">
-        {canEdit && (
+        {mayEdit(entry.path) && (
           <Checkbox
             {...attributes?.select}
             aria-label={`Select ${entry.path}`}
@@ -634,19 +644,19 @@ export function MemoryManager({
                         type="checkbox"
                         {...control("selectPage")}
                         checked={allShown}
-                        disabled={!shown.length || busy}
+                        disabled={!writableShown.length || busy}
                         onChange={selectShown}
                       />
                       Select all shown
                     </label>
                     <span className="text-sm text-muted-foreground">
-                      {selected.size} selected across pages
+                      {writableSelected.size} selected across pages
                     </span>
                     <Button
                       variant="destructive"
                       size="sm"
                       {...control("delete")}
-                      disabled={!selected.size || busy}
+                      disabled={!writableSelected.size || busy}
                       onClick={() => setConfirm(true)}
                     >
                       Delete selected
@@ -719,7 +729,7 @@ export function MemoryManager({
                   >
                     {viewed}
                   </h3>
-                  {canEdit && operations.save && (
+                  {mayEdit(viewed) && operations.save && (
                     <Button
                       variant="outline"
                       size="sm"
@@ -763,7 +773,7 @@ export function MemoryManager({
         </p>
       )}
       <Dialog
-        open={confirm && canEdit}
+        open={confirm && canEdit && writableSelected.size > 0}
         onOpenChange={(open) => {
           if (!busy) setConfirm(open);
         }}
@@ -772,7 +782,7 @@ export function MemoryManager({
           <DialogHeader>
             <DialogTitle>Delete selected memories?</DialogTitle>
             <DialogDescription>
-              Delete {selected.size} selected memories across pages? This cannot be undone.
+              Delete {writableSelected.size} selected memories across pages? This cannot be undone.
             </DialogDescription>
           </DialogHeader>
           {message && keepDeleteDialogOnError && (
@@ -833,8 +843,8 @@ export function MemoryManager({
             onSubmit={(event) => {
               event.preventDefault();
               if (
-                !canEdit ||
                 !editing ||
+                !mayEdit(editing.path) ||
                 !editing.path.trim() ||
                 save.isPending ||
                 (editing.existing && !edit.isSuccess)
@@ -902,7 +912,11 @@ export function MemoryManager({
               <Button
                 type="submit"
                 loading={save.isPending}
-                disabled={!editing?.path.trim() || (editing.existing && !edit.isSuccess)}
+                disabled={
+                  !editing?.path.trim() ||
+                  !mayEdit(editing.path) ||
+                  (editing.existing && !edit.isSuccess)
+                }
               >
                 Save memory
               </Button>
