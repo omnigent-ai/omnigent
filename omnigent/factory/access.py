@@ -227,7 +227,7 @@ class FactoryAccess:
 
 
 def _source_level_cap(request: Request, source_session_id: str) -> int | None:
-    """Read the verified source session's own cap, without following ancestors.
+    """Read the verified source's cap, including older children's ancestry while enabled.
 
     Independently authenticated owner requests and intentionally uncapped delegation
     to other sessions are outside this boundary.
@@ -241,9 +241,11 @@ def _source_level_cap(request: Request, source_session_id: str) -> int | None:
     if source is None or source.id != source_session_id:
         raise OmnigentError("A verified source session is required", code=ErrorCode.FORBIDDEN)
     try:
-        return effective_level_cap(
-            source.labels, forwarded=getattr(request.state, "factory_forwarded_cap_enabled", False)
-        )
+        if getattr(request.state, "factory_forwarded_cap_enabled", False):
+            return request.app.state.agent_session_scope.inherited_level_cap(
+                source_session_id, loaded=source
+            )
+        return effective_level_cap(source.labels, forwarded=False)
     except OmnigentError as exc:
         raise OmnigentError(
             "This session's level cap can't be read, so it can't work on the project. "

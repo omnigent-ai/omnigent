@@ -378,6 +378,128 @@ async def _forwarded_cap_without_sign_in(client: httpx.AsyncClient, db_uri: str)
     assert filed.status_code == 201, filed.text
 
 
+@pytest.mark.parametrize("transport", ["json", "multipart"])
+@pytest.mark.parametrize("cap", [LEVEL_READ, LEVEL_EDIT], ids=["viewer", "editor"])
+async def test_children_keep_the_lowest_parent_cap(client_for: Any, db_uri: str, transport, cap):  # noqa: F811
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.server.factory_turn_cap import finish_input, reserve_input
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from tests._helpers.session import bundle_files
+    from tests.server.routes.test_factory_identity_sessions import _spec
+
+    client = client_for("factory")
+    app = client._transport.app
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    lead = await _created_session(client, db_uri, project_id, None)
+    lead_id = lead[ORCHESTRATION_SOURCE_HEADER]
+    store = app.state.factory.conversation_store
+    store.set_labels(lead_id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    app.state.factory.identities.set_active_session(project_id, LEAD_IDENTITY_UUID, lead_id)
+    reserve_input(store, lead_id, "a" * 32, LEVEL_EDIT)
+    if cap == LEVEL_READ:
+        store.set_labels(lead_id, {TURN_LEVEL_CAP_LABEL: str(LEVEL_READ)})
+    runner = {key: value for key, value in lead.items() if key != ORCHESTRATION_SOURCE_HEADER}
+
+    async def child_of(parent_id: str) -> str:
+        metadata = {"parent_session_id": parent_id}
+        if transport == "json":
+            created = await client.post(
+                "/v1/sessions", json={"agent_id": IDENTITY_AGENT_ID, **metadata}, headers=runner
+            )
+        else:
+            created = await client.post(
+                "/v1/sessions",
+                data={"metadata": json.dumps(metadata)},
+                files={
+                    "bundle": (
+                        "agent.tar.gz",
+                        bundle_files(
+                            {
+                                "config.yaml": _spec(
+                                    "worker", "harness: claude-sdk\n    permission_mode: default"
+                                )
+                            }
+                        ),
+                        "application/gzip",
+                    )
+                },
+                headers=runner,
+            )
+        assert created.status_code == 201, created.text
+        return created.json()["session_id" if transport == "multipart" else "id"]
+
+    older_id = await child_of(lead_id)
+    assert TURN_LEVEL_CAP_LABEL not in store.get_conversation(older_id).labels
+    identities_url = f"/v1/projects/{project_id}/identities"
+    older_headers = {**runner, ORCHESTRATION_SOURCE_HEADER: older_id}
+    allowed = await client.post(identities_url, json={"name": "Writer"}, headers=older_headers)
+    assert allowed.status_code in (200, 201), allowed.text
+
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,factory_forwarded_turn_caps"}
+    )
+    child_id = await child_of(lead_id)
+    assert store.get_conversation(child_id).labels.get(TURN_LEVEL_CAP_LABEL) == str(cap)
+    for session_id in (older_id, child_id):
+        headers = {**runner, ORCHESTRATION_SOURCE_HEADER: session_id}
+        refused = await client.post(identities_url, json={"name": "Another"}, headers=headers)
+        assert refused.status_code == 403 and "needs Manager access" in refused.text, refused.text
+
+    grandchild_id = await child_of(older_id)
+    assert store.get_conversation(grandchild_id).labels.get(TURN_LEVEL_CAP_LABEL) == str(cap)
+    finish_input(store, lead_id, "a" * 32)
+    assert store.get_conversation(child_id).labels[TURN_LEVEL_CAP_LABEL] == str(cap)
+    descendant_id = await child_of(child_id)
+    assert store.get_conversation(descendant_id).labels.get(TURN_LEVEL_CAP_LABEL) == str(cap)
+
+
+@pytest.mark.parametrize("ancestry", ["missing", "cycle", "depth"])
+async def test_unresolved_parent_caps_allow_only_viewer_access(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    ancestry: str,
+):
+    from uuid import uuid4
+
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+    from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
+
+    client = client_for("factory,factory_forwarded_turn_caps")
+    app = client._transport.app
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = await _created_session(client, db_uri, project_id, None)
+    parent_id = agent[ORCHESTRATION_SOURCE_HEADER]
+    store = app.state.factory.conversation_store
+    if ancestry == "depth":
+        for index in range(32):
+            parent_id = store.create_conversation(
+                agent_id=IDENTITY_AGENT_ID,
+                parent_conversation_id=parent_id,
+                project_id=project_id,
+                title=f"Worker {index}",
+            ).id
+        app.state.permission_store.grant(ALICE, parent_id, LEVEL_OWNER)
+    else:
+        store.set_labels(
+            parent_id,
+            {SIDE_CHAT_SOURCE_LABEL_KEY: uuid4().hex if ancestry == "missing" else parent_id},
+        )
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": IDENTITY_AGENT_ID, "parent_session_id": parent_id},
+        headers=HEADERS,
+    )
+    assert created.status_code == 201, created.text
+    assert store.get_conversation(created.json()["id"]).labels.get(TURN_LEVEL_CAP_LABEL) == str(
+        LEVEL_READ
+    )
+
+
 class _OwnerFreeSwitch(FeatureFlags):
     """Flags that answer the forwarded cap switch only when it's read with no user."""
 

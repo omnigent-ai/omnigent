@@ -171,27 +171,66 @@ class AgentSessionScope:
             scope[CONNECTION_IDENTITY_KEY] = entry.identity
         return view
 
-    def _get(self, session_id: str | None, cache: dict[str, Any]) -> Any | None:
+    def _get(
+        self,
+        session_id: str | None,
+        cache: dict[str, Any],
+        *,
+        label_keys: tuple[str, ...] = SESSION_SCOPE_LABEL_KEYS,
+    ) -> Any | None:
         normalized = normalize_uuid(session_id) if session_id else None
         if not normalized:
             return None
         if normalized not in cache:
             cache[normalized] = self._conversations.get_conversation(
-                normalized, label_keys=SESSION_SCOPE_LABEL_KEYS
+                normalized, label_keys=label_keys
             )
         return cache[normalized]
 
-    def _lineage(self, conversation: Any, cache: dict[str, Any]) -> list[Any] | None:
+    def _lineage(
+        self,
+        conversation: Any,
+        cache: dict[str, Any],
+        *,
+        label_keys: tuple[str, ...] = SESSION_SCOPE_LABEL_KEYS,
+    ) -> list[Any] | None:
         """Return at most 32 ancestors, or None if the root cannot be reached."""
         chain = [conversation]
         while parent_id := lineage_parent_id(chain[-1]):
             if len(chain) >= _MAX_LINEAGE:
                 return None
-            parent = self._get(parent_id, cache)
+            parent = self._get(parent_id, cache, label_keys=label_keys)
             if parent is None or any(parent.id == seen.id for seen in chain):
                 return None
             chain.append(parent)
         return chain
+
+    def inherited_level_cap(
+        self, session_id: str, *, loaded: Conversation | None = None
+    ) -> int | None:
+        """Keep the lowest ancestry cap; unresolved ancestry permits only Viewer access.
+
+        Call only while forwarded caps are enabled. Reuse a source already read with
+        both immutable and forwarded cap labels.
+        """
+        from omnigent.server.factory_turn_cap import effective_level_cap
+
+        cache: dict[str, Any] = {}
+        label_keys = (*SESSION_SCOPE_LABEL_KEYS, FORWARDED_INPUT_CAP_LABEL)
+        source = (
+            loaded if loaded is not None else self._get(session_id, cache, label_keys=label_keys)
+        )
+        lineage = (
+            self._lineage(source, cache, label_keys=label_keys) if source is not None else None
+        )
+        if lineage is None:
+            return LEVEL_READ
+        caps = [
+            cap
+            for session in lineage
+            if (cap := effective_level_cap(session.labels, forwarded=True)) is not None
+        ]
+        return min(caps) if caps else None
 
     def filed_project(
         self, session_id: str, *, loaded: Any = None, cache: dict[str, Any] | None = None
