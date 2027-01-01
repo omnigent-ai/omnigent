@@ -39,6 +39,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files, identities, tickets
 from omnigent.factory.access import (
     FactoryCaller,
+    InheritedBoard,
     agent_caller,
     inherited_board,
     lowest_level,
@@ -1432,7 +1433,9 @@ class FactoryTools:
                     return _error(str(exc))
                 return _result(payload)
             owner = getattr(request.state, "factory_credential_owner", None) if request else None
-            caller = await to_thread_joined(self._caller, conversation, actor, owner)
+            resolved = getattr(request.state, "factory_inherited_board", None) if request else None
+            inherited = resolved[1] if resolved and resolved[0] == conversation.id else None
+            caller = await to_thread_joined(self._caller, conversation, actor, owner, inherited)
             assert tool.run is not None
             opener = (actor or {}).get(OPENER_PROOF_ACTOR_KEY)
             payload = await tool.run(
@@ -1455,6 +1458,7 @@ class FactoryTools:
         conversation: Conversation,
         actor: dict[str, str] | None,
         credential_owner: str | None = None,
+        inherited: InheritedBoard | None = None,
     ) -> FactoryCaller:
         """The session's authority on its active project, with separate audit attribution.
 
@@ -1465,7 +1469,8 @@ class FactoryTools:
         factory = self._factory
         level_cap = turn.level_cap
         if not conversation.project_id:
-            inherited = inherited_board(factory, conversation, credential_owner)
+            if inherited is None:
+                inherited = inherited_board(factory, conversation, credential_owner)
             project = inherited.project
             level_cap = lowest_level(level_cap, inherited.level_cap)
         else:

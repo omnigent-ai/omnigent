@@ -117,7 +117,6 @@ async def test_a_child_s_own_filing_wins_over_its_parents(
         "edit-shared-family",
         "public-edit-family",
         "co-owned-family",
-        "archived-parent",
         "unreadable-parent-cap",
     ],
 )
@@ -126,7 +125,7 @@ async def test_a_child_never_works_above_what_its_parents_could(
     db_uri: str,
     setup: str,
 ) -> None:
-    """Writes from a child stop at the parents' lowest cap, sharing, archival or a bad cap."""
+    """Writes from a child stop at the parents' lowest cap, their sharing or a bad cap."""
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
@@ -147,8 +146,6 @@ async def test_a_child_never_works_above_what_its_parents_could(
         permissions = SqlAlchemyPermissionStore(db_uri)
         permissions.ensure_user(BOB)
         permissions.grant(BOB, parent_id, LEVEL_OWNER)
-    elif setup == "archived-parent":
-        SqlAlchemyConversationStore(db_uri).update_conversation(parent_id, archived=True)
     else:
         _label(db_uri, parent, {_TURN_LEVEL_CAP_LABEL: "not-a-level"})
 
@@ -184,7 +181,7 @@ async def test_an_unfiled_child_is_offered_its_parents_board_tools(
     client_for: Any,  # noqa: F811
     db_uri: str,
 ) -> None:
-    """The agent contents a child's runner fetches select the Factory tools it may use."""
+    """A child is offered and may use its parent's board tools until the parent is archived."""
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
@@ -201,8 +198,11 @@ async def test_an_unfiled_child_is_offered_its_parents_board_tools(
         return json.loads(response.headers[MCP_SELECTION_HEADER])
 
     assert (await selection()).get(FACTORY_MCP_SELECTION) == "1"
+    failed, before = await _call(client, child, "ticket_create", title="Allowed first")
+    assert not failed, before
     SqlAlchemyConversationStore(db_uri).update_conversation(_session_of(parent)[0], archived=True)
     assert FACTORY_MCP_SELECTION not in await selection()
+    assert await _refused(client, child, "ticket_create", title="Must be refused")
 
 
 async def test_comment_sharing_leaves_a_child_its_parents_board(
@@ -240,18 +240,27 @@ async def test_a_forwarded_cap_on_a_middle_parent_reaches_the_grandchild(
     assert not failed, page
 
 
-@pytest.mark.parametrize("factory_on", [False, True], ids=["gate-off", "gate-on"])
-async def test_the_family_s_grants_are_read_only_behind_the_live_gate(
+@pytest.mark.parametrize("owner_on", [False, True], ids=["owner-gate-off", "owner-gate-on"])
+async def test_one_child_call_reads_the_family_s_grants_once_behind_the_live_gate(
     client_for: Any,  # noqa: F811
     db_uri: str,
-    factory_on: bool,
+    owner_on: bool,
 ) -> None:
-    """With the project owner's Factory off, a child's call adds no grant-range read."""
+    """A child's tool call takes one grant snapshot, and none while its owner's Factory is off."""
     client = client_for("factory")
     _with_tools(client, db_uri)
-    project_id, _ = await _project_with_identity(client, db_uri, factory_on=factory_on)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
     child = _child_of(db_uri, _agent_in(db_uri, project_id))
+    if not owner_on:
+        client._transport.app.state.factory._enabled_for = lambda _user: False
     with recorded_statements(db_uri) as statements:
-        await _rpc(client, child, "tools/call", {"name": "ticket_list", "arguments": {}})
-    # Only the grant-snapshot read selects the viewer columns.
-    assert any("viewer_matches" in statement for statement in statements) is factory_on
+        response = await _rpc(
+            client, child, "tools/call", {"name": "ticket_list", "arguments": {}}
+        )
+    if owner_on:
+        assert response.status_code == 200 and not response.json()["result"].get("isError")
+    else:
+        assert response.status_code == 403, response.text
+    # Only the grant snapshot selects the viewer columns.
+    snapshots = [statement for statement in statements if "viewer_matches" in statement]
+    assert len(snapshots) == (1 if owner_on else 0), snapshots
