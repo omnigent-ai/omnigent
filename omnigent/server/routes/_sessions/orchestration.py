@@ -3543,7 +3543,8 @@ async def _reject_expired_harness_elicitation(
             pending_condition=lambda current: current is opening,
         )
         if conversation_store is not None:
-            await asyncio.to_thread(
+            # Joined so a cancelled answer holds its claim until the ancestor clear finishes.
+            await to_thread_joined(
                 _publish_elicitation_resolved_to_ancestors,
                 conversation_store,
                 session_id,

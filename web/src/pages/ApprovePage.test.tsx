@@ -429,20 +429,26 @@ describe("ApprovePage submission", () => {
     expect(screen.queryByText("Resolve failed: 409")).not.toBeInTheDocument();
   });
 
-  it("keeps an expired answer shown while later polls list or clear the prompt", async () => {
+  it("keeps an expired answer shown when a refresh started before it lists the prompt", async () => {
     vi.useFakeTimers();
-    const waiting = {
-      status: "pending",
-      message: "Approve pwd",
-      native_delivery: { state: "ready", attempt: "first" },
-    };
+    const waiting = { status: "pending", message: "Approve pwd" };
+    let finishRefresh: (response: Response) => void = () => {};
+    let posts = 0;
     let reads = 0;
     promptFetch.mockImplementation(async (_url, init) => {
       if (init?.method === "POST") {
-        return jsonResponse({ error: { code: "elicitation_expired" } }, { ok: false, status: 409 });
+        posts++;
+        const code = posts === 1 ? "parent_answer_in_flight" : "elicitation_expired";
+        return jsonResponse({ error: { code } }, { ok: false, status: 409 });
       }
       reads++;
-      return jsonResponse(reads <= 2 ? waiting : { status: "resolved" });
+      // The refresh the competing answer starts is still in flight when the next answer expires.
+      if (reads === 2) {
+        return new Promise<Response>((resolve) => {
+          finishRefresh = resolve;
+        });
+      }
+      return jsonResponse(waiting);
     });
     try {
       await act(async () => {
@@ -451,9 +457,14 @@ describe("ApprovePage submission", () => {
       await act(async () => {
         fireEvent.click(screen.getByRole("button", { name: "Approve" }));
       });
+      expect(reads).toBe(2);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      });
       expect(screen.getByText("Prompt expired")).toBeInTheDocument();
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(2000);
+        finishRefresh(jsonResponse(waiting));
+        await vi.advanceTimersByTimeAsync(1000);
       });
       expect(reads).toBe(3);
       expect(screen.getByText("Prompt expired")).toBeInTheDocument();

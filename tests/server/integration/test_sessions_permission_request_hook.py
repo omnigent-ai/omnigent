@@ -2498,6 +2498,112 @@ async def test_answer_racing_a_re_ask_after_hook_expiry_reaches_the_new_wait(
         pending_elicitations.reset_for_tests()
 
 
+async def test_cancelled_expired_answer_cannot_expire_the_parent_card_of_a_re_ask(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A cancelled expired answer keeps its claim until its ancestor clear ends,
+    so that clear cannot expire the parent's card for a re-ask that the next
+    answer was delivered to.
+    """
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes._sessions import orchestration
+
+    monkeypatch.setattr(sessions_route, "_CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 60.0)
+    agent = await create_test_agent(client, "test-permission-expired-ancestor")
+    parent_id = await _create_session(client, agent["id"])
+    created = await client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "parent_session_id": parent_id}
+    )
+    assert created.status_code == 201, created.text
+    child_id = created.json()["id"]
+    payload = {
+        **(await _claude_permission_payload()),
+        "_omnigent_elicitation_id": _REATTACH_ELICITATION_ID,
+    }
+    hook_url = f"/v1/sessions/{child_id}/hooks/permission-request"
+    resolve_url = f"/v1/sessions/{child_id}/elicitations/{_REATTACH_ELICITATION_ID}/resolve"
+    expired_clear_held = threading.Event()
+    resume_expired_clear = threading.Event()
+    expired_clear_done = threading.Event()
+
+    child = await start_session_stream_collector(child_id)
+    parent = await start_session_stream_collector(parent_id)
+    try:
+        timed_out = await client.post(hook_url, json=payload)
+        assert timed_out.status_code == 200, timed_out.text
+        assert (await child.next_event())["type"] == "response.elicitation_request"
+        assert (await parent.next_event())["type"] == "response.elicitation_request"
+        for deferred_clear in list(sessions_route._deferred_elicitation_clear_tasks):
+            deferred_clear.cancel()
+        monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.0)
+
+        ancestor_clear = orchestration._publish_elicitation_resolved_to_ancestors
+
+        def expired_clear_runs_last(*args: Any, **kwargs: Any) -> None:
+            if kwargs.get("reason") == "unanswered":
+                expired_clear_held.set()
+                resume_expired_clear.wait(budget(5.0))
+                try:
+                    return ancestor_clear(*args, **kwargs)
+                finally:
+                    expired_clear_done.set()
+            # The accepted answer has cleared the child's card; run the expired clear first.
+            resume_expired_clear.set()
+            expired_clear_done.wait(budget(5.0))
+            return ancestor_clear(*args, **kwargs)
+
+        monkeypatch.setattr(
+            orchestration, "_publish_elicitation_resolved_to_ancestors", expired_clear_runs_last
+        )
+        expired = asyncio.create_task(
+            client.post(resolve_url, json={"action": "accept"}, headers=_SHOWS_EXPIRED_ANSWERS)
+        )
+        assert await asyncio.to_thread(expired_clear_held.wait, budget(5.0))
+        assert (await child.next_event()).get("reason") == "unanswered"
+        expired_claim = pending_elicitations.answer_claim_release(
+            child_id, _REATTACH_ELICITATION_ID
+        )
+        assert expired_claim is not None
+
+        monkeypatch.setattr(sessions_route, "_CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S", 5.0)
+        reasked = asyncio.create_task(client.post(hook_url, json=payload))
+        assert (await child.next_event())["type"] == "response.elicitation_request"
+        assert (await parent.next_event())["type"] == "response.elicitation_request"
+
+        expired.cancel()
+        # A cancellation that doesn't wait for the ancestor clear frees the claim here.
+        await asyncio.wait({asyncio.wrap_future(expired_claim)}, timeout=budget(0.5))
+        claim_release = pending_elicitations.answer_claim_release
+
+        def claim_release_read_by_a_waiter(*args: str) -> Any:
+            resume_expired_clear.set()
+            return claim_release(*args)
+
+        monkeypatch.setattr(
+            pending_elicitations, "answer_claim_release", claim_release_read_by_a_waiter
+        )
+        answered = await asyncio.wait_for(
+            client.post(resolve_url, json={"action": "accept"}, headers=_SHOWS_EXPIRED_ANSWERS),
+            timeout=budget(10.0),
+        )
+        assert answered.status_code == 202, answered.text
+        delivered = await asyncio.wait_for(reasked, timeout=budget(5.0))
+        assert delivered.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+        resolved = await parent.next_event()
+        assert resolved["type"] == "response.elicitation_resolved"
+        assert resolved.get("action") == "accept", resolved
+        with pytest.raises(asyncio.CancelledError):
+            await expired
+    finally:
+        resume_expired_clear.set()
+        await child.stop()
+        await parent.stop()
+        pending_elicitations.reset_for_tests()
+
+
 async def test_expired_prompt_keeps_a_verdict_saved_for_its_re_park(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
