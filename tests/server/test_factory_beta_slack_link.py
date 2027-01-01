@@ -565,6 +565,7 @@ async def test_a_link_reads_the_health_a_rule_beside_the_same_lead_reads(
         github,
         task.agent_id,
         placement=placement,
+        team=None,
         actor=record.user_id,
     )
     rule_url = f"/v1/projects/{project}/connections/rules/{github.connection_id}"
@@ -1012,7 +1013,7 @@ async def test_a_team_managers_link_needs_the_bot_in_its_channel(
     carol = {"X-Forwarded-Email": CAROL}
     [reduced] = (await client.get(_links(project), headers=carol)).json()["data"]
     # Only a manager sees the health's action and reason.
-    assert reduced == {**{key: full[key] for key in reduced}, "health": {"state": "healthy"}}
+    assert reduced == {**{key: full[key] for key in reduced}, "health": {"state": "needs_repair"}}
     assert not {"manager_task_id", "manager_reason", "linked_by"} & reduced.keys()
     second = await client.post(
         _links(project), json={"channel_id": "C0SECOND"}, headers=BOB_HEADERS
