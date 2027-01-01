@@ -80,6 +80,7 @@ DATABASE_FILES = {
     "omnigent/factory/file_folders.py",
     "omnigent/factory/file_lifecycle.py",
     "tests/_helpers/factory_files.py",
+    "tests/_helpers/crdb_schema_template.py",
     "omnigent/server/host_session_recovery.py",
     "omnigent/server/journal_markers.py",
     "omnigent/server/routes/_sessions/helpers.py",
