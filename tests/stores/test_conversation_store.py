@@ -15726,7 +15726,9 @@ def test_list_daily_costs_sql_budget_and_index_plans(
     pages = [(sql, params) for sql, params in captured if not sql.startswith("PRAGMA")]
     assert len(pages) == 2 and len(mysql_sql) == 3
     assert f"day_utc >= '{days[0]}'" in mysql_sql[1]
-    assert f"day_utc > '{days[499]}'" in mysql_sql[2]
+    assert (
+        f"day_utc) > ('{days[499]}'" in mysql_sql[2] or f"day_utc > '{days[499]}'" in mysql_sql[2]
+    )
     for compiled in mysql_sql[1:]:
         assert "FORCE INDEX (PRIMARY)" in compiled
         assert "length(" not in compiled.lower()

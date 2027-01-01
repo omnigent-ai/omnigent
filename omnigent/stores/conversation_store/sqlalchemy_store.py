@@ -5245,7 +5245,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if after_day is None:
                     stmt = stmt.where(SqlUserDailyCost.day_utc >= since_day_utc)
                 else:
-                    stmt = stmt.where(SqlUserDailyCost.day_utc > after_day)
+                    stmt = stmt.where(
+                        keyset_after(
+                            self._engine.dialect.name, (SqlUserDailyCost.day_utc,), (after_day,)
+                        )
+                    )
                 stmt = stmt.order_by(SqlUserDailyCost.day_utc.asc()).limit(page_size)
                 with self._unshared_session("list_daily_costs") as session:
                     page = list(session.execute(stmt).all())
