@@ -29,6 +29,7 @@ from omnigent.factory.managed_tasks import (
     document_provider,
     managed_run_problem,
     managed_task_message,
+    unverified_ownership,
     unverified_watchers,
     watcher_target,
 )
@@ -143,7 +144,7 @@ def managed_tasks(
                 ConnectionRule.from_payload(payload)
         except (KeyError, TypeError, ValueError):
             # A present document that can't be read may still name this task.
-            result[task_id] = {"kind": UNVERIFIED}
+            result[task_id] = unverified_ownership()
             continue
         pending = payload.get("manager_pending_retirement")
         retiring = pending.get("task_id") if isinstance(pending, dict) else None
@@ -169,6 +170,7 @@ def managed_tasks(
             "connection_id": target.connection_id,
             "provider": provider.source,
             "watcher": watcher,
+            "message": managed_task_message(provider.source),
             "slack_channel_id": payload.get("channel_id")
             if target.kind == "slack_binding"
             else None,

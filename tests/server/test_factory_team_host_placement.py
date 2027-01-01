@@ -496,6 +496,13 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
     selected = [sql.split(".", 1)[0] for sql in statements]
     counts = (len(calls), selected.count("SELECT projects"), selected.count("SELECT hosts"))
     assert counts == (team, team, 2), selected
+    # A watcher left without a host pin can't fire until Repair pins one.
+    with pytest.raises(OmnigentError) as unpinned:
+        await asyncio.to_thread(
+            factory.slack_manager_create_session, replace(task, host_id=None), manager_project
+        )
+    name = "Slack" if kind == "slack_link" else "GitHub"
+    assert unpinned.value.message == f"Start the Lead, then Repair the {name} manager."
     if team:
         # A host that fails its stat leaves the caller's own scope in place.
         tunnel.failing = True
