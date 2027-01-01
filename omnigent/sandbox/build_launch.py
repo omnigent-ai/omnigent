@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import logging
 import os
@@ -147,6 +146,8 @@ def create_state_directory(path: Path) -> int:
         fails with :class:`FileExistsError` and is left untouched.
     :returns: Descriptor of the held lock that marks the session as live.
     """
+    import fcntl  # Unix-only; the module still imports on Windows.
+
     os.mkdir(path, 0o700)
     try:
         directory = _open_directory(path)
@@ -171,6 +172,8 @@ def create_state_directory(path: Path) -> int:
 
 def _live_or_locked(state: Path) -> list[int] | None:
     """Lock a stale builder's state, or return ``None`` while its session or helper lives."""
+    import fcntl  # Unix-only; the module still imports on Windows.
+
     directory = _open_directory(state)
     held = [directory]
     try:
@@ -194,6 +197,8 @@ def _live_or_locked(state: Path) -> list[int] | None:
 @contextlib.contextmanager
 def _cache_lock(cache_root: Path):
     """Serialize sweeps with state-directory creation, so no sweep sees an unlocked new one."""
+    import fcntl  # Unix-only; the module still imports on Windows.
+
     descriptor = os.open(cache_root / ".lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
@@ -418,6 +423,8 @@ class PreparedBuilder:
             raise
 
     def _ready(self) -> dict:
+        import fcntl  # Unix-only; the module still imports on Windows.
+
         self.control.settimeout(30)
         record, descriptor, _ = self._packet()
         try:
@@ -476,7 +483,9 @@ class PreparedBuilder:
                 errors.append(error)
             for path in paths:
                 try:
-                    if path.exists():
+                    if path == self.rootless_state and path.exists():
+                        _remove_state(path)
+                    elif path.exists():
                         shutil.rmtree(path)
                 except OSError as error:
                     errors.append(error)
@@ -484,6 +493,18 @@ class PreparedBuilder:
                 os.close(self.state_lock)
                 self.state_lock = None
         return errors
+
+
+def _remove_state(path: Path) -> None:
+    """Remove a session's state under its directory lock, so no sweep reclaims it midway."""
+    import fcntl  # Unix-only; the module still imports on Windows.
+
+    directory = _open_directory(path)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        shutil.rmtree(path)
+    finally:
+        os.close(directory)
 
 
 def _reap_helper(process: subprocess.Popen) -> None:

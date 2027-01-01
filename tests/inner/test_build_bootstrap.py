@@ -53,6 +53,7 @@ from omnigent.sandbox.build_launch import (
     prepare_builder,
     proxy_environment,
     refuse_write_grants,
+    sweep_stale_builders,
     trusted_path,
 )
 from omnigent.sandbox.build_policy import daemon_configuration
@@ -752,6 +753,43 @@ def test_state_directory_is_never_reused(planted: str, tmp_path: Path) -> None:
         create_state_directory(state)
     assert [entry.name for entry in elsewhere.iterdir()] == ["canary"]
     assert state.is_symlink() if planted == "symlink" else (state / "canary").exists()
+
+
+def test_teardown_survives_a_concurrent_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sweep that runs once the session lock is gone leaves teardown's removal to it."""
+    state = tmp_path / ".builder-example-rootless"
+    (tmp_path / ".builder-example").mkdir()
+    control, child = socket.socketpair()
+    builder = PreparedBuilder(
+        tmp_path / ".builder-example",
+        state,
+        (),
+        control,
+        child,
+        state_lock=create_state_directory(state),
+    )
+    remove = shutil.rmtree
+    swept: list[bool] = []
+
+    def remove_with_sweep(path: Path, *args, **kwargs) -> None:
+        if path == state and not swept:
+            swept.append(True)
+            (state / "session.lock").unlink()  # Teardown's removal has reached the lock.
+            sweep_stale_builders(tmp_path, (tmp_path / "rootlesskit", Path(sys.executable)))
+            assert state.exists()
+        remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(build_launch.shutil, "rmtree", remove_with_sweep)
+    builder.close()
+    assert swept and not list(tmp_path.iterdir())
+
+
+def test_launcher_imports_without_fcntl() -> None:
+    """Windows has no fcntl; importing the launcher must still work so test collection skips."""
+    probe = "import sys; sys.modules['fcntl'] = None; import omnigent.sandbox.build_launch"
+    subprocess.run([sys.executable, "-c", probe], check=True, timeout=60)
 
 
 # Pinned release hosts the tool cache downloads from, through a filtered egress proxy.
