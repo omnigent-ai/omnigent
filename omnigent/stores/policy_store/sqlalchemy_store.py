@@ -479,7 +479,9 @@ class SqlAlchemyPolicyStore(PolicyStore):
                     null_stmt = null_stmt.where(
                         keyset_after(dialect_name, (SqlPolicy.id,), (after_id,))
                     )
-                null_stmt = null_stmt.order_by(asc(SqlPolicy.id)).limit(
+                # Ordering by (session_id, id) lets PostgreSQL satisfy the NULL slice
+                # directly from ix_policies_scope_session without residual filtering.
+                null_stmt = null_stmt.order_by(asc(SqlPolicy.session_id), asc(SqlPolicy.id)).limit(
                     _LIST_DEFAULT_POLICIES_PAGE_SIZE
                 )
                 with self._unshared_session("list_default_policies") as session:
