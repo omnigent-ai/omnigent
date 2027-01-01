@@ -1,4 +1,4 @@
-"""Shared clocks and direct row inspection support the remaining beta contracts."""
+"""Shared clocks, payload-overflow text and direct row inspection support beta contracts."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def stored_payload_overflow_text() -> str:
     """Return seeded ASCII under the memory text cap that still overflows the stored payload.
 
     Control characters grow under JSON escaping and random text barely compresses, so
-    16,352 text bytes store as about 16,925 against the 16,383-byte payload cap.
+    text below the text cap still exceeds the stored-payload cap.
     """
     randomizer = random.Random(80)
     text = "".join(chr(randomizer.randrange(128)) for _ in range(MAX_TEXT_BYTES - 32))
