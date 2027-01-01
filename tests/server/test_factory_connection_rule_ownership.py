@@ -11,7 +11,7 @@ from typing import Any, Literal, cast
 import pytest
 from fastapi import FastAPI, Request
 from pydantic import ValidationError
-from sqlalchemy import Engine, event, insert, select
+from sqlalchemy import Engine, event, insert, select, update
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.envelope import (
@@ -51,6 +51,10 @@ from omnigent.factory.managed_tasks import (
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.routes.scheduled_task_permissions import (
+    ConnectionOwner,
+    owns_scheduled_task,
+)
 from omnigent.server.routes.scheduled_tasks import (
     CreateScheduledTaskRequest,
     UpdateScheduledTaskRequest,
@@ -440,6 +444,9 @@ def test_personal_headers_do_not_claim_ownership(
         personal = tasks.update(personal.id, state=state, guard=guard)
         assert personal.state == state
     if copied:
+        # A task that became a team's since it was read has changed.
+        with pytest.raises(OmnigentError, match="changed; retry"):
+            manager_mutation_guard(request, personal, "edit")(replace(personal, owner_team="t"))
         with pytest.raises(
             OmnigentError, match="Slack link" if provider == "slack" else "managed by a connection"
         ):
@@ -460,6 +467,38 @@ def test_personal_headers_do_not_claim_ownership(
         permissions.grant_for_scheduled_task("reader@example.test", personal.id, LEVEL_READ)
     guard = manager_mutation_guard(request, personal, "delete")
     tasks.delete(personal.id, guard=guard)
+
+
+_TASKS = {"x": ("x", None), "local": (None, None), "team": (None, "t"), "creator": ("x", "t")}
+
+
+@pytest.mark.parametrize(
+    ("owner", "owned"),
+    [
+        ("x", {"x"}),
+        (ConnectionOwner("user", "x"), {"x"}),
+        (None, {"local"}),
+        (ConnectionOwner("user", RESERVED_USER_LOCAL), {"local"}),
+        (ConnectionOwner("team", "t"), {"team", "creator"}),
+        (ConnectionOwner("team", "u"), set()),
+        (ConnectionOwner("team", None), set()),
+    ],
+)
+def test_owners_match_tasks_by_kind(owner: Any, owned: set[str]) -> None:
+    """A team owns only its tasks, and no person owns a team's task, its creator included.
+    A team's task skips the account check, and a deleted one is owned only when asked."""
+    from omnigent.db.account_authority import account_authority_scope
+    from tests.server.scheduled.test_fire import _task
+
+    for name, (user_id, owner_team) in _TASKS.items():
+        task = _task(user_id=user_id, owner_team=owner_team, account_generation="old")
+        assert owns_scheduled_task(task, owner) is (name in owned), name
+        deleted = replace(task, state="deleted")
+        assert not owns_scheduled_task(deleted, owner)
+        assert owns_scheduled_task(deleted, owner, include_deleted=True) is (name in owned)
+        with account_authority_scope("x", "new"):
+            renewed = name in owned and owner_team is not None
+            assert owns_scheduled_task(task, owner) is renewed, name
 
 
 def test_managed_list_batches_distinct_documents(
@@ -712,15 +751,32 @@ def test_managed_watcher_lock_with_hidden_connections(
             disabled.close()
 
 
-@pytest.mark.parametrize("overflow", [False, True])
+@pytest.mark.parametrize(
+    ("watcher", "owner_team", "overflow"),
+    [
+        ("current", None, False),
+        ("current", "team-a", False),
+        ("retiring", "team-a", False),
+        ("current", None, True),
+    ],
+)
 def test_deleting_a_project_stops_its_rule_watchers(
-    connections: Any, db_uri: str, overflow: bool
+    connections: Any, db_uri: str, watcher: str, owner_team: str | None, overflow: bool
 ) -> None:
-    """Deletion stops a rule's watcher as its account's user, not as the rule's creator."""
+    """Deletion stops a rule's watcher as its account's user, not as the rule's creator. A
+    team's watcher that user created, current or retiring, stops as the team's."""
+    from omnigent.db.db_models import SqlScheduledTask
+
     request, project, beta, tasks, permissions = connections
     factory = request.app.state.factory
     factory.slack_manager_tasks, factory.slack_manager_permissions = lambda: tasks, permissions
-    task, expected = _owned(connections, "jira", "current", owner="owner@example.test")
+    task, expected = _owned(connections, "jira", watcher, owner="owner@example.test")
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            update(SqlScheduledTask)
+            .where(SqlScheduledTask.id == task.id)
+            .values(owner_team=owner_team)
+        )
     rule = beta.get_doc_after_gate(project, "connection_rule", expected["connection_id"])
     created = {**rule.payload, "created_by": "creator@example.test"}
     assert beta.put_doc(project, "connection_rule", rule.key, created)

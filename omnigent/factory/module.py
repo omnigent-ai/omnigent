@@ -234,8 +234,9 @@ def _settings_response(
         beta_available=factory.beta_ready(),
         owner_handoffs_available=factory.owner_handoffs_enabled(),
     )
-    # Whether a new Slack link on the project passes its team or sharing-pilot check.
-    view["slack_connection_available"] = False
+    # Whether a new Slack link on the project passes its team or sharing-pilot check, and
+    # whether this person has the creator's controls.
+    view["slack_connection_available"] = view["creator_controls"] = False
     if view["beta_available"]:
         try:
             team = factory_team(factory, project)
@@ -245,6 +246,9 @@ def _settings_response(
         else:
             view["slack_connection_available"] = new_link_allowed(
                 app_state, project.user_id, team=team
+            )
+            view["creator_controls"] = caller.source_session_id is None and (
+                caller.has_creator_controls(team)
             )
     if caller.is_owner:
         view["approval_delegation"] = factory.uses_sql_sharing()
