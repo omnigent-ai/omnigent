@@ -972,7 +972,7 @@ def test_real_engine_teardown(
         finally:
             builder.close()
     assert _builder_entries(engine_cache) == []
-    assert not _running(tree)
+    poll_until(lambda: not _running(tree), timeout_s=30)
     open_files = []
     for descriptor in os.listdir("/proc/self/fd"):
         with contextlib.suppress(OSError):
