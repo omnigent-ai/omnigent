@@ -598,3 +598,19 @@ def test_sparse_stream_purge_uses_the_stream_led_index(
             assert "Sort" not in plan and "Seq Scan" not in plan, plan
 
     assert_index_seek()
+
+
+def test_delivery_page_scans_carry_both_mysql_hints(
+    store: SqlAlchemyBetaFactoryStore, project: str
+) -> None:
+    def operation() -> None:
+        assert store.recount_delivery_backlog(project).recounted
+        assert store.disconnect_connection_deliveries(project, uuid.uuid4().hex).disconnected
+
+    compiled: list[str] = []
+    _query_hints(store._engine, operation, {("beta_factory_docs", "PRIMARY")}, compiled=compiled)
+    scans = [sql for sql in compiled if "ORDER BY beta_factory_docs.doc_key" in sql]
+    # Recount's scan follows its kind lock; disconnect's follows an unlocked read.
+    assert ["FOR UPDATE" in sql for sql in scans] == [False, True]
+    # MySQL ignores the execution-time hint on a locking read; its 100-row page bounds it.
+    assert all(sql.startswith("SELECT /*+ MAX_EXECUTION_TIME(1000) */") for sql in scans)
