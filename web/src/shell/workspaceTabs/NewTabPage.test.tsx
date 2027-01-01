@@ -151,7 +151,7 @@ describe("NewTabPage", () => {
   it("shows no shell rows until searched, including shells beyond the old limit", async () => {
     const { onRunCommand } = renderPage({ facts: manyShellFacts });
     expect(screen.queryByRole("option", { name: /^bash/ })).toBeNull();
-    expect(screen.queryByRole("option", { name: /^sh$/ })).toBeNull();
+    expect(screen.queryByRole("option", { name: /^shTerminal/ })).toBeNull();
     await userEvent.type(appList()!, "sh");
     expect(screen.getByRole("option", { name: /^shTerminal/ })).toBeInTheDocument();
     await userEvent.clear(appList()!);
@@ -191,6 +191,30 @@ describe("NewTabPage", () => {
     await userEvent.keyboard("{Escape}");
     expect(appList()).toHaveFocus();
     expect(onDismiss).not.toHaveBeenCalled();
+  });
+
+  it("keeps the menu closed when Terminal comes back after going offline with it open", async () => {
+    const page = (connect: "offline" | undefined) => (
+      <TooltipProvider>
+        <NewTabPage
+          commands={workspaceOpenCommands(
+            connect ? { ...baseFacts, shells: { ...baseFacts.shells!, connect } } : baseFacts,
+          )}
+          textSearch={false}
+          onTextSearch={vi.fn()}
+          onOpenPlace={vi.fn()}
+          onRunCommand={vi.fn()}
+        />
+      </TooltipProvider>
+    );
+    const { rerender } = render(page(undefined));
+    await userEvent.click(screen.getByRole("button", { name: "Choose another shell" }));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    rerender(page("offline"));
+    expect(screen.queryByRole("menu")).toBeNull();
+    rerender(page(undefined));
+    expect(await screen.findByRole("button", { name: "Choose another shell" })).toBeInTheDocument();
+    expect(screen.queryByRole("menu")).toBeNull();
   });
 
   it("navigates the menu using arrow keys", async () => {
@@ -462,13 +486,15 @@ describe("New tab analytics", () => {
     await userEvent.type(appList()!, "bash");
     await userEvent.keyboard("{Enter}");
     expect(onRunCommand).toHaveBeenCalledTimes(2);
-    expect(analytics.mock.calls.map(([event]) => event.componentId)).toEqual([
-      "workspace.new_tab.files",
-      "workspace.new_tab.space_existing",
-      "workspace.new_tab.recent",
-      "workspace.new_tab.shell",
-      "workspace.new_tab.shell",
-    ]);
+    expect(analytics.mock.calls).toEqual(
+      ["files", "space_existing", "recent", "shell", "shell"].map((category) => [
+        {
+          type: "click",
+          componentId: `workspace.new_tab.${category}`,
+          componentKind: undefined,
+        },
+      ]),
+    );
   });
 
   it("records keyboard and menu default terminal picks once each", async () => {

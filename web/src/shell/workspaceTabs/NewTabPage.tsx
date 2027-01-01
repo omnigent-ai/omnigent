@@ -229,6 +229,8 @@ export function NewTabPage({
   const canChooseShell =
     shellChoices.length > 1 &&
     rootEntries.some((entry) => entry.id === "terminal" && !entry.disabledReason);
+  // A menu that closed because Terminal went away stays closed when it comes back.
+  if (shellMenuOpen && !canChooseShell) setShellMenuOpen(false);
 
   const trackPick = (id: string) => trackClick(`workspace.new_tab.${pickCategory(id)}`);
 
