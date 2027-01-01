@@ -2058,6 +2058,7 @@ def test_watch_rescan_d1_bind_limit_statement_count(
     ids, children, _ = _seed_d1_watch(stores, comment_store, 200, shape)
     engine = stores[0]._engine
     if shape == "plain":
+        # The plain shape has no children or families.
         with engine.begin() as connection:
             connection.execute(
                 sa.delete(SqlConversationMetadata).where(

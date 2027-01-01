@@ -2663,9 +2663,16 @@ def test_conditional_write_defaults_check_only_the_sessions_own_grant() -> None:
     assert writes == [("grant", "alice@example.com", "conv")]
 
 
-@pytest.mark.parametrize("user_id", [None, "z@example.test"])
-@pytest.mark.parametrize("with_after", [False, True])
-@pytest.mark.parametrize("case", ["at-limit", "over-limit", "flag-off", "sqlite"])
+@pytest.mark.parametrize(
+    "user_id,with_after,case",
+    [
+        (user_id, with_after, case)
+        for user_id in (None, "z@example.test")
+        for with_after in (False, True)
+        for case in ("at-limit", "over-limit", "flag-off", "sqlite")
+    ]
+    + [(None, True, "mixed-cursors")],
+)
 def test_session_permissions_d1_bind_limit(store, db_uri, monkeypatch, user_id, with_after, case):
     """D1 bind-limit batches preserve grants and cursor filters."""
     from omnigent.server.feature_flags import Feature
@@ -2674,14 +2681,15 @@ def test_session_permissions_d1_bind_limit(store, db_uri, monkeypatch, user_id, 
 
     fixed = 1 + (user_id is not None)
     at_limit = (100 - fixed) // (3 if with_after else 1)
-    count = at_limit + (case != "at-limit")
+    count = 52 if case == "mixed-cursors" else at_limit + (case != "at-limit")
     conversations = SqlAlchemyConversationStore(db_uri)
     ids = [conversations.create_conversation().id for _ in range(count)]
     for user in ("a@example.test", "z@example.test"):
         store.ensure_user(user)
         for cid in ids:
             store.grant(user, cid, LEVEL_READ)
-    after = dict.fromkeys(ids, "a@example.test") if with_after else None
+    cursor_ids = ids[::2] if case == "mixed-cursors" else ids
+    after = dict.fromkeys(cursor_ids, "a@example.test") if with_after else None
     if after is not None:
         after["missing"] = "z@example.test"
     monkeypatch.setattr(
@@ -2696,10 +2704,12 @@ def test_session_permissions_d1_bind_limit(store, db_uri, monkeypatch, user_id, 
             actual = store.list_for_sessions(ids, user_id=user_id, after_user_ids=after)
     assert actual == expected
     assert list(actual) == ids
-    expected_users = (
-        ["z@example.test"] if with_after or user_id else ["a@example.test", "z@example.test"]
-    )
     for cid, grants in actual.items():
+        expected_users = (
+            ["z@example.test"]
+            if (after and cid in after) or user_id
+            else ["a@example.test", "z@example.test"]
+        )
         assert sorted(grant.user_id for grant in grants) == expected_users
         assert all(grant.conversation_id == cid and grant.level == LEVEL_READ for grant in grants)
     reads = [s for s in statements if s.sql.startswith("SELECT")]
@@ -2707,7 +2717,7 @@ def test_session_permissions_d1_bind_limit(store, db_uri, monkeypatch, user_id, 
         assert [(s.sql, s.parameters) for s in statements] == [
             (s.sql, s.parameters) for s in baseline
         ]
-    if case in ("at-limit", "over-limit"):
+    if case in ("at-limit", "over-limit", "mixed-cursors"):
         assert max(len(s.parameters) for s in statements) <= 100
         assert len(reads) == (1 if case == "at-limit" else 2)
     else:

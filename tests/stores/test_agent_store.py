@@ -1507,9 +1507,19 @@ def test_get_by_name_reads_at_most_two_rows_and_refuses_a_duplicate(
     assert lookups and all("LIMIT" in statement.upper() for statement in lookups), lookups
 
 
-@pytest.mark.parametrize("include_project", [False, True])
 @pytest.mark.parametrize(
-    "case,count", [("at-limit", 99), ("over-limit", 100), ("flag-off", 120), ("sqlite", 120)]
+    "include_project,case,count",
+    [
+        (include_project, case, count)
+        for include_project in (False, True)
+        for case, count in (
+            ("at-limit", 99),
+            ("over-limit", 100),
+            ("flag-off", 120),
+            ("sqlite", 120),
+        )
+    ]
+    + [(True, "project", 101)],
 )
 def test_agents_get_many_d1_bind_limit(agent_store, monkeypatch, include_project, case, count):
     """D1 bind-limit batches preserve agents, including project fields."""
@@ -1521,8 +1531,11 @@ def test_agents_get_many_d1_bind_limit(agent_store, monkeypatch, include_project
         agent_store.create(
             agent_id=f"{i + 1:032x}", name=f"Agent {i}", bundle_location=f"bundle/{i}"
         )
-        for i in range(count - 1)
+        for i in range(count - 1 - (case == "project"))
     ]
+    if case == "project":
+        project_id = _project(agent_store.storage_location)
+        agents.append(_in_project(agent_store, "project-agent", project_id))
     ids = [a.id for a in agents] + ["f" * 32]
     monkeypatch.setattr(
         agent_store._engine.dialect, "name", "sqlite" if case == "sqlite" else "cloudflare_d1"
@@ -1535,12 +1548,14 @@ def test_agents_get_many_d1_bind_limit(agent_store, monkeypatch, include_project
         with record_bound_statements([agent_store._engine]) as statements:
             actual = agent_store.get_many(ids, include_project=include_project)
     assert actual == expected == {a.id: a for a in agents}
+    if case == "project":
+        assert actual[agents[-1].id].project_id == project_id
     reads = [s for s in statements if s.sql.startswith("SELECT")]
     if case == "at-limit":
         assert [(s.sql, s.parameters) for s in statements] == [
             (s.sql, s.parameters) for s in baseline
         ]
-    if case in ("at-limit", "over-limit"):
+    if case in ("at-limit", "over-limit", "project"):
         assert max(len(s.parameters) for s in statements) <= 100
         assert len(reads) == (1 if count == 99 else 2)
     else:

@@ -15650,17 +15650,21 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         assert not proofs & store.get_conversation(fork.id).labels.keys()
 
 
-@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
 @pytest.mark.parametrize(
-    "case,count",
+    "store_fixture,case,count",
     [
-        ("at-limit", 97),
-        ("labels-over", 98),
-        ("metadata-at-limit", 99),
-        ("both-over", 100),
-        ("flag-off", 120),
-        ("sqlite", 120),
-    ],
+        (store_fixture, case, count)
+        for store_fixture in ("conversation_store", "split_db_conversation_store")
+        for case, count in (
+            ("at-limit", 97),
+            ("labels-over", 98),
+            ("metadata-at-limit", 99),
+            ("both-over", 100),
+            ("flag-off", 120),
+            ("sqlite", 120),
+        )
+    ]
+    + [("split_db_conversation_store", "split-labels-d1", 98)],
 )
 def test_session_connectivity_d1_bind_limit(request, monkeypatch, store_fixture, case, count):
     """D1 bind-limit batches preserve connectivity and both label markers."""
@@ -15685,14 +15689,24 @@ def test_session_connectivity_d1_bind_limit(request, monkeypatch, store_fixture,
     engines = list(dict.fromkeys([store._engine, store._conv_engine]))
     for engine in engines:
         monkeypatch.setattr(
-            engine.dialect, "name", "sqlite" if case == "sqlite" else "cloudflare_d1"
+            engine.dialect,
+            "name",
+            "sqlite"
+            if case == "sqlite" or (case == "split-labels-d1" and engine is store._engine)
+            else "cloudflare_d1",
         )
     with serving_features(set()) as active:
-        with record_bound_statements(engines) as baseline:
+        with (
+            record_bound_statements(engines) as baseline,
+            record_bound_statements([store._engine]) as metadata_baseline,
+        ):
             expected = store.get_session_connectivity(query_ids)
         if case != "flag-off":
             active.add(Feature.BOUNDED_STORE_READS)
-        with record_bound_statements(engines) as statements:
+        with (
+            record_bound_statements(engines) as statements,
+            record_bound_statements([store._engine]) as metadata_statements,
+        ):
             actual = store.get_session_connectivity(query_ids)
     assert actual == expected
     assert set(actual) == set(ids)
@@ -15702,6 +15716,10 @@ def test_session_connectivity_d1_bind_limit(request, monkeypatch, store_fixture,
         assert actual[cid].needs_workspace == (cid == ids[0])
         assert actual[cid].imported == (cid == ids[-1])
     reads = [s for s in statements if s.sql.startswith("SELECT")]
+    if case == "split-labels-d1":
+        assert [(s.sql, s.parameters) for s in metadata_statements] == [
+            (s.sql, s.parameters) for s in metadata_baseline
+        ]
     if case not in ("flag-off", "sqlite"):
         assert max(len(s.parameters) for s in statements) <= 100
     if case in ("flag-off", "sqlite", "at-limit"):
