@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from omnigent.entities import Conversation, ScheduledTask, SessionPermission
 from omnigent.factory.beta.watcher_ownership import is_current_watcher, watcher_owned
+from omnigent.factory.connection_ids import WATCH_STATUSES, WatchStatus
 from omnigent.factory.managed_tasks import (
     ConnectionProvider,
     WatcherTarget,
@@ -29,10 +30,35 @@ from omnigent.stores.conversation_store import (
 # "starting" is a marked first start, or a start or Repair still in progress.
 WatcherState = Literal["needs_repair", "starting", "paused", "healthy", "lead_not_started"]
 WatcherAction = Literal["repair_watcher", "reconnect_account", "delivery_recovery"]
-GrantObservation = Literal["ok", "revoked", "unknown"]
+# Whether the watcher's account can read: a revoked grant, or a rule watcher's own report.
+GrantObservation = Literal["revoked", "unknown"] | WatchStatus
 # The connection marks the one watcher whose first start creates its session on its first fire.
 INITIALIZING_FIELD = "manager_initializing"
 START_FAILURE_FIELD = "manager_start_failure"
+# The read status a rule's watcher last reported, with the task that reported it.
+WATCH_STATUS_FIELD = "watch_status"
+# How an otherwise healthy watcher's reported status shows: an account that can't read needs
+# reconnecting, a watcher without tools needs Repair, and a gap in its reads is only noted.
+_REPORTED: Mapping[str, tuple[WatcherState, WatcherAction | None, str]] = {
+    "access_denied": (
+        "needs_repair",
+        "reconnect_account",
+        "{name} refused this watcher's account access to its source.",
+    ),
+    "account_mismatch": (
+        "needs_repair",
+        "reconnect_account",
+        "This watcher's {name} tools use another account than this rule's.",
+    ),
+    "tools_missing": ("needs_repair", "repair_watcher", "This watcher has no {name} tools."),
+    "history_unavailable": (
+        "healthy",
+        None,
+        "This watcher couldn't read all {name} history since its last check.",
+    ),
+    "rate_limited": ("healthy", None, "{name} rate limited this watcher; it retries next run."),
+    "timeout": ("healthy", None, "A {name} read timed out; the watcher retries next run."),
+}
 # Bound the marked watcher's first start; Repair creates a watcher with a fresh clock.
 STARTING_TIMEOUT_SECONDS = 20 * 60
 # A connection's manager operation left this long may be taken over.
@@ -189,8 +215,10 @@ def observed_watcher_health(
         return WatcherHealth("needs_repair", reason=unsupported_watcher(provider))
     source: Conversation | None = None
     shared = usable = False
+    grant: GrantObservation = "unknown"
     if task is not None and watcher_owned(provider, payload, task):
         owned: ScheduledTask = task
+        grant = watch_status(payload, owned) or grant
         shared = task_has_grants(owned.id)
         source = session(owned.session_id) if owned.session_id else None
         if source is not None:
@@ -212,6 +240,7 @@ def observed_watcher_health(
         task_has_grants=shared,
         session_usable=usable,
         canonical=configuration,
+        grant=grant,
         can_manage=can_manage,
     )
 
@@ -227,6 +256,15 @@ def start_failure(payload: dict[str, Any], task: ScheduledTask) -> str | None:
         reason = failure.get("reason")
         return reason if isinstance(reason, str) else None
     return None
+
+
+def watch_status(payload: Mapping[str, Any], task: ScheduledTask) -> WatchStatus | None:
+    """The read status *task* last reported; a later watcher never inherits another's."""
+    reported = payload.get(WATCH_STATUS_FIELD)
+    if not isinstance(reported, dict) or reported.get("task_id") != task.id:
+        return None
+    status = reported.get("status")
+    return status if status in WATCH_STATUSES else None
 
 
 def watcher_health(
@@ -245,7 +283,8 @@ def watcher_health(
 ) -> WatcherHealth:
     """Evaluate observations a caller already read; *payload* is the connection's document.
 
-    Revoked grants come first; readers get no action.
+    Revoked grants come first; a rule watcher's reported read status changes only an
+    otherwise healthy watcher's health. Readers get no action.
     *lead_started* is called at most once, and only when the answer depends on it.
     """
 
@@ -319,6 +358,9 @@ def watcher_health(
         return WatcherHealth("healthy", reason=reason)
 
     health = WatcherHealth("needs_repair", "reconnect_account") if grant == "revoked" else decide()
+    if health == WatcherHealth("healthy") and grant in _REPORTED:
+        state, action, reason = _REPORTED[grant]
+        health = WatcherHealth(state, action, reason.format(name=provider.name))
     return health if can_manage else replace(health, action=None)
 
 

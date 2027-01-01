@@ -22,6 +22,7 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionRule,
     ConnectionRuleUnreadableError,
     parse_first_line,
+    parse_status_line,
     read_connection_rule,
 )
 from omnigent.factory.beta.receipt_delivery import deliver_receipt
@@ -30,7 +31,10 @@ from omnigent.factory.beta.reply_settings import (
     bot_reply_instructions,
     reply_settings,
 )
+from omnigent.factory.beta.store import require_decoded_limit
+from omnigent.factory.beta.watcher_health import WATCH_STATUS_FIELD
 from omnigent.factory.connection_deliveries import ConnectionDelivery
+from omnigent.factory.connection_ids import WatchStatus
 from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, ProjectIdentity
 from omnigent.factory.instructions import fenced_data
@@ -341,6 +345,32 @@ def _readable_rule(payload: dict[str, Any] | None) -> ConnectionRule | None:
         return None
 
 
+def _record_status(factory: FactoryRuntime, forward: RuleForward, status: WatchStatus) -> bool:
+    """Keep the read status the rule's current watcher reports, fenced by its task as an accept
+    is; an unchanged one writes nothing. False when the watcher is no longer current."""
+    rule, task_id = forward.rule, forward.task_id
+    reported = {"task_id": task_id, "status": status}
+    if rule.extra.get(WATCH_STATUS_FIELD) == reported:
+        return True
+
+    def change(current: dict[str, Any]) -> dict[str, Any] | None:
+        if current.get(WATCH_STATUS_FIELD) == reported:
+            return None
+        changed = {**current, WATCH_STATUS_FIELD: reported}
+        require_decoded_limit("connection_rule", changed, label="A connection rule")
+        return changed
+
+    stored = factory.beta.update_doc(
+        rule.project_id,
+        "connection_rule",
+        rule.id,
+        change,
+        matches=lambda current: managed_task_run_allowed(current, task_id),
+        return_payload=True,
+    )
+    return stored is not None
+
+
 @dataclass(frozen=True)
 class RuleForward:
     """A rule watcher's checked forward, which reaches the Lead only as its receipt's turn."""
@@ -378,7 +408,14 @@ async def forward_occurrence(
     """
     text = session_message_text(message)
     rule = forward.rule
-    occurrence = parse_first_line(rule, text.partition("\n")[0])
+    first = text.partition("\n")[0]
+    status = parse_status_line(rule, first)
+    if status is not None:
+        # A status line reaches no one: it only changes how Connections shows the watcher.
+        if not await asyncio.to_thread(_record_status, factory, forward, status):
+            raise OmnigentError(FORWARDING_UNAVAILABLE, code=ErrorCode.FORBIDDEN)
+        return {"queued": False, "status": status}
+    occurrence = parse_first_line(rule, first)
     if occurrence is None:
         raise OmnigentError(UNRECOGNIZED_FIRST_LINE, code=ErrorCode.INVALID_INPUT)
     if level_cap is not None and not cap_kept:

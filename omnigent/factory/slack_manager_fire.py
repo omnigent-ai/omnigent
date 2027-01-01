@@ -81,12 +81,14 @@ async def manager_fire_preflight(
         MANAGER_CHECKPOINT,
         MANAGER_CHECKPOINT_CLAIM,
         MANAGER_RECOVERY,
+        MANAGER_RULE_NOTE,
     )
 
-    # Each run names only the checkpoint and record its own binding read carries.
+    # Each run names only the checkpoint, record and rule note its own binding read carries.
     MANAGER_CHECKPOINT.set(None)
     MANAGER_CHECKPOINT_CLAIM.set(None)
     MANAGER_RECOVERY.set(None)
+    MANAGER_RULE_NOTE.set(None)
     PREFLIGHT_MARKED.set(None)
     target = watcher_target(task.prompt)
     if target is None:
@@ -150,14 +152,21 @@ async def manager_fire_preflight(
 
 
 def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any) -> None:
-    """Name a replaced manager's checkpoint, or its saved record, from the preflight read."""
+    """Name a replaced manager's checkpoint, or its saved record, and a rule's note, from the
+    preflight read."""
+    from omnigent.factory.beta.connection_rules import (
+        ConnectionRuleUnreadableError,
+        read_connection_rule,
+    )
     from omnigent.factory.beta.repair_checkpoint import CHECKPOINT_FIELD, CHECKPOINT_TASK_FIELD
     from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_note
     from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD
+    from omnigent.factory.beta.watcher_prompt import rule_run_note
     from omnigent.server.scheduled.source_session import (
         MANAGER_CHECKPOINT,
         MANAGER_CHECKPOINT_CLAIM,
         MANAGER_RECOVERY,
+        MANAGER_RULE_NOTE,
     )
 
     del app_state
@@ -169,6 +178,12 @@ def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any
         # Carried until this start binds, so a retried start carries it too.
         MANAGER_RECOVERY.set(recovery_note(record))
     target = watcher_target(task.prompt)
+    if target is not None and target.kind == "connection_rule":
+        try:
+            MANAGER_RULE_NOTE.set(rule_run_note(read_connection_rule(payload)))
+        except ConnectionRuleUnreadableError:
+            # Every forward of an unreadable rule is refused, with or without its note.
+            _logger.warning("Watcher %s's rule can't be read for its run note", task.id)
     value = payload.get(CHECKPOINT_FIELD)
     if (
         target is None

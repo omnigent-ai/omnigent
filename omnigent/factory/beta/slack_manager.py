@@ -41,6 +41,7 @@ from omnigent.factory.beta.watcher_health import (
     INITIALIZING_FIELD,
     NEEDS_REPAIR,
     START_FAILURE_FIELD,
+    WATCH_STATUS_FIELD,
     WatcherHealth,
     health_view,
     holds_manager_operation,
@@ -293,8 +294,9 @@ def _binding_problem(
     if payload.get("desired_state", "active") != "active":
         return run_refusal(provider, WatcherHealth("paused"))
     # Firing doesn't wait for the Lead, so its check is skipped. Every caller handles a held
-    # marker itself, so judge the watcher without it.
-    unmarked = {**payload, "manager_operation": None}
+    # marker itself, so judge the watcher without it. A reported read status never holds
+    # polling: only a later run can report that the watcher reads again.
+    unmarked = {**payload, "manager_operation": None, WATCH_STATUS_FIELD: None}
     health = _observed_health(factory, target, unmarked, task, lambda: True, read)
     if health.state == "starting":
         # A failed start's session is capped by the fire's own read of its attempts.

@@ -3010,17 +3010,25 @@ BOUND_CONNECTED_POLL_STATEMENTS = 45
 # Guards the connected-host poll's cost; a reviewer would miss an added per-poll read because
 # the gate change looks behaviour-neutral.
 @pytest.mark.asyncio
-async def test_a_bound_connected_watcher_poll_runs_the_same_statements(make: Any) -> None:
+async def test_a_bound_connected_watcher_poll_runs_the_same_statements_and_text(
+    make: Any,
+) -> None:
     app, _client, _project, _binding, task = await _manager(make)
-    await _fire(app, task)
+    prompts: list[str] = []
+    await _fire(app, task, prompts=prompts)
     # Real polls are minutes apart, so each one writes its last_run_at stamp.
     app.state.scheduled_task_store.update(task.id, last_run_at=1)
     with recorded_statements(engines=[sa.Engine]) as statements:
-        delivered, _run = await _fire(app, task)
+        delivered, _run = await _fire(app, task, prompts=prompts)
     assert len(delivered) == 1
     # A fresh pooled connection's PRAGMAs depend on pool timing, not on the poll's work.
     queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
     assert len(queries) == BOUND_CONNECTED_POLL_STATEMENTS, "\n".join(queries)
+    # Every run adds the same notes to the saved prompt, word for word.
+    added = {prompt.removeprefix(task.prompt.rstrip()) for prompt in prompts}
+    assert [hashlib.sha256(text.encode()).hexdigest() for text in added] == [
+        "a030ae68bada47a3648899318ada1b262beb9f8403040203c0f984cde3f20168"
+    ]
 
 
 # Queries one link's view runs with its watcher, by the watcher's team, excluding PRAGMAs.

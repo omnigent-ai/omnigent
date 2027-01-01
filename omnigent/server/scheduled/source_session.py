@@ -71,6 +71,8 @@ MANAGER_CHECKPOINT_CLAIM: ContextVar[tuple[WatcherTarget, str] | None] = Context
 )
 # A replaced sandbox manager's saved record, already fenced; set per run by the fire path.
 MANAGER_RECOVERY: ContextVar[str | None] = ContextVar("manager_recovery", default=None)
+# A rule watcher's note from its rule, which every run carries; set per run by the fire path.
+MANAGER_RULE_NOTE: ContextVar[str | None] = ContextVar("manager_rule_note", default=None)
 
 
 def run_prompt_text(task: ScheduledTask) -> str:
@@ -82,6 +84,7 @@ def run_prompt_text(task: ScheduledTask) -> str:
         when it has none. A Factory Slack manager's run also carries the sender
         facts and forwards notes, which its saved prompt doesn't hold. A team
         project's manager gets the bot read tool's note in place of sender facts.
+        A rule watcher's run carries its rule's note instead.
     """
     text = task.prompt
     if task.source_session_id is not None:
@@ -96,7 +99,8 @@ def run_prompt_text(task: ScheduledTask) -> str:
     if recovery is not None:
         text = f"{text.rstrip()}\n\n{recovery}"
     if target.kind != "slack_binding":
-        return text
+        rule_note = MANAGER_RULE_NOTE.get()
+        return text if rule_note is None else f"{text.rstrip()}\n\n{rule_note}"
     sender = MANAGER_SENDER_FACTS_NOTE if task.owner_team is None else TEAM_SLACK_READ_NOTE
     return f"{text.rstrip()}\n\n{sender}\n\n{MANAGER_FORWARD_NOTE}"
 

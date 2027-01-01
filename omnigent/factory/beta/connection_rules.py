@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import asdict, dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from omnigent.factory.beta.kinds import (
     DOC_KINDS,
@@ -20,7 +20,12 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     require_decoded_limit,
 )
-from omnigent.factory.connection_ids import EVENT_IDS, SOURCE_SCOPED_ITEM_IDS
+from omnigent.factory.connection_ids import (
+    EVENT_IDS,
+    SOURCE_SCOPED_ITEM_IDS,
+    WATCH_STATUSES,
+    WatchStatus,
+)
 from omnigent.factory.connectors.types import RuleProvider, SourceOccurrence
 from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS, first_line_source
 from omnigent.server.auth import canonical_owner
@@ -137,25 +142,44 @@ def source_scope_key(provider: str, source_scope: dict[str, Any]) -> str | None:
     return None
 
 
+def _source_line(rule: ConnectionRule, rest: str, line: str) -> tuple[str, re.Match[str]] | None:
+    """The source *rule*'s lines name and *line*'s match, when *line* opens "<name> <source>"
+    naming that source and then matches *rest*."""
+    provider = PROVIDERS[rule.provider]
+    definition = provider.first_line
+    source = first_line_source(provider, rule.source_scope)
+    if definition is None or source is None:
+        return None
+    match = re.fullmatch(f"{re.escape(provider.name)} ({definition.source_pattern}){rest}", line)
+    if match is None or match[1].casefold() != source.casefold():
+        return None
+    return source, match
+
+
+def parse_status_line(rule: ConnectionRule, line: str) -> WatchStatus | None:
+    """The status a watcher's line "<name> <source> status <code>" reports for *rule*."""
+    found = _source_line(rule, f" status ({'|'.join(WATCH_STATUSES)})", line)
+    return cast(WatchStatus, found[1][2]) if found is not None else None
+
+
 def parse_first_line(rule: ConnectionRule, line: str) -> SourceOccurrence | None:
     """The occurrence a forward's first line names, or None when it isn't one of *rule*'s.
 
     The URL is built from the rule, never taken from the line, whose text is untrusted. An
     event with its own id carries it after the event, and no other event carries one.
     """
-    provider = PROVIDERS[rule.provider]
-    definition = provider.first_line
-    source = first_line_source(provider, rule.source_scope)
-    if definition is None or source is None:
+    definition = PROVIDERS[rule.provider].first_line
+    if definition is None:
         return None
-    match = re.fullmatch(
-        f"{re.escape(provider.name)} ({definition.source_pattern})"
+    found = _source_line(
+        rule,
         f"{re.escape(definition.separator)}([1-9][0-9]{{0,9}}) ([a-z_]{{1,64}})"
         r"(?: (\S{1,128}))? (\S{1,2048})",
         line,
     )
-    if match is None or match[1].casefold() != source.casefold() or match[3] not in rule.events:
+    if found is None or found[1][3] not in rule.events:
         return None
+    source, match = found
     number, token = match[2], match[4]
     ids = EVENT_IDS[rule.provider].get(match[3])
     if ids is None or not ids.carries(token):

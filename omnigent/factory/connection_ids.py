@@ -1,4 +1,5 @@
-"""The ids that name each watched event's item and occurrence, which never change.
+"""The ids that name each watched event's item and occurrence, which never change, and the
+statuses a rule's watcher reports about its reads.
 
 A rule watcher's first line carries them, and the providers' page parsers take them by the
 same rules. This module imports neither, so both can import it.
@@ -8,7 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Literal, NamedTuple, get_args
 
 #: Providers whose item numbers are unique only within their source, as GitHub's per repository.
 SOURCE_SCOPED_ITEM_IDS: frozenset[str] = frozenset({"github"})
@@ -71,3 +72,17 @@ def identity_event(provider: str, event: str) -> str:
     """The event an occurrence's identity names: its own, or the one it shares."""
     ids = EVENT_IDS.get(provider, {}).get(event)
     return ids.identity_event if ids is not None and ids.identity_event else event
+
+
+#: What a rule's watcher can report about its reads: they work, its account is refused or
+#: isn't the rule's, it has no tools, or a read left a gap.
+WatchStatus = Literal[
+    "ok",
+    "access_denied",
+    "account_mismatch",
+    "tools_missing",
+    "history_unavailable",
+    "rate_limited",
+    "timeout",
+]
+WATCH_STATUSES: tuple[WatchStatus, ...] = get_args(WatchStatus)

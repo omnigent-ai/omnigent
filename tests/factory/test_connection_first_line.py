@@ -15,9 +15,10 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionAccountRef,
     ConnectionRule,
     parse_first_line,
+    parse_status_line,
 )
 from omnigent.factory.beta.watcher_prompt import rule_watcher_configuration
-from omnigent.factory.connection_ids import EVENT_IDS
+from omnigent.factory.connection_ids import EVENT_IDS, WATCH_STATUSES
 from omnigent.factory.connectors.types import CAPABILITIES, RuleProvider, SourceOccurrence
 from omnigent.factory.managed_tasks import (
     PROVIDERS,
@@ -154,6 +155,24 @@ def test_a_first_line_naming_anything_but_the_rules_item_is_refused(
     provider: str, change: str
 ) -> None:
     assert parse_first_line(_rule(provider), REFUSED[provider][change]) is None
+
+
+@pytest.mark.parametrize("provider", sorted(WATCHED))
+def test_a_status_line_names_its_rules_source_and_one_known_code(provider: str) -> None:
+    rule, name = _rule(provider), PROVIDERS[provider].name
+    source = cast(str, first_line_source(PROVIDERS[provider], rule.source_scope))
+    for code in WATCH_STATUSES:
+        line = f"{name} {source} status {code}"
+        assert (parse_status_line(rule, line), parse_first_line(rule, line)) == (code, None)
+    # Another source, an unknown code, more text, no code, or an item's line.
+    refused = [
+        f"{name} {source}X status ok",
+        f"{name} {source} status unknown",
+        f"{name} {source} status ok now",
+        f"{name} {source} status",
+        first_line_text(PROVIDERS[provider], source, "12", rule.events[0], WATCHED[provider].url),
+    ]
+    assert [parse_status_line(rule, line) for line in refused] == [None] * len(refused)
 
 
 def test_a_jira_rule_without_a_stored_site_url_accepts_no_line() -> None:
