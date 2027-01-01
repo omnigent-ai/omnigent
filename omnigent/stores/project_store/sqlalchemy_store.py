@@ -916,18 +916,22 @@ class SqlAlchemyProjectStore(ProjectStore):
                     raise ValueError("after must be the id of one of your projects")
                 after = (cursor_row.created_at, cursor_row.id)
             collected: builtins.list[Project] = []
-            while len(collected) < target:
-                page_limit = min(_LIST_PROJECTS_PAGE_BATCH_SIZE, target - len(collected))
+            fetched = 0
+            while fetched < target:
+                page_limit = min(_LIST_PROJECTS_PAGE_BATCH_SIZE, target - fetched)
                 stmt = owner_page_statement(
                     dialect_name, user_id=user_id, limit=page_limit, after=after
                 ).with_hint(SqlProject, "FORCE INDEX (ix_projects_user_id)", dialect_name="mysql")
                 with session_maker("list_projects_page") as session:
                     page = list(session.execute(stmt).scalars().all())
-                collected.extend(project_entity(row) for row in page)
+                take = min(len(page), limit - len(collected))
+                if take > 0:
+                    collected.extend(project_entity(row) for row in page[:take])
+                fetched += len(page)
                 if len(page) < page_limit:
                     break
                 after = (page[-1].created_at, page[-1].id)
-            return collected[:limit], len(collected) > limit
+            return collected, fetched > limit
 
         with self._session("list_projects_page") as session:
             after = None
