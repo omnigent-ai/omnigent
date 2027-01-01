@@ -145,7 +145,7 @@ class McpPolicyAdapter:
             raise HTTPException(404, "MCP session is unavailable")
         if service_id == FACTORY_MCP_SERVICE:
             context = await self._authorize_factory(
-                request, conv, caller, bound_runner_only=bound_runner_only
+                request, conv, caller, bound_runner_only=bound_runner_only, ancestry=ancestry
             )
             return replace(context, authorized_caller=caller, ancestry=ancestry)
         spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, self.agent_store)
@@ -191,6 +191,7 @@ class McpPolicyAdapter:
         caller: str | None,
         *,
         bound_runner_only: bool = False,
+        ancestry: dict[str, Conversation | None] | None = None,
     ) -> McpPolicyContext:
         """Only the session's runner may reach Factory tools, and only while its gate is open.
 
@@ -208,30 +209,41 @@ class McpPolicyAdapter:
         project = None
         if tool_error is None:
             owner = None
-            if self.permission_store is not None:
-                bounded_owner = await asyncio.to_thread(
-                    self.conversation_store.get_session_owner_bounded, conv.root_conversation_id
-                )
-                if not bounded_owner.complete:
-                    raise OmnigentError(
-                        "The session owner cannot be resolved within the grant limit",
-                        code=ErrorCode.FORBIDDEN,
-                    )
-                owner = bounded_owner.user_id
             lineage_cap = None
             if conv.project_id is None and conv.parent_conversation_id is not None:
                 from omnigent.factory.access import inherited_board
 
                 try:
-                    inherited = await asyncio.to_thread(inherited_board, factory, conv, owner)
+                    # The walk reuses this request's parent rows and reads the family's
+                    # owner once, together with its grants, behind the live gate.
+                    inherited = await asyncio.to_thread(
+                        inherited_board,
+                        factory,
+                        conv,
+                        None,
+                        ancestry=ancestry,
+                        owner_is_root=self.permission_store is not None,
+                    )
                 except OmnigentError as exc:
                     if exc.code != ErrorCode.FORBIDDEN:
                         raise HTTPException(403, "Factory isn't on for this session") from None
                     raise
                 project, lineage_cap = inherited.project, inherited.level_cap
+                owner = inherited.owner
                 # The tool call in this request reuses the board instead of reading it again.
                 request.state.factory_inherited_board = (conv.id, inherited)
             else:
+                if self.permission_store is not None:
+                    bounded_owner = await asyncio.to_thread(
+                        self.conversation_store.get_session_owner_bounded,
+                        conv.root_conversation_id,
+                    )
+                    if not bounded_owner.complete:
+                        raise OmnigentError(
+                            "The session owner cannot be resolved within the grant limit",
+                            code=ErrorCode.FORBIDDEN,
+                        )
+                    owner = bounded_owner.user_id
                 project = await asyncio.to_thread(factory.session_events_project, conv.project_id)
             if project is None:
                 raise HTTPException(403, "Factory isn't on for this session")

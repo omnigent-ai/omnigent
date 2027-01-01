@@ -6,7 +6,12 @@ import json
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
+from sqlalchemy.orm import Session
 
+from omnigent.db.db_models import SqlConversationMetadata
+from omnigent.db.utils import get_or_create_engine
+from omnigent.factory.access import _INHERITED_LABELS
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, MCP_SELECTION_HEADER
 from omnigent.server.auth import (
@@ -41,6 +46,20 @@ def _child_of(
     """An execution child of *parent*, unfiled as the session create route leaves it."""
     parent_id, _ = _session_of(parent)
     return _agent_in(db_uri, project_id, parent_session_id=parent_id, sub_agent_name="worker")
+
+
+def _side_chat_of(db_uri: str, parent: dict[str, str]) -> dict[str, str]:
+    """A native side chat of *parent*: a child that also names it as its side-chat source."""
+    parent_id, _ = _session_of(parent)
+    side = _agent_in(db_uri, None, parent_session_id=parent_id, sub_agent_name="side")
+    with Session(get_or_create_engine(db_uri)) as session:
+        session.execute(
+            sa.update(SqlConversationMetadata)
+            .where(SqlConversationMetadata.id == _session_of(side)[0])
+            .values(side_chat_parent_id=parent_id)
+        )
+        session.commit()
+    return side
 
 
 def _label(db_uri: str, headers: dict[str, str], labels: dict[str, str]) -> None:
@@ -261,6 +280,38 @@ async def test_one_child_call_reads_the_family_s_grants_once_behind_the_live_gat
         assert response.status_code == 200 and not response.json()["result"].get("isError")
     else:
         assert response.status_code == 403, response.text
+    flat = [" ".join(statement.split()) for statement in statements]
     # Only the grant snapshot selects the viewer columns.
-    snapshots = [statement for statement in statements if "viewer_matches" in statement]
+    snapshots = [statement for statement in flat if "viewer_matches" in statement]
     assert len(snapshots) == (1 if owner_on else 0), snapshots
+    # With or without grants, a bounded owner read selects the family's permission levels,
+    # so the gateway and the walk share a single ownership read.
+    owner_reads = [s for s in flat if "session_permissions.level AS level" in s]
+    assert len(owner_reads) == (1 if owner_on else 0), owner_reads
+    # The parent is the row the gateway's access check already read, so the walk's own
+    # label projection is never queried.
+    walk_in = "IN (" + ", ".join("?" * len(_INHERITED_LABELS)) + ")"
+    walk_reads = [s for s in flat if "conversation_labels" in s and s.endswith(walk_in)]
+    assert walk_reads == [], walk_reads
+
+
+@pytest.mark.parametrize("shape", ["side-chat", "under-a-side-chat"])
+async def test_a_side_chat_never_reaches_its_source_s_board(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    shape: str,
+) -> None:
+    """A side chat, and anything started under one, isn't an execution child."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    side = _side_chat_of(db_uri, _agent_in(db_uri, project_id))
+    caller = side if shape == "side-chat" else _child_of(db_uri, side)
+    await _refused(client, caller, "ticket_list")
+    await _refused(client, caller, "ticket_create", title="From a side chat")
+    response = await client.get(
+        f"/v1/sessions/{_session_of(caller)[0]}/agent/contents",
+        headers={MCP_SELECTION_HEADER: "1", "X-Forwarded-Email": ALICE},
+    )
+    assert response.status_code == 200, response.text
+    assert FACTORY_MCP_SELECTION not in json.loads(response.headers[MCP_SELECTION_HEADER])
