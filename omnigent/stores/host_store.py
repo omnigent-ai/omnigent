@@ -696,13 +696,18 @@ class HostStore:
         terminating_sandbox_id = row.terminating_sandbox_id
 
         workspace_id = current_workspace_id()
-        if bounded_store_reads_p1_enabled():
+        # Resolve the live flag once per rotation so disabling mid-operation cannot switch
+        # reattachment to an unbounded statement (e.g. >100 binds on D1).
+        bounded_p1 = bounded_store_reads_p1_enabled()
+        if bounded_p1:
             dialect_name = session.bind.dialect.name if session.bind is not None else ""
             # D1 caps binds at 100 (host_id/new_host_id + workspace_id + <=98 IDs).
             update_chunk = 98 if dialect_name == "cloudflare_d1" else 200
+            max_bindings = 10_000
             bound_ids: list[str] = []
             after_id: str | None = None
             while True:
+                page_limit = min(500, max_bindings - len(bound_ids) + 1)
                 page_stmt = (
                     select(SqlConversationMetadata.id)
                     .with_hint(
@@ -719,10 +724,15 @@ class HostStore:
                     page_stmt = page_stmt.where(
                         keyset_after(dialect_name, (SqlConversationMetadata.id,), (after_id,))
                     )
-                page_stmt = page_stmt.order_by(SqlConversationMetadata.id.asc()).limit(500)
+                page_stmt = page_stmt.order_by(SqlConversationMetadata.id.asc()).limit(page_limit)
                 page = list(session.scalars(page_stmt).all())
                 bound_ids.extend(page)
-                if len(page) < 500:
+                if len(bound_ids) > max_bindings:
+                    raise OmnigentError(
+                        "Too many sessions bound to host for rotation",
+                        code=ErrorCode.CONFLICT,
+                    )
+                if len(page) < page_limit:
                     break
                 after_id = page[-1]
             if bound_ids:
@@ -787,7 +797,7 @@ class HostStore:
         session.flush()
 
         if bound_ids:
-            if bounded_store_reads_p1_enabled():
+            if bounded_p1:
                 dialect_name = session.bind.dialect.name if session.bind is not None else ""
                 update_chunk = 98 if dialect_name == "cloudflare_d1" else 200
                 for chunk in batched(sorted(bound_ids), update_chunk):
