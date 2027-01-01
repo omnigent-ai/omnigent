@@ -38,8 +38,10 @@ from omnigent.factory.beta.slack_recovery import (
 from omnigent.factory.beta.store import held_claim
 from omnigent.factory.beta.watcher_health import (
     INITIALIZING_FIELD,
+    NEEDS_REPAIR,
     START_FAILURE_FIELD,
     WatcherHealth,
+    health_view,
     manager_operation_expired,
     observed_watcher_health,
     run_refusal,
@@ -185,13 +187,22 @@ def manager_state(
     *,
     payload: dict[str, Any] | None = None,
     lead_started: bool | None = None,
+    can_manage: bool,
 ) -> str:
-    """Report the watcher's state; one that differs from its canonical form needs Repair.
+    """Report the watcher's state and add its shared ``health`` view to *binding*; one that
+    differs from its canonical form needs Repair.
 
-    *payload* is the stored link *binding* was read from, if the caller has it.
+    *payload* is the stored link *binding* was read from, if the caller has it. Every write
+    route requires creator controls and passes *can_manage* True; a read passes the caller's.
     """
+
+    def judged(health: WatcherHealth) -> str:
+        binding["health"] = health_view(health, can_manage=can_manage)
+        return "active" if health.state == "healthy" else health.state
+
     if binding.get("manager_state") == "needs_repair":
-        return "needs_repair"
+        # A failed Repair's saved diagnosis; the watcher it left behind may still run.
+        return judged(replace(NEEDS_REPAIR, reason=binding.get("manager_reason")))
     tasks = factory.slack_manager_tasks()
     task = (
         tasks.get(binding.get("manager_task_id", ""))
@@ -204,7 +215,8 @@ def manager_state(
     if payload is None and (owned or binding.get("manager_operation_pending")):
         saved = factory.beta.get_doc_after_gate(project.id, BINDING_KIND, binding["id"])
         if saved is None:
-            return "needs_repair"
+            # The link was removed after the caller read it.
+            return judged(NEEDS_REPAIR)
         payload = saved.payload
     payload = binding if payload is None else payload
     if task is not None and owned:
@@ -217,10 +229,11 @@ def manager_state(
         payload,
         task,
         lambda: manager_lead_started(factory, project) if lead_started is None else lead_started,
+        can_manage=can_manage,
     )
     if health.reason is not None:
         binding["manager_reason"] = health.reason
-    return "active" if health.state == "healthy" else health.state
+    return judged(health)
 
 
 def _observed_health(
@@ -230,6 +243,8 @@ def _observed_health(
     task: ScheduledTask | None,
     lead_started: Callable[[], bool],
     read: list[Conversation] | None = None,
+    *,
+    can_manage: bool = False,
 ) -> WatcherHealth:
     """Read an owned watcher's grants and session, then judge it against *payload*. The
     session read is added to *read*, if given."""
@@ -259,6 +274,7 @@ def _observed_health(
         task_has_grants=lambda task_id: has_scheduled_task_grants(permissions, task_id),
         lead_started=lead_started,
         configuration=built and built[1],
+        can_manage=can_manage,
     )
 
 
