@@ -52,3 +52,27 @@ def test_agent_info_version_footer_shows_server_version(
     assert server_segment.startswith("server "), f"unexpected footer text: {footer_text!r}"
     server_version = server_segment[len("server ") :].strip()
     assert server_version, f"server version missing from footer: {footer_text!r}"
+
+
+@pytest.mark.parametrize("gap_ms", [0, 15, 40, 100])
+@pytest.mark.parametrize("opened_by", ["click", "keys"])
+def test_probe_gap(
+    page: Page, seeded_session: tuple[str, str], gap_ms: int, opened_by: str
+) -> None:
+    """Hover, wait, then open: does the panel stay open for the footer read?"""
+    base_url, session_id = seeded_session
+    page.goto(f"{base_url}/c/{session_id}")
+    trigger = page.get_by_test_id("agent-info-trigger")
+    expect(trigger).to_be_visible()
+    if opened_by == "click":
+        trigger.hover()
+        page.wait_for_timeout(gap_ms)
+        trigger.click()
+    else:
+        trigger.focus()
+        trigger.press("Enter")
+    footer = page.get_by_test_id("agent-info-versions")
+    expect(footer).to_be_visible(timeout=3000)
+    expect(footer).to_contain_text("server ", timeout=3000)
+    page.wait_for_timeout(300)
+    expect(footer).to_be_visible(timeout=3000)
