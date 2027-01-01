@@ -19,7 +19,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.types import Message, Receive, Scope, Send
 
-from omnigent.db.db_models import SqlConversation
+from omnigent.db.db_models import SqlConversation, SqlProject
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.debug_logging import current_user_id
@@ -1554,6 +1554,11 @@ async def test_an_owners_patch_reads_its_project_once_more_and_no_hook_reads_no_
         renames = []
         for flags, name in ((_factory_for({ALICE}), "On"), (_factory_for(set()), "Off")):
             app.state.feature_flags = flags
+            # A rename stores updated_at only when it changes, which within a second it doesn't.
+            with get_or_create_engine(db_uri).begin() as conn:
+                conn.execute(
+                    sa.update(SqlProject).where(SqlProject.id == project_id).values(updated_at=1)
+                )
             with recorded_statements(db_uri, own_work_only=True) as statements:
                 renamed = await client.patch(url, json={"name": name}, headers=AS_ALICE)
             assert renamed.status_code == 200, renamed.text
