@@ -879,10 +879,10 @@ def test_count_unread_page_plans_and_single_connection_pool(
             reads.clear()
             active.add(Feature.BOUNDED_STORE_READS_P2)
             assert store.count_unread("alice", limit=1050) == legacy == 1050
-            assert events == ["out", "in"] * 4
+            assert events == ["out", "in"] * 2
             pages = reads.copy()
             assert store.count_unread("alice", limit=1) == 1
-        assert events == ["out", "in"] * 5
+        assert events == ["out", "in"] * 3
 
         index_name = "ix_inbox_items_user_status_created"
         assert len(pages) == 3
