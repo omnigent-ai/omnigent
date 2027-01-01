@@ -116,7 +116,7 @@ def decode_data_uri(uri: str) -> tuple[bytes, str] | None:
 # Upload limits for files that the harness opens with filesystem tools.
 # The server enforces these per session, including copies between sessions.
 MAX_FILESYSTEM_ATTACHMENT_UPLOAD_BYTES: int = 50 * 1024 * 1024
-MAX_SESSION_FILESYSTEM_ATTACHMENTS: int = 20
+MAX_SESSION_FILESYSTEM_ATTACHMENTS: int = 100
 MAX_SESSION_FILESYSTEM_ATTACHMENT_BYTES: int = 200 * 1024 * 1024
 
 # Older runtimes recognize only these extensions without a delivery record.

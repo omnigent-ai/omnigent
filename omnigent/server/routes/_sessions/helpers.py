@@ -14352,7 +14352,7 @@ def _enforce_filesystem_attachment_policy(
             status_code=413,
             detail=(
                 f"This session already holds {used_files} file attachments "
-                f"(limit {max_files}). Remove one before attaching another."
+                f"(limit {max_files}). Start a new session to attach more."
             ),
         )
     remaining = max_total_bytes - used_bytes

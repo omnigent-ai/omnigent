@@ -85,7 +85,7 @@ filesystem attachments. Forking sent file history requires Claude Code or Codex.
 |-------------------|---------|-------|
 | `filesystem_attachment_allowed_extensions` | the ten extensions above | Which files are delivered as files (see below) |
 | `filesystem_attachment_max_bytes` | `52428800` (50 MiB) | Bytes per file |
-| `filesystem_attachment_max_files` | `20` | Stored files of these types per session |
+| `filesystem_attachment_max_files` | `100` | Stored files of these types per session |
 | `filesystem_attachment_max_total_bytes` | `209715200` (200 MiB) | Combined bytes of these types per session |
 | `filesystem_attachment_denied_extensions` | `[]` | Further restrict the allowlist, e.g. `[".zip", ".db"]` |
 
