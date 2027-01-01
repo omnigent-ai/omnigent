@@ -34,6 +34,7 @@ from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
+from tests._helpers.factory_team import team_hook
 from tests._helpers.home_space import share_project
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_beta import ALICE, BOB
@@ -46,7 +47,6 @@ from tests.server.test_factory_beta_slack_link import (
     _manager,
     _reply,
     _team_project,
-    _unreadable_team,
 )
 from tests.server.test_factory_beta_slack_link import make as make
 
@@ -485,8 +485,10 @@ async def test_rule_controls_refuse_callers_without_the_creators_controls(
     app, client, project, rule, task = await team_rule(make, db_uri, monkeypatch)
     if level is not None:
         share_project(db_uri, project, BOB, level)
-    if team != "team":
-        app.state.factory.factory_team = None if team == "personal" else _unreadable_team
+    if team == "personal":
+        app.state.factory.factory_team = None
+    elif team != "team":
+        team_hook(app.state.factory, None, error=RuntimeError("teams unavailable"))
     rules, tasks = ConnectionRuleStore(app.state.factory.beta), app.state.scheduled_task_store
     url = _rules(project, rule.id)
     bob = _from_agent(db_uri, BOB) if who == "managers_session" else {"X-Forwarded-Email": BOB}

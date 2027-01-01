@@ -64,7 +64,7 @@ _INSTRUCTIONS = (
 _OVERRIDES = (
     "Sparse overlay on the project's session defaults, in their key vocabulary; "
     "on update, it replaces editable keys. Omitted owner-only keys are preserved "
-    "unless the owner edits in person."
+    "unless the owner edits in person; null clears one."
 )
 
 
@@ -83,7 +83,7 @@ class IdentityCreate(BaseModel):
         max_length=_ID_MAX_CHARS,
         description=(
             "Agent definition for this role; null inherits the project agent. "
-            "Only the owner in person may set it."
+            "Only the owner, or a Manager of a team's project, in person, may set it."
         ),
     )
     session_overrides: dict[str, Any] | None = Field(
@@ -106,7 +106,7 @@ class IdentityEdit(BaseModel):
         max_length=_ID_MAX_CHARS,
         description=(
             "Agent definition for this role; null inherits the project agent. "
-            "Only the owner in person may set it."
+            "Only the owner, or a Manager of a team's project, in person, may set it."
         ),
     )
     session_overrides: dict[str, Any] | None = Field(
@@ -412,9 +412,10 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Rename an identity, or change its project-specific instructions or overrides.
 
-        Manager or more. Agent references and owner-only overrides need the owner in
-        person. The current router may edit protected roles' names and instructions;
-        other edits to the Lead, router and Reviewer need a Manager in person.
+        Manager or more. Agent references and owner-only overrides need the owner, or a
+        Manager of a team's project, in person. The current router may edit protected
+        roles' names and instructions; other edits to the Lead, router and Reviewer need
+        a Manager in person.
         """
         changes = {
             key: value

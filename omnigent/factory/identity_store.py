@@ -114,10 +114,10 @@ SESSION_OVERRIDE_KEYS = _STRING_OVERRIDES | {
     "permission_mode",
     "terminal_launch_args",
 }
-#: Keys that choose which code, host and MCP credentials run as the owner, so only the
-#: owner sets them; others may set the rest (model, effort, cost and routing). Owner-only
-#: rules compare ``projects.user_id``, never a level: a Manager holds MANAGE too.
-#: Managers can select existing placement choices only through the identity placement route.
+#: Keys that choose which code, host and MCP credentials a role runs with, so only the
+#: owner, or a team project's Manager, in person, sets them; others may set the rest (model,
+#: effort, cost and routing). A personal project's Managers hold MANAGE too, but select
+#: existing placement choices only through the identity placement route.
 OWNER_ONLY_OVERRIDE_KEYS = frozenset(
     {
         "harness",
@@ -272,6 +272,26 @@ def _serialized_overrides(overrides: Mapping[str, Any]) -> str | None:
     return stored
 
 
+def named_overrides(overrides: Mapping[str, Any]) -> dict[str, Any]:
+    """*overrides* without the owner-only keys an explicit null clears."""
+    return {
+        key: value
+        for key, value in overrides.items()
+        if value is not None or key not in OWNER_ONLY_OVERRIDE_KEYS
+    }
+
+
+def kept_overrides(previous: Mapping[str, Any], submitted: Mapping[str, Any]) -> dict[str, Any]:
+    """The overlay *submitted* saves over *previous* for anyone but the owner in person:
+    *previous*'s owner-only keys that *submitted* doesn't name, even as null, stay."""
+    kept = {
+        key: value
+        for key, value in previous.items()
+        if key in OWNER_ONLY_OVERRIDE_KEYS and key not in submitted
+    }
+    return {**kept, **named_overrides(submitted)}
+
+
 def _owner_only_changes(before: str | None, after: str | None) -> list[str]:
     old, new = _stored_overrides(before), _stored_overrides(after)
     return sorted(
@@ -287,12 +307,14 @@ def _require_owner_in_person(
     by_agent: bool,
     keys: list[str],
     verb: str,
+    creator_controls: bool,
 ) -> None:
-    """Owner-only overrides choose what runs with the owner's credentials, so only
-    the owner, in person, sets them."""
-    if keys and (by_agent or project.user_id != actor_user_id):
+    """Owner-only overrides choose what a role runs and where, so only the owner, or
+    a team project's Manager (*creator_controls*), in person, sets them."""
+    if keys and (by_agent or (project.user_id != actor_user_id and not creator_controls)):
         raise OmnigentError(
-            f"Only the project owner, in person, can {verb} {', '.join(keys)}",
+            f"Only the project owner, or a team project's Manager, in person, can {verb} "
+            + ", ".join(keys),
             code=ErrorCode.FORBIDDEN,
         )
 
@@ -646,7 +668,7 @@ class SqlAlchemyProjectIdentityStore:
         creates — redacted. *found* reports the scanner rules that hit."""
         stored_name, stored_instructions = _name(name), _instructions(instructions)
         agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
-        stored_overrides = _overrides(session_overrides or {})
+        stored_overrides = _overrides(named_overrides(session_overrides or {}))
         chosen_agent = _agent_reference(None if agent_id is UNCHANGED_AGENT else agent_id)
         creator = self._session_ids.to_stored(created_by_session_id)
         if created_by_session_id and creator is None:
@@ -669,6 +691,7 @@ class SqlAlchemyProjectIdentityStore:
         stored_overrides: str | None,
         chosen_agent: str | None,
         stored_name: str,
+        creator_controls: bool,
     ) -> None:
         """The checks a create runs against the project's rows: attribution, the
         owner-only rules, the identity cap and the name. *session* holds those
@@ -681,6 +704,7 @@ class SqlAlchemyProjectIdentityStore:
             _owner_only_changes(None, stored_overrides)
             + (["agent_id"] if chosen_agent is not None else []),
             "set",
+            creator_controls,
         )
         names = self._other_names(session, project.id, exclude_id=None)
         if len(names) >= IDENTITY_MAX_COUNT:
@@ -706,6 +730,7 @@ class SqlAlchemyProjectIdentityStore:
         created_by_session_id: str | None = None,
         agent_id: object = UNCHANGED_AGENT,
         project: Project | None = None,
+        creator_controls: bool = False,
     ) -> None:
         """Every check a create makes, answered once without writing.
 
@@ -751,6 +776,7 @@ class SqlAlchemyProjectIdentityStore:
                 stored_overrides=stored_overrides,
                 chosen_agent=chosen_agent,
                 stored_name=stored_name,
+                creator_controls=creator_controls,
             )
 
         with self._session("check_project_identity") as session:
@@ -768,6 +794,7 @@ class SqlAlchemyProjectIdentityStore:
         agent_id: object = UNCHANGED_AGENT,
         identity_id: str | None = None,
         minted_agent: PreparedAgent | None = None,
+        creator_controls: bool = False,
     ) -> ProjectIdentity:
         """Create an identity; *created_by_session_id* marks one an agent made.
 
@@ -776,10 +803,11 @@ class SqlAlchemyProjectIdentityStore:
         Its row is inserted in this create's transaction, after the locked
         checks — the agent store shares the Omnigent database — so a create the
         lock refuses leaves no agent behind, only a bundle copy nothing
-        references. A chosen *agent_id* stays owner-only, in person, as before.
+        references. A chosen *agent_id* is owner-only, like the owner-only overrides.
 
         :raises OmnigentError: ``NOT_FOUND`` without the project, ``FORBIDDEN`` for an
-            owner-only override set by anyone but the owner in person, or without a
+            owner-only override set by anyone but the owner, or a team project's Manager
+            (*creator_controls*), in person, or without a
             user on a project someone owns; ``ALREADY_EXISTS`` for a taken name, and
             ``INVALID_INPUT`` for a bad value or a full project.
         """
@@ -817,6 +845,7 @@ class SqlAlchemyProjectIdentityStore:
                 stored_overrides=stored_overrides,
                 chosen_agent=chosen_agent,
                 stored_name=stored_name,
+                creator_controls=creator_controls,
             )
             row = SqlProjectIdentity(
                 project_id=project_id,
@@ -1100,6 +1129,8 @@ class SqlAlchemyProjectIdentityStore:
         agent_id: object = UNCHANGED_AGENT,
         agent_id_if_unset: str | None = None,
         on_updated: Callable[[ProjectIdentity, ProjectIdentity], None] | None = None,
+        creator_controls: bool = False,
+        validated_overrides: Mapping[str, Any] | None = None,
     ) -> ProjectIdentity | None:
         """Change the given fields; replace the editable session override overlay.
 
@@ -1107,7 +1138,9 @@ class SqlAlchemyProjectIdentityStore:
         The verified current router may also edit their names and instructions.
         An agent (*by_agent*) may edit any unprotected identity, whoever created it,
         but never its owner-only overrides. Omitted owner-only keys are preserved
-        unless the owner edits in person. The Lead keeps its name.
+        unless the owner edits in person; an explicit null clears one. The owner, or a
+        team project's Manager (*creator_controls*), in person, sets them. The Lead
+        keeps its name.
 
         *agent_id_if_unset* claims that agent id, inside this write transaction,
         only while the identity still names none: a Factory mint for a fresh Lead
@@ -1116,6 +1149,8 @@ class SqlAlchemyProjectIdentityStore:
 
         :returns: The identity, or ``None`` when it doesn't exist.
         :param on_updated: Receives the before and after snapshots after commit.
+        :param validated_overrides: The stored overrides the caller checked the write
+            against; if the stored ones differ by now, nothing changes and it's a conflict.
         """
         key = self._key(project_id, identity_id)
         if key is None:
@@ -1134,7 +1169,8 @@ class SqlAlchemyProjectIdentityStore:
                     scan_text(stored_instructions, "identity.instructions", found)
                 )
         agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
-        stored_overrides = _overrides(session_overrides) if session_overrides is not None else None
+        named = named_overrides(session_overrides or {})
+        stored_overrides = _overrides(named) if session_overrides is not None else None
 
         def write(session: Session) -> tuple[ProjectIdentity, ProjectIdentity] | None:
             require_active_account(session, actor_user_id)
@@ -1143,6 +1179,13 @@ class SqlAlchemyProjectIdentityStore:
             row = get_envelope_row(session, SqlProjectIdentity, key)
             if row is None:
                 return None
+            if validated_overrides is not None and _stored_overrides(
+                row.session_overrides
+            ) != dict(validated_overrides):
+                raise OmnigentError(
+                    "This role's settings changed while you were editing it; reload and try again",
+                    code=ErrorCode.CONFLICT,
+                )
             previous = _identity(row, self._session_ids)
             settings = _settings(project)
             protected = protected_identities(settings)
@@ -1194,25 +1237,25 @@ class SqlAlchemyProjectIdentityStore:
                 remaining.pop("agent_id")
                 row.session_overrides = _serialized_overrides(remaining)
             if agent_id is not UNCHANGED_AGENT:
-                _require_owner_in_person(project, actor_user_id, by_agent, ["agent_id"], "set")
+                _require_owner_in_person(
+                    project, actor_user_id, by_agent, ["agent_id"], "set", creator_controls
+                )
                 row.agent_id = _agent_reference(agent_id)
             elif stored_claim is not None and row.agent_id is None:
                 row.agent_id = stored_claim
             if session_overrides is not None:
                 next_overrides = stored_overrides
                 if by_agent or project.user_id != actor_user_id:
-                    kept = {
-                        key: value
-                        for key, value in _stored_overrides(row.session_overrides).items()
-                        if key in OWNER_ONLY_OVERRIDE_KEYS and key not in session_overrides
-                    }
-                    next_overrides = _serialized_overrides({**kept, **session_overrides})
+                    next_overrides = _serialized_overrides(
+                        kept_overrides(_stored_overrides(row.session_overrides), session_overrides)
+                    )
                 _require_owner_in_person(
                     project,
                     actor_user_id,
                     by_agent,
                     _owner_only_changes(row.session_overrides, next_overrides),
                     "change",
+                    creator_controls,
                 )
                 row.session_overrides = next_overrides
             row.updated_at = now_epoch()

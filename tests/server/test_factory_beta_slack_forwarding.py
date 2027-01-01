@@ -56,17 +56,14 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
 )
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY as ORIGIN_LABEL
+from tests._helpers.factory_team import team_hook
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import _damage, seed_legacy_manager_grant
 from tests.server.helpers import build_agent_bundle, create_test_session
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.scheduled.test_fire import _drain
 from tests.server.test_factory_beta import ALICE, BOB
-from tests.server.test_factory_beta_slack_link import (
-    TEAM_HOOK_ERROR,
-    _mount_automations,
-    _unreadable_team,
-)
+from tests.server.test_factory_beta_slack_link import TEAM_HOOK_ERROR, _mount_automations
 from tests.server.test_factory_beta_slack_link import make as make
 
 pytestmark = pytest.mark.asyncio
@@ -821,7 +818,7 @@ async def test_a_failing_team_hook_never_reads_as_a_personal_project(manager: An
     env = manager
     ticket_id = await _thread_ticket(env)
     env.factory.slack_reply_instructions = lambda *_: "Reply with your own Slack tools."
-    env.factory.factory_team = _unreadable_team
+    team_hook(env.factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
     # A watcher session without its label yet takes it on its first forward.
     env.conversations.delete_label(env.source, TARGET_LABEL)
     source = env.conversations.get_conversation(env.source)
