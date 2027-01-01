@@ -875,7 +875,10 @@ describe("a role's session settings", () => {
     },
   );
 
-  const replaceUnavailableAgent = async (creatorControls: boolean | undefined) => {
+  const replaceUnavailableAgent = async (
+    creatorControls: boolean | undefined,
+    resetDefault = false,
+  ) => {
     const cold = {
       ...REVIEWER,
       agent_id: "ag_missing",
@@ -886,13 +889,35 @@ describe("a role's session settings", () => {
       effective_permission_mode: null,
       available_permission_modes: [],
     };
+    const resetRole = {
+      ...cold,
+      agent_id: "ag_role_copy",
+      agent_is_role_copy: true,
+      session_overrides: {},
+      saved_permission_mode: null,
+      effective_harness: "codex-native",
+      effective_permission_mode: "read-only",
+      available_permission_modes: ["read-only", "ask-for-approval", "approve-for-me"],
+    };
+    let resetSaved = false;
     const recorded = serve({
       owned: creatorControls === undefined,
+      projectConfig: resetDefault ? { agent_id: "ag_codex" } : {},
       level: MANAGER,
       creatorControls,
-      identities: [{ ...LEAD, owner_set: ["workspace"] }, cold],
-      override: (method, path) =>
-        method === "GET" && path.endsWith("/placement")
+      identities: [
+        { ...LEAD, owner_set: ["workspace"] },
+        resetDefault ? { ...resetRole, agent_id: "ag_codex", agent_is_role_copy: false } : cold,
+      ],
+      override: (method, path, body) => {
+        if (resetDefault && method === "PATCH" && path === `${PROJECT}/identities/${REVIEWER_ID}`) {
+          expect(body).toEqual({ agent_id: null });
+          resetSaved = true;
+          return [200, resetRole];
+        }
+        if (resetSaved && method === "GET" && path === `${PROJECT}/identities`)
+          return [200, { data: [LEAD, resetRole], next_cursor: null }];
+        return method === "GET" && path.endsWith("/placement")
           ? [
               200,
               {
@@ -902,10 +927,27 @@ describe("a role's session settings", () => {
                 choices: { placement: [], agent: [] },
               },
             ]
-          : undefined,
+          : undefined;
+      },
     });
     renderHome();
     const dialog = await openTeam();
+    if (resetDefault) {
+      pick(dialog, "Reviewer");
+      expect(await enabledSelect(dialog, "Agent")).toHaveTextContent("Codex");
+      await pickOption(dialog, "Agent", "Project default (Codex)");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await within(dialog).findByTestId("factory-team-saved");
+      const save = within(dialog).getByRole("button", { name: "Save" });
+      await waitFor(() => expect(save).toBeDisabled());
+      expect(await enabledSelect(dialog, "Agent")).toHaveTextContent("Project default (Codex)");
+      expect(within(dialog).getByRole("button", { name: /^Agent & model/ })).toHaveTextContent(
+        "Project defaults",
+      );
+      fireEvent.submit(save.closest("form")!);
+      expect(writes(recorded)).toHaveLength(1);
+      return;
+    }
 
     expect(within(dialog).getByRole("button", { name: /^Agent & model/ })).toHaveTextContent(
       "Project defaults",
@@ -956,9 +998,13 @@ describe("a role's session settings", () => {
     });
     await within(dialog).findByTestId("factory-team-saved");
   };
-  it.each([undefined, true])(
-    "lets an owner or Manager replace an unavailable agent and save a Codex mode (%s)",
-    replaceUnavailableAgent,
+  it.each([
+    { creatorControls: undefined, resetDefault: false },
+    { creatorControls: true, resetDefault: false },
+    { creatorControls: true, resetDefault: true },
+  ])(
+    "saves an owner or Manager's agent choice (creator $creatorControls, reset $resetDefault)",
+    ({ creatorControls, resetDefault }) => replaceUnavailableAgent(creatorControls, resetDefault),
   );
 
   it("offers Claude modes up to Auto and lets the owner restore the project default", async () => {

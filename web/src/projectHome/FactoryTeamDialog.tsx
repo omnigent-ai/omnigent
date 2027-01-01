@@ -1054,14 +1054,19 @@ function IdentityPane({
   const [overrides, setOverrides] = useState<SessionOverrides>(identity.session_overrides);
   const [agentId, setAgentId] = useState(identityAgentId(identity));
   const [baseline, setBaseline] = useState(identity);
+  const [submitted, setSubmitted] = useState<IdentityEdit | null>(null);
   if (identity !== baseline) {
-    if (name.trim() === baseline.name) setName(identity.name);
-    if (instructions === baseline.instructions) setInstructions(identity.instructions);
-    if (agentId === identityAgentId(baseline)) setAgentId(identityAgentId(identity));
+    const previous = { ...baseline, ...submitted };
+    if (name.trim() === previous.name) setName(identity.name);
+    if (instructions === previous.instructions) setInstructions(identity.instructions);
+    const previousAgent =
+      submitted?.agent_id !== undefined ? submitted.agent_id : identityAgentId(baseline);
+    if (agentId === previousAgent) setAgentId(identityAgentId(identity));
     setOverrides(
-      refreshedOverrides(overrides, baseline.session_overrides, identity.session_overrides),
+      refreshedOverrides(overrides, previous.session_overrides, identity.session_overrides),
     );
     setBaseline(identity);
+    setSubmitted(null);
   }
   const agentSelectionSupported =
     identity.agent_id === null || typeof identity.agent_id === "string";
@@ -1106,6 +1111,17 @@ function IdentityPane({
     mutationFn: (change: IdentityEdit) => updateIdentity(projectId, identity.id, change),
     onSuccess: async (next, change) => {
       if (creatorControls && !access.owner) {
+        // Compare submitted values only when the authoritative refetch arrives.
+        setSubmitted({
+          ...change,
+          ...(change.session_overrides && {
+            session_overrides: Object.fromEntries(
+              Object.entries(change.session_overrides).filter(
+                ([key, value]) => value !== null || !OWNER_ONLY_OVERRIDE_KEYS.includes(key),
+              ),
+            ),
+          }),
+        });
         await refresh();
         setSaved(
           change.name !== undefined || change.instructions !== undefined
