@@ -516,6 +516,8 @@ async def deliver_turn(
     label_keys: tuple[str, ...] | None = None,
     delivery_claim: DeliveryClaim | None = None,
     factory_delivery: bool = False,
+    factory_connection_delivery: dict[str, str] | None = None,
+    factory_level_cap: int | None = None,
 ) -> bool | None:
     """Accept a turn, preserving the delivered/saved, drop and retry results."""
     result = await deliver_turn_result(
@@ -529,6 +531,8 @@ async def deliver_turn(
         label_keys=label_keys,
         delivery_claim=delivery_claim,
         factory_delivery=factory_delivery,
+        factory_connection_delivery=factory_connection_delivery,
+        factory_level_cap=factory_level_cap,
     )
     return True if isinstance(result, str) else result
 
@@ -563,12 +567,18 @@ async def deliver_turn_result(
     label_keys: tuple[str, ...] | None = None,
     delivery_claim: DeliveryClaim | None = None,
     factory_delivery: bool = False,
+    factory_connection_delivery: dict[str, str] | None = None,
+    factory_level_cap: int | None = None,
 ) -> Literal["delivering", "saved", False] | None:
     """Save *text* as the session's next user turn and start delivering it.
 
     A turn can also be saved for another live replica while Factory and host
     sharding are enabled. A retry with the same *stable_id*, 32 lowercase hex
     characters, finds the saved turn instead of adding another.
+
+    :param factory_connection_delivery: A connection's saved ``ConnectionDelivery``,
+        whose notice dispatch adds to the turn.
+    :param factory_level_cap: The turn's cap, kept like a forwarded input's until it ends.
 
     :returns: The accepted state, False to drop, or None to retry later.
     """
@@ -661,6 +671,8 @@ async def deliver_turn_result(
                 else delivery_claim
             ),
             factory_delivery=factory_delivery,
+            factory_connection_delivery=factory_connection_delivery,
+            factory_level_cap=factory_level_cap,
         )
     except FactoryDeliveryCollision:
         raise
