@@ -144,6 +144,7 @@ from omnigent.runner.session_instructions import (
     claim_instructions_publication,
     latest_session_instructions,
     latest_session_skills,
+    latest_session_update_instructions,
     remember_given_instructions,
 )
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
@@ -493,7 +494,10 @@ async def _refresh_claude_permission_hook_auth(
     :param refresh_interval_s: Delay between snapshot refreshes.
     """
     from omnigent.cli_auth import databricks_request_headers
-    from omnigent.harnesses.claude_native.bridge import update_permission_hook_auth_headers
+    from omnigent.harnesses.claude_native.bridge import (
+        permission_hook_generation,
+        update_permission_hook_auth_headers,
+    )
 
     last_token: str | None = None
     while True:
@@ -502,7 +506,15 @@ async def _refresh_claude_permission_hook_auth(
             token = await asyncio.to_thread(auth_token_factory)
             if token and token != last_token:
                 headers = databricks_request_headers(server_url, bearer_token=token)
-                if update_permission_hook_auth_headers(bridge_dir, headers):
+                # Read on the loop before the worker starts: if this refresh is cancelled
+                # and its worker resumes after a relaunch, the newer write wins.
+                generation = permission_hook_generation(bridge_dir)
+                if await asyncio.to_thread(
+                    update_permission_hook_auth_headers,
+                    bridge_dir,
+                    headers,
+                    expected_generation=generation,
+                ):
                     last_token = token
         except asyncio.CancelledError:
             raise
@@ -9932,7 +9944,7 @@ def _publish_terminal_pending(
     )
 
 
-def _measured_prefix_bytes(transcript_path: Path) -> int | None:
+def _measured_prefix_bytes(transcript_path: Path, transcript_root: Path | None) -> int | None:
     """
     Measure a just-written resume transcript so the forwarder can skip exactly it.
 
@@ -9942,10 +9954,13 @@ def _measured_prefix_bytes(transcript_path: Path) -> int | None:
 
     :param transcript_path: Resume transcript this launch wrote, e.g.
         ``Path("~/.claude/projects/-Users-me-repo/<sid>.jsonl")``.
+    :param transcript_root: A sandboxed session's pinned transcript root, or ``None``.
     :returns: File size in bytes, or ``None`` when it cannot be measured.
     """
+    from omnigent.harnesses.claude_native.bridge import stat_transcript
+
     try:
-        return transcript_path.stat().st_size
+        return stat_transcript(transcript_path, transcript_root).st_size
     except OSError:
         _logger.warning(
             "Could not measure synthesized Claude resume transcript; "
@@ -11150,6 +11165,10 @@ async def _auto_create_claude_terminal(
     ) -> None:
         """Prepare history using a sandboxed launch's pinned folder when supplied."""
         nonlocal resume_external_session_id, resume_prefix_bytes
+        from omnigent.harnesses.claude_native.bridge import sandboxed_transcript_root
+
+        # A sandboxed launch pinned its root before this; measures stay under it.
+        transcript_root = sandboxed_transcript_root(bridge_dir)
         if server_client is not None and session_external_id is not None:
             from omnigent.harnesses.claude_native.main import (
                 _claude_resume_session_id,
@@ -11181,7 +11200,7 @@ async def _auto_create_claude_terminal(
                 )
                 if _transcript is not None:
                     resume_external_session_id = resume_session_id
-                    resume_prefix_bytes = _measured_prefix_bytes(_transcript)
+                    resume_prefix_bytes = _measured_prefix_bytes(_transcript, transcript_root)
             except Exception:  # best-effort; launch fresh on failure
                 _logger.warning(
                     "Could not synthesize Claude resume transcript for %s; "
@@ -11251,7 +11270,7 @@ async def _auto_create_claude_terminal(
                 resume_external_session_id = our_uuid
                 # Measured with the boundary already inside the clone, so the
                 # forwarder starts past it and never posts it back as a new item.
-                resume_prefix_bytes = _measured_prefix_bytes(_cloned)
+                resume_prefix_bytes = _measured_prefix_bytes(_cloned, transcript_root)
                 # Record the assigned id now so Omnigent reflects the clone's own
                 # Claude session immediately, and a later relaunch resumes it
                 # via the normal cold-resume path (this branch is gated on
@@ -11324,7 +11343,7 @@ async def _auto_create_claude_terminal(
             )
             if _built is not None:
                 resume_external_session_id = our_uuid
-                resume_prefix_bytes = _measured_prefix_bytes(_built)
+                resume_prefix_bytes = _measured_prefix_bytes(_built, transcript_root)
                 # Record the assigned id so Omnigent reflects the clone's own Claude
                 # session and a later relaunch resumes it via the cold-resume
                 # path above. Best-effort, mirroring the clone branch.
@@ -12058,7 +12077,7 @@ async def _auto_create_claude_terminal(
         memory_suppressed=memory_opted_out is not False,
         memory_guidance_task=memory_guidance_task,
     )
-    given_project_instructions = latest_session_instructions(session_id)
+    given_project_instructions = latest_session_update_instructions(session_id)
     # A project config that changed since the check above can still refuse the launch here.
     try:
         # Settings writes are drained on cancellation so a retry's files are not overwritten.

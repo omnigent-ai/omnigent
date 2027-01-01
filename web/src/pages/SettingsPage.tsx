@@ -166,7 +166,10 @@ import {
   DATABRICKS_CONNECTION_ENTRY,
   GITHUB_CONNECTION_ENTRY,
 } from "@/pages/settings/search/catalog/integrations";
-import { SessionTitleInstructionsControl } from "@/components/SessionTitleInstructionsControl";
+import {
+  DefaultSystemPromptControl,
+  SessionTitleInstructionsControl,
+} from "@/components/SessionTitleInstructionsControl";
 import { McpRegistryConnections } from "@/components/McpRegistry";
 import { ThemeColorPicker } from "@/components/theme/ThemeColorPicker";
 import { CardRadioGroup } from "@/components/theme/CardRadioGroup";
@@ -2628,6 +2631,11 @@ function GeneralSection() {
           {titleInstructions && (
             <div className="mt-4 border-t border-border pt-4">
               <SessionTitleInstructionsControl />
+            </div>
+          )}
+          {isFeatureEnabled(info, "default_system_prompt") && (
+            <div className="mt-4 border-t border-border pt-4">
+              <DefaultSystemPromptControl />
             </div>
           )}
           <div className="mt-4 border-t border-border pt-4">
