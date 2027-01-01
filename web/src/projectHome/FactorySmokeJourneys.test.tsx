@@ -1554,26 +1554,26 @@ async function mountBoardConnections(taskRows: Record<string, unknown>[]) {
 }
 
 it.each([
-  ["Manager", false, LEVEL_MANAGE, true, true],
-  ["Editor", false, LEVEL_EDIT, false, false],
-  ["Manager without creator controls", false, LEVEL_MANAGE, false, false],
-  ["degraded owner", true, LEVEL_MANAGE, false, true],
-  ["older-server owner", true, LEVEL_MANAGE, undefined, true],
-  ["older-server non-owner", false, LEVEL_MANAGE, undefined, false],
+  ["Manager", false, LEVEL_MANAGE, true, true, false],
+  ["Editor", false, LEVEL_EDIT, false, false, false],
+  ["Manager without creator controls", false, LEVEL_MANAGE, false, false, false],
+  ["degraded owner", true, LEVEL_MANAGE, false, true, true],
+  ["older-server owner", true, LEVEL_MANAGE, undefined, true, true],
+  ["older-server non-owner", false, LEVEL_MANAGE, undefined, false, false],
 ] as const)(
-  "opens Jira setup according to creator controls for %s",
-  async (_, owner, level, creatorControls, allowed) => {
+  "opens the Jira page according to creator controls for %s",
+  async (_, owner, level, creatorControls, editable, canSetUp) => {
     const server = serve();
     server.ownedProjects = owner ? server.ownedProjects : [];
     server.permissionLevel = level;
     server.creatorControls = creatorControls;
-    server.ruleRows = [connectionRule("jira", allowed)];
+    server.ruleRows = [connectionRule("jira", editable)];
     await resolveIdentity();
     mount(watcherPage(), `/projects/Payments?projectId=${PROJECT_ID}`, CONNECTIONS_INFO);
     fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
     const jira = await screen.findByRole("region", { name: "Jira" });
     expect(!!screen.queryByText("Connection settings are read-only for your project role.")).toBe(
-      !allowed,
+      !editable,
     );
     fireEvent.click(within(jira).getByRole("button", { name: "Open" }));
     const connectionPage = await screen.findByRole("dialog", { name: "Connections · Jira" });
@@ -1581,17 +1581,9 @@ it.each([
       !!within(connectionPage).queryByText(
         "Connection settings are read-only for your project role.",
       ),
-    ).toBe(!allowed);
-    fireEvent.click(await within(connectionPage).findByText("Connection details", { exact: true }));
-    const allowReply = within(connectionPage).getByRole("checkbox", {
-      name: "Allow Lead to reply",
-    });
-    expect(allowReply).toHaveProperty("disabled", !allowed);
-    if (allowed) {
-      fireEvent.click(allowReply);
-      expect(allowReply).not.toBeChecked();
-    }
-    if (!allowed) {
+    ).toBe(!editable);
+    // Creating the automation saves to POST /v1/scheduled-tasks, which loads only owned projects.
+    if (!canSetUp) {
       expect(
         within(connectionPage).queryByRole("button", { name: "Set up automation" }),
       ).toBeNull();

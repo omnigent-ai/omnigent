@@ -232,7 +232,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
                   provider={page}
                   selectedId={selectedId}
                 />
-                {props.creatorControls && sourcesAvailable && (
+                {props.owner && sourcesAvailable && (
                   <RuleSetup
                     provider={page}
                     initialStage={props.initialStage}
@@ -247,7 +247,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
           </DialogContent>
         </Dialog>
       )}
-      {props.creatorControls && sourcesAvailable && source !== null && preset && (
+      {props.owner && sourcesAvailable && source !== null && preset && (
         <Suspense fallback={<Spinner aria-label="Loading automation setup" />}>
           <CreateScheduledTaskDialog
             open

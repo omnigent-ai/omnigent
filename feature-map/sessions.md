@@ -320,6 +320,7 @@ the header menu), and each place is a separate entry point.
   Rule reads do not poll or refetch on focus/reconnect; stale reopening can refresh.
   Owners with source capabilities get **Set up automation** and available
   **Account settings** on source pages. A project without stages cannot start setup.
+  On a team project, Managers can change existing rules but not set up automations.
   Other project roles see **Connection settings are read-only for your project role.**
   **Manage in Connections** on a verified watcher's detail page or row menu opens
   its provider page and highlights the row; readers can use the same direct URL.
