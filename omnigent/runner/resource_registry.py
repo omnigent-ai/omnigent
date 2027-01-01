@@ -50,6 +50,9 @@ from omnigent.runner.identity import EXECUTION_SOURCE_ENV_VAR, EXECUTION_SOURCES
 from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR, CLIENT_SURFACES
 
+# The automation a session's launches run for.
+SCHEDULED_TASK_ID_ENV_VAR = "OMNIGENT_SCHEDULED_TASK_ID"
+
 if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.bridge import BackgroundAgentsAfterTurnReader
     from omnigent.harnesses.claude_native.program_status import ClaudeProgramStatusPoller
@@ -658,6 +661,7 @@ class SessionResourceRegistry:
         self._primary_env_specs: dict[str, OSEnvSpec | None] = {}
         self._client_surfaces: dict[str, str] = {}
         self._execution_sources: dict[str, str] = {}
+        self._scheduled_task_ids: dict[str, str] = {}
         self._tool_envs: dict[str, ToolEnvironmentLease] = {}
         self._codex_skills_dirs: dict[str, tempfile.TemporaryDirectory[str]] = {}
         self._terminal_roles: dict[tuple[str, str], str] = {}
@@ -747,12 +751,25 @@ class SessionResourceRegistry:
         with self._lock:
             return self._execution_sources.get(session_id, "unknown")
 
+    def set_scheduled_task_id(self, session_id: str, task_id: str | None) -> None:
+        """Retain the automation the session runs for, if any, across relaunches."""
+        with self._lock:
+            if task_id:
+                self._scheduled_task_ids[session_id] = task_id
+            else:
+                self._scheduled_task_ids.pop(session_id, None)
+
     def client_surface_env(self, session_id: str) -> dict[str, str]:
         """Build launch metadata without inheriting another session's client identity."""
-        return {
+        env = {
             CLIENT_SURFACE_ENV_VAR: self.client_surface(session_id),
             EXECUTION_SOURCE_ENV_VAR: self.execution_source(session_id),
         }
+        with self._lock:
+            task_id = self._scheduled_task_ids.get(session_id)
+        if task_id:
+            env[SCHEDULED_TASK_ID_ENV_VAR] = task_id
+        return env
 
     def set_terminal_activity_publisher(
         self,
@@ -1688,7 +1705,7 @@ class SessionResourceRegistry:
         essential part of that runtime. This is agent-independent: callers
         declare a lifecycle relationship, not a vendor or harness type.
         """
-        return await self._launch_terminal_with_lifecycle(
+        terminal_view = await self._launch_terminal_with_lifecycle(
             TerminalLifecycle.REQUIRED,
             session_id=session_id,
             terminal_name=terminal_name,
@@ -1700,6 +1717,18 @@ class SessionResourceRegistry:
             resource_role=resource_role,
             prepare_terminal=prepare_terminal,
         )
+        if resource_role == CLAUDE_NATIVE_TERMINAL_ROLE:
+            from omnigent.runner.session_instructions import restore_publication_authority
+
+            # A reused pane can transfer while its liveness probe is awaited.
+            with self._lock:
+                if (
+                    self._terminal_registry is not None
+                    and self._terminal_registry.get(session_id, terminal_name, session_key)
+                    is not None
+                ):
+                    restore_publication_authority(session_id)
+        return terminal_view
 
     async def launch_auxiliary_terminal(
         self,
@@ -2917,6 +2946,7 @@ class SessionResourceRegistry:
             self._session_turn_generation.pop(session_id, None)
             self._client_surfaces.pop(session_id, None)
             self._execution_sources.pop(session_id, None)
+            self._scheduled_task_ids.pop(session_id, None)
             primary = self._primary_envs.pop(session_id, None)
             self._primary_env_specs.pop(session_id, None)
             tool_lease = self._tool_envs.pop(session_id, None)

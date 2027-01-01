@@ -11,7 +11,7 @@ from typing import Any, Literal, cast
 import pytest
 from fastapi import FastAPI, Request
 from pydantic import ValidationError
-from sqlalchemy import Engine, event, insert, select
+from sqlalchemy import Engine, event, insert, select, update
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.envelope import (
@@ -23,6 +23,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
 from omnigent.factory.beta.connection_rules import (
     RULE_CAP,
+    SOURCE_ID_FIELDS,
     ConnectionAccountRef,
     ConnectionRule,
     ConnectionRuleStore,
@@ -34,10 +35,15 @@ from omnigent.factory.beta.slack_manager import (
     pending_manager_retirement,
     stop_deleted_project_managers,
 )
-from omnigent.factory.beta.store import BetaRevisionConflictError, SqlAlchemyBetaFactoryStore
+from omnigent.factory.beta.store import (
+    BetaRevisionConflictError,
+    SqlAlchemyBetaFactoryStore,
+    held_claim,
+)
 from omnigent.factory.beta.workers import run_sweep
 from omnigent.factory.managed_tasks import (
     MAX_MANAGED_LOOKUPS,
+    PROVIDERS,
     managed_task_message,
     manager_mutation_guard,
     manager_ownership_policy,
@@ -45,6 +51,10 @@ from omnigent.factory.managed_tasks import (
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.routes.scheduled_task_permissions import (
+    ConnectionOwner,
+    owns_scheduled_task,
+)
 from omnigent.server.routes.scheduled_tasks import (
     CreateScheduledTaskRequest,
     UpdateScheduledTaskRequest,
@@ -85,15 +95,18 @@ def _task(tasks: Any, prompt: str = "Watch", *, owner: str | None = None) -> Any
 
 
 def _rule(project: str, task: Any, provider: str, watcher: str) -> ConnectionRule:
+    """A rule on one source, for the first event its provider's watcher reads."""
+    definition = PROVIDERS[provider]
+    source = "example/repository" if provider == "github" else "EXAMPLE"
     return ConnectionRule(
         id=uuid.uuid4().hex,
         project_id=project,
         provider=cast(Literal["jira", "linear", "github", "pagerduty"], provider),
         provider_instance="example",
-        source_scope={"project": "EXAMPLE"},
+        source_scope={SOURCE_ID_FIELDS[provider]: 10001, definition.source_name: source},
         scope_key="example",
         account_ref=ConnectionAccountRef("example", "owner@example.test"),
-        events=["updated"],
+        events=list(definition.poll_instructions)[:1] or ["updated"],
         filters={},
         desired_state="active",
         revision=1,
@@ -127,7 +140,7 @@ def _owned(
         # The watcher runs as the rule's account; its creator may be someone else.
         account = ConnectionAccountRef("example", task.user_id or RESERVED_USER_LOCAL)
         rule = replace(_rule(project, task, provider, watcher), account_ref=account)
-        assert ConnectionRuleStore(beta).put(rule, expected_revision=None)
+        assert ConnectionRuleStore(beta).put(rule)
         connection_id = rule.id
         target = {"projectId": project, "ruleId": rule.id}
     config = {"source": provider, "factoryTarget": target}
@@ -160,7 +173,7 @@ def test_rule_saves_reject_stale_revisions_and_keep_newer_fields(
     task = _task(tasks)
     store = ConnectionRuleStore(beta)
     rule = _rule(project, task, "jira", "current")
-    assert store.put(rule, expected_revision=None)
+    assert store.put(rule)
     document = beta.get_doc_after_gate(project, "connection_rule", rule.id)
     assert document is not None
     failure = {"reason": "Example start failure"}
@@ -183,24 +196,32 @@ def test_rule_saves_reject_stale_revisions_and_keep_newer_fields(
     assert saved is not None
     unsupported = {**saved.payload, "v": 2, "future": {"setting": "example"}}
     assert beta.put_doc(project, "connection_rule", rule.id, unsupported)
+    settings = {"allow_lead_reply": False, "ask_ticket_link": True}
     with pytest.raises(BetaRevisionConflictError):
-        store.put(replace(rule, revision=2), expected_revision=1)
+        store.put_reply_settings(rule, settings)
     untouched = beta.get_doc_after_gate(project, "connection_rule", rule.id)
     assert untouched is not None and untouched.payload == unsupported
     assert beta.put_doc(project, "connection_rule", rule.id, saved.payload)
     with pytest.raises(BetaRevisionConflictError):
-        store.put(rule, expected_revision=None)
-    changed = replace(rule, revision=2, desired_state="paused")
-    assert store.put(changed, expected_revision=1)
+        store.put(rule)
+    # The settings save read the rule active; a Pause and a start then wrote without a revision.
+    lifecycle = {"desired_state": "paused", "manager_creation_pending": True}
+    assert beta.update_claim_metadata(
+        project, "connection_rule", rule.id, lifecycle, claim_kind=None
+    )
+    changed = store.put_reply_settings(rule, settings)
+    assert changed is not None and changed.revision == 2
+    assert tasks.get(task.id) == task
     document = beta.get_doc_after_gate(project, "connection_rule", rule.id)
     assert document is not None
     assert document.payload["manager_start_failure"] == failure
-    assert document.payload["desired_state"] == "paused"
+    kept = {**lifecycle, **settings}
+    assert {name: document.payload[name] for name in kept} == kept
     assert document.payload["account_ref"]["scope"] == "example"
     assert "extra" not in document.payload["account_ref"]
     assert "extra" not in document.payload
     with pytest.raises(BetaRevisionConflictError):
-        store.put(replace(rule, revision=2), expected_revision=1)
+        store.put_reply_settings(rule, settings)
     assert store.get(project, rule.id) == changed
     assert store.list_by_project(project).items == [changed]
     assert store.get(uuid.uuid4().hex, rule.id) is None
@@ -290,7 +311,7 @@ def test_owned_watcher_refuses_mutations(
                     "Use Connections to pause, resume, repair or disconnect it."
                 )
         assert tasks.get(task.id) == task
-        assert tasks.list_running_runs_for_tasks([task.id]) == []
+        assert tasks.list_runs(task.id)[0] == []
     permissions.ensure_user("reader@example.test")
     with pytest.raises(OmnigentError):
         permissions.grant_for_scheduled_task("reader@example.test", task.id, LEVEL_READ)
@@ -344,22 +365,17 @@ def test_watcher_run_requires_active_current_ownership(
             if run_state == "repair"
             else {"manager_task_id": None}
             if run_state == "stale"
-            else {"linked_by": "other@example.test"}
-            if provider == "slack"
-            else {"account_ref": ConnectionAccountRef("example", "other@example.test")}
+            else {
+                "account_ref": {
+                    "connection_ref": "example",
+                    "principal_user_id": "other@example.test",
+                }
+            }
         )
-        if provider == "slack":
-            assert beta.update_claim_metadata(
-                project, kind, connection_id, changes, claim_kind="slack_channel"
-            )
-        else:
-            store = ConnectionRuleStore(beta)
-            rule = store.get(project, connection_id)
-            assert rule is not None
-            assert store.put(replace(rule, revision=2, **changes), expected_revision=1)
-            saved = store.get(project, connection_id)
-            assert saved is not None
-            assert saved.manager_operation == changes.get("manager_operation")
+        # Written without a revision, as the watcher's steps write their fields.
+        assert beta.update_claim_metadata(
+            project, kind, connection_id, changes, claim_kind=held_claim(kind)
+        )
     if run_state == "opted-out":
         request.app.state.factory.settings.update(
             project, actor_user_id=None, changes={"enabled": False}
@@ -396,7 +412,7 @@ def test_watcher_run_requires_active_current_ownership(
         named = provider == "slack" or run_state in ("paused", "repair", "retiring", "opted-out")
         assert refused.value.message == managed_task_message(provider if named else None)
     assert tasks.get(task.id) == task
-    assert tasks.list_running_runs_for_tasks([task.id]) == []
+    assert tasks.list_runs(task.id)[0] == []
     assert beta.get_doc_after_gate(project, kind, connection_id) == before
     managed = request_managed_tasks(request, [task]).get(task.id)
     if run_state in ("orphan", "stale", "copied", "other-owner"):
@@ -428,6 +444,9 @@ def test_personal_headers_do_not_claim_ownership(
         personal = tasks.update(personal.id, state=state, guard=guard)
         assert personal.state == state
     if copied:
+        # A task that became a team's since it was read has changed.
+        with pytest.raises(OmnigentError, match="changed; retry"):
+            manager_mutation_guard(request, personal, "edit")(replace(personal, owner_team="t"))
         with pytest.raises(
             OmnigentError, match="Slack link" if provider == "slack" else "managed by a connection"
         ):
@@ -448,6 +467,38 @@ def test_personal_headers_do_not_claim_ownership(
         permissions.grant_for_scheduled_task("reader@example.test", personal.id, LEVEL_READ)
     guard = manager_mutation_guard(request, personal, "delete")
     tasks.delete(personal.id, guard=guard)
+
+
+_TASKS = {"x": ("x", None), "local": (None, None), "team": (None, "t"), "creator": ("x", "t")}
+
+
+@pytest.mark.parametrize(
+    ("owner", "owned"),
+    [
+        ("x", {"x"}),
+        (ConnectionOwner("user", "x"), {"x"}),
+        (None, {"local"}),
+        (ConnectionOwner("user", RESERVED_USER_LOCAL), {"local"}),
+        (ConnectionOwner("team", "t"), {"team", "creator"}),
+        (ConnectionOwner("team", "u"), set()),
+        (ConnectionOwner("team", None), set()),
+    ],
+)
+def test_owners_match_tasks_by_kind(owner: Any, owned: set[str]) -> None:
+    """A team owns only its tasks, and no person owns a team's task, its creator included.
+    A team's task skips the account check, and a deleted one is owned only when asked."""
+    from omnigent.db.account_authority import account_authority_scope
+    from tests.server.scheduled.test_fire import _task
+
+    for name, (user_id, owner_team) in _TASKS.items():
+        task = _task(user_id=user_id, owner_team=owner_team, account_generation="old")
+        assert owns_scheduled_task(task, owner) is (name in owned), name
+        deleted = replace(task, state="deleted")
+        assert not owns_scheduled_task(deleted, owner)
+        assert owns_scheduled_task(deleted, owner, include_deleted=True) is (name in owned)
+        with account_authority_scope("x", "new"):
+            renewed = name in owned and owner_team is not None
+            assert owns_scheduled_task(task, owner) is renewed, name
 
 
 def test_managed_list_batches_distinct_documents(
@@ -692,7 +743,7 @@ def test_managed_watcher_lock_with_hidden_connections(
         else:
             assert managed == {task.id: expected}
         assert tasks.get(task.id) == task
-        assert tasks.list_running_runs_for_tasks([task.id]) == []
+        assert tasks.list_runs(task.id)[0] == []
     finally:
         set_envelope_cipher(cipher, domain=FACTORY_ENVELOPE_DOMAIN)
         request.app.state.factory = original
@@ -700,15 +751,32 @@ def test_managed_watcher_lock_with_hidden_connections(
             disabled.close()
 
 
-@pytest.mark.parametrize("overflow", [False, True])
+@pytest.mark.parametrize(
+    ("watcher", "owner_team", "overflow"),
+    [
+        ("current", None, False),
+        ("current", "team-a", False),
+        ("retiring", "team-a", False),
+        ("current", None, True),
+    ],
+)
 def test_deleting_a_project_stops_its_rule_watchers(
-    connections: Any, db_uri: str, overflow: bool
+    connections: Any, db_uri: str, watcher: str, owner_team: str | None, overflow: bool
 ) -> None:
-    """Deletion stops a rule's watcher as its account's user, not as the rule's creator."""
+    """Deletion stops a rule's watcher as its account's user, not as the rule's creator. A
+    team's watcher that user created, current or retiring, stops as the team's."""
+    from omnigent.db.db_models import SqlScheduledTask
+
     request, project, beta, tasks, permissions = connections
     factory = request.app.state.factory
     factory.slack_manager_tasks, factory.slack_manager_permissions = lambda: tasks, permissions
-    task, expected = _owned(connections, "jira", "current", owner="owner@example.test")
+    task, expected = _owned(connections, "jira", watcher, owner="owner@example.test")
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            update(SqlScheduledTask)
+            .where(SqlScheduledTask.id == task.id)
+            .values(owner_team=owner_team)
+        )
     rule = beta.get_doc_after_gate(project, "connection_rule", expected["connection_id"])
     created = {**rule.payload, "created_by": "creator@example.test"}
     assert beta.put_doc(project, "connection_rule", rule.key, created)
