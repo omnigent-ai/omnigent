@@ -795,7 +795,11 @@ def test_read_many_p2_chunk_boundaries_and_sql_budget(
             values = list(params.values()) if isinstance(params, dict) else params
             assert current_workspace_id() in values
             bound_ids.append(
-                [bytes(value).hex() for value in values if not isinstance(value, int)]
+                [
+                    bytes(getattr(value, "obj", value)).hex()
+                    for value in values
+                    if not isinstance(value, int)
+                ]
             )
 
     requested = ids[::-1]
