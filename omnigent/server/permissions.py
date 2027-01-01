@@ -112,10 +112,11 @@ class ProjectSessionAccessMiddleware:
 
 
 @contextlib.contextmanager
-def project_session_access_scope(access: ProjectSessionAccess) -> Iterator[None]:
+def project_session_access_scope(access: ProjectSessionAccess | None) -> Iterator[None]:
     """Let the checks in this scope add the session access *access*'s projects confer.
 
-    An *access* that carries the live Factory gate also turns on the Factory session policy.
+    An *access* that carries the live Factory gate also turns on the Factory session policy;
+    ``None`` confers nothing.
     """
     token = _project_session_access.set(access)
     try:

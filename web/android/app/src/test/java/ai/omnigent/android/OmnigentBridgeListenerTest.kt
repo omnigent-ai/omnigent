@@ -136,28 +136,31 @@ class OmnigentBridgeListenerTest {
     }
 
     private fun serverSelectionListener(
-        pickerRequests: MutableList<Unit> = mutableListOf(),
+        pickerRequests: MutableList<Boolean> = mutableListOf(),
         switchCalls: MutableList<String> = mutableListOf(),
         setupCalls: MutableList<Unit> = mutableListOf(),
     ) = OmnigentBridgeListener(
         notifications = NativeNotificationManager(context),
         blobSaver = BlobSaver(context),
-        onServerPickerRequested = { pickerRequests.add(Unit) },
+        onServerPickerRequested = { pickerRequests.add(it) },
         onSwitchServer = { switchCalls.add(it) },
         onOpenServerSetup = { setupCalls.add(Unit) },
     )
 
     @Test
     fun `requestServerPicker and openServerSetup dispatch to their callbacks`() {
-        val pickerRequests = mutableListOf<Unit>()
+        val pickerRequests = mutableListOf<Boolean>()
         val setupCalls = mutableListOf<Unit>()
         val wired =
             serverSelectionListener(pickerRequests = pickerRequests, setupCalls = setupCalls)
 
+        // Older pages send no flag; only a literal true says the picker renders Reload.
         wired.handle("""{"method":"requestServerPicker"}""")
+        wired.handle("""{"method":"requestServerPicker","rendersReload":true}""")
+        wired.handle("""{"method":"requestServerPicker","rendersReload":"true"}""")
         wired.handle("""{"method":"openServerSetup"}""")
 
-        assertEquals(1, pickerRequests.size)
+        assertEquals(listOf(false, true, false), pickerRequests)
         assertEquals(1, setupCalls.size)
     }
 
