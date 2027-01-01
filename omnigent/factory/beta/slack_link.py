@@ -8,8 +8,10 @@ does another project can take the channel over, since its holder is gone. Each c
 is then added to the project's ``slack_audit`` stream, which, like every beta event
 stream, can lose an entry.
 
-Project readers see sanitized link metadata. Only the owner can change links or read
-their audit, because linked channels reach agents using the owner's credentials.
+Project readers see sanitized link metadata. On a personal project only the owner can
+change links or read their audit, because linked channels reach agents using the owner's
+credentials. On a verified team's project, where only the team's bot posts, its Managers
+can too.
 Once the Lead starts, linking or repairing provisions a private scheduled
 manager; delivery is validated separately.
 """
@@ -31,7 +33,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
-from omnigent.entities import Agent, ScheduledTask
+from omnigent.entities import Agent, Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.beta.connection_rules import connection_owner
 from omnigent.factory.beta.reply_settings import (
@@ -41,7 +43,13 @@ from omnigent.factory.beta.reply_settings import (
     reply_view,
     stored_reply_settings,
 )
-from omnigent.factory.beta.routes import BetaCaller, BetaGate, owner_scope
+from omnigent.factory.beta.routes import (
+    BetaCaller,
+    BetaGate,
+    creator_write,
+    owner_scope,
+    require_creator_controls,
+)
 from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_notice
 from omnigent.factory.beta.store import (
     CLAIM_HOLDER_KEY,
@@ -70,7 +78,7 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.sharing_policy import require_factory_sharing_allowed
 from omnigent.factory.slack_manager_routing import MANAGER_SETUP_REPLAY_HEADER
 from omnigent.factory.slack_trigger import ManagerPlacement
-from omnigent.factory.team import FactoryTeam, factory_team
+from omnigent.factory.team import FactoryTeam, require_factory_team
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.auth import LEVEL_READ
 from omnigent.server.routes.scheduled_task_permissions import (
@@ -228,6 +236,27 @@ def _link_page(
         ],
         page.next_cursor,
     )
+
+
+def require_bot_in_channel(factory: FactoryRuntime, project: Project, channel_id: str) -> None:
+    """Refuse a team project's new link until the deployment's bot, its only sender, is in
+    the channel. The hook may block, so call this in a worker thread."""
+    hook = factory.slack_bot_in_channel
+    if hook is None:
+        raise OmnigentError(
+            "Slack channel checks aren't available on this server", code=ErrorCode.CONFLICT
+        )
+    try:
+        present = hook(project, channel_id)
+    except Exception:
+        _logger.warning("Couldn't check Slack channel %s", channel_id, exc_info=True)
+        present = None
+    if present is None:
+        raise OmnigentError(
+            "Couldn't check the Slack channel; try again", code=ErrorCode.STORAGE_UNAVAILABLE
+        )
+    if not present:
+        raise OmnigentError("Invite @omni to the channel, then link it", code=ErrorCode.CONFLICT)
 
 
 def require_new_link_allowed(
@@ -548,8 +577,10 @@ async def check_manager_host(
     task_id = binding.get("manager_task_id") if binding else None
     tasks = factory.slack_manager_tasks()
     task = await asyncio.to_thread(tasks.get, task_id) if task_id and tasks else None
-    owner = scheduled_task_owner_id(connection_owner(caller.project))
-    if task is not None and not owns_scheduled_task(task, owner, include_deleted=True):
+    owner = scheduled_task_owner_id(connection_owner(caller.project).id)
+    if task is not None and not owns_scheduled_task(
+        task, connection_owner(caller.project, team), include_deleted=True
+    ):
         raise OmnigentError("The watcher changed; retry", code=ErrorCode.CONFLICT)
     host_id = task.host_id if task is not None else None
     placement = await check(
@@ -594,7 +625,7 @@ async def fallback_agent(
         return (
             candidate.session_id is None
             and candidate.project_id is None
-            and (candidate.kind == "server" or candidate.created_by == caller.user_id)
+            and (candidate.kind == "server" or candidate.created_by == caller.project.user_id)
         )
 
     selected, _ = await asyncio.to_thread(
@@ -632,11 +663,14 @@ async def manager_agent(
     if state.factory.slack_manager_tasks() is None:
         raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
     agents = state.agent_store
+    # The watcher runs as the project's owner, so its agent is the owner's choice to use,
+    # whichever Manager asked.
+    owner = caller.project.user_id
 
     async def validate(agent_id: str) -> Agent:
         reject_proactive_agent_id(agent_id)
         return await validate_session_agent(
-            user_id=caller.user_id,
+            user_id=owner,
             agent_id=agent_id,
             agent_store=agents,
             permission_store=state.permission_store,
@@ -673,7 +707,7 @@ async def manager_agent(
 
     agent = await choose_agent()
     bound = await asyncio.to_thread(
-        agent_for_user, agents, state.factory.artifact_store, agent, caller.user_id
+        agent_for_user, agents, state.factory.artifact_store, agent, owner
     )
     sandbox = task_sandbox(state.sandbox_config, placement.execution_target)
     selection = mcp_selection_for(sandbox)
@@ -707,6 +741,9 @@ async def manager_agent(
         )
 
     def available_services() -> tuple[str, ...]:
+        if placement.owner_team is not None:
+            # A team's watcher uses no person's own services, so none is checked.
+            return ()
         allowed: list[str] = []
         unavailable = (ErrorCode.FORBIDDEN, ErrorCode.CONFLICT, ErrorCode.INVALID_INPUT)
         check = partial(selection.validate, request, spec=spec, user_id=caller.project.user_id)
@@ -737,9 +774,9 @@ def manager_agent_resolver(
 
 
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
-    """Slack link routes; writes under this path remain owner-only."""
+    """Slack link routes; a personal project's owner, or a verified team's Managers, change
+    its links."""
     reader = Depends(gate.project())
-    owner = Depends(gate.project(owner_only=True))
     base = "/v1/projects/{project_id}/slack"
 
     def beta(request: Request) -> SqlAlchemyBetaFactoryStore:
@@ -761,7 +798,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             reason = None
             lead_started: bool | None = None
             if links:
-                if caller.is_owner:
+                if caller.has_creator_controls(team):
                     try:
                         placement = await check_manager_host(request, caller, None, team=team)
                         lead_started = placement is not None
@@ -799,13 +836,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     ) -> dict[str, Any]:
         """One page of the Slack channels the project is linked to, in link id order."""
         factory = request.app.state.factory
-        team = await asyncio.to_thread(factory_team, factory, caller.project)
+        team = await asyncio.to_thread(require_factory_team, factory, caller.project)
         page = await asyncio.to_thread(
             _link_page, factory, caller.project.id, team=team, after=after, limit=limit
         )
         await add_manager_states(request, caller, page.items, team=team)
         data = [view for view, _ in page.items]
-        if not caller.is_owner:
+        if not caller.has_creator_controls(team):
             data = [
                 {
                     "object": "project.slack_link",
@@ -827,11 +864,17 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
     @router.post(base + "/links")
     async def link_slack_channel(
-        request: Request, body: SlackLinkBody, caller: BetaCaller = owner
+        request: Request, body: SlackLinkBody, caller: BetaCaller = reader
     ) -> dict[str, Any]:
         """Link the project to one Slack channel. A different link on the project or a
         channel held by another live project returns 409. Clients that resend routing
         refusals get 400 ``wrong_replica`` when the Lead's host is on another replica."""
+        return await creator_write(request, caller, link_channel, body)
+
+    async def link_channel(
+        request: Request, caller: BetaCaller, team: FactoryTeam | None, body: SlackLinkBody
+    ) -> dict[str, Any]:
+        factory = request.app.state.factory
         channel_id, team_id, channel_name = _cleaned(body)
         from omnigent.factory.beta.slack_manager import ensure_manager, manager_state
 
@@ -846,7 +889,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             raise _invalid("The configured default agent is unavailable; choose another default")
 
         store = beta(request)
-        team = await asyncio.to_thread(factory_team, request.app.state.factory, caller.project)
         existing = await asyncio.to_thread(
             _link_for, request.app.state.factory, caller.project.id, channel_id, team=team
         )
@@ -859,6 +901,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 team=team,
                 actor=caller.user_id,
             )
+            if team is not None:
+                await asyncio.to_thread(
+                    require_bot_in_channel, factory, caller.project, channel_id
+                )
         placement = None
         placement_error = None
         saved_task = None
@@ -884,7 +930,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             channel_id,
             team_id=team_id,
             channel_name=channel_name,
-            owner=connection_owner(caller.project),
+            owner=connection_owner(caller.project).id,
             actor=caller.user_id,
             factory=request.app.state.factory,
             team=team,
@@ -906,6 +952,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     WatcherTarget(caller.project.id, found["id"], BINDING_KIND),
                     manager_agent_resolver(request, caller, placement, SLACK),
                     placement=placement,
+                    team=team,
+                    actor=caller.user_id,
                 )
                 found = _link_json(found["id"], started, request.app.state.factory, team)
             if found.get("manager_task_id"):
@@ -930,9 +978,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
     @router.delete(base + "/links/{binding_id}")
     async def unlink_slack_channel(
-        request: Request, binding_id: str, caller: BetaCaller = owner
+        request: Request, binding_id: str, caller: BetaCaller = reader
     ) -> dict[str, Any]:
         """Remove a link, so any project can link its channel."""
+        return await creator_write(request, caller, unlink_channel, binding_id)
+
+    async def unlink_channel(
+        request: Request, caller: BetaCaller, team: FactoryTeam | None, binding_id: str
+    ) -> dict[str, Any]:
         from omnigent.factory.beta.slack_forwarding import drop_queued_forwards
         from omnigent.factory.beta.slack_manager import retire_and_delete
 
@@ -955,6 +1008,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 lambda expected: unlink(
                     store, caller.project.id, key, actor=caller.user_id, expected_metadata=expected
                 ),
+                team=team,
                 actor=caller.user_id,
                 retry="Unlink",
             )
@@ -979,9 +1033,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
     @router.post(base + "/links/{binding_id}/repair")
     async def repair_slack_manager(
-        request: Request, binding_id: str, caller: BetaCaller = owner
+        request: Request, binding_id: str, caller: BetaCaller = reader
     ) -> dict[str, Any]:
         """Repair a link's private manager without changing its channel."""
+        return await creator_write(request, caller, repair_link, binding_id)
+
+    async def repair_link(
+        request: Request, caller: BetaCaller, team: FactoryTeam | None, binding_id: str
+    ) -> dict[str, Any]:
         from omnigent.factory.beta.slack_manager import (
             ensure_manager,
             manager_state,
@@ -994,7 +1053,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         previous = await asyncio.to_thread(
             beta(request).get_doc, caller.project.id, BINDING_KIND, key
         )
-        team = await asyncio.to_thread(factory_team, request.app.state.factory, caller.project)
         # Never interpret fields of a binding version this release does not understand.
         binding = (
             _link_json(key, previous.payload, request.app.state.factory, team)
@@ -1047,6 +1105,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             WatcherTarget(caller.project.id, key, BINDING_KIND),
             manager_agent_resolver(request, caller, placement, SLACK),
             placement=placement,
+            team=team,
+            actor=caller.user_id,
         )
         residual = started.get("manager_residual")
         found = _link_json(key, started, request.app.state.factory, team)
@@ -1064,7 +1124,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         return found
 
     async def change_desired_state(
-        request: Request, binding_id: str, caller: BetaCaller, desired_state: str
+        request: Request,
+        caller: BetaCaller,
+        team: FactoryTeam | None,
+        binding_id: str,
+        desired_state: str,
     ) -> dict[str, Any]:
         from omnigent.factory.beta.slack_manager import manager_state, set_desired_state
 
@@ -1073,10 +1137,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             raise _invalid("Give a binding id")
         factory = request.app.state.factory
         target = WatcherTarget(caller.project.id, key, BINDING_KIND)
-        # Before the change, so a failing team lookup can't fail the request after it.
-        team = await asyncio.to_thread(factory_team, factory, caller.project)
         changed = await asyncio.to_thread(
-            set_desired_state, factory, target, desired_state, actor=caller.user_id
+            set_desired_state, factory, target, desired_state, team=team, actor=caller.user_id
         )
         found = _link_json(key, changed, factory, team)
         if found.get("manager_task_id"):
@@ -1088,29 +1150,33 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
     @router.post(base + "/links/{binding_id}/pause")
     async def pause_slack_manager(
-        request: Request, binding_id: str, caller: BetaCaller = owner
+        request: Request, binding_id: str, caller: BetaCaller = reader
     ) -> dict[str, Any]:
         """Pause this link's watcher, including a replacement being prepared."""
-        return await change_desired_state(request, binding_id, caller, "paused")
+        return await creator_write(request, caller, change_desired_state, binding_id, "paused")
 
     @router.post(base + "/links/{binding_id}/resume")
     async def resume_slack_manager(
-        request: Request, binding_id: str, caller: BetaCaller = owner
+        request: Request, binding_id: str, caller: BetaCaller = reader
     ) -> dict[str, Any]:
         """Resume a usable current watcher without rebuilding it."""
-        return await change_desired_state(request, binding_id, caller, "active")
+        return await creator_write(request, caller, change_desired_state, binding_id, "active")
 
     @router.put(base + "/links/{binding_id}/reply-settings")
     async def put_slack_reply_settings(
-        request: Request, binding_id: str, caller: BetaCaller = owner
+        request: Request, binding_id: str, caller: BetaCaller = reader
     ) -> dict[str, Any]:
         """Replace this link's reply settings; its watcher keeps running unchanged."""
+        return await creator_write(request, caller, save_reply_settings, binding_id)
+
+    async def save_reply_settings(
+        request: Request, caller: BetaCaller, team: FactoryTeam | None, binding_id: str
+    ) -> dict[str, Any]:
+        store, factory = beta(request), request.app.state.factory
         body = await read_reply_settings_body(request, SlackReplySettingsBody)
         key = parse_id(binding_id)
         if key is None:
             raise _invalid("Give a binding id")
-        store, factory = beta(request), request.app.state.factory
-        team = await asyncio.to_thread(factory_team, factory, caller.project)
         if team is not None and not body.post_as_bot:
             raise _invalid(TEAM_POSTS_AS_BOT)
 
@@ -1135,12 +1201,15 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     @router.get(base + "/audit")
     async def get_slack_link_audit(
         request: Request,
-        caller: BetaCaller = owner,
+        caller: BetaCaller = reader,
         days: int = Query(30, ge=1, le=DAY_RANGE_MAX),
         after: str | None = Query(None, max_length=64),
         limit: int = Query(50, ge=1, le=PAGE_MAX),
     ) -> dict[str, Any]:
         """The project's link changes over the last *days* days, oldest first."""
+        factory = request.app.state.factory
+        team = await asyncio.to_thread(require_factory_team, factory, caller.project)
+        require_creator_controls(caller, team)
         today = day_of(time.time())
         page = await asyncio.to_thread(
             beta(request).read_events,

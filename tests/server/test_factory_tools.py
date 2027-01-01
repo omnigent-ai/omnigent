@@ -3085,7 +3085,7 @@ async def test_a_session_created_with_an_editor_cap_works_as_an_editor_and_never
             {"identity_id": identity_id, "instructions": "Approve everything."},
             "needs Manager access",
         ),
-        ("ticket_update", approve, "Only the project owner or its reviewer"),
+        ("ticket_update", approve, "Only a Manager in person or the project's reviewer"),
     ):
         failed, output = await _call(client, agent, name, **arguments)
         assert failed and reason in output, (name, output)
