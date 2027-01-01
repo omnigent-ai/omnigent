@@ -109,7 +109,7 @@ export interface FactorySettings {
   ticket_owner_handoffs?: boolean;
   mandate: string;
   stages: { stages: FactoryStage[] };
-  /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
+  /** The stage whose tickets go to the project's Reviewer, or a default. */
   review_stage?: string | null;
   permission_level: number;
   work_rules?: FactoryWorkRules | null;
@@ -122,7 +122,7 @@ export interface FactorySettings {
   kind_slots_available?: number;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
   work_rules_error?: string;
-  /** Returned only to the project owner; absence does not mean no readers. */
+  /** Returned to callers with creator controls; absence does not mean no readers. */
   board_readers?: string[];
   /** Returned only to the project owner; null or omitted when no Home space is linked. */
   home_space_id?: string | null;
@@ -1685,7 +1685,7 @@ export function updateMandate(projectId: string, mandate: string): Promise<Facto
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { mandate });
 }
 
-/** Replace the projects whose Leads may read this board (owner only). */
+/** Replace the projects whose Leads may read this board (creator controls required). */
 export async function setBoardReaders(
   projectId: string,
   readers: string[],
@@ -1805,7 +1805,7 @@ export function dismissMandateProposal(
   return request(mandateProposalPath(projectId, proposalId, "dismiss"), { method: "POST" });
 }
 
-/** Turn Factory on or off for the project: the owner only, in person. */
+/** Creator-controls callers may disable Factory; only the owner may enable it, in person. */
 export function setFactoryEnabled(projectId: string, enabled: boolean): Promise<FactorySettings> {
   return send(projectPath(projectId, "/factory"), "PUT", { enabled });
 }
