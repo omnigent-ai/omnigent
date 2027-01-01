@@ -1,4 +1,8 @@
-"""Long-lived streams keep their caller checks current."""
+"""Long-lived streams keep their caller checks current.
+
+A positive result is reused for 30 s from the read; a refusal lasts for the
+connection. A store error sends nothing and is not cached.
+"""
 
 from __future__ import annotations
 
@@ -184,6 +188,7 @@ async def _connect(caller, credentials, *, websocket=True, headers=None):
         else {"type": "http.request", "body": b"", "more_body": False}
     )
     task = asyncio.create_task(caller.app(wire.scope, wire.input.get, wire.send))
+    wire.task = task
     try:
         if websocket:
             await wire.next(lambda value: value.get("type") == "websocket.accept")
@@ -264,7 +269,12 @@ async def test_watch_keeps_caller_checks_current_after_accept(caller, reason, mo
     monkeypatch.setattr(routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 0.03)
     credentials, refresh = _credentials(caller, "grant")
     control = {"cookie": "; ".join(f"{k}={v}" for k, v in caller.admin.cookies.items())}
-    ids = [row.id for row in caller.rows]
+    unfiled = caller.stores["conversation_store"].create_conversation(
+        agent_id=caller.rows[0].agent_id
+    )
+    caller.stores["permission_store"].grant("alice", unfiled.id, LEVEL_OWNER)
+    filed_ids = [row.id for row in caller.rows]
+    ids = [*filed_ids, unfiled.id]
     async with (
         _connect(caller, control, headers={}) as healthy,
         _connect(caller, credentials) as wire,
@@ -277,11 +287,12 @@ async def test_watch_keeps_caller_checks_current_after_accept(caller, reason, mo
         caller.clock[0] += 31
         with recorded_statements(caller.db_uri) as refused:
             removed = await wire.next(lambda value: value.get("type") == "removed")
-            assert set(removed["ids"]) == set(ids)
+            assert set(removed["ids"]) == set(filed_ids)
         assert _reads(refused) == (1, int(reason == "grant"))
         with recorded_statements(caller.db_uri) as repeated:
             caller.clock[0] += 100
-            assert (await wire.watch(ids))["items"] == []
+            # Like OIDC mode, the watch ACL retains the connect-time user for unfiled rows.
+            assert [row["id"] for row in (await wire.watch(ids))["items"]] == [unfiled.id]
             await wire.watch([])
             discovered = asyncio.Event()
             loop = asyncio.get_running_loop()
@@ -298,7 +309,7 @@ async def test_watch_keeps_caller_checks_current_after_accept(caller, reason, mo
                     "alice", {"type": "session_added", "session_id": ids[0]}
                 )
                 await asyncio.wait_for(discovered.wait(), 8)
-                assert (await wire.watch(ids))["items"] == []
+                assert [row["id"] for row in (await wire.watch(ids))["items"]] == [unfiled.id]
             finally:
                 sa.event.remove(engine, "before_cursor_execute", discovery_read)
             assert not any(
@@ -412,6 +423,75 @@ async def test_watch_retries_a_failed_caller_read_without_delivering(caller, mon
         assert changed["items"][0]["title"] == "Current title"
         assert _reads(retried) == (1, 1)
         wire.assert_identity()
+
+
+@pytest.mark.parametrize("provider_kind", ["accounts", "oidc"])
+async def test_child_event_caller_read_error_ends_stream_without_caching(
+    caller, setup_app, provider_kind
+):
+    from dataclasses import replace
+
+    from omnigent.server.auth import UnifiedAuthProvider
+    from omnigent.server.device_grant_store import DeviceGrantStore
+    from tests.server.test_oidc import _make_oidc_config
+
+    credentials, _ = _credentials(caller, "grant")
+    if provider_kind == "oidc":
+        _, _, stores, create_app = setup_app
+        config = replace(
+            _make_oidc_config(),
+            redirect_uri="http://app.example.test/auth/callback",
+            cookie_secret=stores["auth_provider"]._accounts_config.cookie_secret,
+        )
+        provider = UnifiedAuthProvider("oidc", oidc_config=config)
+        provider.set_grant_revocation_check(DeviceGrantStore(caller.db_uri).is_revoked)
+        caller.app = create_app(
+            **{
+                **stores,
+                "auth_provider": provider,
+                "account_store": None,
+                "feature_flags": resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}),
+            }
+        )
+    engine = get_or_create_engine(caller.db_uri)
+    failed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def fault(_connection, _cursor, statement, *_args):
+        if (
+            "FROM users" in statement and "users.password_hash" in statement
+        ) or "FROM device_grants" in statement:
+            loop.call_soon_threadsafe(failed.set)
+            raise sa.exc.OperationalError(statement, {}, RuntimeError("store unavailable"))
+
+    try:
+        with pytest.raises(RuntimeError, match="response already started") as error:
+            async with _connect(caller, credentials, websocket=False) as wire:
+                await _barrier(caller, wire)
+                caller.clock[0] += 31
+                offset = len(wire.messages)
+                sa.event.listen(engine, "before_cursor_execute", fault)
+                _publish_child(caller, caller.rows[0], "Child during store error")
+                await asyncio.wait_for(failed.wait(), 8)
+                await asyncio.wait_for(asyncio.shield(wire.task), 8)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", fault)
+    assert isinstance(error.value.__cause__, sa.exc.OperationalError)
+    assert not any(
+        b"Child during store error" in message.get("body", b"")
+        or b"[DONE]" in message.get("body", b"")
+        for message in wire.messages[offset:]
+    )
+    # Reuse the failed stream's scope to prove the error did not become a cached refusal.
+    with recorded_statements(caller.db_uri) as retried:
+        await asyncio.to_thread(
+            caller.app.state.agent_session_scope.require,
+            HTTPConnection(wire.scope),
+            caller.rows[0].id,
+            "read",
+            fresh_source=True,
+        )
+    assert _reads(retried) == ((1, 1) if provider_kind == "accounts" else (0, 2))
 
 
 async def test_concurrent_caller_checks_share_one_read(caller):

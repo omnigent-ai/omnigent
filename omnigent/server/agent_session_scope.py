@@ -38,6 +38,7 @@ from omnigent.server.auth import (
     AuthProvider,
     ConnectionIdentity,
     UnifiedAuthProvider,
+    auth_mode,
     authenticate_connection,
 )
 from omnigent.server.feature_flags import factory_may_be_enabled
@@ -148,7 +149,7 @@ class AgentSessionScope:
         if (
             "agent_scope_owner" in connection.scope
             or not isinstance(provider, UnifiedAuthProvider)
-            or provider._source != "accounts"
+            or auth_mode(provider) != "accounts"
         ):
             return connection
         scope = {
