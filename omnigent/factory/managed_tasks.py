@@ -5,12 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib import resources
 from typing import Any, Literal
 
-from omnigent.factory.connectors.jira import browse_url
 from omnigent.factory.ticket_store import parse_id
 
 MAX_MANAGED_LOOKUPS = 500
@@ -37,6 +36,29 @@ class FirstLine:
     url: Callable[[Mapping[str, Any], str, str, str, str | None], str | None]
     #: The source_scope field naming the source on the line, when not its readable name.
     source_field: str | None = None
+
+
+@dataclass(frozen=True)
+class RuleEvent:
+    """One event a provider's rules can watch, which a rule's save is checked against."""
+
+    #: What watching it reads, as its capability's label.
+    label: str
+    #: The key of its id rule in :data:`omnigent.factory.connection_ids.EVENT_IDS`.
+    ids: str
+    #: The filters that may narrow it, whose meaning is fixed when it occurs. Creation events
+    #: take no status, assignee or label, which can change after the item opens.
+    filters: frozenset[str] = frozenset()
+    #: What its watcher reads each run, or None where this server doesn't read it yet.
+    poll: str | None = None
+    #: Whether the provider keeps its history, so a run can read back to its check time.
+    history_available: bool = True
+
+
+#: Filter values that name whoever reads them rather than one account.
+_ACCOUNT_RELATIVE = frozenset({"me", "@me", "currentuser()"})
+#: A filter value: one provider's stable id for a user or other account.
+_FILTER_VALUE = r"[A-Za-z0-9][A-Za-z0-9:._-]{0,127}"
 
 
 @dataclass(frozen=True)
@@ -71,11 +93,31 @@ class ConnectionProvider:
     url_scope_fields: Mapping[str, str] = field(default_factory=dict, hash=False)
     #: How its watcher picks the Owner's account, as personal automations do.
     account_instructions: str = ""
-    #: What its watcher reads for each event it handles, keyed by CAPABILITIES' event names.
-    poll_instructions: Mapping[str, str] = field(default_factory=dict, hash=False)
+    #: The events its rules can watch, by name.
+    events: Mapping[str, RuleEvent] = field(default_factory=dict, hash=False)
+    #: What its watcher is told for each filter it reads, with the filter's value at {value}.
+    filter_instructions: Mapping[str, str] = field(default_factory=dict, hash=False)
     #: Whether this server runs its rules' watchers. Start, Repair and the fire refuse any
     #: other provider's, and Resume leaves its watcher paused; stop and retire still run.
     live: bool = False
+
+    def rule_refusal(self, events: Sequence[object], filters: Mapping[str, object]) -> str | None:
+        """Why a rule can't watch *events* narrowed by *filters*, or None when it can: each
+        filter must narrow every event, by one account's stable id."""
+        watched: dict[str, RuleEvent] = {}
+        for event in events:
+            if not isinstance(event, str) or event not in self.events:
+                return f"{self.name} rules can't watch {event}"
+            watched[event] = self.events[event]
+        for name, value in filters.items():
+            unsupported = [event for event, entry in watched.items() if name not in entry.filters]
+            if unsupported:
+                return f"{self.name} {unsupported[0]} events can't be narrowed by {name}"
+            if isinstance(value, str) and value.casefold() in _ACCOUNT_RELATIVE:
+                return f"Give the {name} filter an account's stable id, not {value}"
+            if not isinstance(value, str) or not re.fullmatch(_FILTER_VALUE, value):
+                return f"Give the {name} filter an account's stable id"
+        return None
 
     def owner(self, payload: Mapping[str, Any]) -> str | None:
         """The account a document's watcher runs as, which cleanup acts as too, or None when
@@ -117,13 +159,19 @@ _GITHUB = FirstLine(
         f"https://github.com/{scope['repository']}/issues/{number}"
     ),
 )
-_JIRA = FirstLine(
-    "-",
-    r"[A-Z][A-Z0-9_]{1,9}",
-    lambda scope, _instance, item, _number, _token: (
-        browse_url(scope["site_url"], item) if isinstance(scope.get("site_url"), str) else None
-    ),
-)
+
+
+def _jira_url(
+    scope: Mapping[str, Any], _instance: str, item: str, _number: str, _token: str | None
+) -> str | None:
+    # The parsers' capabilities read this module's table, so it imports the parser late.
+    from omnigent.factory.connectors.jira import browse_url
+
+    site = scope.get("site_url")
+    return browse_url(site, item) if isinstance(site, str) else None
+
+
+_JIRA = FirstLine("-", r"[A-Z][A-Z0-9_]{1,9}", _jira_url)
 # A service's name may hold spaces, so a forward names the service by its id.
 _PAGERDUTY = FirstLine(
     "#",
@@ -153,27 +201,69 @@ PROVIDERS = {
             "project",
             first_line=_JIRA,
             url_scope_fields={"site_url": r"https://[A-Za-z0-9-]{1,63}\.atlassian\.net"},
-            poll_instructions={"issue_created": _READS["jira"]["rule_issue_created"]},
+            events={
+                "issue_created": RuleEvent(
+                    "Visible issue creation",
+                    "issue_created",
+                    poll=_READS["jira"]["rule_issue_created"],
+                ),
+                "assignee_changed": RuleEvent(
+                    "Complete issue changelog required",
+                    "assignee_changed",
+                    frozenset({"assignee_id"}),
+                ),
+            },
         ),
-        _rule("linear", "Linear", "team", url_scope_fields={"url_key": r"[a-z0-9-]{1,64}"}),
+        _rule(
+            "linear",
+            "Linear",
+            "team",
+            url_scope_fields={"url_key": r"[a-z0-9-]{1,64}"},
+            events={"issue_created": RuleEvent("Visible team issue creation", "issue_created")},
+        ),
         _rule(
             "github",
             "GitHub",
             "repository",
             first_line=_GITHUB,
             account_instructions=_READS["github"]["account_instructions"],
-            poll_instructions={
-                "issue_opened": (
-                    "Read the repository only by its id, {repository_id}: its name {source} is "
-                    "only a label. On the first run, look it up by that id with gh api "
-                    "repositories/{repository_id}. Each run, list the issues opened since your "
-                    "check time with gh api repositories/{repository_id}/issues, oldest first, "
-                    "reading every result page. Pull requests are not issues: leave them out."
-                )
+            events={
+                "issue_opened": RuleEvent(
+                    "Visible issue creation",
+                    "issue_opened",
+                    frozenset({"author_id"}),
+                    poll=(
+                        "Read the repository only by its id, {repository_id}: its name {source} "
+                        "is only a label. On the first run, look it up by that id with gh api "
+                        "repositories/{repository_id}. Each run, list the issues opened since "
+                        "your check time with gh api repositories/{repository_id}/issues, oldest "
+                        "first, reading every result page. Pull requests are not issues: leave "
+                        "them out."
+                    ),
+                ),
+                "pr_opened": RuleEvent(
+                    "Visible pull request creation", "pr_opened", frozenset({"author_id"})
+                ),
+                "review_requested": RuleEvent(
+                    "Review request event history required",
+                    "review_requested",
+                    frozenset({"reviewer_id"}),
+                ),
             },
+            filter_instructions={"author_id": _READS["github"]["filter_author_id"]},
             live=True,
         ),
-        _rule("pagerduty", "PagerDuty", "service", first_line=_PAGERDUTY),
+        _rule(
+            "pagerduty",
+            "PagerDuty",
+            "service",
+            first_line=_PAGERDUTY,
+            events={
+                "incident_created": RuleEvent(
+                    "Incident creation, all statuses", "incident_created"
+                )
+            },
+        ),
     )
 }
 SLACK = PROVIDERS["slack"]

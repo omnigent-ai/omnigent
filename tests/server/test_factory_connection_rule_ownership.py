@@ -110,7 +110,8 @@ def _rule(project: str, task: Any, provider: str, watcher: str) -> ConnectionRul
         source_scope={SOURCE_ID_FIELDS[provider]: 10001, definition.source_name: source},
         scope_key="example",
         account_ref=ConnectionAccountRef("example", "owner@example.test"),
-        events=list(definition.poll_instructions)[:1] or ["updated"],
+        events=[event for event, entry in definition.events.items() if entry.poll][:1]
+        or ["updated"],
         filters={},
         desired_state="active",
         revision=1,

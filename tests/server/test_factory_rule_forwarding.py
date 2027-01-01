@@ -32,6 +32,7 @@ from omnigent.factory.beta.connection_rules import (
     parse_first_line,
 )
 from omnigent.factory.beta.kinds import COUNTER_KIND_CODE, DOC_KINDS, PROJECT_DOC_CAP
+from omnigent.factory.beta.reply_settings import stored_reply_settings
 from omnigent.factory.beta.slack_forwarding import (
     ALREADY_FORWARDED,
     UNRECOGNIZED_FIRST_LINE,
@@ -328,6 +329,19 @@ async def test_a_retry_after_the_lead_moved_projects_stays_in_the_receipts_proje
     if not held:
         await poll_until_async(lambda: bool(watcher.lead_turns("Widgets crash")), timeout_s=5)
         assert len(watcher.lead_turns("Widgets crash")) == 1
+
+
+async def test_a_rule_whose_lead_may_not_reply_still_forwards(watcher: Watcher) -> None:
+    """Reply settings say what the Lead may post to the source, not what reaches the Lead."""
+    off = {"allow_lead_reply": False, "ask_ticket_link": False}
+    rules = ConnectionRuleStore(watcher.env.beta)
+    settings = stored_reply_settings(PROVIDERS[watcher.provider], off)
+    assert rules.put_reply_settings(watcher.current(), settings) is not None
+    assert watcher.current().extra["allow_lead_reply"] is False
+    assert (await watcher.forward(watcher.message(1))).accepted
+    [record] = watcher.receipts().values()
+    assert record.state == "delivered"
+    await poll_until_async(lambda: bool(watcher.lead_turns("Widgets crash")), timeout_s=5)
 
 
 async def test_a_repeated_forward_is_refused_as_already_forwarded(watcher: Watcher) -> None:

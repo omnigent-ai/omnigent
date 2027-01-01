@@ -150,6 +150,7 @@ def watcher_configuration(
     if target.kind == "connection_rule":
         provider = document_provider(target.kind, payload)
         scope, events = payload.get("source_scope"), payload.get("events")
+        filters = payload.get("filters", {})
         source = scope.get(provider.source_name) if provider and isinstance(scope, dict) else None
         if (
             provider is None
@@ -160,13 +161,15 @@ def watcher_configuration(
             or source_scope_key(provider.source, scope) is None
             or not isinstance(events, list)
             or not events
-            or not all(
-                isinstance(event, str) and event in provider.poll_instructions for event in events
-            )
+            or not isinstance(filters, dict)
+            or provider.rule_refusal(events, filters) is not None
+            # A save checks only names; this server must also read each event and filter.
+            or not all(provider.events[event].poll for event in events)
+            or not filters.keys() <= provider.filter_instructions.keys()
         ):
             return None
         configuration = rule_watcher_configuration(
-            provider, target.project_id, target.connection_id, source, events, scope
+            provider, target.project_id, target.connection_id, source, events, scope, filters
         )
         return f"{provider.name} watcher: {source}", configuration
     channel_id = payload.get("channel_id")

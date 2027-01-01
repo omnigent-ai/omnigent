@@ -6,10 +6,10 @@ import asyncio
 import itertools
 import logging
 import re
-from typing import Any, TypeGuard
+from typing import Annotated, Any, TypeGuard
 
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import ConfigDict, Field, StrictBool, StrictInt, StrictStr
+from pydantic import ConfigDict, Field, StrictBool, StrictInt, StrictStr, model_validator
 
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
@@ -247,7 +247,19 @@ class RuleBody(ReplySettingsBody):
     source_scope: dict[str, StrictStr | StrictInt] = Field(max_length=8)
     #: The Owner's provider account for this source; the watcher verifies its access.
     connection_ref: str = Field(min_length=1, max_length=255)
-    events: list[str] = Field(min_length=1, max_length=8)
+    events: list[Annotated[str, Field(max_length=64)]] = Field(min_length=1, max_length=8)
+    #: Stable ids that narrow every event, such as the author of an opened issue.
+    filters: dict[Annotated[StrictStr, Field(max_length=64)], StrictStr] = Field(
+        default_factory=dict, max_length=8
+    )
+
+    @model_validator(mode="after")
+    def _watchable(self) -> RuleBody:
+        """Refuse, by name, an event or filter the provider's rules can't take."""
+        refusal = PROVIDERS[self.provider].rule_refusal(self.events, self.filters)
+        if refusal is not None:
+            raise ValueError(refusal)
+        return self
 
 
 def _new_rule(caller: BetaCaller, body: RuleBody, now: int) -> ConnectionRule:
@@ -288,7 +300,7 @@ def _new_rule(caller: BetaCaller, body: RuleBody, now: int) -> ConnectionRule:
         scope_key=scope_key,
         account_ref=ConnectionAccountRef(body.connection_ref, owner),
         events=list(dict.fromkeys(body.events)),
-        filters={},
+        filters=dict(body.filters),
         desired_state="active",
         revision=1,
         created_by=owner,
