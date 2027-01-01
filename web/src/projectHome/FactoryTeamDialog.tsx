@@ -1130,6 +1130,7 @@ function IdentityPane({
     if (
       canStartWrite() &&
       !blockedSettings &&
+      !placementUnsaved &&
       !tooLarge &&
       Object.keys(edit).length > 0 &&
       name.trim()
@@ -1166,7 +1167,7 @@ function IdentityPane({
             if (open) setSettingsOpened(true);
           }}
         >
-          {settingsOpened && access.canManage && !creatorControls && (
+          {settingsOpened && access.canManage && !access.owner && (
             <FactoryIdentityPlacement
               projectId={projectId}
               identityId={identity.id}
@@ -1261,6 +1262,7 @@ function IdentityPane({
               disabled={
                 busy ||
                 blockedSettings ||
+                placementUnsaved ||
                 tooLarge ||
                 Object.keys(edit).length === 0 ||
                 !name.trim()

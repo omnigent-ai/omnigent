@@ -891,6 +891,18 @@ describe("a role's session settings", () => {
       level: MANAGER,
       creatorControls,
       identities: [{ ...LEAD, owner_set: ["workspace"] }, cold],
+      override: (method, path) =>
+        method === "GET" && path.endsWith("/placement")
+          ? [
+              200,
+              {
+                expected: {},
+                unavailable: {},
+                can_edit: ["placement", "agent"],
+                choices: { placement: [], agent: [] },
+              },
+            ]
+          : undefined,
     });
     renderHome();
     const dialog = await openTeam();
@@ -904,7 +916,13 @@ describe("a role's session settings", () => {
     pick(dialog, "Reviewer");
     expect(dialog).not.toHaveTextContent("Project defaults are hidden.");
     expect(dialog).not.toHaveTextContent("Set by owner:");
-    expect(recorded.some((call) => call.path.endsWith("/placement"))).toBe(false);
+    if (creatorControls !== undefined)
+      expect(
+        await within(dialog).findByRole("region", { name: "Role placement" }),
+      ).toBeInTheDocument();
+    expect(recorded.some((call) => call.path.endsWith("/placement"))).toBe(
+      creatorControls !== undefined,
+    );
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
     expect(within(dialog).getByRole("alert")).toHaveTextContent(
       "This permission mode is not offered for the selected harness",
@@ -4777,45 +4795,133 @@ it.each([
   },
 );
 
-it("round-trips a Manager creator's launch values and explicitly clears restricted keys", async () => {
-  const overrides = {
-    harness: "codex-native",
-    permission_mode: "approve-for-me",
-    terminal_launch_args: ["--verbose"],
-    host_id: "example-host",
-    workspace: "/work/example",
-    base_branch: "main",
-    use_worktree: true,
-    mcp_services: ["example"],
-    effort: "medium",
-  };
-  const recorded = serve({
-    owned: false,
-    creatorControls: true,
-    level: MANAGER,
-    identities: [LEAD, { ...PLACED, session_overrides: overrides }],
-  });
-  renderHome();
-  const dialog = await openTeam();
-  pick(dialog, "Designer");
-  await enabledSelect(dialog, "Agent");
-  expect(within(dialog).queryByRole("region", { name: "Role placement" })).toBeNull();
-  fireEvent.change(within(dialog).getByRole("textbox", { name: "Effort" }), {
-    target: { value: "high" },
-  });
-  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-  await waitFor(() => expect(writes(recorded)).toHaveLength(1));
-  expect(JSON.parse(writes(recorded)[0].body!)).toMatchObject({
-    session_overrides: { ...overrides, effort: "high" },
-  });
-  await within(dialog).findByTestId("factory-team-saved");
-  fireEvent.click(within(dialog).getByRole("button", { name: "Remove host_id" }));
-  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-  await waitFor(() => expect(writes(recorded)).toHaveLength(2));
-  expect(JSON.parse(writes(recorded)[1].body!)).toMatchObject({
-    session_overrides: { ...overrides, effort: "high", host_id: null },
-  });
-});
+it.each([false, true])(
+  "round-trips a Manager creator's settings and placement (redacted: %s)",
+  async (redacted) => {
+    const overrides = {
+      harness: "codex-native",
+      permission_mode: "approve-for-me",
+      terminal_launch_args: ["--verbose"],
+      host_id: "example-host",
+      workspace: "/work/example",
+      base_branch: "main",
+      use_worktree: true,
+      mcp_services: ["example"],
+      effort: "medium",
+    };
+    const nextPlacement = {
+      host_id: "project-host",
+      workspace: "/work/project",
+      base_branch: "release",
+      use_worktree: false,
+    };
+    let placed = false;
+    const path = `${PROJECT}/factory/identities/${DESIGNER_ID}/placement`;
+    const expected = {
+      host_id: overrides.host_id,
+      workspace: overrides.workspace,
+      base_branch: overrides.base_branch,
+      use_worktree: overrides.use_worktree,
+      agent_id: PLACED.agent_id,
+    };
+    let stored: Record<string, unknown> = { ...overrides };
+    const role = () => ({
+      ...PLACED,
+      agent_id: redacted ? undefined : PLACED.agent_id,
+      session_overrides: redacted ? { effort: stored.effort } : stored,
+    });
+    const recorded = serve({
+      owned: false,
+      creatorControls: true,
+      level: MANAGER,
+      identities: [LEAD, role()],
+      override(method, url, body) {
+        if (url === `${PROJECT}/identities` && method === "GET")
+          return [200, { data: [LEAD, role()], next_cursor: null }];
+        if (url === `${PROJECT}/identities/${DESIGNER_ID}` && method === "PATCH") {
+          const change = (body as { session_overrides: Record<string, unknown> }).session_overrides;
+          stored = Object.fromEntries(
+            Object.entries({ ...stored, ...change }).filter(([, value]) => value !== null),
+          );
+          return [200, role()];
+        }
+        if (url !== path) return;
+        if (method === "PUT") {
+          placed = true;
+          stored = { ...stored, ...nextPlacement };
+          return [200, { ...expected, ...nextPlacement }];
+        }
+        return [
+          200,
+          {
+            ...(placed ? nextPlacement : overrides),
+            host_name: placed ? "Project computer" : "Original computer",
+            expected,
+            unavailable: {},
+            can_edit: ["placement", "agent"],
+            choices: {
+              placement: [{ choice: { from: "project" }, label: "Use the project's settings" }],
+              agent: [],
+            },
+          },
+        ];
+      },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    if (!redacted) await enabledSelect(dialog, "Agent");
+    const placement = await within(dialog).findByRole("region", { name: "Role placement" });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Effort" }), {
+      target: { value: "high" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toMatchObject({
+      session_overrides: redacted ? { effort: "high" } : { ...overrides, effort: "high" },
+    });
+    await within(dialog).findByTestId("factory-team-saved");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Effort" }), {
+      target: { value: "low" },
+    });
+    fireEvent.change(within(placement).getByRole("combobox", { name: "Role placement" }), {
+      target: { value: "0" },
+    });
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+    const beforePlacement = writes(recorded).length;
+    fireEvent.submit(within(dialog).getByRole("button", { name: "Save" }).closest("form")!);
+    expect(writes(recorded)).toHaveLength(beforePlacement);
+    fireEvent.click(within(placement).getByRole("button", { name: "Save placement and agent" }));
+    await within(placement).findByText("/work/project");
+    expect(within(placement).getByText("Project computer")).toBeInTheDocument();
+    expect(within(placement).getByText("release")).toBeInTheDocument();
+    expect(within(placement).getByText("Not enabled")).toBeInTheDocument();
+    expect(JSON.parse(writes(recorded)[beforePlacement].body!)).toEqual({
+      placement: { from: "project" },
+      expected,
+    });
+    expect(within(dialog).getByRole("textbox", { name: "Effort" })).toHaveValue("low");
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Save" })).toBeEnabled());
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(beforePlacement + 2));
+    expect(JSON.parse(writes(recorded).at(-1)!.body!)).toEqual({
+      session_overrides: redacted
+        ? { effort: "low" }
+        : { ...overrides, ...nextPlacement, effort: "low" },
+    });
+    if (!redacted) {
+      await waitFor(() =>
+        expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled(),
+      );
+      fireEvent.click(within(dialog).getByRole("button", { name: "Remove host_id" }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(writes(recorded)).toHaveLength(beforePlacement + 3));
+      expect(JSON.parse(writes(recorded).at(-1)!.body!)).toMatchObject({
+        session_overrides: { ...overrides, ...nextPlacement, effort: "low", host_id: null },
+      });
+    }
+  },
+);
 
 it.each([
   { owned: false, creatorControls: true, allowed: true },
