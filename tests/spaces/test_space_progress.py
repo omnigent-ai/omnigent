@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -824,6 +825,74 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
     assert not reader.available(parent.id)
     assert not SessionStateReader(store, lambda _session_id: False).available(child.id)
     assert not reader.available("0" * 32)
+
+    # The bounded tree page is ordered by ID, so an explicitly requested nested worker can be
+    # present even when its intermediate parent is outside the page.
+    nested_now = int(time.time())
+    clock["now"] = nested_now
+    nested_root = store.create_conversation(
+        title="Nested space", conversation_id="e" * 32, runner_id="runner_nested_current"
+    )
+    intermediate = store.create_conversation(
+        title="Intermediate worker",
+        kind="sub_agent",
+        parent_conversation_id=nested_root.id,
+        runner_id="runner_nested_old",
+        conversation_id="f" * 32,
+    )
+    nested_worker = store.create_conversation(
+        title="Nested native worker",
+        kind="sub_agent",
+        parent_conversation_id=intermediate.id,
+        runner_id="runner_nested_old",
+        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+        conversation_id="d" * 32,
+    )
+    for number in range(progress_module.MAX_CHILD_SESSIONS + 20):
+        store.create_conversation(
+            title=f"Bounded filler {number}",
+            parent_conversation_id=nested_root.id,
+            conversation_id=f"{number:032x}",
+        )
+    store.touch_runner_liveness(["runner_nested_current"], nested_now)
+    store.touch_runner_liveness(["runner_nested_old"], nested_now - 3600)
+    store.set_session_live_status(nested_worker.id, "running")
+
+    page = store.list_spawn_tree(nested_root.id, limit=progress_module.MAX_CHILD_SESSIONS)
+    page_ids = {conversation.id for conversation in page.data}
+    assert page.has_more
+    assert intermediate.id not in page_ids and nested_worker.id not in page_ids
+
+    nested_states = reader.read([nested_root.id, nested_worker.id])
+    assert not nested_states.complete
+    assert intermediate.id not in nested_states
+    assert nested_worker.id in nested_states
+
+    worker_value = {"state": "running", "session_id": nested_worker.id}
+    worker_delivery = Delivery(nested_root.id, nested_now - 1000)
+    before_incomplete_deadline = derive_progress(
+        worker_value,
+        worker_delivery,
+        sessions=nested_states,
+        earlier_open=False,
+        next_delivered_at=None,
+        now=worker_delivery.delivered_at + progress_module.SILENT_RUNNING_LIMIT_S - 1,
+    )
+    assert before_incomplete_deadline.status == "running"
+    after_incomplete_deadline = derive_progress(
+        worker_value,
+        worker_delivery,
+        sessions=nested_states,
+        earlier_open=False,
+        next_delivered_at=None,
+        now=worker_delivery.delivered_at + progress_module.SILENT_RUNNING_LIMIT_S + 1,
+    )
+    assert after_incomplete_deadline == progress_module.ActionProgress(
+        "interrupted", "runner_offline", (nested_worker.id,)
+    )
+    assert before_incomplete_deadline.reason == "sessions_not_all_read"
+    assert nested_states[nested_worker.id].runner_owner_id is None
+    assert not nested_states[nested_worker.id].runner_online
 
 
 @pytest.mark.parametrize("many_sessions", [False, True], ids=["few", "many_sessions"])

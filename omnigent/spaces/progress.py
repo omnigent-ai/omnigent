@@ -525,7 +525,10 @@ class SessionStateReader:
                 if child is None or child.parent_conversation_id is None:
                     return None
                 current = child.parent_conversation_id
-            return current if current not in seen else None
+                # A truncated tree cannot prove ownership across a missing ancestor.
+                if current not in conversations:
+                    return None
+            return current if current in conversations and current not in seen else None
 
         native_runner_owners = {
             session_id: owner
@@ -538,18 +541,19 @@ class SessionStateReader:
             # tree with no stamp is online only when nothing in it is bound to a runner or
             # host, which means it runs in-process; the silent-running limit still applies.
             # Only the parent link is followed: an independent session started by a child has
-            # its own runner, so its creator's heartbeat says nothing about it.
+            # its own runner, so its creator's heartbeat says nothing about it. An unresolved
+            # native owner keeps the child's own liveness evidence.
             seen: set[str] = set()
             chain: list[str] = []
             current: str | None = session_id
             while current is not None and current not in seen:
-                if current in own_liveness and current not in native_subagents:
+                if current in own_liveness and current not in native_runner_owners:
                     return own_liveness[current]
                 seen.add(current)
                 chain.append(current)
                 parent = conversations.get(current)
                 current = parent.parent_conversation_id if parent is not None else None
-            return not any(link in hosted and link not in native_subagents for link in chain)
+            return not any(link in hosted and link not in native_runner_owners for link in chain)
 
         states = SessionStates()
         states.complete = complete
