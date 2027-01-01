@@ -1,5 +1,7 @@
 """Tests for the shared session-create validation helper.
 
+Permission-mode rows cover launch defaulting, case and whitespace normalization.
+
 Focused on :func:`validate_session_agent`'s owning-session authorization for
 session-scoped agents. The interactive ``POST /v1/sessions`` route and the
 scheduled-task create/fire paths all funnel through here, so a single-user
@@ -18,7 +20,10 @@ import pytest
 from omnigent.db.utils import generate_agent_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, RESERVED_USER_LOCAL
-from omnigent.server.routes._session_create_validation import validate_session_agent
+from omnigent.server.routes._session_create_validation import (
+    permission_mode_skips_approval,
+    validate_session_agent,
+)
 from omnigent.spec import ExtractionError
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -402,3 +407,48 @@ async def test_sandbox_preview_authorizes_a_shared_agent_like_binding(
     # Clients read the missing-agent reason from ``detail``.
     assert unknown.status_code == 404, unknown.text
     assert unknown.json() == {"detail": "Agent not found"}
+
+
+# Approval classification follows each launcher's exact-value and whitespace contract.
+@pytest.mark.parametrize(
+    ("harness", "mode", "skips"),
+    [
+        ("claude-sdk", "bypassPermissions", True),
+        ("cursor", "auto", True),
+        ("cursor", "AUTO", False),
+        ("cursor", "", True),
+        ("genie", "", True),
+        ("claude-sdk", "", False),
+        ("acp:example", "", False),
+        ("cursor", "\u2003auto\u00a0", True),
+        ("genie", "\u2003ask-for-approval\u00a0", False),
+        ("acp:example", "\u2003default\u00a0", False),
+        ("claude-native", "\u2003default\u00a0", True),
+        ("cursor", None, True),
+        ("cursor", " auto ", True),
+        ("cursor", "   ", True),
+        ("cursor", " bypassPermissions ", True),
+        ("cursor", " default ", False),
+        ("cursor", " ask ", False),
+        ("claude-sdk", "auto", False),
+        ("claude-sdk", " auto ", True),
+        ("claude-sdk", " default ", True),
+        ("claude-sdk", "   ", True),
+        ("claude-native", " default ", True),
+        ("codex-native", " read-only ", True),
+        ("genie", " full-access ", True),
+        ("genie", "   ", True),
+        ("genie", " ask-for-approval ", False),
+        ("acp:example", " bypassPermissions ", True),
+        ("acp:example", " default ", False),
+        ("acp:example", "   ", False),
+        ("grok", " default ", False),
+        ("opencode-native", " default ", True),
+        (None, " default ", True),
+    ],
+)
+def test_permission_modes_follow_launch_normalization(
+    harness: str | None, mode: str | None, skips: bool
+) -> None:
+    """Approval checks follow whitespace defaults without relaxing exact-value launchers."""
+    assert permission_mode_skips_approval(mode, harness=harness) is skips

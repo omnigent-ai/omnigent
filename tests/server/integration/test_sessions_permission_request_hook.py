@@ -4174,6 +4174,67 @@ async def test_tool_output_resolves_only_the_matching_same_name_prompt(
     pending_elicitations.reset_for_tests()
 
 
+_QUESTION = {
+    "questions": [
+        {
+            "question": "Which bridge?",
+            "header": "Bridge",
+            "options": [{"label": "Keep overlay"}, {"label": "Try PYTHONPATH"}],
+            "multiSelect": False,
+        }
+    ]
+}
+
+
+async def test_a_terminal_answer_ends_the_question_wait_with_the_resolved_elsewhere_header(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A question answered in the terminal ends its wait with an empty body and a header.
+
+    The header tells the hook the terminal settled the question, so it steps aside
+    quietly instead of reporting that the question could not be shown.
+    """
+    agent = await create_test_agent(client, "test-terminal-answered-question")
+    session_id = await _create_session(client, agent["id"])
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)
+
+    payload = {**await _claude_permission_payload("AskUserQuestion"), "tool_input": _QUESTION}
+    hook = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    await _wait_for_event(captured, lambda e: e.get("type") == "response.elicitation_request")
+
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call",
+        {
+            "agent": "Claude",
+            "name": "AskUserQuestion",
+            "arguments": json.dumps(_QUESTION, separators=(",", ":")),
+            "call_id": "toolu_question",
+        },
+        source_id="src_fc_question",
+        response_id="resp_question",
+    )
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        {"call_id": "toolu_question", "output": "answered"},
+        source_id="src_fco_question",
+        response_id="resp_question",
+    )
+    response = await asyncio.wait_for(hook, timeout=budget(5.0))
+    assert response.status_code == 200
+    assert response.content == b""
+    assert response.headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") == "1"
+    capture_task.cancel()
+
+
 async def test_pre_permission_tool_call_does_not_deny_permission_hook(
     client: httpx.AsyncClient,
 ) -> None:

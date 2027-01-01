@@ -123,7 +123,7 @@ class AutomationFailure:
     scheduled_at: int
     finished_at: int | None
     error_code: str | None
-    # The agent's one-line reason, only for a failure the agent reported.
+    # The run's own text, only for a failure its agent reported or that paused the automation.
     reason: str | None = None
 
 
@@ -237,6 +237,7 @@ class ScheduledTaskStore(ABC):
         first_run_at: int | None = None,
         kind: str = "automation",
         schedule_anchor: int | None = None,
+        owner_team: str | None = None,
     ) -> ScheduledTask:
         """
         Insert a new scheduled task.
@@ -298,6 +299,8 @@ class ScheduledTaskStore(ABC):
             timestamp, which anchors its interval phase and ``COUNT``; ``None`` uses
             now. A copy passes its original's so it runs on the same occurrences.
             The first run is still the next occurrence after now.
+        :param owner_team: The team that owns the task, or ``None`` for a personal task.
+            ``user_id`` stays its creator. It is written only here; no update changes it.
         :returns: The newly created :class:`ScheduledTask`.
         :raises ScheduledTaskFirstRunMismatchError: If ``first_run_at`` is set and
             the first run differs; nothing is saved.
@@ -884,22 +887,15 @@ class ScheduledTaskStore(ABC):
         ...
 
     @abstractmethod
-    def list_running_runs_for_tasks(
+    def list_stale_running_runs_for_tasks(
         self,
         scheduled_task_ids: builtins.list[str],
     ) -> builtins.list[ScheduledTaskRun]:
-        """
-        List ``running`` runs for the given tasks in the current workspace.
+        """Return a page of these tasks' running runs past the stale-run age.
 
-        Powers the lazy-on-read stale backstop on the scheduled-task LIST
-        endpoint: the route resolves the owner's tasks, then this returns their
-        still-``running`` runs so the route can force-fail the ones past the max
-        age. Workspace-scoped (filters on ``current_workspace_id()``) like every
-        other read; an empty id list returns an empty list.
-
-        :param scheduled_task_ids: Task ids (already owner-scoped by the caller).
-        :returns: ``running`` :class:`ScheduledTaskRun` instances for those
-            tasks, ordered ``scheduled_at DESC, id DESC``.
+        Read at most ``_RUNNING_RUN_PAGE_SIZE`` (100), workspace-scoped and ordered
+        ``scheduled_at DESC, id DESC`` within the page. Failing them removes them
+        from the next read, so later reads reach the rest. Empty ids return an empty list.
         """
         ...
 
