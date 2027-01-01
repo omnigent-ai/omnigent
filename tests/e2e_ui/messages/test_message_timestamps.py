@@ -30,6 +30,7 @@ import sqlite3
 import time
 
 import httpx
+import pytest
 from playwright.sync_api import Browser, Locator, Page, expect
 
 from tests.e2e_ui.conftest import _server_state, seed_committed_items
@@ -88,13 +89,18 @@ def _opacity(locator: Locator) -> str:
     return locator.evaluate("el => getComputedStyle(el).opacity")
 
 
+@pytest.mark.parametrize("second", [59.0, 59.3, 59.5, 59.7, 59.8, 59.9])
 def test_hover_reveals_timestamp_on_user_and_assistant_bubbles(
     page: Page,
     seeded_session: tuple[str, str],
+    second: float,
 ) -> None:
     """Both bubbles reveal a correctly ordered timestamp row on hover."""
     base_url, session_id = seeded_session
     page.goto(f"{base_url}/c/{session_id}")
+    expect(page.get_by_placeholder(_COMPOSER_PLACEHOLDER)).to_be_visible(timeout=30_000)
+    page.get_by_placeholder(_COMPOSER_PLACEHOLDER).fill("warm up")
+    time.sleep((second - time.time()) % 60)
 
     _send(page, "Timestamp probe: say anything.")
 
