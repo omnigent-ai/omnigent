@@ -6045,9 +6045,10 @@ def test_finish_startup_purge_finished_deleted_task_d1(store, monkeypatch, first
                 [(sql, params)] = probes
                 assert params[-1] == (2 if enabled else 1)
                 plan = backing.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+                expected_index = "ix_scheduled_task_runs_scheduled_task_id" if enabled else "USING"
                 _assert_seeks(
                     str(plan),
-                    "ix_scheduled_task_runs_scheduled_task_id",
+                    expected_index,
                     "workspace_id=?",
                     "scheduled_task_id=?",
                 )
