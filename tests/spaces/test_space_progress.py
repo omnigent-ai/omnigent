@@ -692,6 +692,92 @@ def test_progress_rules_without_the_store():
         "interrupted", "runner_offline", ("s_native",)
     )
 
+    failed_child = SessionState(
+        id="s_native",
+        created_at=NOW + 1,
+        updated_at=NOW + 2,
+        parent_id="s_space",
+        root_id="s_space",
+        status="failed",
+        runner_online=False,
+        background_work=False,
+        pending_inputs=0,
+        error_code="child_failed",
+        runner_owner_id="s_space",
+    )
+    offline_root = SessionState(
+        id="s_space",
+        created_at=NOW - 600,
+        updated_at=NOW + 1,
+        parent_id=None,
+        root_id="s_space",
+        status="running",
+        runner_online=False,
+        background_work=False,
+        pending_inputs=0,
+        error_code=None,
+    )
+    root_waking = derive_progress(
+        {"state": "queued"},
+        Delivery("s_space", NOW),
+        sessions={"s_space": offline_root, "s_native": failed_child},
+        earlier_open=False,
+        next_delivered_at=None,
+        now=NOW + 3,
+    )
+    assert root_waking == progress_module.ActionProgress("queued", None, ("s_space", "s_native"))
+    root_reconnected = SessionState(
+        id="s_space",
+        created_at=NOW - 600,
+        updated_at=NOW + 1,
+        parent_id=None,
+        root_id="s_space",
+        status="running",
+        runner_online=True,
+        background_work=False,
+        pending_inputs=0,
+        error_code=None,
+    )
+    resumed_root = derive_progress(
+        {"state": "queued"},
+        Delivery("s_space", NOW),
+        sessions={"s_space": root_reconnected, "s_native": failed_child},
+        earlier_open=False,
+        next_delivered_at=None,
+        now=NOW + 10,
+    )
+    assert resumed_root.status == "running"
+
+    incomplete_silent_root = progress_module.SessionStates(
+        {
+            "s_space": SessionState(
+                id="s_space",
+                created_at=NOW - 600,
+                updated_at=NOW + 1,
+                parent_id=None,
+                root_id="s_space",
+                status="idle",
+                runner_online=False,
+                background_work=False,
+                pending_inputs=0,
+                error_code=None,
+            ),
+            "s_native": failed_child,
+        }
+    )
+    incomplete_silent_root.complete = False
+    failed_child_of_silent_root = derive_progress(
+        {"state": "queued"},
+        Delivery("s_space", NOW),
+        sessions=incomplete_silent_root,
+        earlier_open=False,
+        next_delivered_at=None,
+        now=NOW + 3,
+    )
+    assert failed_child_of_silent_root == progress_module.ActionProgress(
+        "interrupted", "child_failed", ("s_space", "s_native")
+    )
+
 
 def test_a_deleted_or_archived_space_session_is_no_longer_the_space_session(
     spaces: Fixture, clock: dict

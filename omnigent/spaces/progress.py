@@ -241,8 +241,14 @@ def derive_progress(
         and state.updated_at >= delivery.delivered_at
         and not _working(state)
     ]
-    if failed:
-        # Loaded runner owners explain a child's failure, but they are not workers for this action.
+    failed_ids = {state.id for state in failed}
+    active_states = (
+        state
+        for state in failure_states.values()
+        if _working(state) and state.runner_owner_id not in failed_ids
+    )
+    if failed and not any(active_states):
+        # A running native mirror is stale when the owning runner has failed.
         return ActionProgress("interrupted", failed[0].error_code or "session_failed", tuple(ids))
     # Not every session that could do the work was read: one of them may still run it.
     if not getattr(sessions, "complete", True) and now - delivery.delivered_at < (
