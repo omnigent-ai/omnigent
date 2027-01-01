@@ -77,9 +77,8 @@ function usePublishedMap<V>(map: Map<string, V>): MapStore<V> {
 }
 
 function useMapStoreEntry<V>(store: MapStore<V>, key: string | undefined): V | undefined {
-  return useSyncExternalStore(store.subscribe, () =>
-    key === undefined ? undefined : store.get().get(key),
-  );
+  const getEntry = () => (key === undefined ? undefined : store.get().get(key));
+  return useSyncExternalStore(store.subscribe, getEntry, getEntry);
 }
 
 const RunnerHealthContext = createContext<MapStore<boolean>>(createMapStore(new Map()));
@@ -308,5 +307,5 @@ export function useRunnerHealthRegistration(sessions: RunnerHealthInput[]): Map<
     return () => register(key, null);
   }, [register, key, sessions]);
   const store = useContext(RunnerHealthContext);
-  return useSyncExternalStore(store.subscribe, store.get);
+  return useSyncExternalStore(store.subscribe, store.get, store.get);
 }
