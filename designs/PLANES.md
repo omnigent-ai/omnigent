@@ -138,7 +138,9 @@ Tools, callbacks and raw SQL have not been checked exhaustively.
   attribution refresh (`factory/beta/kpi_values.py:749`, `:759`). Session
   creates, accepts and dismisses mandate proposals. Accepting with or
   without edits updates project settings (`factory/beta/mandates.py:261`,
-  `:342`, `:355`, `:369`, `:329`).
+  `:342`, `:355`, `:369`, `:329`). Resolving a session's proposal sends it an
+  automatic outcome notice; `project_get` lists open proposals with a marker for
+  those made by the calling session.
 - Snapshot refresh for merged pull requests and storage of line statistics
   (`factory/beta/pr_metrics.py:704`, `:448`). The GET that lists merged pull
   requests can save and advance cursors (`factory/beta/pr_metrics.py:660`,

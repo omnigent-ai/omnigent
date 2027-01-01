@@ -2108,6 +2108,8 @@ async def test_list_sessions_pinned_filter(
     "label_key",
     [
         "omnigent.git.worktree_root_sha256",
+        "omnigent.timer_wake_failures.example",
+        "OMNIGENT.TIMER_WAKE_FAILURES.example",
         "omnigent.scheduled_task_worktree_source_sha256",
         # Deleting a session with this label deletes the automation it names.
         "omnigent.scheduled_task_source",

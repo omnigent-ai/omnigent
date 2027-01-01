@@ -100,11 +100,16 @@ export interface FactorySettings {
   enabled: boolean;
   /** Older servers omit this: beta views must wait for explicit availability. */
   beta_available?: boolean;
+  /** Whether a new Slack connection is available for this project; older servers omit it. */
+  slack_connection_available?: boolean;
+  /** Whether a non-owner caller has creator controls (a Manager on a team project).
+   * Can be false for the owner during a degraded read; older servers omit it. */
+  creator_controls?: boolean;
   /** Explicit deployment opt-in after all ticket writers preserve independent owners. */
   ticket_owner_handoffs?: boolean;
   mandate: string;
   stages: { stages: FactoryStage[] };
-  /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
+  /** The stage whose tickets go to the project's Reviewer, or a default. */
   review_stage?: string | null;
   permission_level: number;
   work_rules?: FactoryWorkRules | null;
@@ -117,7 +122,7 @@ export interface FactorySettings {
   kind_slots_available?: number;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
   work_rules_error?: string;
-  /** Returned only to the project owner; absence does not mean no readers. */
+  /** Returned to callers with creator controls; absence does not mean no readers. */
   board_readers?: string[];
   /** Returned only to the project owner; null or omitted when no Home space is linked. */
   home_space_id?: string | null;
@@ -621,7 +626,7 @@ export interface ReplySettings {
   allow_lead_reply: boolean;
   ask_ticket_link: boolean;
   /** Slack only. */
-  post_as_bot?: boolean;
+  post_as_bot: boolean;
 }
 
 /** Every Slack link and rule view carries its reply settings, for every reader. */
@@ -629,15 +634,16 @@ export interface ReplySettingsView extends ReplySettings {
   post_as_bot_available: boolean;
 }
 
-/** One Slack channel link; private watcher fields are present only for the project owner. */
+/** One Slack channel link; private watcher fields are present only for callers who may manage it. */
 export interface SlackLink extends ReplySettingsView {
   manager_task_id?: string;
   retiring_manager_task_id?: string;
   created_manager_task_id?: string | null;
   desired_state?: "active" | "paused";
   manager_operation_pending?: boolean;
-  manager_state?: "active" | "paused" | "starting" | "needs_repair" | "lead_not_started";
-  manager_reason?: string;
+  /** The watcher's health, as a rule's; only a caller who may manage the link gets action and
+   * reason, and older servers send none. */
+  health?: { state: string; action?: WatcherAction | null; reason?: string | null };
   manager_recovery?: SlackManagerRecovery;
   id: string;
   channel_id: string;
@@ -713,7 +719,8 @@ interface ConnectionRuleRead extends ReplySettingsView {
 
 interface ConnectionRuleManager extends Omit<ConnectionRuleRead, "can_manage" | "health"> {
   can_manage: true;
-  health: { state: string; action: WatcherAction | null };
+  /** `reason` says why the watcher is in its state; older servers omit it. */
+  health: { state: string; action: WatcherAction | null; reason?: string | null };
 }
 
 export type ConnectionRule = ConnectionRuleRead | ConnectionRuleManager;
@@ -1030,7 +1037,7 @@ export async function getProjectConnections(projectId: string): Promise<ProjectC
   }
 }
 
-/** One page of Slack channels; watcher internals are returned only to the project owner. */
+/** One page of Slack channels; watcher internals are returned only to callers who may manage them. */
 export function listSlackLinks(
   projectId: string,
   after: string | null = null,
@@ -1050,6 +1057,7 @@ function validateConnectionRule(rule: ConnectionRule): ConnectionRule {
     typeof rule.health?.state !== "string" ||
     (rule.health.action != null && typeof rule.health.action !== "string") ||
     (rule.can_manage && rule.health.action === undefined) ||
+    (rule.can_manage && rule.health.reason != null && typeof rule.health.reason !== "string") ||
     !Array.isArray(rule.events) ||
     !rule.events.every((event) => typeof event === "string") ||
     typeof rule.can_manage !== "boolean"
@@ -1084,7 +1092,7 @@ export async function listConnectionRules(
   return page;
 }
 
-/** Replace a rule's reply settings (owner only); rules have no Post as @omni. */
+/** Replace a rule's reply settings (the owner, or a Manager on a team project); rules have no Post as @omni. */
 export async function saveConnectionRuleReplySettings(
   projectId: string,
   ruleId: string,
@@ -1099,7 +1107,7 @@ export async function saveConnectionRuleReplySettings(
   );
 }
 
-/** Replace a Slack link's reply settings (owner only). */
+/** Replace a Slack link's reply settings for an authorized caller. */
 export function saveSlackReplySettings(
   projectId: string,
   linkId: string,
@@ -1112,45 +1120,25 @@ export function saveSlackReplySettings(
   );
 }
 
-/** Link a Slack channel to a Factory project (owner only). */
+/** Link a Slack channel to a Factory project for an authorized caller. */
 export function linkSlackChannel(projectId: string, link: SlackLinkInput): Promise<SlackLink> {
   return send(projectPath(projectId, "/slack/links"), "POST", link, true);
 }
 
-/** Repair the owner's automation for a linked Slack channel. */
-export function repairSlackManager(projectId: string, linkId: string): Promise<SlackLink> {
-  return send(
-    projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}/repair`),
-    "POST",
-    {},
-    true,
-  );
-}
+/** Where a project's connections of one kind live; each one owns a watcher. */
+export type WatcherBasePath = "/slack/links" | "/connections/rules";
 
-/** Change the desired watcher state through its owning channel link. */
-export function setSlackWatcherPaused(
-  projectId: string,
-  linkId: string,
-  paused: boolean,
-): Promise<SlackLink> {
-  return send(
-    projectPath(
-      projectId,
-      `/slack/links/${encodeURIComponent(linkId)}/${paused ? "pause" : "resume"}`,
-    ),
-    "POST",
-    {},
-  );
-}
-
-/** Unlink a Slack channel from a Factory project (owner only). */
-export function unlinkSlackChannel(
-  projectId: string,
-  linkId: string,
-): Promise<{ id: string; deleted: boolean }> {
-  return request(projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}`), {
-    method: "DELETE",
-  });
+/** The watcher writes every connection has, addressed by the connection's id. */
+export function watcherWrites(projectId: string, basePath: WatcherBasePath) {
+  const connectionPath = (id: string, rest = "") =>
+    projectPath(projectId, `${basePath}/${encodeURIComponent(id)}${rest}`);
+  return {
+    setPaused: (id: string, paused: boolean) =>
+      send<unknown>(connectionPath(id, paused ? "/pause" : "/resume"), "POST", {}),
+    // Repair sets up the watcher beside the Lead, so it resends a refusal from another replica.
+    repair: (id: string) => send<unknown>(connectionPath(id, "/repair"), "POST", {}, true),
+    remove: (id: string) => request<unknown>(connectionPath(id), { method: "DELETE" }),
+  };
 }
 
 export function getTicketSummary(
@@ -1624,8 +1612,8 @@ export interface ProjectIdentity {
   /** Whether it's the Reviewer the owner chose. */
   reviewer?: boolean;
   /**
-   * The owner-only settings that are set, the agent reference included. Only the owner
-   * and the owner's agents see their values; everyone else gets these names only.
+   * Restricted settings that are set, the agent reference included. Callers with creator
+   * controls see their values; other callers get these names only.
    */
   owner_set?: string[];
   /**
@@ -1680,7 +1668,7 @@ export function updateMandate(projectId: string, mandate: string): Promise<Facto
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { mandate });
 }
 
-/** Replace the projects whose Leads may read this board (owner only). */
+/** Replace the projects whose Leads may read this board (creator controls required). */
 export async function setBoardReaders(
   projectId: string,
   readers: string[],
@@ -1800,7 +1788,7 @@ export function dismissMandateProposal(
   return request(mandateProposalPath(projectId, proposalId, "dismiss"), { method: "POST" });
 }
 
-/** Turn Factory on or off for the project: the owner only, in person. */
+/** Creator-controls callers may disable Factory; only the owner may enable it, in person. */
 export function setFactoryEnabled(projectId: string, enabled: boolean): Promise<FactorySettings> {
   return send(projectPath(projectId, "/factory"), "PUT", { enabled });
 }
@@ -1862,7 +1850,7 @@ export async function createIdentity(
   );
 }
 
-/** Managers edit roles; only the owner changes agent and credential-bearing settings. */
+/** Managers edit roles; creator controls also allow agent and launch settings. */
 export async function updateIdentity(
   projectId: string,
   identityId: string,

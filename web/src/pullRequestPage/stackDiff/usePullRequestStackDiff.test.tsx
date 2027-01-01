@@ -279,7 +279,9 @@ describe("usePullRequestStackDiff", () => {
     await settle();
     expect(shell.calls).toEqual([]);
     shell.flags.set(PULL_REQUEST_STACK_INCREMENTAL_DIFF_FLAG, true);
-    expect(renderStackDiff().result.current?.intent).toBe("this-pr");
+    const { result: restored } = renderStackDiff();
+    expect(restored.current?.intent).toBe("this-pr");
+    await waitFor(() => expect(restored.current?.effective.kind).toBe("this-pr"));
   });
 
   it("keeps Automatic on all changes where no shell answers the stacks flag, though stacks show", async () => {
