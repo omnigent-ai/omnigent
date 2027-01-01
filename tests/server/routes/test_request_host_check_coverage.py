@@ -1,4 +1,4 @@
-"""Each resolver call has a named group; only named sites await the check."""
+"""Pin resolver groups, named check sites, and the helper callers."""
 
 from __future__ import annotations
 
@@ -219,6 +219,7 @@ def _calls(tree: ast.Module) -> list[tuple[str, str, bool]]:
 
 
 def test_request_host_check_coverage() -> None:
+    """The helper-caller pin counts call sites; it does not prove call order."""
     groups = [PATH_QUERY, BACKGROUND, DOWNSTREAM, SESSION_DERIVED, HELPERS]
     expected: Counter[tuple[str, str, str]] = Counter()
     for group in groups:

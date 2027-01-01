@@ -1,4 +1,4 @@
-"""A refusing hook stops each body-host entry before any write or frame."""
+"""Allowed/refused calls, resolved callers, and authorization order."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from omnigent.db.db_models import ConversationBase, OmnigentBase
 from omnigent.db.utils import builtin_agent_id, get_or_create_engine
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.host.frames import (
     HostHelloFrame,
     HostImportedLocalSession,
@@ -51,7 +52,12 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     decode_frame,
 )
 from omnigent.runtime import get_runner_router, set_runner_router
-from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL, UnifiedAuthProvider
+from omnigent.server.auth import (
+    LEVEL_MANAGE,
+    LEVEL_OWNER,
+    RESERVED_USER_LOCAL,
+    UnifiedAuthProvider,
+)
 from omnigent.server.managed_hosts import (
     REQUESTED_HOST_ID_LABEL_KEY,
     ManagedLaunchTracker,
@@ -935,6 +941,175 @@ async def test_task_authorization_precedes_hook(
             response = await client.request(method, url, json=payload)
         assert response.status_code == expected, response.text
         assert observed == []
+        assert _snapshot(db_uri) == before
+        assert _artifacts(tmp_path / "artifacts") == artifacts
+        assert not [sql for sql in statements if is_write_statement(sql)]
+        assert not host_frames
+        assert not runner_frames
+
+
+@pytest.mark.parametrize("provider_installed", [True, False])
+@pytest.mark.parametrize(
+    "operation", ["create", "create-sandbox", "clone", "update", "update-reminder", "session"]
+)
+async def test_local_caller_matches_session_routes(
+    client_for: Any, db_uri: str, tmp_path: Path, provider_installed: bool, operation: str
+) -> None:
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    client = client_for(
+        "automations,automations_v2",
+        scheduled_tasks=tasks,
+        authenticated=provider_installed,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=True),
+    )
+    app = client._transport.app
+    conversations = SqlAlchemyConversationStore(db_uri)
+    observed: list[tuple[str | None, str]] = []
+    payload: dict[str, Any] = {
+        "name": "Review",
+        "prompt": "Review the files",
+        "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+        "timezone": "UTC",
+        "agent_id": identities.PROJECT_AGENT_ID,
+        "host_id": HOST,
+        "workspace": "/work",
+    }
+    method, url = "POST", "/v1/scheduled-tasks"
+
+    async def check(request: Request, user_id: str | None, host_id: str) -> None:
+        assert request.app is app
+        observed.append((user_id, host_id))
+        if user_id == RESERVED_USER_LOCAL:
+            await _refuse(request, user_id, host_id)
+
+    async with _host_peers(app) as host_frames, _runner_peer(app, "local-peer") as runner_frames:
+        if operation in {"clone", "update"}:
+            created = await client.post(url, json=payload)
+            assert created.status_code == 200, created.text
+            url += f"/{created.json()['id']}"
+            if operation == "clone":
+                url += "/clone"
+                payload = {"host_id": HOST}
+            else:
+                method, payload = "PATCH", {"host_id": HOST, "workspace": "/work"}
+        elif operation == "update-reminder":
+            source = conversations.create_conversation(
+                agent_id=identities.PROJECT_AGENT_ID, host_id=HOST, workspace="/work"
+            )
+            SqlAlchemyPermissionStore(db_uri).grant(RESERVED_USER_LOCAL, source.id, LEVEL_OWNER)
+            app.state.host_store.reserve_sandbox_host(
+                host_id=HOST,
+                name=f"test-{HOST}",
+                user_id=OWNER if provider_installed else RESERVED_USER_LOCAL,
+                provider="test",
+            )
+            task = tasks.create(
+                uuid.uuid4().hex,
+                "Reminder",
+                "Review the files",
+                "FREQ=DAILY;COUNT=1",
+                None,
+                identities.PROJECT_AGENT_ID,
+                "UTC",
+                kind="reminder",
+                session_mode="continue",
+                session_id=source.id,
+                execution_target="managed_sandbox",
+                host_id=HOST,
+            )
+            method, url, payload = "PATCH", f"{url}/{task.id}", {"host_id": HOST}
+        elif operation == "create-sandbox":
+            payload["execution_target"] = "managed_sandbox"
+        elif operation == "session":
+            url = "/v1/sessions"
+            payload = {
+                "agent_id": identities.PROJECT_AGENT_ID,
+                "host_id": HOST,
+                "workspace": "/work",
+            }
+        app.state.request_host_check = check
+        host_frames.clear()
+        runner_frames.clear()
+        before = _snapshot(db_uri)
+        artifacts = _artifacts(tmp_path / "artifacts")
+        with recorded_statements(db_uri) as statements:
+            response = await client.request(method, url, json=payload)
+        if operation == "create-sandbox":
+            assert response.status_code == 422, response.text
+            assert observed == []
+            assert not [sql for sql in statements if "host" in sql.lower()]
+            assert not [sql for sql in statements if is_write_statement(sql)]
+            assert _snapshot(db_uri) == before
+            assert _artifacts(tmp_path / "artifacts") == artifacts
+            assert tasks.list() == []
+            assert not host_frames
+            assert not runner_frames
+            return
+        if provider_installed:
+            assert response.status_code == 418, response.text
+            assert response.json() == {"detail": DETAIL}
+            assert response.headers["X-Host-Choice"] == "unavailable"
+            assert _snapshot(db_uri) == before
+            assert _artifacts(tmp_path / "artifacts") == artifacts
+            assert not [sql for sql in statements if is_write_statement(sql)]
+            assert not host_frames
+            assert not runner_frames
+        elif operation == "session":
+            assert response.status_code == 201, response.text
+            saved = conversations.get_conversation(response.json()["id"])
+            assert saved is not None and saved.host_id == HOST
+        else:
+            assert response.status_code == 200, response.text
+            saved_task = tasks.get(response.json()["id"])
+            assert saved_task is not None and saved_task.host_id == HOST
+            assert saved_task.user_id is None
+        assert observed == [(RESERVED_USER_LOCAL if provider_installed else None, HOST)]
+
+
+async def test_factory_identity_hook_receives_credential_principal(
+    client_for: Any, db_uri: str, tmp_path: Path
+) -> None:
+    client = client_for(
+        "factory", auth_provider=UnifiedAuthProvider(source="header", local_single_user=True)
+    )
+    app = client._transport.app
+    created = await client.post(
+        "/v1/projects", json={"name": "Board", "config": {"agent_id": identities.PROJECT_AGENT_ID}}
+    )
+    assert created.status_code == 200, created.text
+    project_id = created.json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=RESERVED_USER_LOCAL, changes={"enabled": True}
+    )
+    headers = identities._agent_in(db_uri, project_id)
+    del headers["X-Forwarded-Email"]
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=RESERVED_USER_LOCAL)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).grant(project, OWNER, LEVEL_MANAGE, actor=RESERVED_USER_LOCAL)
+    observed: list[tuple[str | None, str]] = []
+
+    async def check(request: Request, user_id: str | None, host_id: str) -> None:
+        assert request.app is app
+        observed.append((user_id, host_id))
+        if user_id == OWNER:
+            await _refuse(request, user_id, host_id)
+
+    app.state.request_host_check = check
+    async with (
+        _host_peers(app) as host_frames,
+        _runner_peer(app, "identity-peer") as runner_frames,
+    ):
+        before = _snapshot(db_uri)
+        artifacts = _artifacts(tmp_path / "artifacts")
+        with recorded_statements(db_uri) as statements:
+            response = await client.post(
+                f"/v1/projects/{project_id}/identities",
+                json={"name": "Delegate", "session_overrides": {"host_id": HOST}},
+                headers=headers,
+            )
+        assert response.status_code == 418, response.text
+        assert observed == [(OWNER, HOST)]
+        assert OWNER != RESERVED_USER_LOCAL
         assert _snapshot(db_uri) == before
         assert _artifacts(tmp_path / "artifacts") == artifacts
         assert not [sql for sql in statements if is_write_statement(sql)]

@@ -1424,7 +1424,9 @@ def create_scheduled_tasks_router(
                         code=ErrorCode.INVALID_INPUT,
                     )
         if body_host_id is not None:
-            await check_request_host(request, user_id, body_host_id)
+            await check_request_host(
+                request, None if auth_provider is None else owner, body_host_id
+            )
         if workspace is None:
             # The fire resolves an omitted workspace to the authorized host's HOME.
             return agent, None, validated_model, validated_effort
@@ -2404,7 +2406,7 @@ def create_scheduled_tasks_router(
         owner = _owner(request)
         if body.host_id is not None and body.execution_target != "connected_host":
             await check_request_host(
-                request, None if owner == RESERVED_USER_LOCAL else owner, body.host_id
+                request, None if auth_provider is None else owner, body.host_id
             )
         agent_source_id = await asyncio.to_thread(
             require_agent_origin,
@@ -3771,7 +3773,9 @@ def create_scheduled_tasks_router(
             and fields.get("host_id", existing.host_id) is not None
         )
         if body.host_id is not None and not check_in_launch_inputs:
-            await check_request_host(request, owner_id, body.host_id)
+            await check_request_host(
+                request, None if auth_provider is None else owner, body.host_id
+            )
         project = None
         if "project_id" in fields or validate_placement:
             project = await _launch_project(
