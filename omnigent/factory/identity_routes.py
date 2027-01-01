@@ -37,7 +37,10 @@ from omnigent.factory.ticket_card_status import _agent_state, _readable
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
-from omnigent.server.routes._request_host_check import check_request_host
+from omnigent.server.routes._request_host_check import (
+    check_request_host,
+    has_request_host_check,
+)
 from omnigent.server.routes._session_create_validation import server_sandbox_providers
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
@@ -425,7 +428,12 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         overrides = body.session_overrides or {}
         host_id = overrides.get("host_id")
         validated_overrides = None
-        if isinstance(host_id, str) and host_id.strip() and host_id != SANDBOX_HOST_CHOICE:
+        if (
+            isinstance(host_id, str)
+            and host_id.strip()
+            and host_id != SANDBOX_HOST_CHOICE
+            and has_request_host_check(request)
+        ):
             if not caller.is_owner:
                 factory = factory_for(request, caller.project.user_id)
                 current = await asyncio.to_thread(
@@ -446,13 +454,14 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             for key, value in body.model_dump(exclude_unset=True).items()
             if value is not None or key == "agent_id"
         }
+        if validated_overrides is not None:
+            changes["validated_overrides"] = validated_overrides
         updated = await run(
             request,
             caller,
             identities.update_identity,
             identity_id,
             launch_request=request,
-            validated_overrides=validated_overrides,
             **changes,
         )
         if "name" in changes or "instructions" in changes:

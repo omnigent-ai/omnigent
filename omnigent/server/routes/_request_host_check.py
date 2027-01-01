@@ -5,6 +5,11 @@ from fastapi import Request
 from omnigent.util.uuid import normalize_uuid
 
 
+def has_request_host_check(request: Request) -> bool:
+    """Whether a deployment host check is installed for this request."""
+    return getattr(request.app.state, "request_host_check", None) is not None
+
+
 async def check_request_host(request: Request, user_id: str | None, host_id: str) -> None:
     """An extension point for deployments that restrict which hosts a caller may use.
 

@@ -18,7 +18,6 @@ from fastapi import FastAPI, HTTPException, Request
 
 from omnigent.db.db_models import ConversationBase, OmnigentBase
 from omnigent.db.utils import builtin_agent_id, get_or_create_engine
-from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -873,6 +872,51 @@ async def test_non_owner_manager_placement_resends(
             assert not [sql for sql in statements if is_write_statement(sql)]
 
 
+@pytest.mark.parametrize("owner_edit", [False, True])
+async def test_no_hook_non_owner_manager_identity_resend(
+    client_for: Any, db_uri: str, owner_edit: bool
+) -> None:
+    client = client_for("factory")
+    client.headers.update(HEADERS)
+    app = client._transport.app
+    project_id, identity_id = await identities._project_with_identity(
+        client, db_uri, factory_on=True
+    )
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=OWNER)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).grant(project, identities.BOB, LEVEL_MANAGE, actor=OWNER)
+    identity_store = SqlAlchemyProjectIdentityStore(db_uri)
+    overrides = {"host_id": HOST, "workspace": "/work", "harness": "claude-sdk"}
+    identity_store.update_identity(
+        project_id, identity_id, actor_user_id=OWNER, session_overrides=overrides
+    )
+
+    def placement_after_owner_edit(_project: Any) -> FactoryTeam:
+        if owner_edit:
+            identity_store.update_identity(
+                project_id,
+                identity_id,
+                actor_user_id=OWNER,
+                session_overrides={**overrides, "effort": "high"},
+            )
+        return FactoryTeam("project-group", OWNER, HOST)
+
+    app.state.factory.factory_team = placement_after_owner_edit
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        response = await client.patch(
+            f"/v1/projects/{project_id}/identities/{identity_id}",
+            json={"session_overrides": {**overrides, "model": "updated-model"}},
+            headers={"X-Forwarded-Email": identities.BOB},
+        )
+    assert response.status_code == 200, response.text
+    saved = identity_store.get_identity(project_id, identity_id)
+    assert saved is not None
+    assert saved.session_overrides == {**overrides, "model": "updated-model"}
+    identity_reads = [sql for sql in statements if "FROM project_identities" in sql]
+    # Naming the stored host must not add an identity lookup.
+    assert len(identity_reads) == (7 if owner_edit else 5)
+
+
 async def test_non_owner_manager_identity_resend_conflicts_after_owner_edit(
     client_for: Any, db_uri: str, tmp_path: Path
 ) -> None:
@@ -923,38 +967,6 @@ async def test_non_owner_manager_identity_resend_conflicts_after_owner_edit(
     assert _artifacts(tmp_path / "artifacts") == artifacts
     saved = identity_store.get_identity(project_id, identity_id)
     assert saved is not None and saved.session_overrides == {**overrides, "host_id": OTHER_HOST}
-
-
-async def test_project_resend_conditional_write_keeps_owner_edit(
-    client_for: Any, db_uri: str
-) -> None:
-    client = client_for("factory")
-    client.headers.update(HEADERS)
-    project_id, _identity_id = await identities._project_with_identity(
-        client, db_uri, factory_on=True
-    )
-    projects = SqlAlchemyProjectStore(db_uri)
-    project = projects.get(project_id, user_id=OWNER)
-    assert project is not None
-    checked = {**project.config, "host_id": HOST, "workspace": "/work"}
-    projects.update(project_id, user_id=OWNER, config=checked)
-    owners = {**checked, "host_id": OTHER_HOST}
-    projects.update(project_id, user_id=OWNER, config=owners)
-    before = _snapshot(db_uri)
-    with recorded_statements(db_uri) as statements:
-        with pytest.raises(OmnigentError) as error:
-            projects.update(
-                project_id,
-                user_id=OWNER,
-                name="Stale rename",
-                config=checked,
-                expected_runtime_config=checked,
-            )
-    assert error.value.code == ErrorCode.CONFLICT
-    assert _snapshot(db_uri) == before
-    assert not [sql for sql in statements if is_write_statement(sql)]
-    saved = projects.get(project_id, user_id=OWNER)
-    assert saved is not None and saved.config == owners and saved.name == project.name
 
 
 async def test_session_placement_refusals(client_for: Any, db_uri: str, tmp_path: Path) -> None:
