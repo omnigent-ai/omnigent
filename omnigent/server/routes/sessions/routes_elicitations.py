@@ -69,6 +69,7 @@ from omnigent.server.schemas import (
 from omnigent.server.session_live_state import settle_pending_count_writes
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import parse_uuid
 
 # Level needed to view or answer an elicitation. Elicitations carry
 # collaborative prompts (``AskUserQuestion``, plan review, MCP forms) as
@@ -108,7 +109,6 @@ PENDING_FEED_OPTIONS_MAX = 8
 # Prompt ids are opaque and never shortened; a prompt with a longer one is left
 # out of the feed (it is still answered on its own session), so every item and
 # every cursor the feed hands out stays small.
-PENDING_FEED_ID_MAX_CHARS = 512
 
 AnswerOutcome = Literal["answered", "already_answered", "resolved", "not_pending"]
 
@@ -316,8 +316,6 @@ def _collect_pending_prompts(
             session_id, after=after, limit=limit - len(items)
         )
         for event in events:
-            if len(event["elicitation_id"]) > PENDING_FEED_ID_MAX_CHARS:
-                continue
             summary = _prompt_summary(event)
             size = len(json.dumps(summary, default=str))
             if items and used_chars + size > PENDING_FEED_PAGE_MAX_CHARS:
@@ -743,7 +741,12 @@ def register_elicitations_routes(
         except ValidationError as exc:
             raise RequestValidationError(exc.errors()) from exc
         conv = await _answerable_session(request, session_id)
-        others = sorted({item.session_id for item in body.answers} - {session_id, conv.id})
+        # A malformed id can't be a descendant; leaving it out of the ancestry
+        # read lets it fail on its own verdict instead of failing the batch.
+        others = sorted(
+            {item.session_id for item in body.answers if parse_uuid(item.session_id)}
+            - {session_id, conv.id}
+        )
         in_tree: set[str] = set()
         if others and _tree_feed_enabled(request):
             in_tree = set(

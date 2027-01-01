@@ -310,20 +310,50 @@ async def test_a_page_of_long_prompts_stops_at_its_size_budget_and_continues(
 async def test_a_prompt_with_an_oversized_id_never_breaks_the_cursor(
     client: httpx.AsyncClient, tree: tuple[str, str, str]
 ) -> None:
-    root, _child, _grandchild = tree
+    root, child, _grandchild = tree
+    long_id = "x" * (pending_elicitations.FEED_PROMPT_ID_MAX_CHARS + 1)
+    # The long ids sort first, so a page may otherwise examine nothing it can list.
+    _park(root, "a" + long_id)
     _park(root, "elicit_a")
-    _park(root, "elicit_b" + "x" * 5000)
     _park(root, "elicit_c")
+    _park_in_tree(child, "a" + long_id)
+    _park_in_tree(child, "elicit_child")
 
-    first, cursor = _pages(await client.get(f"/v1/sessions/{root}/pending-elicitations?limit=1"))
-    assert cursor is not None
-    rest, end = _pages(
-        await client.get(f"/v1/sessions/{root}/pending-elicitations?limit=5&cursor={cursor}")
+    seen: list[tuple[str, str]] = []
+    cursor: str | None = None
+    for _ in range(10):
+        query = "limit=1&descendants=true" + (f"&cursor={cursor}" if cursor else "")
+        page, cursor = _pages(
+            await client.get(f"/v1/sessions/{root}/pending-elicitations?{query}")
+        )
+        seen += page
+        if cursor is None:
+            break
+
+    # The oversized ones are left out and the feed continues past them.
+    assert seen == [(root, "elicit_a"), (root, "elicit_c"), (child, "elicit_child")]
+    assert pending_elicitations.identity_for(root, "a" + long_id) is not None
+
+
+async def test_a_malformed_session_id_fails_only_its_own_verdict(
+    client: httpx.AsyncClient, tree: tuple[str, str, str]
+) -> None:
+    root, child, _grandchild = tree
+    _park_in_tree(child, "elicit_child")
+
+    response = await client.post(
+        f"/v1/sessions/{root}/pending-elicitations/answers",
+        json={
+            "answers": [
+                {"session_id": "not-a-session", "elicitation_id": "elicit_x", "action": "accept"},
+                {"session_id": child, "elicitation_id": "elicit_child", "action": "accept"},
+            ]
+        },
     )
 
-    # The oversized one is left out and the feed continues past it.
-    assert first + rest == [(root, "elicit_a"), (root, "elicit_c")]
-    assert end is None
+    assert response.status_code == 200, response.text
+    statuses = [(r["session_id"], r["status"]) for r in response.json()["results"]]
+    assert statuses == [("not-a-session", "error"), (child, "answered")]
 
 
 async def test_an_oversized_bulk_answer_is_refused_before_any_verdict_is_delivered(

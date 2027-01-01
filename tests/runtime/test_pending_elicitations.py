@@ -1090,3 +1090,41 @@ def test_tree_and_owned_pages_track_publication_and_resolution() -> None:
     assert pending_elicitations.tree_session_page(
         "conv_root", start=None, inclusive=True, limit=5
     ) == (["conv_root"], False)
+
+
+def test_the_sorted_id_index_pages_in_order_through_splits_and_merges() -> None:
+    import random
+
+    ids = pending_elicitations._SortedIds()
+    expected: set[str] = set()
+    rng = random.Random(7)
+    for _ in range(6000):
+        value = f"id_{rng.randrange(3000):05d}"
+        if rng.random() < 0.6:
+            ids.add(value)
+            expected.add(value)
+        else:
+            ids.discard(value)
+            expected.discard(value)
+        # Every chunk stays bounded, so an update never moves every id.
+        assert all(len(chunk) <= ids._CHUNK_MAX for chunk in ids._chunks)
+    ordered = sorted(expected)
+    assert ids.page(None, inclusive=True, limit=len(ordered) + 1) == (ordered, False)
+
+    walked: list[str] = []
+    start: str | None = None
+    while True:
+        page, more = ids.page(start, inclusive=False, limit=97)
+        walked.extend(page)
+        if not more:
+            break
+        start = page[-1]
+    assert walked == ordered
+    middle = ordered[len(ordered) // 2]
+    assert ids.page(middle, inclusive=True, limit=2)[0][0] == middle
+    assert ids.page(middle, inclusive=False, limit=2)[0][0] > middle
+    assert len(ids._chunks) <= 2 * len(ordered) // ids._CHUNK_MAX + 2
+
+    for value in ordered:
+        ids.discard(value)
+    assert not ids
