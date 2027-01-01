@@ -311,25 +311,56 @@ def _owner_reads(statements: list[str]) -> list[str]:
     ]
 
 
+@pytest.mark.parametrize("owner_on", [True, False], ids=["owner-gate-on", "owner-gate-off"])
 async def test_discovery_reuses_the_access_check_s_rows_and_reads_the_owner_once(
     client_for: Any,  # noqa: F811
     db_uri: str,
+    owner_on: bool,
 ) -> None:
     """Offering a child its parent's board reads the family owner once and no parent twice."""
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
-    child = _child_of(db_uri, _agent_in(db_uri, project_id))
+    child = _child_of(db_uri, _child_of(db_uri, _agent_in(db_uri, project_id)))
+    if not owner_on:
+        client._transport.app.state.factory._enabled_for = lambda _user: False
     with recorded_statements(db_uri) as statements:
         response = await client.get(
             f"/v1/sessions/{_session_of(child)[0]}/agent/contents",
             headers={MCP_SELECTION_HEADER: "1", "X-Forwarded-Email": ALICE},
         )
     assert response.status_code == 200, response.text
-    assert json.loads(response.headers[MCP_SELECTION_HEADER]).get(FACTORY_MCP_SELECTION) == "1"
+    offered = json.loads(response.headers[MCP_SELECTION_HEADER]).get(FACTORY_MCP_SELECTION)
+    assert offered == ("1" if owner_on else None)
     flat = [" ".join(statement.split()) for statement in statements]
-    assert len(_owner_reads(flat)) == 1, _owner_reads(flat)
+    assert len(_owner_reads(flat)) == (1 if owner_on else 0), _owner_reads(flat)
     assert _walk_reads(flat) == [], flat
+
+
+@pytest.mark.parametrize("setup", ["capped-root", "archived-root"])
+async def test_a_filed_parent_never_hides_its_root_s_limits(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    setup: str,
+) -> None:
+    """Under a parent filed with its root, the root's cap and liveness still bind the child."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    root = _agent_in(db_uri, project_id)
+    middle = _agent_in(
+        db_uri, project_id, parent_session_id=_session_of(root)[0], sub_agent_name="mid"
+    )
+    child = _child_of(db_uri, middle)
+    failed, before = await _call(client, child, "ticket_create", title="Allowed first")
+    assert not failed, before
+    if setup == "capped-root":
+        _label(db_uri, root, {FORWARDED_INPUT_CAP_LABEL: json.dumps({"a" * 32: LEVEL_READ})})
+    else:
+        SqlAlchemyConversationStore(db_uri).update_conversation(
+            _session_of(root)[0], archived=True
+        )
+    await _refused(client, child, "ticket_create", title="Above the root's limits")
 
 
 @pytest.mark.parametrize("root_filing", ["other-project", "unfiled"])

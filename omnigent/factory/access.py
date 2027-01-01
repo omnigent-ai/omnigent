@@ -238,22 +238,24 @@ def inherited_board(
     Execution children are deliberately left unfiled so they follow their parent's
     filing. They get only ordinary board work, never more than any ancestor could do:
     every hop must be a live execution parent in the same session family, under the
-    same credential owner, with a readable cap; the nearest filed parent must share the
-    root's project; and the family must not be shared for editing with anyone else.
+    same credential owner, with a readable cap, up to a root filed in an active project
+    that every filed parent shares; and the family must not be shared for editing with
+    anyone else.
     Side chats are never execution children, so neither a side chat nor anything
     started under one inherits. A child never inherits its parents' role bindings; see
     :func:`agent_caller`.
 
-    The walk reads only the cap and side-chat labels of each parent, and the family's
-    owner and grants are read once, only after the project's live Factory gate is open.
+    The root's project and its live Factory gate come first; only then are the other
+    parents read, with just their cap and side-chat labels, and the family's owner and
+    grants read once.
 
     :param ancestry: Full rows this request already read, reused instead of reading
         a parent again. Rows read with a label projection must not be passed.
     :param owner_is_root: The caller hasn't resolved an owner: the family's owner
         becomes the credential owner instead of being compared with
         *credential_owner*.
-    :raises OmnigentError: ``NOT_FOUND`` when no live ancestor is filed in an active
-        project or the lineage can't be followed; ``FORBIDDEN`` for an unreadable cap,
+    :raises OmnigentError: ``NOT_FOUND`` when the root isn't filed in an active project
+        or the lineage can't be followed to it; ``FORBIDDEN`` for an unreadable cap,
         a changed credential owner or an edit-shared family.
     """
     from omnigent.server.factory_turn_cap import effective_level_cap
@@ -266,23 +268,36 @@ def inherited_board(
     # With Factory off everywhere, no parent row is worth reading.
     if not factory.may_be_enabled():
         raise not_found()
+    rows = ancestry or {}
+
+    def read(session_id: str) -> Conversation | None:
+        return rows.get(session_id) or factory.session_conversation(
+            session_id, label_keys=_INHERITED_LABELS
+        )
+
+    # Relays between sessions carry a sender's cap by comparing root projects, so a child
+    # works only on its root's board. Its live gate is checked before any other parent read.
+    root_id = child.root_conversation_id
+    root = read(root_id)
+    if root is None or root.project_id is None or root.root_conversation_id != root_id:
+        raise not_found()
+    project = factory.session_events_project(root.project_id)
+    if project is None:
+        raise not_found()
+    # Every hop up to the root is checked, so a filed parent never hides a higher cap.
     caps: list[int] = []
-    seen = {child.id}
     current = child
-    project: Project | None = None
     for _ in range(MAX_INHERITED_LINEAGE):
         parent_id = current.parent_conversation_id
-        if parent_id is None or parent_id in seen:
-            break
-        seen.add(parent_id)
-        parent = (ancestry or {}).get(parent_id) or factory.session_conversation(
-            parent_id, label_keys=_INHERITED_LABELS
-        )
+        if parent_id is None:
+            raise not_found()
+        parent = root if parent_id == root_id else read(parent_id)
         if (
             parent is None
             or parent.archived
-            or parent.root_conversation_id != child.root_conversation_id
+            or parent.root_conversation_id != root_id
             or is_side_chat(parent)
+            or parent.project_id not in (None, root.project_id)
         ):
             raise not_found()
         try:
@@ -294,22 +309,10 @@ def inherited_board(
             ) from exc
         if cap is not None:
             caps.append(cap)
-        if parent.project_id is not None:
-            # Relays between sessions carry a sender's cap by comparing root projects, so a
-            # child works only where its root is filed, never under a differently filed parent.
-            root_id = child.root_conversation_id
-            root = (
-                parent
-                if parent.id == root_id
-                else (ancestry or {}).get(root_id)
-                or factory.session_conversation(root_id, label_keys=())
-            )
-            if root is None or root.project_id != parent.project_id:
-                raise not_found()
-            project = factory.session_events_project(parent.project_id)
+        if parent.id == root_id:
             break
         current = parent
-    if project is None:
+    else:
         raise not_found()
     # Every parent shares the child's root, so the root's owner and grants cover them all.
     bounded = store.get_session_owner_bounded(child.root_conversation_id, include_grants=True)
