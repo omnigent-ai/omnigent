@@ -5256,11 +5256,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if len(page) < page_limit:
                     break
                 after_day = page[-1].day_utc
-            # Match SQL aggregate precision and NULL-coalescing (+inf + -inf -> 0.0).
+            # Match SQL aggregate precision, finite-overflow to inf, and
+            # NULL-coalescing (+inf + -inf -> 0.0).
             if any(math.isinf(v) for v in values):
                 raw_total = sum(values)
                 return 0.0 if math.isnan(raw_total) else raw_total
-            return math.fsum(values)
+            try:
+                return math.fsum(values)
+            except OverflowError:
+                raw_total = sum(values)
+                return 0.0 if math.isnan(raw_total) else raw_total
 
         with self._session("sum_daily_cost") as session:
             total = session.execute(
