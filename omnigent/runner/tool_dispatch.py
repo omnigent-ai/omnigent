@@ -6590,12 +6590,18 @@ async def _execute_scheduled_task_tool(
                         "from sys_scheduled_task_list"
                     }
                 )
-            resp = await server_client.get(task_url, timeout=30.0)
+            resp = await server_client.get(task_url, headers=mutation_headers, timeout=30.0)
         elif tool_name == "sys_scheduled_task_list":
             # Includes reminders, which the list leaves out by default, so an agent
             # can find one to cancel.
             resp = await server_client.get(
-                "/v1/scheduled-tasks", params={"kind": "all"}, timeout=30.0
+                "/v1/scheduled-tasks",
+                params={
+                    "kind": "all",
+                    **({"after": cast(str, args["cursor"])} if args.get("cursor") else {}),
+                },
+                headers=mutation_headers,
+                timeout=30.0,
             )
         elif tool_name == "sys_scheduled_task_create":
             payload = {k: args[k] for k in _SCHEDULED_TASK_CREATE_FIELDS if k in args}
@@ -6712,7 +6718,9 @@ async def _execute_scheduled_task_tool(
                 resp = None
                 if project_name is not None:
                     # Confirm the task first so a bad id doesn't leave a new project behind.
-                    existing = await server_client.get(task_url, timeout=30.0)
+                    existing = await server_client.get(
+                        task_url, headers=mutation_headers, timeout=30.0
+                    )
                     if existing.status_code >= 400:
                         resp = existing
                     else:
