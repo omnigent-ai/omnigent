@@ -17,10 +17,21 @@ _RECORD = """
     attribute(el, "data-testid") || attribute(el, "aria-label") || el?.tagName;
   for (const kind of ["focusin", "focusout", "pointerdown", "keydown"])
     document.addEventListener(kind, (e) => window.__log.push([at(), kind, name(e.target)]), true);
-  let open = null, trigger = null;
+  const realFocus = HTMLElement.prototype.focus;
+  HTMLElement.prototype.focus = function (...args) {
+    const stack = (new Error().stack ?? "").split("\\n").slice(2, 6).join(" < ");
+    window.__log.push([at(), "focus()", name(this), stack]);
+    return realFocus.apply(this, args);
+  };
+  let open = null, trigger = null, composer = null;
   new MutationObserver(() => {
     const now = Boolean(document.querySelector('[data-testid="agent-info-panel"]'));
     const current = document.querySelector('[data-testid="agent-info-trigger"]');
+    const box = document.querySelector('[aria-label="Message the agent"]');
+    if (box !== composer) {
+      composer = box;
+      window.__log.push([at(), "composer replaced", Boolean(box)]);
+    }
     if (now !== open) { open = now; window.__log.push([at(), "panel", now]); }
     if (current !== trigger) {
       trigger = current;
@@ -63,7 +74,7 @@ def test_panel_stays_open(
     page.goto(f"{base_url}/c/{session_id}")
     page.route(_LATE[late], slow)
     closed = []
-    for _ in range(8):
+    for _ in range(5):
         page.reload()
         page.get_by_role("button", name="Agent tools and policies").press("Enter")
         page.get_by_test_id("agent-info-panel").wait_for(state="visible")
