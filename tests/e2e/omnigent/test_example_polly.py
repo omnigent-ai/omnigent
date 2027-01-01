@@ -260,6 +260,22 @@ def test_polly_test_count_ground_truth_guidance() -> None:
         assert "distinguish collected test cases from test functions" in worker_compact, name
 
 
+def test_vendor_rule_allows_requested_same_vendor_extra_reviews() -> None:
+    """Requested extra reviews may share the implementer's vendor; sign-off may not."""
+    config = (_POLLY_BUNDLE / "config.yaml").read_text(encoding="utf-8")
+    cross_review = (_POLLY_BUNDLE / "skills" / "cross-review" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+
+    config_compact = " ".join(config.split())
+    cross_review_compact = " ".join(cross_review.split())
+    assert "the review that signs off a PR is ALWAYS done by a DIFFERENT vendor" in config_compact
+    for text in (config_compact, cross_review_compact):
+        assert "run it even if it shares the implementer's vendor" in text
+        assert "label its result as same-vendor" in text
+        assert "still needs a clean different-vendor review" in text
+
+
 def test_orchestrator_forbids_premature_idle_after_announcing_intent() -> None:
     """
     The base prompt forbids ending a turn after only announcing intent.

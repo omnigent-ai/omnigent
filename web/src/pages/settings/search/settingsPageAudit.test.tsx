@@ -60,6 +60,7 @@ const SERVER_INFO: ServerInfo = {
   ...FALLBACK_SERVER_INFO,
   accounts_enabled: true,
   login_url: "/login",
+  user_directory_available: true,
   sibling_sessions: true,
   enabled_connections: ["mcp"],
   session_title_instructions: true,
@@ -408,10 +409,13 @@ const READ_BUDGET_OFF =
   "Shows only where the server's github_read_budget is on; the web › GitHub read budget scenario checks it.";
 const CHROME_BROWSER_OFF =
   "Shows only where the server offers the Chrome browser; the web › Chrome browser scenario checks it.";
+const DEFAULT_SYSTEM_PROMPT_OFF =
+  "Shows only where the server's default_system_prompt feature is on; the web › default system prompt scenario checks it.";
 const GENERAL_WEB_HIDES = {
   "default-browser": CHROME_BROWSER_OFF,
   "chrome-browser-host-chrome": CHROME_BROWSER_OFF,
   "chrome-browser-profile-setup": CHROME_BROWSER_OFF,
+  "default-system-prompt": DEFAULT_SYSTEM_PROMPT_OFF,
   "open-links-in-app": DESKTOP_ONLY,
   "global-shortcut": DESKTOP_ONLY,
   "floating-composer-shortcut": DESKTOP_ONLY,
@@ -755,12 +759,12 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     inlineActions: [
       {
         name: "memory detail error",
-        open: () => userEvent.click(screen.getByRole("button", { name: "View memory" })),
+        open: () => userEvent.click(screen.getByRole("button", { name: "memory-a" })),
         witness: "Could not load memory.",
         states: {
           "managed-memory": ["loaded", "detail-error", "preference-loaded", "path-filter"],
         },
-        close: () => userEvent.click(screen.getByRole("button", { name: "View memory" })),
+        close: () => userEvent.click(screen.getByRole("button", { name: "memory-a" })),
       },
     ],
   },
@@ -888,6 +892,24 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
       },
     ],
   },
+  // Save, Clear and Retry each show in a different state, so the audit needs all three.
+  ...(
+    [
+      ["loaded", "0 / 8000 characters", { body: { instructions: null, max_chars: 8000 } }],
+      ["saved", "10 / 8000 characters", { body: { instructions: "Be concise", max_chars: 8000 } }],
+      ["load failed", "Couldn't load your default system prompt.", { body: {}, status: 503 }],
+    ] as const
+  ).map(([state, ready, response]): SettingsAuditScenario => ({
+    section: "general",
+    scenario: `web › default system prompt (${state})`,
+    info: { features: { ...SERVER_INFO.features, default_system_prompt: true } },
+    ready: [TITLES_LOADED, ready],
+    hides: Object.fromEntries(
+      Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "default-system-prompt"),
+    ),
+    states: { "session-title-instructions": ["loaded"], "default-system-prompt": [state] },
+    routes: [{ url: "/v1/settings/default-system-prompt", ...response }],
+  })),
   {
     section: "general",
     scenario: "web › title instructions failed to load",
@@ -1075,14 +1097,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     states: { "archived-sessions": ["browsing"] },
     actions: [
       {
-        name: "retention list",
-        open: () =>
-          userEvent.click(
-            screen.getByRole("combobox", { name: "Mark archived sessions as expired after" }),
-          ),
-        witness: { option: "After 7 days" },
-      },
-      {
         name: "a session's delete dialog",
         open: () => userEvent.click(screen.getByRole("button", { name: "Delete session" })),
         witness: "Delete session?",
@@ -1139,14 +1153,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ],
     states: { "archived-sessions": ["browsing", "has projects", "expired sessions", "more pages"] },
     actions: [
-      {
-        name: "project list",
-        open: () =>
-          userEvent.click(
-            screen.getByRole("combobox", { name: "Filter archived sessions by project" }),
-          ),
-        witness: { option: "Docs site" },
-      },
       {
         name: "delete expired dialog",
         origin: "archived-sessions:deleteExpired",

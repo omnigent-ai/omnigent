@@ -839,6 +839,49 @@ def test_get_many_stays_in_the_active_workspace(store: SqlAlchemyProjectStore) -
         assert store.get_many([here.id], user_id="alice") == [here]
 
 
+@pytest.mark.parametrize("dialect_name", [None, "cloudflare_d1"], ids=["native", "cloudflare_d1"])
+@pytest.mark.parametrize("project_count", [99, 100, 200])
+def test_get_for_access_respects_statement_bind_limits(
+    store: SqlAlchemyProjectStore,
+    monkeypatch: pytest.MonkeyPatch,
+    dialect_name: str | None,
+    project_count: int,
+) -> None:
+    from omnigent.db.db_models import workspace_scope
+
+    if dialect_name == "cloudflare_d1" and store._engine.dialect.name != "sqlite":
+        pytest.skip("D1 bind-limit simulation requires a SQLite backend.")
+
+    projects = [
+        store.create(_uid(f"access-{index}"), f"Project {index}", str(index % 2))
+        for index in range(project_count - 1)
+    ]
+    missing_id = _uid("access-missing")
+    with workspace_scope(1):
+        store.create(missing_id, "Other workspace", None)
+    requested = [project.id for project in projects] + [missing_id]
+    # Exercise D1's query budget on SQLite, where its statements are executed.
+    with monkeypatch.context() as dialect:
+        if dialect_name is not None:
+            dialect.setattr(store._engine.dialect, "name", dialect_name)
+        with _project_reads(store) as reads:
+            found = store.get_for_access(requested)
+    assert found == {project.id: project for project in projects}
+    bind_counts = [len(parameters) for _, parameters in reads]
+    assert bind_counts == (
+        [min(99, project_count - start) + 1 for start in range(0, project_count, 99)]
+        if dialect_name == "cloudflare_d1"
+        else [project_count + 1]
+    )
+    if dialect_name == "cloudflare_d1":
+        assert all(count <= 100 for count in bind_counts)
+    with _project_reads(store) as reads:
+        assert store.get_for_access([]) == {}
+        with pytest.raises(ValueError, match="at most 200"):
+            store.get_for_access(requested + [_uid(f"extra-{i}") for i in range(201)])
+    assert not reads
+
+
 # ── single-user (None owner) vs multi-user isolation ────────────────────────
 
 
