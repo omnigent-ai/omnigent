@@ -587,6 +587,9 @@ async def test_a_slack_thread_gets_a_ticket_per_issue(manager: Any) -> None:
 async def test_a_thread_labelled_update_runs_a_fixed_number_of_statements(manager: Any) -> None:
     """Checking a ticket's Slack thread adds a bounded set of reads and no write."""
     env = manager
+    # Keep the update's digest pending so delivery cannot add unrelated SQL.
+    notification_time = time.time()
+    env.app.state.factory_push._clock = lambda: notification_time
     tickets = f"/v1/projects/{env.project}/tickets"
     plain = await env.client.post(tickets, json={"title": "Plain"})
     assert plain.is_success, plain.text
