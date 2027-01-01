@@ -9,6 +9,19 @@ from playwright.async_api import Error, async_playwright
 from tests._helpers.async_thread import run_in_fresh_loop
 
 
+def _delay(release, held, done, failures):
+    async def delay(route):
+        held.set()
+        await release.wait()
+        try:
+            await route.continue_()
+        except Error as error:
+            failures.append(str(error))
+        done.set()
+
+    return delay
+
+
 def test_unroute_probe(seeded_session: tuple[str, str]) -> None:
     base_url, _session_id = seeded_session
 
@@ -25,15 +38,7 @@ def test_unroute_probe(seeded_session: tuple[str, str]) -> None:
                     held = asyncio.Event()
                     done = asyncio.Event()
 
-                    async def delay(route, *, release=release, held=held, done=done):
-                        held.set()
-                        await release.wait()
-                        try:
-                            await route.continue_()
-                        except Error as error:
-                            failures.append(str(error))  # noqa: B023
-                        done.set()
-
+                    delay = _delay(release, held, done, failures)
                     await page.route("**/v1/probe*", delay)
                     await page.evaluate("void fetch('/v1/probe', {method: 'DELETE'})")
                     await held.wait()
