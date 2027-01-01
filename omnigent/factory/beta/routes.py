@@ -26,6 +26,7 @@ from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import Project
 from omnigent.entities.project import is_project_owner
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.access import FactoryCaller, has_creator_controls
 from omnigent.factory.beta.memory import (
     MemoryEdit,
     MemoryList,
@@ -46,6 +47,8 @@ from omnigent.factory.beta.store import (
     cipher_unavailable,
 )
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.team import FactoryTeam, require_factory_team
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
@@ -69,11 +72,49 @@ class BetaCaller:
         """Whether the caller owns the project, by ``projects.user_id``."""
         return is_project_owner(self.project, self.user_id)
 
+    def has_creator_controls(self, team: FactoryTeam | None) -> bool:
+        """Whether the caller has the creator's controls; *team* is the project's verified team.
+        The gate refuses every agent request, so a beta caller is never a capped session."""
+        return has_creator_controls(self.is_owner, self.level, team)
+
+
+async def require_creator_controls(
+    runtime: FactoryRuntime, caller: BetaCaller | FactoryCaller
+) -> FactoryTeam | None:
+    """Read the project's team and refuse a caller without the creator's controls on it, as
+    the gate would.
+
+    :returns: The team, for the route to reuse.
+    :raises OmnigentError: ``NOT_FOUND`` for a personal project's other members, who never
+        see its connections change; ``FORBIDDEN`` below Manager on a team's project.
+    """
+    team = await asyncio.to_thread(require_factory_team, runtime, caller.project)
+    if not caller.has_creator_controls(team):
+        raise _not_found() if team is None else _needs_more_access()
+    return team
+
+
+async def require_creator(
+    runtime: FactoryRuntime, caller: BetaCaller | FactoryCaller
+) -> FactoryTeam | None:
+    """Refuse a non-owner without the creator's controls, before the route reads or writes:
+    below Manager not found, as an owner-only route answers, and only a Manager reads the team.
+
+    :returns: The team a Manager's check read, for the route to reuse; None for the owner,
+        whose check reads no team, so None there doesn't mean a personal project.
+    """
+    if caller.is_owner:
+        return None
+    if caller.level < LEVEL_MANAGE:
+        raise _not_found()
+    return await require_creator_controls(runtime, caller)
+
 
 async def owner_scope(
     request: Request, caller: BetaCaller, needed: bool
 ) -> AbstractContextManager[object]:
-    """The owner's account scope for a reader who reads the owner's watchers, when *needed*."""
+    """The owner's account scope, when *needed*, for a caller who reads or changes the owner's
+    watchers without being the owner."""
     if needed and not caller.is_owner and current_account_user() is not None:
         return await asyncio.to_thread(
             request.app.state.factory_owner_scope, caller.project.user_id
@@ -81,8 +122,26 @@ async def owner_scope(
     return nullcontext()
 
 
+async def creator_write(
+    request: Request,
+    caller: BetaCaller,
+    action: Callable[..., Awaitable[dict[str, Any]]],
+    *args: Any,
+) -> dict[str, Any]:
+    """Run *action*, a change only the creator's controls allow, with the team read once.
+    A Manager's change acts on watchers that run as the owner, so all of it runs in the
+    owner's account scope."""
+    team = await require_creator_controls(request.app.state.factory, caller)
+    with await owner_scope(request, caller, True):
+        return await action(request, caller, team, *args)
+
+
 def _not_found() -> OmnigentError:
     return OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+
+
+def _needs_more_access() -> OmnigentError:
+    return OmnigentError("You need more access to the project for this", code=ErrorCode.FORBIDDEN)
 
 
 @dataclass(frozen=True)
@@ -132,10 +191,7 @@ class BetaGate:
                 if level is None or level < LEVEL_READ:
                     raise _not_found()
                 if level < min_level:
-                    raise OmnigentError(
-                        "You need more access to the project for this",
-                        code=ErrorCode.FORBIDDEN,
-                    )
+                    raise _needs_more_access()
                 return BetaCaller(user_id, project, level)
 
             return await asyncio.to_thread(resolve)

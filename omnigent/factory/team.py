@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from omnigent.errors import ErrorCode, OmnigentError
+
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
     from omnigent.factory.runtime import FactoryRuntime
+
+_logger = logging.getLogger(__name__)
 
 
 #: Why this server runs no team work: a team task's run, or a prompt to its session.
@@ -33,6 +38,18 @@ def factory_team(runtime: FactoryRuntime, project: Project) -> FactoryTeam | Non
     """
     hook = runtime.factory_team
     return hook(project) if hook is not None else None
+
+
+def require_factory_team(runtime: FactoryRuntime, project: Project) -> FactoryTeam | None:
+    """:func:`factory_team` for a request, where a hook that fails is a retryable 503."""
+    try:
+        return factory_team(runtime, project)
+    except Exception as error:
+        _logger.warning("Couldn't read project %s's Factory team", project.id, exc_info=True)
+        raise OmnigentError(
+            "This project's team can't be read now; try again",
+            code=ErrorCode.STORAGE_UNAVAILABLE,
+        ) from error
 
 
 def is_team_host(team: FactoryTeam, host_id: str, host_user_id: str | None) -> bool:

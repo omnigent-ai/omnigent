@@ -4,8 +4,9 @@ A sign-off is a label that lets a ticket go ahead:
 
 - ``product-ok``, ``risk-ok`` and ``push-ok``: a person, never an agent, with
   Manager access or more;
-- ``owner-ok``: the project's owner in person, naming the commit it accepts;
-- ``approved``: the owner in person, or the session of a configured reviewer acting
+- ``owner-ok``: the project's owner in person, or on a team project a Manager in
+  person, naming the commit it accepts;
+- ``approved``: a Manager in person, or the session of a configured reviewer acting
   for an owner or Manager, naming the commit reviewed.
 
 Adding a sign-off, or changing its value, gives it. Removing one needs only the
@@ -22,7 +23,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.access import FactoryCaller
+from omnigent.factory.access import FactoryCaller, manager_in_person
 from omnigent.factory.ticket_kinds import normalize_kind
 from omnigent.factory.work_rules import (
     ApprovalRule,
@@ -143,6 +144,7 @@ def given_sign_offs(
     from_reviewer: bool = False,
     from_router: bool = False,
     filing: bool = False,
+    creator: bool,
 ) -> list[str]:
     """The sign-offs *caller* gives by changing a ticket's labels from *before* to *after*.
 
@@ -166,19 +168,14 @@ def given_sign_offs(
         ):
             raise _forbidden("Use the ticket approval action instead of adding a sign-off label")
     person = caller.source_session_id is None
-    owner_in_person = person and caller.is_owner
-    manager_in_person = person and caller.level >= LEVEL_MANAGE
+    manager = manager_in_person(caller)
     reviewer = from_reviewer and caller.level_cap is None and caller.level >= LEVEL_MANAGE
-    if (
-        RISK_LABEL in old
-        and new.get(RISK_LABEL) != old[RISK_LABEL]
-        and not (manager_in_person or reviewer)
-    ):
+    if RISK_LABEL in old and new.get(RISK_LABEL) != old[RISK_LABEL] and not (manager or reviewer):
         raise _forbidden(
             f"Only the project owner, a Manager or the reviewer can remove or change {RISK_LABEL}"
         )
     if new.get(KIND_LABEL) != old.get(KIND_LABEL) and not (
-        filing or manager_in_person or reviewer or (from_router and caller.is_owner)
+        filing or manager or reviewer or (from_router and caller.is_owner)
     ):
         raise _forbidden(
             f"Only the project owner, a Manager, the Lead or the reviewer can set {KIND_LABEL}"
@@ -189,10 +186,12 @@ def given_sign_offs(
                 raise _forbidden(f"Only a person can add {key}, not an agent")
             if caller.level < LEVEL_MANAGE:
                 raise _forbidden(f"Only the project owner or a Manager can add {key}")
-        elif key == OWNER_OK_LABEL and not (caller.is_owner and person):
-            raise _forbidden(f"Only the project owner, in person, can add {key}")
-        elif key == APPROVED_LABEL and not (owner_in_person or reviewer):
-            raise _forbidden(f"Only the project owner or its reviewer can set {key}")
+        elif key == OWNER_OK_LABEL and not creator:
+            raise _forbidden(
+                f"Only the project owner, or on a team project a Manager, in person, can add {key}"
+            )
+        elif key == APPROVED_LABEL and not (manager or reviewer):
+            raise _forbidden(f"Only a Manager in person or the project's reviewer can set {key}")
         if key in (OWNER_OK_LABEL, APPROVED_LABEL) and not _SHA.fullmatch(new[key]):
             raise OmnigentError(
                 f"{key} must be the full 40-character lowercase commit SHA",

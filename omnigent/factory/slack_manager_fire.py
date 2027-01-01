@@ -17,10 +17,7 @@ from omnigent.factory.managed_tasks import (
     watcher_target,
 )
 from omnigent.factory.project_settings import factory_enabled
-from omnigent.server.routes.scheduled_task_permissions import (
-    owns_scheduled_task,
-    scheduled_task_owner_id,
-)
+from omnigent.server.routes.scheduled_task_permissions import owns_scheduled_task
 
 if TYPE_CHECKING:
     from omnigent.entities import Project, ScheduledTask
@@ -112,7 +109,7 @@ async def manager_fire_preflight(
         or not factory.enabled_for(project.user_id)
     ):
         return None, refusal
-    project_owned = owns_scheduled_task(task, scheduled_task_owner_id(connection_owner(project)))
+    project_owned = owns_scheduled_task(task, connection_owner(project))
     preflight = factory.slack_manager_preflight
     if preflight is None:
         return None, (
@@ -152,7 +149,7 @@ async def manager_fire_preflight(
 
 def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any) -> None:
     """Name a replaced manager's checkpoint, or its saved record, from the preflight read."""
-    from omnigent.factory.beta.slack_manager import CHECKPOINT_FIELD, CHECKPOINT_TASK_FIELD
+    from omnigent.factory.beta.repair_checkpoint import CHECKPOINT_FIELD, CHECKPOINT_TASK_FIELD
     from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_note
     from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD
     from omnigent.server.scheduled.source_session import (

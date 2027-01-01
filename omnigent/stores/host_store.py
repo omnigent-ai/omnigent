@@ -69,7 +69,7 @@ from omnigent.util.uuid import parse_uuid
 # (host_is_live's ttl_s); every other check keeps this one.
 HOST_LIVENESS_TTL_S = 90
 
-# Largest primary-key IN list one bounded online_host_ids statement may carry.
+# Largest primary-key IN list in bounded online_host_ids and get_hosts statements.
 # Cloudflare D1 caps a single statement at 100 binds (workspace_id + <=99 host ids).
 _ONLINE_HOST_IDS_CHUNK_SIZE = 200
 _ONLINE_HOST_IDS_D1_CHUNK_SIZE = 99
@@ -1257,23 +1257,36 @@ class HostStore:
         """Fetch the requested non-deleted hosts in the current workspace."""
         if not host_ids:
             return {}
-        with self._session("load_hosts") as session:
-            rows = session.scalars(
-                select(SqlHost).where(
-                    SqlHost.workspace_id == current_workspace_id(),
-                    SqlHost.host_id.in_(host_ids),
-                    SqlHost.deleted_at.is_(None),
+        query_ids = list(host_ids)
+        chunk_size = _online_host_ids_chunk_size(self._engine.dialect.name)
+        workspace_id = current_workspace_id()
+        multi_chunk = len(query_ids) > chunk_size
+        if multi_chunk:
+            release_shared_read_session(self._engine)
+        session_maker = self._unshared_session if multi_chunk else self._session
+        hosts: dict[str, Host] = {}
+        for chunk in batched(query_ids, chunk_size):
+            with session_maker("load_hosts") as session:
+                rows = session.scalars(
+                    select(SqlHost).where(
+                        SqlHost.workspace_id == workspace_id,
+                        SqlHost.host_id.in_(chunk),
+                        SqlHost.deleted_at.is_(None),
+                    )
                 )
-            )
-            return {row.host_id: _row_to_host(row) for row in rows}
+                hosts.update((row.host_id, _row_to_host(row)) for row in rows)
+        return hosts
 
-    def get_host(self, host_id: str, *, include_deleted: bool = False) -> Host | None:
+    def get_host(
+        self, host_id: str, *, include_deleted: bool = False, user_id: str | None = None
+    ) -> Host | None:
         """
         Fetch a single host by ID.
 
         :param host_id: Host identifier, e.g.
             ``"host_a1b2c3d4..."``.
         :param include_deleted: Also return tombstoned hosts awaiting sandbox cleanup.
+        :param user_id: When supplied, require this owner in the current workspace.
         :returns: The :class:`Host` if found, otherwise ``None``.
         """
         with self._session("select_host_by_id") as session:
@@ -1281,6 +1294,7 @@ class HostStore:
                 select(SqlHost).where(
                     SqlHost.workspace_id == current_workspace_id(),
                     SqlHost.host_id == host_id,
+                    true() if user_id is None else SqlHost.user_id == user_id,
                     true() if include_deleted else SqlHost.deleted_at.is_(None),
                 )
             ).scalar_one_or_none()
