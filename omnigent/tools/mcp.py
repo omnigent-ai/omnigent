@@ -525,6 +525,9 @@ class McpServerConnection:
     # safe to read in the elicitation handler (which runs on the
     # SDK's receive-loop task, not the caller's task).
     _call_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+    # Serializes dead-lifecycle recovery in ``call_tool`` so concurrent callers
+    # trigger at most one reconnect.
+    _reconnect_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     # Session id for the in-flight tool call, set under
     # ``_call_lock`` so only one call is active at a time.
     _active_session_id: str | None = field(default=None, init=False, repr=False)
@@ -638,12 +641,26 @@ class McpServerConnection:
         :raises McpServerDisabledError: If the circuit breaker is
             tripped.
         """
-        if self._session is None:
+        needs_reconnect = self._has_dead_lifecycle()
+        if self._session is None and not needs_reconnect:
             raise RuntimeError(
                 f"MCP server {self.config.name!r} has no live "
                 f"session — call connect() before call_tool()"
             )
         self._breaker.pre_call(self.config.name)
+        if needs_reconnect:
+            async with self._reconnect_lock:
+                if self._has_dead_lifecycle():
+                    try:
+                        await self._reconnect()
+                    except Exception:
+                        self._breaker.record_failure(self.config.name)
+                        raise
+                elif self._session is None:
+                    raise RuntimeError(
+                        f"MCP server {self.config.name!r} has no live "
+                        f"session — call connect() before call_tool()"
+                    )
         retry = self.config.retry or _MCP_RECONNECT_DEFAULTS
         try:
             result = await _call_tool_with_reconnect(
@@ -658,6 +675,37 @@ class McpServerConnection:
             raise
         self._breaker.record_success()
         return result
+
+    def _has_dead_lifecycle(self) -> bool:
+        """Return ``True`` when the lifecycle task exited without an explicit :meth:`close`."""
+        return (
+            self._session is None
+            and self._lifecycle_task is not None
+            and self._lifecycle_task.done()
+        )
+
+    async def _await_session_call(self, coro: Awaitable[_T], *, tool_name: str) -> _T:
+        """Await an MCP session request, aborting promptly if the lifecycle task ends."""
+        lifecycle_task = self._lifecycle_task
+        if lifecycle_task is None:
+            return await coro
+        call_task = asyncio.ensure_future(coro)
+        try:
+            done, _ = await asyncio.wait(
+                {call_task, lifecycle_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if call_task in done:
+                return call_task.result()
+            raise RuntimeError(
+                f"MCP server {self.config.name!r} transport closed while calling "
+                f"tool {tool_name!r}; the server may have already executed it"
+            )
+        finally:
+            if not call_task.done():
+                call_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await call_task
 
     async def _invoke_tool(
         self,
@@ -701,7 +749,10 @@ class McpServerConnection:
             self._call_serial += 1
             self._transport_error = None
             try:
-                result = await self._session.call_tool(name=name, arguments=arguments)
+                result = await self._await_session_call(
+                    self._session.call_tool(name=name, arguments=arguments),
+                    tool_name=name,
+                )
             finally:
                 self._active_session_id = None
 
@@ -775,13 +826,16 @@ class McpServerConnection:
             self._call_serial += 1
             self._transport_error = None
             try:
-                result = await self._session.send_request(
-                    ClientRequest(
-                        CallToolRequest(
-                            params=CallToolRequestParams(**retry_params),
-                        )
+                result = await self._await_session_call(
+                    self._session.send_request(
+                        ClientRequest(
+                            CallToolRequest(
+                                params=CallToolRequestParams(**retry_params),
+                            )
+                        ),
+                        CallToolResult,
                     ),
-                    CallToolResult,
+                    tool_name=name,
                 )
             finally:
                 self._active_session_id = None
