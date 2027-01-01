@@ -15671,17 +15671,18 @@ def test_fork_conversation_p1_response_pages(
             if bounded:
                 assert [_extract_sql_limits(*read) for read in reads] == [
                     [500],
+                    [200],
                     [500],
                     [1],
                     [500],
                     [500],
                 ]
-                for sql, _ in reads[:2]:
+                for sql, _ in (reads[0], reads[2]):
                     assert "conversation_items.response_id =" in sql
                     assert "ORDER BY conversation_items.id ASC" in sql
-                assert re.search(r"conversation_items\.id\)? >", reads[1][0])
-                assert "ORDER BY conversation_items.position DESC" in reads[2][0]
-                assert all("conversation_items.position <=" in sql for sql, _ in reads[3:])
+                assert re.search(r"conversation_items\.id\)? >", reads[2][0])
+                assert "ORDER BY conversation_items.position DESC" in reads[3][0]
+                assert all("conversation_items.position <=" in sql for sql, _ in reads[4:])
             copied = store.list_items(fork.id, limit=610).data
             assert [item.model_dump(exclude={"id"}) for item in copied] == expected
             assert _stored_positions(store, fork.id) == list(range(601))
@@ -15725,7 +15726,9 @@ def test_fork_conversation_p1_response_copy_budget(
                         if "FROM conversation_items " in sql
                     ]
                     assert limits == (
-                        [[500], [100]] if cap == 599 else [[500], [101], [1], [500], [500]]
+                        [[500], [200], [100]]
+                        if cap == 599
+                        else [[500], [200], [101], [1], [500], [500]]
                     )
             exact = store.fork_conversation(
                 source.id, up_to_response_id="resp_bulk", max_copied_items=601
@@ -15992,7 +15995,11 @@ def test_fork_conversation_p1_cloudflare_d1(db_uri: str, monkeypatch: pytest.Mon
             for options, positions, limits in (
                 ({}, visible, [500, 500]),
                 ({"up_to_response_id": "visible"}, visible, [500, 1, 500, 500]),
-                ({"up_to_response_id": PENDING_INPUT_RESPONSE_ID}, [0], [500, 500, 1, 500, 500]),
+                (
+                    {"up_to_response_id": PENDING_INPUT_RESPONSE_ID},
+                    [0],
+                    [500, 200, 500, 1, 500, 500],
+                ),
                 ({"before_item_id": rows[505]["id"]}, [0, 502, 503, 504], [2, 500, 500]),
             ):
                 with serving_features(set()) as active:

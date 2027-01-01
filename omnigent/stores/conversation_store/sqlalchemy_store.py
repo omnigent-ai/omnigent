@@ -11245,7 +11245,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ConversationAlreadyExistsError(
                     f"conversation id {new_conv_id!r} already exists"
                 )
-            source = session.get(SqlConversation, (current_workspace_id(), source_conversation_id))
+            # Resolve the live flag once so source locking and paged reads share one decision.
+            bounded_p1 = bounded_store_reads_p1_enabled()
+            # Lock the source conversation when paging history so concurrent append()
+            # pending-input replacements cannot split across pages on READ COMMITTED engines.
+            source = session.get(
+                SqlConversation,
+                (current_workspace_id(), source_conversation_id),
+                with_for_update=bounded_p1,
+            )
             if source is None:
                 raise LookupError(f"conversation not found: {source_conversation_id!r}")
             source_overrides = _decode_session_overrides(source.session_overrides)
@@ -11328,19 +11336,22 @@ class SqlAlchemyConversationStore(ConversationStore):
             cutoff_position: int | None = None
             workspace_id = current_workspace_id()
             conv_dialect = self._conv_engine.dialect.name
-            bounded_p1 = bounded_store_reads_p1_enabled()
             if up_to_response_id is not None:
                 if bounded_p1:
                     after_resp_id: str | None = None
-                    resp_count = 0
+                    seen_resp_keys: set[tuple[str, int]] = set()
                     while True:
                         resp_limit = (
-                            min(500, max_copied_items + 1 - resp_count)
+                            min(500, max_copied_items + 1 - len(seen_resp_keys))
                             if max_copied_items is not None
                             else 500
                         )
                         resp_stmt = (
-                            select(SqlConversationItem.id, SqlConversationItem.position)
+                            select(
+                                SqlConversationItem.id,
+                                SqlConversationItem.created_at,
+                                SqlConversationItem.position,
+                            )
                             .with_hint(
                                 SqlConversationItem,
                                 "FORCE INDEX (ix_conversation_items_response_id)",
@@ -11362,17 +11373,67 @@ class SqlAlchemyConversationStore(ConversationStore):
                             resp_limit
                         )
                         resp_page = list(session.execute(resp_stmt).all())
-                        resp_count += len(resp_page)
-                        if max_copied_items is not None and resp_count > max_copied_items:
+                        for item_id, created_at, pos in resp_page:
+                            seen_resp_keys.add((item_id, created_at))
+                            if cutoff_position is None or pos > cutoff_position:
+                                cutoff_position = pos
+                        if max_copied_items is not None and len(seen_resp_keys) > max_copied_items:
                             raise ValueError(
                                 f"history too large to copy: more than {max_copied_items} items"
                             )
-                        for _, pos in resp_page:
-                            if cutoff_position is None or pos > cutoff_position:
-                                cutoff_position = pos
                         if len(resp_page) < resp_limit:
                             break
-                        after_resp_id = resp_page[-1][0]
+                        last_id = resp_page[-1][0]
+                        # Drain any sibling rows sharing ``last_id`` at different ``created_at``
+                        # timestamps via PRIMARY before advancing strictly past ``last_id``.
+                        tie_after_ts: int | None = None
+                        while True:
+                            tie_stmt = (
+                                select(
+                                    SqlConversationItem.created_at,
+                                    SqlConversationItem.position,
+                                    SqlConversationItem.response_id,
+                                )
+                                .with_hint(
+                                    SqlConversationItem,
+                                    "FORCE INDEX (PRIMARY)",
+                                    dialect_name="mysql",
+                                )
+                                .where(
+                                    SqlConversationItem.workspace_id == workspace_id,
+                                    SqlConversationItem.conversation_id == source_conversation_id,
+                                    SqlConversationItem.id == last_id,
+                                )
+                                .order_by(SqlConversationItem.created_at.asc())
+                                .limit(200)
+                            )
+                            if tie_after_ts is not None:
+                                tie_stmt = tie_stmt.where(
+                                    keyset_after(
+                                        conv_dialect,
+                                        (SqlConversationItem.created_at,),
+                                        (tie_after_ts,),
+                                    )
+                                )
+                            tie_rows = list(session.execute(tie_stmt).all())
+                            for created_at, pos, resp_id in tie_rows:
+                                if resp_id == up_to_response_id:
+                                    seen_resp_keys.add((last_id, created_at))
+                                    if cutoff_position is None or pos > cutoff_position:
+                                        cutoff_position = pos
+                            if (
+                                max_copied_items is not None
+                                and len(seen_resp_keys) > max_copied_items
+                            ):
+                                msg = (
+                                    f"history too large to copy: more than "
+                                    f"{max_copied_items} items"
+                                )
+                                raise ValueError(msg)
+                            if len(tie_rows) < 200:
+                                break
+                            tie_after_ts = tie_rows[-1][0]
+                        after_resp_id = last_id
                 elif max_copied_items is None:
                     cutoff_position = session.execute(
                         select(func.max(SqlConversationItem.position)).where(
