@@ -32,6 +32,7 @@ from omnigent.db.utils import (
     schema_options,
 )
 from omnigent.entities import Policy
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
 from omnigent.stores import policy_store as policy_store_module
 from omnigent.stores.policy_store import (
@@ -183,8 +184,11 @@ class SqlAlchemyPolicyStore(PolicyStore):
                 session_scope = encode_policy_scope("session")
                 target_cksum = policy_name_cksum(name)
                 dialect_name = self._engine.dialect.name
+                max_scan_rows = 10_000
+                examined = 0
                 after_id: str | None = None
                 while True:
+                    page_limit = min(_INSERT_POLICY_NAME_PAGE_SIZE, max_scan_rows - examined + 1)
                     stmt = (
                         select(SqlPolicy.id, SqlPolicy.name_cksum)
                         .with_hint(SqlPolicy, "FORCE INDEX (ix_policies_scope_session)", "mysql")
@@ -196,7 +200,7 @@ class SqlAlchemyPolicyStore(PolicyStore):
                     )
                     if after_id is not None:
                         stmt = stmt.where(keyset_after(dialect_name, (SqlPolicy.id,), (after_id,)))
-                    stmt = stmt.order_by(asc(SqlPolicy.id)).limit(_INSERT_POLICY_NAME_PAGE_SIZE)
+                    stmt = stmt.order_by(asc(SqlPolicy.id)).limit(page_limit)
                     page = list(session.execute(stmt).all())
                     if any(row.name_cksum == target_cksum for row in page):
                         raise IntegrityError(
@@ -204,8 +208,14 @@ class SqlAlchemyPolicyStore(PolicyStore):
                             params={"name": name},
                             orig=Exception(f"UNIQUE constraint: name={name!r}"),
                         )
-                    if len(page) < _INSERT_POLICY_NAME_PAGE_SIZE:
+                    examined += len(page)
+                    if len(page) < page_limit:
                         break
+                    if examined > max_scan_rows:
+                        raise OmnigentError(
+                            "Too many session policies to verify unique name",
+                            code=ErrorCode.CONFLICT,
+                        )
                     after_id = page[-1].id
             else:
                 existing = session.scalar(_name_taken_query(name, session_id=session_id))
