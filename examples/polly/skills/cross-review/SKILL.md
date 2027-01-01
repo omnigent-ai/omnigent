@@ -73,5 +73,11 @@ anyone needs to read through.
   `purpose: "review"` — a DIFFERENT vendor from the one that built the diff. It
   reports issues and never edits; only the implementer opens a PR, so a stray
   reviewer edit never reaches the deliverable.
+- The different-vendor rule governs the review that decides step 6. When the
+  human asks for an extra review from a specific worker or model, run it even
+  if it shares the implementer's vendor, with the same snapshot + contract and
+  `purpose: "review"`. Then label its result as same-vendor: it does not count
+  toward step 6, which still needs a clean different-vendor review. Its
+  blocking issues still go through step 5.
 - Non-blocking issues / suggestions go in the registry as follow-ups; they
   don't block the PR.
