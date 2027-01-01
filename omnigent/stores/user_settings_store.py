@@ -43,9 +43,9 @@ from omnigent.util.session_list_cursor import (
 _logger = logging.getLogger(__name__)
 
 SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY = "session_title_instructions"
+DEFAULT_SYSTEM_PROMPT_PREFERENCE_KEY = "default_system_prompt"
+SYSTEM_PROMPT_MAX_CHARS = 8_000
 MANAGED_MEMORY_PREFERENCE_KEY = "managed_memory_enabled"
-# UTF-8 needs at most four bytes per character.
-_MAX_DECODED_BYTES = SESSION_TITLE_INSTRUCTIONS_MAX_CHARS * 4
 # The session the user last made their Main session.
 MAIN_SESSION_ID_KEY = "main_session.v1.session_id"
 # A stored session id is a short JSON string; readers stop past this.
@@ -245,27 +245,65 @@ class UserSettingsStore:
         run_write_transaction(self._session_immediate, "save_managed_memory_enabled", write)
         return enabled
 
-    def get_session_title_instructions(self, *, user_id: str | None) -> str | None:
-        """Return the user's saved title instructions, or ``None`` when unset or invalid."""
+    def _read_text(self, key: str, max_chars: int, *, user_id: str | None) -> str | None:
+        """Return the user's stored text under *key*, or ``None`` when unset or unreadable."""
         preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
-        with self._session("read_session_title_instructions") as session:
+        with self._session(f"read_{key}") as session:
             # Decode raw bytes here so a malformed value cannot fail in the ORM result processor.
             raw = session.scalar(
                 select(type_coerce(SqlPreference.value, LargeBinary)).where(
                     SqlPreference.workspace_id == current_workspace_id(),
                     SqlPreference.user_id == preference_user_id,
-                    SqlPreference.key == SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY,
+                    SqlPreference.key == key,
                 )
             )
         if raw is None:
             return None
         try:
-            value = decode(raw, max_decoded_bytes=_MAX_DECODED_BYTES)
+            # UTF-8 needs at most four bytes per character.
+            return decode(raw, max_decoded_bytes=max_chars * 4)
         except (ValueError, zstandard.ZstdError):
-            _logger.warning("stored session title instructions are unreadable — ignoring them")
+            _logger.warning("stored %s is unreadable; ignoring it", key)
             return None
+
+    def _save_text(
+        self, key: str, text: str | None, max_chars: int, *, user_id: str | None
+    ) -> str | None:
+        """Store the stripped *text* under *key*, or clear it when blank.
+
+        :raises ValueError: If the stripped text exceeds *max_chars*.
+        """
+        value = text.strip() if text else ""
+        if len(value) > max_chars:
+            label = key.replace("_", " ").capitalize()
+            raise ValueError(f"{label} can't exceed {max_chars} characters")
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+
+        def write(session: Session) -> None:
+            require_active_account(session, user_id)
+            if value:
+                upsert_preference_row(session, user_id=preference_user_id, key=key, value=value)
+                return
+            session.execute(
+                delete(SqlPreference).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == preference_user_id,
+                    SqlPreference.key == key,
+                )
+            )
+
+        run_write_transaction(self._session_immediate, f"save_{key}", write)
+        return value or None
+
+    def get_session_title_instructions(self, *, user_id: str | None) -> str | None:
+        """Return the user's saved title instructions, or ``None`` when unset or invalid."""
         return normalize_session_title_instructions(
-            value, source="saved session title instructions"
+            self._read_text(
+                SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY,
+                SESSION_TITLE_INSTRUCTIONS_MAX_CHARS,
+                user_id=user_id,
+            ),
+            source="saved session title instructions",
         )
 
     def save_session_title_instructions(
@@ -278,32 +316,29 @@ class UserSettingsStore:
         :returns: The stored, stripped instructions, or ``None`` when cleared.
         :raises ValueError: If the instructions exceed the character limit.
         """
-        value = instructions.strip() if instructions else ""
-        if len(value) > SESSION_TITLE_INSTRUCTIONS_MAX_CHARS:
-            limit = SESSION_TITLE_INSTRUCTIONS_MAX_CHARS
-            raise ValueError(f"Session title instructions exceed {limit} characters")
-        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+        return self._save_text(
+            SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY,
+            instructions,
+            SESSION_TITLE_INSTRUCTIONS_MAX_CHARS,
+            user_id=user_id,
+        )
 
-        def write(session: Session) -> None:
-            require_active_account(session, user_id)
-            if value:
-                upsert_preference_row(
-                    session,
-                    user_id=preference_user_id,
-                    key=SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY,
-                    value=value,
-                )
-                return
-            session.execute(
-                delete(SqlPreference).where(
-                    SqlPreference.workspace_id == current_workspace_id(),
-                    SqlPreference.user_id == preference_user_id,
-                    SqlPreference.key == SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY,
-                )
-            )
+    def get_default_system_prompt(self, *, user_id: str | None) -> str | None:
+        """Return the user's default system prompt, or ``None`` when unset."""
+        return self._read_text(
+            DEFAULT_SYSTEM_PROMPT_PREFERENCE_KEY, SYSTEM_PROMPT_MAX_CHARS, user_id=user_id
+        )
 
-        run_write_transaction(self._session_immediate, "save_session_title_instructions", write)
-        return value or None
+    def save_default_system_prompt(
+        self, instructions: str | None, *, user_id: str | None
+    ) -> str | None:
+        """Save or clear the user's default system prompt; blank clears it."""
+        return self._save_text(
+            DEFAULT_SYSTEM_PROMPT_PREFERENCE_KEY,
+            instructions,
+            SYSTEM_PROMPT_MAX_CHARS,
+            user_id=user_id,
+        )
 
     def read_main_session(self, *, user_id: str | None) -> str | None:
         """Return the session the user last made their Main session, or ``None``.

@@ -17,9 +17,13 @@ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.planes.api import (
     DELEGATED_ROLE_SESSION_PATH,
+    GUARDED_COMMENT_OPERATION,
+    GUARDED_UPDATE_OPERATION,
     PLANE_API_HEADER,
     PLANE_API_VERSION,
     PLANE_TOKEN_HEADER,
+    PRIORITY_CREATE_OPERATION,
+    PRIORITY_UPDATE_OPERATION,
     ROLE_DELEGATION_HEADER,
     ROLE_SESSION_PATH,
     SESSION_PROMPT_ANSWER_PATH,
@@ -114,6 +118,8 @@ def _record_ticket_write_fallback(operation: str, code_class: str) -> None:
 class HttpTicketWrites(_HttpPlaneClient):
     """Send once; signal proven refusals so callers can run their original local action."""
 
+    supports_expected_last_position = True
+
     # The plane runs the write's push before it responds. The push is capped at
     # factory.notifications.PUSH_TIMEOUT_SECONDS (5 s); the rest is headroom for the write.
     _timeout = 15.0
@@ -162,13 +168,24 @@ class HttpTicketWrites(_HttpPlaneClient):
             await super().aclose()
 
     async def create(self, request: TicketCreateRequest) -> TicketReceipt | TicketWriteError:
-        return await self._write("create", request, TicketReceipt)
+        operation = "create" if request.priority == 0 else PRIORITY_CREATE_OPERATION
+        return await self._write(operation, request, TicketReceipt)
 
     async def update(self, request: TicketUpdateRequest) -> TicketUpdateReceipt | TicketWriteError:
-        return await self._write("update", request, TicketUpdateReceipt)
+        # Older receivers ignore unknown fields; a separate route prevents a lost guard.
+        if request.expected_last_position is not None:
+            operation = GUARDED_UPDATE_OPERATION
+        elif request.priority is not None:
+            operation = PRIORITY_UPDATE_OPERATION
+        else:
+            operation = "update"
+        return await self._write(operation, request, TicketUpdateReceipt)
 
     async def comment(self, request: TicketCommentRequest) -> CommentReceipt | TicketWriteError:
-        return await self._write("comment", request, CommentReceipt)
+        operation = (
+            GUARDED_COMMENT_OPERATION if request.expected_last_position is not None else "comment"
+        )
+        return await self._write(operation, request, CommentReceipt)
 
     async def intake(self, request: TicketIntakeRequest) -> IntakeReceipt | TicketWriteError:
         return await self._write("intake", request, IntakeReceipt)

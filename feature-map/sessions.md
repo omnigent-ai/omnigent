@@ -19,8 +19,9 @@ the header menu), and each place is a separate entry point.
   “Another answer to this prompt is being delivered. Reload if it's still pending.”
   A losing UI submission cannot apply deferred policy writes. The winning
   verdict alone settles the prompt, including when Factory is off. The router's
-  `session_prompt_answer` tool does not check consent; projects state any
-  owner-approval rule in their router's instructions.
+  `session_prompt_answer` tool can decline or cancel prompts and answer plain
+  questions. The server refuses every other accept, and a person answers it;
+  Claude SDK prompts (permission and MCP prompts) refuse all router answers.
 
 - `siblings`: **Add nested agent** creates a private, fresh conversation in the
   same sidebar family. Its composer follows the server's Add Agent destination
@@ -60,9 +61,15 @@ the header menu), and each place is a separate entry point.
   independent chats fit in two rows and two columns. Grids live at `/grid/<id>`
   and are saved only in this browser, scoped to server and user.
 - `pin`: standalone sessions and family representatives move to Pinned and back;
-  pinning a representative moves its whole family.
+  pinning a representative moves its whole family. When an embedding client keeps
+  pins to the viewer's own sessions (`pinsIncludeShared` or `sharedAvailable` set to
+  false), a row the viewer doesn't own offers no Pin, as its hover button or in its row
+  and right-click menus. A shared session pinned earlier keeps its pin but stays out of
+  Pinned and offers no Unpin on its row.
 - `pin-undo`: unpinning shows an Undo toast that re-pins the session into its
-  old Pinned slot. Dragging a pinned row into a folder unpins it without one.
+  old Pinned slot. The toast closes after 5 seconds, even while the pointer rests on
+  it, and its × closes it at once. Dragging a pinned row into a folder unpins it
+  without one.
 - `pin-reorder`: drag a pinned row onto another pinned row to change the Pinned
   order, which persists across reloads; dropping an unpinned row onto a pinned
   row pins it above or below that row, by the half it's released over, and
@@ -81,6 +88,10 @@ the header menu), and each place is a separate entry point.
   sessions you own. The server adds it after any operator
   `session_title_instructions`; Clear removes only the personal guidance, so
   titles fall back to the operator setting or, without one, the default prompt.
+- `default-system-prompt`: Settings saves a default system prompt (up to 8,000
+  characters) for all your sessions. It is added to a session's instructions
+  each time the session starts on a runner, behind `default_system_prompt`.
+  Only a person can change it; an agent's request gets 403.
 - `search`: the sidebar's Search or ⌘K / Ctrl+K opens the command palette.
   With the tabs sidebar (`workspace_sidebar_v2`) in a desktop app that can hand
   keys over, ⌘K and the tab chords also work while a browser tab's page has
@@ -128,8 +139,9 @@ the header menu), and each place is a separate entry point.
   where ⌘K was opened.
 - `palette-session-actions`: with `quick_pick_palette` on, ⌘↵ (Ctrl+Enter) on
   any session's ⌘K row lists that session's row-menu actions, such as Open in
-  new window, Pin, Rename, Add to project, Mute, Archive and Delete; Back
-  returns to the row. Verb-first rows such as **Archive a Session…** ask which
+  new window, Pin, Rename, Add to project, Mute, Archive and Delete (or Leave
+  session; see `delete`); Back returns to the row. Verb-first rows such as
+  **Archive a Session…** ask which
   session first, searching as ⌘K does (a pasted `#123` or pull request link
   finds the loaded session linked to it), then list the picked session's
   actions on that verb, or say why it doesn't apply. Each action is checked
@@ -317,7 +329,7 @@ the header menu), and each place is a separate entry point.
   pages, while Slack remains available with its own Factory/beta gates.
   The board’s **Team** tool, on the rail beside it (`?tool=team`), lists the
   Lead and the active roles. Selecting any member with an active session opens
-  its chat beside the board; the row remains a normal full-session link for new-tab
+  its chat beside the current view; the row remains a normal full-session link for new-tab
   and modified-click actions. Pinned roles appear first under **Pinned**, with the
   remaining roles under **Other roles**. With nothing pinned, the list has no section headings.
   Each row has a **Pin** toggle overlaid at its right edge on hover or keyboard
@@ -442,13 +454,18 @@ the header menu), and each place is a separate entry point.
   and revoking Editor access. The server refuses levels its sharing mode
   disallows (`tests/server/routes/test_factory_routes.py`).
   **Lead chat**, above Files on the board's rail, toggles the Lead's existing
-  in-page chat panel and shows its pressed state, reusing the panel's URL state.
+  in-page chat panel beside the current view (Home, Board or Config) and shows its
+  pressed state, reusing the panel's URL state.
   The last ticket/session panel is remembered per viewer and project, restored on initial
-  arrival or an in-app link (not Back or Forward), and forgotten when closed.
+  arrival or an in-app link (not Back or Forward), and forgotten when closed. The ticket
+  shows beside every view; each view remembers its own side chat, so switching views
+  brings back the chat that view last had open.
   When the panel moves from one team chat to another, its header gets **Back to
   {name}**, which returns to the earlier chat as the browser's Back does.
-  It's hidden without an active Lead session. On desktop, **Chat with {Lead name}**
-  in the board header opens the same panel for Editors and above; clicking it again
+  It's hidden without an active Lead session. Without the rail (phones and narrow windows),
+  the header's Lead avatar button, **Open {Lead name} chat** or **Close {Lead name} chat**,
+  toggles it on every view; phones show it unboxed. On desktop, **Chat with {Lead name}**
+  in the project header opens the same panel on every view for Editors and above; clicking it again
   focuses the open chat. **New ticket** stays beside it as a secondary action.
   `web/src/projectHome/FactoryProjectToolsRail.test.tsx` and
   `web/src/projectHome/ProjectHomeHeader.test.tsx` cover these actions.
@@ -591,7 +608,11 @@ the header menu), and each place is a separate entry point.
   session opened from search lists on All and Shared, without Unarchive unless
   you own it. A shared session opened by direct link gets no row unless you
   have owner-level access, because the session response carries no owner.
-- `delete`: confirmed, then removed from the list and the server.
+- `delete`: confirmed, then removed from the list and the server. Only the
+  owner gets Delete. Someone the session is shared with gets **Leave session**
+  in Delete's place, in the row menu and in the palette's session actions. On
+  a server that turns leaving off, they get Delete greyed with the owner-only
+  reason instead.
 - `export`: Export in the header menu saves the transcript as a local file.
 - `share`: Share in the header menu or ⌘K opens the session's Share dialog. The
   role menu on the add form and each person's role menu offer Viewer and Editor.
@@ -685,8 +706,8 @@ the header menu), and each place is a separate entry point.
   Pi's own tools but reads, before `sys_terminal_launch`, `sys_terminal_send`
   and `sys_session_create`, and before `project_ticket_file` files on another
   board. Other Factory tools follow Omnigent policy only. The skill asks one
-  question per turn (goal, scope, review, then the plan), skipping what the brief
-  answers, and ends each on a question block.
+  question per turn (goal, scope, review, workflow stages, then the plan),
+  skipping what the brief answers, and ends each on a question block.
   Factory Lead and role chats have a **View board** header link that opens the project's board.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
@@ -987,7 +1008,10 @@ the header menu), and each place is a separate entry point.
   breakpoint the comments stack under the space, with a **Close comments** control
   that returns focus to **Comments**), **Share** (only where
   the server offers space sharing; the bundled SQL store doesn't yet), and a **⋯** menu with
-  **Space details**, **Create automation** (for viewers who can edit it: New automation
+  **Space details** (for a space made from a template, a **Made from** row names the template
+  and who published it, or "A template" where the space was made before those were recorded; a
+  copy keeps its original's row, and beside a session the row appears once the space has been
+  read), **Create automation** (for viewers who can edit it: New automation
   opens over the space, filled in from the revision's `automation`, or a generic refresh,
   with the space's name and ID added to the prompt), **Make a copy** (for a published
   space: a copy the viewer owns, with its data if they check **Copy its data too**) and
@@ -1146,6 +1170,9 @@ browser.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or rejected.
+  Agents can read open proposal ids and times through `project_get`, with `yours`
+  marking their own; accepting a session's proposal, with or without edits, or
+  rejecting it sends that session an automatic outcome notice.
   They also see a board notice to **Review** waiting proposals.
   When the Lead proposes one, its reply carries a `factory-mandate-proposal` block
   (`{"id": …}`, format in `web/src/lib/factoryFences.ts`) that its chat draws as a
@@ -1392,6 +1419,8 @@ the latest summary and the turns it kept. Past the import caps it keeps the last
 compaction onward and says so.
 Open the imported session and choose a host and working directory to resume it,
 then continue from Chat or Terminal.
+From a script, `omnigent host attach <session-id> --workspace <dir> [--host <id>]`
+does the same on an online host.
 
 **Sidebar row:** hover a row and open its menu, or right-click the row. On a
 non-touch desktop with a sidebar narrower than 320px, hover opens actions in an

@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 
+from omnigent import debug_logging as dl
 from omnigent.factory import tools as factory_tools
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
@@ -89,18 +90,58 @@ async def test_the_lead_marks_the_reviewer_it_created_and_the_call_is_audited(
     assert chosen["identity_id"] == created["id"] and chosen["identity_ids"] == [created["id"]]
     assert api_identity_id(str(_reviewer(client, project))) == created["id"]
     assert audited == [
+        {"factory_tool": "reviewer_set", "project_id": project},
         {
             "factory_tool": "reviewer_set",
             "source_session_id": lead[ORCHESTRATION_SOURCE_HEADER],
             "asker_user_id": ALICE,
             "reviewer_identity_ids": created["id"],
-        }
+        },
     ]
     # Chosen once, it's the owner's to change: a second call is refused.
     failed, message = await _call(
         client, lead, "reviewer_set", identity_ids=[created["id"]], parse_json=False
     )
     assert failed and "are the owner's to choose" in message
+
+
+async def test_tool_audit_tags_dispatched_calls_and_unknown_names(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """Calls that reach the provider record bounded tool and project context; schema-rejected
+    calls are refused before dispatch."""
+    # Local import: the home-space test module imports this module's _team.
+    from tests.server.test_factory_lead_home_space_set import _emitted_audit_rows
+
+    client, project, _, lead = await _team(client_for, db_uri)
+    with _emitted_audit_rows() as rows:
+        failed, page = await _call(client, lead, "ticket_list")
+    assert not failed, page
+    end_rows = [
+        row["attributes"]
+        for row in rows
+        if row["attributes"].get("phase") == "ok"
+        and row["attributes"].get("factory_tool") == "ticket_list"
+    ]
+    assert len(end_rows) == 1
+    assert end_rows[0]["project_id"] == project
+    # Unknown names bypass provider dispatch at the gateway; exercise the provider directly.
+    factory = client._transport.app.state.factory
+    conversation = factory.conversation_store.get_conversation(lead[ORCHESTRATION_SOURCE_HEADER])
+    assert conversation is not None
+    # A fresh request audit bag, restored afterwards so nothing leaks into other tests.
+    token = dl._audit_attrs_var.set(None)
+    try:
+        dl.reset_request_audit_attrs()
+        result = await factory_tools.FactoryTools(factory).call(
+            conversation, "unrecognized_tool", {}, None
+        )
+        bag = dl.current_request_audit_attrs()
+    finally:
+        dl._audit_attrs_var.reset(token)
+    assert result["isError"]
+    assert bag["factory_tool"] == "unknown" and bag["project_id"] == project
 
 
 @pytest.mark.parametrize("choice", [[], "the role"], ids=["cleared", "set, then cleared"])
