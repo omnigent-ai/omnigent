@@ -40,7 +40,6 @@ exclude-newer-span = "P7D"
 
 [options.exclude-newer-package]
 cwsandbox = "2026-06-12T00:00:00Z"
-daytona = "2026-12-26T00:00:00Z"
 
 [manifest]
 members = [
