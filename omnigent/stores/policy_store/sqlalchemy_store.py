@@ -32,6 +32,7 @@ from omnigent.db.utils import (
     schema_options,
 )
 from omnigent.entities import Policy
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.stores import policy_store as policy_store_module
 from omnigent.stores.policy_store import (
@@ -415,9 +416,12 @@ class SqlAlchemyPolicyStore(PolicyStore):
                 default_scope = encode_policy_scope("default")
                 target_cksum = policy_name_cksum(name)
                 dialect_name = session.bind.dialect.name if session.bind is not None else ""
+                max_scan_rows = 10_000
+                examined = 0
                 existing: str | None = None
                 after_id: str | None = None
                 while existing is None:
+                    page_limit = min(500, max_scan_rows - examined + 1)
                     stmt = (
                         select(SqlPolicy.id, SqlPolicy.scope)
                         .with_hint(
@@ -428,7 +432,7 @@ class SqlAlchemyPolicyStore(PolicyStore):
                             SqlPolicy.name_cksum == target_cksum,
                         )
                         .order_by(asc(SqlPolicy.id))
-                        .limit(500)
+                        .limit(page_limit)
                     )
                     if after_id is not None:
                         stmt = stmt.where(keyset_after(dialect_name, (SqlPolicy.id,), (after_id,)))
@@ -437,8 +441,16 @@ class SqlAlchemyPolicyStore(PolicyStore):
                         if row_scope == default_scope:
                             existing = row_id
                             break
-                    if len(page) < 500:
+                    if existing is not None:
                         break
+                    examined += len(page)
+                    if len(page) < page_limit:
+                        break
+                    if examined > max_scan_rows:
+                        raise OmnigentError(
+                            "Too many same-name policies to verify unique default name",
+                            code=ErrorCode.CONFLICT,
+                        )
                     after_id = page[-1][0]
             else:
                 existing = session.scalar(_name_taken_query(name))
