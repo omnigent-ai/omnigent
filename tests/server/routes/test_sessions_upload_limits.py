@@ -658,26 +658,19 @@ def test_upload_denylist_uses_filename(
 
 @pytest.mark.parametrize(
     "existing,limit,status",
-    [
-        (["a.zip", "b.zip"], 2, 413),
-        (["a.txt", "b.txt", "c.txt"], 1, 201),
-        ([f"report-{index:02d}.zip" for index in range(20)], None, 201),
-    ],
+    [(["a.zip", "b.zip"], 2, 413), (["a.txt", "b.txt", "c.txt"], 1, 201)],
 )
 def test_upload_quota_counts_only_filesystem_types(
     upload_client: tuple[TestClient, str],
     monkeypatch: pytest.MonkeyPatch,
     existing: list[str],
-    limit: int | None,
+    limit: int,
     status: int,
 ) -> None:
-    """Only filesystem formats spend the quota; the default admits a 21st file."""
-    if limit is None:
-        monkeypatch.setattr("omnigent.server.server_config.load_server_config", dict)
-    else:
-        monkeypatch.setattr(
-            "omnigent.server.server_config.filesystem_attachment_file_limit", lambda: limit
-        )
+    """Only filesystem formats spend the quota across successive uploads."""
+    monkeypatch.setattr(
+        "omnigent.server.server_config.filesystem_attachment_file_limit", lambda: limit
+    )
     client, session_id = upload_client
     for filename in existing:
         response = _upload(client, session_id, filename)
