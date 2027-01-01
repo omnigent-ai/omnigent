@@ -3974,6 +3974,58 @@ async def test_a_digest_wakes_the_same_lead_after_stop(
         await inputs.shutdown()
 
 
+@pytest.mark.parametrize(
+    "who",
+    ["owner", "team_manager", "team_editor", "personal_manager", "agent", "unreadable_team"],
+)
+async def test_a_team_projects_managers_start_any_role(
+    client_for: Any, db_uri: str, who: str
+) -> None:
+    """On a verified team's project a Manager in person starts any role as the owner may,
+    recorded as its starter; the Lead's start keeps today's answers. Only a non-owner
+    Manager's role start reads the team, and never while the role's start lock is held."""
+    from omnigent.factory import identity_sessions
+    from omnigent.factory.team import FactoryTeam
+
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, role = await _project_with_identity(client, db_uri, factory_on=True)
+    _use_role_form(client, "inprocess")
+    key = identity_sessions._identity_lifecycle_key(project_id, role)
+    locked: list[bool] = []
+
+    def team_of(_project: Any) -> FactoryTeam | None:
+        lifecycle = identity_sessions._identity_lifecycle_locks.get(key)
+        locked.append(lifecycle is not None and lifecycle._starts > 0)
+        if who == "unreadable_team":
+            raise RuntimeError("team directory unavailable")
+        return None if who == "personal_manager" else FactoryTeam("team-a", "principal", "host")
+
+    app.state.factory.factory_team = team_of
+    if who != "owner":
+        _share(db_uri, project_id, LEVEL_EDIT if who == "team_editor" else LEVEL_MANAGE)
+    headers = HEADERS if who == "owner" else _from_agent(db_uri, BOB) if who == "agent" else AS_BOB
+    started = await _start(client, project_id, role, headers)
+    allowed = who in ("owner", "team_manager")
+    expected = 200 if allowed else 503 if who == "unreadable_team" else 403
+    assert started.status_code == expected, started.text
+    identity = app.state.factory.identities.get_identity(project_id, role)
+    if allowed:
+        session = app.state.factory.conversation_store.get_conversation(
+            started.json()["session_id"]
+        )
+        assert session.labels.get(FACTORY_STARTED_BY_LABEL_KEY) == (
+            BOB if who != "owner" else None
+        )
+    else:
+        assert identity.active_session_id is None
+    lead = await _start(client, project_id, "orchestrator", headers)
+    assert lead.status_code == (403 if who in ("team_editor", "agent") else 200), lead.text
+    assert locked == (
+        [False] if who in ("team_manager", "personal_manager", "unreadable_team") else []
+    )
+
+
 @pytest.mark.parametrize("form", ["inprocess", "http"])
 @pytest.mark.parametrize("race", ["replace", "move", "other-stop"])
 async def test_owner_and_manager_lead_start_and_stop_races(
