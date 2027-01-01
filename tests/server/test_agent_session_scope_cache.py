@@ -1,4 +1,7 @@
-"""Correctness checks for the session-scope cache's label projection."""
+"""The calling session's source row keeps the role labels the session-scope checks read.
+
+The Factory-tool interrupt path caches this row.
+"""
 
 from functools import partial
 from typing import Any
@@ -59,7 +62,8 @@ def _verify(request: Request, *, extra_label_keys: tuple[str, ...] = ()) -> None
     )
 
 
-async def test_verified_origin_keeps_scope_cache_labels(client_for: Any, db_uri: str):
+@pytest.mark.parametrize("origin", ["verified", "automation"], ids=["verified", "automation"])
+async def test_origin_keeps_scope_cache_labels(client_for: Any, db_uri: str, origin: str):
     assert set(SESSION_SCOPE_LABEL_KEYS) <= set(AUTOMATION_SOURCE_LABEL_KEYS)
     client, project, headers = await _board(client_for, db_uri)
     app = client._transport.app
@@ -91,10 +95,13 @@ async def test_verified_origin_keeps_scope_cache_labels(client_for: Any, db_uri:
             ]
 
     request = _request(app, headers)
-    with recorded_statements(db_uri) as reads:
-        _verify(request, extra_label_keys=("example.extra",))
-    assert sum("FROM conversations" in sql for sql in reads) == 1
-    assert request.state.verified_agent_origin.source.labels["example.extra"] == "included"
+    if origin == "verified":
+        with recorded_statements(db_uri) as reads:
+            _verify(request, extra_label_keys=("example.extra",))
+        assert sum("FROM conversations" in sql for sql in reads) == 1
+        assert request.state.verified_agent_origin.source.labels["example.extra"] == "included"
+    else:
+        scope.automation_origin(request)
     cache = {}
     scope.require(request, child, cache=cache)
     assert_rows(cache, (child, parent, source))
