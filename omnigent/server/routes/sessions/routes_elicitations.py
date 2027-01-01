@@ -14,7 +14,7 @@ from fastapi import (
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
     pending_elicitations,
@@ -504,6 +504,22 @@ def register_elicitations_routes(
                         status="error",
                         error_code=exc.code,
                         message=exc.message,
+                    )
+                )
+                continue
+            except Exception:
+                # Earlier verdicts were already delivered, so one unexpected
+                # failure must be reported in place, not turned into a 500.
+                _logger.exception(
+                    "Bulk answer failed for %s/%s", item.session_id, item.elicitation_id
+                )
+                results.append(
+                    BulkAnswerResult(
+                        session_id=item.session_id,
+                        elicitation_id=item.elicitation_id,
+                        status="error",
+                        error_code=ErrorCode.INTERNAL_ERROR,
+                        message="The answer could not be delivered",
                     )
                 )
                 continue

@@ -11,6 +11,7 @@ import pytest
 from omnigent.runtime import pending_elicitations
 from omnigent.server import session_live_state
 from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.routes.sessions import routes_elicitations
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
@@ -110,6 +111,47 @@ async def test_a_bulk_answer_answers_each_prompt_and_reports_each_result(
     session_live_state.submit("test barrier", lambda: None).result(timeout=10)
     left = await client.get(f"/v1/sessions/{root}/pending-elicitations?descendants=true")
     assert _items(left) == []
+
+
+async def test_an_unexpected_failure_is_reported_on_its_own_verdict(
+    client: httpx.AsyncClient,
+    tree: tuple[str, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, child, grandchild = tree
+    _park(child, "elicit_child", root)
+    _park(grandchild, "elicit_grandchild", child, root)
+    real_resolve = routes_elicitations._resolve_elicitation
+
+    # A runner fault can't be provoked through the test app, so the resolver
+    # fails for one prompt to stand in for it.
+    async def resolve(session_id: str, data: Mapping[str, Any], *args: Any, **kwargs: Any) -> Any:
+        if data["elicitation_id"] == "elicit_child":
+            raise RuntimeError("runner went away")
+        return await real_resolve(session_id, data, *args, **kwargs)
+
+    monkeypatch.setattr(routes_elicitations, "_resolve_elicitation", resolve)
+    response = await client.post(
+        "/v1/elicitations/answers",
+        json={
+            "answers": [
+                {"session_id": child, "elicitation_id": "elicit_child", "action": "accept"},
+                {
+                    "session_id": grandchild,
+                    "elicitation_id": "elicit_grandchild",
+                    "action": "accept",
+                },
+            ]
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    results = response.json()["results"]
+    assert [(r["status"], r["error_code"]) for r in results] == [
+        ("error", "internal_error"),
+        ("answered", None),
+    ]
+    assert "runner" not in results[0]["message"]
 
 
 async def test_a_bulk_answer_never_reaches_a_prompt_the_caller_could_not_answer(
