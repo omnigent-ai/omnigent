@@ -2874,7 +2874,13 @@ async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
     prompts: list[str] = []
     await _fire(app, replacement, prompts=prompts)
     await _fire(app, replacement, prompts=prompts)
-    assert f"checked Slack through CHECKED_THROUGH: {checked}" in prompts[0]
+    # Every Slack manager's first run after a Repair reads these exact words.
+    assert (
+        "<omnigent-slack-checkpoint>\n"
+        f"The manager this one replaces checked Slack through CHECKED_THROUGH: {checked}. "
+        "Do not forward messages at or before it, unless your own record is later.\n"
+        "</omnigent-slack-checkpoint>"
+    ) in prompts[0]
     assert checked not in prompts[1]
     # A second Repair, before the replacement wrote a reply of its own, keeps the cursor.
     again = await client.post(f"{_links(project)}/{binding['id']}/repair")
