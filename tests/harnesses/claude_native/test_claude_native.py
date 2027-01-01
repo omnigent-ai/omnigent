@@ -15225,16 +15225,28 @@ def test_pin_served_claude_families(fable_enabled: bool) -> None:
     assert claude_native._pin_served_claude_families({}, {}, fable_enabled=True) is None
 
 
-@pytest.mark.parametrize("outcome", ["served", "none-served", "failed"])
+@pytest.mark.parametrize("outcome", ["served", "fable-only", "none-served", "failed"])
 def test_connect_broker_defaults_to_live_served_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
     """Without a cached model, discover the served models with the broker bearer.
 
     A gateway that serves no Claude model, or an unreachable one, still leaves the
-    launch without a model so it fails clearly instead of guessing an id.
+    launch without a model so it fails clearly instead of guessing an id. A persisted
+    Fable opt-in keeps a Fable-only gateway launchable even with no cached families.
     """
+    from omnigent.onboarding.ucode_state import UcodeWorkspaceState
+
     workspace_url = _connect_broker_host(tmp_path, monkeypatch)
+    workspace_state = UcodeWorkspaceState(
+        workspace_url=workspace_url,
+        claude_models={},
+        fable_enabled=outcome == "fable-only",
+        agents={},
+    )
+    monkeypatch.setattr(
+        "omnigent.onboarding.ucode_state.read_ucode_state", lambda _url: workspace_state
+    )
 
     seen: list[tuple[str, str]] = []
 
@@ -15244,6 +15256,11 @@ def test_connect_broker_defaults_to_live_served_model(
             raise httpx.ConnectError("unreachable")
         if outcome == "none-served":
             return DatabricksClaudeCatalog(families={}, model_ids=())
+        if outcome == "fable-only":
+            return DatabricksClaudeCatalog(
+                families={"fable": "system.ai.claude-fable-5"},
+                model_ids=("system.ai.claude-fable-5",),
+            )
         return DatabricksClaudeCatalog(
             families={
                 "sonnet": "system.ai.claude-sonnet-5-6",
@@ -15268,6 +15285,10 @@ def test_connect_broker_defaults_to_live_served_model(
             "system.ai.claude-sonnet-5-6",
             "system.ai.claude-haiku-5",
         )
+    elif outcome == "fable-only":
+        assert config.model == "system.ai.claude-fable-5"
+        assert config.env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
+        assert config.routable_models == ("system.ai.claude-fable-5",)
     else:
         assert config.model is None
         assert config.require_model

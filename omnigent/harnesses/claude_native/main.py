@@ -48,6 +48,7 @@ if sys.platform != "win32":
     import tty
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -4058,9 +4059,19 @@ _CLAUDE_FAMILY_PIN_ENVS: tuple[tuple[str, str], ...] = (
     ("haiku", _ANTHROPIC_DEFAULT_HAIKU_MODEL_ENV),
     ("fable", _ANTHROPIC_DEFAULT_FABLE_MODEL_ENV),
 )
-#: The latest broker-authenticated discovery per workspace host, with its
-#: monotonic time; ``None`` records a failed attempt.
-_broker_claude_discovery: dict[str, tuple[float, DatabricksClaudeCatalog | None]] = {}
+
+
+@dataclass
+class _BrokerClaudeDiscovery:
+    started_at: float
+    result: Future[DatabricksClaudeCatalog | None] = field(default_factory=Future)
+    completed_at: float = 0.0
+    retry_after: float = 0.0
+
+
+#: The latest broker-authenticated discovery per workspace host. Concurrent resolves
+#: share its in-flight attempt, so they never each run a broker and discovery round trip.
+_broker_claude_discovery: dict[str, _BrokerClaudeDiscovery] = {}
 _broker_claude_discovery_lock = threading.Lock()
 
 
@@ -4089,21 +4100,42 @@ def _broker_live_claude_catalog(workspace_host: str) -> DatabricksClaudeCatalog 
     """
     The connected workspace's live Claude catalog, authenticated by the broker bearer.
 
+    Concurrent resolves share one attempt. A catalog is reused within the caller's max
+    age, and a failed attempt holds for 60 seconds before retrying.
+
     :param workspace_host: The connected workspace origin, e.g. ``"https://example.com"``.
     :returns: The discovered catalog, or ``None`` when the bearer or discovery is
-        unavailable. Failures hold for 60 seconds before retrying.
+        unavailable, or a shared attempt does not finish in time.
     """
     from omnigent.host.databricks_credential import broker_bearer
     from omnigent.models.databricks_model_discovery import discover_databricks_claude_catalog
 
+    now = time.monotonic()
     with _broker_claude_discovery_lock:
-        remembered = _broker_claude_discovery.get(workspace_host)
-    if remembered is not None:
-        age = time.monotonic() - remembered[0]
-        if remembered[1] is None and age < _FAILED_LIVE_DISCOVERY_HOLD_S:
+        attempt = _broker_claude_discovery.get(workspace_host)
+        if attempt is not None and attempt.result.done():
+            catalog = attempt.result.result()
+            if (
+                catalog is not None
+                and now - attempt.completed_at < _live_discovery_max_age_s.get()
+            ):
+                return catalog
+        shared = attempt is not None and (
+            (
+                not attempt.result.done()
+                and now - attempt.started_at < _LIVE_DISCOVERY_ABANDON_AFTER_S
+            )
+            or now < attempt.retry_after
+        )
+        if not shared:
+            attempt = _BrokerClaudeDiscovery(started_at=now)
+            _broker_claude_discovery[workspace_host] = attempt
+    assert attempt is not None
+    if shared:
+        try:
+            return attempt.result.result(timeout=_LIVE_DISCOVERY_WAIT_TIMEOUT_S)
+        except FutureTimeoutError:
             return None
-        if remembered[1] is not None and age < _live_discovery_max_age_s.get():
-            return remembered[1]
     catalog: DatabricksClaudeCatalog | None = None
     try:
         bearer = broker_bearer(workspace_host)
@@ -4116,7 +4148,12 @@ def _broker_live_claude_catalog(workspace_host: str) -> DatabricksClaudeCatalog 
             exc_info=_logger.isEnabledFor(logging.DEBUG),
         )
     with _broker_claude_discovery_lock:
-        _broker_claude_discovery[workspace_host] = (time.monotonic(), catalog)
+        # A superseded attempt records its result on its own object, which no later
+        # resolve reads, so only the current attempt's outcome takes effect.
+        attempt.completed_at = time.monotonic()
+        if catalog is None:
+            attempt.retry_after = attempt.completed_at + _FAILED_LIVE_DISCOVERY_HOLD_S
+    attempt.result.set_result(catalog)
     return catalog
 
 
@@ -4130,14 +4167,24 @@ def _live_served_claude_default(env: dict[str, str]) -> tuple[str | None, tuple[
     """
     from omnigent.host.databricks_credential import HOST_DATABRICKS_PROFILE
     from omnigent.inner.databricks_executor import _read_databrickscfg_host
+    from omnigent.onboarding.ucode_state import read_ucode_state
 
     workspace_host = _read_databrickscfg_host(HOST_DATABRICKS_PROFILE)
-    catalog = _broker_live_claude_catalog(workspace_host.rstrip("/")) if workspace_host else None
+    if not workspace_host:
+        return None, ()
+    workspace_host = workspace_host.rstrip("/")
+    catalog = _broker_live_claude_catalog(workspace_host)
     if catalog is None:
         return None, ()
-    # Fable is opt-in, and no opt-in is recorded before the gateway is configured.
-    served = tuple(model_id for model_id in catalog.model_ids if "fable" not in model_id.lower())
-    return _pin_served_claude_families(env, catalog.families, fable_enabled=False), served
+    # The persisted opt-in decides Fable, even when no cached family records it.
+    workspace_state = read_ucode_state(workspace_host)
+    fable_enabled = workspace_state is not None and workspace_state.fable_enabled
+    served = tuple(
+        model_id
+        for model_id in catalog.model_ids
+        if fable_enabled or "fable" not in model_id.lower()
+    )
+    return _pin_served_claude_families(env, catalog.families, fable_enabled=fable_enabled), served
 
 
 def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
