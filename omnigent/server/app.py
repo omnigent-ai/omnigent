@@ -4020,7 +4020,7 @@ def create_app(
     app.state.host_sharded = host_sharded
     app.state.user_settings_store = user_settings_store
     from omnigent.db.db_models import current_workspace_id
-    from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
+    from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest, delivery_keeps_level_cap
     from omnigent.planes.inprocess import InProcessSessionEvents, InProcessTurnDelivery
     from omnigent.server.startup_inputs import ManagedStartupInputs
 
@@ -4057,15 +4057,16 @@ def create_app(
         actor: TurnActor,
         stable_id: str,
         automatic: str | None,
+        connection_delivery: dict[str, str] | None = None,
     ) -> bool | None:
-        """Save a Factory turn that acts as *actor*; the tools read their level at each call."""
+        """Save a Factory turn that acts as *actor*, kept at the actor's cap until it ends."""
         if factory_inputs is None or session.project_id is None:
             return False
-        if actor.level_cap is not None:
-            # A saved turn records only its user, whose own level the tools then use.
+        delivery: TurnDelivery = app.state.turn_delivery
+        if actor.level_cap is not None and not delivery_keeps_level_cap(delivery):
+            # A delivery that can't keep the cap would run the turn at its user's own level.
             _logger.warning("Not delivering a capped Factory turn to session %s", session.id)
             return False
-        delivery: TurnDelivery = app.state.turn_delivery
         return await delivery.deliver(
             session.id,
             TurnDeliveryRequest(
@@ -4075,8 +4076,13 @@ def create_app(
                 stable_id=stable_id,
                 automatic=automatic,
                 project_id=session.project_id,
+                connection_delivery=connection_delivery,
+                level_cap=actor.level_cap,
             ),
         )
+
+    # A connection's receipts reach its router through the same turn path.
+    app.state.deliver_factory_turn = deliver_factory_turn
 
     def default_factory_owner_scope(owner_id: str | None) -> AbstractContextManager[object]:
         """A project owner's account scope, at their account's current generation."""

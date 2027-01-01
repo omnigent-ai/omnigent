@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
-from omnigent.spaces.access import TEMPLATE_ONLY
+from omnigent.spaces.access import FULL_ACCESS, TEMPLATE_ONLY
 from omnigent.spaces.documents import ImmutableDocumentStore
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer
 from omnigent.stores.space_store import (
@@ -18,8 +21,14 @@ from omnigent.stores.space_store import (
     InvalidInput,
     NotFound,
 )
-from tests._helpers.file_access import posix_path
-from tests.spaces.conftest import EDIT, ON_PRODUCTION_HANDLES, READ, Fixture, person
+from tests._helpers.file_access import posix_path, record_file_access
+from tests.spaces.conftest import (
+    EDIT,
+    ON_PRODUCTION_HANDLES,
+    READ,
+    Fixture,
+    person,
+)
 
 COLLECTIONS = {
     "courses": {"type": "object", "properties": {"title": {"type": "string"}}},
@@ -889,14 +898,17 @@ def test_a_publish_that_fails_only_in_clearing_its_pending_draft_still_succeeds(
 def test_only_the_owners_own_read_repairs_the_owner_a_template_names(spaces: Fixture) -> None:
     app = publish_template(spaces)
     spaces.access.share(app, 3, EDIT)
+    named = _name_another_owner(spaces, app)
+    spaces.service(3).get(app["id"])
+    assert named() == person(3)
+    assert spaces.service(1).get(app["id"])["owner_id"] == person(1)
+    assert named() == person(1)
+
+
+def _name_another_owner(spaces: Fixture, app: dict) -> Callable[[], str]:
+    """Make the template's settings name ``person(3)``, as a publisher could write them or a
+    move to another owner leaves them; returns a reader of the owner they name."""
     state = ImmutableDocumentStore(spaces.store.space_files(app["id"]), "code/state")
-
-    def named() -> str:
-        current = state.get("settings", "current")
-        assert current is not None
-        return current.value["owner_id"]
-
-    # As a publisher could write them, or as a move to another owner leaves them.
     current = state.get("settings", "current")
     assert current is not None
     state.replace(
@@ -907,10 +919,194 @@ def test_only_the_owners_own_read_repairs_the_owner_a_template_names(spaces: Fix
         "forged",
         person(3),
     )
-    spaces.service(3).get(app["id"])
+
+    def named() -> str:
+        found = state.get("settings", "current")
+        assert found is not None
+        return found.value["owner_id"]
+
+    return named
+
+
+def test_listing_templates_repairs_one_whose_settings_name_someone_else(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.space_store.deadline import write_fence
+
+    app = publish_template(spaces)
+    named = _name_another_owner(spaces, app)
+
+    # Under a fence admitted for no one space (the owner-side cache's), the listing leaves the
+    # repair, a write to the space, to a request admitted for it, as listing spaces does.
+    with write_fence(60.0):
+        assert spaces.service(1).templates()["items"] == []
     assert named() == person(3)
-    assert spaces.service(1).get(app["id"])["owner_id"] == person(1)
+
+    opened, _ = record_file_access(monkeypatch, spaces.layout.root, binary_reads_only=True)
+    read_at_commit: list[int] = []
+
+    def noting_settings_commits(real):  # type: ignore[no-untyped-def]
+        def commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if "/settings/current/" in posix_path(target):
+                read_at_commit.append(len(opened))
+            return real(source, target, *args, **kwargs)
+
+        return commit
+
+    monkeypatch.setattr(os, "replace", noting_settings_commits(os.replace))
+    monkeypatch.setattr(os, "link", noting_settings_commits(os.link))
+    # Not left out of its owner's templates until they open the space: the listing repairs it.
+    items = spaces.service(1).templates()["items"]
+    assert [(item["template_id"], item["shared_via"]) for item in items] == [
+        (app["template_id"], "owner")
+    ]
+    # Before the repair is written, the listing reads the settings once to see it is due and
+    # once under the lock, three files each here; the other four are the store's own.
+    read = [
+        path for path in opened[: read_at_commit[0]] if "/settings/current/" in posix_path(path)
+    ]
+    assert len(read) == 10
     assert named() == person(1)
+
+
+@contextlib.contextmanager
+def _failing_repairs(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, space_id: str, failure: str
+) -> Iterator[None]:
+    """Inside, a repair of the space's settings can't be made: with ``"write fails"`` the
+    filesystem refuses every commit of settings, with ``"lock busy"`` another thread holds
+    the space's lifecycle lock, as another request would, and with ``"publication
+    unreadable"`` the commit is refused and so is every read of the space's publication."""
+    import threading
+
+    held, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with spaces.store.space_files(space_id).exclusive("lifecycle"):
+            held.set()
+            release.wait(timeout=10)
+
+    def refuse_settings_commit(real):  # type: ignore[no-untyped-def]
+        def commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if "/settings/current/" in posix_path(target):
+                raise OSError(5, "Input/output error")
+            return real(source, target, *args, **kwargs)
+
+        return commit
+
+    def refuse_publication_reads(real):  # type: ignore[no-untyped-def]
+        def opener(file, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if isinstance(file, (str, os.PathLike)) and "/publication/current/" in posix_path(
+                file
+            ):
+                raise OSError(5, "Input/output error")
+            return real(file, *args, **kwargs)
+
+        return opener
+
+    holder = threading.Thread(target=hold)
+    with monkeypatch.context() as broken:
+        if failure in ("write fails", "publication unreadable"):
+            broken.setattr(os, "replace", refuse_settings_commit(os.replace))
+            broken.setattr(os, "link", refuse_settings_commit(os.link))
+            if failure == "publication unreadable":
+                broken.setattr(io, "open", refuse_publication_reads(io.open))
+        else:
+            holder.start()
+            assert held.wait(timeout=10)
+        try:
+            yield
+        finally:
+            release.set()
+            if holder.is_alive():
+                holder.join()
+
+
+@pytest.mark.parametrize("failure", ["write fails", "lock busy", "publication unreadable"])
+def test_a_template_list_whose_owner_repair_fails_is_retried_not_short(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from omnigent.stores.space_store import Busy
+
+    app = publish_template(spaces)
+    named = _name_another_owner(spaces, app)
+    with _failing_repairs(spaces, monkeypatch, app["id"], failure):
+        # A failed page to retry, not one that leaves the owner's template out, also when
+        # whether the list needs the template can't be told either.
+        with pytest.raises(Busy):
+            spaces.service(1).templates()
+    assert named() == person(3)
+    items = spaces.service(1).templates()["items"]
+    assert [item["template_id"] for item in items] == [app["template_id"]]
+    assert named() == person(1)
+
+
+@pytest.mark.parametrize("other", ["published ordinary space", "unpublished template"])
+def test_a_failed_repair_of_a_space_not_on_the_list_leaves_the_template_list(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, other: str
+) -> None:
+    app = publish_template(spaces)
+    owner = spaces.service(1)
+    space = owner.create("Synthetic notes", as_template=other == "unpublished template")
+    if other == "published ordinary space":
+        # Published, so only its mode keeps it off the list.
+        owner.publish(
+            space["id"], {"revision_id": revision(owner, space)["id"], "if_version": None}
+        )
+    named = _name_another_owner(spaces, space)
+    with _failing_repairs(spaces, monkeypatch, space["id"], "write fails"):
+        # It isn't on the list, so its repair can wait and the list doesn't fail for it.
+        items = spaces.service(1).templates()["items"]
+    assert [item["template_id"] for item in items] == [app["template_id"]]
+    assert named() == person(3)
+    # The template list repairs only templates; the ordinary space waits for a read that shows it.
+    spaces.service(1).templates()
+    assert named() == (person(1) if other == "unpublished template" else person(3))
+
+
+def test_where_usernames_ignore_case_the_owner_under_another_case_repairs_and_uses_it(
+    spaces: Fixture,
+) -> None:
+    from tests.spaces.test_space_opened import UnlistedAccess
+
+    class CaseBlindUnlistedAccess(UnlistedAccess):
+        """Usernames that ignore case, and shares that can't be listed, as where access
+        comes from folder permissions."""
+
+        def same_user(self, left: str, right: str) -> bool:
+            return left.casefold() == right.casefold()
+
+    app = publish_template(spaces)
+    named = _name_another_owner(spaces, app)
+    access = CaseBlindUnlistedAccess(spaces.store)
+    access.grants = spaces.access.grants
+    # The deployment's grants give the owner their space under any case.
+    spaces.access.grants[person(1).upper(), app["id"]] = FULL_ACCESS
+    owner = SpaceService(spaces.store, access, SpaceViewer(person(1).upper()))
+
+    owner.get(app["id"])
+    assert named() == person(1)
+    # Without the grant, only the owner check can let them use it.
+    del spaces.access.grants[person(1).upper(), app["id"]]
+    assert owner.template(app["template_id"])["template_id"] == app["template_id"]
+    # Their own spaces are found by their exact username, so the link they opened is what
+    # keeps the template in their list, and listing doesn't drop it as their own.
+    for _ in range(2):
+        items = owner.templates()["items"]
+        assert [(item["template_id"], item["shared_via"]) for item in items] == [
+            (app["template_id"], "opened")
+        ]
+
+
+def test_by_default_usernames_differing_by_case_or_registration_are_someone_else(
+    spaces: Fixture,
+) -> None:
+    app = publish_template(spaces)
+    named = _name_another_owner(spaces, app)
+    spaces.access.grants[person(1).upper(), app["id"]] = EDIT
+    for viewer in (SpaceViewer(person(1).upper()), SpaceViewer(person(1), "registered-again")):
+        SpaceService(spaces.store, spaces.access, viewer).get(app["id"])
+        assert named() == person(3)
 
 
 @pytest.mark.parametrize("reason", [(), ("Sharing is off",)])

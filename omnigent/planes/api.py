@@ -162,6 +162,10 @@ class TurnDeliveryRequest(BaseModel):
     automatic: str | None = None
     label_keys: tuple[str, ...] | None = None
     delivery_claim: DeliveryClaim | None = None
+    #: A connection's saved ``ConnectionDelivery``, whose notice dispatch adds to the turn.
+    connection_delivery: dict[str, str] | None = None
+    #: The most the turn may do in the project, kept as a forwarded input's cap until it ends.
+    level_cap: int | None = None
 
 
 class TurnDeliveryReply(BaseModel):
@@ -228,6 +232,15 @@ class TurnDelivery(Protocol):
         A session plane that predates this request drops nothing, which is logged.
         """
         ...
+
+
+def delivery_keeps_level_cap(delivery: object) -> bool:
+    """Whether *delivery* keeps a turn's level cap until the turn ends.
+
+    A delivery says so with a ``keeps_level_cap = True`` class attribute, which a delivery
+    that wraps another can declare or forward. Any other delivery would run the turn uncapped.
+    """
+    return getattr(delivery, "keeps_level_cap", False) is True
 
 
 class CrossReplicaInterrupt(Protocol):

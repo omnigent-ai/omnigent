@@ -68,11 +68,11 @@ import {
   withProjectSliceKey,
 } from "@/lib/projectUrl";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
+import { isPlainPrimaryClick } from "@/lib/isPlainPrimaryClick";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { inlineCodeUrlHref } from "@/lib/inlineCodeUrl";
 import { createOpaqueHtmlTracker } from "@/lib/markdownOpaqueTags";
 import { IN_APP_SPACE_OPEN, sameServerSpacePath } from "@/spaces/ui/spaceNavigation";
-import { isPlainSpaceClick } from "@/spaces/ui/useOpenSpaceInPlace";
 import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
 import {
   isPinned,
@@ -458,7 +458,7 @@ function ServerSpaceLink({
       {...props}
       onClick={(event) => {
         onClick?.(event);
-        if (isPlainSpaceClick(event)) {
+        if (isPlainPrimaryClick(event)) {
           event.preventDefault();
           navigate(path, { state: IN_APP_SPACE_OPEN });
         } else if (props.target === "_blank" && props.href) {

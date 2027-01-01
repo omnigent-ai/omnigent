@@ -1332,6 +1332,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
         next_run_at=row.next_run_at,
         project_id=row.project_id,
         delegation_ref=row.delegation_ref,
+        owner_team=row.owner_team,
     )
 
 
@@ -1462,6 +1463,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         kind: str = "automation",
         schedule_anchor: int | None = None,
         trigger_config: dict[str, Any] | None = None,
+        owner_team: str | None = None,
     ) -> ScheduledTask:
         """Insert a new scheduled task with a required recurring ``rrule``.
 
@@ -1503,6 +1505,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 prompt=_joined_prompt(trigger_config, prompt),
                 rrule=rrule,
                 user_id=user_id,
+                owner_team=owner_team,
                 agent_id=agent_id,
                 timezone=timezone,
                 model_override=model_override,

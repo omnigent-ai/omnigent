@@ -272,9 +272,7 @@ export function TicketMarkdown({
                     ? TICKET_MEDIA_COMPONENTS
                     : linkComponent
                       ? { a: linkComponent }
-                      : linkedPullRequests
-                        ? TICKET_LINK_COMPONENTS
-                        : undefined
+                      : TICKET_LINK_COMPONENTS
                 }
                 // References resolve only through the ticket link component; a caller's own
                 // link component gets them as plain text.

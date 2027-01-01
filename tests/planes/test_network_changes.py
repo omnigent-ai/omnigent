@@ -57,6 +57,7 @@ from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 
 TOKEN = "test-service-token"
 HEADERS = Headers({PLANE_TOKEN_HEADER: TOKEN})
+_UNSPECIFIED_SCOPE = object()
 WIRE_INTENT_FIELDS = {
     "key",
     "operation_id",
@@ -278,13 +279,21 @@ class FixturePod:
             clock_guarantee=scenario.clock.project_guarantee,
         )
 
-    def register(self, *, capabilities=(NETWORK_CHANGE_CAPABILITY,), workspace=7, owner="owner"):
+    def register(
+        self,
+        *,
+        capabilities=(NETWORK_CHANGE_CAPABILITY,),
+        workspace=_UNSPECIFIED_SCOPE,
+        owner=_UNSPECIFIED_SCOPE,
+    ):
         return self.registry.register(
             "runner",
             FixtureSocket(),
             HelloFrame("0.1.0", 1, capabilities=list(capabilities)),
-            owner=owner,
-            workspace_id=workspace,
+            owner=self.scenario.target.owner_id if owner is _UNSPECIFIED_SCOPE else owner,
+            workspace_id=self.scenario.target.key.workspace_id
+            if workspace is _UNSPECIFIED_SCOPE
+            else workspace,
         )
 
     def lookup(self, intent):
