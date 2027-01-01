@@ -119,7 +119,7 @@ vi.mock("./useTerminalStatuses", () => ({
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => false }));
 vi.mock("@/lib/capabilities", async (importOriginal) => ({
   ...(await importOriginal<typeof CapabilitiesModule>()),
-  // Spaces keep sessions on the classic sidebar, which this suite does not cover.
+  // Every feature but spaces, whose tabs this suite doesn't cover.
   isFeatureEnabled: (_info: unknown, key: string) => key !== "spaces",
 }));
 

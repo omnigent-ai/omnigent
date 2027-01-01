@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -115,7 +116,7 @@ async def test_codex_launch_models_lists_a_profile_launch_from_its_workspace(
     expected: list[dict[str, object]] | None,
     cached: bool,
 ) -> None:
-    """A profile shape lists the workspace's models, default first, marking ucode's copy."""
+    """A profile shape lists the workspace's models, default first, marking the cached copy."""
     from omnigent.harnesses.codex_native import app_server
 
     listing = Mock(return_value=DatabricksCodexModelListing(servable, cached=cached))
@@ -171,7 +172,7 @@ def test_databricks_profile_codex_models_reads_live_then_cached_listing(
     cached_listing: list[str] | Exception | None,
     expected: DatabricksCodexModelListing,
 ) -> None:
-    """The live listing decides, even when empty; a failed read uses ucode's copy, if readable."""
+    """The live listing decides, even when empty; a failed read uses any readable cached copy."""
     from types import SimpleNamespace
 
     from omnigent.harnesses.codex_native import app_server
@@ -211,6 +212,48 @@ def test_databricks_profile_codex_models_reads_live_then_cached_listing(
         read_cached_state.assert_called_once_with("https://h.example.com")
     else:
         read_cached_state.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [("system.ai.gpt-5-6-sol",), OSError("listing failed")])
+async def test_a_launch_lists_each_workspace_once(
+    monkeypatch: pytest.MonkeyPatch, answer: tuple[str, ...] | Exception
+) -> None:
+    """One launch lists a workspace once, even when that listing fails; the next asks again."""
+    from types import SimpleNamespace
+
+    from omnigent.harnesses.codex_native import app_server
+
+    monkeypatch.setattr(
+        app_server, "_databricks_gateway_host", Mock(return_value="https://h.example.com/")
+    )
+    monkeypatch.setattr(app_server, "_codex_catalog_models", list)
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        Mock(return_value=SimpleNamespace(token="tok")),
+    )
+    discover = Mock(
+        return_value=answer, side_effect=answer if isinstance(answer, Exception) else None
+    )
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_codex_models", discover
+    )
+    expected = DatabricksCodexModelListing(() if isinstance(answer, Exception) else answer)
+
+    with app_server.codex_launch_listing_scope():
+        first = app_server.databricks_profile_codex_models("prof")
+        # A worker thread and a nested scope share the launch's answer.
+        again = await asyncio.to_thread(app_server.databricks_profile_codex_models, "prof")
+        with app_server.codex_launch_listing_scope():
+            nested = app_server.databricks_profile_codex_models("prof")
+    assert first == again == nested == expected
+    assert discover.call_count == 1
+
+    # The next launch, and any listing outside a launch, asks the workspace again.
+    with app_server.codex_launch_listing_scope():
+        app_server.databricks_profile_codex_models("prof")
+    app_server.databricks_profile_codex_models("prof")
+    assert discover.call_count == 3
 
 
 @pytest.mark.parametrize(

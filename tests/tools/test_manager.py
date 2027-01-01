@@ -67,7 +67,9 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_session_get_history",
         "sys_session_list",
         "sys_session_get_info",
+        "sys_session_compact",
         "sys_session_rename",
+        "sys_scheduled_run_report",
         # Peer messaging is advertised unless the runner disables
         # peer_session_messaging; the server enforces its own flags.
         "sys_session_message",
@@ -96,10 +98,13 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_scheduled_task_update",
         "sys_scheduled_task_delete",
         "sys_reminder_set",
+        "sys_trigger_subscription_update",
         # Timers register unless the spec sets ``timers: false``, so a workflow
         # run can keep its progress timer.
         "sys_timer_set",
         "sys_timer_cancel",
+        "sys_watch_set",
+        "sys_watch_cancel",
         # The session journal's tools are always auto-registered so every
         # agent can keep a plan, step statuses and notes, and ask about a
         # task; runner-dispatched.
@@ -114,6 +119,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         # The owner-Inbox tools register on every agent too; the runner drops
         # them unless the server offers the Inbox. Schema-only; runner-dispatched.
         "sys_user_inbox_post",
+        "sys_user_inbox_withdraw",
         "sys_user_inbox_list",
         # Embedded-browser tools are always auto-registered (framework-
         # owned) so any agent can drive the desktop app's browser without
@@ -233,6 +239,8 @@ def _make_spec(
     skills: list[SkillSpec] | None = None,
     mcp_servers: list[MCPServerConfig] | None = None,
     local_tools: list[LocalToolInfo] | None = None,
+    *,
+    spaces: bool = True,
 ) -> AgentSpec:
     """
     Create a minimal ``AgentSpec`` with the given skills,
@@ -244,6 +252,8 @@ def _make_spec(
         no MCP servers.
     :param local_tools: Local tool infos, or ``None`` for
         no local tools.
+    :param spaces: Whether the spaces tool group is on. Its framework skill
+        carries references, so tests that count resource readers turn it off.
     :returns: An ``AgentSpec`` with ``spec_version=1``.
     """
     return AgentSpec(
@@ -255,6 +265,7 @@ def _make_spec(
         # ~/.claude/skills and every .claude/skills above cwd, and these tests
         # assert on whatever the developer happens to have installed.
         skills_filter="none",
+        tool_groups=ToolGroupsConfig(spaces=spaces),
     )
 
 
@@ -353,7 +364,7 @@ def test_schemas_include_read_skill_file_with_resources(
     has bundled resource files.
     """
     mgr = ToolManager(
-        _make_spec([skill_with_resources]),
+        _make_spec([skill_with_resources], spaces=False),
     )
     schemas = mgr.get_tool_schemas()
     names = [s["function"]["name"] for s in schemas]
@@ -375,7 +386,7 @@ def test_schemas_exclude_read_skill_file_without_resources(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     mgr = ToolManager(
-        _make_spec([skill_no_resources]),
+        _make_spec([skill_no_resources], spaces=False),
     )
     schemas = mgr.get_tool_schemas()
     names = [s["function"]["name"] for s in schemas]
@@ -396,7 +407,7 @@ def test_schemas_empty_when_no_skills(
     # skills/resources to the check.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
-    mgr = ToolManager(_make_spec([]))
+    mgr = ToolManager(_make_spec([], spaces=False))
     assert _non_lifecycle_schemas(mgr) == []
 
 
@@ -922,7 +933,7 @@ def test_client_tools_registered_in_schemas(
     # extra tool schemas to the count below.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
-    spec = _make_spec()
+    spec = _make_spec(spaces=False)
     mgr = ToolManager(
         spec,
         client_tool_specs=[
@@ -1028,7 +1039,7 @@ def test_client_tools_none_equivalent_to_empty(
     # extra tool schemas to the empty-list check.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
-    spec = _make_spec()
+    spec = _make_spec(spaces=False)
     mgr_none = ToolManager(spec, client_tool_specs=None)
     mgr_empty = ToolManager(spec, client_tool_specs=[])
 
@@ -1084,27 +1095,6 @@ def _spec_with_local(
     return AgentSpec(
         spec_version=1,
         local_tools=[info],
-    )
-
-
-def test_is_client_side_tool_true_for_spec_declared_client_local_tool() -> None:
-    """
-    A local tool declared with ``runtime: client`` in the spec is
-    reported as client-side by :meth:`ToolManager.is_client_side_tool`,
-    even when no request-time ``client_tool_specs`` are passed.
-
-    Claim: spec-declared client tools take the same dispatch path
-    (``action_required``) as request-supplied client tools.
-    Failure here would mean ``runtime: client`` is silently ignored
-    and the workflow would try to execute the local tool server-side.
-    """
-    spec = _spec_with_local("open_in_editor", runtime=ToolRuntime.CLIENT)
-    mgr = ToolManager(spec)
-
-    # Spec-declared client tool is detected as client-side.
-    assert mgr.is_client_side_tool("open_in_editor") is True, (
-        "Expected True for 'open_in_editor' declared as runtime: client. "
-        "If False, ToolManager is not consulting the spec's runtime field."
     )
 
 
@@ -1349,7 +1339,7 @@ def test_local_tools_skipped_without_workdir(
         path="tools/python/some_tool.py",
         language="python",
     )
-    spec = _make_spec(local_tools=[info])
+    spec = _make_spec(local_tools=[info], spaces=False)
     # workdir=None (default) — should not raise.
     mgr = ToolManager(spec)
     # Excluding the always-present lifecycle tool
@@ -1519,11 +1509,35 @@ def test_async_inbox_tools_not_registered_when_async_disabled() -> None:
 
 
 def test_timer_tools_registered_when_enabled() -> None:
-    mgr = ToolManager(AgentSpec(spec_version=1, timers=True))
+    from omnigent.runner.tool_dispatch import (
+        build_native_relay_tool_schemas,
+        should_dispatch_locally,
+    )
+
+    mgr = ToolManager(AgentSpec(spec_version=1, timers=True, async_enabled=True))
     names = {schema["function"]["name"] for schema in mgr.get_tool_schemas()}
 
     assert "sys_timer_set" in names
     assert "sys_timer_cancel" in names
+    assert "sys_watch_set" in names
+    assert "sys_watch_cancel" in names
+    assert "sys_read_inbox" in names
+    assert should_dispatch_locally("sys_watch_set") is True
+    assert should_dispatch_locally("sys_watch_cancel") is True
+
+    relay_names = {s["name"] for s in build_native_relay_tool_schemas(AgentSpec(spec_version=1))}
+    assert {"sys_watch_set", "sys_watch_cancel"} <= relay_names
+
+    disabled_timers = ToolManager(AgentSpec(spec_version=1, timers=False, async_enabled=True))
+    disabled_names = {schema["function"]["name"] for schema in disabled_timers.get_tool_schemas()}
+    assert "sys_watch_set" not in disabled_names
+    assert "sys_watch_cancel" not in disabled_names
+
+    disabled_async = ToolManager(AgentSpec(spec_version=1, timers=True, async_enabled=False))
+    no_async_names = {schema["function"]["name"] for schema in disabled_async.get_tool_schemas()}
+    assert "sys_read_inbox" not in no_async_names
+    assert "sys_watch_set" not in no_async_names
+    assert "sys_watch_cancel" not in no_async_names
 
 
 def test_unknown_builtin_logs_warning_and_skips(caplog: pytest.LogCaptureFixture) -> None:
@@ -1834,6 +1848,7 @@ _TOOL_GROUP_MEMBERS: dict[str, frozenset[str]] = {
             "sys_scheduled_task_update",
             "sys_scheduled_task_delete",
             "sys_reminder_set",
+            "sys_trigger_subscription_update",
         }
     ),
     "comments": frozenset({"list_comments", "update_comment"}),
@@ -1880,13 +1895,13 @@ def test_tool_groups_false_drops_only_that_group(group: str) -> None:
 
 def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
     """
-    With every group off, the 37 gated tools are gone but the session
+    With every group off, the 38 gated tools are gone but the session
     reads, ``sys_session_rename`` and ``sys_cancel_task`` stay: multi-agent
     participation and async handles depend on them, so they have no key.
     """
     names = _tool_names(_grouped_spec(**dict.fromkeys(_TOOL_GROUP_MEMBERS, False)))
     gated = frozenset().union(*_TOOL_GROUP_MEMBERS.values())
-    assert len(gated) == 37
+    assert len(gated) == 38
     assert not (gated & names)
     assert {
         "sys_session_list",

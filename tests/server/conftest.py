@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import sqlite3
 import threading
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
@@ -24,7 +23,6 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
-from omnigent.db.utils import _engine_cache, _engine_lock, get_or_create_engine
 from omnigent.debug_logging import record_to_row
 from omnigent.llms.types import (
     FunctionCallOutput,
@@ -39,7 +37,8 @@ from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.runtime import init as init_runtime
 from omnigent.runtime import pending_elicitations
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server import _elicitation_registry, presence
+from omnigent.server import _elicitation_registry, disconnect_evidence, presence
+from omnigent.server.activity_logging import install_server_activity_observer
 from omnigent.server.app import create_app
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -51,6 +50,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
+from tests._helpers.factory_key import sealed_settings_open_audit  # noqa: F401
 
 # ── Controllable mock LLM ─────────────────────────────
 
@@ -462,6 +462,25 @@ def _reset_elicitation_state() -> Iterator[None]:
     presence.reset_for_tests()
 
 
+@pytest.fixture(autouse=True)
+def _reset_server_activity_observer() -> Iterator[None]:
+    """Remove the server activity observer after every test.
+
+    The observer is process-wide, and ``create_app(activity_observer=...)``
+    installs it, so one a test passed would otherwise see every later test's
+    logs in the same worker.
+    """
+    yield
+    install_server_activity_observer(None)
+
+
+@pytest.fixture(autouse=True)
+def _reset_runner_drop_memory() -> Iterator[None]:
+    """Forget remembered runner drops so one test's drop cannot label another's failure."""
+    yield
+    disconnect_evidence.reset_for_tests()
+
+
 # Originals of the sessions-module globals that many tests monkeypatch.
 # Captured at conftest import (before any test runs), so the guard below
 # can detect a patch that outlived its test. ``_get_runner_client`` /
@@ -514,38 +533,6 @@ def pytest_runtest_teardown(item: pytest.Item) -> None:
         "file patches it, suspect rerun/fixture-teardown plugin breakage "
         "(see the pytest-rerunfailures pin rationale in pyproject.toml)."
     )
-
-
-@pytest.fixture(scope="session")
-def _sqlite_db_template(
-    tmp_path_factory: pytest.TempPathFactory, _worker_db_uri: str
-) -> Path | None:
-    """Migrate once per worker; the root db_uri fixture copies this for each test.
-
-    Override this fixture with None for server tests of cold initialization.
-    External database fixtures retain their existing per-worker lifecycle.
-    """
-    if _worker_db_uri:
-        return None
-
-    directory = tmp_path_factory.mktemp("server-db-template")
-    source = directory / "source.db"
-    template = directory / "empty.db"
-    uri = f"sqlite:///{source}"
-    engine = get_or_create_engine(uri)
-    try:
-        # SQLite backup includes committed WAL contents without copying sidecars.
-        with (
-            contextlib.closing(sqlite3.connect(source)) as src,
-            contextlib.closing(sqlite3.connect(template)) as dst,
-        ):
-            src.backup(dst)
-    finally:
-        with _engine_lock:
-            _engine_cache.pop(uri, None)
-        engine.dispose()
-    template.chmod(0o444)
-    return template
 
 
 @pytest.fixture()

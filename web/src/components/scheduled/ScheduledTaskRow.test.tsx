@@ -5,8 +5,11 @@
 // object — no hook mocking needed. The ⋯ menu is a Radix dropdown; opening it
 // uses pointerDown on the trigger (matching the TasksPage tests).
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
+import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ScheduledTaskRow } from "./ScheduledTaskRow";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -62,7 +65,7 @@ const NOW = new Date("2026-03-10T12:00:00Z");
 function renderRow(
   t: ScheduledTask,
   handlers: Partial<Parameters<typeof ScheduledTaskRow>[0]> = {},
-  { detailPage = false }: { detailPage?: boolean } = {},
+  { detailPage = false, factory = false }: { detailPage?: boolean; factory?: boolean } = {},
 ) {
   const props = {
     task: t,
@@ -74,19 +77,22 @@ function renderRow(
     busy: false,
     ...handlers,
   };
+  const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
   render(
-    <CapabilitiesProvider
-      info={{
-        ...FALLBACK_SERVER_INFO,
-        features: { automations_v2: detailPage },
-      }}
-    >
-      <MemoryRouter>
-        <TooltipProvider>
-          <ScheduledTaskRow {...props} />
-        </TooltipProvider>
-      </MemoryRouter>
-    </CapabilitiesProvider>,
+    <QueryClientProvider client={queryClient}>
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          features: { automations_v2: detailPage, factory },
+        }}
+      >
+        <MemoryRouter>
+          <TooltipProvider>
+            <ScheduledTaskRow {...props} />
+          </TooltipProvider>
+        </MemoryRouter>
+      </CapabilitiesProvider>
+    </QueryClientProvider>,
   );
   return props;
 }
@@ -109,6 +115,19 @@ describe("next-run text (server-sourced, relative delta)", () => {
 
   it("renders NO next-run text when nextRunAt is null (paused / unarmed)", () => {
     renderRow(task({ nextRunAt: null }));
+    expect(screen.queryByTestId("task-next-run")).toBeNull();
+  });
+
+  it("names the events of an event trigger in place of its server-kept schedule", () => {
+    const future = new Date(NOW.getTime() + 60 * 60 * 1000).toISOString();
+    renderRow(
+      task({
+        rrule: "FREQ=WEEKLY",
+        nextRunAt: future,
+        triggerConfig: { provider: "omnigent", events: ["turn.completed"] },
+      }),
+    );
+    expect(screen.getByTestId("task-schedule-line")).toHaveTextContent("Runs on Turn completed");
     expect(screen.queryByTestId("task-next-run")).toBeNull();
   });
 });
@@ -182,6 +201,25 @@ describe("⋯ menu actions", () => {
     open();
     expect(screen.getByTestId("task-edit")).toBeInTheDocument();
     expect(screen.queryByTestId("task-clone")).toBeNull();
+  });
+
+  it.each([
+    ["⋯ menu", () => fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 })],
+    ["right-click menu", () => fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"))],
+  ])("leaves Delete out of the %s when the page passes no onDelete", (_label, open) => {
+    renderRow(task(), { onDelete: undefined });
+    open();
+    expect(screen.getByTestId("task-run-now")).toBeInTheDocument();
+    expect(screen.getByTestId("task-edit")).toBeInTheDocument();
+    expect(screen.getByTestId("task-pause-toggle")).toBeInTheDocument();
+    expect(screen.queryByTestId("task-delete")).toBeNull();
+  });
+
+  it("offers neither menu when the page hides the row's actions", () => {
+    renderRow(task(), { hideActions: true });
+    expect(screen.queryByTestId("task-row-menu")).toBeNull();
+    fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
+    expect(screen.queryByRole("menu")).toBeNull();
   });
 
   it("disables the menu trigger while the row is busy", () => {
@@ -306,6 +344,27 @@ describe("last-run failure warning", () => {
   });
 });
 
+describe("host offline label", () => {
+  it.each(["host_offline", "no_online_host"])(
+    "labels a run skipped with %s, without a failure warning",
+    (lastRunErrorCode) => {
+      renderRow(task({ lastRunStatus: "skipped", lastRunErrorCode }));
+      expect(screen.getByTestId("task-host-offline-label")).toHaveTextContent("Host offline");
+      expect(screen.queryByRole("img", { name: "Last run failed" })).toBeNull();
+    },
+  );
+
+  it.each([
+    ["failed", "host_offline"],
+    ["skipped", "task_paused"],
+    ["skipped", null],
+    ["succeeded", null],
+  ] as const)("is not shown for a %s run with code %s", (lastRunStatus, lastRunErrorCode) => {
+    renderRow(task({ lastRunStatus, lastRunErrorCode }));
+    expect(screen.queryByTestId("task-host-offline-label")).toBeNull();
+  });
+});
+
 it.each(["continue", "new"] as const)(
   "uses trigger controls only for continued templates: %s",
   async (sessionMode) => {
@@ -358,4 +417,93 @@ describe("right-click context menu", () => {
     fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
     expect(screen.queryByTestId("task-run-now")).toBeNull();
   });
+});
+
+// Dismissing an explanation must release the page for the next unrelated action.
+describe("watcher tooltip dismissal", () => {
+  function UnrelatedControl() {
+    const [clicked, setClicked] = useState(false);
+    return (
+      <button type="button" onClick={() => setClicked(true)}>
+        {clicked ? "Unrelated action completed" : "Unrelated action"}
+      </button>
+    );
+  }
+
+  it("keeps a touch long-press in the dropdown from opening the row context menu", async () => {
+    renderRow(task({ viewerRole: "owner", managedBy: { kind: "unverified" } }));
+    fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+    const edit = await screen.findByTestId("task-edit");
+    const dropdown = screen.getByRole("menu");
+    const started = performance.now();
+    fireEvent.pointerDown(edit, { pointerType: "touch", pointerId: 1, button: 0 });
+    // Radix opens the context menu after 700 ms; keep this touch down beyond it.
+    await waitFor(() => expect(performance.now() - started).toBeGreaterThan(850), {
+      timeout: 2000,
+    });
+    expect(screen.getAllByRole("menu")).toHaveLength(1);
+    expect(screen.getByRole("menu")).toBe(dropdown);
+    expect(document.querySelector('[data-slot="context-menu-content"]')).toBeNull();
+    fireEvent.pointerUp(edit, { pointerType: "touch", pointerId: 1, button: 0 });
+  });
+
+  it.each([
+    ...(["dropdown", "context"] as const).flatMap((menu) =>
+      ["outside", "Escape then outside"].map((dismissal) => ({
+        menu,
+        pointerType: "mouse",
+        dismissal,
+      })),
+    ),
+    { menu: "dropdown", pointerType: "keyboard", dismissal: "Escape twice" },
+  ])(
+    "releases $menu input after $pointerType activation and $dismissal",
+    async ({ menu, pointerType, dismissal }) => {
+      const user = userEvent.setup();
+      renderRow(
+        task({
+          viewerRole: "owner",
+          managedBy: {
+            kind: "connection_rule",
+            provider: "jira",
+            project_id: "0123456789abcdef0123456789abcdef",
+            connection_id: "connection",
+            watcher: "current",
+            slack_channel_id: null,
+            run_blocked_reason: "Manage this watcher from Connections.",
+          },
+        }),
+      );
+      render(<UnrelatedControl />);
+      if (menu === "dropdown")
+        fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+      else fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
+      const edit = await screen.findByTestId("task-edit");
+      if (pointerType === "keyboard") {
+        edit.focus();
+        await user.keyboard("{Enter}");
+      } else
+        await user.pointer({
+          target: edit,
+          keys: "[MouseLeft]",
+        });
+      expect(await screen.findByRole("tooltip")).toBeVisible();
+      if (dismissal !== "outside") {
+        await user.keyboard("{Escape}");
+        await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+        expect(screen.getByRole("menu")).toBeVisible();
+      }
+      if (pointerType === "keyboard") await user.keyboard("{Escape}");
+      else
+        await user.pointer({
+          target: document.documentElement,
+          keys: "[MouseLeft]",
+        });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      expect(document.body.style.pointerEvents).toBe("");
+      const unrelated = screen.getByRole("button", { name: "Unrelated action" });
+      await user.click(unrelated);
+      expect(screen.getByRole("button", { name: "Unrelated action completed" })).toBeVisible();
+    },
+  );
 });

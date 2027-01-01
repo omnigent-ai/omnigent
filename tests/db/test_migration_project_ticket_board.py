@@ -1,10 +1,4 @@
-"""The project ticket board tables migration (d708d1f74e10) and the models it must match.
-
-Checks both schema paths (the migration and the ORM metadata) for each table's
-columns, nullability, primary key, indexes and SQLite-family bounds, that there
-are no foreign keys (schema Rule R032) or SQL defaults, the MySQL column types,
-that no existing table changes, and that the downgrade drops the tables.
-"""
+"""Guard board schema parity, value bounds and the historical downgrade contract."""
 
 from __future__ import annotations
 
@@ -17,9 +11,10 @@ import pytest
 import sqlalchemy as sa
 from alembic import command
 from sqlalchemy import orm
-from sqlalchemy.dialects import mysql
+from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.schema import CreateTable
 
 from omnigent.db.db_models import (
     SqlProjectIdentity,
@@ -67,6 +62,11 @@ _COLUMNS: dict[str, list[tuple[str, str, bool]]] = {
         ("next_event_position", "INTEGER", False),
         ("created_at", "BIGINT", False),
         ("updated_at", "BIGINT", False),
+        ("owner_id", "VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin", True),
+        ("assignee_id", "BINARY(16)", True),
+        ("kind", "VARCHAR(64)", True),
+        ("number", "BIGINT", True),
+        ("priority", "SMALLINT", False),
     ],
     "project_ticket_events": [
         ("workspace_id", "BIGINT", False),
@@ -124,6 +124,39 @@ _INDEXES = {
     "project_tickets": {
         "ix_project_tickets_created": ["workspace_id", "project_id", "created_at", "id"],
         "ix_project_tickets_stage": ["workspace_id", "project_id", "stage_id", "created_at", "id"],
+        "ix_project_tickets_stage_priority": [
+            "workspace_id",
+            "project_id",
+            "stage_id",
+            "priority",
+            "created_at",
+            "id",
+        ],
+        "ix_project_tickets_owner": [
+            "workspace_id",
+            "project_id",
+            "owner_id",
+            "stage_id",
+            "created_at",
+            "id",
+        ],
+        "ix_project_tickets_assignee": [
+            "workspace_id",
+            "project_id",
+            "assignee_id",
+            "stage_id",
+            "created_at",
+            "id",
+        ],
+        "ix_project_tickets_kind": [
+            "workspace_id",
+            "project_id",
+            "kind",
+            "stage_id",
+            "created_at",
+            "id",
+        ],
+        "uq_project_tickets_number": ["workspace_id", "project_id", "number"],
     },
     "project_ticket_events": {
         "ix_project_ticket_events_position": [
@@ -191,23 +224,28 @@ def db_engine(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Engine
 @pytest.mark.parametrize("table", list(_COLUMNS))
 @pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
 def test_columns_keys_and_indexes(db_engine: Engine, table: str) -> None:
-    """Columns in order with their nullability and no SQL defaults, the owner-first
+    """Columns in order with their nullability and compatibility defaults, the owner-first
     primary key, exactly the named non-unique indexes, and no foreign keys."""
     inspector = sa.inspect(db_engine)
     columns = inspector.get_columns(table)
     assert [(column["name"], column["nullable"]) for column in columns] == [
         (name, nullable) for name, _, nullable in _COLUMNS[table]
     ]
-    assert all(column["default"] is None for column in columns)
+    for column in columns:
+        if table == "project_tickets" and column["name"] == "priority":
+            assert str(column["default"]).split("::", 1)[0].strip("'()") == "0"
+        else:
+            assert column["default"] is None
     assert inspector.get_pk_constraint(table)["constrained_columns"] == _PRIMARY_KEYS[table]
     indexes = {index["name"]: index for index in inspector.get_indexes(table)}
     assert {name: index["column_names"] for name, index in indexes.items()} == _INDEXES[table]
-    assert not any(index["unique"] for index in indexes.values())
+    expected_unique = {"uq_project_tickets_number"} if table == "project_tickets" else set()
+    assert {name for name, index in indexes.items() if index["unique"]} == expected_unique
     assert inspector.get_foreign_keys(table) == []
 
 
 @pytest.mark.parametrize("model", _MODELS, ids=lambda model: model.__tablename__)
-def test_mysql_column_types(model: Any) -> None:
+def test_model_column_types(model: Any) -> None:
     """On MySQL, IDs are BINARY(16) and envelopes VARBINARY of their cap, never a BLOB."""
     dialect = mysql.dialect()
     table = model.__table__
@@ -215,6 +253,10 @@ def test_mysql_column_types(model: Any) -> None:
         (column.name, column.type.compile(dialect=dialect), column.nullable)
         for column in table.columns
     ] == _COLUMNS[table.name]
+    if model is SqlProjectTicket:
+        for other_dialect in (postgresql.dialect(), sqlite.dialect()):
+            ddl = str(CreateTable(table).compile(dialect=other_dialect))
+            assert "owner_id VARCHAR(256)," in ddl
 
 
 def _check_constraints(engine: Engine) -> dict[str, set[tuple[str, str]]]:
@@ -237,13 +279,16 @@ def test_sqlite_bounds_match_between_migration_and_metadata(tmp_path: Path) -> N
     try:
         migrated_checks = _check_constraints(migrated)
         assert migrated_checks == _check_constraints(created)
-        # Every column of every table carries at least one bound.
+        # Every column has a bound except the ticket number, whose range the allocator enforces.
         for table, columns in _COLUMNS.items():
             bounded = {
                 name.removeprefix(f"ck_{table}_").rsplit("_", 1)[0]
                 for name, _ in migrated_checks[table]
             }
-            assert bounded == {name for name, _, _ in columns}
+            expected = {name for name, _, _ in columns}
+            if table == "project_tickets":
+                expected.remove("number")
+            assert bounded == expected
     finally:
         created.dispose()
         migrated.dispose()
@@ -279,10 +324,17 @@ def test_ticket_rows_are_unique_and_bounded(db_engine: Engine) -> None:
     with db_engine.begin() as conn:
         conn.execute(_ticket(tickets))
         conn.execute(_ticket(tickets, project_id=b"q" * 16))
+        conn.execute(
+            _ticket(
+                tickets, id=b"b" * 16, owner_id="😀" * 256, kind="😀" * 64, assignee_id=b"a" * 16
+            )
+        )
     with pytest.raises(IntegrityError), db_engine.begin() as conn:
         conn.execute(_ticket(tickets))
     oversized_values: list[dict[str, object]] = [
         {"stage_id": "s" * 257},
+        {"owner_id": "😀" * 257},
+        {"kind": "😀" * 65},
         {"comment_count": "not-a-number"},
     ]
     if db_engine.dialect.name not in ("postgresql", "cockroachdb"):
@@ -291,7 +343,10 @@ def test_ticket_rows_are_unique_and_bounded(db_engine: Engine) -> None:
             {"description": b"x" * 16_384},
             {"related_ids": b"x" * 1_025},
             {"id": b"x" * 17},
+            {"assignee_id": b"x" * 17},
         ]
+    if db_engine.dialect.name in {"sqlite", "cloudflare_d1"}:
+        oversized_values.append({"assignee_id": b"x" * 15})
     for oversized in oversized_values:
         with pytest.raises(DBAPIError), db_engine.begin() as conn:
             conn.execute(_ticket(tickets, **{"id": b"u" * 16, **oversized}))
@@ -337,7 +392,7 @@ def test_downgrade_drops_only_the_new_tables_and_upgrade_restores_them(tmp_path:
     """The upgrade adds the five tables and changes no existing table; the downgrade
     removes exactly those five."""
     uri = f"sqlite:///{tmp_path / 'board.db'}"
-    engine = get_or_create_engine(uri)
+    engine = sa.create_engine(uri)
     config = _build_alembic_config(uri)
 
     def migrate(step: Any, target: str) -> None:
@@ -345,7 +400,8 @@ def test_downgrade_drops_only_the_new_tables_and_upgrade_restores_them(tmp_path:
             config.attributes["connection"] = conn
             step(config, target)
 
-    migrate(command.downgrade, _REVISION)
+    migrate(command.upgrade, "8e1a06fad781")
+    migrate(command.upgrade, _REVISION)
     with_tables = _schema(engine)
     # Only this branch steps back: the sibling branch that also starts at _PREVIOUS
     # (scheduled-task notifications) stays applied.

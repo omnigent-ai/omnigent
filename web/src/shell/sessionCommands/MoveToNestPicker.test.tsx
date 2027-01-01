@@ -42,9 +42,9 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => {
 });
 vi.mock("@/hooks/useSidebarData", () => ({
   useOptionalLoadedConversations: () => ({ pages: [{ data: rows.loaded }] }),
+  useSidebarViewerId: () => "viewer",
 }));
 vi.mock("@/hooks/useDebouncedValue", () => ({ useDebouncedValue: <T,>(value: T) => value }));
-vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => "viewer" }));
 
 function session(id: string, title: string, nest?: string): Conversation {
   return {

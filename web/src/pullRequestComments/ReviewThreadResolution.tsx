@@ -1,4 +1,4 @@
-// A review conversation's Resolve or Unresolve, where a thread shows it: the button beside its
+// A review conversation's resolve or unresolve, where a thread shows it: the button beside its
 // reply box, its header's ⋯ menu, and ⌘K for the conversation worked in last. All three run the
 // one command `useReviewThreadResolution` gives.
 
@@ -22,7 +22,7 @@ const NO_COMMANDS: PaletteCommand[] = [];
 const pendingLabel = (command: ThreadResolutionCommand) =>
   command.resolves ? "Resolving…" : "Unresolving…";
 
-/** The button by the reply box: Resolve Conversation, or Unresolve once resolved. */
+/** The button by the reply box: Resolve conversation, or unresolve once resolved. */
 export function ReviewThreadResolveButton({
   command,
   className,

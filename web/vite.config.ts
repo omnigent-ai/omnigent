@@ -1,15 +1,17 @@
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { validateHeaderName, validateHeaderValue } from "node:http";
+import { Agent as HttpAgent, validateHeaderName, validateHeaderValue } from "node:http";
+import { Agent as HttpsAgent } from "node:https";
 import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import type { Plugin, ProxyOptions } from "vite";
+import type { ConfigEnv, Plugin, ProxyOptions, UserConfig } from "vite";
 import { defineConfig } from "vitest/config";
+import { isLocalServerOrigin } from "./src/lib/serverOrigin";
 import { databricksProfileForWorkspace } from "./vite.databricksProfile";
-import { shikiManualChunk } from "./vite.shiki";
-import { streamdownManualChunk } from "./vite.streamdown";
+import { appChunkGroups } from "./vite.chunks";
 import { devServerWorkerExports, workerBuildOptions } from "./vite.workerExports";
+import { withReactOverride } from "./vite.reactOverride";
 
 // Databricks workspace-hosted omnigent is mounted behind the api-proxy at this
 // path; a local / self-hosted server mounts at the root. Mirrors the Python
@@ -62,6 +64,11 @@ let refreshing: Promise<void> | undefined;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 let refreshFailing = false;
 
+// The CLI profile tokens are minted from; undefined means the CLI matches by host.
+function cliProfile(host: string): string | undefined {
+  return DATABRICKS_PROFILE ?? (ORG_ID ? databricksProfileForWorkspace(host, ORG_ID) : undefined);
+}
+
 function reportRefreshFailure(message: string) {
   if (!refreshFailing) console.warn(`[dev-proxy] could not get a Databricks token: ${message}`);
   refreshFailing = true;
@@ -80,8 +87,7 @@ function refreshToken(host: string): Promise<void> {
     return Promise.resolve();
   }
   refreshing ??= new Promise((resolve) => {
-    const profile =
-      DATABRICKS_PROFILE ?? (ORG_ID ? databricksProfileForWorkspace(host, ORG_ID) : undefined);
+    const profile = cliProfile(host);
     const selector = profile ? ["--profile", profile] : ["--host", host];
     const args = ["auth", "token", ...selector, "--output", "json"];
     // The CLI's own timeout allows for a browser login; the dev server shouldn't wait that long.
@@ -168,6 +174,10 @@ function configureProxy(target: string, useAuth: boolean): NonNullable<ProxyOpti
 function createProxyConfig(target: string, useAuth: boolean): Record<string, ProxyOptions> {
   const origin = new URL(target).origin;
   const configure = configureProxy(target, useAuth);
+  // Vite's proxy, given no agent, closes each upstream connection after one request, so every
+  // request to a remote server would pay a new TCP and TLS handshake. Keep them open, as a
+  // browser talking to the server does.
+  const agent = new (origin.startsWith("https:") ? HttpsAgent : HttpAgent)({ keepAlive: true });
   const byOrigin = JSON.parse(process.env.OMNIGENT_PROXY_HEADERS || "{}");
   if (!byOrigin || typeof byOrigin !== "object" || Array.isArray(byOrigin)) {
     throw new Error("OMNIGENT_PROXY_HEADERS must be a JSON object keyed by server origin");
@@ -192,24 +202,28 @@ function createProxyConfig(target: string, useAuth: boolean): Record<string, Pro
       changeOrigin: true,
       ws: true,
       configure,
+      agent,
     },
     "/api": {
       target: origin,
       headers,
       changeOrigin: true,
       configure,
+      agent,
     },
     "/auth": {
       target: origin,
       headers,
       changeOrigin: true,
       configure,
+      agent,
     },
     "/health": {
       target: origin,
       headers,
       changeOrigin: true,
       configure,
+      agent,
     },
     // The server's version manifest (/.well-known/omnigent.json), which the
     // desktop shell reads to learn what it's talking to. Without this the dev
@@ -221,6 +235,7 @@ function createProxyConfig(target: string, useAuth: boolean): Record<string, Pro
       headers,
       changeOrigin: true,
       configure,
+      agent,
     },
   };
 }
@@ -239,6 +254,11 @@ const useAuth =
 // turns it on.
 const isDatabricksWorkspaceEnv = parsed.pathname.replace(/\/$/, "") === WORKSPACE_API_PATH;
 if (isDatabricksWorkspaceEnv) process.env.VITE_DATABRICKS_WORKSPACE = "true";
+// The browser sees only this UI's origin, so say when the proxied server runs on another machine.
+// Builds see it too, for `omnidev ui --prod`; unit tests ignore the developer's OMNIGENT_URL.
+if (!process.env.VITEST && !isLocalServerOrigin(parsed.origin)) {
+  process.env.VITE_OMNIGENT_REMOTE_DEV_PROXY = "true";
+}
 
 // Only serving uses the proxy, so a build never reads credentials or stops for a missing token.
 function devProxyAuth(): Plugin {
@@ -259,9 +279,8 @@ function devProxyAuth(): Plugin {
         );
         return;
       }
-      const login = DATABRICKS_PROFILE
-        ? `--profile ${DATABRICKS_PROFILE}`
-        : `--host ${parsed.origin}`;
+      const profile = cliProfile(parsed.origin);
+      const login = profile ? `--profile ${profile}` : `--host ${parsed.origin}`;
       console.error(
         `\n[dev-proxy] ERROR: No auth token for ${parsed.origin}.\n` +
           `  Set OMNIGENT_AUTH_TOKEN or OMNIGENT_DATABRICKS_PROFILE, or run:  databricks auth login ${login}\n`,
@@ -320,7 +339,7 @@ function safariLookbehindWorkarounds(): Plugin {
   };
 }
 
-export default defineConfig(({ command, mode }) => ({
+const appConfig = ({ command, mode }: ConfigEnv): UserConfig => ({
   // Relative asset base for production builds so the SPA can be served under
   // any path prefix (e.g. code-server's `/proxy/6767/`), decided purely at
   // server runtime via OMNIGENT_WEB_BASE_PATH — no separate build needed per
@@ -348,7 +367,10 @@ export default defineConfig(({ command, mode }) => ({
   test: {
     globals: true,
     environment: "jsdom",
-    setupFiles: ["./src/test-setup.ts"],
+    // Unit tests run on React 19 through the react-19 / react-dom-19 aliases; the app keeps 18.
+    execArgv: ["--import", path.resolve(__dirname, "./test/react19-hooks.mjs")],
+    alias: [{ find: /^react(-dom)?(?=\/|$)/, replacement: "react$1-19" }],
+    setupFiles: ["./src/test/react19Setup.ts", "./src/test-setup.ts"],
     // Scope discovery to src/ — the web suite lives there. Without this,
     // vitest's default glob descends into the nested electron package and
     // tries to run its node:test files (which aren't vitest suites).
@@ -363,6 +385,7 @@ export default defineConfig(({ command, mode }) => ({
         "src/**/*.test.{ts,tsx}",
         "src/**/*.d.ts",
         "src/test-setup.ts",
+        "src/test/react19Setup.ts",
         // Storybook-only modules are covered by the pinned visual snapshot suite.
         "src/**/*.stories.{ts,tsx}",
         "src/storybook/**",
@@ -385,6 +408,12 @@ export default defineConfig(({ command, mode }) => ({
     },
   },
   server: {
+    // Tailwind watches test sources for class names and requests a page reload when they change.
+    // Keep those edits in Vitest's watcher so saving a test preserves the open preview.
+    watch:
+      command === "serve" && mode !== "test" && !process.env.VITEST
+        ? { ignored: /\.(?:test|spec)\.[cm]?[jt]sx?$/ }
+        : undefined,
     // Set by `omnidev ui --https`. Vite 8 serves HTTP/2 whenever https is set, proxy included
     // (resolveHttpServer ignores the proxy; the "downgrades to TLS" note in its d.ts is stale).
     https:
@@ -400,8 +429,10 @@ export default defineConfig(({ command, mode }) => ({
     emptyOutDir: true,
     rollupOptions: {
       output: {
-        manualChunks: (id: string) => streamdownManualChunk(id) ?? shikiManualChunk(id),
+        codeSplitting: { groups: appChunkGroups },
       },
     },
   },
-}));
+});
+
+export default defineConfig((env) => withReactOverride(appConfig(env), env, __dirname));

@@ -333,3 +333,33 @@ async def test_runner_router_existing_conversation_returns_none_when_unpinned() 
         assert router.client_for_existing_conversation("conv_test") is None
     finally:
         await router.aclose()
+
+
+@pytest.mark.asyncio
+async def test_existing_conversation_routing_reuses_preloaded_row() -> None:
+    registry = TunnelRegistry()
+    registry.register("runner_one", _FakeWebSocket(), _hello(harnesses=["codex"]))
+    router = RunnerRouter(
+        registry=registry,
+        conversation_store=_FailOnReadConversationStore(),  # type: ignore[arg-type]
+    )
+    try:
+        assert (
+            router.client_for_existing_conversation("conv_test", conversation=_conversation())
+            is None
+        )
+        routed = router.client_for_existing_conversation(
+            "conv_test", conversation=_conversation(runner_id="runner_one")
+        )
+        assert routed is not None and routed.runner_id == "runner_one"
+        with pytest.raises(OmnigentError) as offline:
+            router.client_for_existing_conversation(
+                "conv_test", conversation=_conversation(runner_id="runner_missing")
+            )
+        assert offline.value.code == ErrorCode.RUNNER_UNAVAILABLE
+        with pytest.raises(ValueError, match="conversation id mismatch"):
+            router.client_for_existing_conversation(
+                "conv_test", conversation=_conversation("conv_other")
+            )
+    finally:
+        await router.aclose()

@@ -67,7 +67,7 @@ export function isShareableWorkspacePath(relativePath: string | null): relativeP
 
 /** Share file never turns on workspace file sharing itself, so it waits for the owner to. */
 export const WORKSPACE_FILES_NOT_SHARED_REASON =
-  "Workspace files aren't shared. Turn on Workspace files in this session's Share dialog first.";
+  "Viewers can't see this session's files. Turn on Viewers can see files in this session's Share dialog first.";
 
 /** A read-only server keeps a home-folder workspace's files private. */
 export const WORKSPACE_SHARING_BLOCKED_REASON =
@@ -96,8 +96,8 @@ export function fileShareAvailability(facts: FileShareFacts): CommandAvailabilit
 
 /** ⌘K's names for the viewed file's actions, matching VS Code's commands. */
 export const ACTIVE_FILE_PALETTE_LABELS: Partial<Record<FileCommandId, string>> = {
-  "copy-path": "Copy Path of Active File",
-  "copy-relative-path": "Copy Relative Path of Active File",
+  "copy-path": "Copy path of active file",
+  "copy-relative-path": "Copy relative path of active file",
 };
 
 /** The "Open in" action for each code editor. */

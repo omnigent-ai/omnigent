@@ -44,6 +44,12 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     description: "Show session cost and token usage in a sidebar beside chat.",
   },
   {
+    feature: "side_chat_anchors",
+    label: "Side chats from a response",
+    description:
+      "Start a side chat from a response, and link each response to the side chats forked from it. An older server may not support it.",
+  },
+  {
     feature: "project_kanban",
     label: "Project home",
     description:
@@ -65,7 +71,43 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     label: "Import review",
     description: "Open the import review automatically when a new host connects.",
   },
+  {
+    feature: "workspace_sidebar_v2",
+    label: "Workspace sidebar v2",
+    description: "Show the workspace sidebar as tabs.",
+  },
+  {
+    feature: "pull_requests_v2",
+    label: "Pull Requests v2",
+    description: "Open pull requests on the new page and list, in the workspace sidebar's tabs.",
+  },
+  {
+    feature: "pull_request_metadata_sdk",
+    label: "Pull request metadata catalog",
+    description:
+      "Keep pull request list fields in one catalog in this browser. Off deletes the catalog. Nothing reads it yet.",
+  },
+  {
+    feature: "comparison_patch_diffs",
+    label: "Changes diffs from the host's patch",
+    description:
+      "Diff the Changes review's files from one patch the host writes. Off reads each file's two texts whole, as before.",
+  },
+  {
+    feature: "terminal_theme_colors",
+    label: "Terminal theme colors",
+    description: "Color terminal panes from the active theme, including custom themes.",
+  },
 ];
+
+/**
+ * Features that take another's override, as they follow it on the server:
+ * `pull_request_open_in_omnigent` comes with Pull Requests v2. Each mirrors a server `follows`;
+ * a server test checks.
+ */
+export const UI_FEATURE_FOLLOWS: Readonly<Partial<Record<FeatureKey, FeatureKey>>> = {
+  pull_request_open_in_omnigent: "pull_requests_v2",
+};
 
 export type UiFeatureOverrides = Readonly<Partial<Record<FeatureKey, boolean>>>;
 const OVERRIDABLE = new Set<string>(OVERRIDABLE_UI_FEATURES.map(({ feature }) => feature));
@@ -173,6 +215,25 @@ export function activeUiFeatureOverrides(info: ServerInfo | "loading") {
       ? [{ ...entry, value }]
       : [];
   });
+}
+
+/**
+ * The override `feature` takes from the one it follows, if any. The server's resolved values
+ * differing shows it set `feature` explicitly, so the server's value stands then. An explicit
+ * value equal to the leader's looks the same as following it, so the override drives it too.
+ */
+export function followedUiFeatureOverride(
+  info: ServerInfo,
+  feature: FeatureKey,
+  overrides: UiFeatureOverrides,
+): boolean | undefined {
+  const leader = UI_FEATURE_FOLLOWS[feature];
+  if (leader === undefined || !info.features) return undefined;
+  if (!Object.hasOwn(info.features, feature) || !Object.hasOwn(info.features, leader)) {
+    return undefined;
+  }
+  if (info.features[feature] !== info.features[leader]) return undefined;
+  return overrides[leader];
 }
 
 export function resetUiFeatureOverridesForTests(): void {

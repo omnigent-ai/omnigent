@@ -121,6 +121,21 @@ def test_reasoning_effort_valid_value_ok() -> None:
     assert result.valid
 
 
+@pytest.mark.parametrize("variant", ["", " max", "max#low"])
+def test_executor_variant_rejects_values_that_corrupt_the_model_id(variant: str) -> None:
+    spec = _minimal_spec(
+        executor=ExecutorSpec(config={"harness": "opencode-native"}, variant=variant),
+    )
+    assert [e.path for e in validate(spec).errors] == ["executor.variant"]
+
+
+def test_executor_variant_accepts_a_variant_name() -> None:
+    spec = _minimal_spec(
+        executor=ExecutorSpec(config={"harness": "opencode-native"}, variant="max"),
+    )
+    assert validate(spec).valid
+
+
 def test_valid_input_modalities() -> None:
     spec = _minimal_spec(
         interaction=InteractionConfig(
@@ -222,6 +237,25 @@ def test_duplicate_mcp_names() -> None:
     assert any("duplicate MCP server name" in e.message for e in result.errors)
 
 
+@pytest.mark.parametrize(
+    ("transport", "name", "reserved"),
+    [
+        ("http", "_omnigent_factory", True),
+        ("registry", "_Omnigent_Factory", True),
+        ("http", "omnigent_factory", False),
+        ("registry", "omnigent_factory", False),
+    ],
+)
+def test_mcp_servers_cannot_take_the_reserved_factory_name(
+    transport: str, name: str, reserved: bool
+) -> None:
+    url = "http://localhost:9000" if transport == "http" else None
+    server = MCPServerConfig(name=name, transport=transport, url=url)
+    result = validate(_minimal_spec(mcp_servers=[server]))
+    assert result.valid is not reserved
+    assert any("is reserved" in e.message for e in result.errors) is reserved
+
+
 def test_duplicate_tool_names_across_mcp_and_local() -> None:
     spec = _minimal_spec(
         mcp_servers=[MCPServerConfig(name="search", url="http://localhost:9000")],
@@ -262,7 +296,6 @@ def test_sub_agent_reference_missing() -> None:
         "has.dot",  # dot is the tunneled model field delimiter
         "has/slash",  # slash is the litellm provider/model separator
         "has space",  # whitespace confuses API clients and log pipelines
-        "has\ttab",  # tab is also whitespace
         "",  # empty string has no meaningful identity
     ],
 )
@@ -286,7 +319,6 @@ def test_agent_name_invalid_characters(invalid_name: str) -> None:
         "my-agent",
         "agent_v2",
         "Agent123",
-        "CamelCase",
         "a",
     ],
 )

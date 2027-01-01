@@ -47,6 +47,8 @@ variables:
         value_from: postgres
       - name: AP_ARTIFACT_VOLUME_PATH
         value_from: artifact_volume
+      - name: OTEL_PYTHON_LOG_AUTO_INSTRUMENTATION
+        value: 'false'
       - name: OTEL_TRACES_SAMPLER
         value: 'always_on'
       - name: OMNIGENT_FEATURES

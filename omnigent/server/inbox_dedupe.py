@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from omnigent.entities import InboxItem
-from omnigent.stores.inbox_item_store import InboxItemStore
+from omnigent.stores.inbox_item_store import SERVER_CARD_KEY_PREFIX, InboxItemStore
 
 _logger = logging.getLogger(__name__)
 
@@ -60,7 +60,7 @@ class DuplicateMatch:
     """Result of :func:`find_duplicate`.
 
     :param existing: The item the post repeats, or ``None`` if it is new.
-    :param expired: An expired item holding the post's key, which the new
+    :param expired: An expired or withdrawn item holding the post's key, which the new
         item replaces; ``None`` if there is none.
     """
 
@@ -147,6 +147,11 @@ def dedupe_key(inputs: DedupeInputs, version: str = CURRENT_KEY_VERSION) -> str:
     return f"{version}:{_KEY_FORMULAS[version](inputs)}"
 
 
+def server_card_key(inputs: DedupeInputs) -> str:
+    """The key for a card the server posts itself, which its session's cap never refuses."""
+    return f"{SERVER_CARD_KEY_PREFIX}{dedupe_key(inputs)}"
+
+
 def find_duplicate(
     store: InboxItemStore,
     user_id: str,
@@ -156,9 +161,8 @@ def find_duplicate(
 ) -> DuplicateMatch:
     """Decide whether a post repeats one of the owner's items.
 
-    A match suppresses the post permanently, including after the user
-    dismissed or rated the item, unless the item's ``expires_at`` has passed;
-    then the post creates a fresh item that replaces the expired one.
+    A withdrawn or expired item may be replaced. Otherwise it remains a
+    duplicate, even after the user dismisses it or takes an action.
 
     :param store: The owner's Inbox item store.
     :param user_id: The owner.
@@ -169,7 +173,9 @@ def find_duplicate(
         existing = store.get_by_dedupe_key(user_id, dedupe_key(inputs, version))
         if existing is None:
             continue
-        if existing.expires_at is not None and existing.expires_at <= now:
+        if existing.resolution == "withdrawn" or (
+            existing.expires_at is not None and existing.expires_at <= now
+        ):
             return DuplicateMatch(existing=None, expired=existing)
         return DuplicateMatch(existing=existing)
     return DuplicateMatch(existing=None)

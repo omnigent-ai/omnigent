@@ -3,6 +3,10 @@ import { expect } from "vitest";
 import { type PaletteCommand, usePaletteCommandsStore } from "@/store/paletteCommands";
 import { currentChoiceLabel, type PaletteSetting } from "@/store/paletteSettings";
 
+/** Markup without React's generated ids, which count every `useId` call in the tree. */
+export const markupWithoutReactIds = (element: HTMLElement) =>
+  element.innerHTML.replace(/:r[0-9a-z]+:|_r_[0-9a-z]+_/g, ":id:");
+
 /** The palette's dialog while it's open; once closed it may still be mounted, animating out. */
 export function openPaletteDialog(): Element | null {
   return document.querySelector('[role="dialog"][data-state="open"]');

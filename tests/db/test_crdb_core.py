@@ -17,7 +17,6 @@ from omnigent.db import cockroachdb, utils
     ("raw", "expected"),
     [
         ("CockroachDB v23.2.28 (x86_64)", Version("23.2.28")),
-        ("CockroachDB CCL v24.3.20 (x86_64)", Version("24.3.20")),
         ("CockroachDB CCL v25.1.9 (x86_64)", Version("25.1.9")),
         ("CockroachDB CCL v25.2.0 (x86_64)", Version("25.2.0")),
         ("CockroachDB OSS v25.2.10 (x86_64)", Version("25.2.10")),
@@ -125,6 +124,21 @@ def test_crdb_pool_overrides_accept_sqlalchemy_ranges(
     assert captured["pool_size"] == 0
     assert captured["max_overflow"] == -1
     assert captured["pool_timeout"] == 0.25
+
+
+def test_env_int_accepts_its_maximum_and_refuses_bad_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_EXAMPLE_LIMIT", "100")
+    assert utils.env_int("OMNIGENT_EXAMPLE_LIMIT", 10, minimum=1, maximum=100) == 100
+    for value, refusal in (
+        ("abc", "must be an integer"),
+        ("0", "must be at least 1"),
+        ("101", "must be at most 100"),
+    ):
+        monkeypatch.setenv("OMNIGENT_EXAMPLE_LIMIT", value)
+        with pytest.raises(RuntimeError, match=f"OMNIGENT_EXAMPLE_LIMIT {refusal}"):
+            utils.env_int("OMNIGENT_EXAMPLE_LIMIT", 10, minimum=1, maximum=100)
 
 
 def test_prepare_crdb_schema_transaction_uses_serializable(

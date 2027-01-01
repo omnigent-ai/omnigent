@@ -37,7 +37,7 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeGuard
 
 from starlette.requests import HTTPConnection
 
@@ -155,18 +155,53 @@ LEVEL_READ = 1
 LEVEL_EDIT = 2
 LEVEL_MANAGE = 3
 LEVEL_OWNER = 4
+# Ranks between READ and EDIT, but takes the next free value so stored 1-4
+# grants and existing clients keep their meaning. Never compare level ints
+# directly; order them through :func:`level_rank` / :func:`level_satisfies`.
+LEVEL_COMMENT = 5
+
+LEVEL_RANKS: dict[int, int] = {
+    LEVEL_READ: 1,
+    LEVEL_COMMENT: 2,
+    LEVEL_EDIT: 3,
+    LEVEL_MANAGE: 4,
+    LEVEL_OWNER: 5,
+}
+
+
+def level_rank(level: int | None) -> int:
+    """Order permission levels by privilege; ``None`` or unknown ranks lowest.
+
+    :param level: Stored numeric level, e.g. ``LEVEL_COMMENT``.
+    :returns: Privilege rank, ``0`` for no access or an unrecognized level.
+    """
+    return LEVEL_RANKS.get(level, 0) if level is not None else 0
+
+
+def level_satisfies(granted: int | None, required: int) -> bool:
+    """Whether a *granted* level meets a *required* level.
+
+    :param granted: The caller's grant level, or ``None`` for no grant.
+    :param required: Minimum level the action needs, e.g. ``LEVEL_EDIT``.
+    :returns: ``True`` if *granted* ranks at or above *required*; ``False`` for
+        an unknown *required* level, so a typo can never open access.
+    """
+    required_rank = level_rank(required)
+    return required_rank > 0 and level_rank(granted) >= required_rank
 
 
 class SharingMode(str, Enum):
     """Server policy for creating new session permission grants.
 
-    - ``ON``: grants at any level (read/edit/manage) plus workspace/public read.
-    - ``READ_ONLY``: grants are capped at read (view) — edit/manage grants are
-      rejected; workspace/public read still allowed.
-    - ``RESTRICTED_READ_ONLY``: like ``READ_ONLY`` (grants capped at read), but
-      sessions whose working directory is a user home directory or the
-      filesystem root (see :func:`workspace_sharing_blocked`) cannot be shared
-      at all — not even read — because that cwd exposes an entire home/filesystem.
+    - ``ON``: grants at any level (read/comment/edit/manage) plus
+      workspace/public read. Comment grants also need comment sharing enabled.
+    - ``READ_ONLY``: grants are capped at read or comment — edit/manage grants
+      are rejected; workspace/public read still allowed.
+    - ``RESTRICTED_READ_ONLY``: like ``READ_ONLY`` (grants capped at read or
+      comment), but sessions whose working directory is a user home directory
+      or the filesystem root (see :func:`workspace_sharing_blocked`) cannot be
+      shared at all — not even read — because that cwd exposes an entire
+      home/filesystem.
     - ``OFF``: no new grants at all.
 
     Value is the lowercase name so ``GET /v1/info`` and the
@@ -260,6 +295,22 @@ def local_single_user_enabled() -> bool:
     :returns: ``True`` when the single-user marker is set and truthy.
     """
     return env_var_is_truthy(_LOCAL_SINGLE_USER_ENV)
+
+
+def canonical_owner(user_id: str | None) -> str | None:
+    """The owner a project's rows are kept under: its owner, or the local
+    user on a single-user server.
+
+    Creation and deletion both need the same person, and an owner-less
+    (local-server) project keeps its rows under the reserved local user,
+    never under nobody.
+
+    :param user_id: The project's owner, or ``None`` when it has none.
+    :returns: The owner to write and to look up rows by.
+    """
+    if user_id is None and local_single_user_enabled():
+        return RESERVED_USER_LOCAL
+    return user_id
 
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -446,15 +497,31 @@ class AuthProvider(ABC):
         return None
 
 
-_CONNECTION_IDENTITY_KEY = "omnigent.account_identity"
+CONNECTION_IDENTITY_KEY = "omnigent.account_identity"
+"""ASGI scope key for the connection's validated identity."""
 
 
 @dataclass(frozen=True)
-class _ConnectionIdentity:
+class ConnectionIdentity:
+    """Validated identity and account authority for one connection scope."""
+
     provider: AuthProvider
     workspace_id: int
     user_id: str | None
     generation: str | None
+
+
+def connection_identity_matches(
+    identity: object, provider: AuthProvider
+) -> TypeGuard[ConnectionIdentity]:
+    """Check that a connection identity belongs to this provider and workspace."""
+    from omnigent.db.db_models import current_workspace_id
+
+    return (
+        isinstance(identity, ConnectionIdentity)
+        and identity.provider is provider
+        and identity.workspace_id == current_workspace_id()
+    )
 
 
 class UnifiedAuthProvider(AuthProvider):
@@ -607,15 +674,10 @@ class UnifiedAuthProvider(AuthProvider):
         :returns: Authenticated user ID, or ``None`` (→ 401).
         """
         from omnigent.db.account_authority import bind_account_authority, clear_account_authority
-        from omnigent.db.db_models import current_workspace_id
 
         clear_account_authority()
-        identity = request.scope.get(_CONNECTION_IDENTITY_KEY)
-        if (
-            isinstance(identity, _ConnectionIdentity)
-            and identity.provider is self
-            and identity.workspace_id == current_workspace_id()
-        ):
+        identity = request.scope.get(CONNECTION_IDENTITY_KEY)
+        if connection_identity_matches(identity, self):
             if identity.user_id is not None and identity.generation is not None:
                 bind_account_authority(identity.user_id, identity.generation)
             return identity.user_id
@@ -874,6 +936,22 @@ class AccountAuthorityMiddleware:
             await self._app(scope, receive, send)
 
 
+def authenticate_connection(
+    auth_provider: UnifiedAuthProvider, connection: HTTPConnection
+) -> ConnectionIdentity:
+    """Capture a validated identity and its account generation in the current context."""
+    from omnigent.db.account_authority import account_generation
+    from omnigent.db.db_models import current_workspace_id
+
+    user_id = auth_provider.get_user_id(connection)
+    return ConnectionIdentity(
+        auth_provider,
+        current_workspace_id(),
+        user_id,
+        account_generation(user_id) if user_id is not None else None,
+    )
+
+
 class AccountAuthenticationMiddleware:
     """Validate each accounts HTTP request or WebSocket handshake in a worker.
 
@@ -885,18 +963,6 @@ class AccountAuthenticationMiddleware:
         self._app = app
         self._auth_provider = auth_provider
 
-    def _authenticate(self, connection: HTTPConnection) -> _ConnectionIdentity:
-        from omnigent.db.account_authority import account_generation
-        from omnigent.db.db_models import current_workspace_id
-
-        user_id = self._auth_provider.get_user_id(connection)
-        return _ConnectionIdentity(
-            self._auth_provider,
-            current_workspace_id(),
-            user_id,
-            account_generation(user_id) if user_id is not None else None,
-        )
-
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] not in ("http", "websocket"):
             await self._app(scope, receive, send)
@@ -905,13 +971,15 @@ class AccountAuthenticationMiddleware:
 
         with account_authority_scope(None, None):
             connection = HTTPConnection(scope)
-            identity = await asyncio.to_thread(self._authenticate, connection)
-            scope[_CONNECTION_IDENTITY_KEY] = identity
+            identity = await asyncio.to_thread(
+                authenticate_connection, self._auth_provider, connection
+            )
+            scope[CONNECTION_IDENTITY_KEY] = identity
             try:
                 self._auth_provider.get_user_id(connection)
                 await self._app(scope, receive, send)
             finally:
-                scope.pop(_CONNECTION_IDENTITY_KEY, None)
+                scope.pop(CONNECTION_IDENTITY_KEY, None)
 
 
 def create_auth_provider() -> AuthProvider:

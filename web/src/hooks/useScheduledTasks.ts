@@ -68,11 +68,15 @@ export function scheduledTaskRunsKey(id: string): readonly unknown[] {
  * a 30 s stale window keeps quick remounts cheap and a 60 s background poll
  * catches out-of-band changes (a task created from the agent tool, or a run
  * that just fired) without hammering the server.
+ *
+ * Inactive views can set `loadIfMissing` for the guide, which waits for the
+ * first successful read but doesn't need subsequent refreshes.
  */
-export function useScheduledTasks() {
+export function useScheduledTasks({ active = true, loadIfMissing = false } = {}) {
   return useQuery<ScheduledTask[]>({
     queryKey: SCHEDULED_TASKS_KEY,
     queryFn: listScheduledTasks,
+    enabled: (query) => active || (loadIfMissing && query.state.data === undefined),
     staleTime: 30_000,
     // POLLING CONTRACT — read before reusing this hook.
     // The 60s interval only runs while a component that mounts this hook is
@@ -89,16 +93,20 @@ export function useScheduledTasks() {
 
 /**
  * The automations shared with the caller, a page at a time. Polls like
- * {@link useScheduledTasks}, under the same page-scoped contract: mount it only
- * on the Automations page. `enabled` is false where the server can't share them.
+ * {@link useScheduledTasks} while the Shared tab or a project's Automations panel is open.
  */
-export function useSharedScheduledTasks(enabled: boolean) {
+export function useSharedScheduledTasks(enabled: boolean, projectId?: string) {
   return useInfiniteQuery({
-    queryKey: SHARED_SCHEDULED_TASKS_KEY,
-    queryFn: ({ pageParam }) => listSharedScheduledTasks(pageParam),
+    queryKey: projectId ? [...SHARED_SCHEDULED_TASKS_KEY, projectId] : SHARED_SCHEDULED_TASKS_KEY,
+    queryFn: ({ pageParam, signal }) =>
+      projectId
+        ? listSharedScheduledTasks(pageParam, signal, projectId)
+        : listSharedScheduledTasks(pageParam, signal),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.nextCursor,
     enabled,
+    // A disabled observer would keep a refresh paging after the last reader leaves.
+    subscribed: enabled,
     staleTime: 30_000,
     refetchInterval: 60_000,
   });
@@ -319,7 +327,10 @@ export function useScheduledTaskRunSteps(
     pages.push((runs ?? []).slice(start, start + RUN_STEPS_PAGE));
   }
   const newestUnsettled = hasUnsettledRun(pages[0]);
-  return useQueries({
+  const previous = useRef<{ id: string; plans: ReadonlyMap<string, ScheduledTaskRunSteps> } | null>(
+    null,
+  );
+  const visiblePlans = useQueries({
     queries: pages.map((page, index) => {
       // Each page starts after the previous page's last run, as the run list pages.
       const after = index === 0 ? undefined : pages[index - 1]!.at(-1)!.id;
@@ -341,9 +352,27 @@ export function useScheduledTaskRunSteps(
         refetchInterval: index === 0 && newestUnsettled ? RUNS_REFETCH_INTERVAL_MS : false,
       };
     }),
-    combine: (results) =>
-      new Map(results.flatMap((result) => result.data ?? []).map((steps) => [steps.runId, steps])),
+    combine: (results) => {
+      const plans = new Map<string, ScheduledTaskRunSteps>();
+      if (!enabled) return plans;
+      for (const [index, result] of results.entries()) {
+        if (result.isPending && previous.current?.id === id) {
+          // A new activity key is loading. Keep only plans for runs still on this page.
+          for (const run of pages[index]!) {
+            const plan = previous.current.plans.get(run.id);
+            if (plan) plans.set(run.id, plan);
+          }
+        } else {
+          for (const plan of result.data ?? []) plans.set(plan.runId, plan);
+        }
+      }
+      return plans;
+    },
   });
+  useEffect(() => {
+    previous.current = { id, plans: visiblePlans };
+  }, [id, visiblePlans]);
+  return visiblePlans;
 }
 
 /** How often a page whose PRs may still change, or whose last request failed, asks again. */

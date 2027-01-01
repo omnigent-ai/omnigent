@@ -7,6 +7,7 @@ import pytest
 from omnigent.harness_aliases import (
     canonicalize_harness,
     harness_account_key,
+    hosts_repl_terminal,
     is_native_harness,
     native_terminal_name,
 )
@@ -110,6 +111,23 @@ def test_is_native_harness(harness: str | None, expected: bool) -> None:
     in-process SDK turns, or vice versa.
     """
     assert is_native_harness(harness) is expected
+
+
+@pytest.mark.parametrize(
+    "harness,expected",
+    [
+        ("claude-sdk", True),
+        ("codex", True),
+        (None, True),
+        # Native harnesses run their own CLI in the terminal.
+        ("claude-native", False),
+        ("native-pi", False),
+        # Genie has no TUI yet, so it gets no Omnigent REPL in its place.
+        ("genie", False),
+    ],
+)
+def test_hosts_repl_terminal(harness: str | None, expected: bool) -> None:
+    assert hosts_repl_terminal(harness) is expected
 
 
 def test_kiro_native_is_valid_omnigent_harness_but_plain_kiro_is_not() -> None:
