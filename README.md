@@ -50,7 +50,8 @@ Omnigent lets you:
   [CoreWeave](https://docs.coreweave.com/products/sandboxes),
   [Kubernetes](https://kubernetes.io), [OpenShell](https://github.com/NVIDIA/OpenShell),
   [Boxlite](https://github.com/boxlite-ai/boxlite),
-  [microsandbox](https://github.com/superradcompany/microsandbox), or
+  [microsandbox](https://github.com/superradcompany/microsandbox),
+  [Azure Container Apps](https://learn.microsoft.com/azure/container-apps/sandboxes-overview), or
   [Databricks](https://www.databricks.com) sandboxes, launched from the
   CLI or provisioned by the server per session (*managed hosts*).
 
