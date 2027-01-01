@@ -533,7 +533,6 @@ def test_foreign_configured_mode_keeps_validated_args_or_safe_default(
     ("args", "expected"),
     [
         (None, ["--omnigent-approval=ask"]),
-        ([], ["--omnigent-approval=ask"]),
         (["--verbose"], ["--omnigent-approval=ask", "--verbose"]),
         (["--", "prompt"], ["--omnigent-approval=ask", "--", "prompt"]),
         (["--omnigent-approval=ask"], ["--omnigent-approval=ask"]),

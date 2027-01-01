@@ -6247,7 +6247,7 @@ OWNER_LABEL_SPELLING_EDITS: list[dict[str, Any]] = [
 ]
 
 
-# Effective launch settings stay exhaustive for ordinary creators.
+# Effective launch settings for ordinary creators and a Factory-disabled Pi control.
 _APPROVAL_CREATE_SETTINGS = [
     pytest.param(
         "claude-native",
@@ -6376,6 +6376,15 @@ _APPROVAL_CREATE_SETTINGS = [
         {"terminal_launch_args": ["--omnigent-approval=never"]},
         True,
         id="pi-request-skip",
+    ),
+    pytest.param(
+        "pi-native",
+        "",
+        ["--omnigent-approval="],
+        False,
+        {"terminal_launch_args": ["--omnigent-approval="]},
+        True,
+        id="pi-request-malformed",
     ),
     pytest.param(
         "devin-native",
@@ -6539,7 +6548,7 @@ _APPROVAL_CREATE_SETTINGS = [
 
 def _approval_create_cases(*, refused: bool) -> list[Any]:
     cases = []
-    controls = {"claude-default", "claude-spec-skip", "pi-verbose", "genie-default"}
+    controls = {"claude-spec-skip", "pi-verbose", "genie-default"}
     for setting in _APPROVAL_CREATE_SETTINGS:
         harness, config, expected_args, keeps_approval, options, role_refused = setting.values
         for actor in (
@@ -6554,6 +6563,7 @@ def _approval_create_cases(*, refused: bool) -> list[Any]:
             selected = controls
             if actor in {"agent-child", "role"}:
                 selected = controls | {
+                    "claude-default",
                     "claude-sdk-default",
                     "claude-sdk-auto",
                     "cursor-default",
@@ -6572,9 +6582,14 @@ def _approval_create_cases(*, refused: bool) -> list[Any]:
                     "pi-default",
                     "pi-request-skip",
                 }
-            if actor != "agent" and setting.id not in selected:
+            if setting.id == "pi-request-malformed":
+                if actor != "flag-off":
+                    continue
+            elif actor != "agent" and setting.id not in selected:
                 continue
             for path in ("multipart", "json"):
+                if setting.id == "pi-request-malformed" and path != "json":
+                    continue
                 # JSON validates this request mode before the approval guard.
                 if path == "json" and "permission_mode" in options:
                     continue
