@@ -4872,6 +4872,46 @@ def test_withheld_pins_never_use_up_the_viewers_limit(spaces: Fixture) -> None:
         pin("Still too many")
 
 
+def test_withheld_pins_never_push_visible_ones_off_the_first_page(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner, viewer = spaces.service(), spaces.service(2)
+    withheld = []
+    for index in range(service_module.MAX_PINNED_SPACES):
+        app = owner.create(f"Withheld {index}")
+        spaces.access.share(app, 2, READ)
+        viewer.pin(app["id"], {"pinned": True})
+        withheld.append(app)
+    for app in withheld:
+        spaces.access.share(app, 2, WITHHELD)
+    mine = viewer.create("Mine")
+
+    # The pin just made is on the page the pin answers with, past the withheld ones.
+    assert viewer.pin(mine["id"], {"pinned": True})["pinned"] == [
+        {"id": mine["id"], "name": "Mine"}
+    ]
+    lookups: list[int] = []
+    lookup = spaces.access.permissions_many
+
+    def counted(*args, **kwargs):
+        lookups.append(1)
+        return lookup(*args, **kwargs)
+
+    monkeypatch.setattr(spaces.access, "permissions_many", counted)
+    page = viewer.shelf(limit=1)
+    assert page["pinned"] == [{"id": mine["id"], "name": "Mine"}]
+    assert page["next_cursor"] is None
+    # A small page reads past them 50 pins at a time, not one lookup per withheld pin.
+    assert len(lookups) == 2
+    # A full page stops where it is full, and the next one carries on from there.
+    spaces.access.share(withheld[-1], 2, READ)
+    first = viewer.shelf(limit=1)
+    assert first["pinned"] == [{"id": withheld[-1]["id"], "name": withheld[-1]["name"]}]
+    assert viewer.shelf(limit=1, cursor=first["next_cursor"])["pinned"] == [
+        {"id": mine["id"], "name": "Mine"}
+    ]
+
+
 def test_only_publishers_read_unpublished_revisions(spaces: Fixture) -> None:
     owner = spaces.service()
     app = publish_board(owner)
