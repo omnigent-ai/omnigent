@@ -25,7 +25,7 @@ def test_unroute_probe(seeded_session: tuple[str, str]) -> None:
                     held = asyncio.Event()
                     done = asyncio.Event()
 
-                    async def delay(route, release=release, held=held, done=done):
+                    async def delay(route, *, release=release, held=held, done=done):
                         held.set()
                         await release.wait()
                         try:
