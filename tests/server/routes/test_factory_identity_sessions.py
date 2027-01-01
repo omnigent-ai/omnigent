@@ -6384,6 +6384,7 @@ _APPROVAL_CREATE_SETTINGS = [
         False,
         {"terminal_launch_args": ["--omnigent-approval="]},
         True,
+        # With Factory off, create skips Pi approval validation and stores the value as sent.
         id="pi-request-malformed",
     ),
     pytest.param(
@@ -6546,11 +6547,17 @@ _APPROVAL_CREATE_SETTINGS = [
 ]
 
 
+# Multipart and JSON creates gate on agent_scope_enabled and share the Pi check in
+# require_agent_create_keeps_approval, so one transport covers these rows.
+_NARROW_APPROVAL_CREATE_SETTINGS = {"pi-request-malformed": ({"flag-off", "agent"}, {"json"})}
+
+
 def _approval_create_cases(*, refused: bool) -> list[Any]:
     cases = []
     controls = {"claude-spec-skip", "pi-verbose", "genie-default"}
     for setting in _APPROVAL_CREATE_SETTINGS:
         harness, config, expected_args, keeps_approval, options, role_refused = setting.values
+        narrow_selection = _NARROW_APPROVAL_CREATE_SETTINGS.get(setting.id)
         for actor in (
             "agent",
             "agent-child",
@@ -6582,13 +6589,13 @@ def _approval_create_cases(*, refused: bool) -> list[Any]:
                     "pi-default",
                     "pi-request-skip",
                 }
-            if setting.id == "pi-request-malformed":
-                if actor != "flag-off":
+            if narrow_selection is not None:
+                if actor not in narrow_selection[0]:
                     continue
             elif actor != "agent" and setting.id not in selected:
                 continue
             for path in ("multipart", "json"):
-                if setting.id == "pi-request-malformed" and path != "json":
+                if narrow_selection is not None and path not in narrow_selection[1]:
                     continue
                 # JSON validates this request mode before the approval guard.
                 if path == "json" and "permission_mode" in options:
@@ -6722,7 +6729,7 @@ async def test_factory_session_create_preserves_approval(
     request_options: dict[str, Any],
     children: tuple[bool, ...],
 ) -> None:
-    """Approved choices survive persistence, including inherited role restrictions."""
+    """Allowed creates persist launch args, role restrictions and Factory-off passthrough."""
     client, conversations, before, responses = approval_create
     created = set()
     for child, response in responses:
