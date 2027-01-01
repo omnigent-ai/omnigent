@@ -5256,16 +5256,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if len(page) < page_limit:
                     break
                 after_day = page[-1].day_utc
-            # Match SQL aggregate precision, finite-overflow to inf, and
-            # NULL-coalescing (+inf + -inf -> 0.0).
+            # Use exact IEEE-754 Decimal summation for finite values so cancelling extremes
+            # (e.g. 1e308 + 1e308 - 1e308 = 1e308 and 1e16 + 1.0 + 1.0) match SQL SUM without
+            # intermediate float overflow; coalesce +inf + -inf (NaN) to 0.0.
             if any(math.isinf(v) for v in values):
                 raw_total = sum(values)
                 return 0.0 if math.isnan(raw_total) else raw_total
-            try:
-                return math.fsum(values)
-            except OverflowError:
-                raw_total = sum(values)
-                return 0.0 if math.isnan(raw_total) else raw_total
+            if not values:
+                return 0.0
+            from decimal import Decimal, localcontext
+
+            with localcontext() as ctx:
+                ctx.prec = 1000
+                exact_total = sum((Decimal.from_float(v) for v in values), Decimal(0))
+            return float(exact_total)
 
         with self._session("sum_daily_cost") as session:
             total = session.execute(
