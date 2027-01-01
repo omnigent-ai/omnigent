@@ -2029,6 +2029,8 @@ async def test_a_team_projects_manager_in_person_sets_and_clears_a_launch_overri
     assert mode.status_code == 200 and mode.json()["session_overrides"] == codex, mode.text
     plan = await patch("plan", {"session_overrides": {"permission_mode": "plan"}})
     assert plan.status_code == 400 and "'codex-native'" in plan.text, plan.text
+    unset = await patch("unset", {"session_overrides": {"harness": None}})
+    assert unset.status_code == 400 and "'claude-native'" in unset.text, unset.text
     assert stored(project_id, created.json()["id"]).session_overrides == codex
     cleared = await patch("clear", {"agent_id": None, "session_overrides": dict.fromkeys(codex)})
     assert cleared.status_code == 200, cleared.text
@@ -2045,6 +2047,7 @@ async def test_a_team_projects_manager_in_person_sets_and_clears_a_launch_overri
         "agent": 0,
         "mode": 1,
         "plan": 1,
+        "unset": 1,
         "clear": 1,
         "unreadable": 1,
     }

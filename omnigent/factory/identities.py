@@ -996,8 +996,8 @@ def update_identity(
     agents = _RoleAgents(factory, caller.project, launch_request)
     if creator and (
         agent_id is not UNCHANGED_AGENT
-        or isinstance((session_overrides or {}).get("permission_mode"), str)
-        or isinstance((session_overrides or {}).get("harness"), str)
+        or "permission_mode" in (session_overrides or {})
+        or "harness" in (session_overrides or {})
     ):
         current = current or factory.identities.get_identity(caller.project.id, identity_id)
         if current is None:
