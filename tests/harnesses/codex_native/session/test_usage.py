@@ -153,6 +153,38 @@ def test_forwarder_posts_codex_usage_live_per_frame(
     assert [p["type"] for p in posted].count("external_session_usage") == 3
 
 
+async def test_limits_after_final_token_update_flush_once_at_turn_end(tmp_path: Path) -> None:
+    _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
+    posted: list[dict[str, Any]] = []
+    async with _recording_forwarder_client(posted) as client:
+        usage = _usage_coalescer(client)
+        tracker = _elicitation_tracker()
+        limits = {
+            "method": "account/rateLimits/updated",
+            "params": {"rateLimits": {"primary": {"usedPercent": 95}}},
+        }
+        for event in (_usage_event(100), limits, limits, _completed_event("turn_123")):
+            if event["method"] == "turn/completed":
+                assert len(posted) == 1
+            await codex_native_forwarder._handle_event(
+                client,
+                session_id="conv_123",
+                bridge_dir=tmp_path,
+                event=event,
+                usage_coalescer=usage,
+                elicitation_tracker=tracker,
+            )
+        updates = [post["data"] for post in posted if post["type"] == "external_session_usage"]
+        assert len(updates) == 2
+        assert updates[0]["cumulative_input_tokens"] == 100
+        assert updates[1] == {"rate_limits": [{"used_percent": 95}]}
+        await usage.close()
+        await tracker.close()
+        assert [
+            post["data"] for post in posted if post["type"] == "external_session_usage"
+        ] == updates
+
+
 def test_session_usage_data_extracts_cumulative_tokens() -> None:
     """
     ``_session_usage_data_from_params`` surfaces Codex's cumulative input /

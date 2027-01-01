@@ -79,7 +79,7 @@ from omnigent.harness_availability import (
     HARNESS_VERSION_TOO_LOW,
 )
 from omnigent.harnesses.claude_native import PEER_MESSAGE_WAKE_KIND, PEER_MESSAGE_WAKE_TEXT
-from omnigent.harnesses.rate_limits import rate_limit_windows
+from omnigent.harnesses.rate_limits import RateLimitWindow, rate_limit_windows
 from omnigent.host.frames import (
     HARNESS_NOT_CONFIGURED_ERROR_CODE as _HARNESS_NOT_CONFIGURED_ERROR_CODE,
 )
@@ -3028,10 +3028,12 @@ async def _persist_external_session_usage(
         "cumulative_output_tokens",
     )
     has_cumulative = any(body.data.get(k) is not None for k in _CUMULATIVE_USAGE_KEYS)
-    if raw_tokens is None and raw_window is None and not has_cumulative:
+    limits = rate_limit_windows(body.data.get("rate_limits"))
+    if raw_tokens is None and raw_window is None and not has_cumulative and not limits:
         raise OmnigentError(
             "external_session_usage requires at least one of "
-            "data.context_tokens, data.context_window, or a cumulative usage field",
+            "data.context_tokens, data.context_window, data.rate_limits, "
+            "or a cumulative usage field",
             code=ErrorCode.INVALID_INPUT,
         )
 
@@ -3039,12 +3041,18 @@ async def _persist_external_session_usage(
     # from the Omnigent relay's per-response accumulation. Persist this session's
     # own cumulative usage (its priced own-cost return is unused — the badge shows
     # the subtree total computed below, not own cost).
-    await asyncio.to_thread(
-        _persist_native_cumulative_usage,
-        session_id,
-        body.data,
-        conversation_store,
-    )
+    if has_cumulative:
+        await asyncio.to_thread(
+            _persist_native_cumulative_usage,
+            session_id,
+            body.data,
+            conversation_store,
+        )
+    elif limits:
+        # Merge only the snapshot. Replaying cumulative counts could reprice the turn.
+        await asyncio.to_thread(
+            conversation_store.increment_session_usage, session_id, {"rate_limits": limits}
+        )
     _n_in = body.data.get("cumulative_input_tokens")
     _n_out = body.data.get("cumulative_output_tokens")
     _n_cost = body.data.get("cumulative_cost_usd")
@@ -3071,15 +3079,10 @@ async def _persist_external_session_usage(
         label_updates[_LAST_CONTEXT_TOKENS_LABEL_KEY] = str(raw_tokens)
     if raw_window is not None:
         label_updates[_LAST_CONTEXT_WINDOW_LABEL_KEY] = str(raw_window)
-    await asyncio.to_thread(
-        conversation_store.set_labels,
-        session_id,
-        label_updates,
-    )
+    if label_updates:
+        await asyncio.to_thread(conversation_store.set_labels, session_id, label_updates)
     if not has_cumulative:
-        # A context-only report persists no usage, so no subtree total moved:
-        # publish its context fields and let every badge keep its cost.
-        _publish_session_context(session_id, raw_tokens, raw_window)
+        _publish_session_context(session_id, raw_tokens, raw_window, limits)
         return raw_tokens
     root_conversation_id = conv.root_conversation_id if conv is not None else None
     # Context fields a newer report from this session publishes during the tree
@@ -3116,7 +3119,7 @@ async def _persist_external_session_usage(
             event_payload["context_tokens"] = raw_tokens
         if raw_window is not None and "context_window" not in superseded:
             event_payload["context_window"] = raw_window
-        if limits := rate_limit_windows(body.data.get("rate_limits")):
+        if limits and "rate_limits" not in superseded:
             event_payload["rate_limits"] = limits
         if subtree_cost is not None:
             event_payload["total_cost_usd"] = subtree_cost
@@ -3164,9 +3167,10 @@ def _publish_session_context(
     session_id: str,
     context_tokens: int | None,
     context_window: int | None,
+    limits: list[RateLimitWindow] | None = None,
 ) -> None:
     """
-    Publish a ``session.usage`` event carrying only a report's context fields.
+    Publish a ``session.usage`` event carrying context or quota without repricing.
 
     The client keeps its cached cost for absent fields, so this moves the
     context ring without a spawn-tree read.
@@ -3174,6 +3178,7 @@ def _publish_session_context(
     :param session_id: The reporting session, e.g. ``"conv_abc123"``.
     :param context_tokens: Reported window fill, or ``None`` when not sent.
     :param context_window: Reported window size, or ``None`` when not sent.
+    :param limits: Updated plan windows, when reported.
     :returns: None.
     """
     payload: dict[str, Any] = {"type": "session.usage", "conversation_id": session_id}
@@ -3181,11 +3186,15 @@ def _publish_session_context(
         payload["context_tokens"] = context_tokens
     if context_window is not None:
         payload["context_window"] = context_window
+    if limits:
+        payload["rate_limits"] = limits
     if cost_display_hidden():
         payload["cost_hidden"] = True
     event = SessionUsageEvent(**payload)
     session_stream.publish(session_id, event.model_dump(exclude_none=True))
-    published = {name for name in ("context_tokens", "context_window") if name in payload}
+    published = {
+        name for name in ("context_tokens", "context_window", "rate_limits") if name in payload
+    }
     for watching in _superseded_context.get(session_id, ()):
         watching.update(published)
 
@@ -13621,7 +13630,8 @@ async def _relay_runner_stream_once(
         async with runner_client.stream(
             "GET",
             f"/v1/sessions/{session_id}/stream"
-            "?accepts_inferred_status=true&accepts_input_only_failures=true",
+            "?accepts_inferred_status=true&accepts_input_only_failures=true"
+            "&accepts_owner_rate_limits=true",
             timeout=_relay_timeout,
         ) as resp:
             resp.raise_for_status()

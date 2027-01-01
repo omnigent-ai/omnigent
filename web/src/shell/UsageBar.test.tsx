@@ -183,7 +183,19 @@ it("shows usage for the next reset and warns at 90% in the breakdown", () => {
   fireEvent.click(toggle);
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(toggle).toHaveAttribute("aria-expanded", "false");
+  act(() =>
+    plan.setState({
+      sessionRateLimits: [
+        { windowMinutes: 300, usedPercent: 20, resetsAt: now + 300 },
+        { windowMinutes: 10080, usedPercent: 95, resetsAt: now + 900 },
+      ],
+    }),
+  );
+  expect(toggle).toHaveTextContent(/5h.*20% used/);
+  expect(toggle).not.toHaveTextContent("95% used");
+  expect(within(toggle).getByRole("img", { name: "Near limit" })).toBeInTheDocument();
   act(() => plan.setState({ sessionRateLimits: [{ usedPercent: 75 }] }));
+  expect(within(toggle).queryByRole("img", { name: "Near limit" })).toBeNull();
   expect(toggle).toHaveTextContent("75% used (no reset time)");
   act(() => plan.setState({ sessionRateLimits: [{ resetsAt: now + 60 }] }));
   expect(toggle).toHaveTextContent(`Resets ${formatMessageTimestamp(now + 60)}`);

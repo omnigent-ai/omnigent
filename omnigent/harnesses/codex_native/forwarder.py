@@ -2379,6 +2379,7 @@ class _SessionUsageCoalescer:
         self._pending: dict[str, int] = {}
         self._last_posted: dict[str, int] = {}
         self.rate_limits: list[RateLimitWindow] = []
+        self._posted_limits: list[RateLimitWindow] = []
         self._model: str | None = model
         self._baseline = baseline
 
@@ -2413,14 +2414,16 @@ class _SessionUsageCoalescer:
         :returns: None after the pending usage update has been
             attempted.
         """
-        if not self._pending:
+        # A limit notification can follow the final token frame of a turn.
+        changed_limits = self.rate_limits != self._posted_limits
+        if not self._pending and not changed_limits:
             return
         data = {
             key: value
             for key, value in self._pending.items()
             if self._last_posted.get(key) != value
         }
-        if not data:
+        if not data and not changed_limits:
             self._pending.clear()
             return
         has_token_update = bool(data.keys() & _CUMULATIVE_TOKEN_KEYS)
@@ -2438,9 +2441,10 @@ class _SessionUsageCoalescer:
         # counts changed) — the server reprices cumulative tokens into
         # ``total_cost_usd`` per turn and needs the model each time.
         payload: _JsonObject = dict(data)
-        if self.rate_limits and has_token_update:
-            payload["rate_limits"] = self.rate_limits
-        if self._model:
+        limits = self.rate_limits
+        if changed_limits:
+            payload["rate_limits"] = limits
+        if data and self._model:
             payload["model"] = self._model
         response = await _post_session_event(
             self._client,
@@ -2450,10 +2454,12 @@ class _SessionUsageCoalescer:
         )
         _log_failed_session_event_post("external_session_usage", response)
         if response is not None and response.status_code < 400:
-            if payload.get("rate_limits") is self.rate_limits:
-                self.rate_limits = []
+            self._posted_limits = limits
             self._last_posted.update(data)
             self._pending.clear()
+        elif not data and response is not None and response.status_code in (400, 422):
+            # Older servers require a cost or context field. Avoid retrying each flush.
+            self._posted_limits = limits
 
     async def close(self) -> None:
         """

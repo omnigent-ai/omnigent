@@ -9301,6 +9301,7 @@ async def test_external_session_usage_policy_cost_only_skips_attribution(
 
 async def test_external_session_usage_event_carries_priced_cost(
     client: httpx.AsyncClient,
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
@@ -9331,6 +9332,17 @@ async def test_external_session_usage_event_carries_priced_cost(
     assert [event["type"] for _, event in published] == ["session.usage"]
     assert published[0][1]["total_cost_usd"] == 0.42
     assert published[0][1]["rate_limits"] == [{"used_percent": 33}]
+
+    before = _read_session_usage(db_uri, session["id"])
+    limits = [{"used_percent": 95}]
+    response = await client.post(
+        f"/v1/sessions/{session['id']}/events",
+        json={"type": "external_session_usage", "data": {"rate_limits": limits}},
+    )
+    assert response.status_code == 202, response.text
+    assert _read_session_usage(db_uri, session["id"]) == {**before, "rate_limits": limits}
+    assert published[-1][1]["rate_limits"] == limits
+    assert "total_cost_usd" not in published[-1][1]
 
 
 @pytest.mark.parametrize("hide_cost", [False, True])

@@ -171,6 +171,7 @@ function SessionUsage({
     ),
   );
 
+  const nearLimit = active.some((window) => window.nearLimit);
   if (!expanded) {
     return (
       <span
@@ -180,6 +181,11 @@ function SessionUsage({
         {icon}
         <span className="sr-only">{label}</span>
         {windows.length ? windows : fallback}
+        {nearLimit && (
+          <span role="img" aria-label="Near limit" title="Near limit">
+            <AlertTriangleIcon className="size-3.5 text-warning-strong" aria-hidden="true" />
+          </span>
+        )}
       </span>
     );
   }
@@ -202,7 +208,7 @@ function SessionUsage({
                   : "Unavailable"}
           </span>
         )}
-        {active.some(({ nearLimit }) => nearLimit) && (
+        {nearLimit && (
           <Badge className="rounded-md bg-warning/15 text-xs text-warning-strong">Near limit</Badge>
         )}
         {!windows.length && (

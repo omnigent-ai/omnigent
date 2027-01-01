@@ -883,8 +883,7 @@ async def test_forward_session_cost_posts_status_when_no_subagents(
 
     transport = httpx.MockTransport(handler)
     async with httpx.AsyncClient(transport=transport, base_url="http://ap") as client:
-        # A window change alone waits for the next cost update.
-        for total, used in [(0.25, 80), (0.50, 80), (0.50, 85), (0.75, 85)]:
+        for total, used in [(0.25, 80), (0.50, 80), (0.50, 85), (0.50, 85), (0.75, 85)]:
             cost["total_cost_usd"] = total
             window["used_percentage"] = used
             await forwarder._forward_session_cost(
@@ -913,13 +912,12 @@ async def test_forward_session_cost_posts_status_when_no_subagents(
         },
         {"cumulative_cost_usd": 0.5, "policy_cost_usd": 0.5},
         {
-            "cumulative_cost_usd": 0.75,
-            "policy_cost_usd": 0.75,
             "rate_limits": [
                 {"window_minutes": 300, "used_percent": 85, "resets_at": 2_000_000_000},
                 *weekly,
             ],
         },
+        {"cumulative_cost_usd": 0.75, "policy_cost_usd": 0.75},
     ]
     assert dedupe.posted_cost == pytest.approx(0.75)
     assert dedupe.posted_policy_cost == pytest.approx(0.75)

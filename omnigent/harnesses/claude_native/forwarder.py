@@ -4296,6 +4296,10 @@ async def _forward_session_cost(
         dedupe.posted_policy_cost is None or policy_cost > dedupe.posted_policy_cost
     ):
         payload["policy_cost_usd"] = policy_cost
+    has_cost = bool(payload)
+    limits = rate_limit_windows(status_state.get("rate_limits")) if status_state else []
+    if limits and limits != dedupe.posted_rate_limits:
+        payload["rate_limits"] = limits
     if not payload:
         return
     # Tag a display-cost (S) advance with the active model captured by the
@@ -4305,17 +4309,13 @@ async def _forward_session_cost(
     # of the TOKEN USAGE breakdown while the session total still counts it. Sent
     # only when the display cost moves: that is the value being attributed
     # (``policy_cost_usd``-only mid-turn posts carry no new display cost).
-    limits: list[RateLimitWindow] = []
     if "cumulative_cost_usd" in payload and isinstance(status_state, dict):
-        limits = rate_limit_windows(status_state.get("rate_limits"))
-        if limits and limits != dedupe.posted_rate_limits:
-            payload["rate_limits"] = limits
         model = status_state.get("model")
         if isinstance(model, str) and model:
             payload["model"] = model
     # Display-only estimates ride a cost post (never alone) so an older server ignores
     # them; one that moves while neither cost advances waits for the next post.
-    if subagent_costs and subagent_costs != dedupe.posted_subagent_costs:
+    if has_cost and subagent_costs and subagent_costs != dedupe.posted_subagent_costs:
         payload["subagent_costs_usd"] = subagent_costs
     try:
         await _post_external_session_usage(
@@ -4324,6 +4324,14 @@ async def _forward_session_cost(
             usage=payload,
         )
     except httpx.HTTPError as exc:
+        if (
+            not has_cost
+            and isinstance(exc, httpx.HTTPStatusError)
+            and exc.response.status_code in (400, 422)
+        ):
+            # An older server cannot accept a quota-only report.
+            dedupe.posted_rate_limits = limits
+            return
         _note_forwarding_interrupted()
         dedupe.cost_retry_failures += 1
         delay = min(30.0, float(2 ** min(dedupe.cost_retry_failures - 1, 5)))
