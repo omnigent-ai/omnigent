@@ -4599,7 +4599,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     counts_by_family[row.family_id] = counts_by_family.get(row.family_id, 0) + 1
                     if counts_by_family[row.family_id] > MAX_SESSION_FAMILY_MEMBERS:
                         raise OmnigentError("Session family is too large", code=ErrorCode.CONFLICT)
-                members = self.get_conversations([row.id for row in rows])
+                members = self._get_conversations_bounded(workspace_id, [row.id for row in rows])
                 for row in rows:
                     if row.id in members:
                         for caller_fid in canonical_to_callers.get(row.family_id, [row.family_id]):
