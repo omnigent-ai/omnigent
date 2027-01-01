@@ -296,9 +296,12 @@ DOC_KINDS: dict[str, DocKind] = {
         burst=100,
         max_decoded_bytes=DELIVERY_RECORD_MAX_BYTES,
     ),
+    # A week of terminal receipts at the most forwards an hour allows, kept up to a day
+    # longer until purged (11,520), plus a full open backlog (5,000). Polled pages aren't
+    # hourly limited, so they can still fill it; a full cap then refuses as backlog_full.
     "pending_delivery": DocKind(
         code=127,
-        cap=10_000,
+        cap=17_000,
         key=key_format(external_id("digest", "[0-9a-f]{64}", "0" * 64)),
         writes_per_second=10,
         burst=100,
@@ -312,6 +315,9 @@ DOC_KINDS: dict[str, DocKind] = {
     ),
     # Binding, then the thread's Slack timestamp.
     "slack_thread": DocKind(code=106, cap=10_000, key=key_format(ID, SLACK_TS), ttl_days=30),
+    # A saved Slack forward: binding, then the forwarded message's Slack timestamp. A
+    # watcher stops resending a message a day after it was posted.
+    "slack_forward": DocKind(code=129, cap=10_000, key=key_format(ID, SLACK_TS), ttl_days=2),
     # Two documents per reply, enough for 20 replies an hour over 30 days.
     "slack_msg": DocKind(
         code=107,

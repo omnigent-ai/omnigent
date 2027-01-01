@@ -2,15 +2,10 @@
 // (errors included) with the raw payload one toggle away. Kept light so the
 // assistant's prose reads first; per-tool views plug in through `toolViews.ts`.
 
-import {
-  ChevronRightIcon,
-  CircleSlashIcon,
-  ClockIcon,
-  Loader2Icon,
-  XCircleIcon,
-} from "lucide-react";
+import { ChevronRightIcon, CircleSlashIcon, ClockIcon, XCircleIcon } from "lucide-react";
 import type { CSSProperties, ReactNode } from "react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { RunningDot } from "@/components/RunningDot";
 import {
   CodeBlockActions,
   type CodeColorScheme,
@@ -22,7 +17,8 @@ import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { TraceDisclosureTrigger } from "@/components/ai-elements/TraceDisclosureTrigger";
+import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import type { RenderItem, ToolState } from "@/lib/renderItems";
@@ -470,72 +466,82 @@ function RawToggleButton({ pressed, onToggle }: { pressed: boolean; onToggle: ()
   );
 }
 
-/**
- * Render the folded (older) part of a contiguous tool run as one muted
- * summary line ("Read 2 files"). Clicking expands to show each tool as
- * its own (also-collapsible) trigger. `BlockRenderer` decides which
- * tools fold here: older tools once the visible tail of the most
- * recent ones has been peeled off.
- */
-export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
-  const completed = tools.filter((item) => item.kind !== "tool" || !item.explicitlyCancelled);
-  const cancelled = tools.length - completed.length;
-  const completedLabel = completed.length > 0 ? formatToolRunLabel(completed.map(toolRunCall)) : "";
-  const cancelledLabel =
-    cancelled > 0 ? `cancelled ${cancelled} tool${cancelled === 1 ? "" : "s"}` : "";
-  const label = completedLabel
-    ? [completedLabel, cancelledLabel].filter(Boolean).join(", ")
-    : cancelledLabel.charAt(0).toUpperCase() + cancelledLabel.slice(1);
+export function runItemKey(item: RenderItem, index: number): string {
+  return item.kind === "tool" ? `tool:${item.execution.callId}` : `native:${item.itemId ?? index}`;
+}
+
+function RunToolRow({ item }: { item: RenderItem }) {
+  if (item.kind === "tool") {
+    return (
+      <ToolCard
+        name={item.execution.name}
+        arguments={item.execution.arguments}
+        output={item.output}
+        state={item.state}
+        explicitlyCancelled={item.explicitlyCancelled}
+        startedAt={item.startedAt}
+        duration={item.duration}
+      />
+    );
+  }
+  if (item.kind === "native_tool") {
+    return (
+      <ToolCard
+        name={item.label}
+        nativeToolType={item.toolType}
+        arguments={item.data}
+        output={null}
+        state="output-available"
+      />
+    );
+  }
+  return null;
+}
+
+/** One disclosure per tool run; rows mount when the reader opens the heading. */
+export function ToolGroupSummary({ tools, live = false }: { tools: RenderItem[]; live?: boolean }) {
+  const cancelled = tools.filter((item) => item.kind === "tool" && item.explicitlyCancelled).length;
+  const completed = tools.filter(
+    (item) =>
+      item.kind !== "tool" || (item.state !== "input-available" && !item.explicitlyCancelled),
+  );
+  // After the first result, count outcomes. A fast call can start and finish between
+  // paints; toggling a pending suffix on every start makes the heading flicker.
+  const outcomes = [
+    completed.length ? formatToolRunLabel(completed.map(toolRunCall)) : "",
+    cancelled ? `cancelled ${cancelled} tool${cancelled === 1 ? "" : "s"}` : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
+  const label = outcomes
+    ? outcomes.charAt(0).toUpperCase() + outcomes.slice(1)
+    : formatToolRunLabel(tools.map(toolRunCall), "running");
   const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
   return (
-    // Named `group/tool-summary` so this collapsible only rotates its
-    // OWN chevron (line 296 in `ToolTriggerRow` uses an unnamed
-    // `group-data-[state=open]:rotate-90` that would otherwise match
-    // any ancestor `.group[data-state=open]` and incorrectly rotate
-    // chevrons of inner tool cards when this outer group is open).
+    // The named group rotates only the summary chevron when the history opens.
     <Collapsible
       defaultOpen={false}
       onOpenChange={handleOpenChange}
       className="group/tool-summary not-prose w-full"
     >
-      <CollapsibleTrigger className="flex cursor-pointer items-center gap-1.5 py-0.5 text-left text-muted-foreground text-ui transition-colors hover:text-foreground mobile-touch-target">
-        <span>{label}</span>
-        <ChevronRightIcon className="size-3.5 shrink-0 transition-transform group-data-[state=open]/tool-summary:rotate-90" />
-      </CollapsibleTrigger>
+      <TraceDisclosureTrigger className="mobile-touch-target flex w-fit max-w-full cursor-pointer items-center gap-1.5 rounded-md py-1 text-left text-muted-foreground text-ui outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring motion-safe:transition-colors">
+        <span className={cn("min-w-0", live && "motion-safe:shimmer")}>{label}</span>
+        <ChevronRightIcon
+          aria-hidden="true"
+          className="size-2.5 shrink-0 group-data-[state=open]/tool-summary:rotate-90 motion-safe:transition-transform"
+        />
+      </TraceDisclosureTrigger>
       {bodyMounted && (
         <CollapsibleContent
           ref={bodyRef}
-          className="mt-1 ml-2 space-y-1 border-l pl-3 pt-1 pb-0 data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in"
+          className={cn(
+            "mt-1 min-w-0 space-y-2 data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=open]:animate-in",
+            live ? "pb-1" : "mb-1",
+          )}
         >
-          {tools.map((item) => {
-            if (item.kind === "tool") {
-              return (
-                <ToolCard
-                  key={`tool:${item.execution.callId}`}
-                  name={item.execution.name}
-                  arguments={item.execution.arguments}
-                  output={item.output}
-                  state={item.state}
-                  explicitlyCancelled={item.explicitlyCancelled}
-                  startedAt={item.startedAt}
-                  duration={item.duration}
-                />
-              );
-            }
-            if (item.kind === "native_tool") {
-              return (
-                <ToolCard
-                  key={`native:${item.itemId ?? item.label}`}
-                  name={item.label}
-                  nativeToolType={item.toolType}
-                  arguments={item.data}
-                  output={null}
-                  state="output-available"
-                />
-              );
-            }
-            return null;
-          })}
+          {tools.map((item, index) => (
+            <RunToolRow key={runItemKey(item, index)} item={item} />
+          ))}
         </CollapsibleContent>
       )}
     </Collapsible>
@@ -585,11 +591,11 @@ function ToolTriggerRow({
     title.verb && title.body ? `${title.verb} ${title.body}` : (title.verb ?? title.body);
   const tooltip = title.toolName === undefined ? label : `${label} (${title.toolName})`;
   return (
-    <CollapsibleTrigger
+    <TraceDisclosureTrigger
       title={tooltip}
-      className="block w-full cursor-pointer py-0.5 text-left text-muted-foreground text-ui transition-colors hover:text-foreground mobile-app:flex mobile-touch-target mobile-app:flex-col mobile-app:justify-center"
+      className="mobile-touch-target flex min-h-6 w-full min-w-0 cursor-pointer items-center rounded-md py-0.5 text-left text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring motion-safe:transition-colors"
     >
-      <span className="flex w-full items-center gap-1.5">
+      <span className="flex w-fit max-w-full min-w-0 items-center gap-1.5">
         {agentRequestStatus === "pending" ? (
           <ClockIcon className="size-3.5 shrink-0" />
         ) : (
@@ -600,7 +606,7 @@ function ToolTriggerRow({
           />
         )}
         {/* Only the title truncates, so the counts beside it stay visible. */}
-        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+        <span className="flex min-w-0 items-center gap-1.5">
           <span
             className={cn(
               "min-w-0 truncate",
@@ -608,7 +614,7 @@ function ToolTriggerRow({
             )}
           >
             {title.verb !== null && (
-              <span className="font-medium text-foreground mobile-app:shrink-0">{title.verb}</span>
+              <span className="font-medium mobile-app:shrink-0">{title.verb}</span>
             )}
             {title.verb !== null && title.body.length > 0 && " "}
             <ToolTitleBody title={title} displayPath={displayPath} onBodyClick={onBodyClick} />
@@ -636,7 +642,7 @@ function ToolTriggerRow({
         {explicitlyCancelled && <span className="shrink-0 text-sm">cancelled</span>}
         {duration !== undefined && (
           <span
-            className="shrink-0 tabular-nums opacity-70"
+            className="shrink-0 text-sm text-muted-foreground tabular-nums"
             title={
               agentRequestStatus !== null
                 ? "Time spent on the request, including approval"
@@ -646,9 +652,12 @@ function ToolTriggerRow({
             {formatToolDuration(duration)}
           </span>
         )}
-        <ChevronRightIcon className="size-3.5 shrink-0 transition-transform group-data-[state=open]:rotate-90" />
+        <ChevronRightIcon
+          aria-hidden="true"
+          className="size-3.5 shrink-0 group-data-[state=open]:rotate-90 motion-safe:transition-transform"
+        />
       </span>
-    </CollapsibleTrigger>
+    </TraceDisclosureTrigger>
   );
 }
 
@@ -914,12 +923,7 @@ function ShellStatus({
 }) {
   let status: ReactNode;
   if (state === "input-available") {
-    status = (
-      <span className="flex items-center gap-1.5 text-muted-foreground">
-        <Loader2Icon className="size-3 animate-spin text-info" />
-        running
-      </span>
-    );
+    status = <span className="text-muted-foreground">running</span>;
   } else if (timedOut) {
     status = <span className="text-destructive">timed out</span>;
   } else if (exitCode !== null) {
@@ -938,12 +942,6 @@ function ShellStatus({
   return <div className="px-3 pb-2 font-mono text-sm tabular-nums">{status}</div>;
 }
 
-/**
- * Icon shown at the start of a tool-call row. The transient states
- * (running / errored / cancelled) take priority so the user sees an
- * unambiguous progress signal; once the tool has completed cleanly we
- * fall back to a category icon picked from the tool name.
- */
 function StatusIcon({
   name,
   nativeToolType,
@@ -954,9 +952,7 @@ function StatusIcon({
   state: ToolState;
 }): ReactNode {
   if (state === "input-available") {
-    // Slightly larger and tinted so the running indicator is the one
-    // thing in the row that actively draws the eye.
-    return <Loader2Icon className="size-3.5 shrink-0 animate-spin text-info" />;
+    return <RunningDot className="size-3.5 text-current motion-reduce:animate-none" />;
   }
   if (state === "output-error") {
     return <XCircleIcon className="size-3.5 shrink-0 text-destructive" />;
@@ -989,13 +985,10 @@ function ToolPendingOutput({
   }
   return (
     <div className="rounded-md border border-dashed bg-muted/30 p-3">
-      <div className="flex items-center gap-2 text-muted-foreground text-ui">
-        <Loader2Icon className="size-4 animate-spin text-info" />
-        <span>
-          Waiting for output
-          {duration !== undefined ? ` for ${formatToolDuration(duration)}` : ""}
-        </span>
-      </div>
+      <p className="text-muted-foreground text-ui">
+        Waiting for output
+        {duration !== undefined ? ` for ${formatToolDuration(duration)}` : ""}
+      </p>
       <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-muted">
         <div className="h-full w-1/3 animate-pulse rounded-full bg-info/70" />
       </div>
