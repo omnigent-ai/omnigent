@@ -676,8 +676,9 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         """Edit, move, label and comment on a ticket at once (Editor).
 
         Sign-offs need their giver: ``product-ok``, ``risk-ok`` and ``push-ok`` a
-        Manager in person, ``owner-ok`` the owner in person, and ``approved`` the owner
-        or one of its reviewers acting for an owner or Manager.
+        Manager in person, ``owner-ok`` the owner in person or on a team project a
+        Manager in person, and ``approved`` a Manager in person or one of its reviewers
+        acting for an owner or Manager.
         """
         fields = body.model_dump(exclude_unset=True)
         return await run_write(
