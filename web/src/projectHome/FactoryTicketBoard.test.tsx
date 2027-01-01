@@ -10277,6 +10277,153 @@ describe("Factory board groups", () => {
     expect(recorded.slice(returned).some(({ path }) => path.includes("after="))).toBe(false);
   });
 
+  it("keeps Priority pages and counts separate when the board comes back and the filter clears", async () => {
+    let hold = false;
+    const replies: (() => void)[] = [];
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (_method, path, _body, url) => {
+        const filtered = url.searchParams.has("priority");
+        const echo = filtered ? { applied_priorities: [2] } : {};
+        const stage = url.searchParams.get("stage_id");
+        const rows = [
+          ticket({ title: `${stage} High card`, stage_id: stage, priority: 2 }),
+          ...(!filtered
+            ? [
+                ticket({
+                  id: NEW_TICKET_ID,
+                  title: `${stage} Low card`,
+                  stage_id: stage,
+                  priority: 4,
+                }),
+              ]
+            : []),
+        ];
+        const reply =
+          path.endsWith("/tickets/summary") || path.endsWith("/tickets/counts")
+            ? { stages: STAGE_IDS.map((id) => ({ id, count: filtered ? 1 : 2 })), ...echo }
+            : path.endsWith("/tickets")
+              ? { data: rows, next_cursor: null, ...echo }
+              : path.endsWith("/read-state")
+                ? { data: [], next_cursor: null, ...echo }
+                : undefined;
+        if (reply === undefined) return undefined;
+        return hold
+          ? new Promise<Reply>((resolve) => {
+              replies.push(() => resolve([200, reply]));
+            })
+          : [200, reply];
+      },
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const board = (
+      <QueryClientProvider client={client}>
+        <TooltipProvider>
+          <MemoryRouter initialEntries={["/board"]}>
+            <Link to="/away">Leave</Link>
+            <Link to="/board">Return</Link>
+            <Routes>
+              <Route path="/away" element={<p>Elsewhere</p>} />
+              <Route
+                path="/board"
+                element={
+                  <FactoryTicketBoard
+                    projectId={PROJECT_ID}
+                    projectName="Payments"
+                    viewerId="owner@example.com"
+                    stages={[
+                      { id: "open", name: "Open" },
+                      { id: "done", name: "Done", is_complete: true },
+                    ]}
+                    initialStageId="open"
+                    canEdit={false}
+                    groupings={[]}
+                    groupingsReported
+                    actionFiltersSupported
+                    betaViews={null}
+                    viewNavigation={null}
+                    rulesOpen={false}
+                    rulesView={null}
+                    searchQuery=""
+                    selectedTicketId={null}
+                    scrollPaused={false}
+                  />
+                }
+              />
+            </Routes>
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>
+    );
+    const expectLanes = (filtered: boolean) => {
+      for (const id of STAGE_IDS) {
+        const lane = within(screen.getByTestId(`factory-lane-${id}`));
+        expect(lane.getByRole("link", { name: new RegExp(`${id} High card`) })).toBeVisible();
+        expect(lane.queryAllByRole("link", { name: new RegExp(`${id} Low card`) })).toHaveLength(
+          filtered ? 0 : 1,
+        );
+        expect(within(lane.getByRole("heading")).getByText(filtered ? "1" : "2")).toBeVisible();
+      }
+    };
+    const expectRequests = (filtered: boolean, count: number) => {
+      const paths = recorded.map(({ path }) => new URL(path, "http://localhost"));
+      for (const suffix of [
+        "/tickets",
+        "/read-state",
+        filtered ? "/tickets/counts" : "/tickets/summary",
+      ])
+        expect(
+          paths.filter(
+            (url) => url.pathname.endsWith(suffix) && url.searchParams.has("priority") === filtered,
+          ),
+        ).toHaveLength(count * (suffix === "/tickets" || suffix === "/read-state" ? 2 : 1));
+      expect(paths.some((url) => url.searchParams.has("after"))).toBe(false);
+    };
+    const release = () =>
+      act(async () => {
+        hold = false;
+        replies.splice(0).forEach((reply) => reply());
+      });
+    render(board);
+    await waitFor(() => expectLanes(false));
+    expectRequests(false, 1);
+    hold = true;
+    await toggleFilter("Priority", "High");
+    expect(screen.queryByRole("link", { name: /Low card/ })).toBeNull();
+    for (const id of STAGE_IDS)
+      expect(
+        within(screen.getByTestId(`factory-lane-${id}`)).queryByText("2", { exact: true }),
+      ).toBeNull();
+    await waitFor(() => expectRequests(true, 1));
+    await release();
+    await waitFor(() => expectLanes(true));
+
+    fireEvent.click(screen.getByRole("link", { name: "Leave" }));
+    await screen.findByText("Elsewhere");
+    hold = true;
+    await act(async () => fireEvent.click(screen.getByRole("link", { name: "Return" })));
+    expectLanes(true);
+    await waitFor(() => expectRequests(true, 2));
+    await release();
+    await waitFor(() => expectLanes(true));
+
+    hold = true;
+    await toggleFilter("Priority", "High");
+    expectLanes(false);
+    await waitFor(() => expectRequests(false, 2));
+    await release();
+    await waitFor(() => expectLanes(false));
+    fireEvent.click(screen.getByRole("link", { name: "Leave" }));
+    await screen.findByText("Elsewhere");
+    hold = true;
+    await act(async () => fireEvent.click(screen.getByRole("link", { name: "Return" })));
+    expectLanes(false);
+    await waitFor(() => expectRequests(false, 3));
+    await release();
+    expectRequests(true, 2);
+  });
+
   // Guards filtering across HTTP paging, count proof and real comment invalidation.
   const otherOwner = "pat@example.test";
 
@@ -11404,7 +11551,7 @@ describe("Factory board groups", () => {
       const categories = await screen.findAllByRole("menuitem");
       if (filters !== true || !groups.includes("owner")) {
         expect(screen.queryByRole("button", { name: "Group tickets into lanes" })).toBeNull();
-        expect(categories.map((item) => item.textContent)).toEqual(["Ticket action"]);
+        expect(categories.map((item) => item.textContent)).toEqual(["Ticket action", "Priority"]);
       } else {
         fireEvent.click(screen.getByRole("menuitem", { name: "Owner" }));
         // The signed-in person's avatar marks the filter for their own tickets.

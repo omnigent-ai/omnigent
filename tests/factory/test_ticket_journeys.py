@@ -6,6 +6,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from itertools import combinations
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs
@@ -17,6 +18,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketSession
+from omnigent.debug_logging import current_request_audit_attrs
 from omnigent.errors import OmnigentError
 from omnigent.factory import ticket_store, tickets
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -3815,3 +3817,277 @@ async def test_expected_position_guards_ticket_writes(board: Any, db_uri: str) -
     await call("POST", path + "/comments", text="Legacy comment")
     legacy = await call("PATCH", path, title="Legacy edit")
     assert legacy["title"] == "Legacy edit"
+
+
+async def test_counts_validation_preserves_lane_errors_and_priority_totals(board: Any) -> None:
+    """Guard combined validation errors and ignored filters through the real request handler."""
+    missing_group = {
+        "type": "missing",
+        "loc": ["query", "group"],
+        "msg": "Field required",
+        "input": None,
+    }
+    missing_value = {
+        "type": "missing",
+        "loc": ["query", "value"],
+        "msg": "Field required",
+        "input": None,
+    }
+    invalid_group = {
+        "type": "literal_error",
+        "loc": ["query", "group"],
+        "msg": "Input should be 'owner' or 'kind'",
+        "input": "bad",
+        "ctx": {"expected": "'owner' or 'kind'"},
+    }
+    invalid_needs = {
+        "type": "literal_error",
+        "loc": ["query", "needs"],
+        "msg": "Input should be 'you' or 'input'",
+        "input": "bad",
+        "ctx": {"expected": "'you' or 'input'"},
+    }
+    for query, detail in (
+        ("", [missing_group, missing_value]),
+        ("group=owner", [missing_value]),
+        ("value=example", [missing_group]),
+        ("needs=bad", [missing_group, missing_value, invalid_needs]),
+        ("group=bad", [invalid_group, missing_value]),
+        ("group=bad&needs=bad", [invalid_group, missing_value, invalid_needs]),
+    ):
+        assert await board.request("GET", "/counts?" + query, status=422) == {"detail": detail}
+        audit = current_request_audit_attrs()
+        assert audit["validation_error_count"] == str(len(detail))
+        assert audit["validation_errors"] == ";".join(
+            ".".join(error["loc"]) + ":" + error["type"] for error in detail
+        )
+    counts = await board.request("GET", "/counts?group=owner&value=x&kind=" + "x" * 65)
+    assert counts == {
+        "group": "owner",
+        "lanes": [
+            {
+                "value": "x",
+                "stages": [
+                    {"id": stage, "count": 0, "more": False}
+                    for stage in ("open", "in_progress", "review", "done")
+                ],
+            }
+        ],
+    }
+    priority = await board.request("GET", "/counts?priority=1")
+    assert priority["applied_priorities"] == [1]
+    assert all(stage["count"] == 0 for stage in priority["stages"])
+
+
+@pytest.mark.parametrize("needs,order", [(False, "newest"), (True, "newest"), (False, "priority")])
+async def test_priority_routes_keep_pages_markers_and_counts_aligned(
+    board: Any, needs: bool, order: str
+) -> None:
+    """Guard multi-level HTTP parsing, filter-bound cursors and markers over real ticket pages."""
+    call = board.request
+    rows = []
+    for index, level in enumerate((0, 2, 4, 1, 2, 0, 2)):
+        row = await call(
+            "POST",
+            title=f"Example work {index}",
+            priority=level,
+            labels=[{"key": "needs-human", "value": f"@{BOB} please answer"}] if index % 2 else [],
+        )
+        rows.append(row)
+    with board.factory.tickets._engine.begin() as connection:
+        for index, row in enumerate(rows):
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(
+                    SqlProjectTicket.project_id == board.project,
+                    SqlProjectTicket.id == row["id"],
+                )
+                .values(created_at=1000 + index)
+            )
+    levels = (0, 2) if order == "newest" else (1, 2)
+    query = f"stage_id=open&priority=2&priority={levels[0]}&priority=2&order={order}&limit=1" + (
+        "&needs=input" if needs else ""
+    )
+    expected = [
+        row["id"]
+        for index, row in reversed(list(enumerate(rows)))
+        if row["priority"] in levels and (not needs or index % 2)
+    ]
+    if order == "priority":
+        expected.sort(
+            key=lambda ticket_id: next(row["priority"] for row in rows if row["id"] == ticket_id)
+        )
+    after, found = None, []
+    while True:
+        suffix = query + ("&after=" + after if after else "")
+        page = await call("GET", "?" + suffix)
+        response = await board.client.get(
+            f"/v1/projects/{board.project}/read-state?{suffix}", headers=AS_ALICE
+        )
+        assert response.status_code == 200, response.text
+        reads = response.json()
+        assert reads["applied_priorities"] == page["applied_priorities"] == list(levels)
+        ids = [row["id"] for row in page["data"]]
+        assert [row["ticket_id"] for row in reads["data"]] == ids
+        assert all(row["unread"] for row in reads["data"])
+        assert reads["next_cursor"] == page["next_cursor"]
+        found.extend(ids)
+        after = page["next_cursor"]
+        if after is None:
+            break
+        await call("GET", f"?stage_id=open&priority=3&after={after}", status=400)
+        await call("GET", f"?stage_id=review&priority=0&priority=2&after={after}", status=400)
+        await call("GET", f"?stage_id=open&after={after}", status=400)
+    assert found == expected
+    for endpoint in ("/summary", "/counts"):
+        counts = await call(
+            "GET",
+            endpoint + f"?priority={levels[0]}&priority=2" + ("&needs=input" if needs else ""),
+        )
+        assert counts["applied_priorities"] == list(levels)
+        assert next(row for row in counts["stages"] if row["id"] == "open")["count"] == len(
+            expected
+        )
+
+
+async def test_priority_routes_refuse_unsupported_combinations(board: Any) -> None:
+    """Guard priority refusals once across listing, summary, counts and search routes."""
+    call = board.request
+    for endpoint, base in (
+        ("", "stage_id=open&"),
+        ("/summary", ""),
+        ("/counts", ""),
+        ("/search", "q=work&"),
+    ):
+        for extra, status in (
+            ("priority=bad", 422),
+            ("priority=5", 400),
+            ("priority=1&q=work", 400),
+            ("priority=1&owner=", 400),
+            ("priority=1&kind=bug", 400),
+        ):
+            # Summary/counts use group to express Kind; listing uses kind.
+            if endpoint in ("/summary", "/counts") and "kind=" in extra:
+                extra = "priority=1&group=kind&value=bug"
+            await call("GET", f"{endpoint}?{base}{extra}", status=status)
+    await call("GET", "?priority=1", status=400)
+
+
+async def test_priority_order_without_filter_keeps_read_state_pages_aligned(board: Any) -> None:
+    """Guard shared listing and marker cursors when only priority ordering is requested."""
+    rows = [
+        await board.request("POST", title="Older urgent work", priority=1),
+        await board.request("POST", title="Newer high work", priority=2),
+    ]
+    with board.factory.tickets._engine.begin() as connection:
+        for index, row in enumerate(rows):
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(
+                    SqlProjectTicket.project_id == board.project,
+                    SqlProjectTicket.id == row["id"],
+                )
+                .values(created_at=1000 + index)
+            )
+    after = None
+    for index, expected in enumerate(rows):
+        query = "?stage_id=open&order=priority&limit=1" + ("&after=" + after if after else "")
+        page = await board.request("GET", query)
+        response = await board.client.get(
+            f"/v1/projects/{board.project}/read-state{query}", headers=AS_ALICE
+        )
+        assert response.status_code == 200, response.text
+        reads = response.json()
+        assert (
+            [row["ticket_id"] for row in reads["data"]]
+            == [row["id"] for row in page["data"]]
+            == [expected["id"]]
+        )
+        assert reads["next_cursor"] == page["next_cursor"]
+        after = page["next_cursor"]
+        assert (after is not None) == (index == 0)
+
+
+async def test_read_state_without_priority_preserves_unfiltered_pages(board: Any) -> None:
+    """Guard legacy marker pages and cursor continuation when unrelated filters are present."""
+    for title in ("Older work", "Newer work"):
+        await board.request("POST", title=title)
+    path = f"/v1/projects/{board.project}/read-state?stage_id=open&limit=1"
+    ignored = (
+        "needs=input",
+        "needs=bad",
+        "needs=",
+        "needs=" + "x" * 65,
+        "owner=nobody@example.com",
+        "owner=nobody@example.com&owner=other@example.com",
+        "owner=" + "x" * 257,
+        "&".join(f"owner=person{index}@example.com" for index in range(101)),
+        "kind=unmatched",
+        "kind=" + "x" * 65,
+        "q=" + "x" * 501,
+    )
+    after = None
+    found = []
+    while True:
+        suffix = "&after=" + after if after else ""
+        baseline = await board.client.get(path + suffix, headers=AS_ALICE)
+        assert baseline.status_code == 200, baseline.text
+        for order in ("", "&order=newest"):
+            for filters in (*ignored, "&".join(ignored)):
+                filtered = await board.client.get(
+                    path + suffix + order + "&" + filters, headers=AS_ALICE
+                )
+                assert filtered.status_code == 200, filtered.text
+                assert filtered.json() == baseline.json()
+        found.extend(row["ticket_id"] for row in baseline.json()["data"])
+        after = baseline.json()["next_cursor"]
+        if after is None:
+            break
+    assert len(found) == 2
+
+
+async def test_unfiltered_listing_and_summary_ignore_unused_parameters(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guard successful legacy responses when unused filters exceed the new mode's limits."""
+    observed_at = time.time()
+    monkeypatch.setattr(time, "time", lambda: observed_at)
+    await board.request("POST", title="Example work")
+    for suffix, ignored in (
+        (
+            "",
+            ("q=ignored", "q=" + "x" * 501, "&".join(["q=ignored"] * 101)),
+        ),
+        (
+            "/summary",
+            (
+                "group=other",
+                "group=" + "x" * 65,
+                "kind=" + "x" * 65,
+                "&".join(["group=other&kind=" + "x" * 65] * 101),
+            ),
+        ),
+    ):
+        baseline = await board.request("GET", suffix)
+        for size in (1, 2):
+            for filters in combinations(ignored, size):
+                actual = await board.request("GET", suffix + "?" + "&".join(filters))
+                assert actual == baseline
+
+
+@pytest.mark.parametrize("count", [5, 6])
+async def test_priority_routes_bound_raw_values(board: Any, count: int) -> None:
+    """Guard the raw priority budget across routes, including duplicate-only requests."""
+    query = "&".join(["priority=1"] * count)
+    for path in (
+        f"/v1/projects/{board.project}/tickets?stage_id=open&",
+        f"/v1/projects/{board.project}/tickets/summary?",
+        f"/v1/projects/{board.project}/tickets/counts?",
+        f"/v1/projects/{board.project}/read-state?stage_id=open&",
+    ):
+        response = await board.client.get(path + query, headers=AS_ALICE)
+        assert response.status_code == (200 if count == 5 else 400), response.text
+        if count == 5:
+            assert response.json()["applied_priorities"] == [1]
+        else:
+            assert response.json()["detail"] == "Select at most 5 priority values"

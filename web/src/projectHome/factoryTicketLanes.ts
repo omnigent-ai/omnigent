@@ -1,7 +1,10 @@
-import { infiniteQueryOptions } from "@tanstack/react-query";
+import { infiniteQueryOptions, queryOptions } from "@tanstack/react-query";
 import {
   factoryKeys,
   listTicketLanes,
+  getTicketSummary,
+  getTicketCounts,
+  type TicketActions,
   type TicketGroup,
   type TicketGroupLane,
 } from "@/lib/factoryApi";
@@ -44,5 +47,27 @@ export function ticketLaneQuery(projectId: string, group: TicketGroup, viewerId:
     getNextPageParam: (page) => page.next_cursor,
     gcTime: 0,
     retry: (failures: number, error: Error) => failures < 3 && isRetryableRequestError(error),
+  });
+}
+
+/** Stage totals follow the same applied filters as stage pages. */
+export function ticketStageCountQuery(
+  projectId: string,
+  viewerId: string | null,
+  actions: TicketActions,
+  search: string,
+) {
+  return queryOptions({
+    queryKey: [...factoryKeys.boardView(projectId, viewerId, actions), "summary", search],
+    queryFn: ({ signal }) =>
+      actions.priority !== undefined
+        ? getTicketCounts(projectId, null, [], signal, actions)
+        : getTicketSummary(projectId, actions, search || undefined, signal),
+    staleTime: 0,
+    ...(actions.priority === undefined
+      ? {}
+      : {
+          retry: (failures: number, error: Error) => failures < 3 && isRetryableRequestError(error),
+        }),
   });
 }

@@ -27,3 +27,47 @@ it.each([
     }),
   );
 });
+
+it.each([undefined, [], [1], [0, 1, 4], ["0", "1"]])(
+  "refuses missing or mismatched Priority echoes %s on every stage response",
+  async (applied_priorities) => {
+    const requests = serveFactoryHttp(() =>
+      Response.json({ data: [], stages: [], lanes: [], next_cursor: null, applied_priorities }),
+    );
+    const { getReadState, getTicketSummary, getTicketCounts } = await import("./factoryApi");
+    const actions = { priority: [0, 1] };
+    await Promise.all(
+      [
+        listTickets(PROJECT, "open", null, actions),
+        getReadState(PROJECT, "open", null, actions),
+        getTicketSummary(PROJECT, actions),
+        getTicketCounts(PROJECT, null, [], undefined, actions),
+      ].map(async (read) =>
+        expect(read).rejects.toMatchObject({
+          status: 409,
+          message: "This server can't filter tickets by Priority.",
+        }),
+      ),
+    );
+    expect(requests).toHaveLength(4);
+    expect(requests.every((url) => url.searchParams.getAll("priority").join() === "0,1")).toBe(
+      true,
+    );
+  },
+);
+
+it("accepts exactly applied priorities in any echo order and separates cached selections", async () => {
+  serveFactoryHttp(() =>
+    Response.json({ data: [], next_cursor: null, applied_priorities: [1, 0] }),
+  );
+  await expect(listTickets(PROJECT, "open", null, { priority: [0, 1, 0] })).resolves.toMatchObject({
+    data: [],
+  });
+  const { factoryKeys } = await import("./factoryApi");
+  expect(factoryKeys.boardView(PROJECT, "viewer", { priority: [0, 1] })).not.toEqual(
+    factoryKeys.boardView(PROJECT, "viewer", { priority: [1] }),
+  );
+  expect(factoryKeys.boardView(PROJECT, "viewer", { priority: [1, 0] })).toEqual(
+    factoryKeys.boardView(PROJECT, "viewer", { priority: [0, 1] }),
+  );
+});

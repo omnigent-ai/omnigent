@@ -450,6 +450,7 @@ export interface TicketActions {
   owner?: string | readonly string[];
   /** Stage lists only; kind counts use group=kind and value instead. */
   kind?: string;
+  priority?: readonly number[];
   onUnsupportedOwnerFilter?: () => void;
 }
 
@@ -465,11 +466,25 @@ function ownerFiltered<T>(value: T, actions: TicketActions): T {
     actions.onUnsupportedOwnerFilter?.();
     throw new ApiError("This server can filter by one owner at a time.", 409, null);
   }
+  if (actions.priority !== undefined) {
+    const levels = [...new Set(actions.priority)];
+    const echo = (value as { applied_priorities?: unknown }).applied_priorities;
+    if (
+      !Array.isArray(echo) ||
+      echo.length !== levels.length ||
+      levels.some((level) => !echo.includes(level))
+    )
+      throw new ApiError("This server can't filter tickets by Priority.", 409, null);
+  }
   return value;
 }
 
 function actionParams(actions: TicketActions) {
-  return { needs: actions.needs, ...(actions.owner !== undefined ? { owner: actions.owner } : {}) };
+  return {
+    needs: actions.needs,
+    priority: actions.priority?.map(String),
+    ...(actions.owner !== undefined ? { owner: actions.owner } : {}),
+  };
 }
 
 /** Unknown cells make an aggregate unknown; capped cells keep their continuation mark. */
@@ -566,7 +581,25 @@ export const factoryKeys = {
       actions.needs ?? null,
       actions.owner ?? null,
       ...(actions.kind === undefined ? [] : ["kind", actions.kind]),
+      ...(actions.priority === undefined
+        ? []
+        : ["priority", [...new Set(actions.priority)].toSorted()]),
     ] as const,
+  boardStageLanes: (projectId: string, viewer: string | null) => {
+    const prefix = factoryKeys.boardView(projectId, viewer, {}).slice(0, -2);
+    return ({ queryKey }: { queryKey: readonly unknown[] }) => {
+      if (!prefix.every((part, index) => queryKey[index] === part)) return false;
+      const [needs, owner, segment, priorities, lane] = queryKey.slice(prefix.length);
+      return (
+        owner === null &&
+        ((needs === null && segment === "lane") ||
+          ((needs === null || typeof needs === "string") &&
+            segment === "priority" &&
+            Array.isArray(priorities) &&
+            lane === "lane"))
+      );
+    };
+  },
   boardReadState: (projectId: string, viewer: string | null) =>
     [
       "factory",
@@ -1290,19 +1323,35 @@ export function listTicketLanes(
 /** Most lanes one counts request takes. */
 export const TICKET_COUNTS_MAX_LANES = 8;
 
-/** How many tickets each of *values*' lanes holds in each stage, at most 8 lanes. */
+/** Counts grouped cells, or stage totals with `group=null` and a Priority selection. */
+export function getTicketCounts(
+  projectId: string,
+  group: null,
+  values: readonly string[],
+  signal?: AbortSignal,
+  actions?: TicketActions,
+): Promise<{ stages: StageCount[] }>;
 export function getTicketCounts(
   projectId: string,
   group: TicketGroup,
   values: readonly string[],
   signal?: AbortSignal,
+  actions?: TicketActions,
+): Promise<TicketGroupCounts>;
+export function getTicketCounts(
+  projectId: string,
+  group: TicketGroup | null,
+  values: readonly string[],
+  signal?: AbortSignal,
   actions: TicketActions = {},
-): Promise<TicketGroupCounts> {
+): Promise<TicketGroupCounts | { stages: StageCount[] }> {
   const path = projectPath(
     projectId,
-    `/tickets/counts${query({ group, value: values, ...actionParams(actions) })}`,
+    `/tickets/counts${query({ group, value: group === null ? undefined : values, ...actionParams(actions) })}`,
   );
-  return request<TicketGroupCounts>(path, { signal }).then((page) => ownerFiltered(page, actions));
+  return request<TicketGroupCounts | { stages: StageCount[] }>(path, { signal }).then((page) =>
+    ownerFiltered(page, actions),
+  );
 }
 
 /** A capped count as shown: "100+" past the cap. */
@@ -1315,10 +1364,14 @@ export function getReadState(
   projectId: string,
   stageId: string,
   after: string | null,
+  actions: TicketActions = {},
 ): Promise<Page<TicketReadState>> {
-  return request(
-    projectPath(projectId, `/read-state${query({ stage_id: stageId, after, limit: PAGE })}`),
-  );
+  return request<Page<TicketReadState>>(
+    projectPath(
+      projectId,
+      `/read-state${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions) })}`,
+    ),
+  ).then((page) => ownerFiltered(page, actions));
 }
 
 /** Tickets whose title or description holds every word of *q*, newest first. */

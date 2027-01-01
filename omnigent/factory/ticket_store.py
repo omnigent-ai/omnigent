@@ -184,6 +184,8 @@ FILTER_NULL = ""
 FILTER_LANES_MAX = 50
 #: Most lanes one count call reads, each across the project's stages.
 FILTER_COUNT_LANES_MAX = 8
+#: Most source rows each count transaction examines.
+COUNT_TRANSACTION_MAX_ROWS = 10_001
 #: MySQL collations that compare owner ids exactly: by code point, without padding.
 EXACT_MYSQL_COLLATIONS = frozenset({"utf8mb4_0900_bin"})
 #: How long a store trusts its last look at the owner column's collation, so a change to
@@ -290,6 +292,15 @@ class FilterLanes:
     values: list[str]
     has_none: bool
     has_more: bool
+
+
+def priority_levels(levels: Sequence[int] | None) -> tuple[int, ...] | None:
+    """Validate and canonicalize a priority selection in work order."""
+    if levels is None:
+        return None
+    if not levels or any(type(level) is not int or level not in range(5) for level in levels):
+        raise TicketStoreError("Select at least one priority level, integers 0 through 4")
+    return tuple(level for level in (1, 2, 3, 4, 0) if level in levels)
 
 
 def ticket_filter(*, owner: OwnerSelection = None, kind: str | None = None) -> TicketFilter | None:
@@ -1411,6 +1422,7 @@ class SqlAlchemyProjectTicketStore:
         order: Literal["newest", "priority"] = "newest",
         owner: OwnerSelection = None,
         kind: str | None = None,
+        priority: Sequence[int] | None = None,
         stage_ids: Sequence[str] = (),
         after: str | None = None,
         limit: int = 50,
@@ -1423,6 +1435,7 @@ class SqlAlchemyProjectTicketStore:
             order=order,
             owner=owner,
             kind=kind,
+            priority=priority,
             stage_ids=stage_ids,
             after=after,
             limit=limit,
@@ -1668,6 +1681,7 @@ class SqlAlchemyProjectTicketStore:
         order: Literal["newest", "priority"] = "newest",
         owner: OwnerSelection = None,
         kind: str | None = None,
+        priority: Sequence[int] | None = None,
         stage_ids: Sequence[str] = (),
         after: str | None = None,
         limit: int = 50,
@@ -1679,6 +1693,7 @@ class SqlAlchemyProjectTicketStore:
             order=order,
             owner=owner,
             kind=kind,
+            priority=priority,
             stage_ids=stage_ids,
             after=after,
             limit=limit,
@@ -1693,6 +1708,7 @@ class SqlAlchemyProjectTicketStore:
         order: Literal["newest", "priority"] = "newest",
         owner: OwnerSelection = None,
         kind: str | None = None,
+        priority: Sequence[int] | None = None,
         stage_ids: Sequence[str] = (),
         after: str | None = None,
         limit: int = 50,
@@ -1701,7 +1717,8 @@ class SqlAlchemyProjectTicketStore:
         """A project's tickets, optionally in one stage and one indexed lane.
 
         Newest first by default; priority order requires a stage and no lane, and merges
-        bounded ranges of ``ix_project_tickets_stage_priority`` in work order.
+        bounded ranges of ``ix_project_tickets_stage_priority`` in work order. A
+        priority selection uses one range per chosen level, in either listing order.
         Unfiltered, served by ``ix_project_tickets_stage`` or ``ix_project_tickets_created``.
         With *owner* or *kind* (see :func:`ticket_filter`), each stage is one range of
         the corresponding filter index: *stage_id*, or else each of the project's
@@ -1716,13 +1733,27 @@ class SqlAlchemyProjectTicketStore:
         limit = _page_limit(limit, TICKET_PAGE_MAX)
         if order not in ("newest", "priority"):
             raise TicketStoreError("Choose newest or priority order")
+        levels = priority_levels(priority)
+        if levels is not None and (stage_id is None or owner is not None or kind is not None):
+            raise TicketStoreError("priority requires stage_id and no owner or kind filter")
         if order == "priority":
             if stage_id is None or owner is not None or kind is not None:
                 raise TicketStoreError(
                     "priority order requires stage_id and no owner or kind filter"
                 )
             return self._list_by_priority(
-                project_id, stage_id, after, limit, include_roles=include_roles
+                project_id, stage_id, after, limit, include_roles=include_roles, levels=levels
+            )
+        if levels is not None:
+            assert stage_id is not None
+            return self._list_by_priority(
+                project_id,
+                stage_id,
+                after,
+                limit,
+                include_roles=include_roles,
+                levels=levels,
+                newest=True,
             )
         lane = ticket_filter(owner=owner, kind=kind)
         cursor = None
@@ -1784,12 +1815,17 @@ class SqlAlchemyProjectTicketStore:
         limit: int,
         *,
         include_roles: bool,
+        levels: tuple[int, ...] | None = None,
+        newest: bool = False,
     ) -> tuple[Page[Ticket], dict[str, str | EnvelopeDecodeError]]:
-        """Merge five bounded index ranges, then open only the requested page in one query."""
-        levels = (1, 2, 3, 4, 0)
+        """Merge bounded level ranges, then open only the requested page by primary key."""
+        levels = levels if levels is not None else (1, 2, 3, 4, 0)
         cursor = None
         first = 0
-        if after is not None:
+        if after is not None and newest:
+            created_at, last_id = _split_cursor(after, 2)
+            cursor = (_cursor_int(created_at), _require_id(last_id, "cursor"))
+        elif after is not None:
             prefix, level, created_at, last_id = _split_cursor(after, 4)
             priority = _cursor_int(level, bits=32)
             if prefix != "p" or priority not in levels:
@@ -1805,7 +1841,7 @@ class SqlAlchemyProjectTicketStore:
                     SqlProjectTicket.project_id == project_id,
                     SqlProjectTicket.stage_id == stage_id,
                     SqlProjectTicket.priority == priority,
-                    *(self._newest_after(cursor) if index == 0 else ()),
+                    *(self._newest_after(cursor) if newest or index == 0 else ()),
                 )
                 .with_hint(
                     SqlProjectTicket,
@@ -1820,7 +1856,11 @@ class SqlAlchemyProjectTicketStore:
 
         def ordering(columns: Any) -> tuple[Any, ...]:
             return (
-                case((columns.priority == 0, 5), else_=columns.priority),
+                *(
+                    (case((columns.priority == 0, 5), else_=columns.priority),)
+                    if not newest
+                    else ()
+                ),
                 columns.created_at.desc(),
                 columns.id.desc(),
             )
@@ -1843,7 +1883,9 @@ class SqlAlchemyProjectTicketStore:
         next_cursor = None
         if len(rows) > limit and tickets:
             last = tickets[-1]
-            next_cursor = f"p:{last.priority}:{ticket_cursor(last)}"
+            next_cursor = (
+                ticket_cursor(last) if newest else f"p:{last.priority}:{ticket_cursor(last)}"
+            )
         return Page(tickets, next_cursor), names
 
     def _open_page(
@@ -2006,33 +2048,55 @@ class SqlAlchemyProjectTicketStore:
         return counts
 
     def stage_counts(
-        self, project_id: str, stage_ids: Sequence[str], *, cap: int
+        self,
+        project_id: str,
+        stage_ids: Sequence[str],
+        *,
+        cap: int,
+        priority: Sequence[int] | None = None,
     ) -> dict[str, int]:
         """How many of a project's tickets are in each of *stage_ids*, counting at most
         ``cap + 1`` in each, so a count above *cap* means "more than *cap*".
 
-        Each count is one bounded range of ``ix_project_tickets_stage``.
+        SQL counts capped ranges of ``ix_project_tickets_stage`` or
+        ``ix_project_tickets_stage_priority``. Each stage uses one statement so moving
+        between selected priorities cannot change its total. Priority counts batch stages
+        by transaction budget. Unfiltered counts use one session for all stages.
         """
         project_id = _require_id(project_id, "project")
+        levels = priority_levels(priority)
+        stages = list(dict.fromkeys(stage_ids))
+        if len(stages) > STAGES_MAX:
+            raise TicketStoreError(f"count at most {STAGES_MAX} stages")
+        if not 0 <= cap < COUNT_TRANSACTION_MAX_ROWS:
+            raise TicketStoreError(
+                f"count cap must be between 0 and {COUNT_TRANSACTION_MAX_ROWS - 1}"
+            )
+        stages_per_session = (
+            len(stages) or 1 if levels is None else COUNT_TRANSACTION_MAX_ROWS // (cap + 1)
+        )
+        index = (
+            "ix_project_tickets_stage_priority"
+            if levels is not None
+            else "ix_project_tickets_stage"
+        )
         counts: dict[str, int] = {}
-        with self._session("count_tickets_by_stage") as session:
-            for stage_id in dict.fromkeys(stage_ids):
-                in_stage = (
-                    select(SqlProjectTicket.id)
-                    .with_hint(
-                        SqlProjectTicket,
-                        "FORCE INDEX (ix_project_tickets_stage)",
-                        dialect_name="mysql",
+        for offset in range(0, len(stages), stages_per_session):
+            with self._session("count_tickets_by_stage") as session:
+                for stage_id in stages[offset : offset + stages_per_session]:
+                    query = (
+                        select(SqlProjectTicket.id)
+                        .with_hint(
+                            SqlProjectTicket, f"FORCE INDEX ({index})", dialect_name="mysql"
+                        )
+                        .where(*_project_scope(project_id), SqlProjectTicket.stage_id == stage_id)
+                        .limit(cap + 1)
                     )
-                    .where(
-                        SqlProjectTicket.workspace_id == current_workspace_id(),
-                        SqlProjectTicket.project_id == project_id,
-                        SqlProjectTicket.stage_id == stage_id,
+                    if levels is not None:
+                        query = query.where(SqlProjectTicket.priority.in_(levels))
+                    counts[stage_id] = (
+                        session.scalar(select(func.count()).select_from(query.subquery())) or 0
                     )
-                    .limit(cap + 1)
-                    .subquery()
-                )
-                counts[stage_id] = session.scalar(select(func.count()).select_from(in_stage)) or 0
         return counts
 
     def update_ticket(
