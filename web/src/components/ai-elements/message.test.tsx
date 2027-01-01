@@ -21,6 +21,7 @@ import { setEmbedRoot } from "@/lib/host";
 import { useChatStore } from "@/store/chatStore";
 import { MermaidPreview } from "@/shell/MermaidPreview";
 import { ShellCommandContext } from "@/shell/ShellCommandContext";
+import { MermaidBlock } from "./MermaidBlock";
 import { Reasoning, ReasoningContent } from "./reasoning";
 import {
   hasOpenCodeFence,
@@ -439,12 +440,12 @@ describe.each([true, false])("Mermaid fullscreen (embedded=%s)", (embedded) => {
         await waitFor(
           () => {
             expect(container.querySelector('svg[id^="mermaid-"]')).not.toBeNull();
+            expect(screen.getAllByTitle("View fullscreen")).toHaveLength(1);
           },
           { timeout: 10_000 },
         );
         const svg = container.querySelector('svg[id^="mermaid-"]')!;
         expect(svg.textContent).toContain("Alpha");
-        expect(screen.getAllByTitle("View fullscreen")).toHaveLength(1);
         fireEvent.click(screen.getByTitle("View fullscreen"));
         const exit = screen.getByTitle("Exit fullscreen");
         const overlay = exit.parentElement!;
@@ -467,6 +468,23 @@ describe.each([true, false])("Mermaid fullscreen (embedded=%s)", (embedded) => {
     },
     15_000,
   );
+});
+
+it("keeps an open Mermaid fullscreen view while the diagram redraws", async () => {
+  const drawn = (
+    <svg id="mermaid-redraw">
+      <text>Alpha</text>
+    </svg>
+  );
+  const { rerender } = render(<MermaidBlock block={drawn} />);
+  fireEvent.click(await screen.findByTitle("View fullscreen"));
+
+  rerender(<MermaidBlock block={<span>Loading diagram...</span>} />);
+  await waitFor(() => expect(screen.queryByTitle("View fullscreen")).toBeNull());
+  expect(screen.getByTitle("Exit fullscreen")).toBeInTheDocument();
+
+  rerender(<MermaidBlock block={drawn} />);
+  expect(await screen.findByTitle("View fullscreen")).toBeInTheDocument();
 });
 
 describe("a streaming Mermaid fence", () => {

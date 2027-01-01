@@ -34,7 +34,14 @@ export function isMermaidPre(children: ReactNode): boolean {
 }
 
 // Reuse the sanitized inline SVG without rerunning Mermaid or copying toolbar icons.
-function MermaidFullscreen({ blockRef }: { blockRef: RefObject<HTMLDivElement | null> }) {
+// The open view is a snapshot, so it stays open while the trigger hides during a redraw.
+function MermaidFullscreen({
+  blockRef,
+  hasDiagram,
+}: {
+  blockRef: RefObject<HTMLDivElement | null>;
+  hasDiagram: boolean;
+}) {
   const [svgMarkup, setSvgMarkup] = useState<string | null>(null);
   const close = useCallback(() => setSvgMarkup(null), []);
   useMarkFullscreenOverlayOpen(svgMarkup != null);
@@ -94,17 +101,21 @@ function MermaidFullscreen({ blockRef }: { blockRef: RefObject<HTMLDivElement | 
 
   return (
     <>
-      <Button
-        aria-label="View fullscreen"
-        className="size-6 bg-sidebar/80 text-muted-foreground hover:bg-sidebar/80 hover:text-foreground dark:hover:bg-sidebar/80 supports-[backdrop-filter]:bg-sidebar/70 supports-[backdrop-filter]:backdrop-blur"
-        onClick={openFullscreen}
-        size="icon-sm"
-        title="View fullscreen"
-        type="button"
-        variant="ghost"
-      >
-        <FullscreenIcon />
-      </Button>
+      {hasDiagram && (
+        <div className="absolute top-2 right-2 z-20 flex items-center rounded-md border border-sidebar bg-sidebar/80 px-1.5 py-1 supports-[backdrop-filter]:bg-sidebar/70 supports-[backdrop-filter]:backdrop-blur">
+          <Button
+            aria-label="View fullscreen"
+            className="size-6 bg-sidebar/80 text-muted-foreground hover:bg-sidebar/80 hover:text-foreground dark:hover:bg-sidebar/80 supports-[backdrop-filter]:bg-sidebar/70 supports-[backdrop-filter]:backdrop-blur"
+            onClick={openFullscreen}
+            size="icon-sm"
+            title="View fullscreen"
+            type="button"
+            variant="ghost"
+          >
+            <FullscreenIcon />
+          </Button>
+        </div>
+      )}
       {overlay}
     </>
   );
@@ -171,11 +182,7 @@ export function MermaidBlock({
       data-has-diagram={hasDiagram || undefined}
     >
       {block}
-      {hasDiagram && (
-        <div className="absolute top-2 right-2 z-20 flex items-center rounded-md border border-sidebar bg-sidebar/80 px-1.5 py-1 supports-[backdrop-filter]:bg-sidebar/70 supports-[backdrop-filter]:backdrop-blur">
-          <MermaidFullscreen blockRef={blockRef} />
-        </div>
-      )}
+      <MermaidFullscreen blockRef={blockRef} hasDiagram={hasDiagram} />
     </div>
   );
 }
