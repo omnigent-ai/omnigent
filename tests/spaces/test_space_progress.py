@@ -747,8 +747,8 @@ def test_progress_rules_without_the_store():
         now=NOW + 10,
     )
     assert resumed_root.status == "running"
-    # The owner is loaded only to explain a failure; as on main, it does not keep a failed
-    # assigned worker's action open.
+    # The owner is loaded only to explain a failure; it does not keep a failed assigned worker's
+    # action open.
     assigned_failed_child = derive_progress(
         {"state": "queued", "session_id": "s_native"},
         Delivery("s_space", NOW),
@@ -1024,6 +1024,56 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
     assert before_incomplete_deadline.reason == "sessions_not_all_read"
     assert nested_states[nested_worker.id].runner_owner_id is None
     assert not nested_states[nested_worker.id].runner_online
+
+    # A restart whose new runner failed to start the harness: the runner stays connected, but
+    # the native child that ran on the old runner was never started again there.
+    restart_now = int(time.time())
+    failed_restart = store.create_conversation(title="Failed restart", runner_id="runner_new")
+    stale_mirror = store.create_conversation(
+        title="Old native worker",
+        kind="sub_agent",
+        parent_conversation_id=failed_restart.id,
+        runner_id="runner_dead",
+        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+    )
+    # Control: the owner's turn failed, but its native child still runs on the same runner.
+    failed_turn = store.create_conversation(title="Failed turn", runner_id="runner_shared")
+    shared_mirror = store.create_conversation(
+        title="Background native worker",
+        kind="sub_agent",
+        parent_conversation_id=failed_turn.id,
+        runner_id="runner_shared",
+        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+    )
+    store.touch_runner_liveness(["runner_new", "runner_shared"], restart_now)
+    store.touch_runner_liveness(["runner_dead"], restart_now - 3600)
+    for session_id, status in (
+        (failed_restart.id, "failed"),
+        (stale_mirror.id, "running"),
+        (failed_turn.id, "failed"),
+        (shared_mirror.id, "running"),
+    ):
+        store.set_session_live_status(session_id, status)
+
+    restart_states = reader.read([failed_restart.id, failed_turn.id])
+    assert restart_states[stale_mirror.id].runner_owner_id == failed_restart.id
+    assert not restart_states[stale_mirror.id].runner_online
+    assert restart_states[shared_mirror.id].runner_online
+
+    def progress_of(root_id: str) -> progress_module.ActionProgress:
+        return derive_progress(
+            {"state": "queued"},
+            Delivery(root_id, restart_states[root_id].created_at),
+            sessions=restart_states,
+            earlier_open=False,
+            next_delivered_at=None,
+            now=restart_now,
+        )
+
+    assert progress_of(failed_restart.id) == progress_module.ActionProgress(
+        "interrupted", "session_failed", (failed_restart.id, stale_mirror.id)
+    )
+    assert progress_of(failed_turn.id).status == "running"
 
 
 @pytest.mark.parametrize("many_sessions", [False, True], ids=["few", "many_sessions"])

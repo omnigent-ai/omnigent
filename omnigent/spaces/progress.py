@@ -547,25 +547,43 @@ class SessionStateReader:
             for session_id in native_subagents
             if (owner := native_runner_owner(session_id)) is not None
         }
+        # An owner that failed on another runner never started the child again there, so the
+        # child keeps its own (old runner's) evidence; one that shares the runner still runs it.
+        inherits_owner_liveness = {
+            session_id
+            for session_id, owner_id in native_runner_owners.items()
+            if not (
+                _session_status_from_cache(owner_id, conversations[owner_id].live_status)
+                == "failed"
+                and conversations[session_id].runner_id != conversations[owner_id].runner_id
+            )
+        }
 
         def runner_online(session_id: str) -> bool:
             # Children run in their parent's runner and may carry no stamp of their own. A
             # tree with no stamp is online only when nothing in it is bound to a runner or
             # host, which means it runs in-process; the silent-running limit still applies.
             # Only the parent link is followed: an independent session started by a child has
-            # its own runner, so its creator's heartbeat says nothing about it. An unresolved
-            # native owner keeps the child's own liveness evidence.
+            # its own runner, so its creator's heartbeat says nothing about it. A native child
+            # whose owner is unresolved, or failed on another runner, keeps its own evidence.
+            if session_id in native_runner_owners and session_id not in inherits_owner_liveness:
+                if session_id in own_liveness:
+                    return own_liveness[session_id]
+                if session_id in hosted:
+                    return False
             seen: set[str] = set()
             chain: list[str] = []
             current: str | None = session_id
             while current is not None and current not in seen:
-                if current in own_liveness and current not in native_runner_owners:
+                if current in own_liveness and current not in inherits_owner_liveness:
                     return own_liveness[current]
                 seen.add(current)
                 chain.append(current)
                 parent = conversations.get(current)
                 current = parent.parent_conversation_id if parent is not None else None
-            return not any(link in hosted and link not in native_runner_owners for link in chain)
+            return not any(
+                link in hosted and link not in inherits_owner_liveness for link in chain
+            )
 
         states = SessionStates()
         states.complete = complete
