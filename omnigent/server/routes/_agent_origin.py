@@ -332,13 +332,16 @@ def require_agent_origin(
     auth_off = auth_provider is None or owner == RESERVED_USER_LOCAL
     if not required and (auth_off or ORCHESTRATION_SOURCE_HEADER not in request.headers):
         return None
+    from omnigent.server.agent_session_scope import AUTOMATION_SOURCE_LABEL_KEYS
+
+    # The session-scope cache and automation checks reuse this source row.
     origin = resolve_agent_origin(
         request,
         owner=owner,
         auth_provider=auth_provider,
         conversation_store=conversation_store,
         permission_store=permission_store,
-        extra_label_keys=extra_label_keys,
+        extra_label_keys=tuple(dict.fromkeys((*AUTOMATION_SOURCE_LABEL_KEYS, *extra_label_keys))),
     )
     request.state.verified_agent_origin = origin
     if origin.missing is not None:
