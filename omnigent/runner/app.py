@@ -11544,6 +11544,10 @@ def create_runner_app(
     }
 
     async def _compact_session(session_id: str) -> Response:
+        if _session_harness_name(session_id) is None:
+            # A restarted runner learns an idle session's harness only from its spec.
+            with contextlib.suppress(OmnigentError, httpx.HTTPError, RuntimeError, ValueError):
+                await _resolve_session_spec_entry(session_id)
         handler = _compact_handlers.get(_session_harness_name(session_id) or "")
         return await handler(session_id) if handler is not None else Response(status_code=204)
 
