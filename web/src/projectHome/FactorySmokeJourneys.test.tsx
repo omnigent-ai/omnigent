@@ -430,6 +430,22 @@ function serve({
         page(data, rows.length > data.length ? `cursor:${data[data.length - 1].id}` : null),
       );
     }
+    if (path.startsWith(`${PROJECT}/connections/rules/`) && /^(POST|DELETE)$/.test(method)) {
+      const [id, verb] = path.slice(`${PROJECT}/connections/rules/`.length).split("/");
+      const rule = state.ruleRows.find((row) => row.id === id);
+      if (!rule) return json({ error: { code: "not_found", message: "Rule not found" } }, 404);
+      if (method === "DELETE") {
+        state.ruleRows = state.ruleRows.filter((row) => row !== rule);
+        return json({ object: "connection_rule", id, deleted: true });
+      }
+      if (verb === "repair" && state.repairFails)
+        return json({ error: { code: "conflict", message: "Repair unavailable" } }, 409);
+      // Repair leaves a usable watcher in its desired state; Pause and Resume change that state.
+      if (verb === "repair")
+        Object.assign(rule.health, { state: "healthy", action: null, reason: null });
+      else rule.desired_state = verb === "pause" ? "paused" : "active";
+      return json(rule);
+    }
     if (path.endsWith("/reply-settings") && method === "PUT") {
       if (state.refuseReplySettings)
         return json({ error: { code: "conflict", message: "Reply settings changed" } }, 409);
@@ -6159,7 +6175,8 @@ it.each(
   }
   // Row states, disclosure and refresh rules are shared; Jira covers them once.
   if (provider !== "jira") return;
-  expect(within(connectionPage).queryByText(/Connect a host/)).toBeNull();
+  // The server sends a rule's repair action only to a caller who may manage it.
+  expect(Boolean(within(connectionPage).queryByText(/Connect a host/))).toBe(owner);
   expect(row.getByText("Paused · Needs repair")).toBeVisible();
   expect(within(connectionPage).getByText("Active")).toBeVisible();
   expect(within(connectionPage).getByText("Paused", { exact: true })).toBeVisible();
@@ -6236,7 +6253,7 @@ it("shows a rule the summary doesn't list, and keeps its first page while retryi
   );
   const connectionPage = await screen.findByRole("dialog", { name: "Connections · Jira" });
   await within(connectionPage).findByText("Demo jira connection-1");
-  expect(within(connectionPage).queryByText(/Connect a host, then repair/)).toBeNull();
+  expect(within(connectionPage).getByText(/Connect a host, then repair/)).toBeVisible();
   expect(within(connectionPage).getByText("Paused · Needs repair")).toBeVisible();
   expect(within(connectionPage).queryByText("Demo jira connection-2")).toBeNull();
   expect(
@@ -6405,3 +6422,58 @@ it("hides unknown rule codes and uses the shared repair sentence for Slack", asy
     screen.getByText("Connect a host, then repair the watcher. Repair keeps it paused or active."),
   ).toBeVisible();
 });
+
+// The server's can_manage decides a rule's buttons: a team project's Manager gets them
+// without owning the project, and a reader gets none.
+it.each([true, false])(
+  "pauses, repairs and disconnects a rule with the shared buttons, canManage=%s",
+  async (canManage) => {
+    const server = serve();
+    server.permissionLevel = canManage ? LEVEL_MANAGE : LEVEL_READ;
+    server.creatorControls = canManage;
+    const rule = connectionRule("jira", canManage);
+    if (rule.can_manage) rule.health.reason = "The watcher didn't finish starting.";
+    server.ruleRows = [rule];
+    mount(
+      <FactoryConnectionsMenu
+        projectId={PROJECT_ID}
+        projectName="Payments"
+        initialStage={STAGES[0]}
+        owner={false}
+        creatorControls={canManage}
+      />,
+      projectConnectionPath("Payments", PROJECT_ID, "jira", rule.id),
+      CONNECTIONS_INFO,
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Connections · Jira" });
+    const name = rule.source_label;
+    const row = within((await within(dialog).findByText(name)).closest("li")!);
+    expect(
+      Boolean(
+        within(dialog).queryByText("Connection settings are read-only for your project role."),
+      ),
+    ).toBe(!canManage);
+    if (!canManage) {
+      expect(row.queryByRole("button", { name: /Pause|Resume|Repair|Disconnect/ })).toBeNull();
+      return;
+    }
+    expect(row.getByText(/Connect a host, then repair/)).toBeVisible();
+    fireEvent.click(row.getByText("Connection details", { exact: true }));
+    expect(row.getByText("The watcher didn't finish starting.")).toBeVisible();
+    fireEvent.click(row.getByRole("button", { name: `Resume ${name}` }));
+    await waitFor(() => expect(row.getByRole("button", { name: `Pause ${name}` })).toBeEnabled());
+    expect(row.getByText("Active · Needs repair")).toBeVisible();
+    server.repairFails = true;
+    fireEvent.click(row.getByRole("button", { name: `Repair ${name}` }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "Not saved: Repair unavailable",
+    );
+    server.repairFails = false;
+    fireEvent.click(row.getByRole("button", { name: `Repair ${name}` }));
+    await waitFor(() => expect(row.queryByRole("button", { name: `Repair ${name}` })).toBeNull());
+    expect(row.queryByText(/Connect a host/)).toBeNull();
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    fireEvent.click(row.getByRole("button", { name: `Disconnect ${name}` }));
+    expect(await within(dialog).findByText("No connections configured.")).toBeVisible();
+  },
+);

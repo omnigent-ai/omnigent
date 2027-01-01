@@ -12,7 +12,12 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ConnectionRow, ConnectionList, ConnectionListState } from "./ConnectionRow";
 import { ReplySettingsSection } from "./ReplySettingsFields";
-import { WatcherActionErrors, WatcherActions, WatcherDetails } from "./WatcherActions";
+import {
+  useWatcherWrites,
+  WatcherActionErrors,
+  WatcherActions,
+  WatcherDetails,
+} from "./WatcherActions";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
@@ -21,10 +26,7 @@ import {
   getFactoryOptInSettings,
   linkSlackChannel,
   listSlackLinks,
-  repairSlackManager,
   saveSlackReplySettings,
-  setSlackWatcherPaused,
-  unlinkSlackChannel,
   writeErrorMessage,
   type FactorySettings,
   type SlackLinkInput,
@@ -211,18 +213,7 @@ function EnabledSlackLinksSettings({
         ? 15000
         : false,
   });
-  const refresh = () =>
-    Promise.all([
-      queryClient.invalidateQueries({ queryKey: linksKey }),
-      queryClient.invalidateQueries({ queryKey: factoryKeys.connections(projectId) }),
-      queryClient.invalidateQueries({ queryKey: ["scheduled-tasks"] }),
-      queryClient.invalidateQueries({ queryKey: ["scheduled-task"] }),
-    ]);
-  const desiredState = useMutation({
-    mutationFn: ({ id, paused }: { id: string; paused: boolean }) =>
-      setSlackWatcherPaused(projectId, id, paused),
-    onSettled: refresh,
-  });
+  const { writes, refresh } = useWatcherWrites(projectId, "/slack/links", linksKey);
   const link = useMutation({
     mutationFn: (submitted: SlackLinkInput) => linkSlackChannel(projectId, submitted),
     onSuccess: async (_created, submitted) => {
@@ -235,21 +226,6 @@ function EnabledSlackLinksSettings({
           : current,
       );
     },
-  });
-  const unlink = useMutation({
-    mutationFn: async (linkId: string) => {
-      try {
-        return await unlinkSlackChannel(projectId, linkId);
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 404) return;
-        throw error;
-      }
-    },
-    onSettled: refresh,
-  });
-  const repair = useMutation({
-    mutationFn: (linkId: string) => repairSlackManager(projectId, linkId),
-    onSettled: refresh,
   });
   const currentLinks = links.data?.pages.flatMap((page) => page.data) ?? [];
   const showLinkForm =
@@ -295,18 +271,11 @@ function EnabledSlackLinksSettings({
               actions={
                 canManage && (
                   <WatcherActions
+                    id={current.id}
                     label={label}
                     desiredState={current.desired_state}
                     action={current.health?.action}
-                    pending={{
-                      desiredState: desiredState.isPending,
-                      repair: repair.isPending,
-                      remove: unlink.isPending,
-                    }}
-                    onPause={() => desiredState.mutate({ id: current.id, paused: true })}
-                    onResume={() => desiredState.mutate({ id: current.id, paused: false })}
-                    onRepair={() => repair.mutate(current.id)}
-                    onRemove={() => unlink.mutate(current.id)}
+                    writes={writes}
                   />
                 )
               }
@@ -333,10 +302,7 @@ function EnabledSlackLinksSettings({
           );
         })}
       />
-      <WatcherActionErrors
-        canManage={canManage}
-        writes={{ desiredState, repair, remove: unlink }}
-      />
+      <WatcherActionErrors writes={writes} />
 
       {showLinkForm && (
         <div className="grid gap-2 sm:grid-cols-2">

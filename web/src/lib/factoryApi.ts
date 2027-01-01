@@ -719,7 +719,8 @@ interface ConnectionRuleRead extends ReplySettingsView {
 
 interface ConnectionRuleManager extends Omit<ConnectionRuleRead, "can_manage" | "health"> {
   can_manage: true;
-  health: { state: string; action: WatcherAction | null };
+  /** `reason` says why the watcher is in its state; older servers omit it. */
+  health: { state: string; action: WatcherAction | null; reason?: string | null };
 }
 
 export type ConnectionRule = ConnectionRuleRead | ConnectionRuleManager;
@@ -1056,6 +1057,7 @@ function validateConnectionRule(rule: ConnectionRule): ConnectionRule {
     typeof rule.health?.state !== "string" ||
     (rule.health.action != null && typeof rule.health.action !== "string") ||
     (rule.can_manage && rule.health.action === undefined) ||
+    (rule.can_manage && rule.health.reason != null && typeof rule.health.reason !== "string") ||
     !Array.isArray(rule.events) ||
     !rule.events.every((event) => typeof event === "string") ||
     typeof rule.can_manage !== "boolean"
@@ -1123,40 +1125,20 @@ export function linkSlackChannel(projectId: string, link: SlackLinkInput): Promi
   return send(projectPath(projectId, "/slack/links"), "POST", link, true);
 }
 
-/** Repair the owner's automation for a linked Slack channel. */
-export function repairSlackManager(projectId: string, linkId: string): Promise<SlackLink> {
-  return send(
-    projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}/repair`),
-    "POST",
-    {},
-    true,
-  );
-}
+/** Where a project's connections of one kind live; each one owns a watcher. */
+export type WatcherBasePath = "/slack/links" | "/connections/rules";
 
-/** Change the desired watcher state through its owning channel link. */
-export function setSlackWatcherPaused(
-  projectId: string,
-  linkId: string,
-  paused: boolean,
-): Promise<SlackLink> {
-  return send(
-    projectPath(
-      projectId,
-      `/slack/links/${encodeURIComponent(linkId)}/${paused ? "pause" : "resume"}`,
-    ),
-    "POST",
-    {},
-  );
-}
-
-/** Unlink a Slack channel from a Factory project for an authorized caller. */
-export function unlinkSlackChannel(
-  projectId: string,
-  linkId: string,
-): Promise<{ id: string; deleted: boolean }> {
-  return request(projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}`), {
-    method: "DELETE",
-  });
+/** The watcher writes every connection has, addressed by the connection's id. */
+export function watcherWrites(projectId: string, basePath: WatcherBasePath) {
+  const connectionPath = (id: string, rest = "") =>
+    projectPath(projectId, `${basePath}/${encodeURIComponent(id)}${rest}`);
+  return {
+    setPaused: (id: string, paused: boolean) =>
+      send<unknown>(connectionPath(id, paused ? "/pause" : "/resume"), "POST", {}),
+    // Repair sets up the watcher beside the Lead, so it resends a refusal from another replica.
+    repair: (id: string) => send<unknown>(connectionPath(id, "/repair"), "POST", {}, true),
+    remove: (id: string) => request<unknown>(connectionPath(id), { method: "DELETE" }),
+  };
 }
 
 export function getTicketSummary(
