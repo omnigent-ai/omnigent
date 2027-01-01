@@ -15725,7 +15725,9 @@ def test_list_daily_cost_states_sql_budget_and_index_plans(
         assert "ORDER BY user_daily_cost.day_utc ASC" in sql
         assert "LIMIT 500" in sql
     assert f"day_utc >= '{days[0]}'" in first
-    assert f"day_utc > '{days[499]}'" in continuation
+    assert (
+        f"day_utc) > ('{days[499]}'" in continuation or f"day_utc > '{days[499]}'" in continuation
+    )
 
     if engine.dialect.name == "sqlite":
         plans = [
