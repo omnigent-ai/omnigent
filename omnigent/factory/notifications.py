@@ -337,7 +337,10 @@ def tool_turn(user_id: str | None, actor: Mapping[str, str] | None) -> TurnActor
 
 class DeliverTurn(Protocol):
     """Save a user turn on a session that acts as *actor*, and start delivering it;
-    whether it will be delivered. ``None`` means retry on the owning replica."""
+    whether it will be delivered. ``None`` means retry on the owning replica.
+
+    *connection_delivery* is a connection's saved ``ConnectionDelivery``, for its notice.
+    """
 
     async def __call__(
         self,
@@ -347,6 +350,7 @@ class DeliverTurn(Protocol):
         actor: TurnActor,
         stable_id: str,
         automatic: str | None,
+        connection_delivery: dict[str, str] | None = None,
     ) -> bool | None: ...
 
 
