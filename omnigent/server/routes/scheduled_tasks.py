@@ -1519,9 +1519,23 @@ def create_scheduled_tasks_router(
                 scope = request.app.state.agent_session_scope
                 origin = scope.automation_origin(request)
                 if origin is not None and origin.source is not None:
-                    resolved, _ = scope.filed_project(origin.source.id, loaded=origin.source)
+                    resolved, project_id = scope.filed_project(
+                        origin.source.id, loaded=origin.source
+                    )
                     if not resolved:
                         raise OmnigentError(APPROVAL_SKIP_ERROR, code=ErrorCode.INVALID_INPUT)
+                    if project_id is not None:
+                        ordinary = request.scope.get("agent_scope_ordinary_projects", {}).get(
+                            project_id
+                        )
+                        if ordinary is None:
+                            # A filing whose project row is gone can't prove it's ordinary.
+                            filed = factory.project(project_id, refresh_gate=False)
+                            ordinary = filed is not None and not factory_config_enabled(
+                                filed.config
+                            )
+                        if not ordinary:
+                            raise OmnigentError(APPROVAL_SKIP_ERROR, code=ErrorCode.INVALID_INPUT)
             return None
         if not factory.enabled_for(project.user_id):
             return None
