@@ -140,6 +140,30 @@ function createReactChunkCheck(paths: ReactPaths): Plugin {
   };
 }
 
+// What the React 19 entry imports statically, filled once the build has loaded every module.
+const react19EntryModules = new Set<string>();
+
+/** Whether the React 19 entry imports `id` statically. Such a module must stay out of the app's chunks. */
+export const isReact19EntryModule = (id: string) => react19EntryModules.has(id);
+
+function collectReact19EntryModules(): Plugin {
+  return {
+    name: "collect-react19-entry-modules",
+    buildEnd() {
+      react19EntryModules.clear();
+      const queue = [...this.getModuleIds()].filter((id) =>
+        normalizeModuleId(id).endsWith("/src/reactOverride/react19Entry.ts"),
+      );
+      while (queue.length) {
+        const id = queue.pop()!;
+        if (react19EntryModules.has(id)) continue;
+        react19EntryModules.add(id);
+        queue.push(...(this.getModuleInfo(id)?.importedIds ?? []));
+      }
+    },
+  };
+}
+
 export function checkReactChunks(webDir: string): Plugin {
   return createReactChunkCheck(resolveReactPaths(webDir));
 }
@@ -246,7 +270,7 @@ function reactOverrideConfig(webDir: string, command: "build" | "serve") {
     aliases,
     plugins: [
       react19InternalAliases(paths),
-      ...(command === "build" ? [createReactChunkCheck(paths)] : []),
+      ...(command === "build" ? [collectReact19EntryModules(), createReactChunkCheck(paths)] : []),
       holdAppInHtml(command),
     ],
     optimizeDeps: {

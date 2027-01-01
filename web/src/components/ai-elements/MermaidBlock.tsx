@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 import type { ComponentProps, ReactNode, RefObject } from "react";
 import { cloneElement, isValidElement, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { preloadMermaid } from "./mermaidPlugin";
 
 // Streamdown portals fullscreen to document.body, outside the embed's scoped CSS.
 export const MERMAID_NO_FULLSCREEN = { fullscreen: false } as const;
@@ -143,6 +144,9 @@ export function MermaidBlock({
 }) {
   const blockRef = useRef<HTMLDivElement>(null);
   useMermaidDrawn(blockRef, onDrawn);
+  useEffect(() => {
+    void preloadMermaid();
+  }, []);
   return (
     <div ref={blockRef} className={cn("chat-mermaid relative", className)}>
       {block}

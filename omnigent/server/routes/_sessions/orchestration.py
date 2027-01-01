@@ -186,7 +186,7 @@ from omnigent.server._elicitation_registry import (
     _PreResolvedHarnessElicitation,
 )
 from omnigent.server.activity_logging import log_activity
-from omnigent.server.agent_session_scope import require_session_scope
+from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
@@ -583,6 +583,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    TIMER_WAKE_FAILURE_LABEL_PREFIX,
     CleanupArchivedLaunchError,
     ConversationNotFoundError,
     NameAlreadyExistsError,
@@ -1648,6 +1649,7 @@ _VIEWER_FILTERED_LABEL_KEYS = frozenset(
 _VIEWER_FILTERED_LABEL_PREFIXES = (
     FAMILY_PIN_LABEL_PREFIX,
     LOOP_TIMER_LABEL_PREFIX,  # Server-owned and per user; clients must not copy these.
+    TIMER_WAKE_FAILURE_LABEL_PREFIX,
     PROFILE_LABEL_PREFIX,
     f"{PINNED_LABEL_KEY}.",
     f"{MUTED_LABEL_KEY}.",
@@ -5132,7 +5134,7 @@ async def _persist_external_conversation_item_unlocked(
                 _logger,
                 "native_input_settled",
                 session_id=session_id,
-                attributes=pending_inputs.delivery_attributes(skipped),
+                attributes=pending_inputs.missing_native_record_attributes(skipped),
                 outcome="skipped_without_native_record",
                 item_id=persisted_user.id,
                 error_item_id=persisted_error.id,
@@ -8131,6 +8133,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     app_state: Any,
     conversation_store: ConversationStore,
     request: Any = None,
+    keyed_wake: bool | None = None,
     request_driven: bool | None = None,
     unattended: bool = False,
     launch_wait_s: float | None = None,
@@ -8162,6 +8165,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     :param app_state: ``request.app.state`` — supplies stores and registries.
     :param conversation_store: Store holding the session row.
     :param request: The client request that triggered the wake, or ``None``.
+    :param keyed_wake: Route by the host's own id; ``None`` decides from labels and request.
     :param request_driven: Whether a client request started this wake, when a caller
         already decided it; see :func:`_maybe_relaunch_managed_sandbox`.
     :param unattended: Whether no user is waiting on the wake; see
@@ -8299,7 +8303,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         conv=conv,
         app_state=app_state,
         conversation_store=conversation_store,
-        keyed_wake=_managed_wake_is_keyed(conv, request),
+        keyed_wake=(_managed_wake_is_keyed(conv, request) if keyed_wake is None else keyed_wake),
         request_driven=isinstance(request, Request) if request_driven is None else request_driven,
         unattended=unattended,
         launch_wait_s=launch_wait_s,
@@ -8318,6 +8322,7 @@ async def ensure_runner_connected(
     runner_router: RunnerRouter | None,
     raise_host_refusal: bool = False,
     request: Any = None,
+    keyed_wake: bool | None = None,
     request_driven: bool | None = None,
     unattended: bool = False,
     runner_only: bool = False,
@@ -8369,6 +8374,7 @@ async def ensure_runner_connected(
     :param request: The client's HTTP request, or ``None`` for server-internal
         callers. A request's routing key guards any wake (see
         :func:`_raise_if_managed_wake_misses_host_tunnel`).
+    :param keyed_wake: Route by the host's own id; ``None`` decides from labels and request.
     :param request_driven: Whether a client request started any wake, for a caller
         that has one but passes no *request*; ``None`` decides it from *request*.
     :param unattended: Whether no user is waiting, e.g. an automation run;
@@ -8464,6 +8470,7 @@ async def ensure_runner_connected(
                 app_state=app_state,
                 conversation_store=conversation_store,
                 request=request,
+                keyed_wake=keyed_wake,
                 request_driven=request_driven,
                 unattended=unattended,
                 expected_host_id=expected_host_id,
@@ -8606,6 +8613,7 @@ async def ensure_runner_connected(
                     app_state=app_state,
                     conversation_store=conversation_store,
                     request=request,
+                    keyed_wake=keyed_wake,
                     request_driven=request_driven,
                     unattended=unattended,
                     expected_host_id=expected_host_id,
@@ -12251,12 +12259,21 @@ async def _dispatch_session_event_to_runner_impl(
                 stable_id=web_stable_id,
                 background_titles_enabled=background_titles_enabled,
                 origin=message_origin,
+                state_at_submit=(
+                    "startup"
+                    if startup_input is not None
+                    else "turn_running"
+                    if _session_active_response_cache.get(session_id)
+                    else "idle"
+                ),
             )
             if queues_message
             else None
         )
         input_delivery = (
-            pending_inputs.delivery_attributes_for(session_id, pending_id)
+            pending_inputs.delivery_attributes_for(
+                session_id, pending_id, with_submit_context=True
+            )
             if pending_id is not None
             else {}
         )
@@ -16132,12 +16149,34 @@ def _automatic_approval_launch_args(
     return automatic_review_launch_args(harness)
 
 
-def _factory_project_active(factory: Any, project_id: str | None) -> bool:
+def _factory_project_active(
+    factory: Any,
+    project_id: str | None,
+    *,
+    request: Request | None = None,
+    project: Project | None = None,
+) -> bool:
     """Whether *project_id* is a project with Factory active, as the Factory routes check it."""
     if factory is None or project_id is None or not factory.may_be_enabled():
         return False
-    project = factory.project(project_id, refresh_gate=False)
-    return project is not None and factory.project_active(project)
+    owners = getattr(request.state, "parent_project_owners", {}) if request is not None else {}
+    if project_id in owners:
+        return factory.enabled_for(owners[project_id])
+    known = (
+        request.scope.setdefault("factory_create_project_activity", {})
+        if request is not None
+        else {}
+    )
+    if project_id not in known:
+        project = project or factory.project(project_id, refresh_gate=False)
+        known[project_id] = (project, None)
+    project, active = known[project_id]
+    if project is None or not factory.enabled_for(project.user_id):
+        return False
+    if active is None:
+        active = factory.project_active(project)
+        known[project_id] = (project, active)
+    return active
 
 
 def _factory_parent_harness_match(
@@ -16229,7 +16268,7 @@ def _worker_factory_active(
         return False
     if project is not None:
         # project_active checks the owner flag and project opt-in before the Lead.
-        return factory.project_active(project)
+        return _factory_project_active(factory, project.id, request=request, project=project)
     if parent is None:
         return False
     project_id = parent.project_id or getattr(request.state, "child_project_id", None)
@@ -16240,10 +16279,10 @@ def _worker_factory_active(
         # Access through a project already checked its opt-in and Lead. Recheck the live flag.
         return factory.enabled_for(owners[project_id])
     # A direct session grant can authorize the parent without loading its project.
-    return _factory_project_active(factory, project_id)
+    return _factory_project_active(factory, project_id, request=request)
 
 
-def agent_home_factory_active(request: Request) -> bool:
+def agent_home_factory_active(request: Request, project: Project | None = None) -> bool:
     """Whether the request's agent is filed, directly or through its parents, in a project
     with Factory active; an origin that names no verified session counts as filed."""
     source = request.app.state.agent_session_scope.source(request)
@@ -16253,8 +16292,118 @@ def agent_home_factory_active(request: Request) -> bool:
     return (
         source.unresolved
         or not source.sessions
-        or any(_factory_project_active(factory, project_id) for _, project_id in source.sessions)
+        or any(
+            _factory_project_active(
+                factory,
+                project_id,
+                request=request,
+                project=project if project is not None and project.id == project_id else None,
+            )
+            for _, project_id in source.sessions
+        )
     )
+
+
+def _runs_on_users_host(
+    creator_host_id: str | None,
+    body: SessionCreateInput,
+    destination: Host | None,
+    host_store: HostStore | None,
+) -> bool:
+    """
+    Whether *body* runs on the creator's host or moves between hosts its user connected.
+
+    A managed sandbox is never the user's choice for a mode another host runs in.
+
+    :param creator_host_id: The creator's host, or ``None`` when it has none.
+    :param body: The create request, after its placement was resolved.
+    :param destination: The owned host the create already loaded for ``body.host_id``.
+    :param host_store: Persistent host registrations, or ``None`` when unavailable.
+    :returns: ``True`` when the creator's mode was chosen for where *body* runs.
+    """
+    if creator_host_id is None or body.host_id is None:
+        return False
+    if body.host_id == creator_host_id:
+        return True
+    if (
+        host_store is None
+        or body.host_type != "external"
+        or destination is None
+        or destination.host_id != body.host_id
+    ):
+        return False
+    creator_host = host_store.get_host(creator_host_id)
+    return (
+        creator_host is not None
+        and creator_host.sandbox_provider is None
+        and destination.sandbox_provider is None
+        and creator_host.user_id == destination.user_id
+    )
+
+
+def agent_creator_requires_role_approval(request: Request, *known: Conversation | None) -> bool:
+    """Check verified creators using their request's resolved origin rows."""
+    from omnigent.factory.role_launch import role_requires_approval
+
+    loaded = {session.id: session for session in known if session is not None}
+    source = request.app.state.agent_session_scope.source(request, loaded)
+    if source is None:
+        return False
+    return any(
+        role_requires_approval(loaded[session_id].labels)
+        for session_id, _ in source.sessions
+        if session_id in loaded
+    )
+
+
+def require_agent_create_keeps_approval(
+    spec: AgentSpec | None,
+    labels: Mapping[str, str],
+    launch_args: list[str] | None,
+    *,
+    permission_mode: object,
+    harness: str | None = None,
+    factory_active: Callable[[], bool] | None = None,
+) -> list[str] | None:
+    """Check effective settings without imposing the stricter role SDK restrictions."""
+    from omnigent.factory.role_launch import agent_approval_launch_args
+    from omnigent.server.routes._session_create_validation import permission_mode_skips_approval
+    from omnigent.server.routes.sessions.routes_core import _update_skips_approval
+    from omnigent.server.schemas import UpdateSessionRequest
+
+    requested_launch_args = launch_args
+    skips = spec is None or (permission_mode is not None and not isinstance(permission_mode, str))
+    if not skips and spec is not None:
+        harness = canonicalize_harness(harness) or _spec_harness(spec)
+        skips = permission_mode_skips_approval(
+            permission_mode if isinstance(permission_mode, str) else None, harness=harness
+        )
+        try:
+            launch_args = agent_approval_launch_args(harness, launch_args)
+        except ValueError:
+            skips = True
+        skips = skips or _update_skips_approval(
+            UpdateSessionRequest(
+                labels=dict(labels),
+                terminal_launch_args=launch_args,
+                permission_mode=permission_mode if isinstance(permission_mode, str) else None,
+            ),
+            harness=harness,
+        )
+    # Safe, unchanged settings need no project lookup.
+    if (
+        (skips or launch_args != requested_launch_args)
+        and factory_active is not None
+        and not factory_active()
+    ):
+        return requested_launch_args
+    if skips:
+        raise OmnigentError(
+            "An agent can't start a session in a mode that skips approval; "
+            "use an approval-asking mode such as ask or default.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return launch_args
 
 
 def _creator_permission_launch_options(
@@ -16263,6 +16412,8 @@ def _creator_permission_launch_options(
     *,
     harness: str | None,
     conversation_store: ConversationStore,
+    destination: Host | None,
+    host_store: HostStore | None,
     agent_store: AgentStore,
     agent_cache: AgentCache | None,
 ) -> tuple[list[str] | None, dict[str, str]] | None:
@@ -16273,6 +16424,8 @@ def _creator_permission_launch_options(
     :param body: The create request, after its placement was resolved.
     :param harness: The new session's harness, e.g. ``"codex-native"``.
     :param conversation_store: Store used to find the creator's host.
+    :param destination: The owned host the create already loaded for ``body.host_id``.
+    :param host_store: Store used to tell the user's hosts from managed sandboxes.
     :param agent_store: Store used to resolve the creator's harness.
     :param agent_cache: Cache used to load the creator's spec.
     :returns: Launch args and labels, or ``None`` for the new session's agent default.
@@ -16291,7 +16444,7 @@ def _creator_permission_launch_options(
         creator_harness=_resolve_harness(
             creator, agent_store=agent_store, agent_cache=agent_cache
         ),
-        on_creator_host=creator_host_id is not None and body.host_id == creator_host_id,
+        on_users_host=_runs_on_users_host(creator_host_id, body, destination, host_store),
     )
 
 
@@ -16707,6 +16860,15 @@ async def _create_session_from_existing_agent(
         session is not None and role_requires_approval(session.labels)
         for session in (_parent_for_routing, created_by, continuation)
     )
+    factory_agent_create = not approval_required and agent_scope_enabled(request)
+    if factory_agent_create:
+        approval_required = await asyncio.to_thread(
+            agent_creator_requires_role_approval,
+            request,
+            _parent_for_routing,
+            created_by,
+        ) and await asyncio.to_thread(agent_home_factory_active, request, launch_project)
+        factory_agent_create = not approval_required
     inherits_modes = not approval_required
     if approval_required:
         require_role_labels(body.labels)
@@ -16730,7 +16892,13 @@ async def _create_session_from_existing_agent(
             factory_active = (
                 factory is not None
                 and factory.may_be_enabled()
-                and await asyncio.to_thread(factory.project_active, launch_project)
+                and await asyncio.to_thread(
+                    _factory_project_active,
+                    factory,
+                    launch_project.id,
+                    request=request,
+                    project=launch_project,
+                )
             )
         sandbox_profile = await prepare_profile(
             request,
@@ -17037,7 +17205,7 @@ async def _create_session_from_existing_agent(
             approval_spec, "an identity's session", harness_override=selected_harness
         )
     validate_sandbox_profile_harness(harness=selected_harness, sandbox_profile=sandbox_profile)
-    await validate_create_harness_readiness(
+    placement_host = await validate_create_harness_readiness(
         harness=selected_harness,
         host_id=body.host_id,
         parent_session_id=body.parent_session_id,
@@ -17150,11 +17318,12 @@ async def _create_session_from_existing_agent(
         and body.permission_mode is None
         and automation_launch_options is None
     )
-    if (
+    own_spec_drives_launch = (
         needs_launch_args_from_spec
         and own_spec is not None
         and _spec_harness(own_spec) == selected_harness
-    ):
+    )
+    if own_spec_drives_launch and own_spec is not None:
         try:
             validated_launch_args = _derive_terminal_launch_args_from_spec(
                 own_spec, headless_defaults=False
@@ -17206,6 +17375,8 @@ async def _create_session_from_existing_agent(
             body,
             harness=selected_harness,
             conversation_store=conversation_store,
+            destination=placement_host,
+            host_store=getattr(request.app.state, "host_store", None),
             agent_store=agent_store,
             agent_cache=agent_cache,
         )
@@ -17253,7 +17424,7 @@ async def _create_session_from_existing_agent(
                     factory is not None and factory.may_be_enabled()
                     if not resolved
                     else await asyncio.to_thread(
-                        _factory_project_active, factory, creator_project_id
+                        _factory_project_active, factory, creator_project_id, request=request
                     )
                 )
 
@@ -17287,6 +17458,16 @@ async def _create_session_from_existing_agent(
     ):
         from omnigent.native.permission_modes import genie_agent_created_launch_args
 
+        if factory_agent_create and validated_launch_args is None:
+            await asyncio.to_thread(
+                require_agent_create_keeps_approval,
+                selection_spec,
+                body.labels,
+                None,
+                permission_mode=body.permission_mode,
+                harness=selected_harness,
+                factory_active=lambda: agent_home_factory_active(request, launch_project),
+            )
         validated_launch_args = genie_agent_created_launch_args(validated_launch_args)
 
     # No Factory role's session, the Lead's included, and no Factory child that inherits
@@ -17370,6 +17551,29 @@ async def _create_session_from_existing_agent(
                 "An identity's session can't start in a mode that skips approval",
                 code=ErrorCode.INVALID_INPUT,
             )
+
+    if factory_agent_create:
+        effective_spec = sub_spec or own_spec or selection_spec
+        mode = body.permission_mode
+        if (
+            mode is None
+            and effective_spec is not None
+            and (
+                not (selected_harness or "").endswith("-native")
+                or own_spec_drives_launch
+                or sub_spec is not None
+            )
+        ):
+            mode = effective_spec.executor.config.get("permission_mode")
+        validated_launch_args = await asyncio.to_thread(
+            require_agent_create_keeps_approval,
+            effective_spec,
+            {**body.labels, **automation_permission_labels, **creator_permission_labels},
+            validated_launch_args,
+            permission_mode=mode,
+            harness=selected_harness,
+            factory_active=lambda: agent_home_factory_active(request, launch_project),
+        )
 
     if approval_required and selected_harness is not None:
         from omnigent.factory.role_launch import role_relaunch_args
@@ -18063,6 +18267,8 @@ def _create_session_from_bundle(
     project: Project | None = None,
     parent_agent: Agent | None = None,
     agent_cache: AgentCache | None = None,
+    approval_required: bool = False,
+    factory_agent_create: bool = False,
 ) -> CreatedSessionResponse:
     """
     Validate, store, and persist a bundled session request.
@@ -18097,6 +18303,8 @@ def _create_session_from_bundle(
         child whose spec sets no launch args starts in its current mode.
     :param parent_agent: Parent agent joined to the inherited inference metadata.
     :param agent_cache: Cache for verifying an active Factory parent's harness.
+    :param approval_required: Whether the creator must use role launch restrictions.
+    :param factory_agent_create: Whether to check an ordinary creator's Factory approval gate.
     :param request: Request for checking a child upload's Factory project.
     :param project: Project already loaded for this upload, if any.
     :returns: Response with the new session id.
@@ -18114,6 +18322,7 @@ def _create_session_from_bundle(
             validate_policy_params=True,
         )
     assert spec.name is not None
+    requested_launch_args = metadata.terminal_launch_args
 
     from omnigent.server.routes.sandbox_inference import configured_snapshot
 
@@ -18162,7 +18371,7 @@ def _create_session_from_bundle(
             source_agent=parent_agent,
             agent_cache=agent_cache,
         )
-    if parent is not None and role_requires_approval(parent.labels):
+    if approval_required or (parent is not None and role_requires_approval(parent.labels)):
         from omnigent.factory.agent_rules import role_spec_launch_args
 
         role_args = role_spec_launch_args(
@@ -18202,6 +18411,24 @@ def _create_session_from_bundle(
             ) from exc
         if terminal_launch_args is not None:
             metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
+
+    if factory_agent_create:
+        terminal_launch_args = require_agent_create_keeps_approval(
+            spec,
+            metadata.labels,
+            metadata.terminal_launch_args,
+            permission_mode=(
+                spec.executor.config.get("permission_mode")
+                if metadata.parent_session_id is not None
+                or requested_launch_args is None
+                or not _spec_harness(spec).endswith("-native")
+                else None
+            ),
+            factory_active=(lambda: agent_home_factory_active(request))
+            if request is not None
+            else None,
+        )
+        metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
 
     if _spec_harness(spec) == _CLAUDE_NATIVE_HARNESS:
         mode = _claude_native_owner_mode_from_args(metadata.terminal_launch_args)
@@ -19158,6 +19385,7 @@ async def _handle_mcp_tools_call(
             namespaced_name,
             arguments,
             credential_user,
+            ancestry=ancestry,
         )
     else:
         # ── Execute on the runner via WS tunnel ──────────────────────────

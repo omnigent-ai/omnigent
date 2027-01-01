@@ -8600,10 +8600,12 @@ async def test_accumulate_session_usage_prices_from_usage_model(
     assert usage.get("total_cost_usd") == pytest.approx(0.002)
 
 
+@pytest.mark.parametrize("provider_cost", [0.01827875, 0.0])
 async def test_accumulate_session_usage_prefers_provider_cost(
     client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    provider_cost: float,
 ) -> None:
     """A harness-reported ``cost_usd`` is used verbatim, overriding the catalog estimate.
 
@@ -8627,7 +8629,7 @@ async def test_accumulate_session_usage_prefers_provider_cost(
                 "input_tokens": 1000,
                 "output_tokens": 500,
                 "model": "harness-model",
-                "cost_usd": 0.01827875,
+                "cost_usd": provider_cost,
             }
         },
         session["id"],
@@ -8635,8 +8637,8 @@ async def test_accumulate_session_usage_prefers_provider_cost(
     )
     usage = _read_session_usage(db_uri, session["id"])
     # Catalog would charge 1000*1e-3 + 500*2e-3 = 2.0; the provider cost wins.
-    assert usage.get("total_cost_usd") == pytest.approx(0.01827875)
-    assert usage["by_model"]["harness-model"]["total_cost_usd"] == pytest.approx(0.01827875)
+    assert usage.get("total_cost_usd") == pytest.approx(provider_cost)
+    assert usage["by_model"]["harness-model"]["total_cost_usd"] == pytest.approx(provider_cost)
 
 
 async def test_accumulate_session_usage_provider_cost_prices_uncatalogued_model(

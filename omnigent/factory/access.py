@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.team import FactoryTeam
 from omnigent.factory.ticket_store import EventActor
 from omnigent.planes.roles import is_lead_identity
 from omnigent.server.auth import (
@@ -55,6 +56,11 @@ class FactoryAuthority:
     user_id: str | None
 
 
+def has_creator_controls(is_owner: bool, level: int, team: FactoryTeam | None) -> bool:
+    """Owner on any project, or Manager and above on a verified team's project."""
+    return is_owner or (team is not None and level >= LEVEL_MANAGE)
+
+
 @dataclass(frozen=True)
 class FactoryCaller:
     """Who is calling a Factory route, on which project, at what level.
@@ -90,6 +96,11 @@ class FactoryCaller:
         """Whether the caller owns the project, by ``projects.user_id``, never a level,
         from a session without a level cap."""
         return self.level_cap is None and self.project.user_id == self.principal_id
+
+    def has_creator_controls(self, team: FactoryTeam | None) -> bool:
+        """Whether the caller has the creator's controls; *team* is the project's verified team.
+        A capped session works for someone else, so it never has them, even as a Manager."""
+        return self.level_cap is None and has_creator_controls(self.is_owner, self.level, team)
 
     @property
     def author_kind(self) -> str:
