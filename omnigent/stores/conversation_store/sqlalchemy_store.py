@@ -1867,6 +1867,10 @@ def _read_pending_input_statuses(
 # Per-query bound-parameter ceilings: Cloudflare D1 caps a single query at
 # 100 binds; SQLite's floor is 999 on pre-3.32 builds (MySQL allows 65535).
 _D1_MAX_BOUND_PARAMETERS = 100
+# Row and keyed-label reads reserve one workspace bind; each all-label UNION
+# branch reserves a workspace bind and a range-boundary bind.
+_D1_CONVERSATION_IDS_PER_QUERY = _D1_MAX_BOUND_PARAMETERS - 1
+_D1_ALL_LABEL_IDS_PER_QUERY = _D1_MAX_BOUND_PARAMETERS // len(_ORDINARY_LABEL_RANGES) - 2
 _SQLITE_MAX_BOUND_PARAMETERS = 999
 # Byte budget for dialects without a per-statement packet limit. MySQL reads
 # the connection's actual max_allowed_packet instead (see
@@ -3185,10 +3189,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         self, conversation_ids: list[str], *, label_keys: tuple[str, ...] | None = None
     ) -> dict[str, Conversation]:
         """
-        Bulk variant of :meth:`get_conversation` — one ``SELECT ... WHERE
-        id IN (...)`` for the rows plus one batched label query, so the
-        watch-set rescan costs a constant number of round-trips instead
-        of one per id. Missing ids are omitted from the result.
+        Bulk variant of :meth:`get_conversation`, batching rows, labels and
+        metadata. D1 reads split at its bind limit. Missing ids are omitted
+        from the result.
 
         :param conversation_ids: Conversation ids to fetch,
             e.g. ``["conv_abc123", "conv_def456"]``. Duplicates are
@@ -3205,21 +3208,58 @@ class SqlAlchemyConversationStore(ConversationStore):
                 workspace_id, conversation_ids, label_keys=label_keys
             )
         with self._conv_session("get_conversations") as session:
-            rows = session.execute(
-                _SELECT_CONVERSATION_ROWS,
-                {"workspace_id": workspace_id, "conversation_ids": list(set(conversation_ids))},
-            ).all()
+            query_ids = list(set(conversation_ids))
+            is_d1 = session.get_bind().dialect.name == "cloudflare_d1"
+            row_chunk_size = _D1_CONVERSATION_IDS_PER_QUERY if is_d1 else len(query_ids)
+            rows = [
+                row
+                for chunk in batched(query_ids, row_chunk_size)
+                for row in session.execute(
+                    _SELECT_CONVERSATION_ROWS,
+                    {"workspace_id": workspace_id, "conversation_ids": list(chunk)},
+                ).all()
+            ]
+            found_ids = [row.id for row in rows]
             # Batch the labels in the same session so the bulk fetch sees a
             # consistent snapshot and avoids the per-row label fan-out that
             # get_conversation incurs.
-            labels_by_conv = _fetch_labels_bulk(session, [row.id for row in rows], keys=label_keys)
+            if is_d1 and found_ids and label_keys != ():
+                # Leave room for at least one id when the key list also needs splitting.
+                key_chunks = (
+                    (None,)
+                    if label_keys is None
+                    else batched(label_keys, _D1_CONVERSATION_IDS_PER_QUERY - 1)
+                )
+                labels_by_conv: dict[str, dict[str, str]] = {}
+                for keys in key_chunks:
+                    label_chunk_size = (
+                        _D1_ALL_LABEL_IDS_PER_QUERY
+                        if keys is None
+                        else _D1_CONVERSATION_IDS_PER_QUERY - len(keys)
+                    )
+                    for chunk in batched(found_ids, label_chunk_size):
+                        for conv_id, labels in _fetch_labels_bulk(
+                            session, list(chunk), keys=keys
+                        ).items():
+                            labels_by_conv.setdefault(conv_id, {}).update(labels)
+            else:
+                labels_by_conv = _fetch_labels_bulk(session, found_ids, keys=label_keys)
         meta_rows: Sequence[Any] = []
         if rows:
             with self._session("get_conversations") as meta_sess:
-                meta_rows = meta_sess.execute(
-                    _SELECT_METADATA_ROWS,
-                    {"workspace_id": workspace_id, "conversation_ids": [row.id for row in rows]},
-                ).all()
+                meta_chunk_size = (
+                    _D1_CONVERSATION_IDS_PER_QUERY
+                    if meta_sess.get_bind().dialect.name == "cloudflare_d1"
+                    else len(found_ids)
+                )
+                meta_rows = [
+                    meta
+                    for chunk in batched(found_ids, meta_chunk_size)
+                    for meta in meta_sess.execute(
+                        _SELECT_METADATA_ROWS,
+                        {"workspace_id": workspace_id, "conversation_ids": list(chunk)},
+                    ).all()
+                ]
         meta_by_id = {meta.id: meta for meta in meta_rows}
         # Core rows read by attribute like ORM rows, but have no deferred columns.
         return {

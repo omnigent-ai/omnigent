@@ -35,6 +35,7 @@ from omnigent.entities import (
     ResourceEventData,
 )
 from omnigent.errors import OmnigentError, StaleCursorError
+from omnigent.server.agent_session_scope import SESSION_SCOPE_LABEL_KEYS
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.session_import import (
@@ -1147,6 +1148,131 @@ def test_get_conversations_empty_input_skips_query(
 ) -> None:
     """Empty id list returns an empty map without a database round-trip."""
     assert conversation_store.get_conversations([]) == {}
+
+
+@contextmanager
+def _conversation_read_binds(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch, *, d1: bool
+) -> Iterator[list[tuple[str, int]]]:
+    """Observe real SQL, enforcing D1's bind limit at the database boundary."""
+    from omnigent.stores.conversation_store.sqlalchemy_store import _D1_MAX_BOUND_PARAMETERS
+
+    statements: list[tuple[str, int]] = []
+
+    def capture(
+        _conn: Any, _cursor: Any, statement: str, parameters: Any, _ctx: Any, _many: bool
+    ) -> None:
+        count = len(parameters)
+        if d1:
+            assert count <= _D1_MAX_BOUND_PARAMETERS, (count, statement)
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append((statement, count))
+
+    engines = list(dict.fromkeys([store._conv_engine, store._engine]))
+    with monkeypatch.context() as dialect_patch:
+        for engine in engines:
+            if d1:
+                dialect_patch.setattr(engine.dialect, "name", "cloudflare_d1")
+            event.listen(engine, "before_cursor_execute", capture)
+        try:
+            yield statements
+        finally:
+            for engine in engines:
+                event.remove(engine, "before_cursor_execute", capture)
+
+
+@pytest.mark.parametrize(
+    ("count", "label_keys"),
+    [
+        (120, SESSION_SCOPE_LABEL_KEYS),
+        (60, None),
+        (3, tuple(f"example.key-{index}" for index in range(110))),
+    ],
+    ids=["scope-keys", "all-labels", "many-keys"],
+)
+def test_get_conversations_d1_bind_limit(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    count: int,
+    label_keys: tuple[str, ...] | None,
+) -> None:
+    """D1 bind-limit splitting preserves SQLite rows, metadata and label projection."""
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlConversationLabel, current_workspace_id
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
+
+    store = split_db_conversation_store
+    labels = dict.fromkeys(label_keys or SESSION_SCOPE_LABEL_KEYS, "kept")
+    labels.update({"example.extra": "ordinary", RECOVERY_LABEL_PREFIX + "phase": "private"})
+    ids = [
+        store.create_conversation(title=f"row {index}", runner_id=f"runner_{index}").id
+        for index in range(count)
+    ]
+    with store._conv_engine.begin() as connection:
+        connection.execute(
+            insert(SqlConversationLabel),
+            [
+                {
+                    "workspace_id": current_workspace_id(),
+                    "conversation_id": conv_id,
+                    "key": key,
+                    "value": value,
+                    "updated_at": 1,
+                }
+                for conv_id in ids
+                for key, value in labels.items()
+            ],
+        )
+    requested = [*ids, ids[0], uuid.uuid4().hex]
+    expected = store.get_conversations(requested, label_keys=label_keys)
+    assert set(expected) == set(ids)
+    assert all(conv.labels for conv in expected.values())
+    assert all(RECOVERY_LABEL_PREFIX + "phase" not in conv.labels for conv in expected.values())
+
+    with _conversation_read_binds(store, monkeypatch, d1=True) as statements:
+        result = store.get_conversations(requested, label_keys=label_keys)
+
+    assert result == expected
+    row_binds = [n for sql, n in statements if "FROM conversations " in sql]
+    label_binds = [n for sql, n in statements if "FROM conversation_labels " in sql]
+    meta_binds = [n for sql, n in statements if "FROM omnigent_conversation_metadata " in sql]
+    if label_keys == SESSION_SCOPE_LABEL_KEYS:
+        assert row_binds == [100, 23]
+        assert label_binds == [100, 32]
+        assert meta_binds == [100, 22]
+    elif label_keys is None:
+        assert row_binds == [62]
+        assert label_binds == [100, 28]
+        assert meta_binds == [61]
+    else:
+        assert row_binds == [5]
+        assert label_binds == [100, 100, 100, 16]
+        assert meta_binds == [4]
+
+
+@pytest.mark.parametrize(("d1", "count"), [(False, 150), (True, 10)])
+def test_get_conversations_single_statement_per_query(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    d1: bool,
+    count: int,
+) -> None:
+    """D1 reads that fit and ordinary SQLite reads retain three statements."""
+    store = split_db_conversation_store
+    ids = [
+        store.create_conversation(title=f"row {index}", labels={"example.label": "value"}).id
+        for index in range(count)
+    ]
+    with _conversation_read_binds(store, monkeypatch, d1=d1) as statements:
+        result = store.get_conversations(ids)
+
+    assert set(result) == set(ids)
+    assert all(conv.labels == {"example.label": "value"} for conv in result.values())
+    assert [n for _, n in statements] == [count + 1, 2 * (count + 2), count + 1]
+    assert "FROM conversations " in statements[0][0]
+    assert "FROM conversation_labels " in statements[1][0]
+    assert "FROM omnigent_conversation_metadata " in statements[2][0]
 
 
 def test_bounded_get_conversations_chunks_pk_lookups_pages_labels_and_isolates_transactions(
