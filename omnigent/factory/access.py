@@ -238,10 +238,11 @@ def inherited_board(
     Execution children are deliberately left unfiled so they follow their parent's
     filing. They get only ordinary board work, never more than any ancestor could do:
     every hop must be a live execution parent in the same session family, under the
-    same credential owner, with a readable cap, and the family must not be shared for
-    editing with anyone else. Side chats are never execution children, so neither a
-    side chat nor anything started under one inherits. A child never inherits its
-    parents' role bindings; see :func:`agent_caller`.
+    same credential owner, with a readable cap; the nearest filed parent must share the
+    root's project; and the family must not be shared for editing with anyone else.
+    Side chats are never execution children, so neither a side chat nor anything
+    started under one inherits. A child never inherits its parents' role bindings; see
+    :func:`agent_caller`.
 
     The walk reads only the cap and side-chat labels of each parent, and the family's
     owner and grants are read once, only after the project's live Factory gate is open.
@@ -294,6 +295,17 @@ def inherited_board(
         if cap is not None:
             caps.append(cap)
         if parent.project_id is not None:
+            # Relays between sessions carry a sender's cap by comparing root projects, so a
+            # child works only where its root is filed, never under a differently filed parent.
+            root_id = child.root_conversation_id
+            root = (
+                parent
+                if parent.id == root_id
+                else (ancestry or {}).get(root_id)
+                or factory.session_conversation(root_id, label_keys=())
+            )
+            if root is None or root.project_id != parent.project_id:
+                raise not_found()
             project = factory.session_events_project(parent.project_id)
             break
         current = parent

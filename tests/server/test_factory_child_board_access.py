@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import pytest
@@ -289,13 +290,73 @@ async def test_one_child_call_reads_the_family_s_grants_once_behind_the_live_gat
     assert len(snapshots) == (1 if owner_on else 0), snapshots
     # With or without grants, a bounded owner read selects the family's permission levels,
     # so the gateway and the walk share a single ownership read.
-    owner_reads = [s for s in flat if "session_permissions.level AS level" in s]
-    assert len(owner_reads) == (1 if owner_on else 0), owner_reads
+    assert len(_owner_reads(flat)) == (1 if owner_on else 0), _owner_reads(flat)
     # The parent is the row the gateway's access check already read, so the walk's own
     # label projection is never queried.
-    walk_in = "IN (" + ", ".join("?" * len(_INHERITED_LABELS)) + ")"
-    walk_reads = [s for s in flat if "conversation_labels" in s and s.endswith(walk_in)]
-    assert walk_reads == [], walk_reads
+    assert _walk_reads(flat) == [], flat
+
+
+def _walk_reads(statements: list[str]) -> list[str]:
+    """Label reads with exactly the walk's projection, whatever clauses follow it."""
+    projection = re.compile(
+        r'conversation_labels\."key" IN \(' + ", ".join([r"\?"] * len(_INHERITED_LABELS)) + r"\)"
+    )
+    return [statement for statement in statements if projection.search(statement)]
+
+
+def _owner_reads(statements: list[str]) -> list[str]:
+    """Bounded owner reads, with or without grants: both select the family's levels."""
+    return [
+        statement for statement in statements if "session_permissions.level AS level" in statement
+    ]
+
+
+async def test_discovery_reuses_the_access_check_s_rows_and_reads_the_owner_once(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """Offering a child its parent's board reads the family owner once and no parent twice."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    child = _child_of(db_uri, _agent_in(db_uri, project_id))
+    with recorded_statements(db_uri) as statements:
+        response = await client.get(
+            f"/v1/sessions/{_session_of(child)[0]}/agent/contents",
+            headers={MCP_SELECTION_HEADER: "1", "X-Forwarded-Email": ALICE},
+        )
+    assert response.status_code == 200, response.text
+    assert json.loads(response.headers[MCP_SELECTION_HEADER]).get(FACTORY_MCP_SELECTION) == "1"
+    flat = [" ".join(statement.split()) for statement in statements]
+    assert len(_owner_reads(flat)) == 1, _owner_reads(flat)
+    assert _walk_reads(flat) == [], flat
+
+
+@pytest.mark.parametrize("root_filing", ["other-project", "unfiled"])
+async def test_a_child_never_inherits_a_board_its_root_isn_t_filed_in(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    root_filing: str,
+) -> None:
+    """Under a parent filed apart from its root, a child gets no board.
+
+    Messages between sessions carry the sender's cap only when their roots share a
+    project, so a board reached through a differently filed parent could take an
+    uncapped relay.
+    """
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    root_project, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    middle_project = await _other_project(client, db_uri)
+    root = _agent_in(db_uri, root_project if root_filing == "other-project" else None)
+    middle = _agent_in(
+        db_uri, middle_project, parent_session_id=_session_of(root)[0], sub_agent_name="mid"
+    )
+    failed, ticket = await _call(client, middle, "ticket_create", title="Middle's own")
+    assert not failed, ticket
+    child = _child_of(db_uri, middle)
+    await _refused(client, child, "ticket_list")
+    await _refused(client, child, "ticket_create", title="Through a mixed family")
 
 
 @pytest.mark.parametrize("shape", ["side-chat", "under-a-side-chat"])
