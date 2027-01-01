@@ -4594,6 +4594,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                     rows = list(session.execute(stmt).all())
                 if not rows:
                     continue
+                counts_by_family: dict[str, int] = {}
+                for row in rows:
+                    counts_by_family[row.family_id] = counts_by_family.get(row.family_id, 0) + 1
+                    if counts_by_family[row.family_id] > MAX_SESSION_FAMILY_MEMBERS:
+                        raise OmnigentError("Session family is too large", code=ErrorCode.CONFLICT)
                 members = self.get_conversations([row.id for row in rows])
                 for row in rows:
                     if row.id in members:
