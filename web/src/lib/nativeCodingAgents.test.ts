@@ -7,6 +7,7 @@ import {
   UI_MODE_TERMINAL_VALUE,
   WRAPPER_LABEL_KEY,
   isFullySupportedNativeCodingAgent,
+  isNamedAgentOnNativeHarness,
   isNativePolicyName,
   isNativeTerminalSession,
   isNativeWrapper,
@@ -225,6 +226,21 @@ describe("isFullySupportedNativeCodingAgent", () => {
   it("is false for non-native agents and null", () => {
     expect(isFullySupportedNativeCodingAgent({ name: "polly", harness: "claude-sdk" })).toBe(false);
     expect(isFullySupportedNativeCodingAgent(null)).toBe(false);
+  });
+});
+
+describe("isNamedAgentOnNativeHarness", () => {
+  it("is true for a custom agent on a native harness, including reversed spellings", () => {
+    expect(isNamedAgentOnNativeHarness({ name: "reviewer", harness: "codex-native" })).toBe(true);
+    expect(isNamedAgentOnNativeHarness({ name: "triage", harness: "native-pi" })).toBe(true);
+  });
+
+  it("is false for a harness's own wrapper, a non-native agent, and null", () => {
+    expect(isNamedAgentOnNativeHarness({ name: "codex-native-ui", harness: "codex-native" })).toBe(
+      false,
+    );
+    expect(isNamedAgentOnNativeHarness({ name: "polly", harness: "claude-sdk" })).toBe(false);
+    expect(isNamedAgentOnNativeHarness(null)).toBe(false);
   });
 });
 
