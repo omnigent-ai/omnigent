@@ -101,16 +101,18 @@ function RepairNotice({ recovery }: { recovery: SlackManagerRecovery }) {
 /** Mount Slack-link requests only while Factory is available to this project reader. */
 export function FactorySlackLinksSettings({
   projectId,
+  owner,
   canManage,
   selectedId,
 }: {
   projectId: string;
+  owner: boolean;
   canManage: boolean;
   selectedId?: string;
 }) {
   const info = useServerInfo();
   const sharedFactoryOn = useFactoryFeature();
-  const featureOn = canManage ? isFeatureEnabled(info, "factory") : sharedFactoryOn;
+  const featureOn = owner ? isFeatureEnabled(info, "factory") : sharedFactoryOn;
   return featureOn ? (
     <ProjectSlackLinksSettings
       projectId={projectId}
@@ -154,6 +156,7 @@ function ProjectSlackLinksSettings({
     <EnabledSlackLinksSettings
       projectId={projectId}
       canManage={canManage}
+      connectionAvailable={settings.data.slack_connection_available ?? true}
       selectedId={selectedId}
     />
   );
@@ -162,10 +165,12 @@ function ProjectSlackLinksSettings({
 function EnabledSlackLinksSettings({
   projectId,
   canManage,
+  connectionAvailable,
   selectedId,
 }: {
   projectId: string;
   canManage: boolean;
+  connectionAvailable: boolean;
   selectedId?: string;
 }) {
   const queryClient = useQueryClient();
@@ -249,7 +254,8 @@ function EnabledSlackLinksSettings({
     onSettled: refresh,
   });
   const currentLinks = links.data?.pages.flatMap((page) => page.data) ?? [];
-  const canLink = canManage && links.isSuccess && currentLinks.length === 0;
+  const showLinkForm =
+    canManage && connectionAvailable && links.isSuccess && currentLinks.length === 0;
   const channelId = draft.channel_id.trim();
   const submit = () => {
     if (!channelId || link.isPending) return;
@@ -270,7 +276,7 @@ function EnabledSlackLinksSettings({
       <h3 id={titleId} className="sr-only">
         Slack connections
       </h3>
-      {canManage && currentLinks.length > 0 && (
+      {canManage && connectionAvailable && currentLinks.length > 0 && (
         <p className="text-sm text-muted-foreground">
           Disconnect this channel to connect a different one.
         </p>
@@ -333,7 +339,7 @@ function EnabledSlackLinksSettings({
         writes={{ desiredState, repair, remove: unlink }}
       />
 
-      {canLink && (
+      {showLinkForm && (
         <div className="grid gap-2 sm:grid-cols-2">
           <label className="flex flex-col gap-1 text-sm">
             <span>Channel link or ID</span>
@@ -383,12 +389,12 @@ function EnabledSlackLinksSettings({
           </label>
         </div>
       )}
-      {canLink && link.isError && (
+      {showLinkForm && link.isError && (
         <p id={linkErrorId} role="alert" className="text-destructive text-sm">
           <LinkErrorMessage error={link.error} />
         </p>
       )}
-      {canLink && (
+      {showLinkForm && (
         <>
           <Alert id={linkNoticeId} role="note" className="bg-muted/50">
             <InfoIcon />
