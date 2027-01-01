@@ -372,6 +372,7 @@ from omnigent.server.session_metadata_logging import log_session_metadata
 from omnigent.server.session_orchestration import (
     peer_message_context,
     require_orchestration_source,
+    resolved_forwards,
 )
 from omnigent.server.session_wake import start_session_wake, wake_due, wake_start_failures
 from omnigent.server.startup_inputs import (
@@ -1460,8 +1461,10 @@ def register_events_routes(
         loaded: Conversation | None = None,
         label_keys: tuple[str, ...] | None = None,
         acting_user_id: str | None = None,
+        ancestry: dict[str, Conversation | None] | None = None,
     ) -> tuple[str | None, Any]:
-        """Authorize event writes, reserving transcripts for owners and bound runners."""
+        """Authorize event writes, reserving transcripts for owners and bound runners. The
+        access check collects the rows it reads in *ancestry*."""
         user_id = acting_user_id or (
             request.user_id
             if isinstance(request, (_RunnerEventContext, StartupInputContext))
@@ -1531,7 +1534,7 @@ def register_events_routes(
             conversation_store,
             label_keys=label_keys,
             loaded=loaded,
-            ancestry=request.ancestry if isinstance(request, InterruptContext) else None,
+            ancestry=request.ancestry if isinstance(request, InterruptContext) else ancestry,
         )
         conv = access.conversation or conv
         if conv is None:
@@ -2094,6 +2097,8 @@ def register_events_routes(
         internal_interrupt = body.type == _INTERRUPT_TYPE and isinstance(
             request, StartupInputContext
         )
+        # Rows the access check reads with all their labels, which the watcher check reuses.
+        ancestry: dict[str, Conversation | None] | None = None
         if delta_authorization is not None and body.type in _STREAM_DELTA_EVENT_TYPES:
             user_id, conv = delta_authorization
             if isinstance(request, _RunnerEventContext) and conv.runner_id != request.runner_id:
@@ -2106,6 +2111,8 @@ def register_events_routes(
                 label_keys = ()
             elif internal_interrupt:
                 label_keys = _INTERRUPT_LABEL_KEYS
+            if label_keys is None:
+                ancestry = {}
             user_id, conv = await _authorized_conversation(
                 request,
                 session_id,
@@ -2118,6 +2125,7 @@ def register_events_routes(
                 label_keys=label_keys,
                 loaded=interrupt_target,
                 acting_user_id=acting_user_id,
+                ancestry=ancestry,
             )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
@@ -2206,6 +2214,24 @@ def register_events_routes(
         user_authored = human_input or (
             isinstance(request, StartupInputContext) and request.user_authored
         )
+        if (
+            (human_input or peer_message)
+            and isinstance(request, Request)
+            and getattr(getattr(request.app.state, "factory", None), "factory_team", None)
+            is not None
+        ):
+            from omnigent.factory.team import (
+                TEAM_EXECUTION_UNAVAILABLE,
+                may_be_a_watchers,
+                watcher_records_a_team,
+            )
+
+            # A team's watcher runs as its team wherever it's filed, so no one prompts it here.
+            # A deleted automation's kept session stays its owner's; a team's still can't run.
+            if may_be_a_watchers(conv) and await asyncio.to_thread(
+                watcher_records_a_team, request.app.state, conv, ancestry, missing_task=False
+            ):
+                raise OmnigentError(TEAM_EXECUTION_UNAVAILABLE, code=ErrorCode.CONFLICT)
         interactive_run_id = (
             conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
             if human_input and not conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
@@ -2247,6 +2273,7 @@ def register_events_routes(
                 source,
                 session_id,
                 message=body.data.get("message"),
+                resolved=resolved_forwards(request),
             )
             if destination is not None and destination.duplicate:
                 from omnigent.factory.session_messaging import DUPLICATE_FORWARD_ANSWER
@@ -2290,6 +2317,23 @@ def register_events_routes(
                     )
                 if forwarding_cap is not None and not caps_enabled:
                     raise cap_not_preserved()
+            if destination is not None and destination.forward is not None:
+                from omnigent.factory.session_messaging import forward_occurrence
+                from omnigent.planes.api import delivery_keeps_level_cap
+
+                # A rule watcher's forward reaches the Lead only as its receipt's turn, which
+                # keeps the forward's cap.
+                state = request.app.state
+                return await forward_occurrence(
+                    state.factory,
+                    state.deliver_factory_turn,
+                    state.factory_owner_scope,
+                    source_id=source.id,
+                    forward=destination.forward,
+                    message=body.data.get("message"),
+                    level_cap=forwarding_cap,
+                    cap_kept=delivery_keeps_level_cap(state.turn_delivery),
+                )
             body = orchestration_message(source.id, body.data.get("message"), context=context)
         native_shell_authorized = False
         if (
@@ -2712,7 +2756,9 @@ def register_events_routes(
                     session_id,
                     input_available=False,
                 )
-                raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
+                from omnigent.factory.session_messaging import FORWARDING_UNAVAILABLE
+
+                raise OmnigentError(FORWARDING_UNAVAILABLE, code=ErrorCode.FORBIDDEN)
 
         async def unless_forward_unavailable[T](attempt: Awaitable[T]) -> T:
             """Ready the Lead for a forward, refusing the forward if that fails or stalls."""
