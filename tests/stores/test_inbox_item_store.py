@@ -962,7 +962,11 @@ def test_count_unread_d1_multipage_bind_budget(monkeypatch: pytest.MonkeyPatch) 
                 sqlalchemy_store, "get_or_create_engine", lambda *args, **kwargs: engine
             )
             store = SqlAlchemyInboxItemStore(uri)
-            for limit, expected in [(600, 600), (700, 607)]:
+            for limit, expected, expected_pages in [
+                (500, 500, [500]),
+                (600, 600, [1]),
+                (700, 607, [1]),
+            ]:
                 page_sizes.clear()
                 with serving_features(set()) as active:
                     legacy = store.count_unread("alice", limit=limit)
@@ -970,6 +974,6 @@ def test_count_unread_d1_multipage_bind_budget(monkeypatch: pytest.MonkeyPatch) 
                     page_sizes.clear()
                     active.add(Feature.BOUNDED_STORE_READS_P2)
                     assert store.count_unread("alice", limit=limit) == legacy == expected
-                    assert page_sizes == [500, expected - 500]
+                    assert page_sizes == expected_pages
         finally:
             engine.dispose()

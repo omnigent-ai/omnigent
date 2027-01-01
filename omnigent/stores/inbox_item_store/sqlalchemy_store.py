@@ -397,9 +397,29 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             dialect_name = self._engine.dialect.name
             page_cap = 500
             multi_page = limit > page_cap
-            # Keep multi-page counts inside one consistent snapshot (explicit SQLite read
-            # transaction, REPEATABLE READ on PostgreSQL/CockroachDB, native snapshot on
-            # MySQL) so concurrent status flips between pages cannot create impossible counts.
+            # Cloudflare D1 executes each HTTP /raw call in autocommit mode without a
+            # cross-request read snapshot, so limits above one page use the single-statement
+            # index-covered bounded aggregate to preserve snapshot consistency.
+            if multi_page and dialect_name == "cloudflare_d1":
+                d1_bounded = (
+                    select(SqlInboxItem.id)
+                    .where(
+                        SqlInboxItem.workspace_id == workspace_id,
+                        SqlInboxItem.user_id == user_id,
+                        SqlInboxItem.status == unread_code,
+                    )
+                    .order_by(SqlInboxItem.created_at.desc(), SqlInboxItem.id.desc())
+                    .limit(limit)
+                    .subquery()
+                )
+                with self._session("count_unread_inbox_items") as session:
+                    return int(
+                        session.execute(select(func.count()).select_from(d1_bounded)).scalar_one()
+                    )
+            # Keep multi-page counts inside one physical read snapshot:
+            # - SQLite: begin sqlite3's DBAPI transaction explicitly (PRAGMA setup leaves
+            #   SQLAlchemy's wrapper in_transaction while sqlite3 itself is not yet in one).
+            # - PostgreSQL: REPEATABLE READ; CockroachDB: SERIALIZABLE; MySQL: REPEATABLE READ.
             if multi_page:
                 release_shared_read_session(self._engine)
             session_maker = self._unshared_session if multi_page else self._session
@@ -407,14 +427,16 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             cursor: tuple[int, str] | None = None
             with session_maker("count_unread_inbox_items") as session:
                 if multi_page:
-                    if dialect_name in {"postgresql", "cockroachdb"}:
+                    if dialect_name == "postgresql":
                         session.execute(
                             text("SET LOCAL TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                         )
+                    elif dialect_name == "cockroachdb":
+                        session.execute(text("SET LOCAL TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
                     elif dialect_name == "sqlite":
-                        conn = session.connection()
-                        if not conn.in_transaction():
-                            conn.exec_driver_sql("BEGIN")
+                        raw_conn = session.connection().connection.dbapi_connection
+                        if raw_conn is not None and not getattr(raw_conn, "in_transaction", False):
+                            raw_conn.execute("BEGIN")
                 while counted < limit:
                     page_limit = min(page_cap, limit - counted)
                     stmt = (
