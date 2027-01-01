@@ -160,7 +160,7 @@ export function ApprovePage() {
             res.status === 403
               ? "Only people with edit access can answer this request."
               : `Server error: ${res.status}`;
-          setState({ kind: "error", message });
+          showRead({ kind: "error", message });
           return;
         }
         const data: ElicitationData = await res.json();
@@ -186,7 +186,7 @@ export function ApprovePage() {
         }
       } catch (err) {
         if (!cancelled && !polling && revision === submission.current.revision) {
-          setState({ kind: "error", message: `Failed to load: ${String(err)}` });
+          showRead({ kind: "error", message: `Failed to load: ${String(err)}` });
         }
       } finally {
         if (!cancelled && polling) timer = setTimeout(() => void load(), 1000);
@@ -264,6 +264,8 @@ export function ApprovePage() {
                   ? reply.error.message
                   : "The agent stopped waiting before this answer arrived, so it was not delivered.",
             });
+            // The hook may have asked again before this reply arrived.
+            setRefreshAttempt((attempt) => attempt + 1);
           } else if (!res.ok) setState({ kind: "error", message: `Resolve failed: ${res.status}` });
           else
             setState((current) =>
