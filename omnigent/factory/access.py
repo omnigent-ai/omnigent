@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from fastapi import Request
 from sqlalchemy.orm import Session
@@ -16,7 +17,9 @@ from sqlalchemy.orm import Session
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.team import FactoryTeam, require_factory_team
 from omnigent.factory.ticket_store import EventActor
+from omnigent.planes.roles import is_lead_identity
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
@@ -38,11 +41,59 @@ LEVEL_NAMES = {
 }
 
 
+def author_kind(source_session_id: str | None, source_identity_id: str | None) -> str:
+    """Who acts, for usage logs: a person, the Lead, another role, or an agent without a role."""
+    if source_session_id is None:
+        return "person"
+    if not source_identity_id:
+        return "agent"
+    return "lead" if is_lead_identity(source_identity_id) else "role"
+
+
 @dataclass(frozen=True)
 class FactoryAuthority:
     """The credential principal whose project grants authorize an agent's work."""
 
     user_id: str | None
+
+
+def has_creator_controls(is_owner: bool, level: int, team: FactoryTeam | None) -> bool:
+    """Owner on any project, or Manager and above on a verified team's project."""
+    return is_owner or (team is not None and level >= LEVEL_MANAGE)
+
+
+def manager_in_person(caller: FactoryCaller) -> bool:
+    """Whether *caller* is a person, not an agent or a capped session, with Manager access,
+    which the owner holds too."""
+    return (
+        caller.source_session_id is None
+        and caller.level_cap is None
+        and caller.level >= LEVEL_MANAGE
+    )
+
+
+#: A team a request hasn't read, unlike None, a personal project's.
+TEAM_UNREAD: Any = object()
+
+
+def creator_controls(runtime: FactoryRuntime, caller: FactoryCaller, *, needed: bool) -> bool:
+    """Whether *caller* has the creator's controls in person: never an agent or a capped
+    session; the owner, or a Manager on a verified team's project. Only that Manager reads the
+    team, and only when the request *needed* the answer. Call it before any transaction or
+    lock: an unreadable team is a 503, never a no."""
+    return creator_controls_and_team(runtime, caller, needed=needed)[0]
+
+
+def creator_controls_and_team(
+    runtime: FactoryRuntime, caller: FactoryCaller, *, needed: bool
+) -> tuple[bool, FactoryTeam | None]:
+    """:func:`creator_controls`, with the team it read for reuse, or :data:`TEAM_UNREAD`."""
+    if not manager_in_person(caller):
+        return False, TEAM_UNREAD
+    if caller.is_owner or not needed:
+        return caller.is_owner, TEAM_UNREAD
+    team = require_factory_team(runtime, caller.project)
+    return caller.has_creator_controls(team), team
 
 
 @dataclass(frozen=True)
@@ -58,6 +109,8 @@ class FactoryCaller:
     :param level_cap: The level cap of the session the call comes from, which *level*
         already honors, or ``None``. A capped session works for someone else, so it
         never counts as the owner.
+    :param source_identity_id: The role the source session is labeled with, for usage
+        logs only; never an authorization signal.
     """
 
     user_id: str | None
@@ -66,6 +119,7 @@ class FactoryCaller:
     source_session_id: str | None = None
     level_cap: int | None = None
     authority: FactoryAuthority | None = None
+    source_identity_id: str | None = None
 
     @property
     def principal_id(self) -> str | None:
@@ -77,6 +131,16 @@ class FactoryCaller:
         """Whether the caller owns the project, by ``projects.user_id``, never a level,
         from a session without a level cap."""
         return self.level_cap is None and self.project.user_id == self.principal_id
+
+    def has_creator_controls(self, team: FactoryTeam | None) -> bool:
+        """Whether the caller has the creator's controls; *team* is the project's verified team.
+        A capped session works for someone else, so it never has them, even as a Manager."""
+        return self.level_cap is None and has_creator_controls(self.is_owner, self.level, team)
+
+    @property
+    def author_kind(self) -> str:
+        """Who acts, as usage logs name it; see :func:`author_kind`."""
+        return author_kind(self.source_session_id, self.source_identity_id)
 
     @property
     def actor(self) -> EventActor:
@@ -142,7 +206,13 @@ def agent_caller(
     if level_cap is not None:
         level = min(level, level_cap)
     return FactoryCaller(
-        user_id, project, level, source_session_id, level_cap, FactoryAuthority(principal)
+        user_id,
+        project,
+        level,
+        source_session_id,
+        level_cap,
+        FactoryAuthority(principal),
+        source_identity_id=identity_id,
     )
 
 

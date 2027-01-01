@@ -11,6 +11,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -98,6 +99,7 @@ import {
   rateLimitRemainingMs,
 } from "@/lib/throttleWindow";
 import { createStoredPreference } from "@/lib/storedChoicePreference";
+import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { ApiError } from "@/lib/sessionsApi";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { isRetryableRequestError } from "@/lib/queryRetry";
@@ -186,7 +188,9 @@ import {
   liveRoleForSession,
   projectBoardSessionPanelSearch,
   projectToolSearch,
+  restoredView,
   withLegacyFilesTool,
+  withRestoredView,
 } from "./projectHomeNavigation";
 import {
   AmbiguousFactoryProjectError,
@@ -200,8 +204,79 @@ import { usePreviousPanelSession } from "./usePreviousPanelSession";
 
 const SEARCH_DEBOUNCE_MS = 250;
 
+/** A project page's view as its URL's tab names it; the Board has no tab. */
+type ProjectView = "home" | "rules" | "";
+
+const PROJECT_VIEWS: readonly ProjectView[] = ["", "home", "rules"];
+
 // A close before identity resolves must survive leaving the project.
-const pendingPanelClears = new Map<string, { ticket?: boolean; session?: boolean }>();
+const pendingPanelClears = new Map<string, { ticket?: boolean; sessions?: ProjectView[] }>();
+
+/** The view a project URL's tab names; the Board has no tab. */
+function projectViewTab(tab: string | null): ProjectView {
+  return tab === "home" || tab === "rules" ? tab : "";
+}
+
+/** The view and panels *viewerId* last left *projectId* on; each view keeps its own side chat. */
+function factoryBoardMemory(viewerId: string, projectId: string) {
+  const key = (name: string) => `omnigent.factoryBoard.${name}.${viewerId}.${projectId}`;
+  const sessionPreference = (name: string) =>
+    createStoredPreference(key(name), (stored) => stored, "");
+  return {
+    sessionPreferences: {
+      "": sessionPreference("sessionPanel"),
+      home: sessionPreference("homeSessionPanel"),
+      rules: sessionPreference("rulesSessionPanel"),
+    } satisfies Record<ProjectView, unknown>,
+    ticketPreference: createStoredPreference(key("ticketPanel"), (stored) => stored, ""),
+    viewPreference: createStoredPreference(key("view"), projectViewTab, ""),
+  };
+}
+
+/** Notes that the viewer closed *view*'s side chat before their identity resolved. */
+function addPendingSessionClear(projectId: string, view: ProjectView) {
+  const pending = pendingPanelClears.get(projectId);
+  const sessions = pending?.sessions ?? [];
+  if (!sessions.includes(view))
+    pendingPanelClears.set(projectId, { ...pending, sessions: [...sessions, view] });
+}
+
+/** Parameters with which a project link names its own panel, so no remembered one returns. */
+const PROJECT_PANEL_PARAMS = [
+  PROJECT_PANEL_SESSION_PARAM,
+  PROJECT_PANEL_TICKET_PARAM,
+  PROJECT_OPEN_LEAD_PARAM,
+  PROJECT_TOOL_PARAM,
+  "view",
+];
+
+/** Adds the ticket and chat saved in *stored* to *search*, returning the ticket, if any. */
+function addRememberedTicket(search: URLSearchParams, stored: string): string | null {
+  const remembered = new URLSearchParams(stored);
+  const ticketId = remembered.get(PROJECT_PANEL_TICKET_PARAM);
+  if (!ticketId || ticketId === FACTORY_NEW_TICKET) return null;
+  search.set(PROJECT_PANEL_TICKET_PARAM, ticketId);
+  const chat = remembered.get(PROJECT_PANEL_CHAT_PARAM);
+  if (chat !== null) search.set(PROJECT_PANEL_CHAT_PARAM, chat);
+  return ticketId;
+}
+
+/** *search* on the Home or Config view the viewer left the project on, with its ticket. */
+function rememberedViewSearch(
+  search: URLSearchParams,
+  viewerId: string,
+  projectId: string,
+): { search: URLSearchParams; ticketId: string | null } | null {
+  const { ticketPreference, viewPreference } = factoryBoardMemory(viewerId, projectId);
+  const view = viewPreference.read();
+  if (!view) return null;
+  const next = new URLSearchParams(search);
+  next.set("tab", view);
+  const ticketId = pendingPanelClears.get(projectId)?.ticket
+    ? null
+    : addRememberedTicket(next, ticketPreference.read());
+  return { search: next, ticketId };
+}
 
 /** One loaded page of a lane: its tickets and which of them the caller hasn't read. */
 export interface LanePage {
@@ -243,15 +318,46 @@ export function FactoryProjectGate({
 }) {
   const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
   useFactoryUpdatesProject(projectId);
-  // Until the project's settings load, name the view the link asks for.
   const [searchParams] = useSearchParams();
-  const requestedView = searchParams.get("tab");
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const initialNavigation = useIsInitialNavigation();
+  const replaceSearchParams = useReplaceSearchParams();
+  const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId);
+  // An arrival on the bare project URL takes in the Home or Config view the viewer left, and
+  // its ticket, before the board mounts, so the Board never shows first. Back keeps its URL.
+  const [arrivedProject, setArrivedProject] = useState<string | null>(null);
+  const arriving =
+    projectId !== null &&
+    arrivedProject !== projectId &&
+    (navigationType === "PUSH" || initialNavigation) &&
+    !composer &&
+    !searchParams.has("tab") &&
+    !hasTicketFilterParams(searchParams) &&
+    !PROJECT_PANEL_PARAMS.some((name) => searchParams.has(name));
+  const returnTo =
+    projectId !== null && arriving && viewerId !== null
+      ? rememberedViewSearch(searchParams, viewerId, projectId)
+      : null;
+  // An arrival before the viewer is known, as after a failed /v1/me, restores once they are.
+  const waitingForViewer = arriving && viewerId === null;
+  if (projectId !== null && arrivedProject !== projectId && returnTo === null && !waitingForViewer)
+    setArrivedProject(projectId);
+  // A project without Factory ends the visit, so a link back is a new arrival.
+  if (!pending && projectId === null && arrivedProject !== null) setArrivedProject(null);
+  const returnSearch = returnTo?.search.toString() ?? null;
+  const returnTicket = returnTo?.ticketId ?? null;
+  useLayoutEffect(() => {
+    if (returnSearch === null) return;
+    replaceSearchParams(returnSearch, withRestoredView(location.state, returnTicket));
+  }, [returnSearch, returnTicket, replaceSearchParams, location.state]);
+  // Until the project's settings load, name the view the link asks for.
   const placeholderView =
-    requestedView === "home" || requestedView === "rules" ? requestedView : "board";
+    projectViewTab(returnTo?.search.get("tab") ?? searchParams.get("tab")) || "board";
   const placeholderTitle = (
     <DocumentTitle title={joinTitle(projectName, PROJECT_VIEW_LABELS[placeholderView])} />
   );
-  if (pending) {
+  if (pending || returnTo !== null) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
         {placeholderTitle}
@@ -393,17 +499,20 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
   const splitRef = useRef<HTMLDivElement>(null);
   const boardAndTicketRef = useRef<HTMLDivElement>(null);
   const composerOpen = Boolean(composer);
-  const { sessionPreference, ticketPreference } = useMemo(() => {
-    const preference = (panel: "session" | "ticket") =>
-      viewerId === null
-        ? null
-        : createStoredPreference(
-            `omnigent.factoryBoard.${panel}Panel.${viewerId}.${projectId}`,
-            (stored) => stored,
-            "",
-          );
-    return { sessionPreference: preference("session"), ticketPreference: preference("ticket") };
-  }, [viewerId, projectId]);
+  const memory = useMemo(
+    () => (viewerId === null ? null : factoryBoardMemory(viewerId, projectId)),
+    [viewerId, projectId],
+  );
+  const ticketPreference = memory?.ticketPreference ?? null;
+  const homeSpaceId =
+    owner && spacesEnabled && settings.data?.beta_available === true
+      ? (settings.data.home_space_id ?? null)
+      : null;
+  // A Home or Config no longer offered shows the Board, so it counts as the Board.
+  const unavailableView =
+    (tab === "home" && homeSpaceId === null) ||
+    (tab === "rules" && settings.data?.beta_available !== true);
+  const panelView = unavailableView ? "" : projectViewTab(tab);
   const ticketPanelSearch = new URLSearchParams();
   if (ticketId !== null && ticketId !== FACTORY_NEW_TICKET) {
     ticketPanelSearch.set(PROJECT_PANEL_TICKET_PARAM, ticketId);
@@ -411,82 +520,81 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
   }
   const ticketPanelChoice = ticketPanelSearch.toString();
   const panelRestore = useRef({
-    preference: sessionPreference,
+    memory,
     handled: false,
     restoredTicket: null as string | null,
     unavailableTicket: null as string | null,
   });
   const panelLocation = useRef({
-    preference: sessionPreference,
+    memory,
     location,
-    tab,
+    panelView,
     ticketId,
     requestedSessionId,
-    // Restore on an initial arrival or an in-app link.
-    canRestore: navigationType === "PUSH" || initialNavigation,
+    // Restore on an initial arrival or an in-app link, including one the gate took to its view.
+    canRestore:
+      navigationType === "PUSH" ||
+      initialNavigation ||
+      (navigationType === "REPLACE" && restoredView(location.state) !== null),
   });
   useLayoutEffect(() => {
     const previous = panelLocation.current;
-    const sameScope = previous.preference === sessionPreference;
+    const sameScope = previous.memory === memory;
     const newArrival = isNewNavigation(previous.location, location, navigationType);
     panelLocation.current = {
-      preference: sessionPreference,
+      memory,
       location,
-      tab,
+      panelView,
       ticketId,
       requestedSessionId,
       canRestore: newArrival ? navigationType === "PUSH" : previous.canRestore,
     };
     if (!sameScope) return;
     if (newArrival) panelRestore.current.handled = false;
-    // Switching views hides panels without forgetting them.
-    if (previous.tab !== tab) return;
+    // Switching views hides panels without forgetting them, and the new view brings back its own.
+    if (previous.panelView !== panelView) {
+      panelRestore.current.handled = false;
+      return;
+    }
     // A removed parameter on the same view closes that panel.
     if (previous.ticketId !== null && ticketId === null) {
-      if (ticketPreference === null)
+      if (memory === null)
         pendingPanelClears.set(projectId, { ...pendingPanelClears.get(projectId), ticket: true });
-      else ticketPreference.write("");
+      else memory.ticketPreference.write("");
       panelRestore.current.restoredTicket = null;
       panelRestore.current.handled = true;
     }
     if (previous.requestedSessionId !== null && requestedSessionId === null) {
-      if (sessionPreference === null)
-        pendingPanelClears.set(projectId, { ...pendingPanelClears.get(projectId), session: true });
-      else sessionPreference.write("");
+      if (memory === null) addPendingSessionClear(projectId, panelView);
+      else memory.sessionPreferences[panelView].write("");
       panelRestore.current.handled = true;
     }
-  }, [
-    sessionPreference,
-    ticketPreference,
-    projectId,
-    location,
-    navigationType,
-    ticketId,
-    requestedSessionId,
-    tab,
-  ]);
+  }, [memory, projectId, location, navigationType, ticketId, requestedSessionId, panelView]);
   const restorePanels = useCallback(() => {
-    if (panelRestore.current.preference !== sessionPreference) {
+    if (panelRestore.current.memory !== memory) {
       panelRestore.current = {
-        preference: sessionPreference,
+        memory,
         handled: false,
         restoredTicket: null,
         unavailableTicket: null,
       };
     }
-    if (sessionPreference === null || ticketPreference === null) return;
+    if (memory === null) return;
+    const { sessionPreferences, viewPreference } = memory;
+    const sessionPreference = sessionPreferences[panelView];
     // A close before identity resolved still forgets the viewer's saved panel.
     const pendingClear = pendingPanelClears.get(projectId);
     if (pendingClear) {
-      if (pendingClear.ticket) ticketPreference.write("");
-      if (pendingClear.session) sessionPreference.write("");
+      if (pendingClear.ticket) memory.ticketPreference.write("");
+      for (const view of pendingClear.sessions ?? []) sessionPreferences[view].write("");
       pendingPanelClears.delete(projectId);
       panelRestore.current.handled = true;
     }
+    if (viewPreference.read() !== panelView) viewPreference.write(panelView);
     if (sessionPanelId !== null) {
       panelRestore.current.handled = true;
       panelRestore.current.restoredTicket = null;
-      if (ticketPreference.read()) ticketPreference.write("");
+      if (memory.ticketPreference.read()) memory.ticketPreference.write("");
       if (sessionPreference.read() !== sessionPanelId) sessionPreference.write(sessionPanelId);
       return;
     }
@@ -497,24 +605,15 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
         panelRestore.current.restoredTicket = null;
       if (panelRestore.current.unavailableTicket !== ticketId) {
         panelRestore.current.unavailableTicket = null;
-        if (ticketPreference.read() !== ticketPanelChoice)
-          ticketPreference.write(ticketPanelChoice);
+        if (memory.ticketPreference.read() !== ticketPanelChoice)
+          memory.ticketPreference.write(ticketPanelChoice);
       }
-      if (sessionPreference.read()) sessionPreference.write("");
+      // The ticket shows beside every view, so it takes the place of each view's chat.
+      for (const view of PROJECT_VIEWS)
+        if (sessionPreferences[view].read()) sessionPreferences[view].write("");
       return;
     }
-    if (searchParams.has("tab")) {
-      panelRestore.current.handled = false;
-      return;
-    }
-    if (
-      searchParams.has(PROJECT_PANEL_SESSION_PARAM) ||
-      searchParams.has(PROJECT_PANEL_TICKET_PARAM) ||
-      searchParams.has(PROJECT_OPEN_LEAD_PARAM) ||
-      searchParams.has(PROJECT_TOOL_PARAM) ||
-      searchParams.has("view") ||
-      composerOpen
-    ) {
+    if (PROJECT_PANEL_PARAMS.some((name) => searchParams.has(name)) || composerOpen) {
       panelRestore.current.handled = true;
       return;
     }
@@ -523,17 +622,16 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
       panelRestore.current.handled = true;
       return;
     }
-    const rememberedTicket = new URLSearchParams(ticketPreference.read());
-    const rememberedTicketId = rememberedTicket.get(PROJECT_PANEL_TICKET_PARAM);
-    if (rememberedTicketId && rememberedTicketId !== FACTORY_NEW_TICKET) {
-      panelRestore.current.handled = true;
-      panelRestore.current.restoredTicket = rememberedTicketId;
-      const next = new URLSearchParams(searchParams);
-      next.set(PROJECT_PANEL_TICKET_PARAM, rememberedTicketId);
-      const chat = rememberedTicket.get(PROJECT_PANEL_CHAT_PARAM);
-      if (chat !== null) next.set(PROJECT_PANEL_CHAT_PARAM, chat);
-      replaceSearchParams(next);
-      return;
+    const next = new URLSearchParams(searchParams);
+    // Home and Config take their ticket from the arrival that opened them.
+    if (panelView === "") {
+      const rememberedTicketId = addRememberedTicket(next, memory.ticketPreference.read());
+      if (rememberedTicketId !== null) {
+        panelRestore.current.handled = true;
+        panelRestore.current.restoredTicket = rememberedTicketId;
+        replaceSearchParams(next);
+        return;
+      }
     }
     const remembered = sessionPreference.read();
     if (remembered && (!identities.isSuccess || identities.isFetching)) return;
@@ -543,12 +641,13 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
       sessionPreference.write("");
       return;
     }
-    replaceSearchParams(
-      new URLSearchParams(projectBoardSessionPanelSearch(searchParams, remembered)),
-    );
+    // A view no longer offered opens the Board's chat on the Board.
+    if (unavailableView) next.delete("tab");
+    replaceSearchParams(new URLSearchParams(projectBoardSessionPanelSearch(next, remembered)));
   }, [
-    sessionPreference,
-    ticketPreference,
+    memory,
+    panelView,
+    unavailableView,
     projectId,
     ticketId,
     ticketPanelChoice,
@@ -632,20 +731,9 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
     },
   );
   const queryClient = useQueryClient();
-  const homeSpaceId =
-    owner && spacesEnabled && settings.data?.beta_available === true
-      ? (settings.data.home_space_id ?? null)
-      : null;
-  const homeOpen =
-    sessionPanelId === null &&
-    homeSpaceId !== null &&
-    searchParams.get("tab") === "home" &&
-    !composerOpen;
+  const homeOpen = homeSpaceId !== null && searchParams.get("tab") === "home" && !composerOpen;
   const rulesOpen =
-    sessionPanelId === null &&
-    settings.data?.beta_available === true &&
-    searchParams.get("tab") === "rules" &&
-    !composerOpen;
+    settings.data?.beta_available === true && searchParams.get("tab") === "rules" && !composerOpen;
   const selectedView = homeOpen ? "home" : rulesOpen ? "rules" : "board";
   useDocumentTitle(joinTitle(projectName, PROJECT_VIEW_LABELS[selectedView]));
   // Older Factory servers have no Rules view, so their Team editor keeps its modal shell.
@@ -788,13 +876,12 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
   useLayoutEffect(() => {
     chatReturnTakesFocus.current = false;
   }, [location.key]);
+  // Leaving a view drops its chat from the link so the target view restores its own.
   function viewHref(view: "home" | "board" | "rules") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");
-    else {
-      next.set("tab", view);
-      next.delete(PROJECT_PANEL_SESSION_PARAM);
-    }
+    else next.set("tab", view);
+    if (projectViewTab(next.get("tab")) !== panelView) next.delete(PROJECT_PANEL_SESSION_PARAM);
     return `?${next}`;
   }
   // An old `view=files` link opens the Files tool in place, keeping its folder.
@@ -887,10 +974,14 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
           ticketPreference.write(ticketPanelChoice);
       } else {
         ticketPreference.write("");
-        if (panelRestore.current.restoredTicket === ticketId) closePanel();
+        if (
+          panelRestore.current.restoredTicket === ticketId ||
+          restoredView(location.state) === ticketId
+        )
+          closePanel();
       }
     },
-    [ticketPreference, ticketPanelChoice, ticketId, closePanel],
+    [ticketPreference, ticketPanelChoice, ticketId, closePanel, location.state],
   );
   const closeSessionPanel = useCallback(() => {
     if (sessionPanelId === null || sessionPanelIdentity === null) return;
@@ -1635,7 +1726,10 @@ export function FactoryTicketBoard({
     currentArrival.projectId === projectId &&
     currentArrival.viewerId === viewerId;
   // Until the saved state catches up with a new key, the saved choice for that key is read directly.
-  const savedChoice = saved.key === filterKey ? saved.filters : readSavedTicketFilters(filterKey);
+  const savedChoice = useMemo(
+    () => (saved.key === filterKey ? saved.filters : readSavedTicketFilters(filterKey)),
+    [saved, filterKey],
+  );
   const requested = useMemo<TicketFilters>(
     () =>
       hasUrlFilters && urlBelongsHere
@@ -1922,7 +2016,8 @@ export function FactoryTicketBoard({
     queryFn: ({ signal }) =>
       getTicketCounts(projectId, "kind", [actions.kind ?? ""], signal, actions),
     enabled: actions.kind !== undefined,
-    gcTime: 0,
+    // Kept counts show at once when the board comes back, then refresh.
+    staleTime: 0,
     retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   useReportRefusal(kindCounts.error, onKindRefused, "kind");
@@ -1936,7 +2031,7 @@ export function FactoryTicketBoard({
         actionFiltersSupported && searchTerm ? searchTerm : undefined,
         signal,
       ),
-    gcTime: 0,
+    staleTime: 0,
   });
   const stageCounts =
     actions.kind === undefined
@@ -2424,7 +2519,6 @@ const TicketLane = memo(function TicketLane({
     [projectId, viewerId, stage.id],
   );
   // Keep the small marker snapshots through view switches, with normal inactive retention.
-  // Ticket pages still expire immediately so their cursors and cards always restart.
   useQuery<TicketReadPages>({ queryKey: readKey, queryFn: skipToken });
   const seenKey = useMemo(
     () => factoryKeys.boardSeenAcknowledgements(projectId, viewerId),
@@ -2542,9 +2636,27 @@ const TicketLane = memo(function TicketLane({
       unregister();
     };
   }, [queryClient, projectId, stage.id, readKey, seenKey, laneKey, laneKeyText]);
+  // A lane shown or opened again keeps only its cached first page, which refreshes at once;
+  // later pages load again on scroll, with cursors from that fresh page.
+  const restored = useRef<{ key: string | null; updatedAt?: number }>({ key: null });
+  const restoreKey = collapsed ? null : laneKeyText;
+  if (restored.current.key !== restoreKey) {
+    const cached = queryClient.getQueryState<InfiniteData<LanePage>>(laneKey);
+    restored.current = {
+      key: restoreKey,
+      updatedAt: cached?.data ? cached.dataUpdatedAt : undefined,
+    };
+    if (restoreKey !== null && cached?.data && cached.data.pages.length > 1) {
+      queryClient.setQueryData<InfiniteData<LanePage>>(
+        laneKey,
+        { pages: cached.data.pages.slice(0, 1), pageParams: cached.data.pageParams.slice(0, 1) },
+        { updatedAt: cached.dataUpdatedAt },
+      );
+    }
+  }
   const lane = useInfiniteQuery({
     queryKey: laneKey,
-    gcTime: 0,
+    staleTime: 0,
     queryFn: async ({ pageParam, signal }): Promise<LanePage> => {
       // Both read the same page of the stage, so each card gets its read marker.
       const cursorKey = JSON.stringify(pageParam);
@@ -2587,6 +2699,8 @@ const TicketLane = memo(function TicketLane({
         }),
   });
   useReportRefusal(actions.kind !== undefined ? lane.error : null, onKindRefused, "kind");
+  // Cards can sit in their old lanes until the first refresh after a restore lands.
+  const refreshing = lane.isRefetching && lane.dataUpdatedAt === restored.current.updatedAt;
   const pages = lane.data?.pages;
   const tickets = useMemo(() => pages?.flatMap((page) => page.tickets) ?? [], [pages]);
   const unread = useMemo(() => pages?.flatMap((page) => page.unread) ?? [], [pages]);
@@ -2634,6 +2748,7 @@ const TicketLane = memo(function TicketLane({
       inTab={inTab}
       scrollKey={scrollPaused ? null : JSON.stringify(["factory-lane", projectId, stage.id])}
       scrollReady={lane.data !== undefined}
+      refreshing={refreshing}
       overlayClearance={overlayClearance}
     >
       {(scrollRoot) => (
@@ -2659,6 +2774,8 @@ function LanePageLoader({
   const [controlFocused, setControlFocused] = useState(false);
   const [continuationFailed, setContinuationFailed] = useState(false);
   const [retryRequested, setRetryRequested] = useState(false);
+  // React 18 can rerun the effect before the cleared retry flag commits.
+  const retryStarted = useRef(false);
   const [resizeEpoch, setResizeEpoch] = useState(0);
   const [scrollMeasurement, setScrollMeasurement] = useState<{
     data: typeof query.data;
@@ -2744,7 +2861,8 @@ function LanePageLoader({
     paused,
   });
   useEffect(() => {
-    if (!retryRequested || query.isFetching) return;
+    if (!retryRequested || query.isFetching || retryStarted.current) return;
+    retryStarted.current = true;
     setRetryRequested(false);
     budget.current.count = 1;
     setContinuationFailed(false);
@@ -2800,8 +2918,10 @@ function LanePageLoader({
             variant="ghost"
             size="xs"
             onClick={() => {
-              if (continuationFailed || query.isFetchNextPageError) setRetryRequested(true);
-              else void query.refetch();
+              if (continuationFailed || query.isFetchNextPageError) {
+                retryStarted.current = false;
+                setRetryRequested(true);
+              } else void query.refetch();
             }}
           >
             Try again
@@ -2854,6 +2974,7 @@ function LaneShell({
   inTab = false,
   scrollKey = null,
   scrollReady = false,
+  refreshing = false,
   children,
   overlayClearance,
 }: {
@@ -2867,6 +2988,8 @@ function LaneShell({
   inTab?: boolean;
   scrollKey?: string | null;
   scrollReady?: boolean;
+  /** Its cards, shown from the cache, are refreshing. */
+  refreshing?: boolean;
   children: ReactNode | ((scrollRoot: RefObject<HTMLDivElement | null>) => ReactNode);
   overlayClearance?: string;
 }) {
@@ -2941,7 +3064,10 @@ function LaneShell({
         <div className="flex h-6 shrink-0 items-center gap-1 mb-3">
           <h2 className="flex min-w-0 flex-1 items-center justify-between gap-2 text-sm font-medium text-muted-foreground">
             <StageBadge stage={stage} showInstructions className="h-6 rounded-md px-2.5" />
-            {countLabel !== undefined && <span className="tabular-nums">{countLabel}</span>}
+            <span className="flex items-center gap-1.5 tabular-nums">
+              {refreshing && <Spinner className="size-3" aria-label={`Refreshing ${stage.name}`} />}
+              {countLabel}
+            </span>
           </h2>
           {onFold && (
             <Button
@@ -2977,6 +3103,12 @@ function LaneShell({
         className="-mx-2 flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-2"
         style={{ paddingBottom: overlayClearance }}
       >
+        {inTab && refreshing && (
+          <Spinner
+            className="mx-auto mb-2 size-3 shrink-0 text-muted-foreground"
+            aria-label={`Refreshing ${stage.name}`}
+          />
+        )}
         {typeof children === "function" ? children(scrollRef) : children}
       </div>
     </section>
