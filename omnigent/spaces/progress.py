@@ -84,6 +84,7 @@ class SessionState:
     background_work: bool
     pending_inputs: int
     error_code: str | None
+    runner_owner_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -246,7 +247,7 @@ def derive_progress(
         offline = any(not state.runner_online for state in stopped)
         waking = (
             offline
-            and all(state.id == space.id for state in stopped)
+            and all(state.id == space.id or state.runner_owner_id == space.id for state in stopped)
             and now - delivery.delivered_at < RUNNER_START_GRACE_S
         )
         if waking:
@@ -433,6 +434,12 @@ class SessionStateReader:
 
     def read(self, session_ids: Iterable[str]) -> SessionStates:
         from omnigent.server.routes._sessions.helpers import (
+            _ACP_SUBAGENT_ID_LABEL_KEY,
+            _ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
+            _CLAUDE_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
+            _CLAUDE_NATIVE_WRAPPER_LABEL_KEY,
+            _CODEX_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
+            _DEVIN_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
             _last_task_error_from_labels,
             _session_status_from_cache,
         )
@@ -497,30 +504,67 @@ class SessionStateReader:
         now = int(time.time())
         own_liveness: dict[str, bool] = {}
         hosted: set[str] = set()
+        native_subagents: set[str] = set()
+        native_subagent_wrappers = {
+            _ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
+            _CLAUDE_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
+            _CODEX_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
+            _DEVIN_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
+        }
         for session_id, row in conversations.items():
             if row.runner_last_seen is not None:
                 own_liveness[session_id] = runner_seen_is_fresh(row.runner_last_seen, now)
             elif row.runner_id is not None or row.host_id is not None:
                 # Bound to a runner or host that hasn't reported in: starting, or gone.
                 hosted.add(session_id)
+            labels = row.labels or {}
+            if (
+                getattr(row, "kind", None) == "sub_agent"
+                and row.parent_conversation_id is not None
+                and (
+                    labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY) in native_subagent_wrappers
+                    or _ACP_SUBAGENT_ID_LABEL_KEY in labels
+                )
+            ):
+                # Native sub-agents run inside the parent's harness process. Their child row can
+                # retain the parent's old runner ID across a rebind, so only the parent's heartbeat
+                # tells whether their work is still running.
+                native_subagents.add(session_id)
+
+        def native_runner_owner(session_id: str) -> str | None:
+            current = session_id
+            seen: set[str] = set()
+            while current in native_subagents and current not in seen:
+                seen.add(current)
+                child = conversations.get(current)
+                if child is None or child.parent_conversation_id is None:
+                    return None
+                current = child.parent_conversation_id
+            return current if current not in seen else None
+
+        native_runner_owners = {
+            session_id: owner
+            for session_id in native_subagents
+            if (owner := native_runner_owner(session_id)) is not None
+        }
 
         def runner_online(session_id: str) -> bool:
             # Children run in their parent's runner and may carry no stamp of their own. A
             # tree with no stamp is online only when nothing in it is bound to a runner or
             # host, which means it runs in-process; the silent-running limit still applies.
-            # Only the parent link is followed: a session another one started (the creation
-            # label) runs on its own runner, so its creator's heartbeat says nothing about it.
+            # Only the parent link is followed: an independent session started by a child has
+            # its own runner, so its creator's heartbeat says nothing about it.
             seen: set[str] = set()
             chain: list[str] = []
             current: str | None = session_id
             while current is not None and current not in seen:
-                if current in own_liveness:
+                if current in own_liveness and current not in native_subagents:
                     return own_liveness[current]
                 seen.add(current)
                 chain.append(current)
                 parent = conversations.get(current)
                 current = parent.parent_conversation_id if parent is not None else None
-            return not any(link in hosted for link in chain)
+            return not any(link in hosted and link not in native_subagents for link in chain)
 
         states = SessionStates()
         states.complete = complete
@@ -542,5 +586,6 @@ class SessionStateReader:
                 background_work=conversation.background_work_running is True,
                 pending_inputs=int(conversation.pending_elicitation_count or 0),
                 error_code=error.get("code") if error else None,
+                runner_owner_id=native_runner_owners.get(conversation.id),
             )
         return states

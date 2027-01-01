@@ -775,6 +775,12 @@ describe("data story template", () => {
 
     byId("refresh").click();
     expect(requests).toEqual([{ action: "refresh_data", params: {} }]);
+    emitActions([{ id: "a1", action: "refresh_data", params: {}, status: "queued" }]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Waiting…"));
+    expect((byId("refresh") as HTMLButtonElement).disabled).toBe(true);
+    expect(byId("refresh").getAttribute("aria-busy")).toBe("true");
+    expect(byId("run").textContent).toContain("Waiting for your space session to pick it up");
+
     emitActions([{ id: "a1", action: "refresh_data", params: {}, status: "running" }]);
     await waitFor(() => expect(byId("run").textContent).toContain("Refreshing the data"));
   });

@@ -46,6 +46,7 @@ class FakeConversations:
         background: bool = False,
         bound: bool = False,
         family: str | None = None,
+        kind: str | None = None,
     ) -> None:
         root = self.rows[parent].root_conversation_id if parent else session_id
         self.rows[session_id] = SimpleNamespace(
@@ -62,6 +63,7 @@ class FakeConversations:
             labels=labels or {},
             background_work_running=background,
             family_id=family,
+            kind=kind,
         )
 
     def set(self, session_id: str, **changes: Any) -> None:
@@ -774,6 +776,45 @@ def test_a_space_session_that_fails_on_delivery_reports_its_failure_at_once(
         app["id"], {"action": "run_card", "params": {"cardId": "c1"}, "operation_id": "again"}
     )
     assert again["merged"] is False and again["id"] != action_id
+
+
+def test_native_subagent_progress_follows_the_reconnected_space_session_runner(
+    spaces: Fixture, clock: dict
+) -> None:
+    conversations = FakeConversations()
+    conversations.add("s_space", status="idle", seen=NOW, bound=True)
+    service = progress_service(spaces, conversations)
+    app = publish_actions_board(service)
+    service.set_space_session(app["id"], {"session_id": "s_space"})
+    action_id = request_and_deliver(service, app, "c1")
+
+    # Claude's native sub-agent is a child process of the space session's runner. The child row
+    # still names the previous runner, while its parent has already reconnected on a new one.
+    conversations.add(
+        "s_native_worker",
+        parent="s_space",
+        created=NOW + 1,
+        updated=NOW + 2,
+        status="running",
+        seen=NOW - 3600,
+        bound=True,
+        labels={"omnigent.wrapper": "claude-code-native-ui-subagent"},
+        kind="sub_agent",
+    )
+    clock["now"] = NOW + 3
+
+    # The child's active status inherits its parent's fresh runner heartbeat, not its stale
+    # runner binding, so a request already handed to that sub-agent remains open.
+    assert status(service, app, action_id) == ("running", None)
+
+    # With the parent offline, the delivered action gets the existing runner-start grace.
+    conversations.set("s_space", seen=NOW - 3600)
+    clock["now"] = NOW + 4
+    assert status(service, app, action_id) == ("queued", None)
+
+    # A native sub-agent that stays offline past that grace is still interrupted.
+    clock["now"] = NOW + progress_module.RUNNER_START_GRACE_S + 1
+    assert status(service, app, action_id) == ("interrupted", "runner_offline")
 
 
 def test_a_repeat_of_an_undelivered_action_says_it_was_never_delivered(

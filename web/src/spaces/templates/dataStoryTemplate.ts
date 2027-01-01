@@ -818,9 +818,11 @@ ${SPACE_KIT_HELPERS}
     var button = $('refresh');
     button.hidden = !value || !canAct || Boolean(value.example);
     var refreshStarting = refresh.undelivered && sessionStarting();
+    var refreshWaiting = refresh.open && refresh.action && refresh.action.status === 'queued';
     button.disabled = !actionsKnown || (refresh.open && !refresh.undelivered) || refreshStarting;
-    button.toggleAttribute('aria-busy', !actionsKnown || refreshStarting);
-    button.textContent = !actionsKnown ? 'Checking…' : refresh.open ? 'Refreshing…' : refreshStarting ? STARTING_TEXT : refresh.undelivered ? 'Create my space session' : 'Refresh data';
+    if (!actionsKnown || refreshStarting || refreshWaiting) button.setAttribute('aria-busy', 'true');
+    else button.removeAttribute('aria-busy');
+    button.textContent = !actionsKnown ? 'Checking…' : refreshWaiting ? 'Waiting…' : refresh.open ? 'Refreshing…' : refreshStarting ? STARTING_TEXT : refresh.undelivered ? 'Create my space session' : 'Refresh data';
   }
 
   function stages(listId, now) {
