@@ -27,7 +27,7 @@ from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller, creator_controls, project_access
 from omnigent.factory.agent_rules import PROJECT_OR_SERVER_AGENT, find_agent, usable_by_identities
-from omnigent.factory.project_settings import factory_enabled, project_config_view
+from omnigent.factory.project_settings import factory_enabled, flags_only_view, project_config_view
 from omnigent.factory.session_overlay import auto_compact_window_value
 from omnigent.runner.identity import PROJECT_MOVE_TARGET_HEADER
 from omnigent.server.agent_session_scope import agent_scope_enabled
@@ -60,10 +60,7 @@ from omnigent.stores.project_store import (
     ProjectStore,
     apply_project_order,
 )
-from omnigent.stores.project_store.factory_seal import (
-    PLAIN_SETTINGS_KEYS,
-    open_factory_settings_batch,
-)
+from omnigent.stores.project_store.factory_seal import open_factory_settings_batch
 from omnigent.stores.user_settings_store import SYSTEM_PROMPT_MAX_CHARS
 
 if TYPE_CHECKING:
@@ -154,11 +151,7 @@ def _opens_settings(request: Request, user_id: str | None) -> bool:
 def _creator_config(config: Mapping[str, Any]) -> dict[str, Any]:
     """*config* as a team project's Manager reads it: the owner's session defaults, and of
     the Factory part only its plain flags, whether or not this deployment seals the rest."""
-    shown = {key: value for key, value in config.items() if key != APPROVAL_MEMBERSHIP}
-    settings = config.get(FACTORY_CONFIG_KEY)
-    if isinstance(settings, dict):
-        shown[FACTORY_CONFIG_KEY] = {k: settings[k] for k in PLAIN_SETTINGS_KEYS if k in settings}
-    return shown
+    return {k: v for k, v in flags_only_view(config).items() if k != APPROVAL_MEMBERSHIP}
 
 
 def shared_project_response(
@@ -445,8 +438,7 @@ def create_projects_router(
         expected_runtime_config: dict[str, Any] | None = None
         _check_auto_compact_window(body.config)
         _check_system_prompt(body.config)
-        factory_enabled_for = getattr(request.app.state, "factory_enabled_for", None)
-        factory_on = callable(factory_enabled_for) and factory_enabled_for(user_id)
+        factory_on = _opens_settings(request, user_id)
         current: Project | None = None
         manager: FactoryCaller | None = None
         if factory_on or (request_from_agent(request) and body.config is not None):
@@ -491,8 +483,7 @@ def create_projects_router(
         if manager is not None:
             announce_projects_changed(user_id)
             return shared_project_response(project, manager.level, creator=True)
-        open_settings = _opens_settings(request, user_id)
-        return await asyncio.to_thread(_to_response_or_plain, project, open_settings)
+        return await asyncio.to_thread(_to_response_or_plain, project, factory_on)
 
     def _project_to_delete(
         request: Request, factory: FactoryRuntime, project_id: str, user_id: str | None
@@ -558,12 +549,13 @@ def create_projects_router(
     def _require_project_agent(
         request: Request, project: Project, config: Mapping[str, Any]
     ) -> None:
-        """Refuse a project agent a team project's Manager newly chose that only the owner
-        may choose; an unchanged one, even the owner's personal agent, is kept."""
+        """Refuse a project agent newly chosen by a team project's Manager unless it names a
+        project or server agent; an unchanged one, even the owner's personal agent, is kept."""
         agent_id = config.get("agent_id")
-        if not isinstance(agent_id, str) or agent_id == project.config.get("agent_id"):
+        if agent_id is None or agent_id == project.config.get("agent_id"):
             return
-        agent = find_agent(request.app.state.factory, agent_id)
+        factory = request.app.state.factory
+        agent = find_agent(factory, agent_id) if isinstance(agent_id, str) else None
         if agent is None or not usable_by_identities(agent, project, personal=False):
             raise OmnigentError(PROJECT_OR_SERVER_AGENT, code=ErrorCode.INVALID_INPUT)
 

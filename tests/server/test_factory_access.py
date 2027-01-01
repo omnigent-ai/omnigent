@@ -1436,9 +1436,8 @@ async def test_a_shared_project_is_readable_without_its_defaults_but_not_writabl
         remaining = await client.get(f"/v1/projects/{project_id}", headers=AS_ALICE)
 
     creator = team is not None and level == LEVEL_MANAGE
-    config = {"factory": {"enabled": True}} if creator else {}
-    shared = {"id": project_id, "config": config, "shared": True, "permission_level": level}
-    assert fetched.items() >= shared.items()
+    shared = {"id": project_id, "shared": True, "permission_level": level}
+    assert fetched.items() >= shared.items() and bool(fetched["config"]) == creator
     assert listed == [{**fetched, "config": {}}]
     assert patched.status_code == (200 if creator else 404), patched.text
     # A personal project's Manager learns it is personal from the hook as well.
@@ -1458,8 +1457,8 @@ async def test_a_team_projects_manager_edits_its_settings_within_the_owners_choi
 ) -> None:
     """A team project's Manager in person edits its settings as the owner would, within the
     owner's project names and hosts, choosing a project or server agent unless the owner's
-    own stays. The Home space stays the owner's. A team that can't be read hides the
-    settings from a read and refuses a write."""
+    own stays. The Factory switch and the Home space stay the owner's. A team that can't be
+    read hides the settings from a read and refuses a write."""
     from tests.server.routes.test_factory_routes import _from_agent
 
     app, _ = _app(db_uri, tmp_path, "factory")
@@ -1491,9 +1490,15 @@ async def test_a_team_projects_manager_edits_its_settings_within_the_owners_choi
         refused_host = await client.patch(url, json=own_host, headers=AS_BOB)
         personal = {"config": {**config, "agent_id": also_mine}}
         refused_agent = await client.patch(url, json=personal, headers=AS_BOB)
+        not_an_id = {"config": {**config, "agent_id": {"x": 1}}}
+        refused_dict = await client.patch(url, json=not_an_id, headers=AS_BOB)
         kept = (await client.get(url, headers=AS_ALICE)).json()["config"]
         moved_config = {**config, "host_id": "b" * 32, "agent_id": server}
         moved = await client.patch(url, json={"config": moved_config}, headers=AS_BOB)
+        switch_off = {**moved_config, "factory": {"enabled": False, "home_space_id": "overview_2"}}
+        switched = await client.patch(url, json={"config": switch_off}, headers=AS_BOB)
+        factory_kept = (await client.get(url, headers=AS_ALICE)).json()["config"]["factory"]
+        assert switched.status_code == 200 and factory_kept == home, switched.text
         from_agent = _from_agent(db_uri, BOB)
         agent_read = (await client.get(url, headers=from_agent)).json()["config"]
         by_agent = await client.patch(url, json={"name": "B"}, headers=from_agent)
@@ -1510,6 +1515,7 @@ async def test_a_team_projects_manager_edits_its_settings_within_the_owners_choi
     assert clash.status_code == 409, clash.text
     assert refused_host.status_code == 403, refused_host.text
     assert refused_agent.status_code == 400 and PROJECT_OR_SERVER_AGENT in refused_agent.text
+    assert refused_dict.status_code == 400 and PROJECT_OR_SERVER_AGENT in refused_dict.text
     # A role with no agent of its own still runs the project agent the owner chose.
     assert (kept["host_id"], kept["agent_id"]) == ("a" * 32, mine)
     assert moved.status_code == 200, moved.text
@@ -1518,6 +1524,45 @@ async def test_a_team_projects_manager_edits_its_settings_within_the_owners_choi
     assert unwritten.status_code == 503 and len(calls) == 2, unwritten.text
     assert {key: stored[key] for key in moved_config} == moved_config
     assert "model" not in stored
+
+
+@pytest.mark.asyncio
+async def test_an_owners_patch_reads_its_project_once_more_and_no_hook_reads_no_team(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """With Factory on, an owner's rename reads the project once before the update it makes
+    with Factory off. With no team hook installed, a Manager's GET, list and PATCH run a
+    Viewer's queries, so no team read path runs."""
+    app, _ = _app(db_uri, tmp_path, _factory_for({ALICE, BOB}))
+
+    def queries(statements: list[str]) -> list[str]:
+        # A connection's setup varies with the pool, so compare the queries alone.
+        return [sql for sql in statements if not sql.startswith("PRAGMA")]
+
+    async with _client(app) as client:
+        _, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+        url = f"/v1/projects/{project_id}"
+        by_level = []
+        for level in (LEVEL_MANAGE, LEVEL_READ):
+            _shares(db_uri, project_id, level)
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                read = await client.get(url, headers=AS_BOB)
+                await client.get("/v1/projects", headers=AS_BOB)
+                patched = await client.patch(url, json={"name": "B"}, headers=AS_BOB)
+            assert (read.json()["config"], patched.status_code) == ({}, 404), patched.text
+            by_level.append(queries(statements))
+        renames = []
+        for flags, name in ((_factory_for({ALICE}), "On"), (_factory_for(set()), "Off")):
+            app.state.feature_flags = flags
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                renamed = await client.patch(url, json={"name": name}, headers=AS_ALICE)
+            assert renamed.status_code == 200, renamed.text
+            renames.append(queries(statements))
+    with recorded_statements(db_uri, own_work_only=True) as project_read:
+        SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+
+    assert by_level[0] == by_level[1]
+    assert renames[0] == queries(project_read) + renames[1]
 
 
 @pytest.mark.asyncio
