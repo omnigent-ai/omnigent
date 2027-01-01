@@ -15,6 +15,7 @@ from omnigent.factory.managed_tasks import (
     start_failed_reason,
     watcher_target,
 )
+from omnigent.factory.team import TEAM_EXECUTION_UNAVAILABLE
 from omnigent.server.scheduled.schedule import next_scheduled_time
 from omnigent.stores.conversation_store import (
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
@@ -127,6 +128,9 @@ def watcher_session_usable(
     """
     from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 
+    # A team's watcher runs as no person, so no person's session continues it.
+    if task.owner_team is not None:
+        return False
     if not manager_session_matches(task, session, target=target) or problem() is not None:
         return False
     observed = grants()
@@ -155,7 +159,6 @@ def observed_watcher_health(
     task_has_grants: Callable[[str], bool],
     lead_started: Callable[[], bool],
     configuration: Mapping[str, Any] | None,
-    expected_agent: str | None = None,
     can_manage: bool = False,
 ) -> WatcherHealth:
     """Read an owned watcher's task grants, then its session and continued-session check,
@@ -188,7 +191,6 @@ def observed_watcher_health(
         task_has_grants=shared,
         session_usable=usable,
         canonical=configuration,
-        expected_agent=expected_agent,
         can_manage=can_manage,
     )
 
@@ -217,18 +219,17 @@ def watcher_health(
     task_has_grants: bool,
     session_usable: bool,
     canonical: Mapping[str, Any] | None = None,
-    expected_agent: str | None = None,
     grant: GrantObservation = "unknown",
     can_manage: bool = False,
 ) -> WatcherHealth:
     """Evaluate observations a caller already read; *payload* is the connection's document.
 
-    *expected_agent* None skips the agent check. Revoked grants come first; readers get no action.
+    Revoked grants come first; readers get no action.
     *lead_started* is called at most once, and only when the answer depends on it.
     """
 
     def decide() -> WatcherHealth:
-        repair = WatcherHealth("needs_repair", "repair_watcher" if provider.repairable else None)
+        repair = WatcherHealth("needs_repair", "repair_watcher")
         operation = payload.get("manager_operation")
         # A start or Repair holds polling while it runs, before its watcher may exist.
         if operation is not None and (task is None or is_current_watcher(provider, payload, task)):
@@ -243,11 +244,7 @@ def watcher_health(
         failure = start_failure(payload, task)
         if task.state == "paused" and failure is not None:
             return replace(repair, reason=start_failed_reason(provider, failure))
-        if (
-            not watcher_matches(task, target, canonical=canonical)
-            or (expected_agent is not None and task.agent_id != expected_agent)
-            or task_has_grants
-        ):
+        if not watcher_matches(task, target, canonical=canonical) or task_has_grants:
             return repair
         initializing = payload.get(INITIALIZING_FIELD) == task.id
         sandbox = task.execution_target == "managed_sandbox"
@@ -291,13 +288,14 @@ def watcher_health(
             return repair
         if task.state != desired:
             reason = f"This {provider.name} watcher is paused; Repair in Connections resumes it."
-            paused = task.state == "paused" and repair.action is not None
-            return replace(repair, reason=reason if paused else None)
+            return replace(repair, reason=reason if task.state == "paused" else None)
         if task.state == "paused":
             return WatcherHealth("paused")
         if not lead_started():
             return WatcherHealth("lead_not_started", "delivery_recovery")
-        return WatcherHealth("healthy")
+        # A team's watcher is ready, but this server refuses every run of it.
+        reason = TEAM_EXECUTION_UNAVAILABLE if task.owner_team else None
+        return WatcherHealth("healthy", reason=reason)
 
     health = WatcherHealth("needs_repair", "reconnect_account") if grant == "revoked" else decide()
     return health if can_manage else replace(health, action=None)
