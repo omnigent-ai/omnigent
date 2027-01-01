@@ -91,7 +91,9 @@ time.sleep(600)
         "net-mismatch",
     ],
 )
-def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bootstrap_security(
+    case: str, tmp_path: Path, builder_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     config = {
         "tools": {"rootlesskit": "/verified/rootlesskit"},
         "python": "/usr/bin/python3",
@@ -211,7 +213,7 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         assert "--unshare-net" in options
     elif case == "private-instance":
         # A real external helper failure must refuse admission and remove both roots.
-        root, state = tmp_path / "builder", tmp_path / "rootless"
+        root, state = builder_root / "builder", builder_root / "rootless"
         root.mkdir(mode=0o700)
         state.mkdir(mode=0o700)
         templates = builder_directories(root)
@@ -308,7 +310,7 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
 
 
 def test_builder_relay_carries_the_agent_filter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, builder_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Build clients hold a tokenless URL; the relay adds the endpoint's authentication."""
     with pytest.raises(ValueError, match="egress_rules"):
@@ -336,7 +338,7 @@ def test_builder_relay_carries_the_agent_filter(
             CredentialRewriteRule(host="127.0.0.1", scheme="bearer", real_secret="example-secret"),
         ),
     )
-    endpoint = tmp_path / "endpoint"
+    endpoint = builder_root / "endpoint"
     endpoint.mkdir(mode=0o700)
     handle = start_build_egress(grant, endpoint)
     assert handle.auth_token
@@ -377,10 +379,10 @@ def test_builder_relay_carries_the_agent_filter(
 
 @pytest.mark.parametrize("case", ["upstream-resets", "upstream-finishes", "upload-denied"])
 def test_relay_ends_both_directions_when_upstream_ends(
-    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    case: str, builder_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Once the upstream is done, the relay must not keep waiting on an open build client."""
-    endpoint = tmp_path / "endpoint.sock"
+    endpoint = builder_root / "endpoint.sock"
     upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     upstream.bind(str(endpoint))
     upstream.listen(1)
@@ -447,7 +449,7 @@ def test_relay_ends_both_directions_when_upstream_ends(
 
 @pytest.mark.parametrize("failure", ["accept", "serve", "_forward"])
 def test_relay_thread_start_failure_releases_resources(
-    failure: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    failure: str, builder_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     start = threading.Thread.start
     failed = threading.Event()
@@ -461,7 +463,7 @@ def test_relay_thread_start_failure_releases_resources(
     monkeypatch.setattr(threading.Thread, "start", fail_once)
     monkeypatch.setattr(build_bootstrap, "_RELAY_CONNECTION_LIMIT", 1)
     with socket.socket(socket.AF_UNIX) as upstream:
-        endpoint = str(tmp_path / "endpoint.sock")
+        endpoint = str(builder_root / "endpoint.sock")
         upstream.bind(endpoint)
         upstream.listen(2)
         before = set(os.listdir("/proc/self/fd"))
@@ -534,10 +536,10 @@ def test_relay_refuses_unbounded_or_ambiguous_headers(
 
 
 def test_relay_idle_deadline_resets_on_progress(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    builder_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(build_bootstrap, "_RELAY_IDLE_SECONDS", 0.2)
-    endpoint = str(tmp_path / "endpoint.sock")
+    endpoint = str(builder_root / "endpoint.sock")
     upstream = socket.socket(socket.AF_UNIX)
     upstream.bind(endpoint)
     upstream.listen(1)
@@ -577,10 +579,12 @@ def test_relay_idle_deadline_resets_on_progress(
         upstream.close()
 
 
-def test_relay_bounds_active_connections(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_relay_bounds_active_connections(
+    builder_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A full relay waits for a free slot before it serves another build connection."""
     monkeypatch.setattr(build_bootstrap, "_RELAY_CONNECTION_LIMIT", 1)
-    endpoint = tmp_path / "endpoint.sock"
+    endpoint = builder_root / "endpoint.sock"
     upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     upstream.bind(str(endpoint))
     upstream.listen(1)
@@ -619,24 +623,32 @@ def test_relay_bounds_active_connections(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 @pytest.fixture
-def copied_interpreter(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+def builder_root() -> Iterator[Path]:
+    """Keep trusted inputs private and Unix socket paths short, regardless of pytest's root."""
+    root = Path(tempfile.mkdtemp(prefix="builder-", dir="/tmp"))
+    remove_tree = shutil.rmtree
+    try:
+        yield root
+    finally:
+        remove_tree(root)
+
+
+@pytest.fixture
+def copied_interpreter(builder_root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Run preparation from a copy of this interpreter whose ancestry is ours.
 
     pytest's tmp_path can sit under a group-writable directory on some runners, and
     trusted_path rejects that ancestry. /tmp is root-owned and sticky, so it is trusted.
     """
-    root = Path(tempfile.mkdtemp(prefix="builder-interpreter-", dir="/tmp"))
-    try:
-        executable = root / "venv" / "bin" / "python"
-        # Explicit 0700 keeps the ancestry trusted under any umask, such as CI's 002.
-        (root / "venv").mkdir(mode=0o700)
-        executable.parent.mkdir(mode=0o700)
-        shutil.copy2(sys.executable, executable)
-        (root / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
-        monkeypatch.setattr(sys, "executable", str(executable))
-        yield executable
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
+    executable = builder_root / "venv" / "bin" / "python"
+    # Explicit 0700 keeps the ancestry trusted under any umask, such as CI's 002.
+    (builder_root / "venv").mkdir(mode=0o700)
+    executable.parent.mkdir(mode=0o700)
+    shutil.copy2(sys.executable, executable)
+    executable.chmod(0o700)
+    (builder_root / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    monkeypatch.setattr(sys, "executable", str(executable))
+    return executable
 
 
 # Preparation must refuse each runtime input before it provisions any builder tool.
@@ -733,7 +745,7 @@ def _pidfd_open(pid: int) -> int:
 # The socket path exists after bind() but refuses connections until listen(); startup must wait.
 @pytest.mark.parametrize("case", ["listens-late", "daemon-exits", "deadline"])
 def test_supervisor_connects_once_daemon_listens(
-    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    case: str, builder_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if case == "deadline":
         clock = iter([0, 29, 29.75, 30])
@@ -766,11 +778,11 @@ def test_supervisor_connects_once_daemon_listens(
             build_bootstrap, "select", SimpleNamespace(select=lambda *args: ([], [], []))
         )
         with pytest.raises(TimeoutError, match="did not start listening"):
-            _connect_when_listening(tmp_path / "missing.sock", -1)
+            _connect_when_listening(builder_root / "missing.sock", -1)
         assert timeouts == [1, 0.25]
         assert closed == [True, True]
         return
-    endpoint = tmp_path / "buildkitd.sock"
+    endpoint = builder_root / "buildkitd.sock"
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(endpoint))
     if case == "listens-late":
@@ -836,11 +848,13 @@ def test_bootstrap_input_files(case: str, tmp_path: Path) -> None:
 )
 def test_preparation_cleans_partial_resources(
     case: str,
+    builder_root: Path,
+    copied_interpreter: Path,
     tmp_path: Path,
-    tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    cache = tmp_path_factory.mktemp("builder")
+    cache = builder_root / "cache"
+    cache.mkdir(mode=0o700)
     # The real tool cache leaves its lock, which preparation takes again.
     (cache / ".lock").touch(mode=0o600)
     monkeypatch.setattr(build_launch, "interpreter_locations", set)
@@ -884,7 +898,7 @@ def test_preparation_cleans_partial_resources(
     if case in {"template-modes", "egress-stop-failure"}:
         from omnigent.inner.egress import ca
 
-        monkeypatch.setattr(ca, "_DEFAULT_CACHE_DIR", str(tmp_path / "ca"))
+        monkeypatch.setattr(ca, "_DEFAULT_CACHE_DIR", str(builder_root / "ca"))
         monkeypatch.setattr(build_launch, "PINNED_RELEASES", (SimpleNamespace(files=()),))
         if case == "egress-stop-failure":
             chmod, join = Path.chmod, threading.Thread.join
@@ -896,7 +910,8 @@ def test_preparation_cleans_partial_resources(
 
             def fail_stop(thread: threading.Thread, *args, **kwargs) -> None:
                 join(thread, *args, **kwargs)
-                raise OSError("egress stop fault")
+                if thread.name == "egress-proxy":
+                    raise OSError("egress stop fault")
 
             monkeypatch.setattr(Path, "chmod", fail_chmod)
             monkeypatch.setattr(threading.Thread, "join", fail_stop)
@@ -1024,11 +1039,11 @@ def test_launcher_imports_without_fcntl() -> None:
 
 @pytest.mark.parametrize("replacement", ["safe", "symlink", "before-chmod", "during-chmod"])
 def test_socket_publication_pins_the_filesystem_inode(
-    replacement: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    replacement: str, builder_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    builder_directories(tmp_path)
-    endpoint = tmp_path / "ipc" / "buildkitd.sock"
-    target = tmp_path / "untouched"
+    builder_directories(builder_root)
+    endpoint = builder_root / "ipc" / "buildkitd.sock"
+    target = builder_root / "untouched"
     target.write_text("kept")
     target.chmod(0o640)
     original_stat, original_chmod = os.stat, os.chmod
@@ -1064,40 +1079,51 @@ def test_socket_publication_pins_the_filesystem_inode(
         monkeypatch.setattr(os, "chmod", chmod_then_replace)
         before = set(os.listdir("/proc/self/fd"))
         if replacement == "safe":
-            publish_endpoint(tmp_path)
+            publish_endpoint(builder_root)
             assert endpoint.stat().st_mode & 0o777 == 0o600
         else:
             with pytest.raises((OSError, ValueError)):
-                publish_endpoint(tmp_path)
+                publish_endpoint(builder_root)
         assert set(os.listdir("/proc/self/fd")) == before
         assert target.read_text() == "kept" and target.stat().st_mode & 0o777 == 0o640
 
 
 @pytest.mark.parametrize("fault", ["directory-lock", "symlink", "reap", "egress-stop"])
 def test_teardown_attempts_every_resource_after_a_failure(
-    fault: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    fault: str,
+    builder_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     import fcntl
 
     from omnigent.inner.egress import ca
     from omnigent.sandbox import build_tools
 
-    monkeypatch.setattr(ca, "_DEFAULT_CACHE_DIR", str(tmp_path / "ca"))
+    monkeypatch.setattr(ca, "_DEFAULT_CACHE_DIR", str(builder_root / "ca"))
     monkeypatch.setattr(build_tools, "_LOCK_WAIT_SECONDS", 0.01)
     root, state, endpoint = (
-        tmp_path / name
+        builder_root / name
         for name in (".builder-example", ".builder-example-rootless", ".builder-example-egress")
     )
     root.mkdir()
     endpoint.mkdir()
-    marker = create_state_directory(state)
-    control, child = socket.socketpair()
-    handle = start_build_egress(BuildEgressGrant(("GET example.com/**",)), endpoint)
-    builder = PreparedBuilder(root, state, (), control, child, egress=handle, state_lock=marker)
+    with contextlib.ExitStack() as resources:
+        marker = create_state_directory(state)
+        resources.callback(os.close, marker)
+        control, child = socket.socketpair()
+        resources.enter_context(control)
+        resources.enter_context(child)
+        handle = start_build_egress(BuildEgressGrant(("GET example.com/**",)), endpoint)
+        resources.callback(handle.stop)
+        builder = PreparedBuilder(
+            root, state, (), control, child, egress=handle, state_lock=marker
+        )
+        resources.pop_all()
     original = OSError("cleanup fault")
     directory = None
     if fault == "symlink":
-        saved = tmp_path / "saved"
+        saved = builder_root / "saved"
         state.rename(saved)
         (saved / "canary").write_text("kept")
         state.symlink_to(saved)
@@ -1151,7 +1177,7 @@ def test_teardown_attempts_every_resource_after_a_failure(
         if directory is not None:
             os.close(directory)
     if fault in {"directory-lock", "symlink"}:
-        sweep_stale_builders(tmp_path, (tmp_path / "rootlesskit", Path(sys.executable)))
+        sweep_stale_builders(builder_root, (builder_root / "rootlesskit", Path(sys.executable)))
         if fault == "directory-lock":
             assert not state.exists()
         else:
@@ -1159,8 +1185,9 @@ def test_teardown_attempts_every_resource_after_a_failure(
             assert "Could not remove stale builder" in caplog.text
 
 
+@pytest.mark.parametrize("blocked", ["live", "symlink"])
 def test_cache_lock_and_recovery_work_are_bounded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    blocked: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import fcntl
 
@@ -1203,6 +1230,26 @@ def test_cache_lock_and_recovery_work_are_bounded(
     monkeypatch.setattr(build_launch, "_SWEEP_REMOVAL_LIMIT", 16)
     sweep_stale_builders(tmp_path, (tmp_path / "rootlesskit", Path(sys.executable)))
     assert not target.exists() and canary.read_text() == "kept"
+    monkeypatch.setattr(build_launch, "_SWEEP_BUILDER_LIMIT", 4)
+    live_locks: list[int] = []
+    blocked_roots = [tmp_path / f".builder-live-{index}" for index in range(4)]
+    try:
+        for root in blocked_roots:
+            root.mkdir()
+            state = root.with_name(root.name + "-rootless")
+            if blocked == "live":
+                live_locks.append(create_state_directory(state))
+            else:
+                state.symlink_to(root, target_is_directory=True)
+        stale = tmp_path / ".builder-z-stale"
+        stale.mkdir()
+        sweep_stale_builders(tmp_path, (tmp_path / "rootlesskit", Path(sys.executable)))
+        assert stale.exists()
+        sweep_stale_builders(tmp_path, (tmp_path / "rootlesskit", Path(sys.executable)))
+        assert not stale.exists() and all(root.exists() for root in blocked_roots)
+    finally:
+        for descriptor in live_locks:
+            os.close(descriptor)
 
 
 # Pinned release hosts the tool cache downloads from, through a filtered egress proxy.

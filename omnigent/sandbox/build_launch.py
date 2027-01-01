@@ -46,6 +46,7 @@ _SWEEP_ENTRY_LIMIT = 128
 _SWEEP_BUILDER_LIMIT = 4
 _SWEEP_REMOVAL_LIMIT = 256
 _SWEEP_SECONDS = 5
+_SWEEP_CURSORS: dict[Path, str] = {}
 _SESSION_LOCK = "session.lock"
 # Runs as the mapping's root, which owns every subordinate-owned file the builder wrote.
 _REMOVE_MAPPED = (
@@ -346,9 +347,13 @@ def sweep_stale_builders(cache_root: Path, cleanup: tuple[Path, Path]) -> None:
             for entry in itertools.islice(entries, _SWEEP_ENTRY_LIMIT)
             if entry.name.startswith((".builder-", ".cleanup-"))
         }
-    for base in sorted(bases)[:_SWEEP_BUILDER_LIMIT]:
+    cursor = _SWEEP_CURSORS.get(cache_root, "")
+    candidates = sorted(bases, key=lambda name: (name <= cursor, name))
+    for base in candidates[:_SWEEP_BUILDER_LIMIT]:
         if time.monotonic() >= deadline:
             break
+        # Advance even when a live session or a cleanup failure prevents removal.
+        _SWEEP_CURSORS[cache_root] = base
         state = cache_root / (base + "-rootless")
         held: list[int] | None = []
         try:
