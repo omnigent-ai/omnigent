@@ -510,6 +510,37 @@ def test_main_withholds_token_when_broker_workspace_changed(
     assert capsys.readouterr().out == ""  # withheld: workspace mismatch
 
 
+def test_broker_bearer_fetches_in_process_for_the_connected_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _connected(monkeypatch)
+    assert dc.configure_host_databricks("https://omni.example", "h") is True
+    assert dc.broker_bearer("https://ws.example") == "dbx-tok"
+    # Another workspace never borrows the connected workspace's bearer.
+    assert dc.broker_bearer("https://other.example") is None
+
+
+def test_broker_bearer_withheld_when_broker_workspace_changed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _connected(monkeypatch)
+    assert dc.configure_host_databricks("https://omni.example", "h") is True
+    _patch_get(
+        monkeypatch,
+        _Resp(
+            200,
+            {"connected": True, "token": "dbx-tok-B", "workspace_host": "https://ws-b.example"},
+        ),
+    )
+    assert dc.broker_bearer("https://ws.example") is None
+
+
+def test_broker_bearer_none_without_sidecar(monkeypatch: pytest.MonkeyPatch) -> None:
+    called = _connected(monkeypatch)
+    assert dc.broker_bearer("https://ws.example") is None
+    assert called == {}
+
+
 def test_https_url_on_workspace_host(monkeypatch: pytest.MonkeyPatch) -> None:
     """Only HTTPS URLs on the workspace host's netloc are accepted; other schemes,
     other hosts, and empty inputs are refused. A scheme-less workspace host is

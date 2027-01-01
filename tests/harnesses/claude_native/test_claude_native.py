@@ -23,6 +23,7 @@ import sys
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
@@ -15187,6 +15188,102 @@ def test_connect_fallback_pins_deployment_gateway_model(
     assert config is not None
     # The deployment override wins over the (stubbed) catalog default.
     assert config.model == "databricks-claude-sonnet-4-6"
+
+
+def _connect_broker_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """A managed connect host with no configured default model or deployment pin."""
+    _isolate_to_connect_fallback(monkeypatch)
+    monkeypatch.delenv("OMNIGENT_DATABRICKS_GATEWAY_MODEL", raising=False)
+    monkeypatch.setattr(claude_native, "_broker_claude_discovery", {})
+    from omnigent.host import databricks_credential as dc
+
+    cfg = tmp_path / ".databrickscfg"
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    workspace_url = "https://ws.example"
+    dc._write_profile(cfg, workspace_url)
+    dc._write_sidecar(cfg, "https://srv", "hid", "launch-tok", workspace_url)
+    return workspace_url
+
+
+@pytest.mark.parametrize("fable_enabled", [False, True])
+def test_pin_served_claude_families(fable_enabled: bool) -> None:
+    """Served families are pinned without overriding existing pins, and Opus leads."""
+    env = {"ANTHROPIC_DEFAULT_SONNET_MODEL": "system.ai.claude-sonnet-pinned"}
+    families = {
+        "fable": "system.ai.claude-fable-5",
+        "opus": "system.ai.claude-opus-5-6",
+        "sonnet": "system.ai.claude-sonnet-5-6",
+    }
+
+    default = claude_native._pin_served_claude_families(env, families, fable_enabled=fable_enabled)
+
+    assert default == "system.ai.claude-opus-5-6"
+    assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "system.ai.claude-opus-5-6"
+    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "system.ai.claude-sonnet-pinned"
+    assert ("ANTHROPIC_DEFAULT_FABLE_MODEL" in env) is fable_enabled
+    assert claude_native._pin_served_claude_families({}, {}, fable_enabled=True) is None
+
+
+@pytest.mark.parametrize("outcome", ["served", "none-served", "failed"])
+def test_connect_broker_defaults_to_live_served_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """Without a cached model, discover the served models with the broker bearer.
+
+    A gateway that serves no Claude model, or an unreachable one, still leaves the
+    launch without a model so it fails clearly instead of guessing an id.
+    """
+    workspace_url = _connect_broker_host(tmp_path, monkeypatch)
+
+    seen: list[tuple[str, str]] = []
+
+    def discover(host: str, token: str) -> DatabricksClaudeCatalog:
+        seen.append((host, token))
+        if outcome == "failed":
+            raise httpx.ConnectError("unreachable")
+        if outcome == "none-served":
+            return DatabricksClaudeCatalog(families={}, model_ids=())
+        return DatabricksClaudeCatalog(
+            families={
+                "sonnet": "system.ai.claude-sonnet-5-6",
+                "haiku": "system.ai.claude-haiku-5",
+            },
+            model_ids=("system.ai.claude-sonnet-5-6", "system.ai.claude-haiku-5"),
+        )
+
+    monkeypatch.setattr("omnigent.host.databricks_credential.broker_bearer", lambda host: "bearer")
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog", discover
+    )
+
+    config = claude_native.resolve_native_claude_config(spec=None, refresh_models=True)
+
+    assert config is not None
+    assert seen == [(workspace_url, "bearer")]
+    if outcome == "served":
+        assert config.model == "system.ai.claude-sonnet-5-6"
+        assert config.env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "system.ai.claude-haiku-5"
+        assert config.routable_models == (
+            "system.ai.claude-sonnet-5-6",
+            "system.ai.claude-haiku-5",
+        )
+    else:
+        assert config.model is None
+        assert config.require_model
+        with pytest.raises(click.ClickException, match="No Claude model is configured"):
+            claude_native._claude_terminal_request(
+                (),
+                command="claude",
+                bridge_dir=_test_bridge_dir(tmp_path, monkeypatch),
+                claude_config=config,
+            )
+    # The next resolve reuses the recent result (or failure hold) instead of refetching.
+    monkeypatch.setattr(
+        claude_native, "_live_discovery_max_age_s", ContextVar("age", default=300.0)
+    )
+    claude_native.resolve_native_claude_config(spec=None, refresh_models=True)
+    assert len(seen) == 1
 
 
 def test_resolve_native_claude_config_declines_without_broker_sidecar(
