@@ -75,6 +75,7 @@ class _Workspace(BaseHTTPRequestHandler):
     """Lists served Claude models and forwards gateway traffic to the mock LLM."""
 
     mock_url = ""
+    #: Bearers presented on inference requests, not on model discovery.
     bearers: list[str] = []
 
     def log_message(self, *args: object) -> None:
@@ -85,7 +86,6 @@ class _Workspace(BaseHTTPRequestHandler):
         self.bearers.append(auth.removeprefix("Bearer ").strip())
 
     def do_GET(self) -> None:
-        self._record_bearer()
         if self.path.startswith("/api/2.1/unity-catalog/model-services"):
             body = {
                 "model_services": [
@@ -98,10 +98,10 @@ class _Workspace(BaseHTTPRequestHandler):
         self._send(404, b"{}", "application/json")
 
     def do_POST(self) -> None:
-        self._record_bearer()
         if not self.path.startswith("/ai-gateway/anthropic/"):
             self._send(404, b"{}", "application/json")
             return
+        self._record_bearer()
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length)
         headers = {
