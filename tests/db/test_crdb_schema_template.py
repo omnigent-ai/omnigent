@@ -62,6 +62,14 @@ def test_cloned_worker_schema_matches_bootstrapped_template() -> None:
         )
         assert _get_current_db_revision(clone) == _get_head_db_revision(clone_uri)
         assert _get_current_db_revision(template) == _get_head_db_revision(template_uri)
+        with clone.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.execute(sa.text("DROP INDEX uq_project_tickets_number"))
+            conn.execute(
+                sa.text(
+                    "CREATE UNIQUE INDEX uq_project_tickets_number "
+                    "ON project_tickets (workspace_id, project_id, number)"
+                )
+            )
     finally:
         template.dispose()
         clone.dispose()

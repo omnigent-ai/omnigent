@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import threading
 from pathlib import Path
@@ -135,6 +136,36 @@ def wait_for_schema_template(base_uri: str) -> None:
         raise RuntimeError("CockroachDB schema template bootstrap did not reach head.")
 
 
+_CREATE_TABLE_NAME = re.compile(r"CREATE TABLE (?:public\.)?(\S+)")
+_UNIQUE_INDEX_LINE = re.compile(r"^\s*UNIQUE INDEX (\S+) \((.+)\)(?:,)?\s*$")
+
+
+def _split_create_table_unique_indexes(statement: str) -> tuple[str, list[str]]:
+    """Keep unique indexes as separate CREATE statements, matching bootstrap."""
+    match = _CREATE_TABLE_NAME.search(statement)
+    if match is None:
+        return statement, []
+    table = match.group(1)
+    kept: list[str] = []
+    unique_indexes: list[str] = []
+    for line in statement.splitlines():
+        unique = _UNIQUE_INDEX_LINE.match(line)
+        if unique is None:
+            kept.append(line)
+            continue
+        unique_indexes.append(
+            f"CREATE UNIQUE INDEX {unique.group(1)} ON {table} ({unique.group(2)})"
+        )
+    for index in range(len(kept) - 1, -1, -1):
+        stripped = kept[index].rstrip()
+        if stripped in {")", ");"}:
+            continue
+        if stripped.endswith(","):
+            kept[index] = stripped[:-1]
+        break
+    return "\n".join(kept), unique_indexes
+
+
 def clone_schema_template(base_uri: str, database: str) -> None:
     """Replace *database* with a copy of the bootstrapped template schema."""
     wait_for_schema_template(base_uri)
@@ -164,7 +195,12 @@ def clone_schema_template(base_uri: str, database: str) -> None:
         with destination.connect() as conn:
             if _crdb_server_version(destination) >= Version("24.1"):
                 conn.execute(sa.text("SET autocommit_before_ddl = true"))
+            unique_indexes: list[str] = []
             for statement in creates:
+                create_table, table_uniques = _split_create_table_unique_indexes(statement)
+                conn.execute(sa.text(create_table))
+                unique_indexes.extend(table_uniques)
+            for statement in unique_indexes:
                 conn.execute(sa.text(statement))
             for version in versions:
                 conn.execute(
