@@ -767,6 +767,7 @@ def _validate_factory_role_edit(
         from omnigent.factory.role_launch import role_permission_args
 
         if skips_approval:
+            _require_exact_update_permission_modes(body, harness="claude-native")
             raise OmnigentError(
                 "A Factory role's session can't use a mode that skips approval",
                 code=ErrorCode.INVALID_INPUT,
@@ -779,6 +780,19 @@ def _validate_factory_role_edit(
             role_permission_args("claude-native", value)
         if body.terminal_launch_args is not None:
             body.terminal_launch_args = role_permission_args(harness, None)
+
+
+def _require_exact_update_permission_modes(
+    body: UpdateSessionRequest, *, harness: str | None
+) -> None:
+    from omnigent.server.routes._session_create_validation import require_exact_permission_mode
+
+    require_exact_permission_mode(body.permission_mode, harness=harness)
+    require_exact_permission_mode(body.approval_mode, harness="codex-native")
+    for value in _owner_only_label_values(
+        body.labels or {}, _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+    ):
+        require_exact_permission_mode(value, harness="claude-native")
 
 
 def _validate_session_approval_edit(
@@ -3564,6 +3578,8 @@ def register_core_routes(
                     f"invalid terminal_launch_args in bundled spec: {exc}",
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
+            # Child defaults are applied later; keep this early rewrite out of metadata
+            # so it cannot become an explicit choice that suppresses those defaults.
             await asyncio.to_thread(
                 require_agent_create_keeps_approval,
                 spec,
@@ -6010,6 +6026,7 @@ def register_core_routes(
                 and skips_approval
                 and await asyncio.to_thread(agent_home_factory_active, request)
             ):
+                _require_exact_update_permission_modes(body, harness="claude-native")
                 raise OmnigentError(
                     "An agent can't switch a session to a mode that skips approval; "
                     "use an approval-asking mode such as ask or default.",
