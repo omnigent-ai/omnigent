@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import ctypes
 import http.client
 import json
@@ -18,6 +19,7 @@ import threading
 import time
 import tomllib
 from collections.abc import Iterator
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +27,7 @@ from types import SimpleNamespace
 import pytest
 
 from omnigent.inner.credential_proxy import CredentialRewriteRule
+from omnigent.inner.egress.controller import start_egress_proxy
 from omnigent.inner.sandbox import SandboxPolicy
 from omnigent.sandbox import build_bootstrap, build_launch
 from omnigent.sandbox.build_bootstrap import (
@@ -44,16 +47,21 @@ from omnigent.sandbox.build_launch import (
     PreparedBuilder,
     builder_directories,
     builder_view,
+    create_state_directory,
     interpreter_locations,
     mapping_helper,
     prepare_builder,
     proxy_environment,
     refuse_write_grants,
+    sweep_stale_builders,
     trusted_path,
 )
 from omnigent.sandbox.build_policy import daemon_configuration
 from omnigent.sandbox.build_tool_download import FilteredReleaseSource
+from omnigent.sandbox.build_tools import prepare_tool_cache
+from omnigent.sandbox.docker_build import docker_build_diagnostics, inspect_build_host
 from tests._helpers.egress_ca import prepare_isolated_egress_ca
+from tests._helpers.polling import poll_until
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Bootstrap targets Linux")
 
@@ -656,6 +664,8 @@ def test_preparation_cleans_partial_resources(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cache = tmp_path_factory.mktemp("builder")
+    # The real tool cache leaves its lock, which preparation takes again.
+    (cache / ".lock").touch(mode=0o600)
     monkeypatch.setattr(build_launch, "interpreter_locations", set)
     monkeypatch.setattr(build_launch, "_interpreter_files", set)
     monkeypatch.setattr(build_launch, "trusted_path", lambda path, grants: path)
@@ -717,7 +727,7 @@ def test_preparation_cleans_partial_resources(
     assert failure.value is original
     assert all(control.fileno() == -1 for control in sockets)
     if case == "socket-allocation":
-        assert not list(cache.iterdir())
+        assert [entry.name for entry in cache.iterdir()] == [".lock"]
     elif case == "template-modes":
         assert len(attempts) == 3 and all(not path.exists() for path in attempts)
         endpoint = prepared[0].egress
@@ -729,3 +739,262 @@ def test_preparation_cleans_partial_resources(
     else:
         assert len(attempts) == 2 and not attempts[1].exists()
         assert any("removal fault" in note for note in original.__notes__)
+
+
+@pytest.mark.parametrize("planted", ["directory", "symlink"])
+def test_state_directory_is_never_reused(planted: str, tmp_path: Path) -> None:
+    """Preparation fails on any existing state entry and neither follows nor changes it."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "canary").write_text("kept")
+    state = tmp_path / ".builder-example-rootless"
+    if planted == "directory":
+        state.mkdir()
+        (state / "canary").write_text("kept")
+    else:
+        state.symlink_to(elsewhere)
+    with pytest.raises(FileExistsError):
+        create_state_directory(state)
+    assert [entry.name for entry in elsewhere.iterdir()] == ["canary"]
+    assert state.is_symlink() if planted == "symlink" else (state / "canary").exists()
+
+
+def test_teardown_survives_a_concurrent_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sweep that runs once the session lock is gone leaves teardown's removal to it."""
+    state = tmp_path / ".builder-example-rootless"
+    (tmp_path / ".builder-example").mkdir()
+    control, child = socket.socketpair()
+    builder = PreparedBuilder(
+        tmp_path / ".builder-example",
+        state,
+        (),
+        control,
+        child,
+        state_lock=create_state_directory(state),
+    )
+    remove = shutil.rmtree
+    swept: list[bool] = []
+
+    def remove_with_sweep(path: Path, *args, **kwargs) -> None:
+        if path == state and not swept:
+            swept.append(True)
+            (state / "session.lock").unlink()  # Teardown's removal has reached the lock.
+            sweep_stale_builders(tmp_path, (tmp_path / "rootlesskit", Path(sys.executable)))
+            assert state.exists()
+        remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(build_launch.shutil, "rmtree", remove_with_sweep)
+    builder.close()
+    assert swept and not list(tmp_path.iterdir())
+
+
+def test_launcher_imports_without_fcntl() -> None:
+    """Windows has no fcntl; importing the launcher must still work so test collection skips."""
+    probe = "import sys; sys.modules['fcntl'] = None; import omnigent.sandbox.build_launch"
+    subprocess.run([sys.executable, "-c", probe], check=True, timeout=60)
+
+
+# Pinned release hosts the tool cache downloads from, through a filtered egress proxy.
+_RELEASE_RULES = (
+    "GET github.com/**",
+    "GET objects.githubusercontent.com/**",
+    "GET release-assets.githubusercontent.com/**",
+    "GET download.docker.com/**",
+)
+# The bootstrap needs os.pidfd_open, which some standalone interpreter builds lack.
+_SYSTEM_PYTHON = Path("/usr/bin/python3")
+# A session that starts a builder, reports it, then waits to be killed.
+_SESSION = """
+import sys, time
+from pathlib import Path
+import pytest
+from tests._helpers.egress_ca import prepare_isolated_egress_ca
+from tests.inner.test_build_bootstrap import _real_builder
+engine, workspace = Path(sys.argv[1]), Path(sys.argv[2])
+sys.executable = sys.argv[3]
+prepare_isolated_egress_ca(engine / "ca", pytest.MonkeyPatch())
+builder = _real_builder(engine, workspace)
+builder.start()
+print(builder._process.pid, builder.root, flush=True)
+time.sleep(600)
+"""
+
+
+def _engine_gaps() -> tuple[str, ...]:
+    """Host prerequisites a real engine start needs, in the product's own diagnostic words."""
+    # Only namespaces, ID mapping and AppArmor matter here; nothing runs a RUN step.
+    host = replace(
+        inspect_build_host("linux_bwrap"),
+        snapshotters=("native",),
+        agent_budget=True,
+        launcher_verified=True,
+    )
+    gaps = docker_build_diagnostics(host)[:-1]
+    if shutil.which("bwrap", path="/usr/bin:/bin") is None:
+        gaps += ("Bubblewrap is not installed.",)
+    if not _SYSTEM_PYTHON.exists():
+        gaps += ("No system interpreter at /usr/bin/python3.",)
+    return gaps
+
+
+@pytest.fixture(scope="module")
+def engine_cache() -> Iterator[Path]:
+    """Real pinned engine tools, fetched once through a filtered proxy into a short private root.
+
+    The builder's sockets live under this root, so it sits directly under /tmp to stay
+    within the kernel's socket-path limit.
+    """
+    if gaps := _engine_gaps():
+        pytest.skip("Real builder prerequisites missing: " + " ".join(gaps))
+    root = Path(tempfile.mkdtemp(prefix="bk-", dir="/tmp"))
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            prepare_isolated_egress_ca(root / "ca", patch)
+            (root / "release").mkdir(mode=0o700)
+            release = start_egress_proxy(
+                rules=_RELEASE_RULES,
+                tmpdir=root / "release",
+                allow_private_destinations=False,
+                require_auth=True,
+            )
+            try:
+                source = FilteredReleaseSource(
+                    release.socket_path, release.ca_bundle_path, release.auth_token
+                )
+                prepare_tool_cache(root / "cache", source, write_paths=())
+            finally:
+                release.stop()
+        yield root
+    finally:
+        # Tool generations are published read-only; anything else left here fails loudly.
+        for directory, _, _ in os.walk(root):
+            os.chmod(directory, 0o700)
+        shutil.rmtree(root)
+
+
+def _real_builder(engine: Path, workspace: Path) -> PreparedBuilder:
+    """Prepare a builder from the cached tools; the source is unused once the cache is valid."""
+    return prepare_builder(
+        engine / "cache",
+        FilteredReleaseSource(engine / "none", engine / "none", "unused"),
+        SandboxPolicy("linux_bwrap", True, None, [], [], False),
+        workspace,
+        egress=BuildEgressGrant(("GET registry.example.com/**",)),
+        snapshotter="native",
+    )
+
+
+def _builder_entries(engine: Path) -> list[str]:
+    return sorted(
+        entry.name
+        for entry in (engine / "cache").iterdir()
+        if entry.name.startswith((".builder-", ".cleanup-"))
+    )
+
+
+def _descendants(pid: int) -> set[int]:
+    """Return *pid* and every process below it, read from /proc."""
+    parents = {}
+    for status in Path("/proc").glob("[0-9]*/stat"):
+        with contextlib.suppress(OSError, IndexError, ValueError):
+            fields = status.read_text().rsplit(")", 1)[1].split()
+            parents[int(status.parent.name)] = int(fields[1])
+    found = {pid}
+    while frontier := {child for child, parent in parents.items() if parent in found} - found:
+        found |= frontier
+    return found
+
+
+def _running(pids: set[int]) -> list[int]:
+    """Processes still alive; exited ones the system has yet to reap count as gone."""
+    alive = []
+    for pid in pids:
+        with contextlib.suppress(OSError, IndexError):
+            if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z":
+                alive.append(pid)
+    return alive
+
+
+@pytest.mark.parametrize("case", ["success", "engine-fails", "helper-killed", "session-killed"])
+def test_real_engine_teardown(
+    case: str, engine_cache: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every ending leaves no builder process or state, subordinate-owned files included."""
+    session_python = sys.executable
+    monkeypatch.setattr(sys, "executable", str(_SYSTEM_PYTHON.resolve()))
+    prepare_isolated_egress_ca(engine_cache / "ca", monkeypatch)
+    if case == "session-killed":
+        # A live session's builder must survive the sweep that removes the dead one.
+        other = _real_builder(engine_cache, tmp_path)
+        session = subprocess.Popen(
+            [session_python, "-c", _SESSION, str(engine_cache), str(tmp_path), sys.executable],
+            cwd=Path(__file__).parents[2],
+            stdout=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            assert session.stdout is not None
+            helper, root = session.stdout.readline().split()
+            tree = _descendants(int(helper))
+            # The whole session dies at once, its helper with it, so nothing in it cleans up.
+            os.killpg(int(helper), signal.SIGKILL)
+        finally:
+            session.kill()
+            session.wait()
+        poll_until(lambda: not _running(tree), timeout_s=30)
+        assert os.stat(root).st_uid != os.getuid()
+        next_builder = _real_builder(engine_cache, tmp_path)
+        assert not Path(root).exists()
+        assert other.root.exists() and other.rootless_state.exists()
+        next_builder.close()
+        other.close()
+    else:
+        builder = _real_builder(engine_cache, tmp_path)
+        try:
+            builder.start()
+            assert builder._process is not None
+            tree = _descendants(builder._process.pid)
+            # The mapping owns the running builder's state, which the runner cannot remove.
+            assert os.stat(builder.root).st_uid != os.getuid()
+            if case == "engine-fails":
+                (engine,) = (
+                    pid for pid in tree if Path(f"/proc/{pid}/comm").read_text() == "buildkitd\n"
+                )
+                os.kill(engine, signal.SIGKILL)
+                builder._process.wait(timeout=30)
+            elif case == "helper-killed":
+                os.killpg(builder._process.pid, signal.SIGKILL)
+                builder._process.wait(timeout=30)
+                assert os.stat(builder.root).st_uid != os.getuid()
+        finally:
+            builder.close()
+    assert _builder_entries(engine_cache) == []
+    assert not _running(tree)
+    open_files = []
+    for descriptor in os.listdir("/proc/self/fd"):
+        with contextlib.suppress(OSError):
+            open_files.append(os.readlink(f"/proc/self/fd/{descriptor}"))
+    assert not any("session.lock" in path for path in open_files)
+
+
+def test_preparation_leaves_a_live_state_directory(
+    engine_cache: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A name collision with another session's state fails without removing that state."""
+    monkeypatch.setattr(sys, "executable", str(_SYSTEM_PYTHON.resolve()))
+    prepare_isolated_egress_ca(engine_cache / "ca", monkeypatch)
+    planted = engine_cache / "cache" / ".builder-collide-rootless"
+    lock = create_state_directory(planted)
+    try:
+        (planted / "canary").write_text("kept")
+        monkeypatch.setattr(tempfile, "_get_candidate_names", lambda: iter(["collide"]))
+        with pytest.raises(FileExistsError):
+            _real_builder(engine_cache, tmp_path)
+        assert (planted / "canary").read_text() == "kept"
+        assert not (engine_cache / "cache" / ".builder-collide").exists()
+    finally:
+        os.close(lock)
+        shutil.rmtree(planted)
