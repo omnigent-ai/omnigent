@@ -11,11 +11,12 @@ import pytest
 
 from omnigent.errors import OmnigentError
 from omnigent.factory import identities, sign_off_actions, tickets
-from omnigent.factory.access import FactoryCaller
+from omnigent.factory.access import FactoryCaller, creator_controls
 from omnigent.factory.asks import (
     ASK_QUESTION_MAX_CHARS,
     QUESTION,
     Ask,
+    answers,
     is_merge_ask_for,
     normalize_question,
 )
@@ -23,12 +24,16 @@ from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.signoffs import given_sign_offs
+from omnigent.factory.team import FactoryTeam
+from omnigent.factory.ticket_store import EventActor
 from omnigent.factory.work_rules import software_template, work_rules_fingerprint
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.factory_team import team_hook
 
 OWNER, EDITOR, MANAGER = "owner@example.com", "editor@example.com", "manager@example.com"
 
@@ -84,6 +89,134 @@ def _working_as(db_uri: str, project: str, identity: str, *, active: bool = True
             project, identity, session.id
         )
     return session.id
+
+
+@pytest.mark.parametrize("team", [True, False], ids=["team", "personal"])
+def test_managers_give_approved_and_a_teams_managers_owner_ok(
+    board: tuple[FactoryRuntime, str], team: bool
+) -> None:
+    """Any Manager in person gives approved; owner-ok is the owner's, or on a team project a
+    Manager's, in person. Agents and sessions, even a Manager's, are never in person."""
+    factory, project_id = board
+    if team:
+        factory.factory_team = lambda _project: FactoryTeam("team-a", "principal", "host")
+    project, session = factory.project(project_id), uuid.uuid4().hex
+    assert project is not None
+    callers = {
+        "owner": FactoryCaller(OWNER, project, LEVEL_MANAGE),
+        "manager": FactoryCaller(MANAGER, project, LEVEL_MANAGE),
+        "editor": FactoryCaller(EDITOR, project, LEVEL_EDIT),
+        "viewer": FactoryCaller("viewer@example.com", project, LEVEL_READ),
+        "owner_agent": FactoryCaller(OWNER, project, LEVEL_MANAGE, session),
+        "manager_session": FactoryCaller(
+            MANAGER, project, LEVEL_MANAGE, session, level_cap=LEVEL_MANAGE
+        ),
+    }
+    givers = {"owner-ok": {"owner", "manager"} if team else {"owner"}}
+    givers["approved"] = {"owner", "manager"}
+    for key, allowed in givers.items():
+        for name, caller in callers.items():
+            creator = creator_controls(factory, caller, needed=True)
+            label = [{"key": key, "value": "a" * 40}]
+            if name in allowed:
+                assert given_sign_offs(caller, (), label, creator=creator) == [key], (key, name)
+            else:
+                with pytest.raises(OmnigentError):
+                    given_sign_offs(caller, (), label, creator=creator)
+            # Whoever may give the sign-off answers its ask too.
+            ask = Ask(key, (OWNER,), None)
+            assert answers(caller, ask, creator=creator) is (name in allowed), (key, name)
+
+
+def test_the_team_is_read_before_the_write_and_only_for_a_managers_sign_off(
+    board: tuple[FactoryRuntime, str],
+) -> None:
+    """The owner's and an Editor's comments never read the team; a team Manager's owner-ok
+    reads it once, before the ticket's locked write, and an unreadable team refuses it first.
+    A Manager's approved reads none."""
+    import inspect
+
+    from omnigent.errors import ErrorCode
+
+    factory, project_id = board
+    reads: list[bool] = []
+
+    def team(_found: Any) -> FactoryTeam:
+        # Whether the ticket store's locked write is running.
+        reads.append(
+            any(
+                f.function == "write" and f.filename.endswith("ticket_store.py")
+                for f in inspect.stack()
+            )
+        )
+        return FactoryTeam("team-a", "principal", "host")
+
+    factory.factory_team = team
+    ticket = tickets.create_ticket(factory, _caller(board, EDITOR), title="Release")["id"]
+    for person in (OWNER, EDITOR):
+        tickets.update_ticket(factory, _caller(board, person), ticket, comment="Looks good")
+    assert reads == []
+    manager = _caller(board, MANAGER)
+    tickets.update_ticket(
+        factory, manager, ticket, add_labels=[{"key": "owner-ok", "value": "a" * 40}]
+    )
+    assert reads == [False]
+    # A team Manager's comment answers an owner-ok ask routed to the owner, as the owner's would.
+    asked = [{"key": "needs-human", "value": "Please accept"}]
+    tickets.update_ticket(factory, _caller(board, EDITOR), ticket, add_labels=asked)
+    factory.tickets.append_event(
+        project_id,
+        ticket,
+        kind="ask",
+        actor=EventActor(user_id=EDITOR, session_id=None),
+        payload={"reason": "owner-ok", "responders": [OWNER], "question": "Please accept"},
+    )
+    answered = tickets.comment_on_ticket(factory, manager, ticket, text="Accepted")
+    assert (answered["ticket"]["ask"], reads) == (None, [False, False])
+    calls = team_hook(factory, None, error=RuntimeError("teams unavailable"))
+    before = factory.tickets.get_ticket(project_id, ticket)
+    with pytest.raises(OmnigentError) as refused:
+        tickets.update_ticket(
+            factory, manager, ticket, add_labels=[{"key": "owner-ok", "value": "b" * 40}]
+        )
+    assert refused.value.code == ErrorCode.STORAGE_UNAVAILABLE
+    assert factory.tickets.get_ticket(project_id, ticket) == before
+    # A Manager's `approved` needs no team, so an unreadable one never refuses it.
+    calls.clear()
+    approved = {"key": "approved", "value": "c" * 40}
+    tickets.update_ticket(factory, manager, ticket, add_labels=[approved])
+    stored = factory.tickets.get_ticket(project_id, ticket)
+    assert (stored is not None and approved in stored.labels, calls) == (True, [])
+
+
+@pytest.mark.parametrize("team", [True, False], ids=["team", "personal"])
+def test_a_teams_managers_get_the_owners_approval_actions(
+    board: tuple[FactoryRuntime, str], team: bool
+) -> None:
+    factory, project = board
+    owner = _caller(board, OWNER)
+    ticket = tickets.create_ticket(factory, owner, title="Release", labels=[{"key": "risk"}])["id"]
+    work = software_template().document()
+    risk = next(rule for rule in work["approvals"] if rule["id"] == "risk-ok")
+    risk["approvers"] = {"roles": ["owner"]}
+    factory.settings.update(
+        project,
+        actor_user_id=OWNER,
+        changes={"work_rules": work},
+        expected_config=f'"{work_rules_fingerprint(factory_settings(owner.project.config))}"',
+    )
+    if team:
+        factory.factory_team = lambda _project: FactoryTeam("team-a", "principal", "host")
+
+    def action(person: str) -> str | None:
+        view = sign_off_actions.get_sign_offs(factory, _caller(board, person), ticket)
+        return next(row["action"] for row in view["approvals"] if row["id"] == "risk-ok")
+
+    assert [action(OWNER), action(MANAGER), action(EDITOR)] == [
+        "approve",
+        "approve" if team else None,
+        None,
+    ]
 
 
 def test_explicit_sign_off_journey(board: tuple[FactoryRuntime, str]) -> None:
@@ -346,7 +479,7 @@ def test_reviewer_approval_locks_its_active_session_binding(
 
     stored = factory.tickets.get_ticket(project, approved_ticket)
     assert stored is not None and {"key": "approved", "value": "a" * 40} in stored.labels
-    with pytest.raises(OmnigentError, match="Only the project owner or its reviewer"):
+    with pytest.raises(OmnigentError, match="Only a Manager in person or the project's reviewer"):
         approve("b" * 40)
 
 
@@ -387,7 +520,7 @@ def test_reviewer_approval_rechecks_authority_before_write(
         return write(*args, **kwargs)
 
     monkeypatch.setattr(factory.tickets, method, change_before_write)
-    refusal = "Only the project owner or its reviewer"
+    refusal = "Only a Manager in person or the project's reviewer"
     with pytest.raises(OmnigentError, match=refusal):
         labels = [{"key": "approved", "value": "a" * 40}]
         if ticket:
@@ -421,7 +554,7 @@ def test_reviewer_approval_retains_the_manager_authors_level_cap(
     monkeypatch.setattr(tickets, "given_sign_offs", capture_effective_level)
     before = factory.tickets.get_ticket(project, ticket)
     events = factory.tickets.list_events(project, ticket).items
-    with pytest.raises(OmnigentError, match="Only the project owner or its reviewer"):
+    with pytest.raises(OmnigentError, match="Only a Manager in person or the project's reviewer"):
         tickets.update_ticket(
             factory,
             caller,
@@ -744,9 +877,11 @@ def test_configured_kind_policy_grid() -> None:
     assert named.view(owner=OWNER)["deciders"] == [OWNER]
     assert named.view(owner=OWNER)["responders"] == [OWNER, EDITOR]
     project = Project(id="a" * 32, name="Review", user_id=OWNER, created_at=0)
-    assert not answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), named)
-    assert answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), named)
-    assert not answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), replace(named, asker=OWNER))
+    assert not answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), named, creator=False)
+    assert answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), named, creator=False)
+    assert not answers(
+        FactoryCaller(OWNER, project, LEVEL_MANAGE), replace(named, asker=OWNER), creator=False
+    )
     choice = route_ask(
         [{"key": "needs-human"}],
         **moving,
@@ -758,7 +893,7 @@ def test_configured_kind_policy_grid() -> None:
     )
     assert choice.reason == "question" and choice.responders == (EDITOR,)
     assert "deciders" not in choice.view(owner=OWNER)
-    assert answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), choice)
+    assert answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), choice, creator=False)
     human = route_ask(
         [{"key": "needs-human"}],
         **(moving | {"stage_id": "review"}),
@@ -767,8 +902,8 @@ def test_configured_kind_policy_grid() -> None:
         question=f"@{EDITOR} please check the release",
     )
     assert human.reason == "question" and human.responders == (EDITOR,)
-    assert answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), human)
-    assert not answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), human)
+    assert answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), human, creator=False)
+    assert not answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), human, creator=False)
     from omnigent.factory.ticket_store import EventActor, TicketEvent
 
     before = [{"key": "needs-human", "value": "Please review"}]
@@ -796,7 +931,7 @@ def test_configured_kind_policy_grid() -> None:
         after = [*before, {"key": sign_off, "value": "a" * 40 if sign_off == "approved" else ""}]
         settled = tickets._settle(
             FactoryCaller(OWNER, project, LEVEL_MANAGE),
-            tickets._Reads(),
+            tickets._Reads(creator=True),
             before=before,
             after=after,
             requested_by=EDITOR,
@@ -830,7 +965,7 @@ def test_configured_kind_policy_grid() -> None:
             person = MANAGER if reason == "product-ok" and sign_off == "product-ok" else OWNER
             settled = tickets._settle(
                 FactoryCaller(person, project, LEVEL_MANAGE),
-                tickets._Reads(),
+                tickets._Reads(creator=person == OWNER),
                 before=labels,
                 after=[
                     *labels,

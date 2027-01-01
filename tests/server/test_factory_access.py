@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -24,8 +25,10 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.debug_logging import current_user_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import runtime as runtime_module
+from omnigent.factory.agent_rules import PROJECT_OR_SERVER_AGENT
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.team import FactoryTeam
 from omnigent.server.auth import (
     LEVEL_COMMENT,
     LEVEL_EDIT,
@@ -41,10 +44,13 @@ from omnigent.server.routes._auth_helpers import require_access_and_level_sync
 from omnigent.server.routes.sessions import routes_core
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.server.session_sharing import project_policy_read_scope
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store import factory_config_enabled
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.factory_team import team_hook
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.test_factory_lifecycle import FACTORY_TABLES
@@ -59,6 +65,7 @@ from tests.server.test_project_access_provider import (
 
 AS_ALICE = {"X-Forwarded-Email": ALICE}
 AS_BOB = {"X-Forwarded-Email": BOB}
+TEAM = FactoryTeam("team-a", "team-principal@example.test", "host-team")
 
 
 class _RecordingShares(SqlProjectShareProvider):
@@ -168,6 +175,15 @@ def _statements(db_uri: str) -> Iterator[list[tuple[str | None, str]]]:
         yield statements
     finally:
         sa.event.remove(engine, "before_cursor_execute", record)
+
+
+def _project_reads(statements: list[tuple[str | None, str]]) -> list[str]:
+    """The first word of each statement a project read ran, its checkout's PRAGMAs included."""
+    return [
+        sql.split()[0]
+        for name, sql in statements
+        if name == "omnigent.project_store.select_projects_for_access"
+    ]
 
 
 @dataclass(frozen=True)
@@ -448,6 +464,157 @@ async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("live_users", "owner"),
+    [(None, ALICE), (set(), ALICE), ({ALICE}, ALICE), ({ALICE}, BOB), ({BOB}, BOB)],
+    ids=["factory-off", "everyone-off", "owner-on", "owner-on-member-off", "member-on-owner-off"],
+)
+async def test_a_live_factory_session_refuses_its_own_shares(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    live_users: set[str] | None,
+    owner: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While the project owner's flag is on, its sessions take no shares of their own.
+
+    The route refuses any grantee, on the session and a grandchild, and points to the project's
+    Share; the share tool passes that on and an automation run shares nothing. The session
+    owner's own flag doesn't matter. A stored grant can still be revoked. Otherwise as on main.
+    """
+    import json
+    import uuid
+
+    from omnigent.runner.tool_dispatch import execute_tool
+    from omnigent.server.routes.sessions import routes_permissions
+    from omnigent.server.scheduled.run_sharing import share_new_run_session
+    from omnigent.spec.types import AgentSpec, SharePolicy
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    # The rows each share keeps from its access check, as the refusal receives them.
+    kept: dict[str, set[str]] = {}
+    refuse_if_live = routes_permissions._require_root_share_allowed
+
+    def keeping(conversations: Any, grants: Any, target: str, rows: dict[str, Any]) -> None:
+        kept[target] = set(rows)
+        refuse_if_live(conversations, grants, target, rows)
+
+    monkeypatch.setattr(routes_permissions, "_require_root_share_allowed", keeping)
+    live = live_users is not None and ALICE in live_users
+    app, _ = _app(db_uri, tmp_path, "" if live_users is None else _factory_for(live_users))
+    sessions = SqlAlchemyConversationStore(db_uri)
+    permissions = app.state.permission_store
+    carol, dave = "carol@example.com", "dave@example.com"
+    as_owner, as_dave = {"X-Forwarded-Email": owner}, {"X-Forwarded-Email": dave}
+    try:
+        async with _client(app) as client:
+            session_id, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+            if owner == BOB:
+                # Filed by its agent, a member's session can sit in another's project.
+                session_id = _seed_session(db_uri, BOB)
+                sessions.set_conversation_project(session_id, project_id)
+            parent_id = session_id
+            for _ in range(2):
+                child = sessions.create_conversation(
+                    agent_id=AGENT_ID, parent_conversation_id=parent_id, kind="sub_agent"
+                )
+                parent_id = child.id
+            permissions.ensure_user(dave)
+            permissions.grant(dave, session_id, LEVEL_MANAGE)
+
+            url = f"/v1/sessions/{session_id}/permissions"
+            with _statements(db_uri) as statements:
+                shared = await client.put(
+                    url, json={"user_id": carol, "level": LEVEL_READ}, headers=as_owner
+                )
+            # The owner's check reads no project; a share asks once while the gate is on, on a
+            # checkout it already holds, so no PRAGMA comes first.
+            asked = [] if live_users is None else ["SELECT"]
+            assert _project_reads(statements) == asked
+            # A manager's check reads the project, and the share's refusal reuses that row.
+            with _statements(db_uri) as statements:
+                await client.put(
+                    url, json={"user_id": carol, "level": LEVEL_READ}, headers=as_dave
+                )
+            assert sum("FROM projects" in sql for _, sql in statements) == len(asked)
+            others = [
+                await client.put(
+                    target, json={"user_id": grantee, "level": LEVEL_READ}, headers=as_owner
+                )
+                for target, grantee in (
+                    (url, RESERVED_USER_PUBLIC),
+                    (url, "local"),
+                    (f"/v1/sessions/{child.id}/permissions", carol),
+                )
+            ]
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://example.com",
+                headers=as_owner,
+            ) as server_client:
+                tool = json.loads(
+                    await execute_tool(
+                        tool_name="sys_session_share",
+                        arguments=json.dumps({"user_id": carol}),
+                        server_client=server_client,
+                        conversation_id=session_id,
+                        agent_spec=AgentSpec(
+                            spec_version=1, agent_session_sharing=SharePolicy.NON_PUBLIC
+                        ),
+                    )
+                )
+            unshared, task = (
+                SqlAlchemyScheduledTaskStore(db_uri).create(
+                    uuid.uuid4().hex, name, "work", "FREQ=HOURLY", owner, AGENT_ID, "UTC"
+                )
+                for name in ("solo", "daily")
+            )
+            permissions.grant_for_scheduled_task(carol, task.id, LEVEL_READ)
+            run_session = sessions.get_conversation(session_id)
+            assert run_session is not None
+            permissions.revoke(carol, session_id)
+            # An automation nobody is granted reads no project.
+            for automation, reads in ((unshared, []), (task, asked)):
+                with _statements(db_uri) as statements:
+                    await share_new_run_session(
+                        automation,
+                        run_session,
+                        permission_store=permissions,
+                        app_state=app.state,
+                        host_registry=None,
+                    )
+                assert _project_reads(statements) == reads
+            automation_grant = permissions.get_direct(carol, session_id)
+            revoked = await client.delete(f"{url}/{dave}", headers=as_owner)
+            projects = (await client.get("/v1/sessions/projects", headers=AS_ALICE)).json()
+    finally:
+        app.state.factory.close()
+
+    message = "This session gets access from its Factory project. Use the project's Share instead."
+    if live:
+        for response in (shared, *others):
+            assert response.status_code == 403, response.text
+            assert response.json()["error"]["message"] == message
+        assert tool == {"error": "access_denied", "session_id": session_id, "detail": message}
+        assert automation_grant is None
+        assert permissions.get_direct(carol, child.id) is None
+    else:
+        assert shared.status_code == 200, shared.text
+        assert others[-1].status_code == 200, others[-1].text
+        assert tool["shared"] is True, tool
+        assert automation_grant is not None and automation_grant.level == LEVEL_READ
+    # The grandchild's share keeps only it and its root, not the parent between them.
+    assert kept.get(child.id) == (None if live_users is None else {child.id, session_id})
+    # A stored grant is ignored while live, but its owner can still remove it.
+    assert revoked.status_code == 204, revoked.text
+    assert permissions.get_direct(dave, session_id) is None
+    summary = next(project for project in projects if project["id"] == project_id)
+    # Sent only while true, so the summary otherwise reads as on main.
+    assert summary.get("sessions_follow_project_acl", "absent") == (True if live else "absent")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("factory_users", "via_share", "opt_out", "ends", "child", "interval", "viewer", "refile"),
     [
         ({ALICE}, True, False, True, False, 0.0, BOB, False),
@@ -597,6 +764,14 @@ async def test_a_lost_viewers_stream_ends_only_in_a_live_factory_project(
                         "session_permissions.user_id = " in sql for sql in grant_reads
                     ), grant_reads
                     assert not [sql for sql in statements if "FROM conversation_labels" in sql]
+                    # The installed sharing policy passes the loaded rows on, so the project's
+                    # share levels reuse the recheck's one project read, joined or not.
+                    project_reads = [
+                        sql
+                        for sql in statements
+                        if re.search(r"\b(?:FROM|JOIN)\s+projects\b", sql)
+                    ]
+                    assert len(project_reads) == 1, project_reads
                     if refile:
                         reopened = await client.get(f"/v1/sessions/{stream_id}", headers=AS_BOB)
                         assert reopened.status_code == 404, reopened.text
@@ -1233,33 +1408,161 @@ async def test_runtime_session_levels_reuse_rows_for_sharing_policy(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("team", [None, TEAM], ids=["personal", "team"])
 @pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])
 async def test_a_shared_project_is_readable_without_its_defaults_but_not_writable(
-    runtime_init: None, db_uri: str, tmp_path: Path, level: int
+    runtime_init: None, db_uri: str, tmp_path: Path, level: int, team: FactoryTeam | None
 ) -> None:
-    """Project writes check ``projects.user_id``, so even a Manager is refused them."""
+    """Shared reads hide defaults; only the owner patches, but a Manager can delete. A team
+    project's Manager in person also reads the defaults and patches, for one team read a
+    request, and the projects list reads no team."""
     app, _ = _app(db_uri, tmp_path, "factory")
     async with _client(app) as client:
         _, project_id = await _seed(db_uri, client, opted_in=True, level=level)
+        calls = team_hook(app.state.factory, team)
         fetched = (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).json()
+        get_calls = len(calls)
         listed = (await client.get("/v1/projects", headers=AS_BOB)).json()["shared_projects"]
-        writes = [
-            (await client.patch(f"/v1/projects/{project_id}", json={"name": "B"}, headers=AS_BOB)),
-            (await client.delete(f"/v1/projects/{project_id}", headers=AS_BOB)),
-        ]
+        list_calls = len(calls) - get_calls
+        patched = await client.patch(
+            f"/v1/projects/{project_id}", json={"name": "B"}, headers=AS_BOB
+        )
+        patch_calls = len(calls) - get_calls - list_calls
         renamed = await client.patch(
             f"/v1/projects/{project_id}", json={"name": "Board"}, headers=AS_ALICE
         )
         owned = (await client.get("/v1/projects", headers=AS_ALICE)).json()["data"]
+        deleted = await client.delete(f"/v1/projects/{project_id}", headers=AS_BOB)
+        remaining = await client.get(f"/v1/projects/{project_id}", headers=AS_ALICE)
 
-    shared = {"id": project_id, "config": {}, "shared": True, "permission_level": level}
-    assert fetched.items() >= shared.items()
-    assert listed == [fetched]
-    assert [response.status_code for response in writes] == [404, 404]
+    creator = team is not None and level == LEVEL_MANAGE
+    shared = {"id": project_id, "shared": True, "permission_level": level}
+    assert fetched.items() >= shared.items() and bool(fetched["config"]) == creator
+    assert listed == [{**fetched, "config": {}}]
+    assert patched.status_code == (200 if creator else 404), patched.text
+    # A personal project's Manager learns it is personal from the hook as well.
+    reads = {LEVEL_READ: 0, LEVEL_EDIT: 0, LEVEL_MANAGE: 1}[level]
+    assert (get_calls, list_calls, patch_calls) == (reads, 0, reads)
+    assert deleted.status_code == (200 if level == LEVEL_MANAGE else 403), deleted.text
+    assert remaining.status_code == (404 if level == LEVEL_MANAGE else 200)
     assert renamed.status_code == 200, renamed.text
     assert [(entry["id"], "shared" in entry, entry["config"]) for entry in owned] == [
         (project_id, False, {"factory": {"enabled": True, "reviewer_choice_open": True}})
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_team_projects_manager_edits_its_settings_within_the_owners_choices(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """A team project's Manager in person edits its settings as the owner would, within the
+    owner's project names and hosts, choosing a project or server agent unless the owner's
+    own stays. The Factory switch and the Home space stay the owner's. A team that can't be
+    read hides the settings from a read and refuses a write."""
+    from tests.server.routes.test_factory_routes import _from_agent
+
+    app, _ = _app(db_uri, tmp_path, "factory")
+    hosts = app.state.host_store = HostStore(db_uri)
+    for host_id, user in (("a" * 32, ALICE), ("b" * 32, ALICE), ("c" * 32, BOB)):
+        hosts.upsert_on_connect(host_id, f"host-{host_id[0]}", user)
+    agents = SqlAlchemyAgentStore(db_uri)
+    mine, also_mine = (
+        agents.create_user_agent(agent_id, f"agent-{agent_id[0]}", f"{agent_id}/bundle", ALICE).id
+        for agent_id in ("d" * 32, "e" * 32)
+    )
+    server = agents.create("f" * 32, "server-agent", f"{'f' * 32}/bundle").id
+    config = {"host_id": "a" * 32, "workspace": "/work/board", "agent_id": mine}
+    async with _client(app) as client:
+        _, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_MANAGE)
+        url = f"/v1/projects/{project_id}"
+        await client.post("/v1/projects", json={"name": "Other"}, headers=AS_ALICE)
+        owned = await client.patch(url, json={"config": config}, headers=AS_ALICE)
+        assert owned.status_code == 200, owned.text
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=ALICE, changes={"home_space_id": "overview_1"}
+        )
+        team_hook(app.state.factory, TEAM)
+        home = (await client.get(url, headers=AS_ALICE)).json()["config"]["factory"]
+        read = (await client.get(url, headers=AS_BOB)).json()["config"]
+        echoed = await client.patch(url, json={"config": config}, headers=AS_BOB)
+        clash = await client.patch(url, json={"name": "Other"}, headers=AS_BOB)
+        own_host = {"config": {**config, "host_id": "c" * 32}}
+        refused_host = await client.patch(url, json=own_host, headers=AS_BOB)
+        personal = {"config": {**config, "agent_id": also_mine}}
+        refused_agent = await client.patch(url, json=personal, headers=AS_BOB)
+        not_an_id = {"config": {**config, "agent_id": {"x": 1}}}
+        refused_dict = await client.patch(url, json=not_an_id, headers=AS_BOB)
+        kept = (await client.get(url, headers=AS_ALICE)).json()["config"]
+        moved_config = {**config, "host_id": "b" * 32, "agent_id": server}
+        moved = await client.patch(url, json={"config": moved_config}, headers=AS_BOB)
+        switch_off = {**moved_config, "factory": {"enabled": False, "home_space_id": "overview_2"}}
+        switched = await client.patch(url, json={"config": switch_off}, headers=AS_BOB)
+        factory_kept = (await client.get(url, headers=AS_ALICE)).json()["config"]["factory"]
+        assert switched.status_code == 200 and factory_kept == home, switched.text
+        from_agent = _from_agent(db_uri, BOB)
+        agent_read = (await client.get(url, headers=from_agent)).json()["config"]
+        by_agent = await client.patch(url, json={"name": "B"}, headers=from_agent)
+        calls = team_hook(app.state.factory, None, error=RuntimeError("teams unavailable"))
+        unread = await client.get(url, headers=AS_BOB)
+        unread_calls = len(calls)
+        model = {"config": {**moved_config, "model": "m1"}}
+        unwritten = await client.patch(url, json=model, headers=AS_BOB)
+        stored = (await client.get(url, headers=AS_ALICE)).json()["config"]
+
+    assert home["home_space_id"] == "overview_1"
+    assert echoed.status_code == 200, echoed.text
+    assert read == echoed.json()["config"] == {**config, "factory": {"enabled": True}}
+    assert clash.status_code == 409, clash.text
+    assert refused_host.status_code == 403, refused_host.text
+    assert refused_agent.status_code == 400 and PROJECT_OR_SERVER_AGENT in refused_agent.text
+    assert refused_dict.status_code == 400 and PROJECT_OR_SERVER_AGENT in refused_dict.text
+    # A role with no agent of its own still runs the project agent the owner chose.
+    assert (kept["host_id"], kept["agent_id"]) == ("a" * 32, mine)
+    assert moved.status_code == 200, moved.text
+    assert agent_read == {} and by_agent.status_code == 404, by_agent.text
+    assert (unread.status_code, unread.json()["config"], unread_calls) == (200, {}, 1)
+    assert unwritten.status_code == 503 and len(calls) == 2, unwritten.text
+    assert {key: stored[key] for key in moved_config} == moved_config
+    assert "model" not in stored
+
+
+@pytest.mark.asyncio
+async def test_an_owners_patch_reads_its_project_once_more_and_no_hook_reads_no_team(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """With Factory on, an owner's rename reads the project once before the update it makes
+    with Factory off. With no team hook installed, a Manager's GET, list and PATCH run a
+    Viewer's queries, so no team read path runs."""
+    app, _ = _app(db_uri, tmp_path, _factory_for({ALICE, BOB}))
+
+    def queries(statements: list[str]) -> list[str]:
+        # A connection's setup varies with the pool, so compare the queries alone.
+        return [sql for sql in statements if not sql.startswith("PRAGMA")]
+
+    async with _client(app) as client:
+        _, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+        url = f"/v1/projects/{project_id}"
+        by_level = []
+        for level in (LEVEL_MANAGE, LEVEL_READ):
+            _shares(db_uri, project_id, level)
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                read = await client.get(url, headers=AS_BOB)
+                await client.get("/v1/projects", headers=AS_BOB)
+                patched = await client.patch(url, json={"name": "B"}, headers=AS_BOB)
+            assert (read.json()["config"], patched.status_code) == ({}, 404), patched.text
+            by_level.append(queries(statements))
+        renames = []
+        for flags, name in ((_factory_for({ALICE}), "On"), (_factory_for(set()), "Off")):
+            app.state.feature_flags = flags
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                renamed = await client.patch(url, json={"name": name}, headers=AS_ALICE)
+            assert renamed.status_code == 200, renamed.text
+            renames.append(queries(statements))
+    with recorded_statements(db_uri, own_work_only=True) as project_read:
+        SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+
+    assert by_level[0] == by_level[1]
+    assert renames[0] == queries(project_read) + renames[1]
 
 
 @pytest.mark.asyncio

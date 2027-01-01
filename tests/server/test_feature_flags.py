@@ -84,6 +84,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "workspace_direct_access": False,
         "workspace_api_server_access": False,
         "main_session": False,
+        "default_system_prompt": False,
         "floating_composer": False,
         "factory_home_ideas": False,
         "chrome_browser": False,
@@ -746,6 +747,7 @@ def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider()
         Feature.ROTATION_MOVES_SCHEDULED_TASKS: (
             feature_flags.rotation_moves_scheduled_tasks_enabled
         ),
+        Feature.WORKER_TASK_CHAIN_REVIEW: feature_flags.worker_task_chain_review_enabled,
     }
     definitions = {definition.feature: definition for definition in FEATURE_DEFINITIONS}
     for feature in gates:
