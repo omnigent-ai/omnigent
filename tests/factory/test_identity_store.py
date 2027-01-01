@@ -384,6 +384,72 @@ def test_a_manager_cant_set_placement_or_tool_overrides(
         )
 
 
+@pytest.mark.parametrize(("key", "value"), sorted(PLACEMENT_AND_TOOL_OVERRIDES.items()))
+def test_a_team_projects_manager_in_person_sets_keeps_and_clears_owner_only_overrides(
+    store: SqlAlchemyProjectIdentityStore, managed_project: str, key: str, value: Any
+) -> None:
+    """With the creator's controls a Manager in person sets an owner-only key and the
+    agent, keeps a key the edit leaves out and clears one it names as null. Without
+    them, or as an agent, the same null is a change the store refuses."""
+    project, agent_id = managed_project, uuid.uuid4().hex
+    creator = partial(store.update_identity, project, actor_user_id=MANAGER, creator_controls=True)
+    role = store.create_identity(
+        project,
+        actor_user_id=MANAGER,
+        name="Runner",
+        session_overrides={key: value},
+        agent_id=agent_id,
+        creator_controls=True,
+    )
+    assert (role.session_overrides, role.agent_id) == ({key: value}, agent_id)
+    kept = creator(role.id, session_overrides={"model": "m1"})
+    assert kept is not None and kept.session_overrides == {key: value, "model": "m1"}
+    for refused in (
+        {"actor_user_id": MANAGER},
+        {"actor_user_id": MANAGER, "by_agent": True, "creator_controls": True},
+        {"actor_user_id": OWNER, "by_agent": True, "creator_controls": True},
+    ):
+        for change in ({"session_overrides": {key: None}}, {"agent_id": None}):
+            _refused(
+                ErrorCode.FORBIDDEN, store.update_identity, project, role.id, **change, **refused
+            )
+    assert store.get_identity(project, role.id) == kept
+    cleared = creator(role.id, session_overrides={key: None, "model": "m1"}, agent_id=None)
+    assert cleared is not None and (cleared.session_overrides, cleared.agent_id) == (
+        {"model": "m1"},
+        None,
+    )
+    _refused(
+        ErrorCode.FORBIDDEN,
+        store.create_identity,
+        project,
+        actor_user_id=MANAGER,
+        name="Agent's",
+        session_overrides={key: value},
+        created_by_session_id=uuid.uuid4().hex,
+        creator_controls=True,
+    )
+    # The owner's null clears a key too, a null on create stores none, and only owner-only
+    # keys take a null: the rest inherit by omission.
+    owned = store.create_identity(
+        project, actor_user_id=OWNER, name="Owned", session_overrides={key: None}
+    )
+    assert owned.session_overrides == {}
+    store.update_identity(project, owned.id, actor_user_id=OWNER, session_overrides={key: value})
+    nulled = store.update_identity(
+        project, owned.id, actor_user_id=OWNER, session_overrides={key: None}
+    )
+    assert nulled is not None and nulled.session_overrides == {}
+    _refused(
+        ErrorCode.INVALID_INPUT,
+        store.update_identity,
+        project,
+        owned.id,
+        actor_user_id=OWNER,
+        session_overrides={"model": None},
+    )
+
+
 @pytest.mark.parametrize(
     ("before", "after", "changed"),
     [
