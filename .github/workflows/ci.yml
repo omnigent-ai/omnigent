@@ -67,8 +67,12 @@ jobs:
     name: CI coverage scope
     needs: gate
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
     timeout-minutes: 5
     outputs:
+      lane: ${{ steps.lane.outputs.lane }}
       dependency: ${{ steps.scope.outputs.dependency }}
       backend: ${{ steps.scope.outputs.backend }}
       database: ${{ steps.scope.outputs.database }}
@@ -86,12 +90,24 @@ jobs:
           persist-credentials: false
       - id: scope
         uses: ./.github/actions/dependency-ci-scope
+      - id: lane
+        env:
+          ACTOR: ${{ github.actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          WORKFLOW: ci.yml
+        run: bash .github/scripts/ci/author-lane.sh
 
   pytest:
     name: Pytest (${{ matrix.group }}${{ matrix.shard_suffix }})
     needs: scope
     if: ${{ !github.event.pull_request.draft && needs.scope.outputs.backend == 'true' }}
     # coreutils on ubuntu-26.04 differs from what host env-wrapper tests compare against; keep 24.04 until tests are updated.
+    concurrency:
+      group: ${{ needs.scope.outputs.lane || github.run_id }}-${{ matrix.group }}${{ matrix.shard_suffix }}
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.group == 'server-rest' && 40 || 30 }}
     strategy:
@@ -441,6 +457,9 @@ jobs:
     name: Pytest (stores-postgres-${{ matrix.shard_id }})
     needs: scope
     if: ${{ !github.event.pull_request.draft && (needs.scope.outputs.database == 'true' || needs.scope.outputs.beta_database == 'true') }}
+    concurrency:
+      group: ${{ needs.scope.outputs.lane || github.run_id }}-stores-postgres-${{ strategy.job-index }}
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -495,6 +514,9 @@ jobs:
     name: Pytest (stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }}${{ matrix.shard_suffix }})
     needs: scope
     if: ${{ !github.event.pull_request.draft && needs.scope.outputs.database == 'true' }}
+    concurrency:
+      group: ${{ needs.scope.outputs.lane || github.run_id }}-stores-cockroachdb-${{ strategy.job-index }}
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.crdb_version == '25.2.10' && 45 || 30 }}
     strategy:
@@ -607,6 +629,9 @@ jobs:
     name: Pytest (stores-mysql-${{ matrix.shard_id }})
     needs: scope
     if: ${{ !github.event.pull_request.draft && (needs.scope.outputs.database == 'true' || needs.scope.outputs.beta_database == 'true') }}
+    concurrency:
+      group: ${{ needs.scope.outputs.lane || github.run_id }}-stores-mysql-${{ strategy.job-index }}
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:

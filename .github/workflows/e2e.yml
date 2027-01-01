@@ -92,8 +92,12 @@ jobs:
     name: E2E coverage scope
     needs: gate
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
     timeout-minutes: 5
     outputs:
+      lane: ${{ steps.lane.outputs.lane }}
       matrix: ${{ steps.matrix.outputs.matrix }}
       e2e: ${{ steps.scope.outputs.e2e }}
       dependency: ${{ steps.scope.outputs.dependency }}
@@ -118,6 +122,15 @@ jobs:
           RUN_TESTS: ${{ steps.scope.outputs.e2e }}
           NUM_SHARDS: "16"
         run: bash .github/scripts/ci/e2e-shard-matrix.sh
+      - id: lane
+        env:
+          ACTOR: ${{ github.actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          WORKFLOW: e2e.yml
+        run: bash .github/scripts/ci/author-lane.sh
 
   e2e:
     # Sharded matrix: each shard runs ~1/N of the set, under the wallclock
@@ -128,6 +141,9 @@ jobs:
     # Skip before matrix expansion: GitHub rejects an empty include list.
     needs: setup
     if: needs.setup.outputs.matrix != '{"include":[]}'
+    concurrency:
+      group: ${{ needs.setup.outputs.lane || github.run_id }}-e2e-${{ strategy.job-index }}
+      queue: max
     runs-on: ubuntu-24.04
     # Job-level cap (composite-action run steps can't set timeout-minutes):
     # ~30 min of tests + setup, replacing the old per-step 30-min backstop.
@@ -183,6 +199,9 @@ jobs:
     name: E2E Harness (${{ matrix.harness }})
     needs: setup
     if: needs.setup.outputs.e2e == 'true' && github.event.pull_request.draft != true
+    concurrency:
+      group: ${{ needs.setup.outputs.lane || github.run_id }}-harness-e2e-${{ strategy.job-index }}
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
