@@ -1553,26 +1553,61 @@ async function mountBoardConnections(taskRows: Record<string, unknown>[]) {
   return { server, view };
 }
 
-it("opens Jira setup from its page without saving", async () => {
-  const { server } = await mountBoardConnections([]);
-  fireEvent.click(
-    within(await screen.findByRole("region", { name: "Jira" })).getByRole("button", {
-      name: "Open",
-    }),
-  );
-  const connectionPage = await screen.findByRole("dialog", { name: "Connections · Jira" });
-  expect(within(connectionPage).getByRole("link", { name: "Account settings" })).toHaveAttribute(
-    "href",
-    "/settings/mcp",
-  );
-  fireEvent.click(within(connectionPage).getByRole("button", { name: "Set up automation" }));
-  const dialog = await screen.findByRole("dialog", { name: "New automation" });
-  fireEvent.click(within(dialog).getByRole("button", { name: /Advanced settings/ }));
-  expect(await within(dialog).findByTestId("task-project-trigger")).toHaveTextContent("Payments");
-  expect(server.requests.some((request) => request.startsWith("POST"))).toBe(false);
-  fireEvent.keyDown(dialog, { key: "Escape" });
-  await waitFor(() => expect(screen.getByRole("button", { name: "Connections" })).toHaveFocus());
-});
+it.each([
+  ["Manager", false, LEVEL_MANAGE, true, true, false],
+  ["Editor", false, LEVEL_EDIT, false, false, false],
+  ["Manager without creator controls", false, LEVEL_MANAGE, false, false, false],
+  ["degraded owner", true, LEVEL_MANAGE, false, true, true],
+  ["older-server owner", true, LEVEL_MANAGE, undefined, true, true],
+  ["older-server non-owner", false, LEVEL_MANAGE, undefined, false, false],
+] as const)(
+  "opens the Jira page according to creator controls for %s",
+  async (_, owner, level, creatorControls, editable, canSetUp) => {
+    const server = serve();
+    server.ownedProjects = owner ? server.ownedProjects : [];
+    server.permissionLevel = level;
+    server.creatorControls = creatorControls;
+    server.ruleRows = [connectionRule("jira", editable)];
+    await resolveIdentity();
+    mount(watcherPage(), `/projects/Payments?projectId=${PROJECT_ID}`, CONNECTIONS_INFO);
+    fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
+    const jira = await screen.findByRole("region", { name: "Jira" });
+    expect(!!screen.queryByText("Connection settings are read-only for your project role.")).toBe(
+      !editable,
+    );
+    fireEvent.click(within(jira).getByRole("button", { name: "Open" }));
+    const connectionPage = await screen.findByRole("dialog", { name: "Connections · Jira" });
+    expect(
+      !!within(connectionPage).queryByText(
+        "Connection settings are read-only for your project role.",
+      ),
+    ).toBe(!editable);
+    // Creating the automation saves to POST /v1/scheduled-tasks, which loads only owned projects.
+    if (!canSetUp) {
+      expect(
+        within(connectionPage).queryByRole("button", { name: "Set up automation" }),
+      ).toBeNull();
+      return;
+    }
+    expect(within(connectionPage).getByRole("link", { name: "Account settings" })).toHaveAttribute(
+      "href",
+      "/settings/mcp",
+    );
+    fireEvent.click(within(connectionPage).getByRole("button", { name: "Set up automation" }));
+    const dialog = await screen.findByRole("dialog", { name: "New automation" });
+    expect(within(dialog).getByLabelText("Automation title")).toHaveValue(
+      "Jira intake for Payments",
+    );
+    expect(
+      within(dialog).getByTestId<HTMLTextAreaElement>("task-trigger-instructions").value,
+    ).toContain('initial stage "Open" (stage_id "open")');
+    fireEvent.click(within(dialog).getByRole("button", { name: /Advanced settings/ }));
+    expect(await within(dialog).findByTestId("task-project-trigger")).toHaveTextContent("Payments");
+    expect(server.requests.some((request) => request.startsWith("POST"))).toBe(false);
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Connections" })).toHaveFocus());
+  },
+);
 
 it("hands the Connections menu off to Slack channel links and keeps settings free of them", async () => {
   const { view, server } = await mountBoardConnections([

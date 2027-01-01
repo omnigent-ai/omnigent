@@ -1089,7 +1089,7 @@ export async function listConnectionRules(
   return page;
 }
 
-/** Replace a rule's reply settings (owner only); rules have no Post as @omni. */
+/** Replace a rule's reply settings (the owner, or a Manager on a team project); rules have no Post as @omni. */
 export async function saveConnectionRuleReplySettings(
   projectId: string,
   ruleId: string,
