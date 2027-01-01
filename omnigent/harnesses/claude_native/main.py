@@ -4070,9 +4070,11 @@ class _BrokerClaudeDiscovery:
 
 
 #: The latest broker-authenticated discovery per workspace host. Concurrent resolves
-#: share its in-flight attempt, so they never each run a broker and discovery round trip.
+#: share its in-flight attempt instead of each running a broker and discovery round trip.
 _broker_claude_discovery: dict[str, _BrokerClaudeDiscovery] = {}
 _broker_claude_discovery_lock = threading.Lock()
+#: The Fable opt-in the latest broker connect in this context read from the workspace state.
+_broker_fable_opt_in: ContextVar[bool] = ContextVar("omnigent_broker_fable_opt_in", default=False)
 
 
 def _pin_served_claude_families(
@@ -4148,7 +4150,7 @@ def _broker_live_claude_catalog(workspace_host: str) -> DatabricksClaudeCatalog 
             exc_info=_logger.isEnabledFor(logging.DEBUG),
         )
     with _broker_claude_discovery_lock:
-        # A superseded attempt records its result on its own object, which no later
+        # A superseded attempt records its outcome on its own object, which no later
         # resolve reads, so only the current attempt's outcome takes effect.
         attempt.completed_at = time.monotonic()
         if catalog is None:
@@ -4157,28 +4159,24 @@ def _broker_live_claude_catalog(workspace_host: str) -> DatabricksClaudeCatalog 
     return catalog
 
 
-def _live_served_claude_default(env: dict[str, str]) -> tuple[str | None, tuple[str, ...]]:
+def _live_served_claude_default(
+    env: dict[str, str], *, fable_enabled: bool
+) -> tuple[str | None, tuple[str, ...]]:
     """
     Pin the connected workspace's live served Claude families for a broker launch.
 
     :param env: The broker launch env to update; existing pins win.
+    :param fable_enabled: Whether the user opted into the Fable family.
     :returns: The default served model, or ``None`` when the workspace serves no
         Claude model or discovery is unavailable, and every servable Claude id.
     """
     from omnigent.host.databricks_credential import HOST_DATABRICKS_PROFILE
     from omnigent.inner.databricks_executor import _read_databrickscfg_host
-    from omnigent.onboarding.ucode_state import read_ucode_state
 
     workspace_host = _read_databrickscfg_host(HOST_DATABRICKS_PROFILE)
-    if not workspace_host:
-        return None, ()
-    workspace_host = workspace_host.rstrip("/")
-    catalog = _broker_live_claude_catalog(workspace_host)
+    catalog = _broker_live_claude_catalog(workspace_host.rstrip("/")) if workspace_host else None
     if catalog is None:
         return None, ()
-    # The persisted opt-in decides Fable, even when no cached family records it.
-    workspace_state = read_ucode_state(workspace_host)
-    fable_enabled = workspace_state is not None and workspace_state.fable_enabled
     served = tuple(
         model_id
         for model_id in catalog.model_ids
@@ -4284,6 +4282,8 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
         )
     env[_CLAUDE_CODE_API_KEY_HELPER_TTL_ENV] = str(_BROKER_APIKEY_HELPER_TTL_MS)
     model = model or env.get(_ANTHROPIC_MODEL_ENV) or _connect_broker_default_model()
+    fable_enabled = workspace_state is not None and workspace_state.fable_enabled
+    _broker_fable_opt_in.set(fable_enabled)
     if model is None and workspace_state is not None:
         # The families cached at host boot can exist before a default does.
         model = _pin_served_claude_families(
@@ -4428,7 +4428,9 @@ def resolve_native_claude_config(
             # Without a configured default, launch on a model the gateway serves;
             # when it serves none, the launch still fails for want of a model.
             env = dict(broker_config.env)
-            model, served = _live_served_claude_default(env)
+            model, served = _live_served_claude_default(
+                env, fable_enabled=_broker_fable_opt_in.get()
+            )
             broker_config = replace(
                 broker_config,
                 env=env,
