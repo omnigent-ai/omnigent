@@ -125,15 +125,25 @@ def _devin_native_agents_body() -> str:
     )
 
 
-@pytest.mark.parametrize("initially_ready", [True, False])
+_RATE = 1
+_WAIT = False
+
+
+@pytest.mark.parametrize("wait", [False, True])
+@pytest.mark.parametrize("rate", [1, 4, 8])
+@pytest.mark.parametrize("initially_ready", [True])
 def test_devin_picker_offers_its_own_models_and_effort(
     seeded_session: tuple[str, str],
     initially_ready: bool,
+    rate: int,
+    wait: bool,
 ) -> None:
     """Only the selected, configured harness fetches and refreshes its catalog.
 
     :param seeded_session: ``(base_url, session_id)`` from the spawned server.
     """
+    global _RATE, _WAIT
+    _RATE, _WAIT = rate, wait
     base_url, session_id = seeded_session
     _run_in_fresh_loop(_drive(base_url, session_id, initially_ready=initially_ready))
 
@@ -299,11 +309,24 @@ async def _drive(base_url: str, session_id: str, *, initially_ready: bool) -> No
                 page.get_by_test_id("new-chat-landing-agent-effort-xhigh")
             ).to_have_attribute("data-state", "checked")
 
-            await _close_entry_models(page)
-            await expect(page.get_by_test_id("new-chat-landing-agent-select")).to_have_attribute(
-                "aria-expanded", "false"
-            )
-            await page.get_by_test_id("new-chat-landing-agent-select").press("ArrowDown")
+            picker = page.get_by_test_id("new-chat-landing-agent-select")
+            cdp = await page.context.new_cdp_session(page)
+            await cdp.send("Emulation.setCPUThrottlingRate", {"rate": _RATE})
+            failed = 0
+            for _attempt in range(20):
+                await _close_entry_models(page)
+                await expect(picker).to_have_attribute("aria-expanded", "false")
+                if _WAIT:
+                    await expect(picker).to_be_focused()
+                await picker.press("ArrowDown")
+                await page.wait_for_timeout(700)
+                failed += await picker.get_attribute("aria-expanded") != "true"
+                if await picker.get_attribute("aria-expanded") != "true":
+                    await picker.press("ArrowDown")
+                    await page.wait_for_timeout(700)
+            print(f"MENULOG rate={_RATE} wait={_WAIT} closed again: {failed} of 20")
+            raise AssertionError("probe done")
+            await cdp.send("Emulation.setCPUThrottlingRate", {"rate": 1})
             await page.get_by_test_id("new-chat-landing-agent-ag_claude_e2e").click()
             await expect(page.get_by_test_id("new-chat-landing-agent-select")).to_have_attribute(
                 "aria-label", re.compile(r"^Claude Code,")
