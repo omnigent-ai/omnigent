@@ -61,6 +61,15 @@ function httpUrlForWebSocket(url) {
   return url.replace(/^ws(s?):/, "http$1:");
 }
 
+/** Whether the page itself, not a cross-origin frame such as an ad, started this navigation. */
+function isRequestedByPage(event, webContents) {
+  const pageOrigin = webContents.mainFrame?.origin;
+  const onPageOrigin = (frame) =>
+    Boolean(pageOrigin) && pageOrigin !== "null" && frame?.origin === pageOrigin;
+  if (event?.initiator && !onPageOrigin(event.initiator)) return false;
+  return event?.isMainFrame !== false || onPageOrigin(event?.frame);
+}
+
 /**
  * Storage partition shared by one conversation's browser views. Without an
  * explicit partition, Electron places the view on
@@ -391,7 +400,7 @@ function createBrowserViewRegistry({
     const wc = entry.view && entry.view.webContents;
     if (!wc || typeof wc.on !== "function") return;
     const guard = (event, targetUrl) => {
-      if (isOktaVerifyLink(targetUrl)) {
+      if (isOktaVerifyLink(targetUrl) && isRequestedByPage(event, wc)) {
         try {
           event.preventDefault();
         } catch {

@@ -597,13 +597,14 @@ function makeEventCapturingRegistry(extra = {}) {
     menus,
     copyImageCalls,
     copyCalls: () => copyCalls,
-    fire: (event, targetUrl) => {
+    fire: (event, targetUrl, fields = {}) => {
       const ev = {
         url: targetUrl,
         prevented: false,
         preventDefault() {
           this.prevented = true;
         },
+        ...fields,
       };
       handlers[event](ev, targetUrl);
       return ev;
@@ -776,6 +777,48 @@ describe("browserViewRegistry — redirect/nav guard (SSRF: allowlist on every h
     assert.equal(fire("will-frame-navigate", "zoommtg://example.com/join").prevented, true);
     assert.equal(opened.length, 6, "no other app link is handed off");
     assert.equal(sent.filter((s) => s.channel === "browser-nav-blocked").length, 1);
+  });
+
+  it("opens Okta Verify only for the page's own frames, not a cross-origin frame", () => {
+    const opened = [];
+    const { registry, sent, fire } = makeEventCapturingRegistry({
+      openOktaVerify: (url) => opened.push(url),
+    });
+    const link = "com-okta-authenticator:/deviceChallenge?challengeRequest=example";
+    registry.openOrNavigate("conv_1", "https://example.okta.com/", undefined, { agent: true });
+    const okta = { origin: "https://example.okta.com" };
+    const ad = { origin: "https://ads.example.net" };
+    const sandboxed = { origin: "null" };
+    registry.get("conv_1").view.webContents.mainFrame = okta;
+
+    const allowed = [
+      { isMainFrame: true, frame: okta, initiator: okta },
+      { isMainFrame: true, frame: okta, initiator: null },
+      { isMainFrame: false, frame: okta, initiator: okta },
+    ];
+    for (const fields of allowed) fire("will-frame-navigate", link, fields);
+    assert.equal(opened.length, 3, "the page and its same-origin frames open Okta Verify");
+
+    const refused = [
+      { isMainFrame: false, frame: ad, initiator: ad },
+      { isMainFrame: false, frame: ad, initiator: null },
+      { isMainFrame: true, frame: okta, initiator: ad },
+      { isMainFrame: false, frame: okta, initiator: ad },
+    ];
+    for (const fields of refused) {
+      assert.equal(fire("will-frame-navigate", link, fields).prevented, true);
+    }
+    // Opaque or unknown origins never match, even the page's own.
+    for (const frame of [sandboxed, {}]) {
+      registry.get("conv_1").view.webContents.mainFrame = frame;
+      fire("will-frame-navigate", link, { isMainFrame: false, frame, initiator: frame });
+    }
+    assert.equal(opened.length, 3, "a cross-origin frame's link is not handed off");
+    assert.equal(
+      sent.filter((s) => s.channel === "browser-nav-blocked").length,
+      refused.length + 2,
+      "a cross-origin frame's link stays blocked as any app link is",
+    );
   });
 });
 

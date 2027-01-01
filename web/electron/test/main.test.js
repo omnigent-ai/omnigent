@@ -2806,8 +2806,8 @@ describe("browser permission wiring", () => {
       const registry = h.api.createBrowserRegistryForWindow(h.win);
       const tab = (id) =>
         registry.openOrNavigate(id, "https://example.okta.com/").entry.view.webContents;
-      const shown = tab("browser-tab:conv:t1");
-      const background = tab("browser-tab:conv:t2");
+      const firstTab = tab("browser-tab:conv:t1");
+      const secondTab = tab("browser-tab:conv:t2");
       const link = "com-okta-authenticator:/deviceChallenge?challengeRequest=example";
       const requestLink = (wc) => {
         const event = {
@@ -2819,17 +2819,19 @@ describe("browser permission wiring", () => {
         return event.prevented;
       };
       registry.setActive("browser-tab:conv:t1");
-      assert.equal(requestLink(background), true);
+      assert.equal(requestLink(secondTab), true);
       registry.setSuppressed(true);
-      assert.equal(requestLink(shown), true);
+      assert.equal(requestLink(firstTab), true);
       await wait();
       assert.deepEqual(opened, [], "a background or overlaid tab's page opens nothing");
       registry.setSuppressed(false);
-      assert.equal(requestLink(shown), true);
-      assert.equal(requestLink(shown), true);
+      assert.equal(requestLink(firstTab), true);
+      assert.equal(requestLink(firstTab), true);
       await until(() => opened.length === 1, "the shown tab's link opens Okta Verify");
+      registry.setActive("browser-tab:conv:t2");
+      assert.equal(requestLink(secondTab), true);
       await wait();
-      assert.deepEqual([...opened], [link], "a repeated request within the interval opens nothing");
+      assert.deepEqual([...opened], [link], "no tab's request within the interval opens more");
     } finally {
       h.cleanup();
     }

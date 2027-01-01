@@ -1,3 +1,5 @@
+// Real Electron: a Browser-tab sign-in page hands its Okta Verify link to a stand-in OS
+// link handler, and a cross-origin frame's link is refused. Linux only (see SKIP).
 "use strict";
 
 const { it } = require("node:test");
@@ -8,7 +10,12 @@ const path = require("node:path");
 const { desktopDepsAvailable, saveRecording, startDisplayCapture } = require("./desktopHarness");
 const { startDesignBackend, eventually } = require("./desktopDesignPromptHarness");
 const { launchThisMachineDesktop, openSessionBrowserTab } = require("./desktopBrowserTabHarness");
-const { startFakeOktaVerifyPage, OKTA_VERIFY_LINK } = require("./fixtures/fakeOktaVerifyPage");
+const {
+  startFakeOktaVerifyPage,
+  OKTA_VERIFY_LINK,
+  CROSS_ORIGIN_FRAME_LINK,
+} = require("./fixtures/fakeOktaVerifyPage");
+const { OKTA_VERIFY_INTERVAL_MS } = require("../src/oktaVerify");
 
 const deps = desktopDepsAvailable();
 const RECORDING = Boolean(process.env.OMNIGENT_DESKTOP_RECORD_DIR);
@@ -20,7 +27,7 @@ const SKIP =
     : !deps.ok && `missing deps: ${deps.missing.join(", ")}`;
 const WATCH_MS = 10_000;
 // Longer than the app's Okta Verify interval, so the click is a new hand-off.
-const OPENER_INTERVAL_MS = 5_500;
+const OPENER_INTERVAL_MS = OKTA_VERIFY_INTERVAL_MS + 500;
 
 const sleep = (ms) =>
   new Promise((resolve) => {
@@ -28,7 +35,8 @@ const sleep = (ms) =>
   });
 const pause = (ms = 3_000) => sleep(RECORDING ? ms : 0);
 
-// Records, without changing any answer, what the app decides for Okta Verify links.
+// Preload that traces Okta Verify navigations with their frame origins, openExternal
+// permission checks, and blocked-navigation reports, without changing any of them.
 function writeLaunchObserver(scratch) {
   const observer = path.join(scratch, "observe-okta-verify.cjs");
   const registryModule = path.resolve(__dirname, "../src/browserViewRegistry.js");
@@ -56,7 +64,13 @@ function writeLaunchObserver(scratch) {
         contents.on(name, (event, url) => {
           const target = typeof url === "string" ? url : event.url;
           if (String(target).startsWith(scheme)) {
-            trace({ kind: name, url: target, isMainFrame: event.isMainFrame });
+            trace({
+              kind: name,
+              url: target,
+              isMainFrame: event.isMainFrame,
+              frameOrigin: event.frame?.origin,
+              initiatorOrigin: event.initiator?.origin,
+            });
           }
         });
       }
@@ -171,12 +185,44 @@ async function clickOpenOktaVerify({ electronApp, signIn, handler }) {
   await sleep(1_000);
   assert.equal(launches().length, 2);
   const trace = await electronApp.evaluate(() => global.oktaVerifyTrace);
+  const pageEvents = trace.filter((event) => event.url === OKTA_VERIFY_LINK);
+  assert.ok(
+    pageEvents.some((event) => event.isMainFrame === false),
+    "the page's own hidden frame tried Okta Verify",
+  );
   assert.deepEqual(
-    trace.filter((event) => !event.kind.startsWith("will-")),
+    pageEvents.filter((event) => !event.kind.startsWith("will-")),
     [],
-    "no Okta Verify link was blocked or sent to a permission check",
+    "no sign-in page link was blocked or sent to a permission check",
   );
   await pause(4_500);
+  return page;
+}
+
+async function refuseCrossOriginFrameLink({ electronApp, signIn, handler }, page) {
+  // Past the interval, so only the origin check can keep the frame's link from the OS.
+  await sleep(OPENER_INTERVAL_MS);
+  await page.evaluate((src) => {
+    const frame = document.createElement("iframe");
+    frame.style.display = "none";
+    frame.src = src;
+    document.body.append(frame);
+  }, signIn.crossOriginFrameUrl);
+  const frameEvent = await eventually(
+    async () =>
+      (await electronApp.evaluate(() => global.oktaVerifyTrace)).find(
+        (event) => event.kind === "will-frame-navigate" && event.url === CROSS_ORIGIN_FRAME_LINK,
+      ),
+    "the cross-origin frame's Okta Verify link to reach the Browser tab",
+    WATCH_MS,
+  );
+  assert.equal(frameEvent.frameOrigin, new URL(signIn.crossOriginFrameUrl).origin);
+  await sleep(1_000);
+  assert.equal(
+    handler.opened().includes(CROSS_ORIGIN_FRAME_LINK),
+    false,
+    "a cross-origin frame's Okta Verify link is not handed to the OS",
+  );
 }
 
 it(
@@ -211,7 +257,7 @@ it(
       await composer.click();
       await composer.pressSequentially("Open the Grafana dashboard", { delay: RECORDING ? 40 : 0 });
       await composer.press("Enter");
-      await clickOpenOktaVerify(desktop);
+      await refuseCrossOriginFrameLink(desktop, await clickOpenOktaVerify(desktop));
     }),
 );
 
