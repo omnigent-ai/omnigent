@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import inspect
 import json
 import math
 import numbers
@@ -17,7 +18,7 @@ import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
-from typing import TYPE_CHECKING, Annotated, Any, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, NoReturn, TypedDict
 
 import httpx
 from fastapi import (
@@ -95,7 +96,6 @@ from omnigent.native._native_supersession import (
     supersession_notice_text,
 )
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
-from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
 from omnigent.planes.api import RoleSessionRequest
 from omnigent.planes.session_harness import resolve_continuation_harness
@@ -151,6 +151,7 @@ from omnigent.server.creation_logging import creation_metadata, creation_stage, 
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
 from omnigent.server.feature_flags import Feature, factory_enabled
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
+from omnigent.server.launch_resolver import _derive_terminal_launch_args_from_spec
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
 from omnigent.server.permissions import (
@@ -169,6 +170,7 @@ from omnigent.server.proactive_agent import (
 from omnigent.server.project_session_cleanup import (
     guarded_launch_read,
     project_fence_options,
+    project_requires_session_cleanup,
     runner_binding_options,
 )
 from omnigent.server.routes._agent_origin import is_agent_connection
@@ -325,8 +327,10 @@ from omnigent.server.routes._sessions.orchestration import (
     _spawn_archive_stop,
     _spec_leaves_permission_mode_open,
     _validate_session_model_selection,
+    agent_creator_requires_role_approval,
     agent_home_factory_active,
     ensure_runner_connected,
+    require_agent_create_keeps_approval,
 )
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.runner_session_init import complete_session_init
@@ -377,6 +381,10 @@ from omnigent.server.session_sharing import (
     project_policy_read_scope,
     project_uses_factory,
 )
+from omnigent.server.session_stop_status import (
+    SessionStopVerificationError,
+    verify_session_stopped,
+)
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -401,6 +409,7 @@ from omnigent.stores.conversation_store import (
     BoundedSessionOwner,
     ConversationNotFoundError,
     SessionListCursor,
+    SessionRepairMember,
     family_representative,
     muted_label_key,
     pinned_label_key,
@@ -720,16 +729,23 @@ def _project_acl_levels(
 def _update_skips_approval(body: UpdateSessionRequest, *, harness: str | None = None) -> bool:
     """Whether a session edit asks for a mode or launch args that skip approval, or turns
     on Codex's sandbox bypass."""
+    from omnigent.server.routes._session_create_validation import permission_mode_skips_approval
     from omnigent.server.scheduled.fire import launch_args_skip_approval
 
     labels = body.labels or {}
     return (
-        body.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
-        or body.approval_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+        (
+            body.permission_mode is not None
+            and permission_mode_skips_approval(body.permission_mode, harness=harness)
+        )
+        or (
+            body.approval_mode is not None
+            and permission_mode_skips_approval(body.approval_mode, harness="codex-native")
+        )
         or launch_args_skip_approval(body.terminal_launch_args or [], harness=harness)
         or "1" in _owner_only_label_values(labels, _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY)
         or any(
-            value in APPROVAL_SKIPPING_PERMISSION_MODES
+            permission_mode_skips_approval(value, harness="claude-native")
             for value in _owner_only_label_values(labels, _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
         )
     )
@@ -757,6 +773,7 @@ def _validate_factory_role_edit(
         from omnigent.factory.role_launch import role_permission_args
 
         if skips_approval:
+            _require_exact_update_permission_modes(body, harness="claude-native")
             raise OmnigentError(
                 "A Factory role's session can't use a mode that skips approval",
                 code=ErrorCode.INVALID_INPUT,
@@ -771,6 +788,19 @@ def _validate_factory_role_edit(
             body.terminal_launch_args = role_permission_args(harness, None)
 
 
+def _require_exact_update_permission_modes(
+    body: UpdateSessionRequest, *, harness: str | None
+) -> None:
+    from omnigent.server.routes._session_create_validation import require_exact_permission_mode
+
+    require_exact_permission_mode(body.permission_mode, harness=harness)
+    require_exact_permission_mode(body.approval_mode, harness="codex-native")
+    for value in _owner_only_label_values(
+        body.labels or {}, _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+    ):
+        require_exact_permission_mode(value, harness="claude-native")
+
+
 def _validate_session_approval_edit(
     session: Conversation | None,
     body: UpdateSessionRequest,
@@ -778,6 +808,7 @@ def _validate_session_approval_edit(
     agent_scoped: bool,
     agent_store: AgentStore,
     agent_cache: AgentCache | None,
+    request: Request | None = None,
 ) -> bool:
     """Validate role edits and interpret launch settings once, in a worker thread."""
     from omnigent.factory.role_launch import require_role_launch_flags, role_requires_approval
@@ -804,9 +835,10 @@ def _validate_session_approval_edit(
         or body.approval_mode is not None
         or body.terminal_launch_args is not None
     )
+    pi_edit = agent_scoped and not role_edit and body.terminal_launch_args is not None
     harness = None
     if (
-        agent_scoped and (skips_approval or codex_might_skip or genie_might_skip)
+        agent_scoped and (skips_approval or codex_might_skip or genie_might_skip or pi_edit)
     ) or role_needs_harness:
         harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
     if codex_might_skip:
@@ -820,6 +852,16 @@ def _validate_session_approval_edit(
             and session is not None
             and genie_permission_mode_from_launch_args(session.terminal_launch_args) is not None
         )
+    if pi_edit and canonicalize_harness(harness) == "pi-native":
+        from omnigent.factory.role_launch import agent_approval_launch_args
+
+        try:
+            launch_args = agent_approval_launch_args("pi-native", body.terminal_launch_args)
+        except ValueError:
+            skips_approval = True
+        else:
+            if request is not None and agent_home_factory_active(request):
+                body.terminal_launch_args = launch_args
     _validate_factory_role_edit(session, body, harness=harness, skips_approval=skips_approval)
     return skips_approval
 
@@ -1321,6 +1363,28 @@ def _grant_continuation(permission_store: Any, session_id: str, grants: dict[str
     """Give *session_id* each of *grants* (grantee to level), in one worker call."""
     for user_id, level in grants.items():
         permission_store.grant(user_id, session_id, level)
+
+
+async def _check_session_placement(
+    request: Request, conversation: Conversation, runner_id: str
+) -> None:
+    """An extension point for deployments that restrict which runners and hosts a session may use.
+
+    The hook is ``app.state.session_placement_check(request, session_id, runner_id)``.
+    Raise to refuse the bind, normally with ``HTTPException`` to return its status and detail.
+    The return value is ignored, so returning ``False`` still allows the bind.
+    A sync hook receives the live ``Request`` in a worker thread; an async hook
+    or a returned awaitable is awaited on the event loop.
+    The hook is skipped for an empty target, the session's current runner, or no hook set.
+    """
+    if not runner_id or runner_id == conversation.runner_id:
+        return
+    check = getattr(request.app.state, "session_placement_check", None)
+    if check is None:
+        return
+    result = await asyncio.to_thread(check, request, conversation.id, runner_id)
+    if inspect.isawaitable(result):
+        await result
 
 
 def _session_updates_rescan_interval_s(app_state: object) -> float:
@@ -3487,7 +3551,16 @@ def register_core_routes(
 
         from omnigent.factory.role_launch import role_requires_approval
 
-        if parent_conv is not None and role_requires_approval(parent_conv.labels):
+        approval_required = parent_conv is not None and role_requires_approval(parent_conv.labels)
+        factory_agent_create = not approval_required and agent_scope_enabled(request)
+        if factory_agent_create:
+            approval_required = await asyncio.to_thread(
+                agent_creator_requires_role_approval, request, parent_conv
+            ) and await asyncio.to_thread(
+                agent_home_factory_active, request, project_resolution.project
+            )
+            factory_agent_create = not approval_required
+        if approval_required:
             from omnigent.factory.agent_rules import role_spec_launch_args
 
             role_spec_launch_args(
@@ -3495,6 +3568,38 @@ def register_core_routes(
                 parsed_metadata.labels,
                 parsed_metadata.terminal_launch_args,
                 "This role's child",
+            )
+            from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+
+            parsed_metadata.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
+        elif factory_agent_create:
+            try:
+                launch_args = (
+                    parsed_metadata.terminal_launch_args
+                    if parsed_metadata.terminal_launch_args is not None
+                    else _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
+                )
+            except ValueError as exc:
+                raise OmnigentError(
+                    f"invalid terminal_launch_args in bundled spec: {exc}",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from exc
+            # Child defaults are applied later; keep this early rewrite out of metadata
+            # so it cannot become an explicit choice that suppresses those defaults.
+            await asyncio.to_thread(
+                require_agent_create_keeps_approval,
+                spec,
+                parsed_metadata.labels,
+                launch_args,
+                permission_mode=(
+                    spec.executor.config.get("permission_mode")
+                    if parsed_metadata.terminal_launch_args is None
+                    or not _spec_harness(spec).endswith("-native")
+                    else None
+                ),
+                factory_active=lambda: agent_home_factory_active(
+                    request, project_resolution.project
+                ),
             )
 
         # Caller-supplied external host: validate the workspace against
@@ -3696,6 +3801,8 @@ def register_core_routes(
                         agent_cache=agent_cache,
                         request=request,
                         project=project_resolution.project,
+                        approval_required=approval_required,
+                        factory_agent_create=factory_agent_create,
                     )
                 )
                 try:
@@ -5804,6 +5911,138 @@ def register_core_routes(
     if register_session_archive is not None:
         register_session_archive(archive_session_for_person)
 
+    async def _repair_missing_history(
+        request: Request, session_id: str, body: UpdateSessionRequest, user_id: str | None
+    ) -> SessionResponse | None:
+        """Repair only an owner's stopped, missing-history Factory session family."""
+        factory = getattr(request.app.state, "factory", None)
+        if (
+            body.model_fields_set - {"labels"} != {"archived", "project_id"}
+            or body.archived is not True
+            or body.project_id != ""
+            or factory is None
+            or not factory.may_be_enabled()
+            or not factory.enabled_for(user_id)
+            or permission_store is None
+            or project_store is None
+        ):
+            return None
+        if user_id is None:
+            return None
+        level = await _get_permission_level(user_id, session_id, permission_store)
+        if level is None:
+            return None
+        if await asyncio.to_thread(conversation_store.get_conversation, session_id) is not None:
+            return None
+
+        def refuse(code: str) -> NoReturn:
+            raise OmnigentError(f"Session repair refused: {code}", code=ErrorCode.CONFLICT)
+
+        if is_agent_connection(request):
+            refuse("person_required")
+        if not level_satisfies(level, LEVEL_OWNER):
+            refuse("session_not_owner")
+        members = await asyncio.to_thread(
+            conversation_store.get_session_repair_members, session_id
+        )
+        canonical_id = normalize_uuid(session_id) or session_id
+        source = next((member for member in members if member.id == canonical_id), None)
+        if source is None or source.project_id is None:
+            return None
+        project = await asyncio.to_thread(project_store.get, source.project_id, user_id=user_id)
+        if project is None:
+            refuse("project_not_owner")
+        if not project_requires_session_cleanup(project, factory):
+            return None
+        for member in members:
+            member_level = await _get_permission_level(user_id, member.id, permission_store)
+            if not level_satisfies(member_level, LEVEL_OWNER):
+                refuse("session_not_owner")
+        if any(member.project_id != source.project_id for member in members):
+            refuse("family_spans_projects")
+        if source.archived is not None or any(member.archived is False for member in members):
+            refuse("family_not_archived")
+        labels = dict(body.labels or {})
+        _reject_server_reserved_label_seed(labels)
+        _reject_reserved_cost_control_label_seed(labels)
+        stored = (
+            await asyncio.to_thread(conversation_store.get_labels, session_id, tuple(labels))
+            if labels
+            else {}
+        )
+        _reject_server_reserved_label_seed(stored)
+        await asyncio.to_thread(
+            _validate_session_approval_edit,
+            None,
+            body,
+            agent_scoped=False,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+        )
+        labels.pop(PINNED_LABEL_KEY, None)
+        labels.pop(pinned_label_key(user_id), None)
+        labels.pop(RETIRED_PROJECT_LABEL_KEY, None)
+        if MUTED_LABEL_KEY in labels:
+            labels[muted_label_key(user_id)] = labels.pop(MUTED_LABEL_KEY)
+        host_store = getattr(request.app.state, "host_store", None)
+        registry = getattr(request.app.state, "host_registry", None)
+        host_ids = {member.host_id for member in members if member.host_id}
+        for host_id in host_ids:
+            if (
+                _deployment_is_sharded()
+                and (registry is None or registry.get(host_id) is None)
+                and runner_router is not None
+                and await asyncio.to_thread(runner_router.host_is_on_another_replica, host_id)
+            ):
+                if len(host_ids) > 1:
+                    refuse("family_spans_replicas")
+                raise WrongReplicaError("session host is on another replica", host_id=host_id)
+        semaphore = asyncio.Semaphore(4)
+
+        async def verify(member: SessionRepairMember) -> None:
+            async with semaphore:
+                # The owner permits repair without a stop query when both bindings are empty.
+                if not member.runner_id and not member.host_id:
+                    return
+                if host_store is None:
+                    raise SessionStopVerificationError("host_store_unavailable")
+                await verify_session_stopped(
+                    registry,
+                    host_store,
+                    member.id,
+                    member.runner_id,
+                    member.host_id,
+                    user_id=user_id,
+                )
+
+        results = await asyncio.gather(
+            *(verify(member) for member in members), return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, SessionStopVerificationError):
+                refuse(result.code)
+            if isinstance(result, BaseException):
+                raise result
+        if not await asyncio.to_thread(
+            conversation_store.repair_missing_session, session_id, members, labels
+        ):
+            refuse("session_changed")
+        return _build_session_response(
+            Conversation(
+                id=canonical_id,
+                root_conversation_id=canonical_id,
+                created_at=0,
+                updated_at=0,
+                agent_id="",
+                archived=True,
+            ),
+            [],
+            "idle",
+            permission_level=level,
+            harness=None,
+            viewer_id=user_id,
+        )
+
     async def _update_session(
         request: Request,
         session_id: str,
@@ -5889,18 +6128,29 @@ def register_core_routes(
             required_level = LEVEL_EDIT
         # The access check's read of the session serves every check below: nothing is
         # written before them. The check still reads the caller's grants live.
-        pre_write_conv = await _require_access(
-            user_id,
-            session_id,
-            required_level,
-            permission_store,
-            conversation_store,
-            read_conversation=True,
-        )
+        try:
+            pre_write_conv = await _require_access(
+                user_id,
+                session_id,
+                required_level,
+                permission_store,
+                conversation_store,
+                read_conversation=True,
+            )
+        except OmnigentError as error:
+            if error.code == ErrorCode.NOT_FOUND:
+                repaired = await _repair_missing_history(request, session_id, body, user_id)
+                if repaired is not None:
+                    return repaired
+            raise
         if pre_write_conv is None:  # Without permissions the check reads nothing.
             pre_write_conv = await asyncio.to_thread(
                 conversation_store.get_conversation, session_id
             )
+            if pre_write_conv is None:
+                repaired = await _repair_missing_history(request, session_id, body, user_id)
+                if repaired is not None:
+                    return repaired
         # Bound the launch args before any check scans them.
         try:
             _validate_terminal_launch_args(body.terminal_launch_args)
@@ -5908,8 +6158,7 @@ def register_core_routes(
             raise OmnigentError(
                 f"invalid terminal_launch_args: {exc}", code=ErrorCode.INVALID_INPUT
             ) from exc
-        # An agent in a Factory project never switches any session to a mode that skips
-        # approval. Its project is read only for an edit that asks for one.
+        # The home project controls refusals and approval-asking rewrites of agents' Pi args.
         if set_launch_args:
             agent_scoped = agent_scope_enabled(request)
             skips_approval = await asyncio.to_thread(
@@ -5919,14 +6168,17 @@ def register_core_routes(
                 agent_scoped=agent_scoped,
                 agent_store=agent_store,
                 agent_cache=agent_cache,
+                request=request,
             )
             if (
                 agent_scoped
                 and skips_approval
                 and await asyncio.to_thread(agent_home_factory_active, request)
             ):
+                _require_exact_update_permission_modes(body, harness="claude-native")
                 raise OmnigentError(
-                    "An agent can't switch a session to a mode that skips approval",
+                    "An agent can't switch a session to a mode that skips approval; "
+                    "use an approval-asking mode such as ask or default.",
                     code=ErrorCode.INVALID_INPUT,
                 )
         # Agent tools refile, rename, pin or archive only from a calling session the
@@ -6400,6 +6652,7 @@ def register_core_routes(
                         runner_router.require_runtime_support,
                         dataclasses.replace(conv, runner_id=runner_id),
                     )
+                await _check_session_placement(request, conv, runner_id)
                 try:
                     if (
                         conv.family_id is not None

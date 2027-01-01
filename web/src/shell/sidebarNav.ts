@@ -113,6 +113,10 @@ export const COLLAPSED_SESSION_FAMILIES_STORAGE_KEY = "omnigent:collapsed-sessio
 // A family deleted while collapsed never leaves the list, so keep only the newest ids.
 export const MAX_STORED_COLLAPSED_SESSION_FAMILIES = 500;
 
+// Ids of automation families the user has expanded. Automation families default to
+// collapsed, so their runs don't fill the sidebar; this is the inverse of the collapsed set.
+export const EXPANDED_AUTOMATION_FAMILIES_STORAGE_KEY = "omnigent:expanded-automation-families";
+
 // Snapshot of the active chat's updated_at at the moment the user
 // entered it. Used as the sort key for the active row so subsequent
 // updated_at bumps (the user sending a message) don't move it.

@@ -261,6 +261,12 @@ _PROVIDERS: dict[str, _SourceProvider] = {
 }
 
 
+def supported_instance(provider: str, instance: str) -> bool:
+    """Whether a rule's ``provider_instance`` names an instance its provider's reads reach."""
+    definition = _PROVIDERS.get(provider)
+    return definition is not None and definition.api_base(instance) is not None
+
+
 async def fetch_source_page(
     *, cursor: str | None, per_page: int, **ask: Unpack[SourceAsk]
 ) -> PageResult | Revoked | Unknown:

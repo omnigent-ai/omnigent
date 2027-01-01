@@ -200,3 +200,95 @@ def test_an_unknown_age_is_rejected(server: _FakeServer, value: str) -> None:
 )
 def test_parse_age(value: str, seconds: int) -> None:
     assert cli_mod._parse_age(value) == seconds
+
+
+def _keys_to_picker(keys: str) -> list[str] | None:
+    """Run the real checkbox list on the sample rows, typing ``keys``."""
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    rows = [_row("conv_a", "failed", 3, "First"), _row("conv_b", "idle", 1, "Second")]
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        pipe.send_text(keys)
+        return cli_mod._pick_sessions_to_delete(rows, time.time())
+
+
+def test_the_picker_returns_the_ticked_sessions() -> None:
+    # Tick the second row, then Tab to Delete and press Enter.
+    assert _keys_to_picker("\x1b[B \t\r") == ["conv_b"]
+
+
+def test_the_picker_returns_none_on_cancel() -> None:
+    # Tick a row, then Tab twice to Cancel.
+    assert _keys_to_picker(" \t\t\r") is None
+
+
+def test_the_picker_returns_no_sessions_when_nothing_is_ticked() -> None:
+    # Tab straight to Delete and press Enter without ticking a row.
+    assert _keys_to_picker("\t\r") == []
+
+
+class _Picker:
+    """Stands in for the checkbox list: records the rows offered, returns ``ticked``."""
+
+    def __init__(self) -> None:
+        self.offered: list[list[str]] = []
+        self.ticked: list[str] | None = ["conv_old_idle"]
+
+    def __call__(self, rows: list[dict[str, object]], now: float) -> list[str] | None:
+        self.offered.append([str(row["id"]) for row in rows])
+        return self.ticked
+
+
+@pytest.fixture()
+def picker(monkeypatch: pytest.MonkeyPatch) -> _Picker:
+    """Pretend to run in a terminal, and replace the checkbox list."""
+    fake = _Picker()
+    monkeypatch.setattr(cli_mod, "_can_show_picker", lambda: True)
+    monkeypatch.setattr(cli_mod, "_pick_sessions_to_delete", fake)
+    return fake
+
+
+def test_pick_deletes_only_the_ticked_sessions(server: _FakeServer, picker: _Picker) -> None:
+    result = _invoke("--pick")
+    assert result.exit_code == 0, result.output
+    assert picker.offered[0] == ["conv_old_failed", "conv_new_failed", "conv_old_idle"]
+    assert server.deleted() == ["conv_old_idle"]
+
+
+def test_pick_applies_filters_before_offering_rows(server: _FakeServer, picker: _Picker) -> None:
+    picker.ticked = ["conv_new_failed"]
+    result = _invoke("--pick", "--status", "failed", "--dry-run")
+    assert result.exit_code == 0, result.output
+    assert picker.offered[0] == ["conv_old_failed", "conv_new_failed"]
+    assert "Would delete conv_new_failed" in result.output
+    assert "conv_old_failed" not in result.output
+    assert server.deleted() == []
+
+
+@pytest.mark.parametrize("ticked", [None, []], ids=["cancel", "delete-with-nothing-ticked"])
+def test_cancelling_the_picker_deletes_nothing(
+    server: _FakeServer, picker: _Picker, ticked: list[str] | None
+) -> None:
+    picker.ticked = ticked
+    result = _invoke("--pick")
+    assert result.exit_code == 0, result.output
+    assert "Nothing deleted." in result.output
+    assert server.deleted() == []
+
+
+@pytest.mark.parametrize("args", [("--pick", "conv_a"), ("--pick", "--yes")])
+def test_pick_refuses_ids_and_yes(
+    server: _FakeServer, picker: _Picker, args: tuple[str, ...]
+) -> None:
+    result = _invoke(*args)
+    assert result.exit_code == 2
+    assert server.seen == []
+
+
+def test_pick_needs_a_terminal(server: _FakeServer) -> None:
+    result = _invoke("--pick")
+    assert result.exit_code == 2
+    assert "--pick needs an interactive terminal." in result.output
+    assert server.seen == []

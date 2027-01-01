@@ -30,11 +30,8 @@ from typing import TYPE_CHECKING, TypeVar
 
 from omnigent.factory.beta.cost import record
 from omnigent.factory.beta.memory import role_memory_guidance
-from omnigent.factory.beta.slack_manager import (
-    clear_manager_checkpoint,
-    first_start_marker,
-    pause_unbound_manager,
-)
+from omnigent.factory.beta.repair_checkpoint import clear_manager_checkpoint
+from omnigent.factory.beta.slack_manager import first_start_marker, pause_unbound_manager
 from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.beta.usage import record_turn_end
 

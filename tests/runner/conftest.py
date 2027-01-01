@@ -949,4 +949,5 @@ def latest_instructions(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
 
     latest: dict[str, str] = {}
     monkeypatch.setattr(session_instructions, "_latest", latest)
+    monkeypatch.setattr(session_instructions, "_latest_update", {})
     return latest
