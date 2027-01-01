@@ -466,14 +466,27 @@ describe("ApprovePage submission", () => {
     },
   );
 
-  it("keeps an expired answer shown when a read started during its POST lists the old prompt", async () => {
+  it.each([
+    {
+      race: "a poll started during its POST lists the old prompt after the 409",
+      polls: true,
+      clearedFirst: false,
+    },
+    {
+      race: "a read started before its POST finds the prompt cleared first",
+      polls: false,
+      clearedFirst: true,
+    },
+    {
+      race: "a poll started during its POST finds the prompt cleared first",
+      polls: true,
+      clearedFirst: true,
+    },
+  ])("settles an expired answer by its reply when $race", async ({ polls, clearedFirst }) => {
     vi.useFakeTimers();
     const waiting = { status: "pending", message: "Approve pwd" };
-    const held: ((response: Response) => void)[] = [];
-    const hold = () =>
-      new Promise<Response>((resolve) => {
-        held.push(resolve);
-      });
+    const heldReads: ((response: Response) => void)[] = [];
+    let finishPost!: (response: Response) => void;
     let posts = 0;
     let reads = 0;
     promptFetch.mockImplementation(async (_url, init) => {
@@ -485,14 +498,27 @@ describe("ApprovePage submission", () => {
             { ok: false, status: 409 },
           );
         }
-        return hold();
+        return new Promise<Response>((resolve) => {
+          finishPost = resolve;
+        });
       }
       reads++;
       if (reads === 1) return jsonResponse(waiting);
       // The competing answer's refresh, then a poll started while the expiring answer is sent.
-      if (reads <= 3) return hold();
-      return jsonResponse({ status: "resolved" });
+      if (reads <= (polls ? 3 : 2)) {
+        return new Promise<Response>((resolve) => {
+          heldReads.push(resolve);
+        });
+      }
+      // The hook asked again after a cleared read, or the prompt stays cleared.
+      return jsonResponse(clearedFirst ? waiting : { status: "resolved" });
     });
+    const expire = async () => {
+      finishPost(
+        jsonResponse({ error: { code: "elicitation_expired" } }, { ok: false, status: 409 }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    };
     try {
       await act(async () => {
         renderPage();
@@ -503,24 +529,29 @@ describe("ApprovePage submission", () => {
       await act(async () => {
         fireEvent.click(screen.getByRole("button", { name: "Approve" }));
       });
+      if (polls) {
+        await act(async () => {
+          heldReads.shift()!(jsonResponse(waiting));
+          await vi.advanceTimersByTimeAsync(1000);
+        });
+      }
+      expect(reads).toBe(polls ? 3 : 2);
+      // The raced read lands before the page reloads the prompt.
       await act(async () => {
-        held.shift()!(jsonResponse(waiting));
-        await vi.advanceTimersByTimeAsync(1000);
-      });
-      expect(reads).toBe(3);
-      // The poll lands after the 409 but before the page reloads the prompt.
-      await act(async () => {
-        held.shift()!(
-          jsonResponse({ error: { code: "elicitation_expired" } }, { ok: false, status: 409 }),
-        );
+        if (!clearedFirst) await expire();
+        heldReads.shift()!(jsonResponse(clearedFirst ? { status: "resolved" } : waiting));
         await vi.advanceTimersByTimeAsync(0);
-        held.shift()!(jsonResponse(waiting));
-        await vi.advanceTimersByTimeAsync(0);
+        if (clearedFirst) await expire();
       });
-      expect(reads).toBe(4);
-      expect(screen.getByText("Prompt expired")).toBeInTheDocument();
+      expect(reads).toBe(polls ? 4 : 3);
       expect(screen.queryByText("Elicitation resolved")).not.toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+      if (clearedFirst) {
+        expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+        expect(screen.queryByText("Prompt expired")).not.toBeInTheDocument();
+      } else {
+        expect(screen.getByText("Prompt expired")).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+      }
     } finally {
       cleanup();
       vi.useRealTimers();

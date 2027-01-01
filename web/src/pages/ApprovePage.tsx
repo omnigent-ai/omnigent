@@ -171,6 +171,9 @@ export function ApprovePage() {
           (nativeDeliverySeen && data.resolution !== "confirmed") ||
           (data.status !== "resolved" && revision !== submission.current.revision);
         if (data.status === "resolved") {
+          // A generic resolved read can't tell delivery from expiry; a pending answer's reply can.
+          if (submission.current.pending && !nativeDeliverySeen && data.resolution !== "confirmed")
+            return;
           submission.current = { revision: submission.current.revision + 1, pending: false };
           showRead({ kind: polling ? "recovering" : "resolved" });
         } else if (revision === submission.current.revision) {

@@ -265,11 +265,13 @@ describe("useApprovalVerdicts — send failures belong to their request", () => 
   });
 
   describe("an answer the server refused because the prompt expired", () => {
-    /**
-     * Answers the region question and has the server refuse it as expired while the list still
-     * counts the prompt. Resolve `snapshotAgain` with what the session's next read lists.
-     */
-    async function answerAfterExpiry() {
+    it.each([
+      { outcome: "leaves the inbox once the session's prompts are read again", reasked: false },
+      {
+        outcome: "offers an identical re-ask under the same prompt id with no failure",
+        reasked: true,
+      },
+    ])("$outcome", async ({ reasked }) => {
       let posts = 0;
       let reads = 0;
       let listReads = 0;
@@ -312,28 +314,22 @@ describe("useApprovalVerdicts — send failures belong to their request", () => 
       await waitFor(() => expect(reads).toBe(2));
       // The list still counts the prompt, and the refused answer no longer holds it down.
       expect(screen.getByLabelText("Sidebar pending count")).toHaveTextContent("1");
-      return { queryClient, snapshotAgain, posts: () => posts };
-    }
 
-    it("leaves the inbox once the session's prompts are read again", async () => {
-      const { queryClient, snapshotAgain } = await answerAfterExpiry();
-      snapshotAgain([]);
-      await waitFor(() =>
-        expect(screen.getByRole("list", { name: "Pending inbox" })).toBeEmptyDOMElement(),
-      );
-      queryClient.clear();
-    });
-
-    it("offers an identical re-ask under the same prompt id with no failure", async () => {
-      const { queryClient, snapshotAgain, posts } = await answerAfterExpiry();
-      snapshotAgain([regionPrompt]);
-      await waitFor(() => expect(screen.queryByText("Prompt expired")).not.toBeInTheDocument());
-      expect(screen.queryByTestId("approval-send-failure")).not.toBeInTheDocument();
-      const input = screen.getByTestId("ask-user-question-custom-input");
-      expect(input).toHaveValue("");
-      fireEvent.change(input, { target: { value: "us-east" } });
-      fireEvent.click(screen.getByRole("button", { name: "Submit" }));
-      await waitFor(() => expect(posts()).toBe(2));
+      if (!reasked) {
+        snapshotAgain([]);
+        await waitFor(() =>
+          expect(screen.getByRole("list", { name: "Pending inbox" })).toBeEmptyDOMElement(),
+        );
+      } else {
+        snapshotAgain([regionPrompt]);
+        await waitFor(() => expect(screen.queryByText("Prompt expired")).not.toBeInTheDocument());
+        expect(screen.queryByTestId("approval-send-failure")).not.toBeInTheDocument();
+        const input = screen.getByTestId("ask-user-question-custom-input");
+        expect(input).toHaveValue("");
+        fireEvent.change(input, { target: { value: "us-east" } });
+        fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+        await waitFor(() => expect(posts).toBe(2));
+      }
       queryClient.clear();
     });
   });
