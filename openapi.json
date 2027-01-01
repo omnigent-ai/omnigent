@@ -23929,7 +23929,7 @@
     },
     "/v1/scheduled-tasks": {
       "get": {
-        "description": "List the caller's scheduled tasks, oldest first.\n\nLists automations unless *kind* is `all`, so the reminders and timers agents\nset for their own sessions stay off the Automations page. The kind filter runs\nin the query, so listing automations never reads an agent's timers. There is no\nreminders-only view; a selective view needs an indexed, paginated query first.\n\nWith *limit* or *after*, returns one page (default 50) and its `next_cursor`;\na page can be short, or empty while `next_cursor` is set. Without either it\nreturns every task, read in bounded batches, and `next_cursor` is `null`.\n\nLazy-on-read stale backstop: before returning, force-fail any of this\nowner's runs still `running` past the 6h max age (`incomplete`), so\na future Tasks-list \"last-run status\" badge never shows a stale orphan\nas `running`. Pure age check \u2014 one indexed, owner-scoped query for the\nowner's running runs, then a conditional `update_run`; NO per-run\nconversation I/O. Young in-flight runs are untouched, and completion of\na normal run is handled event-driven (the `_publish_status` hook), not\nhere.",
+        "description": "List the caller's scheduled tasks, oldest first.\n\nLists automations unless *kind* is `all`, so the reminders and timers agents\nset for their own sessions stay off the Automations page. The kind filter runs\nin the query, so listing automations never reads an agent's timers. There is no\nreminders-only view; a selective view needs an indexed, paginated query first.\n\nWith *limit* or *after*, returns one page (default 50) and its `next_cursor`;\na page can be short, or empty while `next_cursor` is set. Without either,\na scoped agent request reads at most 500 raw tasks and may return a partial\nlist when `next_cursor` is set; pass it as *after* to continue. Other\ncallers receive every task, read in bounded batches, with `next_cursor` null.\nUnder agent scope, filed callers see matching projects, their verified\nsession chain, and ordinary-project targets allowed by session scope.\nUnfiled callers retain the owner's view. Unverified callers retain it only\nwhen a bounded lookup rules out Factory and shared team callers. The raw-page\ncursor also advances past tasks hidden by project scope.\n\nLazy-on-read stale backstop: before returning, force-fail any of this\nowner's runs still `running` past the 6h max age (`incomplete`), so\na future Tasks-list \"last-run status\" badge never shows a stale orphan\nas `running`. Pure age check \u2014 one indexed, owner-scoped query for the\nowner's running runs, then a conditional `update_run`; NO per-run\nconversation I/O. Young in-flight runs are untouched, and completion of\na normal run is handled event-driven (the `_publish_status` hook), not\nhere.",
         "operationId": "list_scheduled_tasks_v1_scheduled_tasks_get",
         "parameters": [
           {
@@ -24104,7 +24104,7 @@
     },
     "/v1/scheduled-tasks/inbox": {
       "get": {
-        "description": "Latest sessionless failures; a session-linked failure shows on its session instead.",
+        "description": "Latest sessionless failures for callers without a project restriction.",
         "operationId": "list_automation_inbox_v1_scheduled_tasks_inbox_get",
         "parameters": [
           {
@@ -24295,7 +24295,7 @@
         ]
       },
       "get": {
-        "description": "Fetch a scheduled task the caller owns or that is shared with them.\n\nAnyone else gets 404. `viewer_role` says which, and a recipient also gets the\nowner's `owner_display_name`.",
+        "description": "Fetch a scheduled task the caller owns or that is shared with them.\n\nAnyone else gets 404. `viewer_role` says which, and a recipient also gets the\nowner's `owner_display_name`. Agent scope permits matching projects,\nverified own-session targets and ordinary-project scope. Unfiled callers\nretain the owner's view; unverified callers require a bounded Factory check.",
         "operationId": "get_scheduled_task_v1_scheduled_tasks__scheduled_task_id__get",
         "parameters": [
           {

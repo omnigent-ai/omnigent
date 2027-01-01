@@ -7509,6 +7509,29 @@ async def test_sandbox_continuation_binding_checks_the_host_owner(owner_matches:
     assert (problem[1] if problem else None) == (None if owner_matches else "host_not_owned")
 
 
+@pytest.mark.parametrize(
+    ("owner_team", "host_user", "problem"),
+    [
+        ("team-a", "principal", None),
+        ("team-a", "owner", "continued_session_incompatible"),
+        (None, "owner", "continued_session_incompatible"),
+    ],
+    ids=["team_box", "team_task_owners_sandbox", "personal_task_sandbox"],
+)
+def test_a_team_task_continues_on_its_sandbox_marked_team_host(
+    owner_team: str | None, host_user: str, problem: str | None
+) -> None:
+    """A team's box may be marked as a sandbox, but it's the team task's lasting host. The
+    owner's own sandbox is never a connected-host task's, team or not."""
+    task = _task(user_id="owner", account_generation="generation", owner_team=owner_team)
+    generation = "generation" if host_user == "owner" else None
+    host = _FakeHost("host_1", host_user, account_generation=generation, sandbox_provider="box")
+    found = fire_mod.continued_session_placement_problem(
+        task, _continued_session(), host_store=FakeHostStore({"host_1": host})
+    )
+    assert (found[1] if found else None) == problem
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("host_case", ["owner", "other", "old-generation", "missing", "error"])
 async def test_sandbox_reuse_checks_ownership_before_waking(
