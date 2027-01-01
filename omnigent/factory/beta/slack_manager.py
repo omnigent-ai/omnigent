@@ -13,7 +13,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id, workspace_scope
-from omnigent.entities import MessageData
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.beta.connection_rules import (
     RULE_CAP,
@@ -21,19 +20,22 @@ from omnigent.factory.beta.connection_rules import (
     source_scope_key,
     stored_connection_owner,
 )
+from omnigent.factory.beta.repair_checkpoint import (
+    CHECKPOINT_FIELD,
+    CHECKPOINT_RESIDUAL,
+    CHECKPOINT_TASK_FIELD,
+    carried_checkpoint,
+)
 from omnigent.factory.beta.slack_link import (
     BINDING_KIND,
     manager_operation,
     record,
 )
 from omnigent.factory.beta.slack_recovery import (
-    CHECKED_THROUGH_PATTERN,
     RECOVERY_FIELD,
-    _text,
     fallback_record,
     read_recovery_record,
     recovery_residual,
-    validated_checkpoint,
 )
 from omnigent.factory.beta.store import held_claim
 from omnigent.factory.beta.watcher_health import (
@@ -1044,10 +1046,9 @@ def ensure_manager(
             else None
         )
         # Read before the replaced watcher and its session are retired.
-        # Only Slack's watcher carries a checkpoint into its replacement.
         checkpoint = (
             carried_checkpoint(factory, previous, payload.get(CHECKPOINT_FIELD), datetime.now(UTC))
-            if pending is not None and target.kind == "slack_binding"
+            if pending is not None
             else None
         )
         carried = (
@@ -1163,50 +1164,6 @@ def ensure_manager(
     if checkpoint is not None:
         current = {**current, "manager_residual": CHECKPOINT_RESIDUAL}
     return current
-
-
-CHECKPOINT_FIELD = "slack_checked_through"
-# The replacement whose first run may name the checkpoint; cleared once that run reads it.
-CHECKPOINT_TASK_FIELD = "slack_checkpoint_task_id"
-CHECKPOINT_RESIDUAL = (
-    "Deliveries the replaced manager left uncertain (DELIVERY_PENDING) are not carried over; "
-    "check the Lead's threads for them."
-)
-
-
-def carried_checkpoint(
-    factory: FactoryRuntime, previous: ScheduledTask | None, stored: str | None, now: datetime
-) -> str | None:
-    """The replaced manager's last CHECKED_THROUGH when it is strict, not future, not early.
-
-    The agent writes that value, so anything else is ignored and *stored* is kept.
-    """
-    if previous is None or previous.session_id is None or factory.conversation_store is None:
-        return stored
-    # Only the newest few messages are read; the manager's reply ends with its checkpoint.
-    page = factory.conversation_store.list_items(
-        previous.session_id, limit=5, order="desc", type="message"
-    )
-    for item in page.data:
-        data = item.data
-        if not isinstance(data, MessageData) or data.role != "assistant":
-            continue
-        found = CHECKED_THROUGH_PATTERN.findall(_text(data))
-        if found:
-            return validated_checkpoint(found[-1], stored, now)
-    return stored
-
-
-def clear_manager_checkpoint(factory: FactoryRuntime, target: WatcherTarget, task_id: str) -> None:
-    """Stop naming the checkpoint once the replacement's first prompt was accepted."""
-    factory.beta.update_claim_metadata(
-        target.project_id,
-        target.kind,
-        target.connection_id,
-        {CHECKPOINT_TASK_FIELD: None},
-        claim_kind=held_claim(target.kind),
-        expected_metadata={CHECKPOINT_TASK_FIELD: task_id},
-    )
 
 
 # A check in flight for less than this is waited out; an older one is stopped once.

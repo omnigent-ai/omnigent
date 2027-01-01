@@ -149,7 +149,7 @@ async def manager_fire_preflight(
 
 def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any) -> None:
     """Name a replaced manager's checkpoint, or its saved record, from the preflight read."""
-    from omnigent.factory.beta.slack_manager import CHECKPOINT_FIELD, CHECKPOINT_TASK_FIELD
+    from omnigent.factory.beta.repair_checkpoint import CHECKPOINT_FIELD, CHECKPOINT_TASK_FIELD
     from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_note
     from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD
     from omnigent.server.scheduled.source_session import (

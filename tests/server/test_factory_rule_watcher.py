@@ -452,14 +452,30 @@ async def test_pause_resume_repair_and_delete_change_the_watcher_through_its_rul
     # An edited watcher reads as needing Repair, which restores its rule's configuration.
     tasks.update(task.id, rrule="FREQ=MINUTELY;INTERVAL=5")
     assert (await client.get(url)).json()["health"]["state"] == "needs_repair"
-    # Its last reply names a checkpoint, which only a Slack watcher's Repair carries over.
-    _reply(app, task.session_id, "Done.\n\nCHECKED_THROUGH: 2026-01-01T00:00:00Z")
+    # Repair carries the last reply's checkpoint into the replacement's first run only.
+    checked = "2026-01-01T00:00:00Z"
+    _reply(app, task.session_id, f"Done.\n\nCHECKED_THROUGH: {checked}")
     repaired = await client.post(url + "/repair")
     assert repaired.json()["health"]["state"] == "healthy", repaired.text
     [current] = watchers(app)
     assert current.rrule == task.rrule
-    doc = app.state.factory.beta.get_doc(project, "connection_rule", rule.id)
-    assert not {"slack_checked_through", "slack_checkpoint_task_id"} & doc.payload.keys()
+    prompts: list[str] = []
+    await _fire(app, current, prompts=prompts)
+    await _fire(app, current, prompts=prompts)
+    tag, name = f"omnigent-{provider}-checkpoint", PROVIDERS[provider].name
+    note = (
+        f"<{tag}>\nThe manager this one replaces checked {name} through CHECKED_THROUGH: "
+        f"{checked}. Do not forward items at or before it, unless your own record is later.\n"
+        f"</{tag}>"
+    )
+    assert prompts == [f"{current.prompt}\n\n{note}", current.prompt]
+    # A future checkpoint is ignored, so the next Repair carries the earlier one again.
+    _reply(app, current.session_id, "Done.\n\nCHECKED_THROUGH: 2999-01-01T00:00:00Z")
+    assert (await client.post(url + "/repair")).status_code == 200
+    [current] = watchers(app)
+    prompts.clear()
+    await _fire(app, current, prompts=prompts)
+    assert prompts == [f"{current.prompt}\n\n{note}"]
     deleted = await client.delete(url)
     assert deleted.json() == {"object": "connection_rule", "id": rule.id, "deleted": True}
     assert (watchers(app), tasks.get(current.id)) == ([], None)
