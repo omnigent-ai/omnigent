@@ -65,7 +65,7 @@ vi.mock("@/hooks/useHostFilesystem", async (importOriginal) => ({
 }));
 
 vi.mock("@/components/ProjectIconPicker", () => ({
-  EmojiPicker: () => null,
+  ProjectAppearanceButton: () => null,
 }));
 
 vi.mock("./WorkspacePickerDialog", () => ({

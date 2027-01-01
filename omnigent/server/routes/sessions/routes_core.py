@@ -3970,6 +3970,8 @@ def register_core_routes(
                     )
                 for proj in projects:
                     icon = proj.config.get("icon")
+                    lucide_icon = proj.config.get("lucide_icon")
+                    color = proj.config.get("color")
                     summaries.append(
                         SessionProjectSummary(
                             id=proj.id,
@@ -3978,6 +3980,8 @@ def register_core_routes(
                             muted=proj.config.get("muted") is True,
                             factory_enabled=factory_config_enabled(proj.config),
                             sessions_follow_project_acl=project_uses_factory(proj),
+                            lucide_icon=lucide_icon if isinstance(lucide_icon, str) else None,
+                            color=color if isinstance(color, str) else None,
                         )
                     )
             from omnigent.stores.project_store import apply_project_order
