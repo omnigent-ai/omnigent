@@ -1,3 +1,5 @@
+import { Link } from "@/lib/routing";
+import { useFactorySessionProjectSharePath } from "@/projectHome/useFactorySessionRole";
 import { createPortal } from "react-dom";
 import type { CSSProperties, ReactNode } from "react";
 import { isIndentedSibling } from "@/lib/sessionFamilies";
@@ -153,6 +155,8 @@ interface MobileSessionMenuProps {
   onOpenSideChats: () => void;
   /** The spaces shown beside the session; each opens over it. */
   spaces?: readonly { key: string; label: string; onSelect: () => void }[];
+  /** The space the phone header's button opens; null when the session shows none. */
+  openSpace?: { label: string; onOpen: () => void } | null;
   /** Open the main execution-log push panel. */
   onOpenMainExecutionLog: () => void;
 }
@@ -582,7 +586,8 @@ export function ChatHeader({
         )}
       </>
     ) : null;
-  const showShare = !pending && canShare;
+  const projectSharePath = useFactorySessionProjectSharePath(actionConversation);
+  const showShare = !pending && canShare && !projectSharePath;
   // Session actions (pin/share/rename/project/archive/delete). Desktop hangs
   // them off the breadcrumb title; mobile puts the kebab in the right-hand
   // control cluster instead — the native iOS/Android shells hide the
@@ -595,7 +600,7 @@ export function ChatHeader({
         workingDirectory={workingDirectory}
         currentProject={projectName}
         projectReadOnly={projectReadOnly}
-        canShare={canShare}
+        canShare={canShare && !projectSharePath}
         canFork={canFork}
         forkDisabledReason={forkDisabledReason}
         shareDisabled={shareDisabled}
@@ -798,6 +803,20 @@ export function ChatHeader({
         {isMobile && !settingsMode && (
           <MobileHeaderControlsSlot sessionId={conversationId ?? null} />
         )}
+        {/* One tap from the session to its space; the menu still lists every space. */}
+        {isMobile && mobileMenu.openSpace && (
+          <MobileHeaderButton
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label={`Open space ${mobileMenu.openSpace.label}`}
+            data-testid="mobile-open-space"
+            onClick={mobileMenu.openSpace.onOpen}
+            className="shrink-0 text-muted-foreground hover:text-foreground md:hidden max-md:size-11"
+          >
+            <PanelsTopLeftIcon aria-hidden className="size-4 max-md:size-5" />
+          </MobileHeaderButton>
+        )}
         {/* Other users currently viewing this session (presence).
             Self-contained — reads the chat store directly, renders
             nothing when the user is alone. */}
@@ -910,7 +929,7 @@ export function ChatHeader({
                     Fork
                   </SessionActionMenuItem>
                 )}
-                {canShare && (
+                {canShare && !projectSharePath && (
                   <DropdownMenuItem
                     onSelect={
                       shareDisabled
@@ -947,6 +966,14 @@ export function ChatHeader({
               </DropdownMenuContent>
             </DropdownMenu>
           )}
+        {!pending && canShare && projectSharePath && (
+          <Link
+            to={projectSharePath}
+            className="text-ui text-muted-foreground hover:text-foreground"
+          >
+            Project Share
+          </Link>
+        )}
         {showShare && shareDisabled && shareDisabledReason ? (
           <Tooltip>
             <TooltipTrigger asChild>

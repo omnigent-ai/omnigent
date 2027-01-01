@@ -21,19 +21,23 @@ from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identity_routes, notifications, project_settings
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
+from omnigent.factory.agent_rules import PROJECT_OR_SERVER_AGENT
 from omnigent.factory.identity_store import (
     EXTRA_REVIEWERS_SETTING,
     LEAD_IDENTITY_UUID,
     OWNER_ONLY_OVERRIDE_KEYS,
     REVIEWER_IDENTITY_MAX,
     REVIEWER_SETTING,
+    ROUTER_SETTING,
     SESSION_OVERRIDE_KEYS,
     SqlAlchemyProjectIdentityStore,
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import IDENTITY_START_TIMEOUT_SECONDS
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.team import FactoryTeam
 from omnigent.factory.ticket_store import (
+    NOTIFICATION_DIGEST_PENDING,
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
     NOTIFICATION_SKIPPED,
@@ -54,9 +58,11 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_RE
 from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
 from omnigent.server.schemas import ProjectSessionCreateRequest
+from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
+    FACTORY_STOPPED_BY_LABEL_KEY,
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -66,9 +72,10 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from tests._helpers.factory_team import team_hook
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.helpers import create_test_agent
 from tests.server.routes.test_factory_identity_sessions import _agent_in
 from tests.server.routes.test_factory_routes import (
@@ -86,6 +93,7 @@ from tests.server.test_factory_tools import _as, _call, _with_tools
 
 pytestmark = pytest.mark.asyncio
 LEAD = "orchestrator"
+TEAM = FactoryTeam("team-a", "team-principal@example.test", "host-team")
 
 
 @pytest_asyncio.fixture
@@ -152,8 +160,147 @@ async def _create(client: httpx.AsyncClient, project_id: str, name: str, **body:
     return created.json()["id"]
 
 
+@pytest.mark.parametrize(
+    "ended,lead",
+    [
+        pytest.param(ended, lead, id=f"{ended}-{'lead' if lead else 'role'}")
+        for ended in ("archived", "closed", "legacy-closed", "deleted")
+        for lead in (False, True)
+        if not lead or ended not in ("closed", "legacy-closed")
+    ]
+    + [pytest.param("unarchived", False, id="unarchived-role")],
+)
+async def test_listing_clears_stale_role_sessions_and_keeps_router_events(
+    board: Any, db_uri: str, ended: str, lead: bool
+) -> None:
+    """An unavailable router's work waits for an owner-started replacement session."""
+    client, app, project_id = board
+    factory = app.state.factory
+    role = (
+        factory.identities.get_identity(project_id, LEAD)
+        if lead
+        else factory.identities.create_identity(
+            project_id, actor_user_id=ALICE, name="Coordinator"
+        )
+    )
+    role_id = LEAD if lead else role.id
+    factory.settings.update(project_id, actor_user_id=ALICE, changes={ROUTER_SETTING: role.id})
+    # An independent store models a session ending in another server process.
+    conversations = SqlAlchemyConversationStore(db_uri)
+    old_id = _agent_in(db_uri, project_id)[ORCHESTRATION_SOURCE_HEADER]
+    conversations.set_labels(old_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+    assert factory.identities.set_active_session(project_id, role.id, old_id)
+    initial = await client.get(_url(project_id), headers=AS_ALICE)
+    assert initial.status_code == 200, initial.text
+    assert {row["id"]: row for row in initial.json()["data"]}[role_id]["active_session_id"] == (
+        old_id
+    )
+
+    if lead and ended != "deleted":
+        conversations.set_labels(old_id, {FACTORY_STOPPED_BY_LABEL_KEY: ALICE})
+    if ended in ("archived", "unarchived"):
+        conversations.update_conversation(old_id, archived=True)
+    elif ended == "closed":
+        conversations.set_labels(old_id, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    elif ended == "legacy-closed":
+        conversations.update_conversation(old_id, title=f"Coordinator:closed:{old_id}")
+    else:
+        assert await conversations.delete_conversation(old_id)
+    assert factory.identities.get_identity(project_id, role.id).active_session_id == old_id
+    with recorded_statements(db_uri) as statements:
+        listed = await client.get(_url(project_id), headers=AS_ALICE)
+    assert listed.status_code == 200, listed.text
+    row = {row["id"]: row for row in listed.json()["data"]}[role_id]
+    assert row["active_session_id"] is None
+    if lead and ended != "deleted":
+        assert row["session_stopped_by"] == ALICE
+    expected_id = None if ended == "deleted" else old_id
+    assert factory.identities.get_identity(project_id, role.id).active_session_id == expected_id
+    assert sum(is_write_statement(sql) for sql in statements) == int(ended == "deleted")
+
+    delivered: list[str] = []
+
+    async def deliver(session: Any, _text: str, **_options: Any) -> bool:
+        delivered.append(session.id)
+        return True
+
+    created = await client.post(
+        f"/v1/projects/{project_id}/tickets",
+        json={"title": "Wait for Coordinator"},
+        headers=AS_ALICE,
+    )
+    assert created.status_code == 200, created.text
+    ticket_id = created.json()["id"]
+    event = factory.tickets.latest_event(project_id, ticket_id, "created")
+    now = event.created_at
+    worker = notifications.FactoryNotifications(
+        factory, deliver, clock=lambda: now, batch_writes_enabled=lambda: True
+    )
+    await worker.run_pass()
+    assert delivered == []
+    assert factory.tickets.latest_event(project_id, ticket_id, "created").notification_state == (
+        NOTIFICATION_DIGEST_PENDING
+    )
+    assert factory.identities.get_identity(project_id, role.id).active_session_id == expected_id
+
+    if ended == "unarchived":
+        restored = await client.patch(
+            f"/v1/sessions/{old_id}", json={"archived": False}, headers=AS_ALICE
+        )
+        assert restored.status_code == 200, restored.text
+        assert factory.identities.get_identity(project_id, role.id).active_session_id == old_id
+        new_id = old_id
+    else:
+        new_id = _agent_in(db_uri, project_id)[ORCHESTRATION_SOURCE_HEADER]
+        conversations.set_labels(new_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+        assert factory.identities.set_active_session(
+            project_id, role.id, new_id, expected=expected_id
+        )
+    now += notifications.RETRY_SECONDS
+    await worker.run_pass()
+    assert delivered == [new_id]
+    assert factory.tickets.latest_event(project_id, ticket_id, "created").notification_state == (
+        NOTIFICATION_QUEUED
+    )
+
+
+@pytest.mark.parametrize("lead", [False], ids=["role"])
+async def test_listing_cannot_clear_a_concurrent_role_relaunch(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, lead: bool
+) -> None:
+    client, app, project_id = board
+    factory = app.state.factory
+    role = (
+        factory.identities.get_identity(project_id, LEAD)
+        if lead
+        else factory.identities.create_identity(project_id, actor_user_id=ALICE, name="Builder")
+    )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    old_id, new_id = [_agent_in(db_uri, project_id)[ORCHESTRATION_SOURCE_HEADER] for _ in range(2)]
+    for session_id in (old_id, new_id):
+        conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+    assert factory.identities.set_active_session(project_id, role.id, old_id)
+    assert await conversations.delete_conversation(old_id)
+    assert factory.identities.get_identity(project_id, role.id).active_session_id == old_id
+    release = factory.identities.release_active_session
+    released = []
+
+    def relaunch_then_release(project: str, identity: str, expected: str) -> bool:
+        assert expected == old_id
+        assert factory.identities.set_active_session(project, identity, new_id, expected=old_id)
+        result = release(project, identity, expected)
+        released.append(result)
+        return result
+
+    monkeypatch.setattr(factory.identities, "release_active_session", relaunch_then_release)
+    listed = await client.get(_url(project_id), headers=AS_ALICE)
+    assert listed.status_code == 200, listed.text
+    assert released == [False]
+    assert factory.identities.get_identity(project_id, role.id).active_session_id == new_id
+
+
 async def test_roster_sessions_are_opt_in_readable_and_batched(
-    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, record_property: Any
 ) -> None:
     # Project readers see prompt waits without per-session grants, with batched reads
     # and bounded label reads.
@@ -195,6 +342,12 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
     conversations.set_pending_elicitation_count(role_session, 2)
     conversations.set_blocked_on(role_session, "permission prompt")
     conversations.set_session_live_status(role_session, "waiting")
+    idle = identities.create_identity(project_id, actor_user_id=ALICE, name="Idle")
+    idle_session = bind(idle.id)
+    conversations.set_session_live_status(idle_session, "idle")
+    busy = identities.create_identity(project_id, actor_user_id=ALICE, name="Busy")
+    busy_session = bind(busy.id)
+    conversations.set_session_live_status(busy_session, "running")
     foreign = identities.create_identity(project_id, actor_user_id=ALICE, name="Other")
     bind(foreign.id, await _project(client, db_uri))
     closed = identities.create_identity(project_id, actor_user_id=ALICE, name="Closed")
@@ -208,6 +361,7 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
     conversations.set_labels(starting_session, {PROJECT_IDENTITY_PENDING_LABEL_KEY: "1"})
 
     extra_counts = []
+    poll_counts = []
     for roster_size in (0, 4):
         for index in range(roster_size):
             extra = identities.create_identity(
@@ -218,10 +372,24 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
             with recorded_statements(engines=[sa.engine.Engine], own_work_only=True) as plain_sql:
                 plain = await client.get(url, headers=headers)
             assert plain.status_code == 200, plain.text
+            assert len(plain.json()["data"]) == 8 + roster_size
             assert all("active_session" not in row for row in plain.json()["data"])
             with recorded_statements(engines=[sa.engine.Engine], own_work_only=True) as rich_sql:
                 rich = await client.get(url, params={"include_sessions": True}, headers=headers)
             assert rich.status_code == 200, rich.text
+            for statements in (plain_sql, rich_sql):
+                session_reads = [sql for sql in statements if "FROM conversations " in sql]
+                assert len(session_reads) == 1
+                assert "conversations.id IN (" in session_reads[0]
+                assert "conversations.workspace_id =" in session_reads[0]
+                assert len([sql for sql in statements if "FROM conversation_labels" in sql]) == 1
+                metadata_reads = [
+                    sql
+                    for sql in statements
+                    if re.search(r"FROM omnigent_conversation_metadata\s+WHERE", sql)
+                ]
+                assert len(metadata_reads) == 1, metadata_reads
+                assert not any(is_write_statement(sql) for sql in statements)
             label_reads = [sql for sql in rich_sql if "conversation_labels" in sql]
             key_filter = re.compile(r"conversation_labels\.[\"`]?key[\"`]? IN \(")
             assert label_reads and all(key_filter.search(sql) for sql in label_reads)
@@ -247,14 +415,25 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
             assert rows[LEAD]["active_session"]["blocked_on"] is None
             assert rows[foreign.id]["active_session"] is None
             assert rows[closed.id]["active_session"] is None
+            assert (
+                identities.get_identity(project_id, closed.id).active_session_id == closed_session
+            )
+            for identity, session_id in ((idle, idle_session), (busy, busy_session)):
+                assert rows[identity.id]["active_session_id"] == session_id
+                assert identities.get_identity(project_id, identity.id).active_session_id == (
+                    session_id
+                )
             assert rows[failed.id]["active_session"]["id"] == failed_session
             assert rows[failed.id]["active_session"]["state"] == "error"
             assert rows[failed.id]["active_session"]["blocked_on"] is None
             assert rows[starting.id]["active_session"]["id"] == starting_session
             extra_counts.append(len(rich_sql) - len(plain_sql))
+            poll_counts.append((len(plain_sql), len(rich_sql)))
     assert extra_counts[0] > 0
     assert extra_counts[0] == extra_counts[2]
     assert extra_counts[1] == extra_counts[3]
+    assert poll_counts[:2] == poll_counts[2:]
+    record_property("list_poll_statement_counts", json.dumps(poll_counts))
 
     # Restricted sharing keeps the project visible but hides sessions in unknown directories.
     conversations.clear_host_binding(role_session)
@@ -1724,6 +1903,204 @@ async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
             assert local_view.json()["session_overrides"] == {}
     finally:
         local_app.state.factory.close()
+
+
+@pytest.mark.parametrize(
+    "who",
+    [
+        "owner",
+        "owner_agent",
+        "manager",
+        "manager_agent",
+        "capped",
+        "editor",
+        "personal_manager",
+        "unreadable",
+    ],
+)
+async def test_a_team_projects_manager_in_person_reads_owner_only_settings_for_one_team_read(
+    board: Any, db_uri: str, tmp_path: Path, who: str
+) -> None:
+    """Reads show the owner-only settings to the owner, the owner's agents and a team
+    project's Manager in person, who reads the team once a request, never once a role.
+    A team that can't be read still answers the read, as though the project were personal."""
+    client, app, project_id = board
+    agent_id = _server_agent(db_uri, tmp_path)
+    overrides = {"workspace": "/work/pm", "model": "m1"}
+    roles = [
+        await _create(client, project_id, name, agent_id=agent_id, session_overrides=overrides)
+        for name in ("PM", "QA")
+    ]
+    _share(db_uri, project_id, LEVEL_EDIT if who == "editor" else LEVEL_MANAGE)
+    manager_agent, capped = _from_agent(db_uri, BOB), _from_agent(db_uri, BOB)
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        capped[ORCHESTRATION_SOURCE_HEADER], {TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)}
+    )
+    headers = {
+        "owner": AS_ALICE,
+        "owner_agent": _from_agent(db_uri, ALICE),
+        "manager": AS_BOB,
+        "manager_agent": manager_agent,
+        "capped": capped,
+        "editor": AS_BOB,
+        "personal_manager": AS_BOB,
+        "unreadable": AS_BOB,
+    }[who]
+    calls = team_hook(
+        app.state.factory,
+        None if who == "personal_manager" else TEAM,
+        error=RuntimeError("teams unavailable") if who == "unreadable" else None,
+    )
+    single = await client.get(_url(project_id, f"/{roles[0]}"), headers=headers)
+    got = len(calls)
+    listed = await client.get(_url(project_id), headers=headers)
+    reads = (got, len(calls) - got)
+    assert single.status_code == listed.status_code == 200, (single.text, listed.text)
+    shown = who in ("owner", "owner_agent", "manager")
+    views = [single.json(), *(row for row in listed.json()["data"] if row["id"] in roles)]
+    assert len(views) == 3
+    for view in views:
+        assert view["session_overrides"] == (overrides if shown else {"model": "m1"})
+        assert view.get("agent_id") == (agent_id if shown else None)
+    # Team reads by the get, then by the list. A personal project's Manager reads the team
+    # too, to learn that the project is personal.
+    assert (
+        reads
+        == {
+            "owner": (0, 0),
+            "owner_agent": (0, 0),
+            "manager": (1, 1),
+            "manager_agent": (0, 0),
+            "capped": (0, 0),
+            "editor": (0, 0),
+            "personal_manager": (1, 1),
+            "unreadable": (1, 1),
+        }[who]
+    )
+
+
+async def test_a_team_projects_manager_in_person_sets_and_clears_a_launch_override(
+    board: Any, db_uri: str, tmp_path: Path
+) -> None:
+    """A team project's Manager in person sets, changes and clears a launch override and
+    the agent, reading the team once for each write that names one, and never for an edit
+    that doesn't. Their mode is checked against the owner's harness, which their write keeps.
+    Their agent is refused, and a team that can't be read refuses the write."""
+    client, app, project_id = board
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    calls = team_hook(app.state.factory, TEAM)
+    key, (value, other) = "host_id", LAUNCH_OVERRIDES["host_id"]
+    agent_id = _server_agent(db_uri, tmp_path)
+    created = await client.post(
+        _url(project_id),
+        json={"name": "PM", "agent_id": agent_id, "session_overrides": {key: value}},
+        headers=AS_BOB,
+    )
+    assert created.status_code == 200, created.text
+    assert (created.json()["agent_id"], created.json()["session_overrides"]) == (
+        agent_id,
+        {key: value},
+    )
+    reads, url = {"create": len(calls)}, _url(project_id, f"/{created.json()['id']}")
+    stored = app.state.factory.identities.get_identity
+
+    async def patch(step: str, body: dict[str, Any], headers: dict[str, str] = AS_BOB) -> Any:
+        calls.clear()
+        response = await client.patch(url, json=body, headers=headers)
+        reads[step] = len(calls)
+        return response
+
+    changed = await patch("change", {"session_overrides": {key: other}})
+    assert changed.status_code == 200 and changed.json()["session_overrides"] == {key: other}
+    tuned = await patch("tune", {"session_overrides": MANAGER_OVERRIDES})
+    assert tuned.status_code == 200, tuned.text
+    assert stored(project_id, created.json()["id"]).session_overrides == {
+        key: other,
+        **MANAGER_OVERRIDES,
+    }
+    agent = await patch("agent", {"session_overrides": {key: value}}, _from_agent(db_uri, BOB))
+    assert agent.status_code == 403, agent.text
+    # The agent runs Claude; the owner's Codex harness stays through a mode-only write.
+    codex = {key: other, "harness": "codex-native"}
+    owner = await client.patch(url, json={"session_overrides": codex}, headers=AS_ALICE)
+    assert owner.status_code == 200, owner.text
+    codex["permission_mode"] = "read-only"
+    mode = await patch("mode", {"session_overrides": {"permission_mode": "read-only"}})
+    assert mode.status_code == 200 and mode.json()["session_overrides"] == codex, mode.text
+    plan = await patch("plan", {"session_overrides": {"permission_mode": "plan"}})
+    assert plan.status_code == 400 and "'codex-native'" in plan.text, plan.text
+    unset = await patch("unset", {"session_overrides": {"harness": None}})
+    assert unset.status_code == 400 and "'claude-native'" in unset.text, unset.text
+    assert stored(project_id, created.json()["id"]).session_overrides == codex
+    cleared = await patch("clear", {"agent_id": None, "session_overrides": dict.fromkeys(codex)})
+    assert cleared.status_code == 200, cleared.text
+    assert (cleared.json()["agent_id"], cleared.json()["owner_set"]) == (None, [])
+    calls = team_hook(app.state.factory, None, error=RuntimeError("teams unavailable"))
+    unread = await patch("unreadable", {"session_overrides": {key: value}})
+    assert unread.status_code == 503, unread.text
+    assert stored(project_id, created.json()["id"]).session_overrides == {}
+    # The store's test runs every owner-only key; the routes need only one.
+    assert reads == {
+        "create": 1,
+        "change": 1,
+        "tune": 0,
+        "agent": 0,
+        "mode": 1,
+        "plan": 1,
+        "unset": 1,
+        "clear": 1,
+        "unreadable": 1,
+    }
+
+
+async def test_a_team_projects_manager_chooses_a_project_or_server_agent_not_the_owners_own(
+    board: Any, db_uri: str, tmp_path: Path
+) -> None:
+    """Only the owner gives a role one of the owner's personal agents, whether a Manager
+    names it or copies it from another role. An echo of the owner's choice still saves, and
+    a Manager's copy reads the team once where the owner's reads none."""
+    client, app, project_id = board
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    calls = team_hook(app.state.factory, TEAM)
+    executor = {
+        "type": "omnigent",
+        "config": {"harness": "claude-native", "permission_mode": "default"},
+    }
+    personal = (await create_test_agent(client, user=ALICE, executor=executor))["id"]
+    server = _server_agent(db_uri, tmp_path)
+    chosen, plain = (
+        await _create(client, project_id, "PM", agent_id=personal),
+        await _create(client, project_id, "QA"),
+    )
+    echoed = await client.patch(
+        _url(project_id, f"/{chosen}"), json={"agent_id": personal}, headers=AS_BOB
+    )
+    assert echoed.status_code == 200, echoed.text
+    refused = await client.patch(
+        _url(project_id, f"/{plain}"), json={"agent_id": personal}, headers=AS_BOB
+    )
+    assert refused.status_code == 400 and PROJECT_OR_SERVER_AGENT in refused.text
+    served = await client.patch(
+        _url(project_id, f"/{plain}"), json={"agent_id": server}, headers=AS_BOB
+    )
+    assert served.status_code == 200, served.text
+    placement = f"/v1/projects/{project_id}/factory/identities/{plain}/placement"
+    copy = {
+        "agent": {"from": "identity", "identity_id": chosen},
+        "expected": dict.fromkeys(("host_id", "workspace", "use_worktree", "base_branch"))
+        | {"agent_id": server},
+    }
+    calls.clear()
+    copied = await client.put(placement, json=copy, headers=AS_BOB)
+    reads = {"manager": len(calls)}
+    assert copied.status_code == 422 and PROJECT_OR_SERVER_AGENT in copied.text
+    assert app.state.factory.identities.get_identity(project_id, plain).agent_id == server
+    calls.clear()
+    owned = await client.put(placement, json=copy, headers=AS_ALICE)
+    reads["owner"] = len(calls)
+    assert owned.status_code == 200, owned.text
+    assert app.state.factory.identities.get_identity(project_id, plain).agent_id == personal
+    assert reads == {"manager": 1, "owner": 0}
 
 
 async def test_a_manager_still_sets_model_effort_cost_control_and_subagent_routing(

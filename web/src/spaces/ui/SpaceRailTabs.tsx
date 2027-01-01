@@ -1,7 +1,17 @@
 // Session space tabs and the space beside New session.
-import { type ReactNode, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
-import { MaximizeIcon, PanelsTopLeftIcon, XIcon } from "lucide-react";
+import { MaximizeIcon, MessageSquareIcon, PanelsTopLeftIcon, XIcon } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
@@ -46,7 +56,6 @@ import {
   spaceRailKey,
 } from "@/spaces/host/spaceSession";
 import { SpaceDescribeForm } from "./SpaceDescribeForm";
-import { SpaceTemplatesSection } from "./SpaceTemplateGallery";
 import { SpaceActions, SpaceName, SpacePinButton } from "./SpaceToolbar";
 import { SpaceUnavailable } from "./SpaceUnavailable";
 import { SpaceView } from "./SpaceView";
@@ -75,6 +84,10 @@ import {
 import { leaveSpaceStart, noteSpaceStartFullScreen } from "./useAdoptStartedSpaceSession";
 import { SpaceDraftBadge } from "../host/SpaceComposerPopover";
 import { SpaceOpenSessionButton } from "./SpaceOpenSessionButton";
+
+const SpaceTemplatesSection = lazy(() =>
+  import("./SpaceTemplateGallery").then((m) => ({ default: m.SpaceTemplatesSection })),
+);
 
 export const SPACE_DRAFT_KEY = "space-draft";
 const DRAFT_LABEL = "New space";
@@ -243,7 +256,9 @@ function SpaceDraftPane({ sessionId, view }: { sessionId: string; view: SpaceTab
     if (space === null) {
       // The description changed since the failed try: its space is not this one.
       dropUnfinished();
-      const created = await createSpace(spaceNameFrom(description));
+      const created = await createSpace(spaceNameFrom(description), undefined, {
+        source: "session_rail",
+      });
       if (cancelled()) {
         void deleteSpace(created.id).catch(() => undefined);
         return;
@@ -319,19 +334,21 @@ function SpaceDraftPane({ sessionId, view }: { sessionId: string; view: SpaceTab
         onDescriptionChange={(text) => setSpaceDraftText(sessionId, text)}
       />
       {/* The description above is how this tab starts a blank one. */}
-      <SpaceTemplatesSection
-        minCardWidth={view.fullScreen ? 240 : 160}
-        withoutBlank
-        onCreated={async (space) => {
-          await show(space);
-          openSpaceTab(space);
-        }}
-        // One made from a shared template is shown beside this session the same way.
-        onCreatedFromShared={async (space) => {
-          await show(space);
-          openSpaceTab(space);
-        }}
-      />
+      <Suspense fallback={null}>
+        <SpaceTemplatesSection
+          minCardWidth={view.fullScreen ? 240 : 160}
+          withoutBlank
+          onCreated={async (space) => {
+            await show(space);
+            openSpaceTab(space);
+          }}
+          // One made from a shared template is shown beside this session the same way.
+          onCreatedFromShared={async (space) => {
+            await show(space);
+            openSpaceTab(space);
+          }}
+        />
+      </Suspense>
     </div>
   );
 }
@@ -1147,15 +1164,39 @@ function SpaceMobileBody({ state }: { state: SpaceRailTabState }) {
   );
 }
 
-/** On a phone, the requested space over the session; Close shows the session again. */
+/** A space opened on a phone, for the session it was opened beside. */
+interface OpenedMobileSpace {
+  sessionId: string | null;
+  key: string;
+}
+
+function isSameMobileSpace(opened: OpenedMobileSpace, target: OpenedMobileSpace | null): boolean {
+  return target !== null && opened.key === target.key && opened.sessionId === target.sessionId;
+}
+
+/**
+ * On a phone, the requested space over the session; "Show chat" returns to the session. Once
+ * opened, the space stays mounted while the drawer is closed, so its page keeps its place. A
+ * session or tab switch drops it.
+ */
 export function SpaceMobileDrawer({ state }: { state: SpaceRailTabState }) {
   const label = state.tabs.find((tab) => tab.key === state.selected)?.label ?? "Space";
+  const target: OpenedMobileSpace | null =
+    state.selected === null ? null : { sessionId: state.sessionId ?? null, key: state.selected };
+  const [opened, setOpened] = useState<OpenedMobileSpace | null>(null);
+  // Adjusted during render, as the panel does for its session: the kept space follows the target.
+  if (opened !== null && !isSameMobileSpace(opened, target)) setOpened(null);
+  else if (opened === null && target !== null && state.mobileOpen) setOpened(target);
+  const kept = opened !== null && isSameMobileSpace(opened, target);
   return (
     <MobilePanelDrawer
       open={state.mobileOpen}
       title={label}
       onClose={state.closeMobile}
       testId="space-panel-drawer"
+      keepMounted={kept}
+      closeLabel="Show chat"
+      closeIcon={MessageSquareIcon}
     >
       <SpaceMobileBody state={state} />
     </MobilePanelDrawer>
