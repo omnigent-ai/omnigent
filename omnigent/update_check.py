@@ -63,6 +63,7 @@ _CACHE_DIR = Path.home() / ".omnigent"
 _CACHE_FILE = _CACHE_DIR / ".update_check.json"
 _STALENESS_SECONDS = 4 * 60 * 60  # 4 hours
 _GIT_TIMEOUT_SECONDS = 5
+_UV_VERSION_TIMEOUT_SECONDS = 5
 _DIST_NAME = "omnigent"
 # "Is a newer release out?" is answered against the *configured* package
 # index via the Simple Repository API (PEP 503/691) — the universal
@@ -1606,6 +1607,27 @@ def _newer_than_specifier(installed_version: str | None, *, allow_prerelease: bo
     return f">={version.public},!={version.public}"
 
 
+def _uv_tool_upgrade_accepts_a_version() -> bool:
+    """Return whether the ``uv`` on ``PATH`` accepts a version in ``uv tool upgrade``.
+
+    uv older than 0.5.5 rejects ``uv tool upgrade 'omnigent>=V'`` and takes only a bare
+    tool name. An unreadable version counts as older, which keeps the bare name.
+    """
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        result = subprocess.run(
+            ["uv", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=_UV_VERSION_TIMEOUT_SECONDS,
+            check=True,
+        )
+        return Version(result.stdout.split()[1]) >= Version("0.5.5")
+    except (subprocess.SubprocessError, OSError, IndexError, InvalidVersion):
+        return False
+
+
 def _build_upgrade_suggestion(
     info: _InstalledWheelInfo,
     *,
@@ -1718,6 +1740,8 @@ def _build_upgrade_suggestion(
                 ),
                 runnable=True,
             )
+        if floor and not _uv_tool_upgrade_accepts_a_version():
+            floor = ""
         # Existing uv tools can retain cache hard links across a plain upgrade.
         # ``uv tool upgrade`` keeps the receipt's ``==`` pin, so the floor conflicts.
         pin_hint = (
@@ -1980,9 +2004,8 @@ def _upgrade_failure_message(code: int, extras: Collection[str] = (), hint: str 
     if version is not None:
         return (
             f"Upgrade command exited with status {code}; your previous install is intact. "
-            "The installer output above gives the reason, such as a version pin, a "
-            "dependency version your package index doesn't serve, or uv older than 0.5.5."
-            + (f" {hint}" if hint else "")
+            "The installer output above gives the reason, such as a version pin or a "
+            "dependency version your package index doesn't serve." + (f" {hint}" if hint else "")
         )
     extra_flags = "".join(f" --extra {extra}" for extra in sorted(extras))
     return (

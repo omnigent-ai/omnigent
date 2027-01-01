@@ -91,6 +91,7 @@ def _wheel_install(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "omnigent.update_check._uv_tool_receipt_path", lambda: Path("/dev/null/uv-receipt.toml")
     )
+    monkeypatch.setattr("omnigent.update_check._uv_tool_upgrade_accepts_a_version", lambda: True)
     # Neutralize the process side effects unless a test opts in to assert them.
     monkeypatch.setattr(
         "omnigent.cli.local_server_status",
