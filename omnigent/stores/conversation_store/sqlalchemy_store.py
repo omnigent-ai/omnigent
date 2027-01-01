@@ -12010,14 +12010,21 @@ class SqlAlchemyConversationStore(ConversationStore):
             workspace_id = current_workspace_id()
             meta_dialect = self._engine.dialect.name
             page_size = 500
+            max_examined = 10_000
+            examined = 0
             release_shared_read_session(self._engine)
             matched_ids: list[str] = []
             scanned_candidates = 0
             posix_prefix = workspace.rstrip("/") + "/"
             after_meta_id: str | None = None
-            while scanned_candidates < _WORKSPACE_SHARER_SCAN_LIMIT:
+            while scanned_candidates < _WORKSPACE_SHARER_SCAN_LIMIT and examined <= max_examined:
+                page_limit = min(page_size, max_examined - examined + 1)
                 meta_stmt = (
-                    select(SqlConversationMetadata.id, workspace_column)
+                    select(
+                        SqlConversationMetadata.id,
+                        workspace_column,
+                        workspace_match.label("ws_matches"),
+                    )
                     .with_hint(
                         SqlConversationMetadata,
                         "FORCE INDEX (ix_conversation_metadata_host_id)",
@@ -12028,7 +12035,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversationMetadata.host_id == host_id,
                     )
                     .order_by(SqlConversationMetadata.id.asc())
-                    .limit(page_size)
+                    .limit(page_limit)
                 )
                 if after_meta_id is not None:
                     meta_stmt = meta_stmt.where(
@@ -12036,7 +12043,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                 with self._unshared_session("check_workspace_used_by_other_session") as meta_sess:
                     page = list(meta_sess.execute(meta_stmt).all())
-                for cand_id, cand_ws in page:
+                examined += len(page)
+                for cand_id, cand_ws, ws_matches in page:
                     if cand_id == exclude_conversation_id or cand_ws is None:
                         continue
                     if include_subdirectories and windows_workspace:
@@ -12050,16 +12058,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                         if scanned_candidates >= _WORKSPACE_SHARER_SCAN_LIMIT:
                             break
                     else:
-                        if include_subdirectories:
-                            is_match = cand_ws == workspace or cand_ws.startswith(posix_prefix)
-                        else:
-                            is_match = cand_ws == workspace
-                        if is_match:
+                        if ws_matches:
                             matched_ids.append(cand_id)
                             scanned_candidates += 1
                             if scanned_candidates >= _WORKSPACE_SHARER_SCAN_LIMIT:
                                 break
-                if len(page) < page_size:
+                if examined > max_examined:
+                    # Conservative safe answer when total examined-row budget is exhausted.
+                    return True
+                if len(page) < page_limit:
                     break
                 after_meta_id = page[-1][0]
             if scanned_candidates >= _WORKSPACE_SHARER_SCAN_LIMIT:

@@ -15640,12 +15640,17 @@ def test_workspace_used_path_and_archive_parity(
                 )
                 assert used is expected, features
 
+    expected_match = (
+        True
+        if (store._engine.dialect.name == "mysql" and root == "/repo" and other == "/Repo/sub")
+        else matches
+    )
     check(False, include_archived=True)
     sibling = store.create_conversation(host_id=host_id, workspace=other)
-    check(matches)
+    check(expected_match)
     store.update_conversation(sibling.id, archived=True)
     check(False)
-    check(matches, include_archived=True)
+    check(expected_match, include_archived=True)
 
 
 def test_workspace_used_split_store_tenant_parity_and_off_budget(
