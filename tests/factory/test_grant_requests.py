@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
@@ -16,6 +17,7 @@ from omnigent.factory.grant_requests import (
     TrustedGrantClock,
     VerifiedGrantContext,
     _actor,
+    _Attempt,
     _independent,
 )
 from omnigent.factory.notifications import LEVEL_CAP_ACTOR_KEY
@@ -167,6 +169,11 @@ class _Boundary:
         self.actor = self.store.current.reviewers[0]
         return self.adapter.invoke(self.decide_fields())
 
+    async def project_action(self, arguments, delivery, acknowledgement="project-ack"):
+        return await self.adapter._invoke_project_action(
+            arguments, ack_operation_id=acknowledgement, apply_pending=delivery
+        )
+
     def confirm(self, *, shortening_us=0, latest_offset_us=0, host_bound=0):
         """Supply a synthetic verified UTC window through the existing receipt path."""
         intent = self.store.record.intent
@@ -194,21 +201,29 @@ def boundary(current):
     return _Boundary(current)
 
 
-@pytest.mark.parametrize("gate", [None, False, "error"])
-def test_gate_hides_and_refuses_before_parsing_or_context(boundary, gate):
+@pytest.mark.parametrize("gate", [None, False, "error", "missing_store"])
+async def test_gate_hides_and_refuses_before_parsing_or_context(boundary, gate):
     def enabled():
         if gate == "error":
             raise RuntimeError("unreadable")
-        return gate
+        return True if gate == "missing_store" else gate
 
     adapter = FactoryGrantAdapter(
-        boundary.store, boundary.context, enabled=enabled if gate is not None else None
+        None if gate == "missing_store" else boundary.store,
+        boundary.context,
+        enabled=enabled if gate is not None else None,
     )
     assert not adapter.visible()
     with pytest.raises(GrantOperationError, match="unavailable"):
         adapter.invoke({"authority": "untrusted"})
     with pytest.raises(GrantOperationError, match="unavailable"):
         adapter.deliver(None)
+    delivery = AsyncMock()
+    with pytest.raises(GrantOperationError, match="unavailable"):
+        await adapter._invoke_project_action(
+            {}, ack_operation_id="project-ack", apply_pending=delivery
+        )
+    delivery.assert_not_awaited()
     assert boundary.context_calls == 0 and boundary.store.lookups == []
 
 
@@ -614,6 +629,257 @@ def test_request_replay_never_creates_another_delivery(boundary):
         boundary.adapter.invoke(boundary.request_fields(request_id="different"))
 
 
+@pytest.mark.parametrize("race_at", ["after_lookup", "before_commit"])
+def test_racing_request_replay_returns_receipt_without_delivery(boundary, monkeypatch, race_at):
+    """Only the committing invocation may return a reviewer notification."""
+    store = boundary.store
+    arguments = boundary.request_fields()
+    winner = None
+
+    def commit_winner():
+        nonlocal winner
+        winner = boundary.adapter.invoke(arguments)
+        assert winner.delivery is not None
+
+    if race_at == "after_lookup":
+        lookup = store.lookup
+
+        def lookup_then_commit(key, actor, operation_id):
+            found = lookup(key, actor, operation_id)
+            assert found.receipt is None
+            monkeypatch.setattr(store, "lookup", lookup)
+            commit_winner()
+            return found
+
+        monkeypatch.setattr(store, "lookup", lookup_then_commit)
+    else:
+
+        def before_commit():
+            store.before_commit = None
+            commit_winner()
+
+        store.before_commit = before_commit
+
+    replay = boundary.adapter.invoke(arguments)
+    assert winner is not None and replay.receipt == winner.receipt
+    assert store.receipts == {arguments["operation_id"]: winner.receipt}
+    assert len(store.audit) == store.record.revision == 1
+    assert replay.delivery is None and boundary.sink_calls == 0
+    assert store.commit_calls == 2 and len(store.lookups) == 3
+    assert boundary.context_calls == 2
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("gate", "unavailable"),
+        ("different", "conflicting_operation_id"),
+    ],
+)
+def test_cas_loss_receipt_reread_fails_closed(boundary, monkeypatch, fault, reason):
+    store = boundary.store
+    arguments = boundary.request_fields()
+    commit = store.commit
+
+    def lose_commit(expected, record, receipt, audit):
+        monkeypatch.setattr(store, "commit", commit)
+        if fault == "different":
+            boundary.adapter.invoke({**arguments, "request_id": "other"})
+        else:
+            store.current = replace(
+                store.current, limits=replace(store.current.limits, revision="replacement")
+            )
+        assert not commit(expected, record, receipt, audit)
+        if fault == "gate":
+            boundary.enabled = False
+        return False
+
+    monkeypatch.setattr(store, "commit", lose_commit)
+    with pytest.raises(GrantOperationError, match=reason):
+        boundary.adapter.invoke(arguments)
+    assert len(store.lookups) == (1 if fault == "gate" else 3)
+    assert store.commit_calls == (2 if fault == "different" else 1)
+    assert len(store.audit) == len(store.receipts) == (1 if fault == "different" else 0)
+    assert boundary.context_calls == (2 if fault == "different" else 1)
+    assert boundary.sink_calls == 0
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("current", None),
+        ("account", "stale_account"),
+        ("actor", "unauthorized"),
+        ("requester", "unverified_session"),
+        ("reviewer", "no_independent_reviewer"),
+        ("launch", "unverified_launch"),
+    ],
+)
+async def test_decision_cas_loss_rechecks_fresh_authority(boundary, fault, reason):
+    boundary.request()
+    store = boundary.store
+    boundary.actor = store.current.reviewers[0]
+    arguments = boundary.decide_fields()
+
+    def win_then_change_authority():
+        store.before_commit = None
+        boundary.adapter.invoke(arguments)
+        if fault == "account":
+            store.generations[boundary.actor.key.principal_id] = "replacement"
+        elif fault == "actor":
+            boundary.proofs[boundary.actor.key.session_id].conversation.labels[
+                TURN_LEVEL_CAP_LABEL
+            ] = str(LEVEL_EDIT)
+        elif fault == "requester":
+            requester = store.current.requester
+            store.current = replace(
+                store.current,
+                requester=replace(requester, role=replace(requester.role, id="other")),
+            )
+        elif fault == "reviewer":
+            boundary.proofs[
+                boundary.actor.key.session_id
+            ].conversation.parent_conversation_id = store.current.requester.key.session_id
+        elif fault == "launch":
+            store.destination = replace(
+                store.destination,
+                host_launch=replace(store.destination.host_launch, runner_id="replacement"),
+            )
+
+    store.before_commit = win_then_change_authority
+    delivery = AsyncMock()
+    if reason is None:
+        replay = await boundary.project_action(arguments, delivery)
+        assert replay.receipt == store.receipts[arguments["operation_id"]]
+        assert replay.delivery is None
+    else:
+        with pytest.raises(GrantOperationError, match=reason):
+            await boundary.project_action(arguments, delivery)
+    delivery.assert_not_awaited()
+    assert len(store.lookups) == 4 and store.commit_calls == 3
+    assert len(store.audit) == len(store.receipts) == 2
+    assert boundary.context_calls == 3 and boundary.sink_calls == 0
+
+
+@pytest.mark.parametrize("action", ["request", "ack", "recover_revoke"])
+def test_attempt_bounds_receipt_reread_and_commit(boundary, action):
+    verified, original, checked, _ = boundary.adapter._prepare("grant", "request-op")
+    winner = boundary.request()
+    store = boundary.store
+    receipt = replace(winner.receipt, command=replace(winner.receipt.command, action=action))
+    attempt = _Attempt(store, original, checked, boundary.adapter.visible, verified)
+    assert attempt.lookup(store.key, checked.actor.key, "request-op") is checked
+    reads = len(store.lookups)
+    with pytest.raises(GrantOperationError, match="conditional_conflict"):
+        attempt.lookup(store.key, checked.actor.key, "request-op")
+    assert len(store.lookups) == reads
+    assert attempt.commit(checked, store.record, receipt, store.audit[0]) is False
+    assert attempt.committed is False and attempt.committed_record is None
+    reads, writes = len(store.lookups), store.commit_calls
+    if action == "request":
+        assert attempt.lookup(store.key, checked.actor.key, "request-op").receipt == winner.receipt
+        assert len(store.lookups) == reads + 1
+    with pytest.raises(GrantOperationError, match="conditional_conflict"):
+        attempt.lookup(store.key, checked.actor.key, "request-op")
+    with pytest.raises(GrantOperationError, match="conditional_conflict"):
+        attempt.commit(checked, store.record, receipt, store.audit[0])
+    assert len(store.lookups) == reads + (action == "request")
+    assert store.commit_calls == writes
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_project_action_consumes_fresh_approval_before_await(boundary, timeout):
+    boundary.request()
+    boundary.actor = boundary.store.current.reviewers[0]
+    arguments = boundary.decide_fields()
+
+    async def observe(actor, key, operation_id, acknowledgement):
+        assert not boundary.store.in_transaction
+        saved = boundary.store.receipts[operation_id]
+        assert len(boundary.store.audit) == 2 and acknowledgement == "project-ack"
+        replay = await boundary.project_action(arguments, delivery, acknowledgement)
+        assert replay.receipt == saved and replay.delivery is None
+        if timeout:
+            raise TimeoutError
+        return replace(saved, confirmation="confirmed")
+
+    delivery = AsyncMock(side_effect=observe)
+    if timeout:
+        with pytest.raises(TimeoutError):
+            await boundary.project_action(arguments, delivery)
+    result = await boundary.project_action(arguments, delivery)
+    delivery.assert_awaited_once_with(
+        AuthenticatedGrantActor(boundary.actor, "account-1", 0),
+        boundary.store.key,
+        "approve-op",
+        "project-ack",
+    )
+    assert result.receipt.confirmation == "pending" and not result.retry_recommended
+    assert result.delivery is None and boundary.sink_calls == 0
+
+
+@pytest.mark.parametrize("fault", ["dependency", "same_id", "agent_id"])
+async def test_project_action_requires_trusted_delivery_inputs(boundary, fault):
+    arguments = boundary.request_fields()
+    delivery = AsyncMock()
+    if fault == "agent_id":
+        arguments["ack_operation_id"] = "agent-ack"
+    with pytest.raises(ValidationError if fault == "agent_id" else GrantOperationError):
+        await boundary.project_action(
+            arguments,
+            None if fault == "dependency" else delivery,
+            arguments["operation_id"] if fault == "same_id" else "project-ack",
+        )
+    delivery.assert_not_awaited()
+    assert boundary.context_calls == 0 and boundary.store.lookups == []
+
+
+@pytest.mark.parametrize("fault", ["gate", "unknown"])
+async def test_project_action_refuses_delivery_after_commit_uncertainty(
+    boundary, monkeypatch, fault
+):
+    boundary.request()
+    boundary.actor = boundary.store.current.reviewers[0]
+    commit = boundary.store.commit
+
+    def commit_then_stop(*args):
+        committed = commit(*args)
+        if fault == "unknown":
+            raise TimeoutError
+        boundary.enabled = False
+        return committed
+
+    monkeypatch.setattr(boundary.store, "commit", commit_then_stop)
+    delivery = AsyncMock()
+    if fault == "gate":
+        with pytest.raises(GrantOperationError, match="unavailable"):
+            await boundary.project_action(boundary.decide_fields(), delivery)
+    else:
+        result = await boundary.project_action(boundary.decide_fields(), delivery)
+        assert result.outcome == "unknown"
+    delivery.assert_not_awaited()
+    assert boundary.store.record.pending_operation == "approve-op"
+
+
+@pytest.mark.parametrize("field", ["pending_operation", "intent", "latest"])
+async def test_project_action_requires_exact_winning_approval(boundary, monkeypatch, field):
+    boundary.request()
+    boundary.actor = boundary.store.current.reviewers[0]
+    commit = _Attempt.commit
+
+    def commit_with_invalid_retained_record(attempt, *args):
+        committed = commit(attempt, *args)
+        record = attempt.committed_record
+        value = "other" if field == "pending_operation" else None
+        attempt.committed_record = replace(record, **{field: value})
+        return committed
+
+    monkeypatch.setattr(_Attempt, "commit", commit_with_invalid_retained_record)
+    delivery = AsyncMock()
+    await boundary.project_action(boundary.decide_fields(), delivery)
+    delivery.assert_not_awaited()
+
+
 def test_turn_attribution_cannot_supply_credential_authority(boundary):
     requester = boundary.actor
     asker = "asker@example.test"
@@ -669,7 +935,7 @@ def test_older_or_ambiguous_operation_boundary_has_no_fallback(boundary, error, 
 
 
 @pytest.mark.parametrize("fault", ["grant", "gate", "audit", "lost_reply"])
-def test_commit_races_have_no_second_lookup_or_delivery(boundary, fault):
+def test_commit_races_have_only_receipt_reread_and_no_delivery(boundary, fault):
     def change():
         if fault == "grant":
             boundary.store.current = replace(
@@ -708,18 +974,20 @@ def test_commit_races_have_no_second_lookup_or_delivery(boundary, fault):
         with pytest.raises((GrantOperationError, RuntimeError)):
             boundary.adapter.invoke(boundary.request_fields())
         assert boundary.store.record is None and boundary.store.receipts == {}
-    assert len(boundary.store.lookups) == (0 if fault == "gate" else 1)
+    assert len(boundary.store.lookups) == (0 if fault == "gate" else 2 if fault == "grant" else 1)
     assert boundary.sink_calls == 0
 
 
-def test_outside_limit_refusal_and_denial_create_no_intent(boundary):
+async def test_outside_limit_refusal_and_denial_create_no_intent(boundary):
     with pytest.raises(GrantOperationError, match="outside_owner_limits"):
         boundary.adapter.invoke(
             boundary.request_fields(expires_at=boundary.store.current.now + timedelta(seconds=60))
         )
     boundary.request()
     boundary.actor = boundary.store.current.reviewers[0]
-    denied = boundary.adapter.invoke(boundary.decide_fields(action="deny"))
+    delivery = AsyncMock()
+    denied = await boundary.project_action(boundary.decide_fields(action="deny"), delivery)
+    delivery.assert_not_awaited()
     assert denied.outcome == "denied"
     assert denied.receipt.status == "denied" and not denied.retry_recommended
     assert boundary.store.record.intent is None
@@ -727,7 +995,7 @@ def test_outside_limit_refusal_and_denial_create_no_intent(boundary):
 
 @pytest.mark.parametrize("phase", ["pending", "denied", "expired_denied"])
 @pytest.mark.parametrize("withdrawer", ["requester", "owner"])
-def test_renewal_denial_retains_original_withdrawal_without_extension_success(
+async def test_renewal_denial_retains_original_withdrawal_without_extension_success(
     boundary, phase, withdrawer
 ):
     """Use synthetic portable confirmation and memory receipts without host bindings."""
@@ -746,7 +1014,8 @@ def test_renewal_denial_retains_original_withdrawal_without_extension_success(
         previous_request_id=original.request.request_id,
         expires_at=original.request.expires_at + timedelta(seconds=1),
     )
-    renewed = boundary.adapter.invoke(renewal)
+    delivery = AsyncMock()
+    renewed = await boundary.project_action(renewal, delivery, "renewal-request-ack")
     assert renewed.delivery is not None and not renewed.retry_recommended
     boundary.pending = renewed.delivery
     assert boundary.adapter.deliver(renewed.delivery).outcome == "accepted"
@@ -764,10 +1033,11 @@ def test_renewal_denial_retains_original_withdrawal_without_extension_success(
     assert (store.record, store.receipts, store.commit_calls) == before
     denied = None
     if phase != "pending":
-        denied = boundary.adapter.invoke(denial)
+        denied = await boundary.project_action(denial, delivery, "renewal-denial-ack")
         assert denied.receipt.command.action == "deny"
         assert denied.receipt.status == "approved" and denied.receipt.confirmation == "pending"
         assert denied.delivery is None and not denied.retry_recommended
+        delivery.assert_not_awaited()
         assert store.record.request == original.request
         assert store.record.intent == original.intent
         before = (store.record, dict(store.receipts), store.commit_calls)
