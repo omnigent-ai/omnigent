@@ -300,6 +300,14 @@ def _option_labels(options: object) -> list[str]:
     return [label[:PENDING_FEED_FIELD_MAX_CHARS] for label in labels if isinstance(label, str)]
 
 
+def _read_session_row(
+    conversation_store: ConversationStore, session_id: str, label_keys: tuple[str, ...] | None
+) -> Conversation | None:
+    if label_keys is None:
+        return conversation_store.get_conversation(session_id)
+    return conversation_store.get_conversation(session_id, label_keys=label_keys)
+
+
 def _encode_feed_cursor(session_id: str, elicitation_id: str | None) -> str:
     raw = json.dumps([session_id, elicitation_id], separators=(",", ":")).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
@@ -668,25 +676,39 @@ def register_elicitations_routes(
     def _tree_feed_enabled(request: Request) -> bool:
         return request.app.state.feature_flags.enabled(Feature.PENDING_PROMPT_TREE_FEED)
 
-    async def _answerable_session(request: Request, session_id: str) -> Conversation:
+    async def _answerable_session(
+        request: Request,
+        session_id: str,
+        *,
+        label_keys: tuple[str, ...] | None = ROUTING_LABEL_KEYS,
+        ancestry: dict[str, Conversation | None] | None = None,
+    ) -> Conversation:
+        """
+        The addressed session, once the caller may answer it and its prompts are held here.
+
+        :param label_keys: Labels to read; ``None`` reads every label.
+        :param ancestry: Rows to reuse and fill, read with *label_keys*.
+        """
         user_id = _get_user_id(request, auth_provider)
-        ancestry: dict[str, Conversation | None] = {}
+        if ancestry is None:
+            ancestry = {}
         access = await _require_access_and_level(
             user_id,
             session_id,
             ELICITATION_RESOLVE_LEVEL,
             permission_store,
             conversation_store,
-            label_keys=ROUTING_LABEL_KEYS,
+            label_keys=label_keys,
             ancestry=ancestry,
         )
         conv = access.conversation
         if conv is None:
             conv = await asyncio.to_thread(
-                conversation_store.get_conversation, session_id, label_keys=ROUTING_LABEL_KEYS
+                _read_session_row, conversation_store, session_id, label_keys
             )
             if conv is None:
                 raise _session_not_found()
+            ancestry[conv.id] = conv
         # This server's index is only authoritative where the session's runner
         # tunnels in, so send the caller to that replica before reading it. The
         # routing walk reuses the ancestors the access walk read.
@@ -694,7 +716,7 @@ def register_elicitations_routes(
             conv,
             request.app.state,
             conversation_store,
-            label_keys=ROUTING_LABEL_KEYS,
+            label_keys=label_keys,
             ancestry=ancestry,
         )
         return conv
@@ -709,6 +731,8 @@ def register_elicitations_routes(
         session_id: str,
         descendants: bool = False,
         limit: int = Query(PENDING_FEED_DEFAULT_LIMIT, ge=1, le=PENDING_FEED_MAX_LIMIT),
+        # Listed ids are at most FEED_PROMPT_ID_MAX_CHARS JSON-encoded, so every
+        # cursor the feed hands out fits well within this.
         cursor: str | None = Query(None, max_length=4096),
     ) -> PendingElicitationList:
         """
@@ -789,7 +813,10 @@ def register_elicitations_routes(
             body = BulkAnswerRequest.model_validate_json(payload)
         except ValidationError as exc:
             raise RequestValidationError(exc.errors()) from exc
-        conv = await _answerable_session(request, session_id)
+        # Full-label rows (policy writes need every label) shared by the access,
+        # routing and verdict reads of this request, so each is read once.
+        rows: dict[str, Conversation | None] = {}
+        conv = await _answerable_session(request, session_id, label_keys=None, ancestry=rows)
         # A malformed id can't be a descendant; leaving it out of the ancestry
         # read lets it fail on its own verdict instead of failing the batch.
         others = sorted(
@@ -805,11 +832,11 @@ def register_elicitations_routes(
                     conv,
                     others,
                     max_levels=PENDING_FEED_MAX_LEVELS,
+                    # At most one row per verdict, read once for the verdicts too.
+                    label_keys=None,
+                    ancestry=rows,
                 )
             )
-        # Full-label rows (policy writes need every label) shared by this
-        # request's verdicts, so repeated verdicts on a session read it once.
-        rows: dict[str, Conversation | None] = {}
         results = []
         for item in body.answers:
             if item.session_id not in (session_id, conv.id) and item.session_id not in in_tree:

@@ -210,7 +210,7 @@ async def test_a_members_requests_read_each_conversation_once(
     # A live routing check walks the same ancestors the access check walks.
     auth_app.state.host_store = HostStore(db_uri)
     auth_app.state.host_registry = FakeHostRegistry(set())
-    for eid in ("elicit_one", "elicit_two", "elicit_three"):
+    for eid in ("elicit_alone", "elicit_one", "elicit_two", "elicit_three"):
         _park_in_tree(grandchild, eid)
     as_alice = {"X-Forwarded-Email": ALICE}
 
@@ -234,17 +234,28 @@ async def test_a_members_requests_read_each_conversation_once(
         listed = await auth_client.get(
             f"/v1/sessions/{grandchild}/pending-elicitations", headers=as_alice
         )
+    with _conversation_reads(store) as alone:
+        single = await auth_client.post(
+            f"/v1/sessions/{grandchild}/elicitations/elicit_alone/resolve",
+            json={"action": "accept"},
+            headers=as_alice,
+        )
     one = await answer("elicit_one")
     two = await answer("elicit_two", "elicit_three")
 
-    assert len(_items(listed)) == 3
+    assert single.status_code in (200, 202), single.text
+    assert len(_items(listed)) == 4
     # Authorization and routing share the ancestors they walk.
     assert all(count == 1 for count in feed_reads.values()), feed_reads
     assert {conversation_id for conversation_id, _ in feed_reads} == {grandchild, child, root}
-    # A second verdict reuses the ancestors the first verdict's access check read;
-    # only the resolver's own per-verdict reads repeat.
+    # Addressing the verdict through the root reads no row that answering it alone
+    # doesn't: the access, routing and descent rows serve the verdict too.
+    assert one[(child, True)] == 0, one
     for ancestor in (child, root):
         full = (ancestor, False)
+        assert one[full] == alone[full], (alone, one)
+        # A second verdict reuses the ancestors the first one read; only the
+        # resolver's own per-verdict reads repeat.
         assert two[full] - one[full] == one[full] - 1, (one, two)
 
 
@@ -394,10 +405,17 @@ async def test_a_prompt_with_an_oversized_id_never_breaks_the_cursor(
     _park(root, "elicit_c")
     _park_in_tree(child, "a" + long_id)
     _park_in_tree(child, "elicit_child")
+    # Escaped in JSON, each of these characters takes 12: the first id is listed,
+    # the second's encoding would outgrow the cursor.
+    listed_unicode = "\U0001f600" * 40
+    unlisted_unicode = "\U0001f600" * 100
+    _park(root, unlisted_unicode)
+    _park(root, listed_unicode)
 
     seen: list[tuple[str, str]] = []
     cursor: str | None = None
     for _ in range(10):
+        assert cursor is None or len(cursor) <= 1024
         query = "limit=1&descendants=true" + (f"&cursor={cursor}" if cursor else "")
         page, cursor = _pages(
             await client.get(f"/v1/sessions/{root}/pending-elicitations?{query}")
@@ -407,7 +425,12 @@ async def test_a_prompt_with_an_oversized_id_never_breaks_the_cursor(
             break
 
     # The oversized ones are left out and the feed continues past them.
-    assert seen == [(root, "elicit_a"), (root, "elicit_c"), (child, "elicit_child")]
+    assert seen == [
+        (root, "elicit_a"),
+        (root, "elicit_c"),
+        (root, listed_unicode),
+        (child, "elicit_child"),
+    ]
     assert pending_elicitations.identity_for(root, "a" + long_id) is not None
 
 

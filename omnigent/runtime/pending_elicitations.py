@@ -39,11 +39,12 @@ Limitations:
 
 from __future__ import annotations
 
-import bisect
 import contextvars
 import copy
+import json
 import logging
 import math
+import random
 import secrets
 import threading
 import time
@@ -83,94 +84,110 @@ class _AnswerClaim:
 _answer_claims: WorkspaceScopedCache[tuple[str, str], _AnswerClaim] = WorkspaceScopedCache()
 _answer_attempts: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCache()
 
-# Prompt ids longer than this are never listed in a feed page, so one id can't
-# outgrow a page's size budget or its continuation cursor.
+# Prompt ids whose JSON form is longer than this are never listed in a feed
+# page, so one id can't outgrow a page's size budget or its continuation
+# cursor; non-ASCII and control characters are escaped, so this bounds the
+# encoded size and not just the character count.
 FEED_PROMPT_ID_MAX_CHARS = 512
+
+
+def feed_listable(elicitation_id: str) -> bool:
+    """Whether a prompt id is small enough, JSON-encoded, to list in a feed page."""
+    return (
+        len(elicitation_id) <= FEED_PROMPT_ID_MAX_CHARS
+        and len(json.dumps(elicitation_id)) <= FEED_PROMPT_ID_MAX_CHARS
+    )
+
+
+# Skip-list levels need no unpredictability, only independence per id.
+_skip_levels = random.Random()
+
+
+class _SkipNode:
+    __slots__ = ("forward", "value")
+
+    def __init__(self, value: str, level: int) -> None:
+        self.value = value
+        self.forward: list[_SkipNode | None] = [None] * level
 
 
 class _SortedIds:
     """
-    Sorted unique ids held in chunks of bounded size.
+    Sorted unique ids in a skip list.
 
-    Adding or dropping an id moves one chunk and one entry per chunk, never
-    every id, so publication stays cheap however many prompts are pending.
+    Adding, dropping or finding an id takes an expected logarithmic number of
+    steps and moves no other entry, so publication stays cheap however many
+    prompts are pending.
     """
 
-    _CHUNK_MAX = 512
+    _MAX_LEVEL = 32
 
-    __slots__ = ("_chunks", "_maxes")
+    __slots__ = ("_head", "_level", "_size")
 
     def __init__(self) -> None:
-        self._chunks: list[list[str]] = []
-        # The last id of each chunk, for finding an id's chunk by bisection.
-        self._maxes: list[str] = []
+        self._head = _SkipNode("", self._MAX_LEVEL)
+        self._level = 1
+        self._size = 0
 
     def __bool__(self) -> bool:
-        return bool(self._chunks)
+        return self._size > 0
+
+    def __len__(self) -> int:
+        return self._size
+
+    def _predecessors(self, value: str, *, inclusive: bool = True) -> list[_SkipNode]:
+        """Per level, the last node before *value* (or, not *inclusive*, at or before it)."""
+        update = [self._head] * self._MAX_LEVEL
+        node = self._head
+        for level in range(self._level - 1, -1, -1):
+            after = node.forward[level]
+            while after is not None and (
+                after.value < value if inclusive else after.value <= value
+            ):
+                node = after
+                after = node.forward[level]
+            update[level] = node
+        return update
 
     def add(self, value: str) -> None:
-        if not self._chunks:
-            self._chunks.append([value])
-            self._maxes.append(value)
+        update = self._predecessors(value)
+        found = update[0].forward[0]
+        if found is not None and found.value == value:
             return
-        index = min(bisect.bisect_left(self._maxes, value), len(self._chunks) - 1)
-        chunk = self._chunks[index]
-        position = bisect.bisect_left(chunk, value)
-        if position < len(chunk) and chunk[position] == value:
-            return
-        chunk.insert(position, value)
-        self._maxes[index] = chunk[-1]
-        if len(chunk) > self._CHUNK_MAX:
-            upper = chunk[len(chunk) // 2 :]
-            del chunk[len(chunk) // 2 :]
-            self._chunks.insert(index + 1, upper)
-            self._maxes[index] = chunk[-1]
-            self._maxes.insert(index + 1, upper[-1])
+        level = 1
+        while level < self._MAX_LEVEL and _skip_levels.random() < 0.25:
+            level += 1
+        self._level = max(self._level, level)
+        node = _SkipNode(value, level)
+        for index in range(level):
+            node.forward[index] = update[index].forward[index]
+            update[index].forward[index] = node
+        self._size += 1
 
     def discard(self, value: str) -> None:
-        index = bisect.bisect_left(self._maxes, value)
-        if index == len(self._chunks):
+        update = self._predecessors(value)
+        found = update[0].forward[0]
+        if found is None or found.value != value:
             return
-        chunk = self._chunks[index]
-        position = bisect.bisect_left(chunk, value)
-        if position == len(chunk) or chunk[position] != value:
-            return
-        del chunk[position]
-        if chunk:
-            self._maxes[index] = chunk[-1]
-            self._merge(index)
-        else:
-            del self._chunks[index]
-            del self._maxes[index]
-        # Keep neighbours from shrinking into many tiny chunks.
-        self._merge(index - 1)
-
-    def _merge(self, index: int) -> None:
-        """Fold chunk *index + 1* into chunk *index* when both fit in one chunk."""
-        if index < 0 or index + 1 >= len(self._chunks):
-            return
-        if len(self._chunks[index]) + len(self._chunks[index + 1]) > self._CHUNK_MAX:
-            return
-        self._chunks[index].extend(self._chunks.pop(index + 1))
-        self._maxes[index] = self._maxes.pop(index + 1)
+        for index, after in enumerate(found.forward):
+            if update[index].forward[index] is found:
+                update[index].forward[index] = after
+        while self._level > 1 and self._head.forward[self._level - 1] is None:
+            self._level -= 1
+        self._size -= 1
 
     def page(self, start: str | None, *, inclusive: bool, limit: int) -> tuple[list[str], bool]:
         """Up to *limit* ids from *start* on, and whether later ones were left out."""
-        find = bisect.bisect_left if inclusive else bisect.bisect_right
-        index, position = 0, 0
-        if start is not None:
-            index = find(self._maxes, start)
-            if index < len(self._chunks):
-                position = find(self._chunks[index], start)
+        node = (
+            self._head.forward[0]
+            if start is None
+            else self._predecessors(start, inclusive=inclusive)[0].forward[0]
+        )
         ids: list[str] = []
-        while index < len(self._chunks) and len(ids) < limit:
-            chunk = self._chunks[index]
-            taken = chunk[position : position + limit - len(ids)]
-            ids.extend(taken)
-            position += len(taken)
-            if position >= len(chunk):
-                index, position = index + 1, 0
-        return ids, index < len(self._chunks)
+        while node is not None and len(ids) < limit:
+            ids.append(node.value)
+            node = node.forward[0]
+        return ids, node is not None
 
 
 # Each pending session's root conversation, recorded by the ancestor mirror so a
@@ -181,8 +198,8 @@ _roots: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 # through its own sessions without scanning the replica's. Kept with ``_roots``.
 _root_members: WorkspaceScopedCache[str, _SortedIds] = WorkspaceScopedCache()
 # Each session's own prompt ids, sorted, so its feed pages past the copies
-# mirrored in from descendants without reading them. Ids longer than
-# FEED_PROMPT_ID_MAX_CHARS are left out. Kept with ``_pending``.
+# mirrored in from descendants without reading them. Ids that aren't
+# feed_listable are left out. Kept with ``_pending``.
 _owned_ids: WorkspaceScopedCache[str, _SortedIds] = WorkspaceScopedCache()
 # Absence from the pending index is not proof of confirmation. Keep recent
 # resolution evidence for polling clients, bounded across all workspaces.
@@ -439,8 +456,7 @@ def record_publish(
             _track_owned_locked(
                 conversation_id,
                 elicitation_id,
-                owned=_is_owned_by(conversation_id, event)
-                and len(elicitation_id) <= FEED_PROMPT_ID_MAX_CHARS,
+                owned=_is_owned_by(conversation_id, event) and feed_listable(elicitation_id),
             )
             _native_resolutions.pop((conversation_id, elicitation_id), None)
             revision = _bump_revision_locked(conversation_id)
@@ -761,8 +777,8 @@ def owned_prompt_page(
     """
     Return one page of a session's own prompts, in prompt id order.
 
-    Copies mirrored in from descendants, and prompts whose id is longer than
-    :data:`FEED_PROMPT_ID_MAX_CHARS`, are never read. The events are the
+    Copies mirrored in from descendants, and prompts whose id isn't
+    :func:`feed_listable`, are never read. The events are the
     stored ones, not copies, so callers must never mutate them.
 
     :param conversation_id: Session to read, e.g. ``"conv_abc123"``.
