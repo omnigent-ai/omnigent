@@ -230,7 +230,9 @@ def derive_progress(
     # activity counts only after that second, which the post itself fills.
     failure_states = {state.id: state for state in states}
     for state in states:
-        if state.runner_owner_id is not None:
+        # Only a native mirror that still says it is working can be stale; a settled one
+        # finished before its owner's later failure.
+        if state.runner_owner_id is not None and _working(state):
             owner = sessions.get(state.runner_owner_id)
             if owner is not None:
                 failure_states.setdefault(owner.id, owner)

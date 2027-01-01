@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -590,19 +591,20 @@ def test_progress_rules_without_the_store():
         "interrupted", "no_activity", ("s_space", "s_late")
     )
 
-    failed_parent = SessionState(
+    # Variants of one space session and its native sub-agent, delivered at NOW.
+    space = SessionState(
         id="s_space",
         created_at=NOW - 600,
         updated_at=NOW + 1,
         parent_id=None,
         root_id="s_space",
-        status="failed",
+        status="running",
         runner_online=False,
         background_work=False,
         pending_inputs=0,
-        error_code="runner_failed_to_start",
+        error_code=None,
     )
-    offline_native = SessionState(
+    native = SessionState(
         id="s_native",
         created_at=NOW + 1,
         updated_at=NOW + 2,
@@ -615,181 +617,71 @@ def test_progress_rules_without_the_store():
         error_code=None,
         runner_owner_id="s_space",
     )
-    known_failure = derive_progress(
-        {"state": "queued"},
-        Delivery("s_space", NOW),
-        sessions={"s_space": failed_parent, "s_native": offline_native},
-        earlier_open=False,
-        next_delivered_at=None,
-        now=NOW + 3,
+
+    def progress_for(
+        owner: SessionState,
+        worker: SessionState,
+        *,
+        assigned: bool = False,
+        at: int = NOW + 3,
+        complete: bool = True,
+    ) -> progress_module.ActionProgress:
+        states = progress_module.SessionStates({"s_space": owner, "s_native": worker})
+        states.complete = complete
+        value = {"state": "queued", "session_id": "s_native"} if assigned else {"state": "queued"}
+        return derive_progress(
+            value,
+            Delivery("s_space", NOW),
+            sessions=states,
+            earlier_open=False,
+            next_delivered_at=None,
+            now=at,
+        )
+
+    both = ("s_space", "s_native")
+    # A stale running mirror cannot hide its owner's failure, assigned or not; the owner explains
+    # the failure without changing worker session IDs.
+    failed_parent = replace(space, status="failed", error_code="runner_failed_to_start")
+    assert progress_for(failed_parent, native) == progress_module.ActionProgress(
+        "interrupted", "runner_failed_to_start", both
     )
-    assert known_failure == progress_module.ActionProgress(
-        "interrupted", "runner_failed_to_start", ("s_space", "s_native")
-    )
-    assigned_failure = derive_progress(
-        {"state": "queued", "session_id": "s_native"},
-        Delivery("s_space", NOW),
-        sessions={"s_space": failed_parent, "s_native": offline_native},
-        earlier_open=False,
-        next_delivered_at=None,
-        now=NOW + 3,
-    )
-    # The owner explains the failure without changing worker session IDs.
-    assert assigned_failure == progress_module.ActionProgress(
+    assert progress_for(failed_parent, native, assigned=True) == progress_module.ActionProgress(
         "interrupted", "runner_failed_to_start", ("s_native",)
     )
 
-    old_failure = SessionState(
-        id="s_space",
-        created_at=NOW - 600,
-        updated_at=NOW - 1,
-        parent_id=None,
-        root_id="s_space",
-        status="failed",
-        runner_online=False,
-        background_work=False,
-        pending_inputs=0,
-        error_code="previous_failure",
+    # A failure from before the delivery leaves the start grace in place until it runs out.
+    old_failure = replace(
+        space, updated_at=NOW - 1, status="failed", error_code="previous_failure"
     )
-    waking = derive_progress(
-        {"state": "queued"},
-        Delivery("s_space", NOW),
-        sessions={"s_space": old_failure, "s_native": offline_native},
-        earlier_open=False,
-        next_delivered_at=None,
-        now=NOW + 3,
+    after_grace = NOW + progress_module.RUNNER_START_GRACE_S + 1
+    assert progress_for(old_failure, native).status == "queued"
+    assert progress_for(old_failure, native, assigned=True) == progress_module.ActionProgress(
+        "queued", None, ("s_native",)
     )
-    assert waking.status == "queued"
-    assigned_waking = derive_progress(
-        {"state": "queued", "session_id": "s_native"},
-        Delivery("s_space", NOW),
-        sessions={"s_space": old_failure, "s_native": offline_native},
-        earlier_open=False,
-        next_delivered_at=None,
-        now=NOW + 3,
+    assert progress_for(old_failure, native, at=after_grace) == progress_module.ActionProgress(
+        "interrupted", "runner_offline", both
     )
-    assert assigned_waking == progress_module.ActionProgress("queued", None, ("s_native",))
-    after_wake_grace = derive_progress(
-        {"state": "queued"},
-        Delivery("s_space", NOW),
-        sessions={"s_space": old_failure, "s_native": offline_native},
-        earlier_open=False,
-        next_delivered_at=None,
-        now=NOW + progress_module.RUNNER_START_GRACE_S + 1,
-    )
-    assert after_wake_grace == progress_module.ActionProgress(
-        "interrupted", "runner_offline", ("s_space", "s_native")
-    )
-    assigned_after_wake_grace = derive_progress(
-        {"state": "queued", "session_id": "s_native"},
-        Delivery("s_space", NOW),
-        sessions={"s_space": old_failure, "s_native": offline_native},
-        earlier_open=False,
-        next_delivered_at=None,
-        now=NOW + progress_module.RUNNER_START_GRACE_S + 1,
-    )
-    assert assigned_after_wake_grace == progress_module.ActionProgress(
-        "interrupted", "runner_offline", ("s_native",)
-    )
+    assert progress_for(
+        old_failure, native, assigned=True, at=after_grace
+    ) == progress_module.ActionProgress("interrupted", "runner_offline", ("s_native",))
 
-    failed_child = SessionState(
-        id="s_native",
-        created_at=NOW + 1,
-        updated_at=NOW + 2,
-        parent_id="s_space",
-        root_id="s_space",
-        status="failed",
-        runner_online=False,
-        background_work=False,
-        pending_inputs=0,
-        error_code="child_failed",
-        runner_owner_id="s_space",
+    # A failed child does not end the action while its root still works: the root wakes up.
+    failed_child = replace(native, status="failed", error_code="child_failed")
+    assert progress_for(space, failed_child) == progress_module.ActionProgress(
+        "queued", None, both
     )
-    offline_root = SessionState(
-        id="s_space",
-        created_at=NOW - 600,
-        updated_at=NOW + 1,
-        parent_id=None,
-        root_id="s_space",
-        status="running",
-        runner_online=False,
-        background_work=False,
-        pending_inputs=0,
-        error_code=None,
-    )
-    root_waking = derive_progress(
-        {"state": "queued"},
-        Delivery("s_space", NOW),
-        sessions={"s_space": offline_root, "s_native": failed_child},
-        earlier_open=False,
-        next_delivered_at=None,
-        now=NOW + 3,
-    )
-    assert root_waking == progress_module.ActionProgress("queued", None, ("s_space", "s_native"))
-    root_reconnected = SessionState(
-        id="s_space",
-        created_at=NOW - 600,
-        updated_at=NOW + 1,
-        parent_id=None,
-        root_id="s_space",
-        status="running",
-        runner_online=True,
-        background_work=False,
-        pending_inputs=0,
-        error_code=None,
-    )
-    resumed_root = derive_progress(
-        {"state": "queued"},
-        Delivery("s_space", NOW),
-        sessions={"s_space": root_reconnected, "s_native": failed_child},
-        earlier_open=False,
-        next_delivered_at=None,
-        now=NOW + 10,
-    )
-    assert resumed_root.status == "running"
+    reconnected = replace(space, runner_online=True)
+    assert progress_for(reconnected, failed_child, at=NOW + 10).status == "running"
     # The owner is loaded only to explain a failure; it does not keep a failed assigned worker's
     # action open.
-    assigned_failed_child = derive_progress(
-        {"state": "queued", "session_id": "s_native"},
-        Delivery("s_space", NOW),
-        sessions={"s_space": offline_root, "s_native": failed_child},
-        earlier_open=False,
-        next_delivered_at=None,
-        now=NOW + 3,
-    )
-    assert assigned_failed_child == progress_module.ActionProgress(
+    assert progress_for(space, failed_child, assigned=True) == progress_module.ActionProgress(
         "interrupted", "child_failed", ("s_native",)
     )
-
-    incomplete_silent_root = progress_module.SessionStates(
-        {
-            "s_space": SessionState(
-                id="s_space",
-                created_at=NOW - 600,
-                updated_at=NOW + 1,
-                parent_id=None,
-                root_id="s_space",
-                status="idle",
-                runner_online=False,
-                background_work=False,
-                pending_inputs=0,
-                error_code=None,
-            ),
-            "s_native": failed_child,
-        }
-    )
-    incomplete_silent_root.complete = False
-    failed_child_of_silent_root = derive_progress(
-        {"state": "queued"},
-        Delivery("s_space", NOW),
-        sessions=incomplete_silent_root,
-        earlier_open=False,
-        next_delivered_at=None,
-        now=NOW + 3,
-    )
-    assert failed_child_of_silent_root == progress_module.ActionProgress(
-        "interrupted", "child_failed", ("s_space", "s_native")
-    )
+    # Under an idle root the child's failure ends the action, even with sessions left unread.
+    idle_space = replace(space, status="idle")
+    assert progress_for(
+        idle_space, failed_child, complete=False
+    ) == progress_module.ActionProgress("interrupted", "child_failed", both)
 
 
 def test_a_deleted_or_archived_space_session_is_no_longer_the_space_session(
@@ -889,7 +781,6 @@ def test_the_space_session_status_ignores_the_owners_other_sessions(
 
 def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) -> None:
     from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
-    from omnigent.harness_plugins import is_parent_owned_subagent_labels
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
     store = SqlAlchemyConversationStore(db_uri)
@@ -902,7 +793,6 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
         runner_id="runner_old",
         labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
     )
-    assert is_parent_owned_subagent_labels(native_child.labels)
     # A session it started on its own: in its family, labelled with its creator.
     independent = store.create_conversation(
         title="Independent worker",
@@ -1080,6 +970,35 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
     restart_states = reader.read([failed_restart.id, failed_turn.id])
     assert restart_states[stale_mirror.id].runner_online
     assert progress_of(failed_restart.id).status == "running"
+
+    # A worker that settled before its owner failed finished its part: the later failure is not
+    # this action's.
+    settled_root = store.create_conversation(title="Settled space", runner_id="runner_settled")
+    settled_worker = store.create_conversation(
+        title="Settled native worker",
+        kind="sub_agent",
+        parent_conversation_id=settled_root.id,
+        runner_id="runner_settled",
+        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+    )
+    store.touch_runner_liveness(["runner_settled"], int(time.time()))
+    store.set_session_live_status(settled_worker.id, "idle")
+    store.set_session_live_status(settled_root.id, "failed")
+    settled_states = reader.read([settled_root.id, settled_worker.id])
+    assert settled_states[settled_worker.id].runner_owner_id == settled_root.id
+    settled_delivered_at = settled_states[settled_worker.id].updated_at - 5
+    assert settled_states[settled_root.id].updated_at >= settled_delivered_at
+    settled = derive_progress(
+        {"state": "running", "session_id": settled_worker.id},
+        Delivery(settled_root.id, settled_delivered_at),
+        sessions=settled_states,
+        earlier_open=False,
+        next_delivered_at=None,
+        now=int(time.time()),
+    )
+    assert settled == progress_module.ActionProgress(
+        "finished_unreported", None, (settled_worker.id,)
+    )
 
     # Ownership follows every native hop up to the live root, not just the immediate parent.
     hops_now = int(time.time())
