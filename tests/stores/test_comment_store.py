@@ -950,3 +950,49 @@ def test_delete_conversation_batch_bounds_each_transaction(
     assert store.list_for_conversation(other) == [kept]
     with pytest.raises(ValueError):
         store.delete_conversation_batch(conversation, limit=0)
+
+
+@pytest.mark.parametrize(
+    "case,count", [("at-limit", 99), ("over-limit", 100), ("flag-off", 120), ("sqlite", 120)]
+)
+def test_comment_fingerprints_d1_bind_limit(store, db_uri, monkeypatch, case, count):
+    """D1 bind-limit batches preserve counts, timestamps and absent rows."""
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.bind_limits import record_bound_statements
+    from tests._helpers.import_host_harness import serving_features
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    ids = [conversations.create_conversation().id for _ in range(count)]
+    comments = {cid: store.add(cid, "file.py", "Review", 0, 1) for cid in ids[:-1]}
+    second = store.add(ids[0], "file.py", "Again", 1, 2)
+    monkeypatch.setattr(
+        store._engine.dialect, "name", "sqlite" if case == "sqlite" else "cloudflare_d1"
+    )
+    with serving_features(set()) as active:
+        with record_bound_statements([store._engine]) as baseline:
+            expected = store.get_comments_fingerprints(ids)
+        if case != "flag-off":
+            active.add(Feature.BOUNDED_STORE_READS)
+        with record_bound_statements([store._engine]) as statements:
+            actual = store.get_comments_fingerprints(ids)
+    assert actual == expected
+    assert ids[-1] not in actual
+    for cid, comment in comments.items():
+        assert actual[cid].count == (2 if cid == ids[0] else 1)
+        assert actual[cid].last_updated_at == (
+            second.updated_at if cid == ids[0] else comment.updated_at
+        )
+    reads = [s for s in statements if s.sql.startswith("SELECT")]
+    if case == "at-limit":
+        assert [(s.sql, s.parameters) for s in statements] == [
+            (s.sql, s.parameters) for s in baseline
+        ]
+    if case in ("at-limit", "over-limit"):
+        assert max(len(s.parameters) for s in statements) <= 100
+        assert len(reads) == (1 if count == 99 else 2)
+    else:
+        assert [(s.sql, s.parameters) for s in statements] == [
+            (s.sql, s.parameters) for s in baseline
+        ]
+        assert len(reads) == 1

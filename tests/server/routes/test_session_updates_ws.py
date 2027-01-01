@@ -1613,3 +1613,438 @@ def test_frames_report_comment_level_only_when_advertised(
         (item,) = changed["items"]  # type: ignore[misc]
         assert item["title"] == "renamed"
         assert item["permission_level"] == expected
+
+
+def _seed_d1_watch(stores, comment_store, count: int, shape: str = "plain"):
+    from sqlalchemy import insert, select
+
+    from omnigent.db.db_models import (
+        SqlAgent,
+        SqlComment,
+        SqlConversation,
+        SqlConversationMetadata,
+        SqlSessionPermission,
+    )
+    from omnigent.db.enum_codecs import encode_conversation_kind
+    from omnigent.stores.session_pull_request_store import (
+        PullRequestReport,
+        SessionPullRequestStore,
+    )
+
+    conversations, _agents, _permissions = stores
+    seed = _seed_session(stores, owner=ALICE, title="Session 0")
+    comment = comment_store.add(seed, "file.py", "Review", 0, 1)
+    prs = SessionPullRequestStore(conversations.storage_location)
+    prs.apply_report(
+        seed,
+        [
+            PullRequestReport(
+                url="https://github.com/example/repo/pull/42",
+                provider="github",
+                host="github.com",
+                repository="example/repo",
+                number=42,
+                relationship="created",
+                first_seen_at=1.0,
+                last_seen_at=1.0,
+            )
+        ],
+        complete=True,
+    )
+    project_id = None
+    if shape == "governed":
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        project = SqlAlchemyProjectStore(conversations.storage_location).create(
+            "e" * 32, "Work", ALICE, {"factory": {"enabled": True}}
+        )
+        SqlAlchemyFactorySettingsStore(conversations.storage_location).update(
+            project.id, actor_user_id=ALICE, changes={"enabled": True}
+        )
+        project_id = project.id
+    ids = [seed] + [f"{i + 1:032x}" for i in range(1, count)]
+    children = {cid: f"{i + 10000:032x}" for i, cid in enumerate(ids)}
+    siblings = {cid: f"{i + 20000:032x}" for i, cid in enumerate(ids)}
+    roots = {cid: f"{i + 30000:032x}" for i, cid in enumerate(ids)}
+    with conversations._engine.begin() as connection:
+        templates = {
+            table: dict(connection.execute(select(table)).mappings().first())
+            for table in (
+                SqlAgent.__table__,
+                SqlConversation.__table__,
+                SqlConversationMetadata.__table__,
+                SqlSessionPermission.__table__,
+                SqlComment.__table__,
+            )
+        }
+        agent_rows, conv_rows, meta_rows, grants, comments = [], [], [], [], []
+        for i, cid in enumerate(ids):
+            agent_id = templates[SqlAgent.__table__]["id"] if i == 0 else f"{i + 40000:032x}"
+            if i:
+                agent_rows.append(
+                    dict(templates[SqlAgent.__table__], id=agent_id, name=f"Agent {i}")
+                )
+                conv_rows.append(
+                    dict(
+                        templates[SqlConversation.__table__],
+                        id=cid,
+                        agent_id=agent_id,
+                        root_conversation_id=roots[cid] if shape == "governed" else cid,
+                        parent_conversation_id=roots[cid] if shape == "governed" else None,
+                        title=f"Session {i}",
+                    )
+                )
+                meta_rows.append(
+                    dict(
+                        templates[SqlConversationMetadata.__table__],
+                        id=cid,
+                        family_id=cid if shape == "families" else None,
+                        project_id=project_id,
+                    )
+                )
+                grants.append(dict(templates[SqlSessionPermission.__table__], conversation_id=cid))
+                comments.append(
+                    dict(
+                        templates[SqlComment.__table__],
+                        id=f"{i + 50000:032x}",
+                        conversation_id=cid,
+                    )
+                )
+            child_id = children[cid]
+            conv_rows.append(
+                dict(
+                    templates[SqlConversation.__table__],
+                    id=child_id,
+                    agent_id=agent_id,
+                    parent_conversation_id=cid,
+                    root_conversation_id=roots[cid] if shape == "governed" else cid,
+                )
+            )
+            meta_rows.append(
+                dict(
+                    templates[SqlConversationMetadata.__table__],
+                    id=child_id,
+                    kind=encode_conversation_kind("sub_agent"),
+                    family_id=None,
+                    project_id=project_id,
+                )
+            )
+            extra = (
+                siblings[cid]
+                if shape == "families"
+                else roots[cid]
+                if shape == "governed"
+                else None
+            )
+            if extra:
+                conv_rows.append(
+                    dict(
+                        templates[SqlConversation.__table__],
+                        id=extra,
+                        agent_id=agent_id,
+                        root_conversation_id=extra,
+                        parent_conversation_id=None,
+                    )
+                )
+                meta_rows.append(
+                    dict(
+                        templates[SqlConversationMetadata.__table__],
+                        id=extra,
+                        family_id=cid if shape == "families" else None,
+                        project_id=project_id,
+                    )
+                )
+                grants.append(
+                    dict(templates[SqlSessionPermission.__table__], conversation_id=extra)
+                )
+        for table, rows in (
+            (SqlAgent, agent_rows),
+            (SqlConversation, conv_rows),
+            (SqlConversationMetadata, meta_rows),
+            (SqlSessionPermission, grants),
+            (SqlComment, comments),
+        ):
+            if rows:
+                connection.execute(insert(table), rows)
+        if shape in ("families", "governed"):
+            connection.execute(
+                sa.update(SqlConversationMetadata)
+                .where(SqlConversationMetadata.id == seed)
+                .values(family_id=seed if shape == "families" else None, project_id=project_id)
+            )
+        if shape == "governed":
+            connection.execute(
+                sa.update(SqlConversation)
+                .where(SqlConversation.id == seed)
+                .values(parent_conversation_id=roots[seed], root_conversation_id=roots[seed])
+            )
+        if shape == "governed":
+            connection.execute(
+                sa.delete(SqlSessionPermission).where(
+                    SqlSessionPermission.conversation_id.in_(ids)
+                )
+            )
+    return ids, children, comment.updated_at
+
+
+def _bind_watch_hosts(stores, ids):
+    from sqlalchemy import bindparam, insert, select
+
+    from omnigent.db.db_models import SqlConversationMetadata, SqlHost
+    from omnigent.stores.host_store import HostStore
+
+    store = stores[0]
+    first = f"{60000:032x}"
+    HostStore(store.storage_location).upsert_on_connect(first, "Host 0", ALICE)
+    with store._engine.begin() as connection:
+        template = dict(
+            connection.execute(select(SqlHost.__table__).where(SqlHost.host_id == first))
+            .mappings()
+            .one()
+        )
+        if len(ids) > 1:
+            connection.execute(
+                insert(SqlHost),
+                [
+                    dict(template, host_id=f"{60000 + i:032x}", name=f"Host {i}")
+                    for i in range(1, len(ids))
+                ],
+            )
+        connection.execute(
+            SqlConversationMetadata.__table__.update()
+            .where(SqlConversationMetadata.id == bindparam("session_id"))
+            .values(host_id=bindparam("bound_host_id"), workspace="/workspace"),
+            [
+                {"session_id": cid, "bound_host_id": f"{60000 + i:032x}"}
+                for i, cid in enumerate(ids)
+            ],
+        )
+
+
+def _full_d1_watch_app(stores, tmp_path, *, bounded=True, factory=False):
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from tests.server.integration.test_host_liveness_staleness_e2e import _host_aware_app
+
+    features = {Feature.BOUNDED_STORE_READS} if bounded else set()
+    if factory:
+        features.add(Feature.FACTORY)
+    return _host_aware_app(
+        stores[0].storage_location,
+        tmp_path,
+        permission_store=stores[2],
+        auth_provider=UnifiedAuthProvider(source="header"),
+        feature_flags=FeatureFlags(enabled_features=frozenset(features)),
+        project_store=SqlAlchemyProjectStore(stores[0].storage_location),
+    )
+
+
+def _share_watch_projects(stores, ids):
+    from sqlalchemy import bindparam, insert, select
+
+    from omnigent.db.db_models import (
+        SqlConversationMetadata,
+        SqlProject,
+        SqlProjectIdentity,
+        SqlProjectShare,
+        SqlSessionPermission,
+    )
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    conversations, _, permissions = stores
+    permissions.ensure_user(BOB)
+    projects = SqlAlchemyProjectStore(conversations.storage_location)
+    project = projects.create("e" * 32, "Work 0", BOB)
+    SqlAlchemyFactorySettingsStore(conversations.storage_location).update(
+        project.id, actor_user_id=BOB, changes={"enabled": True}
+    )
+    SqlProjectShareProvider(conversations.storage_location).grant(
+        project, ALICE, LEVEL_READ, actor=BOB
+    )
+    with conversations._engine.begin() as connection:
+        templates = {
+            table: dict(connection.execute(select(table)).mappings().first())
+            for table in (
+                SqlProject.__table__,
+                SqlProjectIdentity.__table__,
+                SqlProjectShare.__table__,
+            )
+        }
+        project_ids = [project.id] + [f"{i + 70000:032x}" for i in range(1, len(ids))]
+        for model in (SqlProject, SqlProjectIdentity, SqlProjectShare):
+            rows = [
+                dict(
+                    templates[model.__table__],
+                    **(
+                        {"id": project_id, "name": f"Work {i}"}
+                        if model is SqlProject
+                        else {"project_id": project_id}
+                    ),
+                )
+                for i, project_id in enumerate(project_ids)
+                if i
+            ]
+            if rows:
+                connection.execute(insert(model), rows)
+        connection.execute(
+            SqlConversationMetadata.__table__.update()
+            .where(SqlConversationMetadata.id == bindparam("session_id"))
+            .values(project_id=bindparam("bound_project_id")),
+            [
+                {"session_id": cid, "bound_project_id": pid}
+                for cid, pid in zip(ids, project_ids, strict=True)
+            ],
+        )
+        connection.execute(
+            sa.update(SqlSessionPermission)
+            .where(
+                SqlSessionPermission.user_id == ALICE,
+                SqlSessionPermission.conversation_id.in_(ids),
+            )
+            .values(level=LEVEL_READ)
+        )
+        connection.execute(
+            insert(SqlSessionPermission),
+            [
+                {
+                    "workspace_id": current_workspace_id(),
+                    "user_id": BOB,
+                    "conversation_id": cid,
+                    "level": LEVEL_OWNER,
+                }
+                for cid in ids
+            ],
+        )
+
+
+@pytest.mark.parametrize("shape", ["plain", "families", "governed", "shared-projects"])
+def test_watch_tick_d1_bind_limit(
+    stores, comment_store, monkeypatch, shape, tmp_path, runtime_init
+):
+    """D1 bind-limit batches deliver every enriched watched session and liveness field."""
+    from tests._helpers.bind_limits import record_bound_statements
+
+    ids, children, updated_at = _seed_d1_watch(stores, comment_store, 120, shape)
+    _bind_watch_hosts(stores, ids)
+    if shape == "shared-projects":
+        _share_watch_projects(stores, ids)
+    app = _full_d1_watch_app(stores, tmp_path, factory=shape in ("governed", "shared-projects"))
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
+    engine = stores[0]._engine
+    monkeypatch.setattr(engine.dialect, "name", "cloudflare_d1")
+    for child_id in children.values():
+        monkeypatch.setitem(sessions_routes._session_status_cache, child_id, "waiting")
+    try:
+        with TestClient(app).websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as ws:
+            with record_bound_statements([engine]) as statements:
+                ws.send_json({"type": "watch", "session_ids": ids})
+                snapshot = _recv_until(ws, {"snapshot"}, deadline=time.monotonic() + 20)
+            assert {item["id"] for item in snapshot["items"]} == set(ids)
+            for item in snapshot["items"]:
+                assert item["permission_level"] == (
+                    LEVEL_READ if shape == "shared-projects" else LEVEL_OWNER
+                )
+                assert item["comments_count"] == 1
+                assert item["comments_updated_at"] == updated_at
+                assert item["status"] == "running"
+                assert item["pull_request"]["number"] == 42
+                assert item["pull_requests_synced"] is True
+                assert item["runner_online"] is True
+                assert item["host_online"] is True
+                if shape == "families":
+                    assert item["family"]["id"] == item["id"]
+            assert stores[0].list_child_conversation_ids_by_parent(ids) == {
+                cid: [children[cid]] for cid in ids
+            }
+            assert max(len(s.parameters) for s in statements) <= 100
+        with TestClient(app) as client, record_bound_statements([engine]) as list_statements:
+            response = client.get(
+                "/v1/sessions",
+                params={"limit": 1000, "expand_families": "true"},
+                headers={"X-Forwarded-Email": ALICE},
+            )
+        assert response.status_code == 200, response.text
+        items = {item["id"]: item for item in response.json()["data"]}
+        listed_ids = (
+            {conv.root_conversation_id for conv in stores[0].get_conversations(ids).values()}
+            if shape == "governed"
+            else set(ids)
+        )
+        assert listed_ids.issubset(items)
+        assert all(
+            items[cid]["comments_count"] == (0 if shape == "governed" else 1) for cid in listed_ids
+        )
+        assert all(items[cid]["pull_request"]["number"] == 42 for cid in listed_ids)
+        enrichment_names = {
+            "list_permissions_for_sessions",
+            "load_agents",
+            "list_child_conversation_ids_by_parent",
+            "select_comment_fingerprints",
+            "list_session_pull_request_summaries",
+        }
+        enrichment = [
+            s for s in list_statements if (s.query or "").rsplit(".", 1)[-1] in enrichment_names
+        ]
+        assert max(len(s.parameters) for s in enrichment) <= 100
+    finally:
+        app.state.factory.close()
+
+
+@pytest.mark.parametrize("dialect,expected", [("cloudflare_d1", 200), ("sqlite", 500)])
+@pytest.mark.parametrize("bounded", [False, True])
+def test_watch_cap_d1_bind_limit(
+    app,
+    stores,
+    comment_store,
+    monkeypatch,
+    caplog,
+    dialect,
+    expected,
+    bounded,
+    tmp_path,
+    runtime_init,
+):
+    """The D1 bind-limit cap preserves truncation and list-poll fallback."""
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.bind_limits import record_bound_statements
+    from tests._helpers.import_host_harness import serving_features
+
+    ids, _, _ = _seed_d1_watch(stores, comment_store, 501)
+    _bind_watch_hosts(stores, ids)
+    app = _full_d1_watch_app(stores, tmp_path, bounded=bounded)
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
+    engine = stores[0]._engine
+    monkeypatch.setattr(engine.dialect, "name", dialect)
+    with serving_features({Feature.BOUNDED_STORE_READS} if bounded else set()):
+        with TestClient(app).websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as ws:
+            with record_bound_statements([engine]) as statements:
+                ws.send_json({"type": "watch", "session_ids": ids + ids[:2]})
+                snapshot = _recv_until(ws, {"snapshot"}, deadline=time.monotonic() + 20)
+            assert {item["id"] for item in snapshot["items"]} == set(ids[:expected])
+            assert len(snapshot["items"]) == expected
+            assert any(
+                f"truncated to {expected} of 501 distinct ids" in record.getMessage()
+                for record in caplog.records
+            )
+            # Previously truncated ids become ordinary watched ids when capacity is available.
+            ws.send_json({"type": "watch", "session_ids": [ids[-1]]})
+            assert [item["id"] for item in _recv_until(ws, {"snapshot"})["items"]] == [ids[-1]]
+        with TestClient(app) as client:
+            listed = client.get(
+                "/v1/sessions", params={"limit": 1000}, headers={"X-Forwarded-Email": ALICE}
+            )
+            assert listed.status_code == 200, listed.text
+            assert set(ids[expected:]).issubset({item["id"] for item in listed.json()["data"]})
+    if dialect == "cloudflare_d1" and bounded:
+        assert max(len(s.parameters) for s in statements) <= 100
+        # Plain sessions with one child, comment, PR summary and distinct host at the full cap.
+        assert len(statements) == 150
+        assert sum(s.sql.startswith("SELECT") for s in statements) == 58
+    app.state.factory.close()

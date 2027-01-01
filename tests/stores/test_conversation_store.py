@@ -15648,3 +15648,66 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+@pytest.mark.parametrize(
+    "case,count",
+    [
+        ("at-limit", 97),
+        ("labels-over", 98),
+        ("metadata-at-limit", 99),
+        ("both-over", 100),
+        ("flag-off", 120),
+        ("sqlite", 120),
+    ],
+)
+def test_session_connectivity_d1_bind_limit(request, monkeypatch, store_fixture, case, count):
+    """D1 bind-limit batches preserve connectivity and both label markers."""
+    from omnigent.server.feature_flags import Feature
+    from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
+    from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY
+    from tests._helpers.bind_limits import record_bound_statements
+    from tests._helpers.import_host_harness import serving_features
+
+    store = request.getfixturevalue(store_fixture)
+    host_id = "b" * 32
+    _register_host(store.storage_location, host_id)
+    ids = [
+        store.create_conversation(
+            runner_id=f"runner_{i}", host_id=host_id, workspace="/workspace"
+        ).id
+        for i in range(count - 1)
+    ]
+    store.set_labels(ids[0], {FORK_SOURCE_LABEL_KEY: "source"})
+    store.set_labels(ids[-1], {IMPORT_SOURCE_LABEL_KEY: "transcript"})
+    query_ids = [*ids, "f" * 32]
+    engines = list(dict.fromkeys([store._engine, store._conv_engine]))
+    for engine in engines:
+        monkeypatch.setattr(
+            engine.dialect, "name", "sqlite" if case == "sqlite" else "cloudflare_d1"
+        )
+    with serving_features(set()) as active:
+        with record_bound_statements(engines) as baseline:
+            expected = store.get_session_connectivity(query_ids)
+        if case != "flag-off":
+            active.add(Feature.BOUNDED_STORE_READS)
+        with record_bound_statements(engines) as statements:
+            actual = store.get_session_connectivity(query_ids)
+    assert actual == expected
+    assert set(actual) == set(ids)
+    for i, cid in enumerate(ids):
+        assert actual[cid].runner_id == f"runner_{i}"
+        assert actual[cid].host_id == host_id
+        assert actual[cid].needs_workspace == (cid == ids[0])
+        assert actual[cid].imported == (cid == ids[-1])
+    reads = [s for s in statements if s.sql.startswith("SELECT")]
+    if case not in ("flag-off", "sqlite"):
+        assert max(len(s.parameters) for s in statements) <= 100
+    if case in ("flag-off", "sqlite", "at-limit"):
+        assert [(s.sql, s.parameters) for s in statements] == [
+            (s.sql, s.parameters) for s in baseline
+        ]
+        assert len(reads) == 2
+    else:
+        assert len(reads) == (count + 98) // 99 + (count + 96) // 97

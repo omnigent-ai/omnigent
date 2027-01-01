@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import uuid
+from itertools import batched
 
 from sqlalchemy import Engine, delete, func, select
 from sqlalchemy.orm import Session
 
+from omnigent.db.bind_limits import d1_ids_per_statement
 from omnigent.db.db_models import SqlComment, current_workspace_id
 from omnigent.db.enum_codecs import decode_comment_status, encode_comment_status
 from omnigent.db.utils import (
@@ -20,6 +22,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Comment, CommentsFingerprint
 from omnigent.entities.comment import PullRequestCommentAnchor
+from omnigent.server.feature_flags import bounded_store_reads_enabled
 from omnigent.stores.comment_store import (
     MAX_COMMENT_PAGE_SIZE,
     CommentStore,
@@ -269,23 +272,37 @@ class SqlAlchemyCommentStore(CommentStore):
         """Return per-conversation comment fingerprints. See base class for contract."""
         if not conversation_ids:
             return {}
-        stmt = (
-            select(
-                SqlComment.conversation_id,
-                func.count(SqlComment.id),
-                func.max(SqlComment.updated_at),
+
+        def read(session: Session, ids: list[str]) -> dict[str, CommentsFingerprint]:
+            stmt = (
+                select(
+                    SqlComment.conversation_id,
+                    func.count(SqlComment.id),
+                    func.max(SqlComment.updated_at),
+                )
+                .where(
+                    SqlComment.workspace_id == current_workspace_id(),
+                    SqlComment.conversation_id.in_(ids),
+                )
+                .group_by(SqlComment.conversation_id)
             )
-            .where(
-                SqlComment.workspace_id == current_workspace_id(),
-                SqlComment.conversation_id.in_(conversation_ids),
-            )
-            .group_by(SqlComment.conversation_id)
-        )
-        with self._session("select_comment_fingerprints") as session:
             return {
                 conversation_id: CommentsFingerprint(count=count, last_updated_at=last_updated)
                 for conversation_id, count, last_updated in session.execute(stmt)
             }
+
+        with self._session("select_comment_fingerprints") as session:
+            if (
+                self._engine.dialect.name == "cloudflare_d1"
+                and bounded_store_reads_enabled()
+                and len(conversation_ids) > d1_ids_per_statement(1)
+            ):
+                return {
+                    cid: fingerprint
+                    for chunk in batched(dict.fromkeys(conversation_ids), d1_ids_per_statement(1))
+                    for cid, fingerprint in read(session, list(chunk)).items()
+                }
+            return read(session, conversation_ids)
 
     def delete_conversation_batch(self, conversation_id: str, *, limit: int) -> int:
         """Delete a bounded batch of a conversation's comments. See base class for contract."""

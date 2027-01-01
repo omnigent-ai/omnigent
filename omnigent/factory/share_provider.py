@@ -12,13 +12,15 @@ owner-only access and turning it back on restores the grants.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from itertools import batched
 from typing import Any
 
 from sqlalchemy import and_, delete, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
+from omnigent.db.bind_limits import d1_ids_per_statement
 from omnigent.db.db_models import (
     SqlConversationMetadata,
     SqlPreference,
@@ -43,6 +45,7 @@ from omnigent.factory.project_settings import (
 )
 from omnigent.factory.seen import seen_key
 from omnigent.factory.ticket_store import DELETE_BATCH
+from omnigent.server.feature_flags import bounded_store_reads_enabled
 from omnigent.stores.project_store import APPROVAL_MEMBERSHIP
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
@@ -506,19 +509,37 @@ class SqlProjectShareProvider:
         }
         if len(known) < len(ids):
             return None
-        with self._session("select_project_session_levels") as session:
-            shares = {
+
+        def read_shares(
+            session: Session, project_ids: Collection[str]
+        ) -> dict[str, tuple[int | None, str | None]]:
+            return {
                 project_id: (level, grantee)
                 for project_id, level, grantee in session.execute(
                     select(
                         SqlProjectShare.project_id, SqlProjectShare.level, SqlProjectShare.user_id
                     ).where(
                         SqlProjectShare.workspace_id == current_workspace_id(),
-                        SqlProjectShare.project_id.in_({project.id for project in known.values()}),
+                        SqlProjectShare.project_id.in_(project_ids),
                         SqlProjectShare.user_id == user_id,
                     )
                 )
             }
+
+        project_ids = {project.id for project in known.values()}
+        with self._session("select_project_session_levels") as session:
+            if (
+                self._engine.dialect.name == "cloudflare_d1"
+                and bounded_store_reads_enabled()
+                and len(project_ids) > d1_ids_per_statement(2)
+            ):
+                shares = {
+                    project_id: grant
+                    for chunk in batched(project_ids, d1_ids_per_statement(2))
+                    for project_id, grant in read_shares(session, chunk).items()
+                }
+            else:
+                shares = read_shares(session, project_ids)
         return [
             (
                 session_id,

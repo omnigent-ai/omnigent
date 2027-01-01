@@ -480,6 +480,7 @@ _SESSION_GRANT_BATCH_SIZE = 500
 _CURSOR_FILTER_CHUNK_CHARS = 4 * 1024
 # How many exact label keys one labels read may ask for.
 _MAX_LABEL_KEYS = 16
+_SESSION_UPDATES_MAX_WATCHED_D1 = 200
 
 
 def _fold_label_key(key: str) -> str:
@@ -5403,7 +5404,13 @@ def register_core_routes(
                         deduped.append(cid)
                 from omnigent.server.routes import sessions as _sf
 
-                if len(deduped) > _sf._SESSION_UPDATES_MAX_WATCHED:
+                dialect = getattr(getattr(conversation_store, "_engine", None), "dialect", None)
+                max_watched = (
+                    _SESSION_UPDATES_MAX_WATCHED_D1
+                    if getattr(dialect, "name", None) == "cloudflare_d1"
+                    else _sf._SESSION_UPDATES_MAX_WATCHED
+                )
+                if len(deduped) > max_watched:
                     # Ids past the cap get no push updates and are never reported
                     # "removed" (they aren't watched). The client's low-rate list
                     # reconciliation still covers them, but log the silent drop so
@@ -5411,11 +5418,11 @@ def register_core_routes(
                     _logger.warning(
                         "session-updates watch-set truncated to %d of %d distinct ids "
                         "for user %r; ids beyond the cap rely on list-poll reconciliation",
-                        _sf._SESSION_UPDATES_MAX_WATCHED,
+                        max_watched,
                         len(deduped),
                         user_id,
                     )
-                    deduped = deduped[: _sf._SESSION_UPDATES_MAX_WATCHED]
+                    deduped = deduped[:max_watched]
                 # The watched set after capping — used to prune baselines for ids
                 # the client no longer watches (including any just truncated).
                 watched_set = set(deduped)

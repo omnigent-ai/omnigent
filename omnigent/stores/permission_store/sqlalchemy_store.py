@@ -38,6 +38,7 @@ from omnigent.db.account_authority import (
     lock_account,
     require_active_account,
 )
+from omnigent.db.bind_limits import d1_ids_per_statement
 from omnigent.db.db_models import (
     SqlScheduledTask,
     SqlScheduledTaskShare,
@@ -76,6 +77,7 @@ from omnigent.server.auth import (
     level_rank,
     level_satisfies,
 )
+from omnigent.server.feature_flags import bounded_store_reads_enabled
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.permission_store import (
     MAX_GRANTEE_ID_CHARS,
@@ -1037,15 +1039,16 @@ class SqlAlchemyPermissionStore(PermissionStore):
         """
         if not conversation_ids:
             return {}
-        with self._session("list_permissions_for_sessions") as session:
+
+        def read(session: Session, ids: list[str]) -> list[SessionPermission]:
             # Convert to entities inside the session so ORM attributes are
             # accessed while the session is still open (avoids DetachedInstanceError).
-            entities = [
+            return [
                 _to_entity(r)
                 for r in session.execute(
                     select(SqlSessionPermission).where(
                         SqlSessionPermission.workspace_id == current_workspace_id(),
-                        SqlSessionPermission.conversation_id.in_(conversation_ids),
+                        SqlSessionPermission.conversation_id.in_(ids),
                         *(
                             [SqlSessionPermission.user_id == user_id]
                             if user_id is not None
@@ -1057,13 +1060,37 @@ class SqlAlchemyPermissionStore(PermissionStore):
                                 SqlSessionPermission.user_id > last_user_id,
                             )
                             for conversation_id, last_user_id in (after_user_ids or {}).items()
-                            if conversation_id in conversation_ids
+                            if conversation_id in ids
                         ),
                     )
                 )
                 .scalars()
                 .all()
             ]
+
+        with self._session("list_permissions_for_sessions") as session:
+            if (
+                self._engine.dialect.name == "cloudflare_d1"
+                and bounded_store_reads_enabled()
+                and len(conversation_ids)
+                + 2 * sum(cid in conversation_ids for cid in (after_user_ids or {}))
+                > d1_ids_per_statement(1 + (user_id is not None))
+            ):
+                budget = d1_ids_per_statement(1 + (user_id is not None))
+                chunks: list[list[str]] = []
+                chunk: list[str] = []
+                used = 0
+                for conversation_id in dict.fromkeys(conversation_ids):
+                    cost = 1 + 2 * (conversation_id in (after_user_ids or {}))
+                    if used + cost > budget:
+                        chunks.append(chunk)
+                        chunk, used = [], 0
+                    chunk.append(conversation_id)
+                    used += cost
+                chunks.append(chunk)
+                entities = [entity for chunk in chunks for entity in read(session, chunk)]
+            else:
+                entities = read(session, conversation_ids)
         result: dict[str, list[SessionPermission]] = {cid: [] for cid in conversation_ids}
         for entity in entities:
             result[entity.conversation_id].append(entity)

@@ -2661,3 +2661,57 @@ def test_conditional_write_defaults_check_only_the_sessions_own_grant() -> None:
     assert store.grant_if_absent("alice@example.com", "conv", LEVEL_READ) is True
     assert store.revoke_if_level("alice@example.com", "conv", LEVEL_READ) is False
     assert writes == [("grant", "alice@example.com", "conv")]
+
+
+@pytest.mark.parametrize("user_id", [None, "z@example.test"])
+@pytest.mark.parametrize("with_after", [False, True])
+@pytest.mark.parametrize("case", ["at-limit", "over-limit", "flag-off", "sqlite"])
+def test_session_permissions_d1_bind_limit(store, db_uri, monkeypatch, user_id, with_after, case):
+    """D1 bind-limit batches preserve grants and cursor filters."""
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.bind_limits import record_bound_statements
+    from tests._helpers.import_host_harness import serving_features
+
+    fixed = 1 + (user_id is not None)
+    at_limit = (100 - fixed) // (3 if with_after else 1)
+    count = at_limit + (case != "at-limit")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    ids = [conversations.create_conversation().id for _ in range(count)]
+    for user in ("a@example.test", "z@example.test"):
+        store.ensure_user(user)
+        for cid in ids:
+            store.grant(user, cid, LEVEL_READ)
+    after = dict.fromkeys(ids, "a@example.test") if with_after else None
+    if after is not None:
+        after["missing"] = "z@example.test"
+    monkeypatch.setattr(
+        store._engine.dialect, "name", "sqlite" if case == "sqlite" else "cloudflare_d1"
+    )
+    with serving_features(set()) as active:
+        with record_bound_statements([store._engine]) as baseline:
+            expected = store.list_for_sessions(ids, user_id=user_id, after_user_ids=after)
+        if case != "flag-off":
+            active.add(Feature.BOUNDED_STORE_READS)
+        with record_bound_statements([store._engine]) as statements:
+            actual = store.list_for_sessions(ids, user_id=user_id, after_user_ids=after)
+    assert actual == expected
+    assert list(actual) == ids
+    expected_users = (
+        ["z@example.test"] if with_after or user_id else ["a@example.test", "z@example.test"]
+    )
+    for cid, grants in actual.items():
+        assert sorted(grant.user_id for grant in grants) == expected_users
+        assert all(grant.conversation_id == cid and grant.level == LEVEL_READ for grant in grants)
+    reads = [s for s in statements if s.sql.startswith("SELECT")]
+    if case == "at-limit":
+        assert [(s.sql, s.parameters) for s in statements] == [
+            (s.sql, s.parameters) for s in baseline
+        ]
+    if case in ("at-limit", "over-limit"):
+        assert max(len(s.parameters) for s in statements) <= 100
+        assert len(reads) == (1 if case == "at-limit" else 2)
+    else:
+        assert [(s.sql, s.parameters) for s in statements] == [
+            (s.sql, s.parameters) for s in baseline
+        ]
+        assert len(reads) == 1
