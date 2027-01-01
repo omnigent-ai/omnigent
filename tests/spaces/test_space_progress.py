@@ -16,6 +16,7 @@ from omnigent.spaces.progress import (
     SessionState,
     SessionStateReader,
     derive_ledger_progress,
+    derive_progress,
 )
 from omnigent.spaces.service import SpaceService
 from omnigent.stores.space_store import InvalidInput, NotFound
@@ -46,7 +47,6 @@ class FakeConversations:
         background: bool = False,
         bound: bool = False,
         family: str | None = None,
-        kind: str | None = None,
     ) -> None:
         root = self.rows[parent].root_conversation_id if parent else session_id
         self.rows[session_id] = SimpleNamespace(
@@ -63,7 +63,6 @@ class FakeConversations:
             labels=labels or {},
             background_work_running=background,
             family_id=family,
-            kind=kind,
         )
 
     def set(self, session_id: str, **changes: Any) -> None:
@@ -590,6 +589,99 @@ def test_progress_rules_without_the_store():
         "interrupted", "no_activity", ("s_space", "s_late")
     )
 
+    failed_parent = SessionState(
+        id="s_space",
+        created_at=NOW - 600,
+        updated_at=NOW + 1,
+        parent_id=None,
+        root_id="s_space",
+        status="failed",
+        runner_online=False,
+        background_work=False,
+        pending_inputs=0,
+        error_code="runner_failed_to_start",
+    )
+    offline_native = SessionState(
+        id="s_native",
+        created_at=NOW + 1,
+        updated_at=NOW + 2,
+        parent_id="s_space",
+        root_id="s_space",
+        status="running",
+        runner_online=False,
+        background_work=False,
+        pending_inputs=0,
+        error_code=None,
+        runner_owner_id="s_space",
+    )
+    known_failure = derive_progress(
+        {"state": "queued"},
+        Delivery("s_space", NOW),
+        sessions={"s_space": failed_parent, "s_native": offline_native},
+        earlier_open=False,
+        next_delivered_at=None,
+        now=NOW + 3,
+    )
+    assert known_failure == progress_module.ActionProgress(
+        "interrupted", "runner_failed_to_start", ("s_space", "s_native")
+    )
+
+    live_native = SessionState(
+        id="s_native",
+        created_at=NOW + 1,
+        updated_at=NOW + 2,
+        parent_id="s_space",
+        root_id="s_space",
+        status="running",
+        runner_online=True,
+        background_work=False,
+        pending_inputs=0,
+        error_code=None,
+        runner_owner_id="s_space",
+    )
+    active_worker = derive_progress(
+        {"state": "queued"},
+        Delivery("s_space", NOW),
+        sessions={"s_space": failed_parent, "s_native": live_native},
+        earlier_open=False,
+        next_delivered_at=None,
+        now=NOW + 3,
+    )
+    assert active_worker.status == "running"
+
+    old_failure = SessionState(
+        id="s_space",
+        created_at=NOW - 600,
+        updated_at=NOW - 1,
+        parent_id=None,
+        root_id="s_space",
+        status="failed",
+        runner_online=False,
+        background_work=False,
+        pending_inputs=0,
+        error_code="previous_failure",
+    )
+    waking = derive_progress(
+        {"state": "queued"},
+        Delivery("s_space", NOW),
+        sessions={"s_space": old_failure, "s_native": offline_native},
+        earlier_open=False,
+        next_delivered_at=None,
+        now=NOW + 3,
+    )
+    assert waking.status == "queued"
+    after_wake_grace = derive_progress(
+        {"state": "queued"},
+        Delivery("s_space", NOW),
+        sessions={"s_space": old_failure, "s_native": offline_native},
+        earlier_open=False,
+        next_delivered_at=None,
+        now=NOW + progress_module.RUNNER_START_GRACE_S + 1,
+    )
+    assert after_wake_grace == progress_module.ActionProgress(
+        "interrupted", "runner_offline", ("s_space", "s_native")
+    )
+
 
 def test_a_deleted_or_archived_space_session_is_no_longer_the_space_session(
     spaces: Fixture, clock: dict
@@ -687,11 +779,21 @@ def test_the_space_session_status_ignores_the_owners_other_sessions(
 
 
 def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) -> None:
+    from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+    from omnigent.harness_plugins import is_parent_owned_subagent_labels
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
     store = SqlAlchemyConversationStore(db_uri)
     parent = store.create_conversation(title="Space session", runner_id="runner_1")
     child = store.create_conversation(title="Worker", parent_conversation_id=parent.id)
+    native_child = store.create_conversation(
+        title="Native worker",
+        kind="sub_agent",
+        parent_conversation_id=parent.id,
+        runner_id="runner_old",
+        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+    )
+    assert is_parent_owned_subagent_labels(native_child.labels)
     # A session it started on its own: in its family, labelled with its creator.
     independent = store.create_conversation(
         title="Independent worker",
@@ -711,8 +813,10 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
     store.list_conversations = list_conversations  # type: ignore[method-assign]
     reader = SessionStateReader(store, lambda _session_id: True, user_id="viewer@example.com")
 
-    # The session rows already carry the heartbeat and bindings on each poll.
+    # The session rows already carry the heartbeat and bindings on each poll. The native child's
+    # old runner stamp is stale; its parent session's current runner owns its liveness.
     store.touch_runner_liveness(["runner_1"], clock["now"])
+    store.touch_runner_liveness(["runner_old"], clock["now"] - 3600)
     with patch.object(
         store, "get_session_connectivity", wraps=store.get_session_connectivity
     ) as connectivity:
@@ -720,13 +824,16 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
         store.clear_runner_liveness("runner_1")
         disconnected = reader.read([parent.id])
     connectivity.assert_not_called()
-    assert set(states) == {parent.id, child.id, independent.id}
+    assert set(states) == {parent.id, child.id, native_child.id, independent.id}
     assert states[child.id].parent_id == parent.id
     assert states[parent.id].runner_online
     assert states[child.id].runner_online
+    assert states[native_child.id].runner_online
+    assert states[native_child.id].runner_owner_id == parent.id
     assert not states[independent.id].runner_online
     assert not disconnected[parent.id].runner_online
     assert not disconnected[child.id].runner_online
+    assert not disconnected[native_child.id].runner_online
     # Bounded reads only: trees through the root index (list_spawn_tree reads it in id order),
     # never a workspace-wide or per-owner listing, which scan the session history.
     assert listings
@@ -776,45 +883,6 @@ def test_a_space_session_that_fails_on_delivery_reports_its_failure_at_once(
         app["id"], {"action": "run_card", "params": {"cardId": "c1"}, "operation_id": "again"}
     )
     assert again["merged"] is False and again["id"] != action_id
-
-
-def test_native_subagent_progress_follows_the_reconnected_space_session_runner(
-    spaces: Fixture, clock: dict
-) -> None:
-    conversations = FakeConversations()
-    conversations.add("s_space", status="idle", seen=NOW, bound=True)
-    service = progress_service(spaces, conversations)
-    app = publish_actions_board(service)
-    service.set_space_session(app["id"], {"session_id": "s_space"})
-    action_id = request_and_deliver(service, app, "c1")
-
-    # Claude's native sub-agent is a child process of the space session's runner. The child row
-    # still names the previous runner, while its parent has already reconnected on a new one.
-    conversations.add(
-        "s_native_worker",
-        parent="s_space",
-        created=NOW + 1,
-        updated=NOW + 2,
-        status="running",
-        seen=NOW - 3600,
-        bound=True,
-        labels={"omnigent.wrapper": "claude-code-native-ui-subagent"},
-        kind="sub_agent",
-    )
-    clock["now"] = NOW + 3
-
-    # The child's active status inherits its parent's fresh runner heartbeat, not its stale
-    # runner binding, so a request already handed to that sub-agent remains open.
-    assert status(service, app, action_id) == ("running", None)
-
-    # With the parent offline, the delivered action gets the existing runner-start grace.
-    conversations.set("s_space", seen=NOW - 3600)
-    clock["now"] = NOW + 4
-    assert status(service, app, action_id) == ("queued", None)
-
-    # A native sub-agent that stays offline past that grace is still interrupted.
-    clock["now"] = NOW + progress_module.RUNNER_START_GRACE_S + 1
-    assert status(service, app, action_id) == ("interrupted", "runner_offline")
 
 
 def test_a_repeat_of_an_undelivered_action_says_it_was_never_delivered(

@@ -235,7 +235,7 @@ def derive_progress(
         and state.updated_at >= delivery.delivered_at
         and not _working(state)
     ]
-    if failed and not any(_working(state) for state in states):
+    if failed and not any(_busy(state, now) for state in states):
         return ActionProgress("interrupted", failed[0].error_code or "session_failed", tuple(ids))
     # Not every session that could do the work was read: one of them may still run it.
     if not getattr(sessions, "complete", True) and now - delivery.delivered_at < (
@@ -433,13 +433,8 @@ class SessionStateReader:
         return self._can_take_actions is None or self._can_take_actions(session_id)
 
     def read(self, session_ids: Iterable[str]) -> SessionStates:
+        from omnigent.harness_plugins import is_parent_owned_subagent_labels
         from omnigent.server.routes._sessions.helpers import (
-            _ACP_SUBAGENT_ID_LABEL_KEY,
-            _ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
-            _CLAUDE_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
-            _CLAUDE_NATIVE_WRAPPER_LABEL_KEY,
-            _CODEX_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
-            _DEVIN_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
             _last_task_error_from_labels,
             _session_status_from_cache,
         )
@@ -505,26 +500,16 @@ class SessionStateReader:
         own_liveness: dict[str, bool] = {}
         hosted: set[str] = set()
         native_subagents: set[str] = set()
-        native_subagent_wrappers = {
-            _ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
-            _CLAUDE_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
-            _CODEX_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
-            _DEVIN_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
-        }
         for session_id, row in conversations.items():
             if row.runner_last_seen is not None:
                 own_liveness[session_id] = runner_seen_is_fresh(row.runner_last_seen, now)
             elif row.runner_id is not None or row.host_id is not None:
                 # Bound to a runner or host that hasn't reported in: starting, or gone.
                 hosted.add(session_id)
-            labels = row.labels or {}
             if (
                 getattr(row, "kind", None) == "sub_agent"
                 and row.parent_conversation_id is not None
-                and (
-                    labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY) in native_subagent_wrappers
-                    or _ACP_SUBAGENT_ID_LABEL_KEY in labels
-                )
+                and is_parent_owned_subagent_labels(row.labels)
             ):
                 # Native sub-agents run inside the parent's harness process. Their child row can
                 # retain the parent's old runner ID across a rebind, so only the parent's heartbeat
