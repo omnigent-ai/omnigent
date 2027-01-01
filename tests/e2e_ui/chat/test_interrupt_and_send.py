@@ -5,9 +5,11 @@ The held reply takes minutes, so only a stopped turn explains the quick answers 
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import shutil
 import uuid
+from pathlib import Path
 
 import httpx
 import pytest
@@ -114,8 +116,15 @@ def test_mod_alt_enter_stops_the_turn_and_sends_the_draft(
     page.wait_for_timeout(3 * pause_ms)
 
 
+_RECORD_EVENTS = Path(__file__).with_name("_record_events.js").read_text()
+
+
 @pytest.mark.timeout(600)
+@pytest.mark.parametrize("throttle", [1, 4, 8])
+@pytest.mark.parametrize("repeat", range(6))
 def test_queued_row_interrupts_and_sends_that_message_first(
+    throttle: int,
+    repeat: int,
     request: pytest.FixtureRequest,
     live_server: str,
     mock_llm_server_url: str,
@@ -134,6 +143,8 @@ def test_queued_row_interrupts_and_sends_that_message_first(
     page: Page = request.getfixturevalue("page")
     # Queue busy follow-ups instead of steering them (Always steer defaults on).
     page.add_init_script("localStorage.setItem('omnigent:always-steer', 'false')")
+    page.add_init_script(_RECORD_EVENTS)
+    page.context.new_cdp_session(page).send("Emulation.setCPUThrottlingRate", {"rate": throttle})
     page.goto(f"{live_server}/c/{session_id}")
     pause_ms = _pause_ms(request)
     _start_long_turn(page, mock_llm_server_url, uid, pause_ms)
@@ -159,6 +170,12 @@ def test_queued_row_interrupts_and_sends_that_message_first(
     ).to_be_visible(timeout=5_000)
     page.wait_for_timeout(pause_ms)
     interrupt_and_send.click()
+
+    later_reply = page.locator(_ASSISTANT).filter(has_text="Tests written.")
+    expect(later_reply).to_be_visible(timeout=_ANSWER_TIMEOUT_MS)
+    if page.locator(_ASSISTANT).filter(has_text="Build fixed first.").count() != 1:
+        for event in page.evaluate("window.__events"):
+            print("DUPEVENT", json.dumps(event))
 
     urgent_answer = page.locator(_ASSISTANT).filter(has_text="Build fixed first.")
     expect(urgent_answer).to_be_visible(timeout=_ANSWER_TIMEOUT_MS)
