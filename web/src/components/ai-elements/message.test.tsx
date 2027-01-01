@@ -481,7 +481,8 @@ it("keeps an open Mermaid fullscreen view while the diagram redraws", async () =
 
   rerender(<MermaidBlock block={<span>Loading diagram...</span>} />);
   await waitFor(() => expect(screen.queryByTitle("View fullscreen")).toBeNull());
-  expect(screen.getByTitle("Exit fullscreen")).toBeInTheDocument();
+  const overlay = screen.getByTitle("Exit fullscreen").parentElement!;
+  expect(overlay.querySelector("#mermaid-redraw")).toHaveTextContent("Alpha");
 
   rerender(<MermaidBlock block={drawn} />);
   expect(await screen.findByTitle("View fullscreen")).toBeInTheDocument();
