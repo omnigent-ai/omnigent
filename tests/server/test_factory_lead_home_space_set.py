@@ -924,6 +924,11 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
         assert _linked(client, project) == third
         dl.close_debug_log_sink()
     audited = _tool_audit(rows)
+    assert len(audited) == 5
+    assert {a["project_id"] for a in audited} == {project}
+    # Calls refused before dispatch for invalid arguments aren't tagged; only successful
+    # links carry Space-change details.
+    audited = [a for a in audited if "space_id" in a]
     assert [(a["space_id"], a["previous_space_id"]) for a in audited] == [
         (first, ""),
         (second, first),

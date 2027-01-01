@@ -815,7 +815,21 @@ class _HelperProcessClient:
             result = json.loads(line)
         except Exception as exc:  # noqa: BLE001 — helper IO failures are retried or surfaced via error dict
             op = payload.get("op")
-            if op in _REPLAY_SAFE_OPS:
+            resend = op in _REPLAY_SAFE_OPS
+            # A resent op returns only the retry's error; the runner log keeps
+            # each attempt's exit detail.
+            logger.warning(
+                "os_env helper pid %s (backend %s, active %s) failed on op %r: %s%s",
+                self._proc.pid,
+                self.sandbox.backend_type,
+                self.sandbox.active,
+                op,
+                exc,
+                "; restarting it and retrying once"
+                if resend and allow_retry and not self._closed
+                else "",
+            )
+            if resend:
                 return self._resend_on_new_helper_locked(payload, allow_retry=allow_retry, exc=exc)
             self._stop_locked()
             return {
@@ -1119,9 +1133,11 @@ class _HelperProcessClient:
             except Exception:  # noqa: BLE001 — stderr read is best-effort for error detail
                 stderr = ""
         returncode = self._proc.poll()
-        if stderr:
-            return f"OS environment helper exited with code {returncode}: {stderr}"
-        return f"OS environment helper exited with code {returncode}"
+        if returncode is None:
+            detail = "OS environment helper stopped replying but is still running"
+        else:
+            detail = f"OS environment helper exited with code {returncode}"
+        return f"{detail}: {stderr}" if stderr else detail
 
     def _stop_locked(self) -> None:
         proc = self._proc
@@ -2935,6 +2951,7 @@ def _run_helper(config: JsonValue) -> int:
     sandbox = SandboxPolicy.from_jsonable(sandbox_value)
     activate_sandbox(sandbox)
 
+    handled = 0
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -2951,8 +2968,15 @@ def _run_helper(config: JsonValue) -> int:
             )
         except Exception as exc:  # noqa: BLE001 — helper loop surfaces any error through the JSON response envelope
             response = {"error": f"os_env helper exception: {exc}"}
+        handled += 1
         sys.stdout.write(json.dumps(response) + "\n")
         sys.stdout.flush()
+    if not handled:
+        # A reply-less exit 0 is otherwise indistinguishable from a launcher
+        # that never ran the helper.
+        with contextlib.suppress(OSError, ValueError):
+            sys.stderr.write("os_env helper: stdin closed before any request was received\n")
+            sys.stderr.flush()
     return 0
 
 

@@ -24,11 +24,10 @@ it("keeps sanitized HTML labels valid XML while preserving the Mermaid render co
 
   const config = { theme: "dark" } as const;
   const instance = mermaid.getMermaid(config);
-  expect(upstream.getMermaid).toHaveBeenCalledWith(config);
-  expect(instance.initialize).toBe(upstream.initialize);
 
   const source = 'flowchart LR\n  A["Client<br/>Second line & 日本語"]';
   const result = await instance.render("diagram", source);
+  expect(upstream.getMermaid).toHaveBeenCalledWith(config);
   expect(upstream.render).toHaveBeenCalledWith("diagram", source);
   expect(result).toMatchObject({ bindFunctions });
 

@@ -3159,6 +3159,9 @@ def test_a_snapshot_after_the_grace_does_not_wait_for_overlapping_writes_that_pu
     # acquisition grace ends and held at its commit; once the grace is over, a socket subscribes
     # and a second write is admitted and held while the first still is. Both push their commits,
     # so the snapshot arrives while both are held, and their changes follow it.
+    # One lock file per name: two records can share a striped one, and the second write would
+    # then wait for the held first.
+    monkeypatch.setattr(local_module, "_LOCK_STRIPES", 2**32)
     offset = _shifted_clock(monkeypatch)
     owner = _Ownership(True)
     real_link = os.link

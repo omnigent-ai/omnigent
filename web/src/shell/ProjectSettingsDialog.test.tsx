@@ -160,6 +160,12 @@ function chooseHost(name: string) {
   fireEvent.click(screen.getByRole("option", { name }));
 }
 
+/** Turn the server's default_system_prompt feature on, which shows the field. */
+function offerSystemPrompt() {
+  const info = serverInfoMock.value as { features: Record<string, unknown> };
+  info.features = { ...info.features, default_system_prompt: true };
+}
+
 beforeEach(() => {
   hostList.value = [
     { host_id: "h1", name: "Laptop", owner: "me", status: "online" },
@@ -660,6 +666,69 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByTestId("project-settings-worktree"));
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", {}));
+  });
+
+  it("seeds the stored system prompt and saves an edited one with the config's other keys", async () => {
+    offerSystemPrompt();
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { system_prompt: "Review the diff.", icon: "🔥" },
+    });
+    renderDialog();
+
+    const input = await screen.findByTestId("project-settings-system-prompt");
+    await waitFor(() => expect(input).toHaveValue("Review the diff."));
+    fireEvent.change(input, { target: { value: "  Check the types first.  " } });
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    await waitFor(() => expect(projectPatch).toHaveBeenCalled());
+    expect(projectPatch).toHaveBeenCalledWith("p_1", {
+      system_prompt: "Check the types first.",
+      icon: "🔥",
+    });
+  });
+
+  it("removes the stored system prompt key when the field is cleared", async () => {
+    offerSystemPrompt();
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { system_prompt: "Review the diff." },
+    });
+    renderDialog();
+
+    const input = await screen.findByTestId("project-settings-system-prompt");
+    await waitFor(() => expect(input).toHaveValue("Review the diff."));
+    fireEvent.change(input, { target: { value: "   " } });
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", {}));
+  });
+
+  it("keeps a stored system prompt when saving while the feature is off", async () => {
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { system_prompt: "Review the diff.", use_worktree: true },
+    });
+    renderDialog();
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-worktree")).toHaveAttribute(
+        "data-state",
+        "checked",
+      ),
+    );
+
+    // The field is hidden, but its state was still seeded from the stored prompt.
+    expect(screen.queryByTestId("project-settings-system-prompt")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    await waitFor(() => expect(projectPatch).toHaveBeenCalled());
+    expect(projectPatch).toHaveBeenCalledWith("p_1", {
+      system_prompt: "Review the diff.",
+      use_worktree: true,
+    });
   });
 
   it("hides the sandbox option when managed sandboxes are disabled", async () => {

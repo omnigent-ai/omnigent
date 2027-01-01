@@ -27,6 +27,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import background, board_scan, ticket_store, tickets
 from omnigent.factory.assignees import Roles
+from omnigent.factory.beta.pr_metrics import pr_key
 from omnigent.factory.board_scan import (
     MERGE_CHECKS_PER_TICK,
     SYSTEM_ACTOR,
@@ -1864,9 +1865,10 @@ def _in_review(board: _Board, project, role, numbers: list[int], stage_id: str =
     ],
 )
 async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(
-    scan_board, github, question, sign_off, cleared
+    scan_board, github, question, sign_off, cleared, caplog
 ):
     """External merges settle only their merge asks, atomically with a durable, deduped wake."""
+    caplog.set_level("INFO", logger=board_scan.__name__)
     board, clock = scan_board
     project = board.project()
     if sign_off:
@@ -1934,6 +1936,13 @@ async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(
         await board.worker.run_pass()
     assert len(_reminders(board, project, ticket)) == 1
     assert len([turn for turn in board.sent.turns if _PR.format(7) in turn.text]) == 1
+    # The restarted scanner reads the merge again, but logs it only with the first reminder.
+    merges = [
+        (record.attributes["ticket_id"], record.attributes["pr_key"])
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "factory_pr_merged"
+    ]
+    assert merges == [(ticket["id"], pr_key(url))]
     stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
     assert stored is not None and stored.stage_id == "review"  # Only the role closes it.
     current = tickets.get_ticket(board.factory, board.person(project), ticket["id"])

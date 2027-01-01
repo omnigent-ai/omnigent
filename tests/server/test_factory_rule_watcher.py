@@ -39,6 +39,7 @@ from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_beta import ALICE, BOB
 from tests.server.test_factory_beta_slack_link import (
     BOUND_CONNECTED_POLL_STATEMENTS,
+    _connection_usage,
     _fire,
     _manager,
     _reply,
@@ -177,11 +178,15 @@ async def test_the_owner_saves_one_rule_per_source_whose_watcher_runs_beside_the
     lead = factory.live_router_session(factory.project(project))
     assert (task.state, task.project_id, task.host_id) == ("active", None, lead.host_id)
     assert response.json()["health"]["state"] == "healthy"
-    # Until rule forwards land, the watcher's session can't message the Lead.
+    # The watcher's session reaches the Lead only as this rule's receipt.
     source = factory.conversation_store.get_conversation(task.session_id)
-    with pytest.raises(OmnigentError) as refused:
-        forwarding_destination(factory, app.state.scheduled_task_store, source)
-    assert refused.value.code == ErrorCode.FORBIDDEN
+    found = forwarding_destination(factory, app.state.scheduled_task_store, source)
+    assert found is not None and found.forward is not None and found.delivery is None
+    assert (found.session_id, found.forward.rule.id, found.forward.task_id) == (
+        lead.id,
+        rule.id,
+        task.id,
+    )
 
     retried = await save(client, project, _body())
     assert (retried.status_code, retried.json().get("id")) == (200, rule.id), retried.text
@@ -345,7 +350,7 @@ async def test_a_retried_save_starts_again_when_its_watchers_task_was_never_crea
     [task] = watchers(app)
     assert (task.state, task.session_id is not None) == ("active", True)
 
-    async def no_host(*_: Any) -> None:
+    async def no_host(*_: Any, **__: Any) -> None:
         return None
 
     # A retry whose task exists checks no host, so it answers while the Lead is away.
@@ -427,6 +432,12 @@ async def test_pause_resume_repair_and_delete_change_the_watcher_through_its_rul
     assert (watchers(app), tasks.get(current.id)) == ([], None)
     assert (await client.get(url)).status_code == 404
     assert (await client.delete(url)).status_code == 404
+    # The save and the Delete each count once, by provider; the other changes and a
+    # second Delete count nothing.
+    assert _connection_usage(app, project) == [
+        ("connection.added", {"provider": provider}),
+        ("connection.removed", {"provider": provider}),
+    ]
 
 
 @pytest.mark.asyncio
@@ -458,7 +469,7 @@ async def test_a_watcher_with_no_place_to_run_saves_nothing(
 ) -> None:
     app, client, project = await rule_project(make)
 
-    async def place(*_: Any) -> Any:
+    async def place(*_: Any, **__: Any) -> Any:
         return placement
 
     monkeypatch.setattr(app.state.factory, "slack_manager_check_host", place)
