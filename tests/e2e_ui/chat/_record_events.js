@@ -21,3 +21,9 @@
     if (now !== window.__last) { window.__last = now; note("PAGE", now); }
   }).observe(document, { subtree: true, childList: true, characterData: true });
 })();
+// Late frames widen the gap between an answer's first piece and its final copy.
+(() => {
+  const realFrame = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = (callback) =>
+    realFrame(() => setTimeout(() => callback(performance.now()), 150));
+})();
