@@ -6195,6 +6195,648 @@ OWNER_LABEL_SPELLING_EDITS: list[dict[str, Any]] = [
 ]
 
 
+@pytest.mark.parametrize("path", ["multipart", "json"])
+@pytest.mark.parametrize(
+    ("harness", "settings", "expected_args", "keeps_approval", "request_options", "role_refused"),
+    [
+        (
+            "claude-native",
+            "permission_mode: bypassPermissions",
+            ["--permission-mode", "bypassPermissions"],
+            False,
+            {},
+            True,
+        ),
+        ("claude-sdk", "permission_mode: bypassPermissions", None, False, {}, True),
+        (
+            "codex-native",
+            "yolo: true",
+            ["--dangerously-bypass-approvals-and-sandbox"],
+            False,
+            {},
+            True,
+        ),
+        (
+            "codex-native",
+            "permission_mode: full-access",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
+            False,
+            {},
+            True,
+        ),
+        ("cursor-native", "yolo: true", ["--yolo"], False, {}, True),
+        ("cursor", "", None, False, {}, True),
+        pytest.param(
+            "claude-native",
+            "permission_mode: default",
+            PERMISSION_LAUNCH_ARGS["claude-native"]["default"],
+            True,
+            {},
+            False,
+            id="claude-default",
+        ),
+        pytest.param(
+            "codex-native",
+            "permission_mode: approve-for-me",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+            True,
+            {},
+            False,
+            id="codex-approve-for-me",
+        ),
+        pytest.param("opencode-native", "", None, True, {}, True, id="opencode-default"),
+        pytest.param(
+            "cursor-native",
+            "",
+            {("multipart", True): ["--yolo"]},
+            True,
+            {},
+            True,
+            id="cursor-default",
+        ),
+        pytest.param(
+            "opencode-native",
+            "",
+            {
+                ("multipart", False): ["--verbose"],
+                ("json", True): ["--verbose"],
+                ("json", False): ["--verbose"],
+            },
+            True,
+            {"terminal_launch_args": ["--verbose"]},
+            True,
+            id="opencode-verbose",
+        ),
+        pytest.param(
+            "cursor-native",
+            "",
+            {
+                ("multipart", True): ["--yolo"],
+                ("multipart", False): ["--verbose"],
+                ("json", True): ["--verbose"],
+                ("json", False): ["--verbose"],
+            },
+            True,
+            {"terminal_launch_args": ["--verbose"]},
+            True,
+            id="cursor-verbose",
+        ),
+        pytest.param("claude-sdk", "", None, True, {}, True, id="claude-sdk-default"),
+        pytest.param(
+            "claude-sdk", "permission_mode: auto", None, True, {}, True, id="claude-sdk-auto"
+        ),
+        pytest.param(
+            "cursor", "permission_mode: auto", None, False, {}, True, id="cursor-sdk-auto"
+        ),
+        pytest.param(
+            "cursor", "permission_mode: default", None, True, {}, True, id="cursor-sdk-default"
+        ),
+        pytest.param("pi-native", "", None, True, {}, False, id="pi-default"),
+        pytest.param(
+            "pi-native",
+            "",
+            {
+                ("multipart", False): ["--verbose"],
+                ("json", True): ["--verbose"],
+                ("json", False): ["--verbose"],
+            },
+            True,
+            {"terminal_launch_args": ["--verbose"]},
+            True,
+            id="pi-verbose",
+        ),
+        pytest.param(
+            "pi-native",
+            "",
+            {
+                ("multipart", False): ["--omnigent-approval=never"],
+                ("json", True): ["--omnigent-approval=never"],
+                ("json", False): ["--omnigent-approval=never"],
+            },
+            False,
+            {"terminal_launch_args": ["--omnigent-approval=never"]},
+            True,
+            id="pi-request-skip",
+        ),
+        pytest.param(
+            "pi-native",
+            "",
+            {
+                ("multipart", False): ["--omnigent-approval", "never"],
+                ("json", True): ["--omnigent-approval", "never"],
+                ("json", False): ["--omnigent-approval", "never"],
+            },
+            False,
+            {"terminal_launch_args": ["--omnigent-approval", "never"]},
+            True,
+            id="pi-separated-skip",
+        ),
+        pytest.param(
+            "pi-native",
+            "",
+            {
+                ("multipart", False): ["--omnigent-approval=ask"],
+                ("json", True): ["--omnigent-approval=ask"],
+                ("json", False): ["--omnigent-approval=ask"],
+            },
+            True,
+            {"terminal_launch_args": ["--omnigent-approval=ask"]},
+            True,
+            id="pi-explicit-ask",
+        ),
+        pytest.param(
+            "pi-native",
+            "",
+            {
+                ("multipart", False): ["--append-system-prompt", "--omnigent-approval=ask"],
+                ("json", True): ["--append-system-prompt", "--omnigent-approval=ask"],
+                ("json", False): ["--append-system-prompt", "--omnigent-approval=ask"],
+            },
+            True,
+            {"terminal_launch_args": ["--append-system-prompt", "--omnigent-approval=ask"]},
+            True,
+            id="pi-prompt-ask-value",
+        ),
+        pytest.param(
+            "pi-native",
+            "",
+            {
+                ("multipart", False): ["--append-system-prompt"],
+                ("json", True): ["--append-system-prompt"],
+                ("json", False): ["--append-system-prompt"],
+            },
+            True,
+            {"terminal_launch_args": ["--append-system-prompt"]},
+            True,
+            id="pi-prompt-no-value",
+        ),
+        pytest.param(
+            "pi-native",
+            "",
+            {
+                ("multipart", False): ["--omnigent-approval"],
+                ("json", True): ["--omnigent-approval"],
+                ("json", False): ["--omnigent-approval"],
+            },
+            False,
+            {"terminal_launch_args": ["--omnigent-approval"]},
+            True,
+            id="pi-bare-approval",
+        ),
+        pytest.param(
+            "devin-native",
+            "permission_mode: dangerous",
+            None,
+            False,
+            {},
+            True,
+            id="devin-skip",
+        ),
+        pytest.param(
+            "antigravity-native",
+            "permission_mode: bypassPermissions",
+            ["--dangerously-skip-permissions"],
+            False,
+            {},
+            True,
+            id="antigravity-skip",
+        ),
+        pytest.param(
+            "claude-native",
+            "",
+            {
+                ("multipart", False): ["--permission-mode=bypassPermissions"],
+                ("json", True): ["--permission-mode=bypassPermissions"],
+                ("json", False): ["--permission-mode=bypassPermissions"],
+            },
+            False,
+            {"terminal_launch_args": ["--permission-mode=bypassPermissions"]},
+            True,
+            id="claude-equals-skip",
+        ),
+        pytest.param(
+            "devin-native",
+            "",
+            {
+                ("multipart", False): ["--permission-mode=dangerous"],
+                ("json", True): ["--permission-mode=dangerous"],
+                ("json", False): ["--permission-mode=dangerous"],
+            },
+            False,
+            {"terminal_launch_args": ["--permission-mode=dangerous"]},
+            True,
+            id="devin-equals-skip",
+        ),
+        pytest.param(
+            "genie",
+            "",
+            {
+                ("multipart", True): PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"],
+                ("json", True): PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"],
+                ("json", False): PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"],
+            },
+            False,
+            {},
+            True,
+            id="genie-default",
+        ),
+        pytest.param(
+            "claude-native",
+            "permission_mode: default",
+            PERMISSION_LAUNCH_ARGS["claude-native"]["default"],
+            False,
+            {"labels": {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}},
+            True,
+            id="codex-bypass-label",
+        ),
+        pytest.param(
+            "claude-native",
+            "permission_mode: default",
+            {
+                ("multipart", True): PERMISSION_LAUNCH_ARGS["claude-native"]["default"],
+                ("multipart", False): ["--permission-mode", "bypassPermissions"],
+                ("json", True): ["--permission-mode", "bypassPermissions"],
+                ("json", False): ["--permission-mode", "bypassPermissions"],
+            },
+            False,
+            {"terminal_launch_args": ["--permission-mode", "bypassPermissions"]},
+            True,
+            id="claude-request-skip",
+        ),
+        pytest.param(
+            "codex-native",
+            "permission_mode: approve-for-me",
+            {
+                ("multipart", True): PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+                ("multipart", False): ["--dangerously-bypass-approvals-and-sandbox"],
+                ("json", True): ["--dangerously-bypass-approvals-and-sandbox"],
+                ("json", False): ["--dangerously-bypass-approvals-and-sandbox"],
+            },
+            False,
+            {"terminal_launch_args": ["--dangerously-bypass-approvals-and-sandbox"]},
+            True,
+            id="codex-request-skip",
+        ),
+        pytest.param(
+            "cursor-native",
+            "yolo: false",
+            {
+                ("multipart", False): ["--yolo"],
+                ("json", True): ["--yolo"],
+                ("json", False): ["--yolo"],
+            },
+            False,
+            {"terminal_launch_args": ["--yolo"]},
+            True,
+            id="cursor-request-skip",
+        ),
+        pytest.param("cursor", "permission_mode: ask", None, True, {}, False, id="cursor-sdk-ask"),
+        pytest.param(
+            "genie",
+            "",
+            PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"],
+            True,
+            {"terminal_launch_args": PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"]},
+            True,
+            id="genie-request-ask",
+        ),
+        pytest.param(
+            "claude-native",
+            "permission_mode: default",
+            {
+                ("multipart", True): PERMISSION_LAUNCH_ARGS["claude-native"]["default"],
+                ("multipart", False): ["-c", 'approval_policy="never"'],
+                ("json", True): ["-c", 'approval_policy="never"'],
+                ("json", False): ["-c", 'approval_policy="never"'],
+            },
+            True,
+            {"terminal_launch_args": ["-c", 'approval_policy="never"']},
+            True,
+            id="claude-config-args",
+        ),
+        pytest.param(
+            "codex-native",
+            "permission_mode: approve-for-me",
+            {
+                ("multipart", True): PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+                ("multipart", False): ["-c", 'approval_policy="never"'],
+                ("json", True): ["-c", 'approval_policy="never"'],
+                ("json", False): ["-c", 'approval_policy="never"'],
+            },
+            False,
+            {"terminal_launch_args": ["-c", 'approval_policy="never"']},
+            True,
+            id="codex-config-skip",
+        ),
+        pytest.param(
+            "claude-native",
+            "permission_mode: default",
+            {
+                ("multipart", True): PERMISSION_LAUNCH_ARGS["claude-native"]["default"],
+                ("multipart", False): ["--permission-mode", "bypassPermissions"],
+            },
+            False,
+            {"permission_mode": "bypassPermissions"},
+            True,
+            id="request-skip-mode",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "actor", ["agent", "agent-child", "role", "person", "project-off", "flag-off", "outside"]
+)
+async def test_factory_session_create_preserves_approval(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    harness: str,
+    settings: str,
+    expected_args: list[str] | dict[tuple[str, bool], list[str]] | None,
+    keeps_approval: bool,
+    request_options: dict[str, Any],
+    role_refused: bool,
+    actor: str,
+) -> None:
+    """Both create formats preserve Factory approval across specs, origins and filing."""
+    agent_id = uuid.uuid4().hex
+    executor = f"harness: {harness}\n    {settings}"
+    monkeypatch.setitem(AGENT_SPECS, agent_id, ("approval-worker", executor))
+    client = client_for("" if actor == "flag-off" else "factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=actor != "project-off")
+    host_id = _online_host(client._transport.app, monkeypatch)
+    source = _agent_in(db_uri, None if actor == "outside" else project_id, host_id=host_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    if actor == "agent-child":
+        source = _agent_in(
+            db_uri,
+            None,
+            parent_session_id=source[ORCHESTRATION_SOURCE_HEADER],
+            host_id=host_id,
+        )
+    if actor == "role":
+        conversations.set_labels(
+            source[ORCHESTRATION_SOURCE_HEADER], {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}
+        )
+    headers = HEADERS if actor == "person" else source
+    active_agent = actor in {"agent", "agent-child"}
+    bundle = bundle_files({"config.yaml": _spec("approval-worker", executor)})
+    before = {row.id for row in conversations.list_conversations(limit=100, kind=None).data}
+    responses = []
+    for child in (True, False):
+        metadata = {"host_id": host_id, "workspace": "/work/agent"}
+        if child:
+            metadata["parent_session_id"] = source[ORCHESTRATION_SOURCE_HEADER]
+        metadata.update(request_options)
+        if path == "multipart" and "permission_mode" in request_options:
+            metadata["terminal_launch_args"] = PERMISSION_LAUNCH_ARGS[harness][
+                metadata.pop("permission_mode")
+            ]
+        request_headers = (
+            {key: value for key, value in headers.items() if key != ORCHESTRATION_SOURCE_HEADER}
+            if child or path == "multipart"
+            else headers
+        )
+        if path == "multipart":
+            response = await client.post(
+                "/v1/sessions",
+                data={"metadata": json.dumps(metadata)},
+                files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+                headers=request_headers,
+            )
+        else:
+            response = await client.post(
+                "/v1/sessions", json={"agent_id": agent_id, **metadata}, headers=request_headers
+            )
+        responses.append((child, response))
+    for child, response in responses:
+        refused = (
+            (path == "json" and "permission_mode" in request_options)
+            or (actor == "role" and role_refused)
+            or (
+                active_agent
+                and (
+                    not keeps_approval
+                    or (
+                        harness == "cursor-native"
+                        and not settings
+                        and path == "multipart"
+                        and child
+                    )
+                )
+            )
+        )
+        assert response.status_code == (400 if refused else 201), [
+            (is_child, result.status_code, result.text) for is_child, result in responses
+        ]
+        if refused:
+            if active_agent and not (path == "json" and "permission_mode" in request_options):
+                assert response.json()["error"]["message"] == (
+                    "An agent can't start a session in a mode that skips approval; "
+                    "use an approval-asking mode such as ask or default."
+                )
+            assert (
+                "skipping approval" in response.text
+                or "skips approval" in response.text
+                or (actor == "role" and "no explicit approval-asking default" in response.text)
+            )
+        else:
+            body = response.json()
+            saved = conversations.get_conversation(body.get("session_id") or body["id"])
+            expected = (
+                expected_args.get((path, child))
+                if isinstance(expected_args, dict)
+                else expected_args
+            )
+            if harness == "genie" and actor == "person" and not child and not request_options:
+                expected = None
+            if harness == "pi-native":
+                if active_agent:
+                    if not expected or expected[0] != "--omnigent-approval=ask":
+                        expected = ["--omnigent-approval=ask", *(expected or [])]
+                elif actor == "role":
+                    expected = ["--omnigent-approval=ask"]
+            assert saved is not None and saved.terminal_launch_args == expected
+            if actor == "role":
+                assert saved.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
+                if (
+                    path == "multipart"
+                    and not child
+                    and harness == "claude-native"
+                    and settings == "permission_mode: default"
+                    and not request_options
+                ):
+                    descendant = await client.post(
+                        "/v1/sessions",
+                        data={"metadata": json.dumps({"parent_session_id": saved.id})},
+                        files={
+                            "bundle": (
+                                "agent.tar.gz",
+                                bundle_files(
+                                    {"config.yaml": _spec("worker", "harness: claude-sdk")}
+                                ),
+                                "application/gzip",
+                            )
+                        },
+                        headers=HEADERS,
+                    )
+                    assert descendant.status_code == 400, descendant.text
+                    assert "skipping approval" in descendant.text
+    created = {
+        response.json().get("session_id") or response.json()["id"]
+        for _, response in responses
+        if response.status_code == 201
+    }
+    assert {
+        row.id for row in conversations.list_conversations(limit=100, kind=None).data
+    } == before | created
+
+
+async def test_factory_native_override_keeps_its_own_permission_default(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    host_id = _online_host(client._transport.app, monkeypatch)
+    headers = _agent_in(db_uri, project_id, host_id=host_id)
+    response = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": SDK_BYPASS_AGENT_ID,
+            "harness_override": "claude-native",
+            "host_id": host_id,
+            "workspace": "/work/agent",
+        },
+        headers=headers,
+    )
+    assert response.status_code == 201, response.text
+    saved = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert saved is not None and saved.harness_override == "claude-native"
+    assert saved.parent_conversation_id is None
+    assert saved.terminal_launch_args is None
+    assert "omnigent.claude_native.permission_mode" not in saved.labels
+    assert "omnigent.claude_native.launch_permission_mode" not in saved.labels
+
+
+@pytest.mark.parametrize(
+    ("path", "mode", "status"),
+    [
+        ("json", " auto ", 400),
+        ("multipart", "   ", 400),
+        ("multipart", " bypassPermissions ", 400),
+        ("json", " default ", 201),
+    ],
+)
+async def test_factory_session_create_checks_normalized_permission_modes(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    mode: str,
+    status: int,
+) -> None:
+    """Both create formats judge the permission mode the Cursor worker will use."""
+    from tests._helpers.session import post_session_bundle
+
+    executor = f"harness: cursor\n    permission_mode: {json.dumps(mode)}"
+    agent_id = uuid.uuid4().hex
+    monkeypatch.setitem(AGENT_SPECS, agent_id, ("approval-worker", executor))
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    host_id = _online_host(client._transport.app, monkeypatch)
+    source = _agent_in(db_uri, project_id, host_id=host_id)
+    metadata = {
+        "host_id": host_id,
+        "workspace": "/work/agent",
+        "parent_session_id": source[ORCHESTRATION_SOURCE_HEADER],
+    }
+    headers = {key: value for key, value in source.items() if key != ORCHESTRATION_SOURCE_HEADER}
+    conversations = SqlAlchemyConversationStore(db_uri)
+    before = conversations.list_conversations(limit=100, kind=None).data
+    if path == "json":
+        response = await client.post(
+            "/v1/sessions", json={"agent_id": agent_id, **metadata}, headers=headers
+        )
+    else:
+        response = await post_session_bundle(
+            client.post,
+            "/v1/sessions",
+            bundle_files({"config.yaml": _spec("approval-worker", executor)}),
+            metadata=metadata,
+            headers=headers,
+        )
+    assert response.status_code == status, response.text
+    if status == 400:
+        assert "skips approval" in response.text
+        assert conversations.list_conversations(limit=100, kind=None).data == before
+    else:
+        assert conversations.get_conversation(response.json()["id"]) is not None
+
+
+async def test_factory_session_edit_checks_normalized_permission_label(
+    client_for: Any, db_uri: str
+) -> None:
+    """An agent's padded permission label retains the approval guard and stored settings."""
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    target = conversations.create_conversation(
+        agent_id=NATIVE_AGENT_ID, project_id=project_id, harness_override="claude-native"
+    )
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, target.id, LEVEL_OWNER)
+    response = await client.patch(
+        f"/v1/sessions/{target.id}",
+        json={"labels": {"omnigent.claude_native.permission_mode": " bypassPermissions "}},
+        headers=_agent_in(db_uri, project_id),
+    )
+    assert response.status_code == 400, response.text
+    assert "skips approval" in response.text
+    assert conversations.get_conversation(target.id) == target
+
+
+@pytest.mark.parametrize("mode", ["bypassPermissions", "plan"])
+async def test_factory_create_on_another_users_host_preserves_approval(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Moving between the owner's hosts preserves Factory approval requirements."""
+    from tests.server.routes.test_factory_identity_routes import _alice_host
+
+    client = client_for("factory,scripted_sessions")
+    app = client._transport.app
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    creator_host_id = _online_host(app, monkeypatch)
+    launch_args = PERMISSION_LAUNCH_ARGS["claude-native"][mode]
+    source = _agent_in(
+        db_uri,
+        project_id,
+        host_id=creator_host_id,
+        agent_id=NATIVE_AGENT_ID,
+        launch_args=launch_args,
+    )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    before = {row.id for row in conversations.list_conversations(limit=100, kind=None).data}
+    async with _alice_host(app, db_uri) as (host_id, _worktrees):
+        assert host_id != creator_host_id
+        response = await client.post(
+            "/v1/sessions/orchestrated/host",
+            json={"agent_id": NATIVE_AGENT_ID, "host_id": host_id, "workspace": "/work/child"},
+            headers=source,
+        )
+    after = {row.id for row in conversations.list_conversations(limit=100, kind=None).data}
+    if mode == "bypassPermissions":
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["message"] == (
+            "An identity's session can't start in a mode that skips approval"
+        )
+        assert after == before
+    else:
+        assert response.status_code == 201, response.text
+        saved = conversations.get_conversation(response.json()["id"])
+        assert saved is not None and saved.terminal_launch_args == launch_args
+        assert (saved.host_id, saved.project_id) == (host_id, project_id)
+        assert after == before | {saved.id}
+
+
 # An agent's skip-mode edits are refused outside role sessions too.
 @pytest.mark.parametrize(
     ("actor", "operation"),
@@ -6205,6 +6847,10 @@ OWNER_LABEL_SPELLING_EDITS: list[dict[str, Any]] = [
         ("agent-child", "automation-patch"),
         ("person", "session-edit"),
         ("agent-factory-off", "session-edit"),
+        ("agent", "pi-edit"),
+        ("agent-child", "pi-edit"),
+        ("person", "pi-edit"),
+        ("agent-factory-off", "pi-edit"),
     ],
 )
 async def test_an_agent_in_factory_never_sets_a_mode_that_skips_approval(
@@ -6223,7 +6869,13 @@ async def test_an_agent_in_factory_never_sets_a_mode_that_skips_approval(
         title="Ordinary",
         agent_id=NATIVE_AGENT_ID if is_automation else IDENTITY_AGENT_ID,
         project_id=project_id,
-        harness_override="claude-native" if is_automation else "codex-native",
+        harness_override=(
+            "pi-native"
+            if operation == "pi-edit"
+            else "claude-native"
+            if is_automation
+            else "codex-native"
+        ),
     )
     SqlAlchemyPermissionStore(db_uri).grant(ALICE, target.id, LEVEL_OWNER)
     headers = HEADERS if actor == "person" else _agent_in(db_uri, project_id)
@@ -6263,6 +6915,43 @@ async def test_an_agent_in_factory_never_sets_a_mode_that_skips_approval(
         assert "An agent can't set an automation to a mode that skips approval" in response.text
         return
     conversations = SqlAlchemyConversationStore(db_uri)
+    if operation == "pi-edit":
+        for args, safe_args in [
+            ([], ["--omnigent-approval=ask"]),
+            (["--verbose"], ["--omnigent-approval=ask", "--verbose"]),
+            (["--", "prompt"], ["--omnigent-approval=ask", "--", "prompt"]),
+            (["--omnigent-approval=ask"], ["--omnigent-approval=ask"]),
+            (
+                ["--omnigent-approval", "ask"],
+                ["--omnigent-approval=ask", "--omnigent-approval", "ask"],
+            ),
+            (
+                ["--append-system-prompt", "--omnigent-approval=ask"],
+                ["--omnigent-approval=ask", "--append-system-prompt", "--omnigent-approval=ask"],
+            ),
+            (["--append-system-prompt"], ["--omnigent-approval=ask", "--append-system-prompt"]),
+            (["--omnigent-approval"], None),
+            (["--omnigent-approval=never"], None),
+            (["--omnigent-approval", "never"], None),
+            (["--omnigent-approval=ask", "--omnigent-approval=never"], None),
+        ]:
+            before = conversations.get_conversation(target.id)
+            response = await client.patch(
+                f"/v1/sessions/{target.id}", json={"terminal_launch_args": args}, headers=headers
+            )
+            if refused and safe_args is None:
+                assert response.status_code == 400, response.text
+                assert response.json()["error"]["message"] == (
+                    "An agent can't switch a session to a mode that skips approval; "
+                    "use an approval-asking mode such as ask or default."
+                )
+                assert conversations.get_conversation(target.id) == before
+            else:
+                assert response.status_code == 200, response.text
+                saved = conversations.get_conversation(target.id)
+                assert saved is not None
+                assert saved.terminal_launch_args == (safe_args if refused else args)
+        return
     for edit in [*APPROVAL_SKIPPING_EDITS, *CODEX_NEVER_ASK_EDITS]:
         before = conversations.get_conversation(target.id)
         response = await client.patch(f"/v1/sessions/{target.id}", json=edit, headers=headers)
@@ -6305,6 +6994,84 @@ async def test_an_agent_in_factory_never_sets_a_mode_that_skips_approval(
         # The controls still save a raw skip flag, as they do today.
         saved = SqlAlchemyConversationStore(db_uri).get_conversation(target.id)
         assert saved is not None and saved.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
+
+
+async def test_factory_pi_session_args_resend_keeps_one_approval_flag(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    target = conversations.create_conversation(
+        agent_id=IDENTITY_AGENT_ID, project_id=project_id, harness_override="pi-native"
+    )
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, target.id, LEVEL_OWNER)
+    headers = _agent_in(db_uri, project_id)
+    args = ["--verbose"]
+    for _ in range(2):
+        response = await client.patch(
+            f"/v1/sessions/{target.id}", json={"terminal_launch_args": args}, headers=headers
+        )
+        assert response.status_code == 200, response.text
+        saved = conversations.get_conversation(target.id)
+        assert saved is not None and saved.terminal_launch_args is not None
+        args = saved.terminal_launch_args
+    assert args[0] == "--omnigent-approval=ask"
+    assert args.count("--omnigent-approval=ask") == 1
+
+
+@pytest.mark.parametrize("operation", ["create", "patch"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--no-omnigent-approval"],
+        ["--no-omnigent-approval=x"],
+        pytest.param(
+            ["--append-system-prompt", "--", "--no-omnigent-approval"],
+            id="prompt-separator",
+        ),
+        pytest.param(["--", "--no-omnigent-approval"], id="leading-separator"),
+    ],
+)
+async def test_factory_pi_session_refuses_negated_approval(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, operation: str, args: list[str]
+) -> None:
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    host_id = _online_host(client._transport.app, monkeypatch) if operation == "create" else None
+    headers = _agent_in(db_uri, project_id, host_id=host_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    if operation == "create":
+        before = conversations.list_conversations(limit=100, kind=None).data
+        response = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": NATIVE_AGENT_ID,
+                "harness_override": "pi-native",
+                "terminal_launch_args": args,
+            },
+            headers=headers,
+        )
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["message"] == (
+            "An agent can't start a session in a mode that skips approval; "
+            "use an approval-asking mode such as ask or default."
+        )
+        assert conversations.list_conversations(limit=100, kind=None).data == before
+    else:
+        target = conversations.create_conversation(
+            agent_id=IDENTITY_AGENT_ID, project_id=project_id, harness_override="pi-native"
+        )
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE, target.id, LEVEL_OWNER)
+        response = await client.patch(
+            f"/v1/sessions/{target.id}", json={"terminal_launch_args": args}, headers=headers
+        )
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["message"] == (
+            "An agent can't switch a session to a mode that skips approval; "
+            "use an approval-asking mode such as ask or default."
+        )
+        assert conversations.get_conversation(target.id) == target
 
 
 async def test_an_agent_cannot_skip_approval_through_a_spelling_of_an_owner_label(

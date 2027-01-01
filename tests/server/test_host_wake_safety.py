@@ -161,6 +161,19 @@ def resume_features() -> Iterator[None]:
         feature_flags._serving_feature_flags = previous
 
 
+def _record_host_reads(hosts: HostStore, monkeypatch: pytest.MonkeyPatch) -> list[Host | None]:
+    """Record each finished host read, so a test can tell when its wakes wait on a flight."""
+    read_host = hosts.get_host
+    reads: list[Host | None] = []
+
+    def record_read(host_id: str) -> Host | None:
+        reads.append(read_host(host_id))
+        return reads[-1]
+
+    monkeypatch.setattr(hosts, "get_host", record_read)
+    return reads
+
+
 async def _launch(
     db_uri: str,
     *,
@@ -590,14 +603,7 @@ async def test_explicit_repair_waits_for_a_deferring_automatic_flight(
     tasks = [automatic]
     try:
         assert await asyncio.to_thread(provider.status_entered.wait, 10)
-        read_host = hosts.get_host
-        repair_reads: list[Host | None] = []
-
-        def record_read(host_id: str) -> Host | None:
-            repair_reads.append(read_host(host_id))
-            return repair_reads[-1]
-
-        monkeypatch.setattr(hosts, "get_host", record_read)
+        repair_reads = _record_host_reads(hosts, monkeypatch)
         tasks.extend(
             asyncio.create_task(
                 resume_managed_host(
@@ -692,6 +698,7 @@ async def test_incompatible_session_work_is_delivered_after_the_active_resume(
     db_uri: str,
     tmp_path: Path,
     difference: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Different sessions or repositories must retain their own setup and progress."""
     hosts, provider, deployment, launch = await _launch(
@@ -736,6 +743,7 @@ async def test_incompatible_session_work_is_delivered_after_the_active_resume(
     own_stage = difference == "session-and-repos"
     try:
         assert await asyncio.to_thread(provider.resume_entered.wait, 10)
+        reads = _record_host_reads(hosts, monkeypatch)
         tasks.extend(
             asyncio.create_task(
                 resume_managed_host(
@@ -750,7 +758,8 @@ async def test_incompatible_session_work_is_delivered_after_the_active_resume(
             )
             for _ in range(2)
         )
-        await asyncio.sleep(0)
+        # A wake still reading the host when the others end would start a third resume.
+        await poll_until_async(lambda: len(reads) == 2)
     finally:
         provider.resume_gate.set()
         await asyncio.gather(*tasks)

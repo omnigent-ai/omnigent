@@ -73,7 +73,9 @@ publication/branch permissions are unchanged.)
    verified, preserve the work, use the partial outcome (Resolve:
    `partially_fixed`), and name the failing/unrun checks in
    `remaining_work`; use `needs_more_info` when verification cannot establish a
-   resolution. Setup failures are blockers, not proof of a product regression.
+   resolution (Resolve: add `failure_class: "infrastructure"` when a broken
+   runner or tooling is the blocker). Setup failures are blockers, not proof of
+   a product regression.
    A missing recording alone still follows the agent's recording rules.
 
 Summarize the affected behavior, checks, and gaps in the PR's Test Plan or review

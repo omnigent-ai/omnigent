@@ -4,7 +4,7 @@ import uuid
 
 import httpx
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Response, expect
 
 from tests.e2e_ui.sessions._sidebar_helpers import (
     wait_for_sidebar_collapse,
@@ -48,15 +48,26 @@ def test_drag_project_order_persists_and_resets(
         page.mouse.move(start["x"] + start["width"] / 2, start["y"] - 8, steps=3)
         page.mouse.move(end["x"] + end["width"] / 2, end["y"] + end["height"] / 2, steps=10)
         expect(page.get_by_test_id("project-order-insertion")).to_be_visible()
-        with page.expect_response(
-            lambda r: r.url.endswith("/v1/projects/order") and r.request.method == "PUT"
-        ) as saved:
+
+        def order_read(response: Response) -> bool:
+            return response.url.endswith("/v1/projects/order") and response.request.method == "GET"
+
+        # The save reads the order again; that answer must not pass for the reloaded page's.
+        with (
+            page.expect_response(order_read),
+            page.expect_response(
+                lambda r: r.url.endswith("/v1/projects/order") and r.request.method == "PUT"
+            ) as saved,
+        ):
             page.mouse.up()
         assert saved.value.ok
         stored = saved.value.json()["ordered_project_ids"]
         assert [id for id in stored if id in ids] == [ids[2], ids[0], ids[1]]
         expect(header).to_have_attribute("aria-expanded", "true")
-        page.reload()
+        # Projects can't be dragged until the reloaded page has read their saved order.
+        with page.expect_response(order_read) as reloaded_order:
+            page.reload()
+        reloaded_order.value.finished()
         expect(header).to_have_attribute("aria-expanded", "true")
         headers = page.locator(f'button[data-project-order-name^="{prefix}"]')
         expect(headers).to_have_count(3)

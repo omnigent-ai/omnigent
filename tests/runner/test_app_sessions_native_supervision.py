@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import time
+import types
 import uuid
 from pathlib import Path
 from typing import Any
@@ -18,8 +19,10 @@ from omnigent.harnesses.claude_native import bridge as claude_native_bridge
 from omnigent.harnesses.claude_native.bridge import (
     bridge_dir_for_conversation_id,
 )
+from omnigent.harnesses.kiro_native import bridge as kiro_native_bridge
 from omnigent.runner import app as runner_app
 from omnigent.runner import create_runner_app, subagent_work, tool_dispatch
+from omnigent.runner.native import interrupt as native_interrupt
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.util import http_retry
 from tests._helpers.polling import poll_until_async
@@ -37,6 +40,10 @@ from tests.runner.conftest import (
     _sse,
 )
 from tests.runner.helpers import NullServerClient
+from tests.runner.native_helpers import _harness_spec
+
+# A claude-native turn's response id, as its Stop hook and transcript items carry it.
+_CLAUDE_TURN = "resp_claude_5782b18687e6cf8a482fc32d2db5b191"
 
 
 @pytest.mark.asyncio
@@ -1380,7 +1387,29 @@ def test_subagent_terminal_delivery_handles_missing_output() -> None:
 
 
 @pytest.mark.asyncio
-async def test_known_subagent_status_without_work_entry_returns_503() -> None:
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "retry",
+        "message-first",
+        "failure-after-retry",
+        "report-refused",
+        "report-refused-same-text",
+        "report-refused-no-output",
+        "report-during-send",
+        "drained-before-retry",
+        "nested-parent-away",
+        "ended-turn-retried",
+        "interrupted-before-retry",
+        "retry-wake-lost",
+        "recovered-before-retry",
+        "recovered-other-turn",
+        "recovered-textless",
+    ],
+)
+async def test_known_subagent_status_without_work_entry_returns_503(
+    monkeypatch: pytest.MonkeyPatch, _no_wake_backoff: list[float], mode: str
+) -> None:
     """
     A runner-known sub-agent session is not ACKed without a work entry.
 
@@ -1389,26 +1418,79 @@ async def test_known_subagent_status_without_work_entry_returns_503() -> None:
     metadata. Returning 503 forces the AP/forwarder path to preserve the
     failed delivery instead of reporting success. Here the entry can't be
     restored because reading the child's session drops its connection once, so
-    the forwarder's retry restores it and delivers the result.
+    the forwarder's retry restores it and delivers the result. A message to the
+    child before that retry tracks its turn, as on main, and the retry delivers on an
+    entry of its own, never settling the message's dispatch with the earlier turn's
+    result: whether the message's turn reports before or after it, with the same text or
+    both with none, the child still unreadable, or that reply was already drained. A turn
+    that ends while a message is being accepted, its report refused alike, is that
+    message's reply, as on main, and the report's retry delivers nothing more. Retries of
+    turns refused before the parent interrupts the message's turn, and their repeats, leave
+    that dispatch's cancellation fallback armed. A retried turn's failure, posted before the
+    parent reads its completion, replaces that completion, once, and still not the message's
+    dispatch, nor its receipt. Such a retry's drain keeps the dispatch's
+    receipt, and a reconnect re-sends its lost wake. Recovery rebuilding an evicted dispatch
+    may deliver a refused turn's reply, though it has no text; that turn's retry then delivers
+    nothing more and leaves a newer message's dispatch alone. When recovery read another turn
+    with the same text, the retry still delivers its own.
     """
     parent_id = "d3c2b1a0f9e8d7c6b5a4f3e2d1c0b9a8"
     child_id = "38c56dfa64cb80c126c49429f7e482cd"
     session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     server_client = _MessageAckingWakeRecordingServerClient(parent_id)
     pm = _FakeProcessManager(_ScriptedHarnessClient([]))
+    interrupted = mode == "interrupted-before-retry"
+    # A kiro worker: its Escape arms the same cancellation fallback a codex interrupt does.
+    worker, tree = _harness_spec("kiro-native"), _harness_spec("claude-sdk")
+    worker.name, tree.sub_agents = "worker", [worker]
+    kiro = await _spec_resolver_returning(tree) if interrupted else None
     app = create_runner_app(
         process_manager=pm,  # type: ignore[arg-type]
         server_client=server_client,  # type: ignore[arg-type]
+        spec_resolver=kiro,
     )
     subagent_work._session_inboxes_ref[parent_id] = session_inbox
     # The parent's own child, as sys_session_create leaves one.
     subagent_work.register_child_session(
         child_id, parent_session_id=parent_id, title="worker", tool="worker", session_name="w"
     )
-    report = {
-        "type": "external_session_status",
-        "data": {"status": "idle", "output": "DONE", "response_id": "codex_turn_1"},
-    }
+    # Each names its turn, which a codex forwarder also sends as the report's id.
+    turn_1 = {"response_id": "codex_turn_1", "report_id": "codex_turn_1"}
+    first: dict[str, Any] = {"status": "idle", "output": "DONE", **turn_1}
+    # The message's turn's output, whose report names that turn.
+    next_output: str | None = "NEXT"
+    if mode == "report-refused-same-text":
+        next_output = "DONE"
+    elif mode == "report-refused-no-output":
+        # The earlier turn failed, the message's completed, neither with output.
+        first, next_output = {"status": "failed", **turn_1}, None
+    report = {"type": "external_session_status", "data": first}
+    refused_first = mode.startswith("report-refused")
+    recovered = mode.startswith("recovered")
+    # The refused turn's reply, which recovery reads from the transcript, of that turn or not.
+    later_output = None if mode == "recovered-textless" else "LATER"
+    transcript_turn = "codex_turn_4" if mode == "recovered-other-turn" else "codex_turn_3"
+    messaged = mode.startswith(("report-refused", "recovered")) or mode in (
+        "message-first",
+        "failure-after-retry",
+        "drained-before-retry",
+        "nested-parent-away",
+        "interrupted-before-retry",
+        "retry-wake-lost",
+    )
+    # More turns refused alike, so each terminal path's retry meets the interrupt: a codex turn
+    # that failed, and a turn a claude-native Stop hook confirms completed.
+    others: list[dict[str, Any]] = [
+        {"status": "failed", "output": "FAILED", "response_id": "codex_turn_2"},
+        {"status": "idle", "output": "OUTCOME", "turn_completed": True},
+    ]
+    others[0]["report_id"] = "codex_turn_2"
+    others[1].update(response_id=_CLAUDE_TURN, report_id="hook:3:840:1798000000.5")
+    if interrupted:
+        monkeypatch.setattr(kiro_native_bridge, "inject_interrupt", lambda *_, **__: None)
+        monkeypatch.setattr(native_interrupt, "_NATIVE_INTERRUPT_CANCEL_GRACE_S", 0.5)
+    taken: dict[str, Any] | None = None
+    dispatch: subagent_work._SubagentWorkEntry | None = None
 
     async with _runner_client(app) as client:
         create_resp = await client.post(
@@ -1421,21 +1503,625 @@ async def test_known_subagent_status_without_work_entry_returns_503() -> None:
         )
         assert create_resp.status_code == 201, create_resp.text
         server_client.sessions[child_id] = {"parent_session_id": parent_id}
-        server_client.drop_next_get = True
+        during_send = mode == "report-during-send"
+        server_client.drop_next_get = not during_send
         try:
+
+            async def message_child() -> subagent_work._SubagentWorkEntry:
+                sent = await tool_dispatch.execute_tool(
+                    tool_name="sys_session_message",
+                    arguments=json.dumps({"session_id": child_id, "message": "Next."}),
+                    server_client=server_client,  # type: ignore[arg-type]
+                    conversation_id=parent_id,
+                )
+                assert json.loads(sent) == {"queued": True}
+                tracked = subagent_work.get_subagent_work(child_id)
+                assert tracked is not None
+                return tracked
+
+            async def post(output: str | None, turn: int, status: str = "idle") -> None:
+                turn_id = f"codex_turn_{turn}"
+                data = {"status": status, "response_id": turn_id, "report_id": turn_id}
+                if output is not None:
+                    data["output"] = output
+                posted = await client.post(
+                    f"/v1/sessions/{child_id}/events", json={**report, "data": data}
+                )
+                assert posted.status_code == 204, posted.text
+
+            if during_send:
+                # The message's turn runs and ends while the message is being accepted.
+                accepted = server_client.accept_after = asyncio.Event()
+                send = asyncio.create_task(message_child())
+                await asyncio.wait_for(server_client.message_held.wait(), timeout=5.0)
+                await post("", 1, "running")
+                server_client.drop_next_get = True
             resp = await client.post(f"/v1/sessions/{child_id}/events", json=report)
+            for data in others if interrupted else []:
+                server_client.drop_next_get = True
+                refused = await client.post(
+                    f"/v1/sessions/{child_id}/events", json={**report, "data": data}
+                )
+                assert refused.status_code == 503, refused.text
+            if during_send:
+                accepted.set()
+                dispatch = await send
+                assert dispatch.delivered
+            if messaged:
+                dispatch = await message_child()
+                assert dispatch.status == "running"
+            if refused_first or recovered or mode == "drained-before-retry":
+                # The message's turn reports first; its dispatch takes it, the child unreadable.
+                server_client.drop_next_get = refused_first
+                await post(next_output, 2)
+            if mode == "drained-before-retry":
+                # The parent reads that reply, as an inbox read drains its entry.
+                taken = session_inbox.get_nowait()
+                subagent_work.unregister_subagent_work(
+                    child_id, work_id=taken["work_id"], remember_drained_delivery=True
+                )
+            if mode == "nested-parent-away":
+                # The parent, itself a sub-agent, has no inbox here: the retry stays refused.
+                subagent_work._session_inboxes_ref.pop(parent_id)
+                server_client.sessions[parent_id] = {"parent_session_id": "a" * 32}
+                away = await client.post(f"/v1/sessions/{child_id}/events", json=report)
+                assert away.status_code == 503, away.text
+                assert away.json()["reason"] == "missing_work_entry"
+                subagent_work._session_inboxes_ref[parent_id] = session_inbox
+            if interrupted:
+                # The parent interrupts the message's turn, arming its cancellation fallback.
+                stop = await client.post(
+                    f"/v1/sessions/{child_id}/events", json={"type": "interrupt"}
+                )
+                assert stop.status_code == 204, stop.text
+            server_client.wakes_down = mode == "retry-wake-lost"
+            cap = subagent_work.INBOX_CAP
+            if recovered:
+                # The inbox is full, so the retry's own entry pushes that unread reply out.
+                monkeypatch.setattr(subagent_work, "INBOX_CAP", 1)
             retried = await client.post(f"/v1/sessions/{child_id}/events", json=report)
-            entry = subagent_work.get_subagent_work(child_id)
+            if recovered:
+                monkeypatch.setattr(subagent_work, "INBOX_CAP", cap)
+                assert dispatch is not None and subagent_work.get_subagent_work(child_id) is None
+                # Recovery's first read fails, and the child's next turn, untracked, is refused.
+                server_client.drop_next_get = True
+                await app.state.recover_undrained_subagent_results(parent_id)
+                assert parent_id not in subagent_work._subagent_recovery_done
+                server_client.drop_next_get = True
+                turn_3 = {"response_id": "codex_turn_3", "report_id": "codex_turn_3"}
+                data = {"status": "idle", **turn_3}
+                if later_output is not None:
+                    data["output"] = later_output
+                later = await client.post(
+                    f"/v1/sessions/{child_id}/events", json={**report, "data": data}
+                )
+                assert later.status_code == 503, later.text
+                # Recovery rebuilds the stamped dispatch from that turn's reply.
+                labels = {subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: dispatch.work_id}
+                child = {"id": child_id, "current_task_status": "completed", "labels": labels}
+                server_client.sessions[f"{parent_id}/child_sessions"] = {"data": [child]}
+                text = [{"type": "output_text", "text": "LATER"}] if later_output else []
+                reply = {"type": "message", "role": "assistant", "content": text}
+                reply["response_id"] = transcript_turn
+                server_client.sessions[f"{child_id}/items"] = {"data": [reply]}
+                await app.state.recover_undrained_subagent_results(parent_id)
+            if mode == "retry-wake-lost":
+                # Every wake for the retry fails; the reconnect announces it, the dispatch running.
+                await poll_until_async(lambda: server_client.failed_wakes == 3, timeout_s=5.0)
+                server_client.wakes_down = False
+                await app.state.catch_up_scan()
+                await asyncio.wait_for(server_client.wake_seen.wait(), timeout=5.0)
+                assert dispatch is not None and dispatch.status == "running"
+            if mode == "failure-after-retry":
+                # The turn then fails, each report posted again, its acknowledgement lost.
+                for output, status in (("BOOM", "failed"), ("BOOM", "failed"), ("DONE", "idle")):
+                    await post(output, 1, status)
+                assert dispatch is not None and dispatch.status == "running"
+                receipts: list[str] = []
+
+                async def record(request: httpx.Request) -> httpx.Response:
+                    if request.method == "PATCH":
+                        receipts.append(request.content.decode())
+                    return httpx.Response(200, json={"result": "POLICY_ACTION_UNSPECIFIED"})
+
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(record), base_url="http://server"
+                ) as reader:
+                    read = await tool_dispatch.execute_tool(
+                        tool_name="sys_read_inbox",
+                        arguments="{}",
+                        server_client=reader,
+                        conversation_id=parent_id,
+                        session_inbox=session_inbox,
+                    )
+                assert read.count("DONE") == read.count("BOOM") == 1 and receipts == []
+            # Each retry is then posted again, its acknowledgement lost.
+            for data in [*others, first, *others] if interrupted else []:
+                again = await client.post(
+                    f"/v1/sessions/{child_id}/events", json={**report, "data": data}
+                )
+                assert again.status_code == 204, again.text
+            if interrupted:
+                # Each retry took an entry of its own; the fallback still settles the dispatch.
+                await poll_until_async(
+                    lambda: dispatch is not None and dispatch.status == "cancelled", timeout_s=5.0
+                )
+            if mode in (
+                "message-first",
+                "failure-after-retry",
+                "nested-parent-away",
+                "retry-wake-lost",
+            ):
+                await post("NEXT", 2)
+            if not messaged and not during_send:
+                dispatch = subagent_work.get_subagent_work(child_id)
+            if mode == "ended-turn-retried":
+                # Runner state is lost again; the ended turn's refused retry records no refusal,
+                # so once the parent drains a message's reply its next retry delivers nothing.
+                subagent_work.unregister_subagent_work(child_id)
+                server_client.drop_next_get = True
+                again = await client.post(f"/v1/sessions/{child_id}/events", json=report)
+                assert again.status_code == 503, again.text
+                await message_child()
+                await post("NEXT", 2)
+                for item in [session_inbox.get_nowait() for _ in range(2)]:
+                    subagent_work.unregister_subagent_work(
+                        child_id, work_id=item["work_id"], remember_drained_delivery=True
+                    )
+                await post("DONE", 1)
+            if mode == "report-refused":
+                # The parent drains both replies; a runner restarted then re-queues neither.
+                assert dispatch is not None
+                labels = {subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: dispatch.work_id}
+
+                async def server(request: httpx.Request) -> httpx.Response:
+                    if request.method == "PATCH":
+                        labels.update(json.loads(request.content)["labels"])
+                    return httpx.Response(200, json={"result": "POLICY_ACTION_UNSPECIFIED"})
+
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(server), base_url="http://server"
+                ) as drain:
+                    drained = await tool_dispatch.execute_tool(
+                        tool_name="sys_read_inbox",
+                        arguments="{}",
+                        server_client=drain,
+                        conversation_id=parent_id,
+                        session_inbox=session_inbox,
+                    )
+                assert "returned: NEXT" in drained and "returned: DONE" in drained
+                assert labels[subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY] == dispatch.work_id
+                child = {"id": child_id, "current_task_status": "completed", "labels": labels}
+                server_client.sessions[f"{parent_id}/child_sessions"] = {"data": [child]}
+                server_client.drop_next_get = False
+                subagent_work._drained_delivered_subagent_children.discard(child_id)
+                subagent_work._subagent_recovery_done.discard(parent_id)
+                await app.state.recover_undrained_subagent_results(parent_id)
+                assert parent_id in subagent_work._subagent_recovery_done and session_inbox.empty()
+            if messaged:
+                fresh = await message_child()
+                assert fresh is not dispatch and fresh.status == "running"
+                if recovered:
+                    # That turn's retry delivers no more, unless recovery read another turn,
+                    # and leaves the new dispatch to its turn.
+                    await post(later_output, 3)
+                    assert fresh.status == "running"
+            if mode == "report-refused":
+                # The message's turn retried leaves the next dispatch to its own turn.
+                await post("NEXT", 2)
+                await post("LATER", 3)
         finally:
             await client.delete(f"/v1/sessions/{child_id}")
             subagent_work.unregister_child_session(child_id)
             subagent_work._session_inboxes_ref.pop(parent_id, None)
+            subagent_work._subagent_recovery_done.discard(parent_id)
 
     assert resp.status_code == 503, resp.text
     assert resp.json()["reason"] == "missing_work_entry"
     assert retried.status_code == 204, retried.text
-    assert entry is not None and (entry.status, entry.delivered) == ("completed", True)
-    assert [session_inbox.get_nowait()["output"] for _ in range(session_inbox.qsize())] == ["DONE"]
+    # Each dispatch holds its own turn's output, never the earlier turn's.
+    assert dispatch is not None and dispatch.delivered
+    settled = ("completed", (next_output or "") if messaged else "DONE")
+    assert (dispatch.status, dispatch.output) == (("cancelled", None) if interrupted else settled)
+    delivered = [session_inbox.get_nowait()["output"] for _ in range(session_inbox.qsize())]
+    assert (
+        delivered
+        == {
+            "retry": ["DONE"],
+            "message-first": ["DONE", "NEXT"],
+            "failure-after-retry": ["NEXT"],
+            "report-refused": ["LATER"],
+            "report-refused-same-text": ["DONE", "DONE"],
+            "report-refused-no-output": ["", "Error: native sub-agent turn failed"],
+            "report-during-send": ["DONE"],
+            "drained-before-retry": ["DONE"],
+            "nested-parent-away": ["DONE", "NEXT"],
+            "ended-turn-retried": [],
+            "interrupted-before-retry": ["DONE", "FAILED", "OUTCOME", ""],
+            "retry-wake-lost": ["DONE", "NEXT"],
+            "recovered-before-retry": ["DONE", "LATER"],
+            "recovered-other-turn": ["DONE", "LATER", "LATER"],
+            "recovered-textless": ["DONE", ""],
+        }[mode]
+    )
+    assert taken is None or taken["output"] == "NEXT"
+    stamp = (f"/v1/sessions/{child_id}", {"include_usage": "false"})
+    single = during_send or mode == "ended-turn-retried"
+    assert server_client.patched == [stamp] * (2 if messaged else int(single))
+
+
+def test_refusals_and_takes_keep_the_last_eight_and_leave_with_the_child() -> None:
+    """A child's refused reports and their takers keep its last eight, a ninth evicting the
+    first, and are dropped with the child, so a child registered again starts with none."""
+    child_id = "2c3d4e5f60718293a4b5c6d7e8f90a1b"
+
+    def register() -> None:
+        subagent_work.register_child_session(
+            child_id, parent_session_id="f" * 32, title="worker", tool="worker", session_name="w"
+        )
+
+    register()
+    try:
+        for n in range(9):
+            subagent_work.note_message_report_refused(child_id, f"hook:{n}", None)
+            subagent_work.note_report_taken(child_id, ("report", f"hook:{n}"), f"work_{n}")
+        kept = [subagent_work.refused_report_pending(child_id, f"hook:{n}") for n in (0, 1, 8)]
+        taken = [subagent_work.report_taken_by(child_id, f"hook:{n}", None) for n in (0, 1, 8)]
+        assert (kept, taken) == ([False, True, True], [None, "work_1", "work_8"])
+        subagent_work.unregister_child_session(child_id)
+        register()
+        subagent_work.note_message_report_refused(child_id, "hook:9", None)
+        assert not subagent_work.refused_report_pending(child_id, "hook:8")
+        assert subagent_work.report_taken_by(child_id, "hook:8", None) is None
+    finally:
+        subagent_work.unregister_child_session(child_id)
+
+
+@pytest.mark.asyncio
+async def test_unretried_report_without_work_entry_leaves_next_message_tracked() -> None:
+    """An in-process turn end no dispatch takes is never retried, so the next message to
+    the child still tracks its turn, as on main, though it names no turn."""
+    parent_id = "5b4a39281706f5e4d3c2b1a09f8e7d6c"
+    child_id = "c6d7e8f90a1b2c3d4e5f60718293a4b5"
+    server_client = _MessageAckingWakeRecordingServerClient(parent_id)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+    subagent_work.register_child_session(
+        child_id, parent_session_id=parent_id, title="worker", tool="worker", session_name="w"
+    )
+    try:
+        # As the launch reaper reports in process, with no turn.
+        ack = app.state.mark_subagent_terminal_and_wake(
+            child_id, status="completed", output="DONE"
+        )
+        sent = await tool_dispatch.execute_tool(
+            tool_name="sys_session_message",
+            arguments=json.dumps({"session_id": child_id, "message": "Next."}),
+            server_client=server_client,  # type: ignore[arg-type]
+            conversation_id=parent_id,
+        )
+        fresh = subagent_work.get_subagent_work(child_id)
+    finally:
+        subagent_work.unregister_child_session(child_id)
+        subagent_work.unregister_subagent_work(child_id)
+
+    assert ack.entry is None and not ack.delivered
+    assert json.loads(sent) == {"queued": True}
+    assert fresh is not None and fresh.status == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "turn-less-retries",
+        "turn-less-send",
+        "no-report-id",
+        "late-retries",
+        "message-during-read",
+    ],
+)
+async def test_refused_reports_without_turns_are_told_apart_by_report_id(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """A message beside a refused claude-native Stop report, which names no turn the runner
+    can match, tracks its turn, as on main: the report's id tells its retry from that turn's
+    report. Each refused report's retry delivers its own result, once though its
+    acknowledgement is lost or it comes minutes later, and never a newer dispatch's result in
+    its place, nor that result again once the parent's inbox returns. Two turns that reply
+    alike, read in between, each deliver once. A dispatch a message registers while the retry
+    reads the child is left to that message. Reports with no id, from an older forwarder, are
+    handled as on main."""
+    parent_id = "7e6d5c4b3a291807f6e5d4c3b2a19087"
+    child_id = "0918a7b6c5d4e3f2a1b0c9d8e7f6a5b4"
+    session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    server_client = _MessageAckingWakeRecordingServerClient(parent_id)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+    subagent_work._session_inboxes_ref[parent_id] = session_inbox
+    subagent_work.register_child_session(
+        child_id, parent_session_id=parent_id, title="worker", tool="worker", session_name="w"
+    )
+
+    def turn_report(output: str, turn: int) -> dict[str, Any]:
+        # As the Stop hook posts it, the turn's response id one only claude-native reads.
+        data = {"status": "idle", "output": output, "turn_completed": True}
+        data["response_id"] = f"{_CLAUDE_TURN[:-1]}{turn}"
+        if mode != "no-report-id":
+            data["report_id"] = f"hook:{turn}:{turn * 420}:1798000000.{turn}"
+        return {"type": "external_session_status", "data": data}
+
+    async with _runner_client(app) as client:
+        create_resp = await client.post(
+            "/v1/sessions",
+            json={
+                "session_id": child_id,
+                "agent_id": "6eadea15d6e06f43d026b25b656a73ec",
+                "sub_agent_name": "worker",
+            },
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        server_client.sessions[child_id] = {"parent_session_id": parent_id}
+        try:
+
+            async def message_child() -> subagent_work._SubagentWorkEntry:
+                sent = await tool_dispatch.execute_tool(
+                    tool_name="sys_session_message",
+                    arguments=json.dumps({"session_id": child_id, "message": "Next."}),
+                    server_client=server_client,  # type: ignore[arg-type]
+                    conversation_id=parent_id,
+                )
+                assert json.loads(sent) == {"queued": True}
+                tracked = subagent_work.get_subagent_work(child_id)
+                assert tracked is not None and tracked.status == "running"
+                return tracked
+
+            async def post_report(output: str, turn: int, *, readable: bool) -> int:
+                # Unless the child's session can be read, a report no dispatch takes is refused.
+                server_client.drop_next_get = not readable
+                resp = await client.post(
+                    f"/v1/sessions/{child_id}/events", json=turn_report(output, turn)
+                )
+                return resp.status_code
+
+            assert await post_report("T1_OUT", 1, readable=False) == 503
+            if mode == "turn-less-send":
+                # A by-id send's dispatch is settled by the child's next report, and the refused
+                # one's retry gets its own entry.
+                server_client.sessions[child_id]["title"] = "worker:w"
+                sent = await tool_dispatch.execute_tool(
+                    tool_name="sys_session_send",
+                    arguments=json.dumps({"session_id": child_id, "args": "Also."}),
+                    server_client=server_client,  # type: ignore[arg-type]
+                    conversation_id=parent_id,
+                )
+                assert "error" not in json.loads(sent), sent
+                dispatch = subagent_work.get_subagent_work(child_id)
+                assert dispatch is not None and dispatch.status in ("launching", "running")
+                # It settles while the parent's inbox is away; the inbox's return hands it over,
+                # and the forwarder's retry of that report delivers nothing more.
+                subagent_work._session_inboxes_ref.pop(parent_id)
+                assert await post_report("T2_OUT", 2, readable=True) == 503
+                subagent_work._session_inboxes_ref[parent_id] = session_inbox
+                await app.state.recover_undrained_subagent_results(parent_id)
+                assert await post_report("T2_OUT", 2, readable=False) == 204
+                assert await post_report("T1_OUT", 1, readable=True) == 204
+            elif mode == "message-during-read":
+                # The retry's read of the child stalls while the message registers a dispatch.
+                server_client.hold_path = f"/v1/sessions/{child_id}"
+                retry = asyncio.create_task(post_report("T1_OUT", 1, readable=True))
+                await server_client.get_held.wait()
+                dispatch = await message_child()
+                server_client.release_get.set()
+                assert await retry == 204
+                assert subagent_work.get_subagent_work(child_id) is dispatch
+            else:
+                dispatch = await message_child()
+                if mode == "late-retries":
+                    clock = time.monotonic
+                    late = {**vars(time), "monotonic": lambda: clock() + 301}
+                    monkeypatch.setattr(subagent_work, "time", types.SimpleNamespace(**late))
+                # The retry, posted again as its acknowledgement is lost, delivers on an entry
+                # of its own. With no report id it settles the message's dispatch instead, and
+                # that turn's report is then dropped, as on main.
+                for _ in range(2):
+                    assert await post_report("T1_OUT", 1, readable=True) == 204
+                assert await post_report("SAME", 2, readable=True) == 204
+            if mode == "turn-less-retries":
+                # The parent reads both results, then the next message's turn replies alike.
+                def allow(_: httpx.Request) -> httpx.Response:
+                    return httpx.Response(200, json={"result": "POLICY_ACTION_UNSPECIFIED"})
+
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(allow), base_url="http://server"
+                ) as reader:
+                    read = await tool_dispatch.execute_tool(
+                        tool_name="sys_read_inbox",
+                        arguments="{}",
+                        server_client=reader,
+                        conversation_id=parent_id,
+                        session_inbox=session_inbox,
+                    )
+                assert read.count("returned: T1_OUT") == read.count("returned: SAME") == 1
+                second = await message_child()
+                assert second is not dispatch
+                # Each reply is posted again, its acknowledgement lost: neither delivers more,
+                # nor settles the other's dispatch.
+                for turn in (2, 3, 3, 2):
+                    assert await post_report("SAME", turn, readable=True) == 204
+                assert (second.status, second.output) == ("completed", "SAME")
+        finally:
+            await client.delete(f"/v1/sessions/{child_id}")
+            subagent_work.unregister_child_session(child_id)
+            subagent_work._session_inboxes_ref.pop(parent_id, None)
+            subagent_work._subagent_recovery_done.discard(parent_id)
+
+    # A dispatch holds its own turn's output, but for a report with no id, as on main.
+    assert (dispatch.status, dispatch.output) == {
+        "turn-less-retries": ("completed", "SAME"),
+        "turn-less-send": ("completed", "T2_OUT"),
+        "no-report-id": ("completed", "T1_OUT"),
+        "late-retries": ("completed", "SAME"),
+        "message-during-read": ("running", None),
+    }[mode]
+    delivered = [
+        (item["status"], item["output"])
+        for item in [session_inbox.get_nowait() for _ in range(session_inbox.qsize())]
+    ]
+    assert (
+        delivered
+        == {
+            "turn-less-retries": [("completed", "SAME")],
+            "turn-less-send": [("completed", "T2_OUT"), ("completed", "T1_OUT")],
+            "no-report-id": [("completed", "T1_OUT")],
+            "late-retries": [("completed", "T1_OUT"), ("completed", "SAME")],
+            "message-during-read": [("completed", "T1_OUT")],
+        }[mode]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["unread", "read", "during-retry", "interrupted-during-retry"])
+@pytest.mark.parametrize(
+    "forwarder", ["codex", "claude-stop", "claude-stop-outcome", "claude-stop-failure"]
+)
+async def test_refused_report_recovery_delivered_reaches_the_parent_once(
+    monkeypatch: pytest.MonkeyPatch, forwarder: str, when: str
+) -> None:
+    """A refused report whose turn parent recovery then delivers from the child's transcript
+    reaches the parent once, its retry answered whether that result was read or not, or
+    recovery ran while the retry read the child: a report naming a codex turn by that turn,
+    any other by the dispatch recovery rebuilt, as on main. A newer dispatch interrupted
+    during that read keeps its pending interrupt and receives the fallback cancellation."""
+    parent_id = "5d4c3b2a1908f7e6d5c4b3a291807f6e"
+    child_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    # Each forwarder's turn-end report as the runner gets it, with the output the server adds.
+    hook = {"response_id": _CLAUDE_TURN, "report_id": "hook:1:420:1798000000.1"}
+    data = {
+        "codex": {"status": "idle", "response_id": "codex_turn_1", "report_id": "codex_turn_1"},
+        "claude-stop": {"status": "idle", "turn_completed": True, **hook},
+        "claude-stop-outcome": {"status": "idle", "turn_outcome": "completed", **hook},
+        "claude-stop-failure": {"status": "failed", **hook},
+    }[forwarder]
+    report = {"type": "external_session_status", "data": {**data, "output": "DONE"}}
+    session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    server_client = _MessageAckingWakeRecordingServerClient(parent_id)
+    interrupted = when == "interrupted-during-retry"
+    # Kiro's Escape arms the shared native cancellation fallback.
+    worker, tree = _harness_spec("kiro-native"), _harness_spec("claude-sdk")
+    worker.name, tree.sub_agents = "worker", [worker]
+    resolver = await _spec_resolver_returning(tree) if interrupted else None
+    if interrupted:
+        monkeypatch.setattr(kiro_native_bridge, "inject_interrupt", lambda *_, **__: None)
+        monkeypatch.setattr(native_interrupt, "_NATIVE_INTERRUPT_CANCEL_GRACE_S", 0.5)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=server_client,  # type: ignore[arg-type]
+        spec_resolver=resolver,
+    )
+    subagent_work._session_inboxes_ref[parent_id] = session_inbox
+    subagent_work.register_child_session(
+        child_id, parent_session_id=parent_id, title="worker", tool="worker", session_name="w"
+    )
+    read = ""
+    async with _runner_client(app) as client:
+        create_resp = await client.post(
+            "/v1/sessions",
+            json={
+                "session_id": child_id,
+                "agent_id": "6eadea15d6e06f43d026b25b656a73ec",
+                "sub_agent_name": "worker",
+            },
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        server_client.sessions[child_id] = {"parent_session_id": parent_id}
+        try:
+            server_client.drop_next_get = True
+            refused = await client.post(f"/v1/sessions/{child_id}/events", json=report)
+            assert refused.status_code == 503
+            # The child's durable dispatch, rebuilt from the server with its turn's result.
+            labels = {subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: "dispatch_1"}
+            child: dict[str, Any] = {"id": child_id, "labels": labels}
+            # During the race recovery must read the named transcript response, including
+            # when the hook's retry reports failure after that completed response.
+            if data["status"] == "failed" and not interrupted:
+                child.update(current_task_status="failed", last_task_error={"message": "DONE"})
+            else:
+                child["current_task_status"] = "completed"
+            text = {"type": "output_text", "text": "DONE"}
+            reply = {"type": "message", "role": "assistant", "content": [text]}
+            # Each names the turn on its items as on its report; only codex's id is one the
+            # runner can match.
+            reply["response_id"] = data["response_id"]
+            server_client.sessions[f"{parent_id}/child_sessions"] = {"data": [child]}
+            server_client.sessions[f"{child_id}/items"] = {"data": [reply]}
+            retry = None
+            if when in ("during-retry", "interrupted-during-retry"):
+                # The retry's read of the child stalls while recovery runs.
+                server_client.hold_path = f"/v1/sessions/{child_id}"
+                retry = asyncio.create_task(
+                    client.post(f"/v1/sessions/{child_id}/events", json=report)
+                )
+                await server_client.get_held.wait()
+            await app.state.recover_undrained_subagent_results(parent_id)
+            if interrupted:
+                assert (
+                    subagent_work.report_taken_by(child_id, data["report_id"], data["response_id"])
+                    == "dispatch_1"
+                )
+                # A later message registers a dispatch after recovery takes the old report.
+                sent = await tool_dispatch.execute_tool(
+                    tool_name="sys_session_message",
+                    arguments=json.dumps({"session_id": child_id, "message": "Next."}),
+                    server_client=server_client,  # type: ignore[arg-type]
+                    conversation_id=parent_id,
+                )
+                assert json.loads(sent) == {"queued": True}
+                dispatch = subagent_work.get_subagent_work(child_id)
+                assert dispatch is not None and dispatch.status == "running"
+                stop = await client.post(
+                    f"/v1/sessions/{child_id}/events", json={"type": "interrupt"}
+                )
+                assert stop.status_code == 204, stop.text
+                assert dispatch.status == "running"
+            server_client.release_get.set()
+            if when == "read":
+
+                def allow(_: httpx.Request) -> httpx.Response:
+                    return httpx.Response(200, json={"result": "POLICY_ACTION_UNSPECIFIED"})
+
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(allow), base_url="http://server"
+                ) as reader:
+                    read = await tool_dispatch.execute_tool(
+                        tool_name="sys_read_inbox",
+                        arguments="{}",
+                        server_client=reader,
+                        conversation_id=parent_id,
+                        session_inbox=session_inbox,
+                    )
+            retried = await (retry or client.post(f"/v1/sessions/{child_id}/events", json=report))
+            assert retried.status_code == 204, retried.text
+            if interrupted:
+                assert subagent_work.get_subagent_work(child_id) is dispatch
+                assert dispatch.status == "running"
+                await poll_until_async(lambda: dispatch.status == "cancelled", timeout_s=5.0)
+        finally:
+            await client.delete(f"/v1/sessions/{child_id}")
+            subagent_work.unregister_child_session(child_id)
+            subagent_work._session_inboxes_ref.pop(parent_id, None)
+            subagent_work._subagent_recovery_done.discard(parent_id)
+
+    unread = [session_inbox.get_nowait() for _ in range(session_inbox.qsize())]
+    if interrupted:
+        cancelled = [item for item in unread if item["work_id"] == dispatch.work_id]
+        assert len(cancelled) == 1
+        assert cancelled[0]["status"] == "cancelled"
+    assert read.count("DONE") + sum(item["output"] == "DONE" for item in unread) == 1
 
 
 @pytest.mark.asyncio
@@ -1603,6 +2289,13 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         self.next_answer: dict[str, Any] | None = None
         # When set, the next session read fails in transport, as a dropped connection does.
         self.drop_next_get = False
+        # When set, the next read of this path stalls until release_get is set.
+        self.hold_path: str | None = None
+        self.release_get = asyncio.Event()
+        self.get_held = asyncio.Event()
+        # While set, every wake POST fails in transport, as when the server is unreachable.
+        self.wakes_down = False
+        self.failed_wakes = 0
 
     async def get(self, url: str, **kwargs: Any) -> Any:
         """Serve a known session's snapshot, else answer like the base.
@@ -1611,6 +2304,10 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         :param kwargs: Request kwargs.
         :returns: The snapshot, else the base response.
         """
+        if url == self.hold_path:
+            self.hold_path = None
+            self.get_held.set()
+            await self.release_get.wait()
         if self.drop_next_get:
             self.drop_next_get = False
             raise httpx.ConnectError("Connection dropped.")
@@ -1626,6 +2323,9 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         :param kwargs: Request kwargs.
         :returns: A queued acknowledgement for another session, else the base response.
         """
+        if url == self._parent_events_path and self.wakes_down:
+            self.failed_wakes += 1
+            raise httpx.ConnectError("Server unreachable.")
         if url.endswith("/events") and url != self._parent_events_path:
             if self.throttle_next:
                 self.throttle_next = False
@@ -3148,21 +3848,24 @@ async def test_recovery_wake_fires_again_for_an_episode_after_a_full_drain() -> 
 
 
 @pytest.mark.asyncio
-async def test_replayed_idle_status_after_inbox_drain_is_acknowledged() -> None:
+@pytest.mark.parametrize("turn_id", [None, "codex_turn_1"])
+async def test_replayed_idle_status_after_inbox_drain_is_acknowledged(turn_id: str | None) -> None:
     """
     Replayed terminal status after parent drain is a benign duplicate.
 
     ``sys_read_inbox`` removes delivered work after the parent collects it.
     The runner keeps a delivered tombstone so a later native forwarder replay
     sees an already-delivered ack instead of a false ``missing_work_entry``
-    503 for a still-known child session.
+    503 for a still-known child session. Once a message to the child registers
+    a dispatch, a further replay naming its turn still doesn't settle it: the
+    message's own turn does.
     """
     from omnigent.runner.tool_dispatch import execute_tool
 
     parent_id = "fde99284fcd969bcadb10a80290e6dc5"
     child_id = "6ce8004b6fc222e4a2794d177dc55042"
     session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    server_client = _WakeRecordingServerClient(parent_id)
+    server_client = _MessageAckingWakeRecordingServerClient(parent_id)
     pm = _FakeProcessManager(_ScriptedHarnessClient([]))
     app = create_runner_app(
         process_manager=pm,  # type: ignore[arg-type]
@@ -3175,10 +3878,13 @@ async def test_replayed_idle_status_after_inbox_drain_is_acknowledged() -> None:
         agent="worker",
         title="drained",
     )
+    subagent_work.register_child_session(
+        child_id, parent_session_id=parent_id, title="worker", tool="worker", session_name="w"
+    )
 
     idle_event = {
         "type": "external_session_status",
-        "data": {"status": "idle", "output": "DONE_AND_DRAINED"},
+        "data": {"status": "idle", "output": "DONE_AND_DRAINED", "response_id": turn_id},
     }
 
     async def _policy_handler(request: httpx.Request) -> httpx.Response:
@@ -3221,14 +3927,35 @@ async def test_replayed_idle_status_after_inbox_drain_is_acknowledged() -> None:
                 )
             assert subagent_work.get_subagent_work(child_id) is None
             replay_resp = await client.post(f"/v1/sessions/{child_id}/events", json=idle_event)
+            if turn_id is not None:
+                # A message's dispatch is left to its own turn.
+                sent = await execute_tool(
+                    tool_name="sys_session_message",
+                    arguments=json.dumps({"session_id": child_id, "message": "Next."}),
+                    server_client=server_client,  # type: ignore[arg-type]
+                    conversation_id=parent_id,
+                )
+                assert json.loads(sent) == {"queued": True}
+                replayed_again = await client.post(
+                    f"/v1/sessions/{child_id}/events", json=idle_event
+                )
+                assert replayed_again.status_code == 204, replayed_again.text
+                data = {"status": "idle", "output": "NEXT_DONE", "response_id": "codex_turn_2"}
+                next_resp = await client.post(
+                    f"/v1/sessions/{child_id}/events", json={**idle_event, "data": data}
+                )
+                assert next_resp.status_code == 204, next_resp.text
     finally:
+        subagent_work.unregister_child_session(child_id)
         subagent_work.unregister_subagent_work(child_id)
         subagent_work.unregister_subagent_work_for_session(child_id)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
 
     assert "DONE_AND_DRAINED" in drain_output
     assert replay_resp.status_code == 204, replay_resp.text
-    assert session_inbox.qsize() == 0
+    delivered = [session_inbox.get_nowait()["output"] for _ in range(session_inbox.qsize())]
+    assert delivered == (["NEXT_DONE"] if turn_id else [])
+    assert len(server_client.patched) == (1 if turn_id else 0)
 
 
 @pytest.mark.asyncio
