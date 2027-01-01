@@ -21,6 +21,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from omnigent.inner.bwrap_sandbox import BwrapSandboxBackend
+from omnigent.inner.egress.controller import EgressProxyHandle
 from omnigent.inner.sandbox import (
     SandboxPolicy,
     _interpreter_startup_entries,
@@ -28,6 +29,7 @@ from omnigent.inner.sandbox import (
     _validate_trusted_hardlink_aliases,
 )
 from omnigent.sandbox import build_bootstrap, build_oci_guard
+from omnigent.sandbox.build_egress import BuildEgressGrant, start_build_egress
 from omnigent.sandbox.build_policy import daemon_configuration, payload_seccomp
 from omnigent.sandbox.build_tool_download import FilteredReleaseSource
 from omnigent.sandbox.build_tools import PINNED_RELEASES, _write, prepare_tool_cache
@@ -120,6 +122,12 @@ def proxy_environment(values: dict[str, str]) -> dict[str, str]:
     return dict(values)
 
 
+def relay_environment(port: int, ca: Path) -> dict[str, str]:
+    """Tokenless proxy settings; the trusted relay adds the endpoint's authentication."""
+    url = f"http://127.0.0.1:{port}"
+    return proxy_environment({"HTTP_PROXY": url, "HTTPS_PROXY": url, "SSL_CERT_FILE": str(ca)})
+
+
 def agent_limits() -> list[dict[str, int | str]]:
     import resource
 
@@ -163,6 +171,8 @@ class PreparedBuilder:
     command: tuple[str, ...]
     control: socket.socket
     child_control: socket.socket
+    # The builder's own endpoint; its token reaches only the supervisor's relay.
+    egress: EgressProxyHandle | None = None
     _process: subprocess.Popen | None = field(default=None, init=False)
     _used: bool = field(default=False, init=False)
     _connection_fd: int | None = field(default=None, init=False)
@@ -241,7 +251,11 @@ class PreparedBuilder:
             )
         finally:
             os.close(descriptor)
+        if self.egress is None or not self.egress.auth_token:
+            raise RuntimeError("Builder has no authenticated egress endpoint")
         self.control.send(json.dumps({"network": record["network"]}).encode())
+        # A separate message, read by the supervisor only after it forks the builder.
+        self.control.send(json.dumps({"proxy_token": self.egress.auth_token}).encode())
         ready, self._connection_fd, pid = self._packet()
         if (
             ready != record
@@ -264,13 +278,17 @@ class PreparedBuilder:
             os.close(self._connection_fd)
             self._connection_fd = None
         errors: list[OSError] = []
+        paths = [self.root, self.rootless_state]
         try:
             if self._process is not None:
                 _reap_helper(self._process)
         finally:
             if self._process is not None and self._process.stderr is not None:
                 self._process.stderr.close()
-            for path in (self.root, self.rootless_state):
+            if self.egress is not None:
+                self.egress.stop()
+                paths.append(self.egress.socket_path.parent)
+            for path in paths:
                 try:
                     if path.exists():
                         shutil.rmtree(path)
@@ -297,8 +315,38 @@ def _reap_helper(process: subprocess.Popen) -> None:
 
 
 def builder_view(
-    policy: SandboxPolicy, cwd: Path, root: Path, tools: Path, interpreter: Path, bwrap: Path
+    policy: SandboxPolicy,
+    cwd: Path,
+    root: Path,
+    tools: Path,
+    interpreter: Path,
+    bwrap: Path,
+    egress: Path,
 ) -> list[str]:
+    # The agent's own brokers, including a Claude role's model-credential relay, stay
+    # unreachable: the view drops their routes and masks their sockets.
+    agent_sockets = [
+        Path(path)
+        for path in (
+            policy.egress_socket_path,
+            policy.git_ssh_socket_path,
+            policy.tcp_egress_socket_path,
+        )
+        if path is not None
+    ]
+    view_policy = replace(
+        policy,
+        bind_host_proc=False,
+        allow_network=False,
+        egress_relay_port=None,
+        egress_socket_path=None,
+        git_ssh_socket_path=None,
+        tcp_egress=None,
+        tcp_egress_socket_path=None,
+        tcp_egress_hosts_path=None,
+        tcp_egress_loopback_bindings=None,
+        deny_unix_socket_paths=[*(policy.deny_unix_socket_paths or []), *agent_sockets],
+    )
     view = BwrapSandboxBackend().wrap_launcher_argv(
         [
             str(interpreter),
@@ -308,7 +356,7 @@ def builder_view(
             "supervise",
             str(root / "templates" / "bootstrap.json"),
         ],
-        replace(policy, bind_host_proc=False),
+        view_policy,
         cwd,
         chdir=root / "state",
     )
@@ -328,6 +376,9 @@ def builder_view(
         "--ro-bind",
         str(tools),
         str(tools),
+        "--ro-bind",
+        str(egress),
+        str(egress),
         "--tmpfs",
         str(root.with_name(root.name + "-rootless")),
     ]
@@ -340,7 +391,7 @@ def prepare_builder(
     policy: SandboxPolicy,
     cwd: Path,
     *,
-    egress_environment: dict[str, str],
+    egress: BuildEgressGrant,
     snapshotter: str,
 ) -> PreparedBuilder:
     """Use only runner-owned tools, source and arguments before agent admission."""
@@ -351,7 +402,6 @@ def prepare_builder(
     ):
         raise ValueError("Build engine requires an active Linux Bubblewrap sandbox")
     grants = (*policy.write_roots, *policy.write_files)
-    environment = proxy_environment(egress_environment)
     # Grant refusals run first so they are the reason reported; trusted_path checks ancestry.
     locations = interpreter_locations()
     for location in locations:
@@ -372,12 +422,19 @@ def prepare_builder(
     tools = prepare_tool_cache(cache_root, source, write_paths=grants)
     root = Path(tempfile.mkdtemp(prefix=".builder-", dir=cache_root))
     rootless_state = root.with_name(root.name + "-rootless")
-    parent = child = None
+    endpoint = root.with_name(root.name + "-egress")
+    parent = child = handle = None
     try:
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         rootless_state.mkdir(mode=0o700)
         templates = builder_directories(root)
+        endpoint.mkdir(mode=0o700)
+        handle = start_build_egress(egress, endpoint)
+        # The builder trusts a read-only copy of the parent's CA, never the agent's copy.
+        ca = templates / "ca.pem"
+        ca.write_bytes(trusted_path(handle.ca_bundle_path, grants).read_bytes())
+        environment = relay_environment(handle.relay_port, ca)
         for tool in PINNED_RELEASES[0].files:
             target = root / "tools" / tool.name
             with (tools / tool.name).open("rb") as stream:
@@ -397,6 +454,7 @@ def prepare_builder(
                     "runc": str(root / "tools" / "buildkit-runc"),
                     "limits": agent_limits(),
                     "seccomp": payload_seccomp(),
+                    "egress": {"proxy": environment["HTTPS_PROXY"], "ca": str(ca)},
                 }
             )
         )
@@ -409,7 +467,7 @@ def prepare_builder(
             )
         )
         config_path = templates / "bootstrap.json"
-        view = builder_view(policy, cwd, root, root / "tools", interpreter, bwrap)
+        view = builder_view(policy, cwd, root, root / "tools", interpreter, bwrap, endpoint)
         config_path.write_text(
             json.dumps(
                 {
@@ -419,6 +477,7 @@ def prepare_builder(
                     "runner_network": build_bootstrap.network_identity(),
                     "view_command": view,
                     "proxy_environment": environment,
+                    "egress": {"socket": str(handle.socket_path), "port": handle.relay_port},
                     "tools": {
                         "rootlesskit": str(tools / "rootlesskit"),
                         **{
@@ -430,7 +489,7 @@ def prepare_builder(
             )
         )
         for entry in templates.iterdir():
-            entry.chmod(0o500 if entry.suffix == ".py" else 0o400)
+            entry.chmod(0o500 if entry.suffix == ".py" else 0o444 if entry == ca else 0o400)
         command = (
             str(interpreter),
             "-I",
@@ -440,12 +499,14 @@ def prepare_builder(
             str(config_path),
             str(child.fileno()),
         )
-        return PreparedBuilder(root, rootless_state, command, parent, child)
+        return PreparedBuilder(root, rootless_state, command, parent, child, egress=handle)
     except BaseException as preparation_error:
         for control in (parent, child):
             if control is not None:
                 control.close()
-        for path in (root, rootless_state):
+        if handle is not None:
+            handle.stop()
+        for path in (root, rootless_state, endpoint):
             try:
                 if path.exists():
                     shutil.rmtree(path)

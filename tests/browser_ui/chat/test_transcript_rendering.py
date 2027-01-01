@@ -385,22 +385,27 @@ def test_line_number_gutter_grows_per_snippet_and_aligns_wrapped_lines(
     page.set_viewport_size({"width": 390, "height": 844})
     page.goto(chat_session_contract.url)
 
-    bodies = page.locator(_CODE_BODY)
     starts = []
     for index, count in enumerate((99, 100)):
-        rows = bodies.nth(index).locator("pre > code > span")
-        expect(rows).to_have_count(count)
-        offsets = rows.evaluate_all("""rows => {
+        # Highlighting replaces every row, so find and measure them in one step.
+        measured = page.wait_for_function(
+            """([selector, index, count]) => {
+            const body = document.querySelectorAll(selector)[index];
+            const rows = [...(body?.querySelectorAll("pre > code > span") ?? [])];
+            if (rows.length !== count) return null;
             const left = rows[0].getBoundingClientRect().left;
             const textOffsets = row => {
                 const range = document.createRange();
                 range.selectNodeContents(row.querySelector("span"));
                 return [...range.getClientRects()].filter(r => r.width).map(r => r.left - left);
             };
-            return [...textOffsets(rows[0]), ...textOffsets(rows.at(-1))];
-        }""")
-        # At least two fragments of the long first line, then the last numbered line.
-        assert len(offsets) >= 3
+            const offsets = [...textOffsets(rows[0]), ...textOffsets(rows.at(-1))];
+            // At least two fragments of the long first line, then the last numbered line.
+            return offsets.length >= 3 ? offsets : null;
+        }""",
+            arg=[_CODE_BODY, index, count],
+        )
+        offsets = measured.json_value()
         assert offsets == pytest.approx([offsets[0]] * len(offsets), abs=1)
         starts.append(offsets[0])
     assert starts[1] > starts[0] + 1
@@ -871,6 +876,39 @@ def test_worked_fold_forms_without_jolting_the_answer(
         bubble.locator("p", has_text=answer).evaluate("el => el.getBoundingClientRect().top")
     )
     assert max(tops) - min(tops) <= 1, f"the answer moved: {[round(top, 1) for top in tops]}"
+
+
+@pytest.mark.parametrize("width", [1280, 390], ids=["desktop", "mobile"])
+def test_one_line_reply_uses_the_space_reserved_by_working(
+    page: Page, chat_session_contract: ChatSessionContract, width: int
+) -> None:
+    """A text-only reply and its actions occupy the same space before and after idle."""
+    chat = chat_session_contract
+    response_id = "one-line"
+    chat.set_items([message_item("ask", "user", "Say hello.", response_id=response_id)])
+    chat.update_session(status="running")
+    open_live(page, chat, {"width": width, "height": 800})
+    chat.emit_busy(response_id)
+    working = page.get_by_test_id("working-indicator")
+    expect(working).to_be_visible()
+    height_from_user = """el => el.getBoundingClientRect().bottom -
+      document.querySelector('[data-user-message-id="ask"]').getBoundingClientRect().bottom"""
+    reserved = working.evaluate(height_from_user)
+
+    reply = message_item("reply", "assistant", "Hello!", response_id=response_id)
+    reply["phase"] = "final_answer"
+    chat.emit({"event": "response.output_item.done", "data": {"item": reply}})
+    bubble = page.get_by_test_id("message-bubble").filter(has_text="Hello!")
+    expect(bubble.get_by_test_id("copy-message-link")).to_be_attached()
+    expect(working).to_have_count(0)
+    assert bubble.evaluate(height_from_user) == pytest.approx(reserved, abs=1)
+
+    interrupt = page.get_by_role("button", name="Interrupt", exact=True)
+    expect(interrupt).to_be_visible()
+    chat.emit_idle(response_id)
+    expect(interrupt).to_be_hidden()
+    expect(bubble.get_by_test_id("copy-message-link")).to_be_visible()
+    assert bubble.evaluate(height_from_user) == pytest.approx(reserved, abs=1)
 
 
 def test_streamed_reply_stays_mounted_as_its_turn_commits_and_ends(
